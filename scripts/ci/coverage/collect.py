@@ -126,11 +126,12 @@ def stop_ray(env):
     subprocess.run(["ray", "stop", "--grace-period=30"], env=clean_env, check=True, timeout=120)
 
 
-def run_step(step_id, script):
+def run_step(step_id, script, *, bash=False):
     """Execute an unchanged Actions run block with step-specific coverage identity."""
+    bash_command = ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", script]
     if os.environ.get("VERL_COVERAGE_ENABLED", "").lower() != "true":
-        # Match Actions' default container shell without loading coverage or PyYAML.
-        result = subprocess.run(["sh", "-e", script]).returncode
+        # Preserve explicit Bash steps as well as Actions' default container shell.
+        result = subprocess.run(bash_command if bash else ["sh", "-e", script]).returncode
         return result if result >= 0 else 128 - result
     output = output_dir()
     manifest_path = output / "manifest.json"
@@ -148,7 +149,7 @@ def run_step(step_id, script):
     try:
         stop_ray(env)
         # Includes any original ray start command, now inside the attribution scope.
-        result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", script], env=env).returncode
+        result = subprocess.run(bash_command, env=env).returncode
         entry["exit_code"] = result
         entry["status"] = "passed" if result == 0 else "failed"
     finally:
@@ -258,12 +259,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["init", "run", "package"])
     parser.add_argument("args", nargs="*")
+    parser.add_argument("--bash", action="store_true", help="Use Bash even when coverage is disabled")
     args = parser.parse_args()
     if args.command == "init":
         initialize()
         return 0
     if args.command == "run":
-        return run_step(*args.args)
+        return run_step(*args.args, bash=args.bash)
     return package()
 
 

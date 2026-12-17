@@ -21,16 +21,25 @@ implement PPO-like algorithms.
 __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 
 from collections import defaultdict
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
 
 import numpy as np
 import torch
 from omegaconf import DictConfig
+from tensordict import TensorDict
 
 import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.config import AlgoConfig
+from verl.trainer.ppo.triage import (
+    compute_gate_weights,
+    compute_repair_penalty,
+    get_triage_config,
+    prepare_triage_mini_batch,
+)
 from verl.trainer.utils.groupwise import as_torch_index, group_mean_std
+from verl.utils.logger.metric import AggregationType, Metric
 from verl.utils.misc.import_utils import deprecated
 from verl.workers.config import ActorConfig
 
@@ -42,19 +51,36 @@ PolicyLossFn = Callable[
         torch.Tensor,  # response_mask
         str,  # loss_agg_mode
         Optional[DictConfig | ActorConfig],  # config
-        torch.Tensor | None,  # rollout_log_probs
+        torch.Tensor | None,  # rollout_is_weights
     ],
     tuple[torch.Tensor, dict[str, Any]],
 ]
 
+PrepareMiniBatchFn = Callable[[TensorDict, ActorConfig, torch.distributed.ProcessGroup | None, int], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class PolicyLossSpec:
+    """Optional inputs a policy loss needs beyond the standard PPO tensors."""
+
+    extra_tensor_fields: tuple[str, ...] = ()
+    prepare_mini_batch: PrepareMiniBatchFn | None = None
+
+
 POLICY_LOSS_REGISTRY: dict[str, PolicyLossFn] = {}
+POLICY_LOSS_SPECS: dict[str, PolicyLossSpec] = {}
 
 
-def register_policy_loss(name: str) -> Callable[[PolicyLossFn], PolicyLossFn]:
+def register_policy_loss(
+    name: str, *, extra_tensor_fields: tuple[str, ...] = (), prepare_mini_batch: PrepareMiniBatchFn | None = None
+) -> Callable[[PolicyLossFn], PolicyLossFn]:
     """Register a policy loss function with the given name.
 
     Args:
         name (str): The name to register the policy loss function under.
+        extra_tensor_fields: Additional response tensors to pad and pass to the loss by name.
+        prepare_mini_batch: Called as ``fn(data, config=..., dp_group=..., dp_size=...)`` before micro-batching.
+            Return keyword arguments shared by all loss calls in this optimizer update.
 
     Returns:
         function: Decorator function that registers the policy loss function.
@@ -62,6 +88,7 @@ def register_policy_loss(name: str) -> Callable[[PolicyLossFn], PolicyLossFn]:
 
     def decorator(func: PolicyLossFn) -> PolicyLossFn:
         POLICY_LOSS_REGISTRY[name] = func
+        POLICY_LOSS_SPECS[name] = PolicyLossSpec(extra_tensor_fields, prepare_mini_batch)
         return func
 
     return decorator
@@ -83,6 +110,11 @@ def get_policy_loss_fn(name):
             f"Unsupported loss mode: {loss_name}. Supported modes are: {list(POLICY_LOSS_REGISTRY.keys())}"
         )
     return POLICY_LOSS_REGISTRY[loss_name]
+
+
+def get_policy_loss_spec(name: str) -> PolicyLossSpec:
+    """Losses added directly to the callable registry use the standard PPO inputs."""
+    return POLICY_LOSS_SPECS.get(name) or PolicyLossSpec()
 
 
 class AdvantageEstimator(str, Enum):
@@ -2129,6 +2161,66 @@ def compute_policy_loss_cispo(
         "actor/ppo_kl": ppo_kl.detach().item(),
         "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
     }
+    return pg_loss, pg_metrics
+
+
+@register_policy_loss(
+    "triage", extra_tensor_fields=("rollout_log_probs",), prepare_mini_batch=prepare_triage_mini_batch
+)
+def compute_policy_loss_triage(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+    rollout_log_probs: torch.Tensor | None = None,
+    num_repair_segments: int | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """PPO-clip loss with the TRIAGE Gate and Repair terms.
+
+    See https://arxiv.org/abs/2610.07043 and ``verl.trainer.ppo.triage``. The Gate turns each response's
+    token mean into a weighted mean (mean Gate multiplier 1 per response).
+
+    Args:
+        old_log_prob: Log-probs of the old policy, shape (bs, response_length).
+        log_prob: Log-probs of the current policy, shape (bs, response_length).
+        advantages: Advantage estimates, shape (bs, response_length).
+        response_mask: Valid response tokens, shape (bs, response_length).
+        loss_agg_mode: Aggregation mode for ``agg_loss``.
+        config: Actor config; ``config.policy_loss.triage`` holds the TRIAGE settings.
+        rollout_is_weights: Optional rollout correction weights, shape (bs, response_length).
+        rollout_log_probs: Log-probs of the rollout (sampler) policy, shape (bs, response_length).
+        num_repair_segments: Number of valid repair segments in the optimizer update, over all DP ranks.
+    """
+    assert config is not None
+    triage = get_triage_config(config)
+    if rollout_log_probs is None:
+        raise ValueError(
+            "loss_mode='triage' needs rollout_log_probs (enable actor_rollout_ref.rollout.calculate_log_probs=True)."
+        )
+    delta = log_prob - rollout_log_probs.detach()
+    weights, gated = compute_gate_weights(delta, advantages, response_mask, triage)
+    if rollout_is_weights is not None:
+        weights = weights * rollout_is_weights
+    pg_loss, pg_metrics = compute_policy_loss_vanilla(
+        old_log_prob, log_prob, advantages, response_mask, loss_agg_mode, config, weights
+    )
+    global_tokens = config.global_batch_info.get("batch_num_tokens")
+    pg_metrics["actor/triage_gated_token_frac"] = Metric(
+        value=agg_loss(gated.float(), response_mask, "token-mean", **config.global_batch_info),
+        aggregation=AggregationType.SUM if global_tokens is not None else AggregationType.MEAN,
+    )
+
+    if triage.repair_coef > 0:
+        if num_repair_segments is None:
+            raise ValueError("TRIAGE Repair needs the update's segment count from the mini-batch preparation hook.")
+        # The engine averages gradients across DP ranks. Use the same denominator for every micro-batch.
+        penalty = compute_repair_penalty(delta, advantages, response_mask, triage)
+        repair_loss = penalty * config.global_batch_info.get("dp_size", 1) / max(num_repair_segments, 1)
+        pg_loss = pg_loss + triage.repair_coef * repair_loss
+        pg_metrics["actor/triage_repair_loss"] = Metric(value=repair_loss, aggregation=AggregationType.SUM)
     return pg_loss, pg_metrics
 
 

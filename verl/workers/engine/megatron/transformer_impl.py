@@ -1177,10 +1177,12 @@ class MegatronEngine(BaseEngine):
         """Yield complete local shards converted into final HF coordinates.
         ``with_indices=False`` yields ``hf_idx=None`` and skips the NaN probe
         (cached source runs); values keep the ``with_indices=True`` order."""
-        from ..utils import hf_shard_export
+        from .utils.delta_export import mcore_hf_shard_export
 
         gen, _ = self.get_per_tensor_param_shard()
-        return hf_shard_export(gen, self._hf_delta_entry, with_indices), None
+        return mcore_hf_shard_export(
+            gen, self._delta_export_by_name, self._delta_slot_cache, with_indices=with_indices
+        ), None
 
     def get_per_tensor_param_delta_shard(self, **kwargs):
         """Yield the delta engine's steady payloads -- FINAL HF-coordinate entries
