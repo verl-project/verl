@@ -246,7 +246,10 @@ class TestEngineKwargsManagedArgs:
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
         checkpoint_engine = SimpleNamespace(backend=backend) if backend else None
-        server = SimpleNamespace(config=SimpleNamespace(checkpoint_engine=checkpoint_engine))
+        server = SimpleNamespace(
+            config=SimpleNamespace(checkpoint_engine=checkpoint_engine),
+            _mooncake_lookup_rpc_port=12345,
+        )
         vLLMHttpServer._preprocess_engine_kwargs(server, engine_kwargs)
 
     @pytest.mark.parametrize(
@@ -271,10 +274,164 @@ class TestEngineKwargsManagedArgs:
         self._preprocess(engine_kwargs)
         assert engine_kwargs["max_num_seqs"] == 8
 
+    @pytest.mark.parametrize("key", ["mamba_cache_mode", "mamba-cache-mode"])
+    def test_obsolete_mamba_align_only_removed_on_new_vllm(self, key, monkeypatch):
+        from packaging.version import Version
+
+        from verl.workers.rollout.vllm import vllm_async_server
+
+        for release, mode, expected in (
+            ("0.34.0", "align", "align"),
+            ("0.35.0", "align", None),
+            ("0.35.0", "all", "all"),
+        ):
+            monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", Version(release))
+            kwargs = {key: mode}
+            self._preprocess(kwargs)
+            assert kwargs.get(key) == expected
+
     @pytest.mark.parametrize("key", ["enable_eplb", "enable-eplb"])
     def test_sharded_nixl_rejects_eplb(self, key):
         with pytest.raises(NotImplementedError, match="EPLB"):
             self._preprocess({key: True}, backend="sharded_nixl")
+
+    @pytest.mark.parametrize("spelling", ["kv_transfer_config", "kv-transfer-config"])
+    def test_mooncake_store_gets_server_lookup_ipc_discriminator(self, spelling):
+        first = {
+            spelling: {
+                "kv_connector": "MooncakeStoreConnector",
+                "kv_role": "kv_both",
+            }
+        }
+        second = json.loads(json.dumps(first))
+
+        self._preprocess(first)
+        self._preprocess(second)
+
+        first_port = first[spelling]["kv_connector_extra_config"]["lookup_rpc_port"]
+        second_port = second[spelling]["kv_connector_extra_config"]["lookup_rpc_port"]
+        assert isinstance(first_port, int)
+        assert first_port > 0
+        assert second_port == first_port
+        assert first[spelling]["kv_connector_extra_config"] == {"lookup_rpc_port": first_port}
+
+    def test_mooncake_store_lookup_ipc_discriminator_changes_per_server(self):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+        def configured_port(port):
+            engine_kwargs = {
+                "kv_transfer_config": {
+                    "kv_connector": "MooncakeStoreConnector",
+                    "kv_role": "kv_both",
+                }
+            }
+            server = SimpleNamespace(
+                config=SimpleNamespace(checkpoint_engine=None),
+                _mooncake_lookup_rpc_port=port,
+            )
+            vLLMHttpServer._preprocess_engine_kwargs(server, engine_kwargs)
+            return engine_kwargs["kv_transfer_config"]["kv_connector_extra_config"]["lookup_rpc_port"]
+
+        assert configured_port(12345) != configured_port(67890)
+
+    @pytest.mark.parametrize("as_json", [True, False])
+    def test_mooncake_store_preserves_explicit_options(self, as_json):
+        transfer = {
+            "kv_connector": "MooncakeStoreConnector",
+            "kv_role": "kv_both",
+            "kv_load_failure_policy": "fail",
+            "kv_connector_extra_config": {
+                "lookup_rpc_port": 4567,
+                "save_decode_cache": False,
+                "lookup_prefetch_limit": 0,
+                "enable_lookup": True,
+            },
+        }
+        engine_kwargs = {"kv_transfer_config": json.dumps(transfer) if as_json else transfer}
+
+        self._preprocess(engine_kwargs)
+
+        args = build_cli_args_from_config(engine_kwargs)
+        assert json.loads(args[args.index("--kv_transfer_config") + 1]) == transfer
+
+    def test_zero_lookup_port_in_multiconnector_gets_actor_specific_ipc_path(self):
+        connector = {"kv_connector": "MooncakeStoreConnector", "kv_connector_extra_config": {"lookup_rpc_port": 0}}
+        transfer = {"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": [connector]}}
+        kwargs = {"kv-transfer-config": transfer}
+        self._preprocess(kwargs)
+        updated = kwargs["kv-transfer-config"]["kv_connector_extra_config"]["connectors"][0]
+        assert updated["kv_connector_extra_config"]["lookup_rpc_port"] == 12345
+        assert connector["kv_connector_extra_config"]["lookup_rpc_port"] == 0
+
+    def test_node_preflight_uses_physical_device_ids(self, tmp_path, monkeypatch):
+        pytest.importorskip("vllm.distributed.mooncake_store")
+        from verl.workers.rollout.vllm.vllm_async_server import _validate_mooncake_node
+
+        path = tmp_path / "store.json"
+        monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(path))
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+        cfg = dict(
+            metadata_server="P2PHANDSHAKE",
+            master_server_address="127.0.0.1:50051",
+            mode="standalone-store",
+            global_segment_size=0,
+            local_buffer_size="512MB",
+            device_name_per_gpu=["mlx5_0", "mlx5_1"],
+        )
+        path.write_text(json.dumps(cfg))
+        with pytest.raises(ValueError, match="physical GPU 4"):
+            _validate_mooncake_node()
+        cfg["device_name_per_gpu"] *= 4
+        path.write_text(json.dumps(cfg))
+        _validate_mooncake_node()
+        cfg["global_segment_size"] = "1GB"
+        path.write_text(json.dumps(cfg))
+        with pytest.raises(ValueError, match="standalone-store"):
+            _validate_mooncake_node()
+
+    @pytest.mark.parametrize("store,expected", [(True, "0"), (False, "43")])
+    def test_determinism_preserves_store_hash_seed_across_replicas(self, monkeypatch, store, expected):
+        import os
+
+        from verl.utils.distributed import determinism
+        from verl.workers.rollout.vllm.utils.vllm_utils import enable_rollout_determinism
+
+        monkeypatch.setenv("PYTHONHASHSEED", "0")
+        monkeypatch.setattr(
+            determinism, "enable_full_determinism", lambda seed: os.environ.update(PYTHONHASHSEED=str(seed))
+        )
+        enable_rollout_determinism(43, uses_mooncake_store=store)
+        assert os.environ["PYTHONHASHSEED"] == expected
+
+    @pytest.mark.parametrize("seed", [None, "42"])
+    def test_store_servers_share_hash_seed_without_copying_deployment_settings(self, monkeypatch, seed):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
+
+        monkeypatch.setenv("MC_MTU", "4096")
+        monkeypatch.setenv("MOONCAKE_CONFIG_PATH", "/driver/store.json")
+        monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+        if seed is not None:
+            monkeypatch.setenv("PYTHONHASHSEED", seed)
+        replica = SimpleNamespace(config=SimpleNamespace(engine_kwargs={}))
+        assert "PYTHONHASHSEED" not in vLLMReplica._get_server_env_vars(replica, [])
+        replica.config.engine_kwargs = {"vllm": {"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector"}}}
+        env = vLLMReplica._get_server_env_vars(replica, [])
+        assert env["PYTHONHASHSEED"] == (seed or "0")
+        assert {"MC_MTU", "MOONCAKE_CONFIG_PATH"}.isdisjoint(env)
+
+    def test_ascend_rl_and_mooncake_defaults_apply_together(self, monkeypatch):
+        from packaging.version import Version
+
+        from verl.workers.rollout.vllm import vllm_async_server
+
+        monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", Version("0.27.1"))
+        monkeypatch.setattr(vllm_async_server, "is_torch_npu_available", lambda check_device: True)
+        engine_kwargs = {"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"}}
+
+        self._preprocess(engine_kwargs)
+
+        assert engine_kwargs["additional_config"]["rl_config"]["enabled"] is True
+        assert engine_kwargs["kv_transfer_config"]["kv_connector_extra_config"]["lookup_rpc_port"] == 12345
 
 
 class TestVllmColocateZmqHandle:

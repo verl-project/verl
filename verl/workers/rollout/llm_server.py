@@ -39,6 +39,7 @@ from verl.workers.rollout.replica import (
     RolloutPoolTargets,
     RolloutReplica,
     TokenOutput,
+    aggregate_prefix_cache_metrics,
     collect_rollout_pool_targets,
     get_rollout_replica_class,
 )
@@ -442,6 +443,7 @@ class LLMServerManager:
 
     STANDALONE_POOL = "standalone"
     HYBRID_POOL = "hybrid"
+    ROLLOUT_METRICS_TIMEOUT_S = 3.0
 
     def __init__(
         self,
@@ -632,6 +634,22 @@ class LLMServerManager:
         if rollout_config.disable_log_stats and needs_metrics:
             raise ValueError("Metrics monitoring requires disable_log_stats=False, but it is currently True.")
 
+    def _check_store_ownership(self, rollout_config, num_replicas: int) -> None:
+        """Store reset removes all entries; only one synchronous owner can use it."""
+        if rollout_config.name != "vllm":
+            return
+        from verl.workers.config.rollout import is_mooncake_store_enabled
+
+        if not is_mooncake_store_enabled(getattr(rollout_config, "engine_kwargs", None)):
+            return
+        trainer = getattr(self.config, "trainer", None)
+        mode = getattr(getattr(trainer, "v1", None), "trainer_mode", "sync")
+        shared = (
+            num_replicas > 1 or rollout_config.data_parallel_size > 1 or mode != "sync" or bool(self._reserved_ranks)
+        )
+        if shared and rollout_config.external_kv_cache_invalidation != "salt":
+            raise ValueError("Shared or async Mooncake Store requires external_kv_cache_invalidation='salt'")
+
     def _register_pool(self, name: str, replicas: list[RolloutReplica], rollout_config) -> RolloutPool:
         """Record a launched pool and route requests to its servers.
 
@@ -812,6 +830,7 @@ class LLMServerManager:
                     f"replica world size {replica_world_size}."
                 )
             num_replicas = len(worker_handles) // replica_world_size
+            self._check_store_ownership(rollout_config, num_replicas)
             taken_ranks = self._taken_ranks() & set(range(num_replicas))
             if taken_ranks:
                 raise ValueError(
@@ -901,6 +920,7 @@ class LLMServerManager:
             assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
             replica_world_size = self.replica_world_size(rollout_config)
             num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
+            self._check_store_ownership(rollout_config, num_replicas)
             if start_rank is None:
                 first_rank = max([self._next_replica_rank, *(ranks.stop for ranks in self._reserved_ranks.values())])
             else:
@@ -1029,6 +1049,35 @@ class LLMServerManager:
         reaches the replicas the pool holds at that moment.
         """
         return collect_rollout_pool_targets(self._pool(name).replicas)
+
+    async def collect_prefix_cache_metrics(self) -> dict[str, float]:
+        """Reduce raw counters once across all pools, including replicas taken out of routing after sampling.
+
+        Snapshot membership before the first await. Neither routing nor weight updates should wait for
+        a metrics RPC under the pool lock. Coverage counts replicas supplying data (idle ones may return None).
+        """
+        calls = [
+            replica.collect_prefix_cache_metrics()
+            for pool in self._pools.values()
+            if pool.rollout_config.name == "vllm"
+            for replica in pool.replicas
+        ]
+        if not calls:
+            return {}
+
+        results = await asyncio.gather(
+            *(asyncio.wait_for(call, timeout=self.ROLLOUT_METRICS_TIMEOUT_S) for call in calls),
+            return_exceptions=True,
+        )
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if failures:
+            logger.warning(
+                "Failed to collect prefix cache stats from %d/%d replicas: %r", len(failures), len(calls), failures[0]
+            )
+        snapshots = [result for result in results if isinstance(result, dict) and result]
+        metrics = aggregate_prefix_cache_metrics(snapshots)
+        metrics["rollout/telemetry/prefix_cache_replica_coverage"] = len(snapshots) / len(calls)
+        return metrics
 
     # ── load-balancing plane: the embedded balancer's surface, exposed as
     # this actor's RPC methods ─────────────────────────────────────────────

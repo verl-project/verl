@@ -513,6 +513,9 @@ class PPOTrainer(ABC):
                 self._shutdown_dump_executor()
                 return
 
+        # Drain warmup and optional validation counters before load_checkpoint starts async dispatch.
+        self._collect_prefix_cache_metrics()
+
         current_epoch = self.global_steps // self.steps_per_epoch if self.steps_per_epoch is not None else None
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
 
@@ -584,6 +587,9 @@ class PPOTrainer(ABC):
                 finally:
                     self._stop_profiling()
 
+            # Sample after weight publication, without waiting for a background commit or pausing generation.
+            metrics.update(self._collect_prefix_cache_metrics())
+
             # 4. validate
             if self.config.trainer.test_freq > 0 and (
                 is_last_step or self.global_steps % self.config.trainer.test_freq == 0
@@ -594,6 +600,9 @@ class PPOTrainer(ABC):
                     self.on_validate_end()
                     if is_last_step:
                         last_val_metrics = val_metrics
+                    else:
+                        # Do not charge the validation window to the next training step.
+                        self._collect_prefix_cache_metrics()
                 metrics.update(val_metrics)
 
             # 5. record metrics
@@ -763,6 +772,28 @@ class PPOTrainer(ABC):
         metrics = getattr(self, "_pending_sync_metrics", None) or {}
         self._pending_sync_metrics = {}
         return metrics
+
+    def _collect_prefix_cache_metrics(self) -> dict[str, float]:
+        """Read one window since the last counter reset across all pools.
+
+        In async modes, requests can span a snapshot or finish during validation. These are
+        server-time windows, not exact batch or weight-version attribution; draining validation
+        also discards any training traffic that overlapped it.
+        """
+        manager = getattr(self, "llm_server_manager", None)
+        if manager is None or self.config.actor_rollout_ref.rollout.name != "vllm":
+            return {}
+        try:
+            ref = manager.collect_prefix_cache_metrics.remote()
+            try:
+                return ray.get(ref, timeout=LLMServerManager.ROLLOUT_METRICS_TIMEOUT_S + 1.0)
+            except ray.exceptions.GetTimeoutError:
+                # A queued reset must not run late in the next window.
+                ray.cancel(ref)
+                raise
+        except Exception as exc:
+            logger.warning("Failed to collect prefix cache metrics: %s", exc)
+            return {}
 
     def on_sample_begin(self):
         """Called at the beginning of sampling batch from replay buffer."""
@@ -1174,7 +1205,7 @@ class PPOTrainer(ABC):
                     self.checkpoint_manager.sleep_replicas()
                 batch = self._compute_reward_colocate(batch)
                 if self.checkpoint_manager is not None:
-                    self.checkpoint_manager.update_weights()
+                    self.checkpoint_manager.update_weights(global_steps=self.global_steps)
 
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.

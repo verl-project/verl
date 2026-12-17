@@ -15,7 +15,7 @@ import json
 import math
 import os
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -192,19 +192,51 @@ class RolloutQuantizationConfig(BaseConfig):
 _SALTED_VLLM_KV_CONNECTORS = ("MooncakeStoreConnector", "OffloadingConnector", "LMCacheMPConnector", "HF3FSKVConnector")
 
 
-def _check_salted_kv_connectors(engine_kwargs) -> None:
-    vllm_kwargs = (engine_kwargs or {}).get("vllm", {}) or {}
-    # Keys reach vLLM as CLI flags spelled as written, so both spellings set the connector.
-    transfer = vllm_kwargs.get("kv_transfer_config") or vllm_kwargs.get("kv-transfer-config")
+def _config_value(config: Any, key: str) -> Any:
+    return config.get(key) if isinstance(config, Mapping) else getattr(config, key, None)
+
+
+def iter_vllm_kv_connectors(config: Any) -> Iterator[Any]:
+    """Yield leaf connectors from Hydra kwargs, CLI JSON or a parsed VllmConfig."""
+    vllm = _config_value(config, "vllm") or config
+    transfer = _config_value(vllm, "kv_transfer_config") or _config_value(vllm, "kv-transfer-config")
     if isinstance(transfer, str):
         transfer = json.loads(transfer)
     pending = [transfer] if transfer else []
     while pending:
         connector = pending.pop()
+        if _config_value(connector, "kv_connector") == "MultiConnector":
+            extra = _config_value(connector, "kv_connector_extra_config")
+            pending.extend(_config_value(extra, "connectors") or [])
+        else:
+            yield connector
+
+
+def is_mooncake_store_enabled(config: Any) -> bool:
+    try:
+        return any(
+            _config_value(c, "kv_connector") == "MooncakeStoreConnector" for c in iter_vllm_kv_connectors(config)
+        )
+    except json.JSONDecodeError:
+        # Connector detection must not mask the CLI/config validation error.
+        return False
+
+
+def _validate_vllm_kv_connectors(config: "RolloutConfig") -> None:
+    salted = config.external_kv_cache_invalidation == "salt"
+    for connector in iter_vllm_kv_connectors(config.engine_kwargs):
         name = connector.get("kv_connector")
-        if name == "MultiConnector":
-            pending.extend((connector.get("kv_connector_extra_config") or {}).get("connectors", []))
-        elif name not in _SALTED_VLLM_KV_CONNECTORS:
+        if name == "MooncakeStoreConnector":
+            if config.name != "vllm":
+                raise ValueError("MooncakeStoreConnector requires rollout.name=vllm")
+            if config.disaggregation.enabled:
+                raise ValueError("PD disaggregation would overwrite the MooncakeStoreConnector configuration")
+            extra = connector.get("kv_connector_extra_config") or {}
+            if extra.get("custom_mem_pool") and (config.enable_sleep_mode or config.free_cache_engine):
+                raise ValueError("Mooncake custom_mem_pool is incompatible with sleep mode or free_cache_engine")
+            if not salted and config.nnodes > 1:
+                raise ValueError("Multi-node Mooncake Store requires external_kv_cache_invalidation='salt'")
+        if config.name == "vllm" and salted and name not in _SALTED_VLLM_KV_CONNECTORS:
             raise ValueError(
                 f"external_kv_cache_invalidation='salt' keeps the KV connector's store across weight updates, "
                 f"so it requires a connector keyed by vLLM block hashes {_SALTED_VLLM_KV_CONNECTORS}; got {name!r}"
@@ -485,12 +517,11 @@ class RolloutConfig(BaseConfig):
                 f"rollout.disaggregation.enabled=True requires rollout.name in ('sglang', 'vllm'); got {self.name!r}."
             )
 
-        if self.external_kv_cache_invalidation == "salt":
-            # PD dispatch runs before the server's pause gate and salts prefill and decode apart.
-            if self.disaggregation.enabled:
-                raise ValueError("external_kv_cache_invalidation='salt' does not support PD disaggregation yet")
-            if self.name == "vllm":
-                _check_salted_kv_connectors(self.engine_kwargs)
+        # PD dispatch runs before the server's pause gate and salts prefill and decode apart.
+        if self.external_kv_cache_invalidation == "salt" and self.disaggregation.enabled:
+            raise ValueError("external_kv_cache_invalidation='salt' does not support PD disaggregation yet")
+        if self.name == "vllm" or self.engine_kwargs.get("vllm"):
+            _validate_vllm_kv_connectors(self)
 
         if self.topk_log_probs < 0:
             raise ValueError("rollout.topk_log_probs must be non-negative.")

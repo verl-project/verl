@@ -13,6 +13,7 @@
 # limitations under the License.
 import argparse
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -60,6 +61,7 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.config.rollout import is_mooncake_store_enabled, iter_vllm_kv_connectors
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -81,6 +83,7 @@ from verl.workers.rollout.vllm.utils.vllm_utils import (
     SuppressSignalInThread,
     build_cli_args_from_config,
     build_mtp_speculative_config,
+    enable_rollout_determinism,
     extract_prompt_logprobs,
     get_vision_placeholder_token_ids,
     get_vllm_max_lora_rank,
@@ -109,6 +112,25 @@ if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+
+def _validate_mooncake_node() -> None:
+    """Check the node-local JSON before allocating the engine. The driver may not have this file."""
+    from vllm.distributed.mooncake_store import MooncakeStoreConfig
+
+    store = MooncakeStoreConfig.load_from_config()
+    # vLLM checks mode/size pairing, positive local buffers, and mutually exclusive device settings.
+    if store.global_segment_size < 0:
+        raise ValueError("Mooncake global_segment_size must not be negative")
+    if not store.master_server_address or not store.metadata_server:
+        raise ValueError("Mooncake Store requires master_server_address and metadata_server")
+    if store.device_name_per_gpu is not None:
+        for device in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(","):
+            # vLLM resolves UUIDs in the worker. Numeric device IDs here are physical, not TP ranks.
+            if device.strip().isdigit() and int(device) >= len(store.device_name_per_gpu):
+                raise ValueError(f"device_name_per_gpu has no entry for physical GPU {device}")
+    if store.enable_offload:
+        logger.warning("Verify --enable_offload=true on the Mooncake master and any standalone storage clients")
 
 
 def _build_mooncake_decode_kv_params(
@@ -196,6 +218,10 @@ class vLLMHttpServer:
         self._pd_peer_idx: int = 0
         self._placement_group = placement_group
 
+        runtime_context = ray.get_runtime_context()
+        ray_job_id = runtime_context.get_job_id()
+        actor_name = runtime_context.get_actor_name()
+
         if placement_group is None:
             os.environ[get_visible_devices_keyword()] = cuda_visible_devices
         os.environ["VERL_REPLICA_RANK"] = str(replica_rank)
@@ -205,17 +231,22 @@ class vLLMHttpServer:
         # the same /tmp/rl-colocate-zmq-replica-0-rank-0.sock and one fails
         # with EADDRINUSE; a stale socket from a crashed run trips the same
         # error on restart.
-        os.environ["VERL_RAY_JOB_ID"] = ray.get_runtime_context().get_job_id()
-
+        os.environ["VERL_RAY_JOB_ID"] = ray_job_id
         self.config = self._init_config(config)
         self.model_config = self._init_model_config(model_config)
         self._validate_configs()
+        self._uses_mooncake_store = is_mooncake_store_enabled(self.config.engine_kwargs)
+
+        lookup_rpc_identity = f"{ray_job_id}:{actor_name}"
+        self._mooncake_lookup_rpc_port = (zlib.crc32(lookup_rpc_identity.encode()) & 0x7FFFFFFF) or 1
+
+        self._step_prefix_prompt_tokens: int = 0
+        self._step_prefix_cached_tokens: int = 0
+        self._prev_prom_prefix_counters: dict[str, float] = {}
 
         if self.config.full_determinism:
-            from verl.utils.distributed.determinism import enable_full_determinism
-
             rollout_seed = replica_rank + self.config.seed
-            enable_full_determinism(seed=rollout_seed)
+            enable_rollout_determinism(rollout_seed, uses_mooncake_store=self._uses_mooncake_store)
             os.environ["VERL_FULL_DETERMINISM"] = "1"
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
@@ -392,6 +423,8 @@ class vLLMHttpServer:
             engine_kwargs["limit_mm_per_prompt"] = {"image": self.config.get("limit_images")}
 
         self._preprocess_engine_kwargs(engine_kwargs)
+        if self._uses_mooncake_store:
+            _validate_mooncake_node()
 
         # Override default generation config from hugging face model config,
         # user can still override them by passing kwargs in each request.
@@ -860,7 +893,13 @@ class vLLMHttpServer:
 
         # Prefix-cache hit count for this request; consumers surface it as
         # OpenAI usage.prompt_tokens_details.cached_tokens.
-        extra_fields["num_cached_tokens"] = getattr(final_res, "num_cached_tokens", None)
+        num_cached_tokens = getattr(final_res, "num_cached_tokens", None)
+        extra_fields["num_cached_tokens"] = num_cached_tokens
+        if num_cached_tokens is not None:
+            # vLLM may expand multimodal placeholders after dedup_image_tokens().
+            engine_prompt = getattr(final_res, "prompt_token_ids", None)
+            self._step_prefix_prompt_tokens += len(engine_prompt if engine_prompt is not None else prompt_ids)
+            self._step_prefix_cached_tokens += max(0, int(num_cached_tokens))
         extract_prompt_logprobs(
             output=final_res,
             num_prompt_logprobs=sampling_params.prompt_logprobs,
@@ -1141,6 +1180,62 @@ class vLLMHttpServer:
             return
         await self.engine.wake_up(tags=["kv_cache"])
         await self._reset_prefix_cache()
+
+    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
+        """Collect per-step prefix cache hit/query counts from vLLM.
+
+        Prefers vLLM's ``PrometheusStatLogger`` counters (which cover both ``generate()``
+        and OpenAI HTTP endpoints and separate local GPU vs external KV-connector hits)
+        and falls back to request-level ``num_cached_tokens`` counters when
+        ``disable_log_stats=True``.
+        """
+        if self.node_rank != 0 or not hasattr(self, "engine"):
+            return None
+
+        prompt_tokens = self._step_prefix_prompt_tokens
+        cached_tokens = self._step_prefix_cached_tokens
+        if reset_step_counters:
+            self._step_prefix_prompt_tokens = self._step_prefix_cached_tokens = 0
+
+        try:
+            prom_logger = self._prometheus_logger
+        except (RuntimeError, AttributeError):
+            prom_logger = None
+
+        deltas: dict[str, float] = {}
+        if prom_logger is not None:
+            counter_specs = (
+                ("local_queries", "counter_prefix_cache_queries", "vllm:prefix_cache_queries"),
+                ("local_hits", "counter_prefix_cache_hits", "vllm:prefix_cache_hits"),
+                ("external_queries", "counter_connector_prefix_cache_queries", "vllm:external_prefix_cache_queries"),
+                ("external_hits", "counter_connector_prefix_cache_hits", "vllm:external_prefix_cache_hits"),
+                ("prompt_tokens", "counter_prompt_tokens", "vllm:prompt_tokens"),
+                ("cached_tokens", "counter_prompt_tokens_cached", "vllm:prompt_tokens_cached"),
+                ("external_tokens", "counter_prompt_tokens_by_source", "vllm:prompt_tokens_by_source"),
+            )
+            for key, attr_name, sample_name in counter_specs:
+                metric_map = getattr(prom_logger, attr_name, None)
+                if key == "external_tokens" and metric_map:
+                    metric_map = metric_map.get("external_kv_transfer")
+                if not metric_map:
+                    continue
+                values = self._prometheus_values(metric_map, f"{sample_name}_total") or self._prometheus_values(
+                    metric_map, sample_name
+                )
+                if values:
+                    total = sum(values)
+                    prev = self._prev_prom_prefix_counters.get(key, 0.0)
+                    deltas[key] = total - prev if total >= prev else total
+                    if reset_step_counters:
+                        self._prev_prom_prefix_counters[key] = total
+
+        # Never divide a Prometheus numerator by a request-level denominator.
+        if "prompt_tokens" not in deltas or "cached_tokens" not in deltas:
+            for key in ("prompt_tokens", "cached_tokens", "external_tokens"):
+                deltas.pop(key, None)
+            if prompt_tokens > 0:
+                deltas.update(prompt_tokens=prompt_tokens, cached_tokens=cached_tokens)
+        return {"replica_rank": self.replica_rank, **deltas} if deltas else None
 
     async def snapshot(self) -> dict[str, Any]:
         """Return live KV-cache and scheduler queue observations.
@@ -1571,6 +1666,13 @@ class vLLMHttpServer:
                 "rollout.engine_kwargs.vllm may not set args that verl derives from its config: "
                 + "; ".join(f"{key} (set {_VERL_MANAGED_VLLM_ARGS[key.replace('-', '_')]})" for key in managed)
             )
+        if _VLLM_VERSION >= version.parse("0.35.0"):
+            # Existing hybrid-model recipes explicitly selected align before
+            # vLLM removed this option. Do not silently reinterpret other modes.
+            for key in ("mamba_cache_mode", "mamba-cache-mode"):
+                if engine_kwargs.get(key) == "align":
+                    logger.warning("Ignoring obsolete %s=align on vLLM >= 0.35.0; remove it from the recipe.", key)
+                    del engine_kwargs[key]
         if _VLLM_VERSION >= version.parse("0.27.1") and is_torch_npu_available(check_device=False):
             # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.
             additional_config = dict(engine_kwargs.get("additional_config") or {})
@@ -1578,6 +1680,31 @@ class vLLMHttpServer:
             rl_config.setdefault("enabled", True)
             additional_config["rl_config"] = rl_config
             engine_kwargs["additional_config"] = additional_config
+
+        transfer_key = next(
+            (key for key in engine_kwargs if key.replace("-", "_") == "kv_transfer_config"),
+            None,
+        )
+        if transfer_key is not None and is_mooncake_store_enabled(engine_kwargs):
+            transfer_config = engine_kwargs[transfer_key]
+            if isinstance(transfer_config, str):
+                transfer_config = json.loads(transfer_config)
+            else:
+                from omegaconf import OmegaConf
+
+                if OmegaConf.is_config(transfer_config):
+                    transfer_config = OmegaConf.to_container(transfer_config, resolve=True)
+                else:
+                    transfer_config = copy.deepcopy(transfer_config)
+            engine_kwargs[transfer_key] = transfer_config
+            for connector in iter_vllm_kv_connectors(engine_kwargs):
+                if connector.get("kv_connector") != "MooncakeStoreConnector":
+                    continue
+                extra = dict(connector.get("kv_connector_extra_config") or {})
+                # vLLM 0.35 uses this number in an IPC filename; 0 does not auto-bind.
+                if extra.get("lookup_rpc_port", 0) == 0:
+                    extra["lookup_rpc_port"] = self._mooncake_lookup_rpc_port
+                connector["kv_connector_extra_config"] = extra
 
         if _VLLM_VERSION < version.parse("0.22.0"):
             # Work around multimodal processor cache desync across pause/resume.
@@ -1762,10 +1889,14 @@ class vLLMReplica(RolloutReplica):
         Platforms whose engine needs per-replica settings (e.g. the device topology of the replica's hosts) can
         override this instead of ``launch_servers``.
         """
-        return {
+        env_vars = {
             **{var: "1" for var in get_platform().ray_noset_envvars()},
             **get_platform().rollout_env_vars(),
         }
+        # Keep KV hashes consistent across nodes even when using the connector without the example.
+        if is_mooncake_store_enabled(self.config.engine_kwargs):
+            env_vars["PYTHONHASHSEED"] = os.environ.get("PYTHONHASHSEED") or "0"
+        return env_vars
 
     async def launch_servers(self):
         """Launch http server in each node."""
@@ -1919,6 +2050,12 @@ class vLLMReplica(RolloutReplica):
         # DP wave while only some ranks are still in the resume collective.
         await self.servers[0].resume_engine_generation.remote()
         await asyncio.gather(*[server.open_submission_gate.remote() for server in self.servers])
+
+    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
+        """Collect per-step prefix cache hit/query counts from the node-0 server of this replica."""
+        if not self.servers:
+            return None
+        return await self.servers[0].collect_prefix_cache_metrics.remote(reset_step_counters=reset_step_counters)
 
     async def abort_request(self, request_id: str) -> dict[str, Any]:
         """Abort a specific request. Tries all servers since we don't know which one has it.

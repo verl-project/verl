@@ -1,0 +1,41 @@
+# @package _global_
+# From the repository root, insert this immediately after verl.trainer.main_ppo, before any overrides:
+#   --config-dir "$PWD/examples" +kv_offload=mooncake_store
+# Provision the Store first; see docs/perf/rollout_kv_offload.md.
+
+actor_rollout_ref:
+  rollout:
+    name: vllm
+    enable_prefix_caching: true
+    # Enable vLLM stats for separate local and external prefix cache hit rates.
+    disable_log_stats: false
+    # Isolate policy versions without clearing other replicas' entries on sleep.
+    external_kv_cache_invalidation: salt
+    engine_kwargs:
+      vllm:
+        kv_transfer_config:
+          kv_connector: MooncakeStoreConnector
+          kv_role: kv_both
+          kv_load_failure_policy: recompute
+          # Example settings for multi-turn rollouts. Omit optional keys to use vLLM defaults.
+          kv_connector_extra_config:
+            save_decode_cache: true
+            load_async: true
+            lookup_async: true
+            lookup_prefetch_limit: 64
+            lookup_prefetch_ttl_s: 30.0
+            lookup_timeout_s: 5.0
+
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      env_vars:
+        # Use the same hash seed and absolute path on every rollout node.
+        PYTHONHASHSEED: "0"
+        MOONCAKE_CONFIG_PATH: "/etc/mooncake/store.json"
+        # Prefer an RDMA device local to the destination memory.
+        MC_ENABLE_DEST_DEVICE_AFFINITY: "1"
+        # IPv6 only. For IPv4, unset before starting Ray; even "0" enables IPv6 in SDK 0.3.14.
+        # MC_USE_IPV6: "1"
+        # Only for workers registering memory with multiple RDMA devices per process.
+        # MC_ENABLE_PARALLEL_REG_MR: "1"

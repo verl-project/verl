@@ -419,6 +419,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
             "_register_pool_metrics",
             "_launch_all",
             "_check_pool_absent",
+            "_check_store_ownership",
             "_taken_ranks",
             "_commit_pool",
         ],
@@ -485,6 +486,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
         ),
         _register_pool_metrics=lambda pool: methods._register_pool_metrics(manager, pool),
         _check_metrics_config=lambda rollout_config: None,
+        _check_store_ownership=lambda cfg, count: methods._check_store_ownership(manager, cfg, count),
         _check_pool_absent=lambda name: methods._check_pool_absent(manager, name),
         _taken_ranks=lambda: methods._taken_ranks(manager),
         _commit_pool=lambda name, replicas, rollout_config: methods._commit_pool(

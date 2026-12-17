@@ -181,6 +181,16 @@ def _ascend_compressed_tensors_reload(models: Iterable[torch.nn.Module], vllm_co
         yield
 
 
+def enable_rollout_determinism(seed: int, *, uses_mooncake_store: bool) -> None:
+    """Sampling seeds differ per replica, but shared KV block hashes must not."""
+    from verl.utils.distributed.determinism import enable_full_determinism
+
+    shared_seed = os.environ.get("PYTHONHASHSEED") or "0"
+    enable_full_determinism(seed=seed)
+    if uses_mooncake_store:
+        os.environ["PYTHONHASHSEED"] = shared_seed
+
+
 class vLLMColocateWorkerExtension:
     """
     The class for vLLM's worker to inherit from, in the colocate setting.
@@ -202,10 +212,9 @@ class vLLMColocateWorkerExtension:
 
     def __new__(cls, **kwargs):
         set_death_signal()
+        vllm_config = kwargs.get("vllm_config")
 
         if os.environ.get("VERL_FULL_DETERMINISM", "0") == "1":
-            from verl.utils.distributed.determinism import enable_full_determinism
-
             # VERL_SEED is set by vLLMHttpServer.__init__ only when the
             # rollout config has full_determinism=true.  Worker sub-processes
             # inherit their parent's env, so rollout workers will see it but
@@ -214,11 +223,12 @@ class vLLMColocateWorkerExtension:
             # patch, only rollout does.
             verl_seed = os.environ.get("VERL_SEED")
             if verl_seed is not None:
-                enable_full_determinism(seed=int(verl_seed))
+                from verl.workers.config.rollout import is_mooncake_store_enabled
+
+                enable_rollout_determinism(int(verl_seed), uses_mooncake_store=is_mooncake_store_enabled(vllm_config))
 
         # 1. patch for Lora
         VLLMHijack.hijack()
-        vllm_config = kwargs.get("vllm_config")
 
         # 2. patch the refit of quantized weights, whether the quantization_config comes
         # from the checkpoint (e.g. DeepSeek-V4) or from rollout.quantization via hf_overrides.
