@@ -330,6 +330,43 @@ def expand_fused_moe_entry(
     return [ParamEntry(src_name, shape, dtype, src_name, 0)]
 
 
+def split_indexed_runs_for_expanded(
+    expanded: list[ParamEntry],
+    slot_runs: list[tuple[int, int, int]],
+) -> list[tuple[ParamEntry, list[tuple[int, int, int]]]]:
+    """Clip a 3-D fused-MoE slot's :func:`index_runs` into its expanded per-expert sub-entries.
+
+    ``expanded`` is the sorted, contiguous partition returned by :func:`expand_fused_moe_entry`
+    with ``len(expanded) > 1``. Only sub-entries receiving at least one element from ``slot_runs``
+    are returned, each rebased to ``src_elem_offset=0`` with sub-entry-local
+    ``(hf_elem, value_elem, n)`` runs.
+    """
+    if not slot_runs:
+        return []
+    starts = [e.src_elem_offset for e in expanded]
+    out: dict[int, list[tuple[int, int, int]]] = {}
+    for hf, val, n in slot_runs:
+        run_end = hf + n
+        idx = bisect.bisect_right(starts, hf) - 1
+        if idx < 0:
+            idx = 0
+        while idx < len(expanded):
+            sub = expanded[idx]
+            sub_start = sub.src_elem_offset
+            if sub_start >= run_end:
+                break
+            sub_end = sub_start + sub.numel
+            lo = max(hf, sub_start)
+            hi = min(run_end, sub_end)
+            if lo < hi:
+                out.setdefault(idx, []).append((lo - sub_start, val + (lo - hf), hi - lo))
+            idx += 1
+    return [
+        (ParamEntry(expanded[i].name, expanded[i].shape, expanded[i].dtype, expanded[i].src_name, 0), runs)
+        for i, runs in sorted(out.items())
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Trainer-side contribution range and write planning
 # ---------------------------------------------------------------------------

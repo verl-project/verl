@@ -40,6 +40,7 @@ from verl.checkpoint_engine.sharded_nixl_layout import (
     plan_rank_local_writes,
     plan_writes,
     slices_digest,
+    split_indexed_runs_for_expanded,
 )
 from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
 from verl.workers.engine.spec import BlockPlacement, ShardSpec
@@ -1199,3 +1200,121 @@ def test_named_mode_grows_staging_buffer_for_padded_multirun_writes():
     finally:
         t_eng.agent.close()
         g_eng.agent.close()
+
+
+@pytest.mark.parametrize("rank_local", [False, True])
+def test_empty_etp_rank_sends_completed_buckets_before_next_collective(rank_local):
+    """An empty ETP rank must not run ahead while the owner waits for ACK(0)."""
+    import asyncio
+    from types import SimpleNamespace
+
+    mod = _load_sharded_nixl_engine_mod()
+    ce = _cpu_engine("empty")
+    ce.rank, ce.role, ce.num_trainers = 1, "trainer", 2
+    peer = mod._Peer(None, "gen", 0, owns=lambda _: True)
+    if rank_local:
+        peer.layout = RolloutLayout(tp_size=1, slices={})
+        peer.shapes_key = "local"
+    ce.peer_order, ce.peers = ["gen"], {"gen": peer}
+    sent = []
+
+    async def hello(*args):
+        return {"sync": 0, "layout_digest": None}
+
+    async def ack(peer, kind, sync, bucket, timeout):
+        assert bucket in sent
+
+    ce._read, ce._wait_notif = hello, ack
+    ce.agent.send_message = lambda *args: None
+    ce.agent.send_notif = lambda peer, msg: sent.append(mod._SNX_HDR.unpack_from(msg, 3)[1])
+
+    def export(with_indices):
+        for i in range(2):
+            if i and not with_indices:
+                # The next call may block in NCCL. The fourth bucket is still open.
+                assert sent == [0, 1, 2]
+            name = f"model.layers.0.mlp.experts.{i}.down_proj.weight"
+            idx = torch.empty(0, dtype=torch.int32) if with_indices else None
+            yield name, [(name, (32, 64))], "bfloat16", torch.tensor([0]), idx, torch.empty(0, dtype=BF16), None
+
+    engine = SimpleNamespace(get_per_tensor_param_hf_shard=lambda with_indices: (export(with_indices), None))
+    try:
+        asyncio.run(ce.send_weights(engine))
+        assert sent == list(range(8))
+    finally:
+        ce.agent.close()
+
+
+def test_split_indexed_runs_for_expanded():
+    # ETP rank 1 owns the second half of both projections for expert 2.
+    prefix = "model.layers.0.mlp.experts."
+    parts = expand_fused_moe_entry(prefix + "gate_up_proj", (4, 12, 4), BF16)
+    split = split_indexed_runs_for_expanded(parts, [(108, 0, 12), (132, 12, 12)])
+    assert [(e.name, e.src_elem_offset, runs) for e, runs in split] == [
+        (prefix + "2.gate_proj.weight", 0, [(12, 0, 12)]),
+        (prefix + "2.up_proj.weight", 0, [(12, 12, 12)]),
+    ]
+
+
+def test_hf_grouped_moe_layout(monkeypatch):
+    """EP=2 x ETP=2: both local expert rows share the same stacked HF keys."""
+    from types import SimpleNamespace
+
+    cls = _load_sharded_nixl_engine_mod().ShardedNixlCheckpointEngine
+    prefix = "model.language_model.layers.0.mlp.experts."
+    gate_up = torch.arange(192, dtype=BF16).view(4, 12, 4)
+    down = -torch.arange(96, dtype=BF16).view(4, 4, 6)
+    gate_idx = torch.arange(gate_up.numel(), dtype=torch.int32).view(4, 2, 2, -1)  # expert, gate/up, ETP, offset
+    down_idx = torch.arange(down.numel(), dtype=torch.int32).view(4, -1)
+
+    def record(src, key, weight, idx):
+        idx = idx.flatten()
+        slots = [(prefix + key, tuple(weight.shape))]
+        return src, slots, "bfloat16", torch.tensor([idx.numel()]), idx, weight.flatten()[idx], None
+
+    records, metadata = [], []
+    for rank in range(4):
+        ep, etp = divmod(rank, 2)
+        rows, active = [], []
+        for local in range(2):
+            e = ep * 2 + local
+            owner = etp == local  # down_proj alternates between ETP owners
+            rows.append(record(f"fc1.weight{e}", "gate_up_proj", gate_up, gate_idx[e, :, etp]))
+            rows.append(record(f"fc2.weight{e}", "down_proj", down, down_idx[e] if owner else down_idx[e, :0]))
+            active.append([(f"{prefix}{e}.{p}_proj.weight", (6, 4), "bfloat16") for p in ("gate", "up")])
+            active.append([(f"{prefix}{e}.down_proj.weight", (4, 6), "bfloat16")] if owner else [])
+        records.append(rows)
+        metadata.append(active)
+
+    def gather(out, local):
+        assert local == metadata[len(layouts)]
+        out[:] = metadata
+
+    layouts, writes = [], []
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    for rows in records:
+        ce = cls(bucket_size=512, device="cpu", rollout_dtype=BF16)
+        engine = SimpleNamespace(get_per_tensor_param_hf_shard=lambda with_indices, rows=rows: (iter(rows), None))
+        layouts.append(ce._build_hf_layout(engine))
+        for src, _, _, _, _, values, _ in rows:
+            raw = values.view(torch.uint8).numpy().tobytes()
+            for s in ce._plan_cache[src][1]:
+                writes.append((s, raw[s.src_offset : s.src_offset + s.length]))
+
+    assert len({lay.digest for lay in layouts}) == 1
+    layout = layouts[0]
+    assert len(layout.entry_by_name) == 12
+    for ep, experts in enumerate(([0, 1], [2, 3])):
+        owns = owned_name_filter(RolloutLayout(ep_size=2, ep_rank=ep, local_experts={0: experts}))
+        recv = [bytearray(layout.bucket_size) for _ in range(layout.num_buckets)]
+        for s, data in writes:
+            if owns(s.name):
+                recv[s.bucket_id][s.dst_offset : s.dst_offset + s.length] = data
+        for e in range(4):
+            for proj, ref in zip(("gate", "up", "down"), (*gate_up[e].chunk(2), down[e]), strict=True):
+                name = f"{prefix}{e}.{proj}_proj.weight"
+                assert owns(name) == (e in experts)
+                if owns(name):
+                    assert torch.equal(_reassemble(layout, recv, name), ref)
