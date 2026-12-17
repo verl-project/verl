@@ -26,8 +26,10 @@ from transformers import (
     Qwen2VLProcessor,
     Qwen2VLVideoProcessor,
     Qwen3VLProcessor,
+    Qwen3VLVideoProcessor,
 )
 
+from verl.experimental.agent_loop import agent_loop
 from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
 
 
@@ -59,7 +61,9 @@ def _make_processor(processor_cls, *, special_vision_tokens=True):
     return processor_cls(
         image_processor=Qwen2VLImageProcessor(size={"shortest_edge": 56 * 56, "longest_edge": 112 * 112}),
         tokenizer=tokenizer,
-        video_processor=Qwen2VLVideoProcessor(),
+        video_processor=Qwen3VLVideoProcessor(cap_pixels_per_frame=True)
+        if processor_cls is Qwen3VLProcessor
+        else Qwen2VLVideoProcessor(),
     )
 
 
@@ -104,6 +108,72 @@ def test_recompute_video_inputs_preserves_special_placeholders(processor_cls):
     torch.testing.assert_close(actual["pixel_values_videos"], original["pixel_values_videos"])
     torch.testing.assert_close(actual["video_grid_thw"], original["video_grid_thw"])
     torch.testing.assert_close(input_ids, original["input_ids"])
+
+
+@pytest.mark.parametrize("frame_counts", [(2,), (3,), (4,), (4, 6), (6, 2)])
+@pytest.mark.parametrize("with_metadata", [False, True])
+@pytest.mark.parametrize("with_images", [False, True])
+def test_recompute_qwen3_video_inputs_per_media(monkeypatch, frame_counts, with_metadata, with_images):
+    processor = _make_processor(Qwen3VLProcessor)
+    videos = [np.full((frames, 56, 56, 3), 40 * idx, dtype=np.uint8) for idx, frames in enumerate(frame_counts)]
+    if with_metadata:
+        videos = [
+            (
+                video,
+                {
+                    "total_num_frames": 20 + 2 * frames,
+                    "fps": 12.0,
+                    "frames_indices": [10 + 2 * idx for idx in range(frames)],
+                },
+            )
+            for video, frames in zip(videos, frame_counts, strict=True)
+        ]
+    images = [Image.new("RGB", (56, 56), color=color) for color in ["red", "blue"]] if with_images else None
+    image_block = "<|vision_start|><|image_pad|><|vision_end|>" if with_images else ""
+    video_block = "<|vision_start|><|video_pad|><|vision_end|>"
+    text = (
+        "<|im_start|>user describe "
+        + image_block
+        + video_block * len(videos)
+        + image_block
+        + "<|im_end|><|im_start|>assistant describe<|im_end|>"
+    )
+    kwargs = {
+        "do_sample_frames": False,
+        "size": {"shortest_edge": 56 * 56, "longest_edge": 56 * 56},
+        "return_mm_token_type_ids": True,
+    }
+    original = agent_loop.build_multimodal_processor_inputs(
+        processor, text=[text], images=images, videos=videos, mm_processor_kwargs=kwargs
+    )
+    input_ids = original["input_ids"].clone()
+    assert original["video_grid_thw"][:, 0].tolist() == [(frames + 1) // 2 for frames in frame_counts]
+
+    # Observe the processor input while still running its real preprocessing and validation.
+    processor_texts = []
+    build_inputs = agent_loop.build_multimodal_processor_inputs
+
+    def capture_inputs(processor, **kwargs):
+        processor_texts.extend(kwargs["text"])
+        return build_inputs(processor, **kwargs)
+
+    monkeypatch.setattr(agent_loop, "build_multimodal_processor_inputs", capture_inputs)
+    worker = SimpleNamespace(processor=processor, tokenizer=processor.tokenizer)
+    output = SimpleNamespace(multi_modal_data={"videos": videos, "images": images}, mm_processor_kwargs=kwargs)
+    actual = AgentLoopWorker._compute_multi_modal_inputs(worker, output, input_ids)
+
+    assert len(processor_texts) == 1
+    assert processor_texts[0].count(processor.video_token) == len(videos)
+    assert processor_texts[0].count(processor.image_token) == len(images or [])
+    torch.testing.assert_close(actual["pixel_values_videos"], original["pixel_values_videos"])
+    torch.testing.assert_close(actual["video_grid_thw"], original["video_grid_thw"])
+    torch.testing.assert_close(actual["mm_token_type_ids"], original["mm_token_type_ids"])
+    if with_images:
+        torch.testing.assert_close(actual["pixel_values"], original["pixel_values"])
+        torch.testing.assert_close(actual["image_grid_thw"], original["image_grid_thw"])
+    torch.testing.assert_close(input_ids, original["input_ids"])
+    assert "input_ids" not in actual
+    assert "attention_mask" not in actual
 
 
 def test_recompute_text_only_inputs_with_processor(processor):

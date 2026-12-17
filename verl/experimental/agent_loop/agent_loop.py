@@ -1011,6 +1011,12 @@ class AgentLoopWorker:
             collapsed_ids.append(token_id)
             prev_id = token_id
         current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)
+        qwen3_video = bool(videos) and type(self.processor).__name__ == "Qwen3VLProcessor"
+        if qwen3_video:
+            # Qwen3-VL expands each video into timestamped temporal blocks, which
+            # cannot be fed back as separate videos. Only rebuild media features:
+            # use one placeholder per media item and keep the trajectory IDs.
+            current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
@@ -1022,6 +1028,9 @@ class AgentLoopWorker:
             if output.mm_processor_kwargs is not None
             else self._get_mm_processor_kwargs(audios),
         )
+        if qwen3_video and "mm_token_type_ids" in multi_modal_inputs:
+            # The processor-only prompt differs from the training trajectory.
+            multi_modal_inputs["mm_token_type_ids"] = self.processor.create_mm_token_type_ids(input_ids.tolist())
         multi_modal_inputs.pop("input_ids", None)
         multi_modal_inputs.pop("attention_mask", None)
 
