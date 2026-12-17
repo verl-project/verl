@@ -8,7 +8,7 @@ The tests compare live updates against cold loads of synthetic BF16 checkpoints.
 | `checkpoint.py` | Deterministic safetensors shards and a replayable actor parameter stream |
 | `reference.py` | Offline vLLM startup and greedy token IDs with their log probabilities |
 | `ipc/` | Colocated trainers and rollout workers using native vLLM IPC |
-| [`hccl/`](hccl/) | One shared NCCL/HCCL broadcast test with separate trainer and rollout devices |
+| [`hccl/`](hccl/test_vllm_broadcast.py) | One shared NCCL/HCCL broadcast test with separate trainer and rollout devices |
 
 Select `actor_rollout_ref.rollout.checkpoint_engine.backend` according to the device layout. Trainer and rollout resolve the native backend at initialization. The default remains `naive`.
 
@@ -30,10 +30,14 @@ CUDA_VISIBLE_DEVICES=0,1 python -m pytest -s "$d/ipc" "$d/hccl"
 ASCEND_RT_VISIBLE_DEVICES=0,1 python -m pytest -s "$d/ipc" "$d/hccl"
 ```
 
-IPC uses two colocated ranks and a TP2 rollout. It checks two level-2 sleep and reload cycles (A, B) and verifies that the rollout fully wakes after each update. Broadcast uses a TP1 rollout on the first device and a trainer on the second. It checks three consecutive updates (A, B, A) on a single communicator. Both compare greedy token IDs and log probabilities with the corresponding cold load.
+Both tests load A, B and A again into the same rollout. IPC uses two colocated ranks and a TP2 rollout. Each update includes level-2 sleep, weight reload and full wake-up. Broadcast uses a TP1 rollout on the first device and a trainer on the second, reusing one communicator.
+
+After each update, every TP rank reports the names, shapes, dtypes and SHA-256 digests of all tensors in its model state dict. The test compares these against the same rank after a cold load, including fused experts the prompts never select. It also compares greedy token IDs and log probabilities exactly.
 
 Both tests run packed and unpacked transfers. Use `-k unpacked` to run only the unpacked cases, or `-k "not unpacked"` for packed only. The default 2048 MiB packed buffer fits the GLM embedding and LM head individually. The Ascend HCCL trainer does not support `use_load_plan=True`.
 
+The existing [verl HCCL checkpoint tests](../../../../checkpoint_engine/test_correctness_on_npu.py) exercise a different transport.
+
 ## Add a model
 
-Put the model's configuration and checkpoint mapping in `models/<model>.py`. Check the layout on CPU, including persistent buffers and any fused projections. Generate two checkpoints with different seeds for both runners. For IPC, use `ipc_device` and a fresh Gloo store path under `tmp_path`. For broadcast, use `two_devices`. Keep the model arguments identical for cold loads and live updates.
+Add `models/<model>.py` with `model_config()`, `checkpoint_shapes(config)` and `rollout_kwargs(device)`. Check the tensor layout on CPU, including persistent buffers and fused projections. Register the module once in the `transfer_case` fixture in `conftest.py`. Both transports will run it with and without packing. Use `-k glm53_flash` to select the GLM cases.

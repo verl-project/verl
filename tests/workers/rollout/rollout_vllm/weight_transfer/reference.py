@@ -3,9 +3,31 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """Run the same prompt batch on cold-loaded and live-updated vLLM engines."""
 
+import hashlib
 import math
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
+
+
+class Reference(NamedTuple):
+    generation: list
+    weights: dict
+
+
+class WeightInspector:
+    """Run on each vLLM worker after sharding, packing and weight postprocessing."""
+
+    def weight_digests(self):
+        import torch
+
+        # Read the full logical contents, including fused experts never routed to
+        # by our prompts. Only small per-tensor fingerprints cross the RPC boundary.
+        digests = {}
+        for name, tensor in self.get_model().state_dict().items():
+            data = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+            digests[name] = (str(tensor.dtype), list(tensor.shape), hashlib.sha256(data.numpy()).hexdigest())
+        return self.rank, digests
 
 
 class OfflineWeightSyncClient:
@@ -41,6 +63,7 @@ def rollout(
         model=str(path),
         load_format="dummy" if backend else "safetensors",
         weight_transfer_config={"backend": backend} if backend else None,
+        worker_extension_cls=f"{__name__}.WeightInspector",
         skip_tokenizer_init=True,
         generation_config="vllm",
         tensor_parallel_size=tensor_parallel_size,
@@ -62,14 +85,35 @@ def rollout(
         llm.llm_engine.engine_core.shutdown(timeout=30)
 
 
-def cold_signatures(paths: tuple[Path, Path], **kwargs):
+def weight_snapshot(llm, tp_size):
+    results = llm.collective_rpc("weight_digests")
+    ranks = dict(results)
+    assert len(results) == tp_size and set(ranks) == set(range(tp_size)), "Missing or duplicate TP ranks"
+    assert all(ranks.values()), "Empty worker state dict"
+    return ranks
+
+
+def check_update(llm, reference, step):
+    expected, weights = reference
+    actual = weight_snapshot(llm, len(weights))
+    for rank, tensors in weights.items():
+        prefix = f"Update {step}, TP rank {rank}"
+        assert actual[rank].keys() == tensors.keys(), f"{prefix}: tensor names differ"
+        for name, digest in tensors.items():
+            assert actual[rank][name] == digest, f"{prefix}: {name} differs from cold loading"
+    assert signature(llm) == expected, f"Update {step}: generation differs from cold loading"
+
+
+def cold_signatures(paths: tuple[Path, Path], *, tensor_parallel_size: int, **kwargs):
     references = {}
     for path in paths:
-        with rollout(path, **kwargs) as reference:
+        with rollout(path, tensor_parallel_size=tensor_parallel_size, **kwargs) as reference:
+            weights = weight_snapshot(reference, tensor_parallel_size)
             expected = signature(reference)
             assert all(math.isfinite(logprob) for seq in expected for _, logprob in seq)
-            references[path] = expected
-    assert references[paths[0]] != references[paths[1]], "The prompts cannot distinguish checkpoints A and B"
+            references[path] = Reference(expected, weights)
+    a, b = paths
+    assert references[a].generation != references[b].generation, "The prompts cannot distinguish checkpoints A and B"
     return references
 
 

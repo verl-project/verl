@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from tests.workers.rollout.rollout_vllm.weight_transfer.models import glm53_flash
+
 
 @pytest.fixture(scope="session")
 def transfer_platform():
@@ -19,21 +21,21 @@ def transfer_platform():
     return platform
 
 
-@pytest.fixture(scope="session")
-def glm53_flash_checkpoints(transfer_platform, tmp_path_factory):
+@pytest.fixture(scope="session", params=[pytest.param(glm53_flash, id="glm53_flash")])
+def transfer_case(request, transfer_platform, tmp_path_factory):
     """Generate both payloads once, only after checking for two devices."""
     pytest.importorskip("transformers", minversion="5.19.0")
     from tests.workers.rollout.rollout_vllm.weight_transfer.checkpoint import write_checkpoint
-    from tests.workers.rollout.rollout_vllm.weight_transfer.models.glm53_flash import checkpoint_shapes, flash_config
 
-    config = flash_config()
-    shapes = checkpoint_shapes(config)
+    model = request.param
+    config = model.model_config()
+    shapes = model.checkpoint_shapes(config)
     with TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as directory:
         paths = (Path(directory) / "a", Path(directory) / "b")
         for path, seed in zip(paths, (42, 43), strict=True):
             config.save_pretrained(path)
             write_checkpoint(path, shapes, seed=seed)
-        yield paths
+        yield paths, model.rollout_kwargs(transfer_platform.device_name)
 
 
 @pytest.fixture(params=[True, False], ids=["packed", "unpacked"])

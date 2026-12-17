@@ -14,7 +14,7 @@ def rollout_kwargs(device: str) -> dict:
     return {"block_size": 128, "max_model_len": 16384, "additional_config": {"weight_nz_mode": 0}}
 
 
-def flash_config():
+def model_config():
     from transformers import Glm5NextConfig, Glm5NextTextConfig
 
     # Keep production widths and one KDA/KDA/KDA/SFA group, including the first MoE.

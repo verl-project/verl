@@ -14,6 +14,7 @@ import torch.distributed as dist
 from tests.workers.rollout.rollout_vllm.weight_transfer.checkpoint import CheckpointActor
 from tests.workers.rollout.rollout_vllm.weight_transfer.reference import (
     OfflineWeightSyncClient,
+    check_update,
     cold_signatures,
     rollout,
     signature,
@@ -42,7 +43,8 @@ def _train(rank: int, paths: tuple[Path, Path], store: Path, backend: str, packe
     engine._client = OfflineWeightSyncClient(llm, total_workers=2)
     dist.init_process_group("gloo", init_method=store.as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=300))
     try:
-        for step, path in enumerate(paths, start=1):
+        path_a, path_b = paths
+        for step, path in enumerate((path_a, path_b, path_a), start=1):
             actor.path = path
             if rank == 0:
                 llm.sleep(level=2)
@@ -54,7 +56,7 @@ def _train(rank: int, paths: tuple[Path, Path], store: Path, backend: str, packe
             if rank == 0:
                 fully_awake = llm.wake_up(tags=["kv_cache"])
                 assert fully_awake, f"IPC update {step} did not fully wake the rollout"
-                assert signature(llm) == references[path], f"IPC update {step} differs from cold loading"
+                check_update(llm, references[path], step)
     finally:
         try:
             engine.finalize()
@@ -62,16 +64,17 @@ def _train(rank: int, paths: tuple[Path, Path], store: Path, backend: str, packe
             dist.destroy_process_group()
 
 
-def check_ipc(paths: tuple[Path, Path], store: Path, device: str, packed: bool, **model_kwargs):
+def test_vllm_ipc(transfer_case, ipc_device, packed, tmp_path):
     from verl.checkpoint_engine.vllm_weight_transfer import resolve_vllm_weight_transfer_backend
 
+    paths, model_kwargs = transfer_case
     backend = resolve_vllm_weight_transfer_backend("vllm_ipc")
-    assert backend == {"cuda": "ipc", "npu": "npu_ipc"}[device]
+    assert backend == {"cuda": "ipc", "npu": "npu_ipc"}[ipc_device]
     references = cold_signatures(paths, tensor_parallel_size=2, **model_kwargs)
 
     with rollout(paths[0], tensor_parallel_size=2, backend=backend, **model_kwargs) as llm:
-        assert signature(llm) != references[paths[0]], "Dummy weights match the first checkpoint"
-        args = (paths, store, backend, packed)
+        assert signature(llm) != references[paths[0]].generation, "Dummy weights match the first checkpoint"
+        args = (paths, tmp_path / "ipc_store", backend, packed)
         peer = multiprocessing.get_context("spawn").Process(target=_train, args=(1, *args))
         peer.start()
         try:

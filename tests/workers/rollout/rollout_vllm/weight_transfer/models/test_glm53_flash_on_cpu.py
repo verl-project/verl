@@ -4,12 +4,12 @@
 
 import pytest
 
-from tests.workers.rollout.rollout_vllm.weight_transfer.models.glm53_flash import checkpoint_shapes, flash_config
+from tests.workers.rollout.rollout_vllm.weight_transfer.models.glm53_flash import checkpoint_shapes, model_config
 
 
 def test_glm53_flash_checkpoint_layout(tmp_path):
     transformers = pytest.importorskip("transformers", minversion="5.19.0")
-    config = flash_config()
+    config = model_config()
     config.save_pretrained(tmp_path)
     config = transformers.AutoConfig.from_pretrained(tmp_path)
     assert config.architectures == ["Glm5NextForCausalLM"]

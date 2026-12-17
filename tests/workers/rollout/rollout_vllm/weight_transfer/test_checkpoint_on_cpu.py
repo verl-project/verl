@@ -4,6 +4,7 @@
 
 from unittest.mock import Mock, call
 
+import pytest
 import torch
 
 from tests.workers.rollout.rollout_vllm.weight_transfer.checkpoint import (
@@ -11,7 +12,36 @@ from tests.workers.rollout.rollout_vllm.weight_transfer.checkpoint import (
     iter_weights,
     write_checkpoint,
 )
-from tests.workers.rollout.rollout_vllm.weight_transfer.reference import OfflineWeightSyncClient
+from tests.workers.rollout.rollout_vllm.weight_transfer.reference import (
+    OfflineWeightSyncClient,
+    Reference,
+    WeightInspector,
+    check_update,
+    weight_snapshot,
+)
+
+
+def test_update_detects_stale_expert_on_second_rank():
+    experts = torch.zeros(8, 4, 2, dtype=torch.bfloat16).transpose(1, 2)
+    worker = Mock(rank=1)
+    worker.get_model.return_value.state_dict.return_value = {"experts.w13_weight": experts}
+    llm = Mock()
+    llm.collective_rpc.side_effect = lambda method: [WeightInspector.weight_digests(worker), (0, {"w": "unchanged"})]
+    reference = Reference([], weight_snapshot(llm, 2))
+
+    # A single changed value in an unrouted expert must fail before generation.
+    experts[-1, -1, -1] = 1
+    with pytest.raises(AssertionError, match="Update 3, TP rank 1: experts.w13_weight"):
+        check_update(llm, reference, 3)
+    llm.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("ranks", [[0], [0, 0], [0, 2]])
+def test_snapshot_requires_all_tp_ranks(ranks):
+    llm = Mock()
+    llm.collective_rpc.return_value = [(rank, {"w": "unchanged"}) for rank in ranks]
+    with pytest.raises(AssertionError, match="TP ranks"):
+        weight_snapshot(llm, 2)
 
 
 def test_checkpoint_actor_replays_weight_stream(tmp_path):
