@@ -161,20 +161,23 @@ class VeOmniEngine(FSDPEngine):
         and flash attention kwargs from position_ids.
         """
         input_ids_rmpad = model_inputs["input_ids"]
-        sp_enabled = parallel_state.get_parallel_state().sp_enabled
-        sp_shard_collator = OmniSequenceShardCollator() if sp_enabled else None
+        # Only Ulysses SP slices sequence inputs externally here; Context Parallel
+        # (cp_size > 1) models receive the globally padded input_ids & position_ids
+        # and shard them internally (e.g. DeepSeek-V4.1 DSA CP via shard_packed_row).
+        ulysses_enabled = parallel_state.get_parallel_state().ulysses_enabled
+        sp_shard_collator = OmniSequenceShardCollator() if ulysses_enabled else None
 
         if self.module.config.model_type in VL_TYPE2INDEX.keys():
             image_mask = input_ids_rmpad == VL_TYPE2INDEX[self.module.config.model_type]["IMAGE_INPUT_INDEX"]
             video_mask = input_ids_rmpad == VL_TYPE2INDEX[self.module.config.model_type]["VIDEO_INPUT_INDEX"]
             model_inputs.update({"image_mask": image_mask, "video_mask": video_mask})
 
-            if sp_enabled:
+            if ulysses_enabled:
                 sp_shard_collator(model_inputs)
 
         if model_inputs.get("position_ids", None) is not None:
             model_inputs.update(_prepare_veomni_flash_attention_kwargs(model_inputs["position_ids"]))
-            if sp_enabled:
+            if ulysses_enabled:
                 model_inputs["position_ids"] = sp_shard_collator.sp_slice(model_inputs["position_ids"], dim=-1)
 
     def __init__(
@@ -209,7 +212,12 @@ class VeOmniEngine(FSDPEngine):
 
         fsdp_size = self.engine_config.fsdp_size
         world_size = dist.get_world_size()
-        dp_size = world_size // self.engine_config.ulysses_parallel_size
+        sp_size = max(self.engine_config.ulysses_parallel_size, self.engine_config.context_parallel_size)
+        if world_size % sp_size != 0:
+            raise ValueError(
+                f"world_size ({world_size}) must be divisible by sequence/context parallel size ({sp_size})."
+            )
+        dp_size = world_size // sp_size
 
         if fsdp_size < 0 or fsdp_size >= dp_size:
             data_parallel_replicate_size = 1
@@ -226,10 +234,10 @@ class VeOmniEngine(FSDPEngine):
         extra_parallel_names = []
         extra_parallel_sizes = []
         extra_parallel_placement_innermost = []
+        dp_shard_sp_size = data_parallel_shard_size * sp_size
         if self.engine_config.ple_parallel_size > 1:
-            # VeOmni builds ExtraParallel over dp_shard_sp, which includes Ulysses
+            # VeOmni builds ExtraParallel over dp_shard_sp, which includes SP/CP
             # but excludes the HSDP replicate axis.
-            dp_shard_sp_size = data_parallel_shard_size * self.engine_config.ulysses_parallel_size
             if dp_shard_sp_size % self.engine_config.ple_parallel_size != 0:
                 raise ValueError(
                     f"Parameter shard domain ({dp_shard_sp_size}) must be divisible by "
@@ -239,10 +247,21 @@ class VeOmniEngine(FSDPEngine):
             extra_parallel_sizes.append(self.engine_config.ple_parallel_size)
             extra_parallel_placement_innermost.append(False)
 
+        if self.engine_config.emb_parallel_size > 1:
+            if dp_shard_sp_size % self.engine_config.emb_parallel_size != 0:
+                raise ValueError(
+                    f"Parameter shard domain ({dp_shard_sp_size}) must be divisible by "
+                    f"emb_parallel_size ({self.engine_config.emb_parallel_size})."
+                )
+            extra_parallel_names.append("emb")
+            extra_parallel_sizes.append(self.engine_config.emb_parallel_size)
+            extra_parallel_placement_innermost.append(False)
+
         accelerator = AcceleratorConfig(
             dp_replicate_size=data_parallel_replicate_size,
             dp_shard_size=data_parallel_shard_size,
             ep_size=self.engine_config.expert_parallel_size,
+            cp_size=self.engine_config.context_parallel_size,
             ulysses_size=self.engine_config.ulysses_parallel_size,
             extra_parallel_sizes=extra_parallel_sizes,
             extra_parallel_placement_innermost=extra_parallel_placement_innermost,
@@ -273,7 +292,7 @@ class VeOmniEngine(FSDPEngine):
         self._uses_fsdp2_cpu_offload_policy = self.engine_config.enable_fsdp_offload
 
         self.use_ulysses_sp = parallel_state.get_parallel_state().sp_enabled
-        self.ulysses_sequence_parallel_size = self.engine_config.ulysses_parallel_size
+        self.ulysses_sequence_parallel_size = parallel_state.get_parallel_state().sp_size
 
         if self.use_ulysses_sp:
             self.ulysses_parallel_group = parallel_state.get_parallel_state().device_mesh["sp"].get_group()
@@ -466,16 +485,26 @@ class VeOmniEngine(FSDPEngine):
         # the resolved kernel backends.
         ops_implementation = _build_ops_implementation_config(self.engine_config)
 
-        veomni_mixed_precision_config = MixedPrecisionConfig(enable=self.engine_config.mixed_precision)
+        override_config = (
+            self.model_config.override_config["model_config"]
+            if "model_config" in self.model_config.override_config
+            else self.model_config.override_config
+        )
+        config_kwargs = {k: v for k, v in override_config.items() if k != "attn_implementation"} or None
 
         # Load base model with specified configuration and dtype
         module = build_foundation_model(
             config_path=self._get_model_config_path(),
             weights_path=self.model_config.local_path,
-            torch_dtype="float32" if veomni_mixed_precision_config.enable else "bfloat16",
+            torch_dtype="float32" if self.engine_config.mixed_precision else "bfloat16",
             attn_implementation=self.engine_config.attn_implementation,
             ops_implementation=ops_implementation,
             init_device=self.engine_config.init_device,
+            config_kwargs=config_kwargs,
+        )
+        veomni_mixed_precision_config = MixedPrecisionConfig(
+            enable=self.engine_config.mixed_precision,
+            cast_forward_inputs=getattr(module, "_fsdp_cast_forward_inputs", True),
         )
         fused_kernel_options = self.model_config.fused_kernel_options
         fused_kernels_backend = resolve_fused_kernel_backend(
@@ -558,7 +587,7 @@ class VeOmniEngine(FSDPEngine):
         Returns:
             Any: The output of the forward pass, which can be used for loss computation or other purposes.
         """
-        tu.assign_non_tensor(data, sp_size=parallel_state.get_parallel_state().ulysses_size)
+        tu.assign_non_tensor(data, sp_size=parallel_state.get_parallel_state().sp_size)
 
         # compute num_tokens in global batch for loss normalization
         batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
@@ -614,10 +643,10 @@ class VeOmniEngine(FSDPEngine):
         return parallel_state.get_parallel_state().device_mesh.get_local_rank("dp")
 
     def get_data_parallel_size(self):
-        return torch.distributed.get_world_size() // parallel_state.get_parallel_state().ulysses_size
+        return torch.distributed.get_world_size() // parallel_state.get_parallel_state().sp_size
 
     def get_data_parallel_group(self):
-        if parallel_state.get_parallel_state().ulysses_size > 1:
+        if parallel_state.get_parallel_state().sp_enabled:
             return parallel_state.get_parallel_state().device_mesh.get_group(mesh_dim="dp")
         else:
             return torch.distributed.group.WORLD
@@ -626,14 +655,18 @@ class VeOmniEngine(FSDPEngine):
         raise NotImplementedError
 
     def get_context_parallel_group(self):
+        ps = parallel_state.get_parallel_state()
+        if ps.cp_enabled:
+            return ps.cp_group
         raise NotImplementedError
 
     def is_mp_src_rank_with_outputs(self):
         """
         Whether the current rank is the first rank in model parallel group that contains model outputs
         """
-        if parallel_state.get_parallel_state().ulysses_size > 1:
-            is_collect = parallel_state.get_parallel_state().device_mesh["ulysses"].get_local_rank() == 0
+        ps = parallel_state.get_parallel_state()
+        if ps.sp_enabled:
+            is_collect = ps.sp_rank == 0
         else:
             is_collect = True
         return is_collect
