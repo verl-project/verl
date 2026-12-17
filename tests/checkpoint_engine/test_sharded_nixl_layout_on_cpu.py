@@ -26,6 +26,7 @@ from verl.checkpoint_engine.sharded_nixl_layout import (
     build_bucket_layout,
     clip_segments,
     contribution_range,
+    contribution_ranges,
     expand_fused_moe_entry,
     index_runs,
     local_entry,
@@ -651,6 +652,161 @@ def test_slices_validation_and_rolloutlayout_roundtrip():
         )
 
 
+def test_contribution_ranges_multidim_blocks():
+    """contribution_ranges handles flat-contiguous, replicated, non-contributing, and multi-dim blocks."""
+    isz = 2
+    assert contribution_ranges(_block((8, 4), (2, 4), (4, 0)), 8, isz) == [(4 * 4 * isz, 0, 8 * isz)]
+    assert contribution_ranges(_block((8, 4), (2, 4), (4, 0), contributes=False), 8, isz) == []
+    assert contribution_ranges(_block((8, 4), (0, 4), (8, 0)), 0, isz) == []
+    assert contribution_ranges(ShardSpec(full_shape=(3, 3), place=0, contributes=True), 9, 4) == [(0, 0, 36)]
+
+    # 2-D dim-1 cut: (4, 6) -> local (4, 2) at offset (0, 4) => 4 runs of 2 elems
+    ranges_2d = contribution_ranges(_block((4, 6), (4, 2), (0, 4)), 8, isz)
+    assert ranges_2d == [((r * 6 + 4) * isz, r * 2 * isz, 2 * isz) for r in range(4)]
+
+    # 3-D [Shard(0), Shard(1)] (VeOmni ep_fsdp > 1): (4, 8, 6) -> local (2, 4, 6) at offset (2, 4, 0)
+    ranges_3d = contribution_ranges(_block((4, 8, 6), (2, 4, 6), (2, 4, 0)), 48, isz)
+    assert ranges_3d == [(((2 + e) * 48 + 4 * 6) * isz, e * 24 * isz, 24 * isz) for e in range(2)]
+
+    # 3-D dim-2 cut: (2, 3, 4) -> local (2, 3, 2) at offset (0, 0, 2) => 6 runs of 2 elems
+    ranges_d2 = contribution_ranges(_block((2, 3, 4), (2, 3, 2), (0, 0, 2)), 12, isz)
+    assert ranges_d2 == [
+        (((i * 3 + j) * 4 + 2) * isz, (i * 3 + j) * 2 * isz, 2 * isz) for i in range(2) for j in range(3)
+    ]
+
+
+@pytest.mark.parametrize("ep,ep_fsdp", [(2, 2), (2, 4), (4, 2)])
+@pytest.mark.parametrize("bucket_size", [512, 2048])
+def test_multidim_veomni_ep_fsdp_named_and_rank_local(ep: int, ep_fsdp: int, bucket_size: int):
+    """VeOmni ep_fsdp > 1 ([Shard(0), Shard(1)] on 3-D fused MoE + dim-1 cut on 2-D dense)
+    reassembles bit-exact without overlapping writes in both named_tensors and rank_local modes."""
+    torch.manual_seed(17)
+    num_experts, inter_dim, hidden_dim = 8, 16, 12  # gate_up: (8, 32, 12), down: (8, 12, 16)
+    full = {
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(16, 12, dtype=BF16),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(12, 16, dtype=BF16),
+        "model.layers.0.mlp.experts.gate_up_proj": torch.randn(num_experts, 2 * inter_dim, hidden_dim, dtype=BF16),
+        "model.layers.0.mlp.experts.down_proj": torch.randn(num_experts, hidden_dim, inter_dim, dtype=BF16),
+    }
+
+    # Build named_tensors layout
+    builder = LayoutBuilder(bucket_size, 256)
+    entries_by_src = {}
+    for name, t in full.items():
+        es = expand_fused_moe_entry(name, tuple(t.shape), t.dtype)
+        entries_by_src[name] = es
+        for e in es:
+            builder.add(e)
+    named_layout = builder.build()
+
+    # Construct trainer shards: (ep_rank, fsdp_rank) grid of size ep * ep_fsdp, plus 1 HSDP duplicate
+    world_ranks = [(er, fr, True) for er in range(ep) for fr in range(ep_fsdp)] + [(0, 0, False)]
+    buckets = [bytearray(bucket_size) for _ in range(named_layout.num_buckets)]
+    written = [bytearray(bucket_size) for _ in range(named_layout.num_buckets)]
+
+    per_rank_shards: list[tuple[dict[str, list[tuple[int, int, int]]], dict[str, bytes]]] = []
+    for er, fr, contributes in world_ranks:
+        rank_ranges: dict[str, list[tuple[int, int, int]]] = {}
+        rank_u8: dict[str, bytes] = {}
+        for name, t in full.items():
+            if t.dim() == 3:
+                e_per = t.shape[0] // ep
+                d1_per = t.shape[1] // ep_fsdp
+                e0, d10 = er * e_per, fr * d1_per
+                local = t[e0 : e0 + e_per, d10 : d10 + d1_per, :].contiguous()
+                spec = _block(t.shape, local.shape, (e0, d10, 0), contributes=contributes)
+            else:
+                # 2-D dense sharded on dim 0 by ep and dim 1 by ep_fsdp
+                r_per = t.shape[0] // ep
+                c_per = t.shape[1] // ep_fsdp
+                r0, c0 = er * r_per, fr * c_per
+                local = t[r0 : r0 + r_per, c0 : c0 + c_per].contiguous()
+                spec = _block(t.shape, local.shape, (r0, c0), contributes=contributes)
+            rngs = contribution_ranges(spec, local.numel(), t.element_size())
+            u8 = local.reshape(-1).view(torch.uint8).numpy().tobytes()
+            rank_ranges[name] = rngs
+            rank_u8[name] = u8
+            for s in plan_writes(named_layout, entries_by_src[name], rngs):
+                buckets[s.bucket_id][s.dst_offset : s.dst_offset + s.length] = u8[
+                    s.src_offset : s.src_offset + s.length
+                ]
+                assert not any(written[s.bucket_id][s.dst_offset : s.dst_offset + s.length]), "overlapping writes"
+                written[s.bucket_id][s.dst_offset : s.dst_offset + s.length] = b"\x01" * s.length
+        per_rank_shards.append((rank_ranges, rank_u8))
+
+    # Verify named_tensors bit-exact reassembly for every expanded tensor
+    for name, t in full.items():
+        if name.endswith("gate_up_proj"):
+            for e in range(num_experts):
+                gate_name = f"model.layers.0.mlp.experts.{e}.gate_proj.weight"
+                up_name = f"model.layers.0.mlp.experts.{e}.up_proj.weight"
+                assert torch.equal(_reassemble(named_layout, buckets, gate_name), t[e, :inter_dim])
+                assert torch.equal(_reassemble(named_layout, buckets, up_name), t[e, inter_dim:])
+        elif name.endswith("down_proj"):
+            for e in range(num_experts):
+                down_name = f"model.layers.0.mlp.experts.{e}.down_proj.weight"
+                assert torch.equal(_reassemble(named_layout, buckets, down_name), t[e])
+        else:
+            assert torch.equal(_reassemble(named_layout, buckets, name), t)
+
+    # Now verify rank_local_named_tensors (TP=2 boxes on dense + EP=2 expert ownership)
+    tp = 2
+    gen_slices = [
+        {
+            "model.layers.0.self_attn.q_proj.weight": {"full_shape": [16, 12], "box": [[r * 8, 8], [0, 12]]},
+            "model.layers.0.self_attn.o_proj.weight": {"full_shape": [12, 16], "box": [[0, 12], [r * 8, 8]]},
+        }
+        for r in range(tp)
+    ]
+    gen_owns = [
+        owned_name_filter(
+            RolloutLayout(
+                tp_size=tp, tp_rank=r, ep_size=2, ep_rank=r, local_experts={0: list(range(r * 4, (r + 1) * 4))}
+            )
+        )
+        for r in range(tp)
+    ]
+    boxes0 = normalize_slices(gen_slices[0])
+    rl_builder = LayoutBuilder(bucket_size, 256)
+    for es in entries_by_src.values():
+        for e in es:
+            rl_builder.add(local_entry(e, boxes0[e.name][1] if e.name in boxes0 else None))
+    rl_layout = rl_builder.build()
+
+    recv = [[bytearray(bucket_size) for _ in range(rl_layout.num_buckets)] for _ in range(tp)]
+    hit = [[bytearray(bucket_size) for _ in range(rl_layout.num_buckets)] for _ in range(tp)]
+    for rank_ranges, rank_u8 in per_rank_shards:
+        plans = [
+            plan_rank_local_writes(entries_by_src, rank_ranges, rl_layout, normalize_slices(gen_slices[g]), gen_owns[g])
+            for g in range(tp)
+        ]
+        merged = merge_box_plans(plans)
+        packed = {w.key: _gather(rank_u8[src], w.segments) for src, ws in merged.items() for w in ws}
+        for g, plan in enumerate(plans):
+            for ws in plan.values():
+                for w in ws:
+                    b = recv[g][w.bucket_id]
+                    assert not any(hit[g][w.bucket_id][w.dst_offset : w.dst_offset + w.length]), "overlap"
+                    hit[g][w.bucket_id][w.dst_offset : w.dst_offset + w.length] = b"\x01" * w.length
+                    b[w.dst_offset : w.dst_offset + w.length] = packed[w.key]
+
+    gate_up_ref = full["model.layers.0.mlp.experts.gate_up_proj"]
+    down_ref = full["model.layers.0.mlp.experts.down_proj"]
+    for g in range(tp):
+        sl = gen_slices[g]
+        for qn in ("model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.o_proj.weight"):
+            box = sl[qn]["box"]
+            ref = full[qn][tuple(slice(s, s + c) for s, c in box)].contiguous()
+            assert torch.equal(_reassemble(rl_layout, recv[g], qn), ref)
+        for e in range(g * 4, (g + 1) * 4):
+            gate_name = f"model.layers.0.mlp.experts.{e}.gate_proj.weight"
+            up_name = f"model.layers.0.mlp.experts.{e}.up_proj.weight"
+            down_name = f"model.layers.0.mlp.experts.{e}.down_proj.weight"
+            assert torch.equal(_reassemble(rl_layout, recv[g], gate_name), gate_up_ref[e, :inter_dim])
+            assert torch.equal(_reassemble(rl_layout, recv[g], up_name), gate_up_ref[e, inter_dim:])
+            assert torch.equal(_reassemble(rl_layout, recv[g], down_name), down_ref[e])
+
+
 # ---------------------------------------------------------------- retry quiescence & guards
 
 
@@ -951,6 +1107,95 @@ def test_rollout_layout_sent_until_a_sync_confirms_it():
         g_eng.set_rollout_layout(RolloutLayout(tp_size=2, tp_rank=1, wire_formats=rank_local, slices=new_slices))
         assert _ok(5) and hellos[-1]["layout"]["slices"] == new_slices
         assert _ok(6) and "layout" not in hellos[-1] and t_eng.peers["g0"].layout.slices == new_slices
+    finally:
+        t_eng.agent.close()
+        g_eng.agent.close()
+
+
+def test_named_mode_grows_staging_buffer_for_padded_multirun_writes():
+    """In named_tensors mode, multi-run slices padded to 8-byte alignment can exceed ``bucket_size``
+    even when the tensors fit in one receiver bucket; the trainer grows its staging buffers while
+    keeping the receiver bucket size unchanged."""
+    import asyncio
+    import ctypes
+    from types import SimpleNamespace
+
+    mod = _load_sharded_nixl_engine_mod()
+    bucket_size = 1 << 20  # 1 MiB
+    t_eng = mod.ShardedNixlCheckpointEngine(bucket_size=bucket_size, is_master=True, device="cpu", notif_timeout_s=1.0)
+    g_eng = mod.ShardedNixlCheckpointEngine(bucket_size=bucket_size, device="cpu", notif_timeout_s=1.0)
+    t_eng.agent, g_eng.agent = _FakeNixlAgent("t0"), _FakeNixlAgent("g0")
+
+    def _alloc_unpinned(eng):
+        def _alloc(nbytes):
+            for _ in range(eng.num_buffers):
+                buf = torch.zeros(nbytes, dtype=torch.uint8)
+                eng.bufs.append(buf)
+                eng.reg_descs.append(object())
+                eng.buf_descs.append((buf.data_ptr(), nbytes, 0))
+
+        return _alloc
+
+    t_eng._alloc_buffers = _alloc_unpinned(t_eng)
+    g_eng._alloc_buffers = _alloc_unpinned(g_eng)
+    t_eng.agent.deregister_memory = lambda _rd: None
+    g_eng.agent.deregister_memory = lambda _rd: None
+
+    agents = {"t0": t_eng.agent, "g0": g_eng.agent}
+    for src, ag in agents.items():
+        ag.send_message = lambda peer, msg, _s=src: agents[peer].messages[_s].put_nowait(msg)
+        ag.send_notif = lambda peer, notif, _s=src: agents[peer]._notifs[_s].append(notif)
+        ag.get_xfer_descs = lambda descs, mem_type=None: list(descs)
+        ag.check_xfer_state = lambda _h: "DONE"
+        ag.release_xfer_handle = lambda _h: None
+
+    def _init_xfer(op, local_descs, remote_descs, peer, notif):
+        assert op == "WRITE"
+        return (local_descs, remote_descs, peer, notif)
+
+    def _transfer(h):
+        local_descs, remote_descs, peer, notif = h
+        for (laddr, length, _ldev), (raddr, rlen, _rdev) in zip(local_descs, remote_descs, strict=True):
+            assert length == rlen
+            ctypes.memmove(raddr, laddr, length)
+        agents[peer]._notifs["t0"].append(notif)
+        return "DONE"
+
+    t_eng.agent.initialize_xfer = _init_xfer
+    t_eng.agent.transfer = _transfer
+
+    # (65, 2) BF16 sharded to (65, 1) -> 65 runs of 2 bytes each: 260 B in receiver (aligned to 512 B),
+    # 65 * 8 = 520 B in trainer staging. Follow with (bucket_size - 512) B so both fit in 1 receiver bucket
+    # while trainer staging needs bucket_size + 8 bytes.
+    w0_local = torch.arange(65, dtype=torch.int16).view(torch.bfloat16).reshape(65, 1)
+    w1_full = torch.arange((bucket_size - 512) // 2, dtype=torch.int32).to(torch.bfloat16)
+    records = [
+        ("model.layers.0.w0", w0_local.reshape(-1), _block((65, 2), (65, 1), (0, 0))),
+        ("model.layers.0.w1", w1_full.reshape(-1), ShardSpec(full_shape=tuple(w1_full.shape), place=0)),
+    ]
+    fake_trainer = SimpleNamespace(get_per_tensor_param_shard=lambda: (iter(records), None))
+
+    try:
+        tkw, gkw = mod.ShardedNixlCheckpointEngine.build_topology(1, 1, [t_eng.prepare(), g_eng.prepare()])
+        t_eng.init_process_group(**{k: v[0] for k, v in tkw.items()})
+        g_eng.init_process_group(**{k: v[0] for k, v in gkw.items()})
+
+        received: dict[str, torch.Tensor] = {}
+
+        async def _recv():
+            async for meta, buf in g_eng._receive_chunks(1):
+                received[meta.name] = buf.view(meta.dtype).view(meta.shape).clone()
+
+        async def _run():
+            await asyncio.gather(t_eng.send_weights(fake_trainer, 1), _recv())
+
+        asyncio.run(_run())
+
+        assert t_eng.active_wire_format == "named_tensors"
+        assert t_eng.bucket_size == bucket_size and g_eng.bucket_size == bucket_size
+        assert t_eng.bufs[0].numel() > bucket_size and g_eng.bufs[0].numel() == bucket_size
+        assert torch.equal(received["model.layers.0.w0"][:, :1], w0_local)
+        assert torch.equal(received["model.layers.0.w1"], w1_full)
     finally:
         t_eng.agent.close()
         g_eng.agent.close()

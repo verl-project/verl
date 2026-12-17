@@ -79,6 +79,46 @@ policy_loss:
   # Must be set to a positive value when policy_loss.loss_mode is "dro".
   dro_beta: null
 
+  # TRIAGE settings (https://arxiv.org/abs/2610.07043), used when loss_mode is "triage".
+  # Thresholds follow the Qwen3-30B-A3B token-level runs in docs/algo/triage.md.
+  triage:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl.workers.config.TriageConfig
+
+    # Gate: tokens per segment
+    gate_segment_size: 64
+
+    # Gate: segments with mean gap below this get gate_mean_gap_weight
+    gate_mean_gap_threshold: -0.15
+
+    # Gate: weight applied when segment mean gap is below gate_mean_gap_threshold
+    gate_mean_gap_weight: 0.3
+
+    # Gate: segments with mean gap below this get gate_severe_weight
+    gate_severe_gap_threshold: -0.45
+
+    # Gate: smallest weight applied to severely mismatched segments
+    gate_severe_weight: 0.1
+
+    # Gate: tokens with gap below this threshold count toward the segment tail
+    gate_tail_gap_threshold: -1.5
+
+    # Gate: number of tail tokens at which the tail weight reaches gate_severe_weight
+    gate_tail_count: 2
+
+    # Repair: tokens per segment
+    repair_segment_size: 128
+
+    # Repair: penalize positive-advantage segments whose mean gap is below this target
+    repair_gap_threshold: -0.03
+
+    # Repair: pseudo-Huber scale
+    repair_huber_beta: 0.022360679775
+
+    # Repair: loss coefficient
+    repair_coef: 0.015
+
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0
 

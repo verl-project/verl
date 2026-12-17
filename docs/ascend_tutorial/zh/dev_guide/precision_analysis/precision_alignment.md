@@ -1,10 +1,10 @@
 # 精度对齐指南
 
-在verl框架中进行强化学习（RL）训练时，**精度对齐**是确保训练过程可复现、可调试的关键环节。
+在 verl 框架中进行强化学习（RL）训练时，**精度对齐**是确保训练过程可复现、可调试的关键环节。
 
-本文档总结了在verl上对NPU和GPU进行精度对齐的方法以供参考。
+本文档总结了在 verl 上对NPU和GPU进行精度对齐的方法以供参考。
 
-Last updated: 05/09/2026.
+Last updated: 11/17/2026.
 
 ## 1. 环境与权重对齐
 
@@ -20,9 +20,9 @@ verl、transformers版本需要进行强对齐，否则会直接影响精度结�
 
 ## 2. 输入数据对齐
 
-在verl训练启动脚本中添加如下配置：
+以下为 Hydra 配置覆盖项，不是 shell 变量赋值。将其与其他训练选项一起追加到训练命令，例如 `python -m verl.trainer.main_ppo data.shuffle=False data.validation_shuffle=False`。`data.shuffle` 控制训练数据采样，`data.validation_shuffle` 控制验证数据采样。
 
-```bash
+```text
 data.shuffle=False
 data.validation_shuffle=False
 ```
@@ -38,13 +38,25 @@ data.validation_shuffle=False
 
 ### 4.1 固定随机种子
 
-在环境中安装 `msprobe`：
+在兼容的训练环境中安装，先将已安装版本保存为约束，防止安装 msprobe 时自动升级 NumPy 等框架依赖：
 
 ```bash
-pip install mindstudio-probe
+pip freeze --exclude-editable | grep -v " @ file://" > /tmp/verl-precision-constraints.txt
+pip install -c /tmp/verl-precision-constraints.txt mindstudio-probe
+pip check
 ```
 
-在worker文件开头添加确定性函数：
+若依赖解析失败，应选择与训练栈兼容的 msprobe 版本；离线分析 dump 可使用独立环境，
+不要在训练环境中强行混装相互冲突的 NumPy 依赖。
+
+在 NPU 上导入 msprobe 前，按[安装指南](../../get_start/install_guidance.rst)挂载驱动和 CANN 库，
+并 source 已安装 CANN 的 `set_env.sh`。确认
+`python -c "import torch, torch_npu; print(torch.npu.is_available())"` 返回 `True`。
+缺少 `libhccl.so` 说明 CANN 环境未配置完整。`TORCH_DEVICE_BACKEND_AUTOLOAD=0` 仅适用于
+纯 CPU 离线分析，不能用于修复 NPU 训练环境。
+
+
+在 worker 文件开头添加确定性函数：
 
 ```python
 from msprobe.pytorch import seed_all
@@ -57,24 +69,33 @@ seed_all(mode=True)
 
 - HCCL通信下（默认场景）：
   
-  - export CLOSE_MATMUL_K_SHIFT=1
-  - export ATB_MATMUL_SHUFFLE_K_ENABLE=0
-  - export HCCL_DETERMINISTIC="true"
-  - export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```bash
+  export CLOSE_MATMUL_K_SHIFT=1
+  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+  export HCCL_DETERMINISTIC="true"
+  export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```
 
 - LCCL通信下（通过export HCCL_OP_EXPANSION_MODE="AIV"使能）：
 
-  - export CLOSE_MATMUL_K_SHIFT=1
-  - export ATB_MATMUL_SHUFFLE_K_ENABLE=0
-  - export LCCL_DETERMINISTIC=1
-  - export ATB_LLM_LCOC_ENABLE=0
-  - export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```bash
+  export CLOSE_MATMUL_K_SHIFT=1
+  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+  export HCCL_OP_EXPANSION_MODE="AIV"
+  export LCCL_DETERMINISTIC=1
+  export ATB_LLM_LCOC_ENABLE=0
+  export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```
 
 在单卡无通信情况下：
 
-  - export CLOSE_MATMUL_K_SHIFT=1
-  - export ATB_MATMUL_SHUFFLE_K_ENABLE=0
-  - export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```bash
+  export CLOSE_MATMUL_K_SHIFT=1
+  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+  export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```
+
+
 
 ## 5. 验证训练精度
 
@@ -86,10 +107,10 @@ seed_all(mode=True)
 
 先跑一次GPU脚本，开启如下配置：
 
-```bash
-skip.rollout_tq.enable=True \
-skip.rollout_tq.dump_dir=/path/to/rollout_dump \
-'skip.rollout_tq.steps=[1,2,3]' \
+```text
+skip.rollout_tq.enable=True
+skip.rollout_tq.dump_dir=/path/to/rollout_dump
+skip.rollout_tq.steps=[1,2,3]
 skip.rollout_tq.action=cache
 ```
 
@@ -99,10 +120,10 @@ skip.rollout_tq.action=cache
 
 NPU上开启如下参数，复用上一步生成的序列，端到端运行：
 
-```bash
-skip.rollout_tq.enable=True \
-skip.rollout_tq.dump_dir=/path/to/rollout_dump \
-'skip.rollout_tq.steps=[1,2,3]' \
+```text
+skip.rollout_tq.enable=True
+skip.rollout_tq.dump_dir=/path/to/rollout_dump
+skip.rollout_tq.steps=[1,2,3]
 skip.rollout_tq.action=cache
 ```
 
@@ -114,13 +135,13 @@ skip.rollout_tq.action=cache
 
 ### 6.1 resharding
 
-在推理正式开始前，vLLM会进行**dummy run**，通过推理一个token来评估推理时的显存占用，进而分配显存。可以在vLLM的LLM初始化时指定参数load_format来指定dummy run的权重是随机初始化的（dummy）还是真实权重（safetensors）。在verl中，通过参数 **actor_rollout_ref.rollout.load_format** 指定该参数。
+在推理正式开始前，vllm会进行**dummy run**，通过推理一个 token 来评估推理时的显存占用，进而分配显存。可以在 vLLM 的 LLM 初始化时指定参数 load_format 来指定 dummy run 的权重是随机初始化的（dummy）还是真实权重（safetensors）。在 verl 中，通过参数 **actor_rollout_ref.rollout.load_format** 指定该参数。
 
 当出现推理乱码现象时，如果引擎初始化方式为**load_format=dummy**，则sharding高概率存在问题，即使换成了safetensors后吐字正常，sharding也是存在问题的，需要对比前向。
 
 ### 6.2 推理结果对齐
 
-```bash
+```text
 trainer.rollout_data_dir=/path/to/rollout_dump
 ```
 

@@ -21,16 +21,25 @@ implement PPO-like algorithms.
 __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 
 from collections import defaultdict
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
 
 import numpy as np
 import torch
 from omegaconf import DictConfig
+from tensordict import TensorDict
 
 import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.config import AlgoConfig
+from verl.trainer.ppo.triage import (
+    compute_gate_weights,
+    compute_repair_penalty,
+    get_triage_config,
+    prepare_triage_mini_batch,
+)
 from verl.trainer.utils.groupwise import as_torch_index, group_mean_std
+from verl.utils.logger.metric import AggregationType, Metric
 from verl.utils.misc.import_utils import deprecated
 from verl.workers.config import ActorConfig
 
@@ -42,19 +51,36 @@ PolicyLossFn = Callable[
         torch.Tensor,  # response_mask
         str,  # loss_agg_mode
         Optional[DictConfig | ActorConfig],  # config
-        torch.Tensor | None,  # rollout_log_probs
+        torch.Tensor | None,  # rollout_is_weights
     ],
     tuple[torch.Tensor, dict[str, Any]],
 ]
 
+PrepareMiniBatchFn = Callable[[TensorDict, ActorConfig, torch.distributed.ProcessGroup | None, int], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class PolicyLossSpec:
+    """Optional inputs a policy loss needs beyond the standard PPO tensors."""
+
+    extra_tensor_fields: tuple[str, ...] = ()
+    prepare_mini_batch: PrepareMiniBatchFn | None = None
+
+
 POLICY_LOSS_REGISTRY: dict[str, PolicyLossFn] = {}
+POLICY_LOSS_SPECS: dict[str, PolicyLossSpec] = {}
 
 
-def register_policy_loss(name: str) -> Callable[[PolicyLossFn], PolicyLossFn]:
+def register_policy_loss(
+    name: str, *, extra_tensor_fields: tuple[str, ...] = (), prepare_mini_batch: PrepareMiniBatchFn | None = None
+) -> Callable[[PolicyLossFn], PolicyLossFn]:
     """Register a policy loss function with the given name.
 
     Args:
         name (str): The name to register the policy loss function under.
+        extra_tensor_fields: Additional response tensors to pad and pass to the loss by name.
+        prepare_mini_batch: Called as ``fn(data, config=..., dp_group=..., dp_size=...)`` before micro-batching.
+            Return keyword arguments shared by all loss calls in this optimizer update.
 
     Returns:
         function: Decorator function that registers the policy loss function.
@@ -62,6 +88,7 @@ def register_policy_loss(name: str) -> Callable[[PolicyLossFn], PolicyLossFn]:
 
     def decorator(func: PolicyLossFn) -> PolicyLossFn:
         POLICY_LOSS_REGISTRY[name] = func
+        POLICY_LOSS_SPECS[name] = PolicyLossSpec(extra_tensor_fields, prepare_mini_batch)
         return func
 
     return decorator
@@ -83,6 +110,11 @@ def get_policy_loss_fn(name):
             f"Unsupported loss mode: {loss_name}. Supported modes are: {list(POLICY_LOSS_REGISTRY.keys())}"
         )
     return POLICY_LOSS_REGISTRY[loss_name]
+
+
+def get_policy_loss_spec(name: str) -> PolicyLossSpec:
+    """Losses added directly to the callable registry use the standard PPO inputs."""
+    return POLICY_LOSS_SPECS.get(name) or PolicyLossSpec()
 
 
 class AdvantageEstimator(str, Enum):
@@ -1172,6 +1204,12 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
             batch_num_tokens = loss_mask.sum()
+        # A fully masked batch (e.g. every token rejected by rollout sampling) contributes a zero loss
+        # instead of 0/0. The clamp keeps the division traceable.
+        if isinstance(batch_num_tokens, torch.Tensor):
+            batch_num_tokens = batch_num_tokens.clamp(min=1)
+        else:
+            batch_num_tokens = max(batch_num_tokens, 1)
         loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
     elif loss_agg_mode == "token-sum":
         # DDP/FSDP average gradients across data-parallel ranks. Scaling each
@@ -1282,6 +1320,25 @@ def compute_policy_loss(
     return pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower
 
 
+def ppo_clip_ratios(config: ActorConfig) -> tuple[float, float, float]:
+    """Resolve the clip ranges of the PPO-clip loss.
+
+    Args:
+        config: Actor configuration.
+
+    Returns:
+        Tuple of the lower clip range, the upper clip range and the dual-clip bound. An unset
+        lower or upper range falls back to ``clip_ratio``.
+    """
+    clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
+    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
+    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
+    clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
+        "clip_ratio_c", 3.0
+    )
+    return clip_ratio_low, clip_ratio_high, clip_ratio_c
+
+
 @register_policy_loss("vanilla")  # type: ignore[arg-type]
 def compute_policy_loss_vanilla(
     old_log_prob: torch.Tensor,
@@ -1321,12 +1378,8 @@ def compute_policy_loss_vanilla(
 
     assert config is not None
     assert not isinstance(config, AlgoConfig)
-    clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
-    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
-    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
-    clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
-        "clip_ratio_c", 3.0
-    )
+    clip_ratio = config.clip_ratio
+    clip_ratio_low, clip_ratio_high, clip_ratio_c = ppo_clip_ratios(config)
 
     cliprange = clip_ratio
     cliprange_low = clip_ratio_low
@@ -2111,6 +2164,66 @@ def compute_policy_loss_cispo(
     return pg_loss, pg_metrics
 
 
+@register_policy_loss(
+    "triage", extra_tensor_fields=("rollout_log_probs",), prepare_mini_batch=prepare_triage_mini_batch
+)
+def compute_policy_loss_triage(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+    rollout_log_probs: torch.Tensor | None = None,
+    num_repair_segments: int | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """PPO-clip loss with the TRIAGE Gate and Repair terms.
+
+    See https://arxiv.org/abs/2610.07043 and ``verl.trainer.ppo.triage``. The Gate turns each response's
+    token mean into a weighted mean (mean Gate multiplier 1 per response).
+
+    Args:
+        old_log_prob: Log-probs of the old policy, shape (bs, response_length).
+        log_prob: Log-probs of the current policy, shape (bs, response_length).
+        advantages: Advantage estimates, shape (bs, response_length).
+        response_mask: Valid response tokens, shape (bs, response_length).
+        loss_agg_mode: Aggregation mode for ``agg_loss``.
+        config: Actor config; ``config.policy_loss.triage`` holds the TRIAGE settings.
+        rollout_is_weights: Optional rollout correction weights, shape (bs, response_length).
+        rollout_log_probs: Log-probs of the rollout (sampler) policy, shape (bs, response_length).
+        num_repair_segments: Number of valid repair segments in the optimizer update, over all DP ranks.
+    """
+    assert config is not None
+    triage = get_triage_config(config)
+    if rollout_log_probs is None:
+        raise ValueError(
+            "loss_mode='triage' needs rollout_log_probs (enable actor_rollout_ref.rollout.calculate_log_probs=True)."
+        )
+    delta = log_prob - rollout_log_probs.detach()
+    weights, gated = compute_gate_weights(delta, advantages, response_mask, triage)
+    if rollout_is_weights is not None:
+        weights = weights * rollout_is_weights
+    pg_loss, pg_metrics = compute_policy_loss_vanilla(
+        old_log_prob, log_prob, advantages, response_mask, loss_agg_mode, config, weights
+    )
+    global_tokens = config.global_batch_info.get("batch_num_tokens")
+    pg_metrics["actor/triage_gated_token_frac"] = Metric(
+        value=agg_loss(gated.float(), response_mask, "token-mean", **config.global_batch_info),
+        aggregation=AggregationType.SUM if global_tokens is not None else AggregationType.MEAN,
+    )
+
+    if triage.repair_coef > 0:
+        if num_repair_segments is None:
+            raise ValueError("TRIAGE Repair needs the update's segment count from the mini-batch preparation hook.")
+        # The engine averages gradients across DP ranks. Use the same denominator for every micro-batch.
+        penalty = compute_repair_penalty(delta, advantages, response_mask, triage)
+        repair_loss = penalty * config.global_batch_info.get("dp_size", 1) / max(num_repair_segments, 1)
+        pg_loss = pg_loss + triage.repair_coef * repair_loss
+        pg_metrics["actor/triage_repair_loss"] = Metric(value=repair_loss, aggregation=AggregationType.SUM)
+    return pg_loss, pg_metrics
+
+
 def compute_entropy_loss(logits, response_mask, loss_agg_mode: str = "token-mean"):
     """Compute categorical entropy loss (For backward compatibility)
 
@@ -2467,7 +2580,8 @@ def compute_policy_loss_bypass_mode(
         loss_agg_mode: Loss aggregation mode (passed to underlying loss function).
         config: Actor config containing rollout_correction settings in policy_loss.
         rollout_is_weights: Pre-computed IS weights (ignored, computed internally).
-        sc_correction: Score-centering term from the logits processor; only with loss_type="reinforce".
+        sc_correction: Score-centering term from the logits processor, added as
+            ``advantages * sc_correction``.
 
     Config options (in config.policy_loss.rollout_correction):
         loss_type: "ppo_clip" (default) or "reinforce"
@@ -2555,6 +2669,14 @@ def compute_policy_loss_bypass_mode(
             config=config,
             rollout_is_weights=None,  # Explicitly None - no IS weights for PPO-clip
         )
+        if sc_correction is not None:
+            pg_loss = pg_loss + agg_loss(
+                loss_mat=advantages * sc_correction,
+                loss_mask=effective_mask,
+                loss_agg_mode=loss_agg_mode,
+                **config.global_batch_info,
+            )
+            pg_metrics["actor/sc_correction"] = verl_F.masked_mean(sc_correction.detach(), effective_mask).item()
 
     else:
         raise ValueError(f"Invalid loss_type: {loss_type}. Must be 'reinforce' or 'ppo_clip'.")
