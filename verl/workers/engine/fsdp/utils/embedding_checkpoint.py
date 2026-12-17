@@ -14,7 +14,7 @@
 
 """Checkpoint layout for one explicitly selected, untied embedding."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 import torch
 
@@ -47,9 +47,21 @@ class EmbeddingLayout:
             yield f"{self.path}.chunks.{index}.weight", slice(start, min(start + self.chunk_rows, self.rows))
 
 
+def read_chunked_config(config):
+    """Read the versioned shard count and layout before opening any model shards."""
+    record = config.get("chunked_embedding")
+    if "world_size" in config or not isinstance(record, dict) or record.get("version") != 1:
+        raise ValueError("Unsupported chunked embedding checkpoint format")
+    world_size = record.get("world_size")
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError("Invalid chunked embedding world size")
+    fields = {k: v for k, v in record.items() if k not in ("version", "world_size")}
+    return world_size, EmbeddingLayout(**fields)
+
+
 def validate_embedding_resume(config, layout, world_size):
     """Optimizer parameter IDs depend on the original row partition and world size."""
-    if config.get("world_size") != world_size or config.get("chunked_embedding") != asdict(layout):
+    if read_chunked_config(config) != (world_size, layout):
         raise ValueError("Resuming a chunked embedding requires the same layout and world size")
 
 

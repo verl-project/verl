@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import asdict
+import json
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
 
+from verl.model_merger.fsdp_model_merger import FSDPModelMerger
 from verl.workers.engine.fsdp.models.chunked_embedding import ChunkedEmbedding
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPConfig
 from verl.workers.engine.fsdp.utils.embedding_checkpoint import (
     EmbeddingLayout,
     merge_embedding_state_dict,
@@ -102,7 +105,7 @@ def test_inconsistent_weights_fail(change):
 
 def test_validate_layout_before_loading_optimizer():
     layout = EmbeddingLayout("embed", 5, 3, 3)
-    config = {"chunked_embedding": asdict(layout), "world_size": 2}
+    config = FSDPConfig(FSDP_version=2, world_size=2).to_dict(layout)
     validate_embedding_resume(config, layout, 2)
     with pytest.raises(ValueError):
         validate_embedding_resume(config, layout, 4)
@@ -110,3 +113,30 @@ def test_validate_layout_before_loading_optimizer():
         validate_embedding_resume(config, EmbeddingLayout("embed", 5, 3, 4), 2)
     with pytest.raises(ValueError):
         validate_embedding_resume({"world_size": 2}, layout, 2)
+
+
+def test_merger_requires_layout_aware_reader(tmp_path, monkeypatch):
+    config = FSDPConfig(FSDP_version=2, world_size=1)
+    assert config.to_dict() == {"FSDP_version": 2, "world_size": 1}
+    layout = EmbeddingLayout("embed", 5, 3, 3)
+    metadata = config.to_dict(layout)
+    # Legacy mergers require this field before they can open the first shard.
+    assert "world_size" not in metadata
+    path = tmp_path / "fsdp_config.json"
+    path.write_text(json.dumps(metadata))
+    weight = torch.arange(15, dtype=torch.bfloat16).view(5, 3)
+    torch.save({key: weight[rows] for key, rows in layout.chunks()}, tmp_path / "model_world_size_1_rank_0.pt")
+    merger = FSDPModelMerger.__new__(FSDPModelMerger)
+    merger.config = SimpleNamespace(local_dir=tmp_path, operation="merge", hf_upload=False)
+    saved = {}
+    monkeypatch.setattr(merger, "save_hf_model_and_tokenizer", saved.update)
+    merger.merge_and_save()
+    assert set(saved) == {"embed.weight"}
+    torch.testing.assert_close(saved["embed.weight"], weight)
+
+    saved.clear()
+    metadata["chunked_embedding"]["version"] = 2
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="Unsupported"):
+        merger.merge_and_save()
+    assert not saved

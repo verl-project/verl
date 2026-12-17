@@ -97,7 +97,13 @@ class FSDPModelMerger(BaseModelMerger):
         with open(config_path) as f:
             config = json.load(f)
 
-        self._chunked_embedding = config.get("chunked_embedding")
+        self._chunked_embedding = None
+        if "chunked_embedding" in config:
+            from verl.workers.engine.fsdp.utils.embedding_checkpoint import read_chunked_config
+
+            world_size, self._chunked_embedding = read_chunked_config(config)
+            return world_size
+
         # Extract world size from the config
         world_size = config.get("world_size", None)
         if world_size is None:
@@ -241,11 +247,9 @@ class FSDPModelMerger(BaseModelMerger):
         merged_state_dict = self._load_and_merge_state_dicts(world_size, total_shards, mesh_shape, mesh_dim_names)
 
         if self._chunked_embedding is not None:
-            from verl.workers.engine.fsdp.utils.embedding_checkpoint import EmbeddingLayout, merge_embedding_state_dict
+            from verl.workers.engine.fsdp.utils.embedding_checkpoint import merge_embedding_state_dict
 
-            merged_state_dict = merge_embedding_state_dict(
-                merged_state_dict, EmbeddingLayout(**self._chunked_embedding)
-            )
+            merged_state_dict = merge_embedding_state_dict(merged_state_dict, self._chunked_embedding)
 
         if self.config.operation == "test":
             if not self.config.test_hf_dir:

@@ -68,6 +68,10 @@ requires PyTorch's ``FSDPModule.set_unshard_in_backward``.
 
 Resume sharded training with the same path, byte budget and world size.
 The sharded model and optimizer store separate parameters for each chunk.
+Use a layout-aware ``verl.model_merger`` to reconstruct the dense table.
+For chunked checkpoints, ``fsdp_config.json`` stores the world size inside
+the versioned ``chunked_embedding`` record. Older mergers stop with a missing
+world size error. Do not add a top-level world size to bypass this check.
 Rollout weight synchronization is unsupported.
 
 Training and rollout compatibility

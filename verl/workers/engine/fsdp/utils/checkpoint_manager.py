@@ -59,6 +59,15 @@ class FSDPConfig:
     FSDP_version: int
     world_size: int
 
+    def to_dict(self, layout: EmbeddingLayout | None = None) -> dict:
+        if layout is None:
+            return asdict(self)
+        # Older mergers require a top-level world_size. Stop them before they read chunk keys.
+        return {
+            "FSDP_version": self.FSDP_version,
+            "chunked_embedding": {"version": 1, "world_size": self.world_size, **asdict(layout)},
+        }
+
 
 class FSDPCheckpointManager(BaseCheckpointManager):
     """
@@ -523,12 +532,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 FSDP_version=fsdp_version(self.model),
                 world_size=self.world_size,
             )
-            metadata = asdict(fsdp_config)
             layout = EmbeddingLayout.from_model(unwrap_model)
-            if layout is not None:
-                metadata["chunked_embedding"] = asdict(layout)
             with open(fsdp_config_path, "w") as f:
-                json.dump(metadata, f, indent=4)
+                json.dump(fsdp_config.to_dict(layout), f, indent=4)
             self._save_lora_train_meta(local_path, unwrap_model)
 
         # wait for everyone to dump to local
