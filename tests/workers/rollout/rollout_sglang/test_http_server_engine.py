@@ -586,7 +586,7 @@ class TestHttpServerEngineAdapter:
 
             mock_request.assert_called_once_with(
                 "generate",
-                {"text": "Hello world"},
+                {"text": "Hello world", "return_logprob": False},
                 only_master=False,
                 extra_headers={"X-SMG-Routing-Key": "traj-42"},
             )
