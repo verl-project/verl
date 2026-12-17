@@ -12,9 +12,15 @@ fsdp_size: -1
 
 ulysses_parallel_size: 1
 
+# Context Parallel size (e.g. DSA CP for DeepSeek-V4.1). Mutually exclusive with ulysses_parallel_size > 1.
+context_parallel_size: 1
+
 expert_parallel_size: 1
 
 ple_parallel_size: 1
+
+# Embedding / Engram ExtraParallel size (VeOmni "emb" mesh axis, e.g. DeepSeek-V4.1 Engram tables).
+emb_parallel_size: 1
 
 freeze_ple_embeddings: false
 
@@ -98,6 +104,8 @@ load_balancing_loss_implementation: eager
 dsa_indexer_implementation: eager
 dsa_attention_implementation: eager
 mhc_implementation: eager
+engram_implementation: eager
+moe_router_implementation: eager
 qat_implementation: none
 
 force_use_huggingface: false

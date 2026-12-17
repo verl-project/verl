@@ -31,8 +31,10 @@ actor_rollout_ref:
       optimizer_offload: false
       fsdp_size: -1
       ulysses_parallel_size: 1
+      context_parallel_size: 1
       expert_parallel_size: 1
       ple_parallel_size: 1
+      emb_parallel_size: 1
       freeze_ple_embeddings: false
       frozen_ple_dtype: null
       mixed_precision: true
@@ -69,6 +71,8 @@ actor_rollout_ref:
       dsa_indexer_implementation: eager
       dsa_attention_implementation: eager
       mhc_implementation: eager
+      engram_implementation: eager
+      moe_router_implementation: eager
       qat_implementation: none
       force_use_huggingface: false
       enable_async_activation_offload: false
@@ -235,8 +239,10 @@ actor_rollout_ref:
       optimizer_offload: false
       fsdp_size: ${oc.select:actor_rollout_ref.actor.veomni.fsdp_size,-1}
       ulysses_parallel_size: ${oc.select:actor_rollout_ref.actor.veomni.ulysses_parallel_size,1}
+      context_parallel_size: 1
       expert_parallel_size: ${oc.select:actor_rollout_ref.actor.veomni.expert_parallel_size,1}
       ple_parallel_size: 1
+      emb_parallel_size: 1
       freeze_ple_embeddings: false
       frozen_ple_dtype: null
       mixed_precision: true
@@ -273,6 +279,8 @@ actor_rollout_ref:
       dsa_indexer_implementation: eager
       dsa_attention_implementation: eager
       mhc_implementation: eager
+      engram_implementation: eager
+      moe_router_implementation: eager
       qat_implementation: none
       force_use_huggingface: false
       enable_async_activation_offload: false
@@ -574,8 +582,10 @@ critic:
     optimizer_offload: false
     fsdp_size: -1
     ulysses_parallel_size: 1
+    context_parallel_size: 1
     expert_parallel_size: 1
     ple_parallel_size: 1
+    emb_parallel_size: 1
     freeze_ple_embeddings: false
     frozen_ple_dtype: null
     mixed_precision: true
@@ -612,6 +622,8 @@ critic:
     dsa_indexer_implementation: eager
     dsa_attention_implementation: eager
     mhc_implementation: eager
+    engram_implementation: eager
+    moe_router_implementation: eager
     qat_implementation: none
     force_use_huggingface: false
     enable_async_activation_offload: false
