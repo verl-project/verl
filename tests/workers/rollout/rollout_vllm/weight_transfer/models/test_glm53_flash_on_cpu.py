@@ -3,14 +3,8 @@
 """Check the GLM-5.3-Flash fixture without allocating the full checkpoint."""
 
 import pytest
-import torch
 
-from tests.workers.rollout.rollout_vllm.glm53_flash_weights import (
-    checkpoint_shapes,
-    flash_config,
-    iter_weights,
-    write_checkpoint,
-)
+from tests.workers.rollout.rollout_vllm.weight_transfer.models.glm53_flash import checkpoint_shapes, flash_config
 
 
 def test_glm53_flash_checkpoint_layout(tmp_path):
@@ -37,18 +31,3 @@ def test_glm53_flash_checkpoint_layout(tmp_path):
         prefix = f"model.layers.3.mlp.experts.{expert}."
         assert shapes[prefix + "gate_proj.weight"] == shapes[prefix + "up_proj.weight"] == (2048, 4096)
         assert shapes[prefix + "down_proj.weight"] == (4096, 2048)
-
-
-def test_glm53_flash_weight_stream(tmp_path):
-    shapes = {"model.norm.weight": (64,), "lm_head.weight": (32, 64)}
-    write_checkpoint(tmp_path, shapes)
-    first = dict(iter_weights(tmp_path, torch.device("cpu")))
-    assert first.keys() == shapes.keys()
-    for name, tensor in first.items():
-        assert tensor.shape == shapes[name]
-        assert tensor.dtype == torch.bfloat16
-    assert first["model.norm.weight"].min() > 0.8
-    assert 0 < first["lm_head.weight"].abs().max() < 0.03
-    write_checkpoint(tmp_path, shapes)
-    second = dict(iter_weights(tmp_path, torch.device("cpu")))
-    torch.testing.assert_close(first, second, rtol=0, atol=0)

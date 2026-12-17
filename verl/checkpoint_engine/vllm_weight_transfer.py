@@ -24,6 +24,7 @@ import ray
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
+from verl.utils.distributed.device import is_torch_npu_available
 from verl.utils.distributed.net_utils import get_free_port
 
 try:
@@ -34,7 +35,7 @@ except ImportError:
     _vllm_dtensor_layout = None
 
 VLLM_NATIVE_BACKENDS: dict[str, str] = {
-    "vllm_ipc": "ipc",
+    "vllm_ipc": "npu_ipc" if is_torch_npu_available(check_device=False) else "ipc",
     "vllm_nccl": "nccl",
     "vllm_sparse_nccl": "sparse_nccl",
     "vllm_sharded_rdt": "sharded_rdt",
@@ -287,10 +288,21 @@ def _build_trainer_init_info(
     trainer_kwargs: dict[str, Any],
 ) -> Any:
     kw = dict(trainer_kwargs)
-    if backend == "ipc":
-        from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+    if backend in ("ipc", "npu_ipc"):
+        if backend == "npu_ipc":
+            from vllm.plugins import load_general_plugins
+            from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
 
-        return IPCTrainerInitInfo(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
+            # A standalone trainer does not construct a vLLM engine. Load the Ascend
+            # plugin here too so both factories know about npu_ipc in this process.
+            load_general_plugins()
+            init_cls = NPUIPCTrainerInitInfo
+        else:
+            from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+
+            init_cls = IPCTrainerInitInfo
+
+        return init_cls(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
     if backend == "nccl":
         from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
 
@@ -555,6 +567,6 @@ for _ce_name, _wt_name in VLLM_NATIVE_BACKENDS.items():
         type(
             f"VLLM{_wt_name.upper()}CheckpointEngine",
             (VLLMWeightTransferCheckpointEngine,),
-            {"vllm_backend": _wt_name, "is_colocated": _wt_name == "ipc"},
+            {"vllm_backend": _wt_name, "is_colocated": _ce_name == "vllm_ipc"},
         )
     )

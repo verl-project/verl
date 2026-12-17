@@ -3,8 +3,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """Offline GLM-5.3-Flash text fixture for testing verl's vLLM rollout."""
 
-from pathlib import Path
-
 import torch
 
 
@@ -56,24 +54,3 @@ def checkpoint_shapes(config) -> dict[str, tuple[int, ...]]:
         else:
             shapes[name] = tuple(tensor.shape)
     return shapes
-
-
-def write_checkpoint(path: Path, shapes: dict[str, tuple[int, ...]]):
-    """Sample once on CPU. Both rollout startup and IPC read the same BF16 shards."""
-    from huggingface_hub import save_torch_state_dict
-
-    generator = torch.Generator().manual_seed(20260915)
-    state = {}
-    for name, shape in shapes.items():
-        low, high = (0.9, 1.1) if name.endswith("norm.weight") else (-0.02, 0.02)
-        state[name] = torch.empty(shape, dtype=torch.bfloat16).uniform_(low, high, generator=generator)
-    save_torch_state_dict(state, path, max_shard_size="1GB", metadata={"format": "pt"})
-
-
-def iter_weights(path: Path, device: torch.device):
-    from safetensors import safe_open
-
-    for shard in sorted(path.glob("model*.safetensors")):
-        with safe_open(shard, framework="pt") as tensors:
-            for name in tensors.keys():
-                yield name, tensors.get_tensor(name).to(device)

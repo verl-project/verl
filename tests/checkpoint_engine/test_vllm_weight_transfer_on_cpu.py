@@ -266,6 +266,48 @@ def test_engine_weight_source_local_shard_spec_3tuple(monkeypatch):
     assert len(items) == 1 and items[0][0] == "w0" and tuple(items[0][1].shape) == (2, 3)
 
 
+@pytest.mark.parametrize("backend", ["ipc", "npu_ipc"])
+def test_vllm_ipc_uses_matching_trainer_and_rollout_backends(monkeypatch, backend):
+    import runpy
+
+    from verl.checkpoint_engine import vllm_weight_transfer
+    from verl.utils.distributed import device
+
+    # Registration happens on import, before workers have necessarily selected a device.
+    monkeypatch.setattr(
+        device, "is_torch_npu_available", lambda check_device: backend == "npu_ipc" and not check_device
+    )
+    monkeypatch.setattr(CheckpointEngineRegistry, "_registry", {})
+    module = runpy.run_path(vllm_weight_transfer.__file__)
+    resolve = module["resolve_vllm_weight_transfer_backend"]
+    assert resolve("vllm_ipc") == backend
+    assert resolve("naive") is None
+    other = "ipc" if backend == "npu_ipc" else "npu_ipc"
+    with pytest.raises(ValueError, match="requires vLLM weight_transfer_config"):
+        resolve("vllm_ipc", {"weight_transfer_config": {"backend": other}})
+
+    events = _install_fake_vllm_weight_transfer(monkeypatch)
+    plugins = SimpleNamespace(load_general_plugins=lambda: events.append(("plugins",)))
+    monkeypatch.setitem(sys.modules, "vllm.plugins", plugins)
+    if backend == "npu_ipc":
+        path = "vllm_ascend.distributed.weight_transfer.npu_ipc_engine"
+        monkeypatch.setitem(sys.modules, path, SimpleNamespace(NPUIPCTrainerInitInfo=SimpleNamespace))
+    else:
+        path = "vllm.distributed.weight_transfer.ipc_engine"
+        monkeypatch.setitem(sys.modules, path, SimpleNamespace(IPCTrainerInitInfo=SimpleNamespace))
+
+    engine = CheckpointEngineRegistry.new("vllm_ipc", bucket_size=2048 << 20)
+    assert engine.is_colocated and engine.vllm_backend == backend
+    engine.configure_targets([_FakeServerHandle("r0", [])], [2])
+    actor = object()
+    for step in (1, 2):
+        asyncio.run(engine.send_weights(actor, global_steps=step))
+    if backend == "npu_ipc":
+        assert events.pop(0) == ("plugins",)
+    assert [name for name, _ in events] == ["trainer_init", "send_weights", "send_weights"]
+    assert events[0][1] == SimpleNamespace(rank=0, packed=True, packed_buffer_size_bytes=2048 << 20)
+
+
 def test_vllm_nccl_checkpoint_engine_reuse_and_reinit(monkeypatch):
     events = _install_fake_vllm_weight_transfer(monkeypatch)
     monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", lambda refs: list(refs))
@@ -822,6 +864,7 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "")
 
     # vllm_ipc enables VLLM_ALLOW_INSECURE_SERIALIZATION for CUDA IPC handle RPCs.
+    monkeypatch.setitem(VLLM_NATIVE_BACKENDS, "vllm_ipc", "ipc")
     monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
     monkeypatch.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION", raising=False)
     ek = {}
@@ -829,6 +872,17 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     assert ek["weight_transfer_config"] == {"backend": "ipc"}
     assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "1"
     assert os.environ.get("VLLM_RELOAD_MODE") == "direct"
+
+    with monkeypatch.context() as npu:
+        npu.setitem(VLLM_NATIVE_BACKENDS, "vllm_ipc", "npu_ipc")
+        npu.setattr(mod, "is_torch_npu_available", lambda check_device=False: True)
+        npu.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION")
+        npu.delenv("VLLM_RELOAD_MODE")
+        ek = {}
+        _make_server("vllm_ipc")._preprocess_engine_kwargs(ek)
+        assert ek["weight_transfer_config"] == {"backend": "npu_ipc"}
+        assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "1"
+        assert "VLLM_RELOAD_MODE" not in os.environ
 
     # vllm_nccl wires weight_transfer_config + VLLM_RELOAD_MODE=direct.
     monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
