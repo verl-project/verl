@@ -1034,6 +1034,12 @@ class FSDPEngine(BaseEngine):
                 return self._merged_lora_per_tensor_param(), None
         else:
             params = self.module.state_dict()
+            path = getattr(self.module, "_verl_chunked_embedding_path", None)
+            if path:
+                # Order DTensor references on every rank before gathering. The HF writer
+                # can then release the complete embedding before buffering other weights.
+                prefix = f"{path}.chunks."
+                params = dict(sorted(params.items(), key=lambda item: not item[0].startswith(prefix)))
 
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 

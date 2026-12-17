@@ -95,9 +95,11 @@ def merge_embedding_stream(items, layout, *, dtype=None, rename=None):
         if weight is None:
             weight = torch.empty((layout.rows, layout.dim), device="cpu", dtype=dtype or tensor.dtype)
         weight[rows].copy_(tensor.detach())
+        if not pending:
+            yield target, weight
+            weight = None  # Release before requesting the next collective. Keep checking for duplicates.
     if pending:
         raise ValueError(f"Missing embedding chunks: {sorted(pending)}")
-    yield target, weight
 
 
 def merge_embedding_state_dict(state_dict, layout=None):

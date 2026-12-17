@@ -195,6 +195,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             shard[name] = tensor if name == merged_weight else tensor.detach().contiguous().to("cpu", copy=True)
             shard_bytes += nbytes
             total_size += nbytes
+            if name == merged_weight:
+                flush_shard()
+                del tensor  # The loop otherwise retains the full table while requesting the next tensor.
 
         if self.rank != 0:
             return

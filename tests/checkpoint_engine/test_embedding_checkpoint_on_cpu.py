@@ -13,15 +13,19 @@
 # limitations under the License.
 
 import json
+import weakref
 from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import load_file
 from torch import nn
 
 from verl.model_merger.fsdp_model_merger import FSDPModelMerger
+from verl.workers.engine.fsdp import transformer_impl
 from verl.workers.engine.fsdp.models.chunked_embedding import ChunkedEmbedding
-from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPConfig
+from verl.workers.engine.fsdp.utils import checkpoint_manager
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager, FSDPConfig
 from verl.workers.engine.fsdp.utils.embedding_checkpoint import (
     EmbeddingLayout,
     merge_embedding_state_dict,
@@ -78,6 +82,52 @@ def test_hf_stream_copies_reused_buffers_into_final_rows():
     merged = dict(merge_embedding_stream(source(), layout, dtype=torch.bfloat16, rename=lambda key: f"model.{key}"))
     expected = (torch.arange(5) // 2)[:, None].expand(-1, 3).bfloat16()
     torch.testing.assert_close(merged["model.embed.weight"], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("head_first", [False, True])
+def test_hf_export_releases_table_before_gathering_other_weights(tmp_path, monkeypatch, head_first):
+    model = nn.Module()
+    dense = nn.Embedding(5, 3)
+    layers = [("embed", ChunkedEmbedding(dense, 24)), ("head", nn.Linear(3, 2, bias=False))]
+    for name, layer in reversed(layers) if head_first else layers:
+        model.add_module(name, layer)
+    model._verl_chunked_embedding_path = "embed"
+    model.get_expanded_tied_weights_keys = lambda **kwargs: {}
+    engine = SimpleNamespace(
+        module=model,
+        model_config=SimpleNamespace(lora={}, hf_config=SimpleNamespace(model_type="llama")),
+        _is_offload_param=False,
+        _uses_fsdp2_cpu_offload_policy=False,
+    )
+    monkeypatch.setattr(transformer_impl, "fsdp_version", lambda _: 2)
+    monkeypatch.setattr(transformer_impl, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(transformer_impl, "log_gpu_memory_usage", lambda *args, **kwargs: None)
+    tensors, _ = transformer_impl.FSDPEngine._get_per_tensor_param(engine)
+    saved = []
+    save_file = checkpoint_manager.save_file
+
+    def record(shard, *args, **kwargs):
+        if "embed.weight" in shard:
+            assert set(shard) == {"embed.weight"}
+            saved.append(weakref.ref(shard["embed.weight"]))
+        save_file(shard, *args, **kwargs)
+
+    def stream():
+        for _ in model.embed.chunks:
+            yield next(tensors)
+        assert len(saved) == 1 and saved[0]() is None
+        yield from tensors
+
+    monkeypatch.setattr(checkpoint_manager, "save_file", record)
+    manager = FSDPCheckpointManager.__new__(FSDPCheckpointManager)
+    manager.rank, manager.model, manager.hf_export_dtype = 0, model, torch.bfloat16
+    manager.per_tensor_param_fn = lambda: (stream(), None)
+    manager._save_hf_weights_from_per_tensor_param(str(tmp_path))
+    index = json.loads((tmp_path / "model.safetensors.index.json").read_text())
+    files = index["weight_map"]
+    assert files["embed.weight"] != files["head.weight"]
+    for key, param in [("embed.weight", dense.weight), ("head.weight", model.head.weight)]:
+        torch.testing.assert_close(load_file(tmp_path / files[key])[key], param.bfloat16())
 
 
 def test_requires_explicit_layout():
