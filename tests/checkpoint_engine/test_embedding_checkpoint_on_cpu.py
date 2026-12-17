@@ -1,0 +1,112 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from dataclasses import asdict
+
+import pytest
+import torch
+from torch import nn
+
+from verl.workers.engine.fsdp.models.chunked_embedding import ChunkedEmbedding
+from verl.workers.engine.fsdp.utils.embedding_checkpoint import (
+    EmbeddingLayout,
+    merge_embedding_state_dict,
+    merge_embedding_stream,
+    validate_embedding_resume,
+)
+
+
+def test_checkpoint_resume_and_export(tmp_path):
+    def build_model():
+        model = nn.Module()
+        model.embed = ChunkedEmbedding(nn.Embedding(25, 4, padding_idx=1), 32)
+        model._verl_chunked_embedding_path = "embed"
+        model.other = nn.Module()
+        model.other.chunks = nn.ModuleList([nn.Embedding(2, 3)])
+        return model, torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    def update(model, opt):
+        opt.zero_grad()
+        model.embed(torch.tensor([0, 1, 8, 20, 24])).square().sum().backward()
+        opt.step()
+
+    model, opt = build_model()
+    update(model, opt)
+    layout = EmbeddingLayout.from_model(model)
+    path = tmp_path / "checkpoint.pt"
+    torch.save((model.state_dict(), opt.state_dict()), path)
+    restored, new_opt = build_model()
+    state, optimizer_state = torch.load(path, weights_only=True)
+    restored.load_state_dict(state)
+    new_opt.load_state_dict(optimizer_state)
+    update(restored, new_opt)
+    update(model, opt)
+    for expected, actual in zip(model.parameters(), restored.parameters(), strict=True):
+        torch.testing.assert_close(expected, actual, rtol=0, atol=0)
+
+    # File order need not match row order, especially beyond index 9.
+    state = dict(sorted(restored.state_dict().items()))
+    merged = merge_embedding_state_dict(state, layout)
+    assert set(merged) == {"embed.weight", "other.chunks.0.weight"}
+    assert merged["other.chunks.0.weight"] is state["other.chunks.0.weight"]
+    torch.testing.assert_close(merged["embed.weight"], model.embed(torch.arange(25)), rtol=0, atol=0)
+
+
+def test_hf_stream_copies_reused_buffers_into_final_rows():
+    layout = EmbeddingLayout("embed", 5, 3, 2)
+    buffer = torch.empty(2, 3)
+
+    def source():
+        for i, count in ((1, 2), (0, 2), (2, 1)):
+            yield f"model.embed.chunks.{i}.weight", buffer[:count].fill_(i)
+        buffer.zero_()
+
+    merged = dict(merge_embedding_stream(source(), layout, dtype=torch.bfloat16, rename=lambda key: f"model.{key}"))
+    expected = (torch.arange(5) // 2)[:, None].expand(-1, 3).bfloat16()
+    torch.testing.assert_close(merged["model.embed.weight"], expected, rtol=0, atol=0)
+
+
+def test_requires_explicit_layout():
+    model = nn.Module()
+    model.chunks = nn.ModuleList([nn.Embedding(2, 3)])
+    state = model.state_dict()
+    assert merge_embedding_state_dict(state, EmbeddingLayout.from_model(model)) is state
+
+
+@pytest.mark.parametrize("change", ["missing", "extra", "wrong_shape", "duplicate"])
+def test_inconsistent_weights_fail(change):
+    layout = EmbeddingLayout("embed", 5, 3, 3)
+    state = {"embed.chunks.0.weight": torch.empty(3, 3), "embed.chunks.1.weight": torch.empty(2, 3)}
+    if change == "missing":
+        del state["embed.chunks.0.weight"]
+    elif change == "extra":
+        state["embed.chunks.2.weight"] = torch.empty(2, 3)
+    elif change == "wrong_shape":
+        state["embed.chunks.0.weight"] = torch.empty(4, 3)
+    else:
+        state["embed.weight"] = torch.empty(5, 3)
+    with pytest.raises(ValueError):
+        merge_embedding_state_dict(state, layout)
+
+
+def test_validate_layout_before_loading_optimizer():
+    layout = EmbeddingLayout("embed", 5, 3, 3)
+    config = {"chunked_embedding": asdict(layout), "world_size": 2}
+    validate_embedding_resume(config, layout, 2)
+    with pytest.raises(ValueError):
+        validate_embedding_resume(config, layout, 4)
+    with pytest.raises(ValueError):
+        validate_embedding_resume(config, EmbeddingLayout("embed", 5, 3, 4), 2)
+    with pytest.raises(ValueError):
+        validate_embedding_resume({"world_size": 2}, layout, 2)
