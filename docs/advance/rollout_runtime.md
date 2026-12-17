@@ -48,7 +48,7 @@ Ray-managed `pip`, `uv` and `conda` installs conflict with this override.
 | V1 trainer mode | Checkpoint worker | Transfer to vLLM |
 | --- | --- | --- |
 | `sync`, `colocate_async` | Existing training worker | `naive` over local IPC or shared memory |
-| `separate_async` | New worker in rollout Python | `hccl_native` to the receiver, then local IPC or shared memory |
+| `separate_async` | New worker in rollout Python | `nccl` (HCCL on Ascend) to the receiver, then local IPC or shared memory |
 
 In both cases the Ray server actor and its engine processes use rollout Python.
 The replica controller and training adapter can import the server class without
@@ -72,15 +72,16 @@ actor_rollout_ref:
     nnodes: 1
     n_gpus_per_node: 1
     checkpoint_engine:
-      backend: hccl_native
+      backend: nccl
 ```
 
-The existing Ascend `nccl` backend imports vLLM and vLLM Ascend on both sides.
-Choose `hccl_native` when the trainer lacks those packages. The trainer and
-receiver have separate default groups. A TCP store connects their ranks
-using `torch_npu._C._distributed_c10d.ProcessGroupHCCL`. Check that your
-torch_npu version provides this private binding. Both endpoints must select
-the same backend.
+On Ascend, `nccl` selects `HCCLCheckpointEngine`. With no rollout interpreter
+override it keeps the existing vLLM Ascend communicator. Setting
+`rollout.runtime.py_executable` selects native HCCL automatically. The trainer
+sends that choice to every receiver with the group metadata. A TCP store
+connects the two independent process groups using
+`torch_npu._C._distributed_c10d.ProcessGroupHCCL`. Check that your torch_npu
+version provides this private binding.
 
 ## Compatibility
 

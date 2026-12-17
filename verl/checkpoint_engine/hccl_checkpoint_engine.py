@@ -14,6 +14,7 @@
 import logging
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import AsyncGenerator, Generator, Protocol
@@ -42,6 +43,7 @@ class MasterMetadata:
     zmq_port: int
     dist_ip: str
     dist_port: int
+    use_native_hccl: bool = False
 
 
 class _HCCLCommunicator(Protocol):
@@ -115,7 +117,10 @@ class HCCLCheckpointEngine(CheckpointEngine):
         rebuild_group (bool): Whether to rebuild the HCCL process group in each update. Defaults to False.
         is_master (bool): Whether the current process is the master process. Defaults to False.
         rollout_dtype (torch.dtype): The dtype of the weights received from rollout workers. Defaults to torch.bfloat16.
+        rollout_runtime: The trainer's rollout runtime settings, if configured.
     """
+
+    needs_rollout_runtime = True
 
     def __init__(
         self,
@@ -124,11 +129,13 @@ class HCCLCheckpointEngine(CheckpointEngine):
         rebuild_group: bool = False,
         is_master: bool = False,
         rollout_dtype: torch.dtype = torch.bfloat16,
+        rollout_runtime: Mapping | None = None,
     ) -> None:
         self.bucket_size = bucket_size
         self.group_name = group_name
         self.rebuild_group = rebuild_group
         self.rollout_dtype = rollout_dtype
+        self.use_native_hccl = (rollout_runtime or {}).get("py_executable") is not None
         self.pyhccl = None
         self.device = torch.npu.current_device()
 
@@ -139,14 +146,19 @@ class HCCLCheckpointEngine(CheckpointEngine):
             self._start_zmq_server()
             self.dist_port, _ = get_free_port(self.ip)
 
-    def prepare(self) -> MasterMetadata:
+    def prepare(self) -> MasterMetadata | None:
         self.send_buf = torch.zeros(self.bucket_size, dtype=torch.uint8, device="npu")
         self.recv_buf = torch.zeros(self.bucket_size, dtype=torch.uint8, device="npu")
 
-        return (
-            MasterMetadata(zmq_ip=self.ip, zmq_port=self.zmq_port, dist_ip=self.ip, dist_port=self.dist_port)
-            if self.is_master
-            else None
+        if not self.is_master:
+            return None
+        # Both sides must use the same communicator even when only rollout has vLLM installed.
+        return MasterMetadata(
+            zmq_ip=self.ip,
+            zmq_port=self.zmq_port,
+            dist_ip=self.ip,
+            dist_port=self.dist_port,
+            use_native_hccl=self.use_native_hccl,
         )
 
     def finalize(self):
@@ -204,6 +216,8 @@ class HCCLCheckpointEngine(CheckpointEngine):
         self.socket.setsockopt_string(zmq.SUBSCRIBE, self.topic)
 
     def _create_communicator(self, rank: int, world_size: int, metadata: MasterMetadata) -> _HCCLCommunicator:
+        if metadata.use_native_hccl:
+            return _NativeHCCLCommunicator(rank, world_size, metadata)
         return stateless_init_process_group(metadata.dist_ip, metadata.dist_port, rank, world_size, self.device)
 
     def init_process_group(self, rank: int, world_size: int, master_metadata: MasterMetadata):
@@ -420,11 +434,3 @@ class _NativeHCCLCommunicator:
 
     def close(self) -> None:
         self.group.shutdown()
-
-
-@CheckpointEngineRegistry.register("hccl_native")
-class NativeHCCLCheckpointEngine(HCCLCheckpointEngine):
-    """Opt-in Ascend transport using torch_npu on both sides, without inference libraries."""
-
-    def _create_communicator(self, rank: int, world_size: int, metadata: MasterMetadata) -> _HCCLCommunicator:
-        return _NativeHCCLCommunicator(rank, world_size, metadata)

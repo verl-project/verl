@@ -15,7 +15,7 @@ case "$mode" in
         extra=(
             actor_rollout_ref.rollout.nnodes=1
             actor_rollout_ref.rollout.n_gpus_per_node=1
-            actor_rollout_ref.rollout.checkpoint_engine.backend=hccl_native
+            actor_rollout_ref.rollout.checkpoint_engine.backend=nccl
             trainer.v1.separate_async.parameter_sync_step=1
             trainer.v1.separate_async.watermark_batches=1
         ) ;;

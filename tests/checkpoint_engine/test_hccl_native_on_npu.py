@@ -39,9 +39,11 @@ async def _worker(rank: int, rendezvous: str):
     dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
     store = dist.FileStore(rendezvous, 2)
     print(f"rank={rank} python={sys.executable}", flush=True)
+    # Only the trainer sees the override. The receiver must follow the master's metadata.
+    runtime = {"py_executable": os.getenv("VERL_ROLLOUT_PYTHON", sys.executable)} if rank == 0 else None
     for rebuild in (False, True):
         engine = CheckpointEngineRegistry.new(
-            "hccl_native", bucket_size=4096, is_master=rank == 0, rebuild_group=rebuild
+            "nccl", bucket_size=4096, is_master=rank == 0, rebuild_group=rebuild, rollout_runtime=runtime
         )
         for step in range(2):
             metadata = engine.prepare()
@@ -50,6 +52,7 @@ async def _worker(rank: int, rendezvous: str):
                 store.set(key, json.dumps(asdict(metadata)))
             else:
                 metadata = MasterMetadata(**json.loads(store.get(key)))
+            assert metadata.use_native_hccl
             engine.init_process_group(rank, 2, metadata)
             # Cover packed small tensors and a single tensor spanning eight buckets.
             expected = {

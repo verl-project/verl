@@ -310,7 +310,7 @@ checkpoint_engine:
   # Target class for checkpoint engine config
   _target_: verl.workers.config.CheckpointEngineConfig
 
-  # Backend for checkpoint engine: naive, nccl, nixl, hccl_native, delta_sharded, sharded_nixl,
+  # Backend for checkpoint engine: naive, nccl, nixl, delta_sharded, sharded_nixl,
   # vllm_ipc, vllm_nccl, vllm_sparse_nccl, vllm_sharded_rdt, vllm_nccl_m2n
   backend: naive
 
