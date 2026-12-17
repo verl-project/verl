@@ -572,6 +572,23 @@ class TestHttpServerEngineAdapter:
                     "return_logprob": True,
                 },
                 only_master=False,
+                extra_headers=None,
+            )
+
+    def test_generate_with_routing_key(self, mock_launch_server_process, basic_adapter_kwargs):
+        """Test generate forwards a sticky routing key as the X-SMG-Routing-Key header."""
+        adapter = HttpServerAdapter(**basic_adapter_kwargs)
+
+        with patch.object(adapter, "_make_request") as mock_request:
+            mock_request.return_value = {"text": "Generated text"}
+
+            adapter.generate(prompt="Hello world", routing_key="traj-42")
+
+            mock_request.assert_called_once_with(
+                "generate",
+                {"text": "Hello world"},
+                only_master=False,
+                extra_headers={"X-SMG-Routing-Key": "traj-42"},
             )
 
     def test_flush_cache(self, mock_launch_server_process, basic_adapter_kwargs):
