@@ -228,6 +228,8 @@ def hf_processor(name_or_path, **kwargs):
                 model_class = Glm46VModel
             case "MllamaProcessor":
                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
+            case "MiniMaxVLProcessor" | "MiniMaxM3VLProcessor" if config.model_type == "minimax_m3_vl":
+                pass  # Text positions are 1D; vision RoPE is applied inside the vision tower.
             case "Gemma4Processor":
                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                 # per-image-token check (which Qwen's processor lacks).
