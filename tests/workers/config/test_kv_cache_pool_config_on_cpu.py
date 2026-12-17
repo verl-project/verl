@@ -131,3 +131,13 @@ def test_rollout_cache_pool_disabled_allows_user_kv_transfer_config():
         name="vllm",
         engine_kwargs={"vllm": {"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector"}}},
     )
+
+
+def test_rollout_cache_pool_rejects_hyphenated_user_kv_transfer_config():
+    # "kv-transfer-config" reaches vLLM as the same CLI flag and would be overwritten silently.
+    with pytest.raises(ValueError, match="conflicts with kv_cache_pool.enabled"):
+        RolloutConfig(
+            name="vllm",
+            kv_cache_pool={"enabled": True},
+            engine_kwargs={"vllm": {"kv-transfer-config": {"kv_connector": "MooncakeStoreConnector"}}},
+        )

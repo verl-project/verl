@@ -71,6 +71,7 @@ from verl.workers.rollout.utils import (
 )
 from verl.workers.rollout.vllm.kv_cache_pool import (
     build_kv_transfer_config,
+    check_pool_invalidation,
     materialize_mooncake_config,
     mooncake_json_path,
 )
@@ -1780,6 +1781,7 @@ class vLLMReplica(RolloutReplica):
             kv_cache_pool=pool,
             kv_buffer_device=get_device_name(),
         )
+        check_pool_invalidation(self.config.external_kv_cache_invalidation, kv_cfg)
         job_id = ray.get_runtime_context().get_job_id()
         env_vars = {
             "PYTHONHASHSEED": "0",

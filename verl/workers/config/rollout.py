@@ -521,7 +521,8 @@ class RolloutConfig(BaseConfig):
                     )
             # The pool builds kv_transfer_config itself and would silently overwrite a user payload.
             vllm_kwargs = (self.engine_kwargs or {}).get("vllm") or {}
-            if vllm_kwargs.get("kv_transfer_config"):
+            # Both spellings reach vLLM as the same CLI flag (see _check_salted_kv_connectors).
+            if vllm_kwargs.get("kv_transfer_config") or vllm_kwargs.get("kv-transfer-config"):
                 raise ValueError("engine_kwargs.vllm.kv_transfer_config conflicts with kv_cache_pool.enabled=True")
 
         if self.external_kv_cache_invalidation == "salt":

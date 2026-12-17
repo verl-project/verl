@@ -31,10 +31,12 @@ from verl.workers.rollout.vllm.kv_cache_pool import (
     build_mooncake_master_cmd,
     build_pd_kv_transfer_config,
     build_pd_store_connector_config,
+    check_pool_invalidation,
     materialize_mooncake_config,
     mooncake_json_path,
     probe_tcp,
     setup_kv_cache_pool,
+    warn_if_shared_reset,
 )
 
 
@@ -974,3 +976,63 @@ def test_materialize_npu_skips_gpu_sleep_rules(tmp_path):
     with patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="npu"):
         materialize_mooncake_config(config, {"MOONCAKE_CONFIG_PATH": str(dest)})
     assert json.loads(dest.read_text())["protocol"] == "ascend"
+
+
+def test_check_pool_invalidation_accepts_gpu_store_under_salt():
+    kv_cfg = build_kv_transfer_config(
+        is_npu=False, kv_cache_pool=KVCachePoolConfig(enabled=True), kv_buffer_device="cuda"
+    )
+    check_pool_invalidation("salt", kv_cfg)
+
+
+def test_check_pool_invalidation_rejects_unverified_npu_store_under_salt():
+    # RolloutConfig cannot see this connector: the pool builds it after config validation.
+    kv_cfg = build_kv_transfer_config(
+        is_npu=True, kv_cache_pool=KVCachePoolConfig(enabled=True), kv_buffer_device="npu"
+    )
+    with pytest.raises(ValueError, match="AscendStoreConnector"):
+        check_pool_invalidation("salt", kv_cfg)
+
+
+def test_check_pool_invalidation_ignores_reset():
+    kv_cfg = build_kv_transfer_config(
+        is_npu=True, kv_cache_pool=KVCachePoolConfig(enabled=True), kv_buffer_device="npu"
+    )
+    check_pool_invalidation("reset", kv_cfg)
+
+
+def _warn_cfg(*, enabled=True, invalidation="reset", pd=False, auto_start=True):
+    return OmegaConf.create(
+        {
+            "external_kv_cache_invalidation": invalidation,
+            "disaggregation": {"enabled": pd},
+            "kv_cache_pool": {"enabled": enabled, "mooncake_master": {"auto_start": auto_start, "address": None}},
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({}, True),
+        ({"invalidation": "salt"}, False),
+        ({"enabled": False}, False),
+    ],
+)
+def test_warn_if_shared_reset(kwargs, expected, caplog):
+    with caplog.at_level("WARNING", logger="verl.workers.rollout.vllm.kv_cache_pool"):
+        assert warn_if_shared_reset(_warn_cfg(**kwargs)) is expected
+    assert ("remove_all" in caplog.text) is expected
+
+
+def test_warn_if_shared_reset_pd_explains_salt_gap(caplog):
+    with caplog.at_level("WARNING", logger="verl.workers.rollout.vllm.kv_cache_pool"):
+        warn_if_shared_reset(_warn_cfg(pd=True))
+    assert "PD rollout does not support 'salt'" in caplog.text
+
+
+def test_setup_warns_even_without_auto_start(caplog):
+    with _patch_setup_ray() as p, caplog.at_level("WARNING", logger="verl.workers.rollout.vllm.kv_cache_pool"):
+        setup_kv_cache_pool(_warn_cfg(auto_start=False))
+    p.options.assert_not_called()
+    assert "remove_all" in caplog.text

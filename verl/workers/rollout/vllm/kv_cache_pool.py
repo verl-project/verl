@@ -15,6 +15,7 @@
 
 import atexit
 import json
+import logging
 import math
 import socket
 import subprocess
@@ -35,6 +36,8 @@ from verl.workers.config.kv_cache_pool import (
     MooncakeMasterConfig,
     MooncakeStoreConfig,
 )
+
+logger = logging.getLogger(__name__)
 
 _FREE_PORT_ATTEMPTS = 3
 _ADDR_IN_USE_MARKS = ("address already in use", "eaddrinuse")
@@ -474,6 +477,47 @@ class MooncakeMasterActor:
             pass
 
 
+_SHARED_RESET_WARNING = (
+    "rollout.kv_cache_pool is enabled with external_kv_cache_invalidation='reset'. Each replica's "
+    "weight-update reset runs remove_all(force=True) on the shared Mooncake master, so N replicas "
+    "clear the whole pool N times per update. vLLM requires that no Mooncake lookup or transfer is in "
+    "flight on any client during that reset, but verl only pauses the replica that resets. Synchronous "
+    "training pauses every replica before any resumes, so there the cost is redundant work; if "
+    "replicas update weights at different times, a reset can race with other replicas' lookups and "
+    "transfers. Prefer external_kv_cache_invalidation='salt' for non-PD rollout."
+)
+_SHARED_RESET_WARNING_PD = (
+    " PD rollout does not support 'salt' yet, so PD with kv_cache_pool must keep 'reset'; keep its "
+    "weight updates synchronous across replicas."
+)
+
+
+def warn_if_shared_reset(rollout_cfg) -> bool:
+    """Warn on the driver when a shared pool uses the global ``reset`` invalidation."""
+    pool = rollout_cfg.get("kv_cache_pool")
+    if pool is None or not pool.get("enabled", False):
+        return False
+    if rollout_cfg.get("external_kv_cache_invalidation", "reset") != "reset":
+        return False
+    disagg = rollout_cfg.get("disaggregation") or {}
+    message = _SHARED_RESET_WARNING + (_SHARED_RESET_WARNING_PD if disagg.get("enabled", False) else "")
+    logger.warning(message)
+    return True
+
+
+def check_pool_invalidation(external_kv_cache_invalidation: str, kv_transfer_config: dict) -> None:
+    """Validate ``salt`` against the connector the pool actually builds.
+
+    RolloutConfig only checks ``engine_kwargs.vllm.kv_transfer_config``, which kv_cache_pool forbids,
+    so without this the pool's own connector (AscendStoreConnector on NPU) was never checked.
+    """
+    if external_kv_cache_invalidation != "salt":
+        return
+    from verl.workers.config.rollout import _check_salted_kv_connectors
+
+    _check_salted_kv_connectors({"vllm": {"kv_transfer_config": kv_transfer_config}})
+
+
 _registered_stop_hooks: set[tuple[str, str]] = set()
 
 
@@ -491,6 +535,7 @@ def setup_kv_cache_pool(rollout_cfg) -> None:
     pool = rollout_cfg.get("kv_cache_pool")
     if pool is None or not pool.get("enabled", False):
         return
+    warn_if_shared_reset(rollout_cfg)
     if not pool.mooncake_master.auto_start:
         return
 
