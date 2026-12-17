@@ -59,11 +59,15 @@ def rollout(path: Path, *, tensor_parallel_size: int, backend: str | None = None
         llm.llm_engine.engine_core.shutdown()
 
 
-def cold_signature(path: Path, **kwargs):
-    with rollout(path, **kwargs) as reference:
-        expected = signature(reference)
-        assert all(math.isfinite(logprob) for seq in expected for _, logprob in seq)
-        return expected
+def cold_signatures(paths: tuple[Path, Path], **kwargs):
+    references = {}
+    for path in paths:
+        with rollout(path, **kwargs) as reference:
+            expected = signature(reference)
+            assert all(math.isfinite(logprob) for seq in expected for _, logprob in seq)
+            references[path] = expected
+    assert references[paths[0]] != references[paths[1]], "The prompts cannot distinguish checkpoints A and B"
+    return references
 
 
 def signature(llm):

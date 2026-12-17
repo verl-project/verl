@@ -1,22 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Individual Contributor
-"""Device checks and process settings for two-device weight transfers."""
+"""Device checks, checkpoints and process settings for two-device transfers."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
 
-@pytest.fixture
-def two_devices(monkeypatch):
+@pytest.fixture(scope="session")
+def transfer_platform():
     from verl.plugin.platform import get_platform
 
     platform = get_platform()
     device = platform.device_name
     if device not in ("cuda", "npu") or not platform.is_available() or platform.device_count() < 2:
         pytest.skip("Native weight transfer requires two visible CUDA GPUs or two Ascend NPUs")
+    return platform
 
+
+@pytest.fixture(scope="session")
+def glm53_flash_checkpoints(transfer_platform, tmp_path_factory):
+    """Generate both payloads once, only after checking for two devices."""
+    pytest.importorskip("transformers", minversion="5.19.0")
+    from tests.workers.rollout.rollout_vllm.weight_transfer.checkpoint import write_checkpoint
+    from tests.workers.rollout.rollout_vllm.weight_transfer.models.glm53_flash import checkpoint_shapes, flash_config
+
+    config = flash_config()
+    shapes = checkpoint_shapes(config)
+    with TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as directory:
+        paths = (Path(directory) / "a", Path(directory) / "b")
+        for path, seed in zip(paths, (42, 43), strict=True):
+            config.save_pretrained(path)
+            write_checkpoint(path, shapes, seed=seed)
+        yield paths
+
+
+@pytest.fixture(params=[True, False], ids=["packed", "unpacked"])
+def packed(request):
+    return request.param
+
+
+@pytest.fixture
+def two_devices(transfer_platform, monkeypatch):
+    platform = transfer_platform
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
-    if device == "cuda":
+    if platform.device_name == "cuda":
         monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     previous = platform.current_device()
     try:

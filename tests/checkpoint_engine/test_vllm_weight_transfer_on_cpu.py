@@ -284,6 +284,7 @@ def test_engine_weight_source_local_shard_spec_3tuple(monkeypatch):
 @pytest.mark.parametrize("backend,ascend", [("ipc", "npu_ipc"), ("nccl", "hccl")])
 def test_vllm_binds_per_worker_without_changing_registration(monkeypatch, backend, ascend):
     key = f"vllm_{backend}"
+    monkeypatch.setattr(vllm_weight_transfer, "is_device_available", lambda: True)
     monkeypatch.setattr(vllm_weight_transfer, "get_device_name", lambda: "npu")
     npu = CheckpointEngineRegistry.new(key, bucket_size=1024)
     monkeypatch.setattr(vllm_weight_transfer, "get_device_name", lambda: "cuda")
@@ -302,8 +303,23 @@ def test_vllm_binds_per_worker_without_changing_registration(monkeypatch, backen
         resolve_vllm_weight_transfer_backend(key)
 
 
+@pytest.mark.parametrize("key,cuda,npu", [("vllm_ipc", "ipc", "npu_ipc"), ("vllm_nccl", "nccl", "hccl")])
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+def test_vllm_device_visibility_required_only_on_checkpoint_workers(monkeypatch, key, cuda, npu, device):
+    from verl.utils.distributed import device as device_utils
+
+    # The platform manager can return a CUDA fallback or detect an installed
+    # NPU plugin even when Ray has not assigned any devices.
+    platform = SimpleNamespace(device_name=device, is_available=lambda: False)
+    monkeypatch.setattr(device_utils, "get_platform", lambda: platform)
+    assert resolve_vllm_weight_transfer_backend(key) == (cuda if device == "cuda" else npu)
+    with pytest.raises(RuntimeError, match=f"visible {device} device"):
+        CheckpointEngineRegistry.new(key, bucket_size=1024)
+
+
 @pytest.mark.parametrize("device,backend", [("cuda", "ipc"), ("npu", "npu_ipc")])
 def test_vllm_ipc_uses_matching_trainer_and_rollout_backends(monkeypatch, device, backend):
+    monkeypatch.setattr(vllm_weight_transfer, "is_device_available", lambda: True)
     monkeypatch.setattr(vllm_weight_transfer, "get_device_name", lambda: device)
     assert resolve_vllm_weight_transfer_backend("vllm_ipc") == backend
     other = "ipc" if backend == "npu_ipc" else "npu_ipc"
@@ -334,6 +350,7 @@ def test_vllm_ipc_uses_matching_trainer_and_rollout_backends(monkeypatch, device
 
 @pytest.mark.parametrize("device,backend", [("cuda", "nccl"), ("npu", "hccl")])
 def test_vllm_broadcast_checkpoint_engine_reuse_and_reinit(monkeypatch, device, backend):
+    monkeypatch.setattr(vllm_weight_transfer, "is_device_available", lambda: True)
     monkeypatch.setattr(vllm_weight_transfer, "get_device_name", lambda: device)
     assert resolve_vllm_weight_transfer_backend("vllm_nccl") == backend
     other = "nccl" if backend == "hccl" else "hccl"
@@ -356,6 +373,9 @@ def test_vllm_broadcast_checkpoint_engine_reuse_and_reinit(monkeypatch, device, 
     log: list = []
     s0 = _FakeServerHandle("r0", log)
     s1 = _FakeServerHandle("r1", log)
+    if backend == "hccl":
+        with pytest.raises(ValueError, match="use_load_plan=True"):
+            CheckpointEngineRegistry.new("vllm_nccl", bucket_size=1024, use_load_plan=True)
     ce = CheckpointEngineRegistry.new(
         "vllm_nccl", bucket_size=64 << 20, is_master=True, packed_num_buffers=3, use_load_plan=device == "cuda"
     )

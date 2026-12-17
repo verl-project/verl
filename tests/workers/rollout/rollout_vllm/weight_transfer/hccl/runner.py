@@ -11,13 +11,13 @@ import torch
 from tests.workers.rollout.rollout_vllm.weight_transfer.checkpoint import CheckpointActor
 from tests.workers.rollout.rollout_vllm.weight_transfer.reference import (
     OfflineWeightSyncClient,
-    cold_signature,
+    cold_signatures,
     rollout,
     signature,
 )
 
 
-def check_broadcast(path_a: Path, path_b: Path, platform, **model_kwargs):
+def check_broadcast(paths: tuple[Path, Path], platform, packed: bool, **model_kwargs):
     from verl.checkpoint_engine import CheckpointEngineRegistry
     from verl.checkpoint_engine.vllm_weight_transfer import resolve_vllm_weight_transfer_backend
     from verl.workers.config import CheckpointEngineConfig
@@ -25,8 +25,8 @@ def check_broadcast(path_a: Path, path_b: Path, platform, **model_kwargs):
     config = CheckpointEngineConfig(backend="vllm_nccl")
     backend = resolve_vllm_weight_transfer_backend(config.backend)
     assert backend == {"cuda": "nccl", "npu": "hccl"}[platform.device_name]
-    references = {path: cold_signature(path, tensor_parallel_size=1, **model_kwargs) for path in (path_a, path_b)}
-    assert references[path_a] != references[path_b], "The prompts cannot distinguish checkpoints A and B"
+    path_a, path_b = paths
+    references = cold_signatures(paths, tensor_parallel_size=1, **model_kwargs)
 
     # The spawned TP1 worker occupies logical device 0. Only the trainer on
     # device 1 joins the transfer group as rank 0, independently of device ID.
@@ -39,6 +39,7 @@ def check_broadcast(path_a: Path, path_b: Path, platform, **model_kwargs):
             bucket_size=config.update_weights_bucket_megabytes << 20,
             is_master=True,
             rebuild_group=True,
+            packed=packed,
         )
         assert not engine.is_colocated and engine.vllm_backend == backend
         engine._client = OfflineWeightSyncClient(llm, total_workers=1)

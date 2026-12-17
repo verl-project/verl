@@ -24,7 +24,7 @@ import ray
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
-from verl.utils.distributed.device import get_device_name
+from verl.utils.distributed.device import get_device_name, is_device_available
 from verl.utils.distributed.net_utils import get_free_port
 
 try:
@@ -92,16 +92,20 @@ def _split_large_expert_delta(
         start = end
 
 
-def _worker_backend(backend: str) -> str:
+def _worker_backend(backend: str, *, require_device: bool = False) -> str:
     """Resolve dense transfers after Ray has assigned the worker's devices."""
     if backend not in ("ipc", "nccl"):
         return backend
     device = get_device_name()
-    if device == "cuda":
-        return backend
+    if device not in ("cuda", "npu"):
+        raise ValueError(f"vllm_{backend} requires a CUDA or NPU worker, got {device!r}")
+    # A Ray control process can resolve the rollout config without owning a
+    # device. A checkpoint worker must have one even if detection fell back to CUDA.
+    if require_device and not is_device_available():
+        raise RuntimeError(f"vllm_{backend} requires a visible {device} device on the checkpoint worker")
     if device == "npu":
         return "npu_ipc" if backend == "ipc" else "hccl"
-    raise ValueError(f"vllm_{backend} requires a CUDA or NPU worker, got {device!r}")
+    return backend
 
 
 def resolve_vllm_weight_transfer_backend(
@@ -386,7 +390,9 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         skip_seed: bool = False,
         **trainer_kwargs: Any,
     ) -> None:
-        self.vllm_backend = _worker_backend(self.vllm_backend)
+        self.vllm_backend = _worker_backend(self.vllm_backend, require_device=True)
+        if self.vllm_backend == "hccl" and trainer_kwargs.get("use_load_plan"):
+            raise ValueError("The vLLM-Ascend hccl trainer does not support use_load_plan=True")
         self.bucket_size = int(bucket_size)
         self.is_master = is_master
         self.rebuild_group = rebuild_group
