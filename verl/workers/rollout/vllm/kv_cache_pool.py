@@ -231,6 +231,28 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _check_gpu_store_sleep(mooncake_store: MooncakeStoreConfig) -> None:
+    """Fail early with a fix for the sleep rules vLLM's MooncakeStoreConnector enforces at engine start.
+
+    vLLM only lets the Store connector sleep over RDMA with an explicit NIC, so TCP and NVLink
+    setups (for example one cloud container without RDMA NICs) cannot use vLLM sleep mode.
+    """
+    protocol = mooncake_store.protocol or "rdma"
+    if protocol != "rdma":
+        raise ValueError(
+            f"kv_cache_pool.mooncake_store.protocol={protocol!r} cannot be used with vLLM sleep mode: "
+            "MooncakeStoreConnector only sleeps over RDMA. Either use protocol=rdma with "
+            "mooncake_store.device_name set (for example mlx5_0), or run rollout without sleep "
+            "(standalone/separate rollout, +actor_rollout_ref.rollout.enable_sleep_mode=False)."
+        )
+    if not mooncake_store.device_name:
+        raise ValueError(
+            "kv_cache_pool.mooncake_store.device_name must name the RDMA NIC (see `ibv_devices`, for "
+            "example mlx5_0) when enable_sleep_mode=True: MooncakeStoreConnector rejects an empty "
+            "device_name for GPU RDMA sleep."
+        )
+
+
 def materialize_mooncake_config(config, environ) -> None:
     """Write or validate Mooncake JSON before the vLLM engine starts."""
     pool = getattr(config, "kv_cache_pool", None)
@@ -246,13 +268,16 @@ def materialize_mooncake_config(config, environ) -> None:
         return
     address = pool.mooncake_master.address
     if not address:
-        raise ValueError("kv_cache_pool.mooncake_master.address")
-    is_npu = get_device_name() == "npu"
-    if not is_npu and getattr(config, "enable_sleep_mode", True) and not pool.mooncake_store.device_name:
         raise ValueError(
-            "kv_cache_pool.mooncake_store.device_name must be non-empty when enable_sleep_mode=True. "
-            "MooncakeStoreConnector rejects an empty device_name for GPU RDMA sleep."
+            "kv_cache_pool.mooncake_master.address is not set. With mooncake_master.auto_start=True the "
+            "driver fills it in LLMServerManager.create(); if you build rollout replicas directly (for "
+            "example init_standalone() in a test or script), call "
+            "verl.workers.rollout.vllm.kv_cache_pool.setup_kv_cache_pool(rollout_config) first. "
+            "Otherwise set mooncake_master.address or mooncake_store.config_path."
         )
+    is_npu = get_device_name() == "npu"
+    if not is_npu and getattr(config, "enable_sleep_mode", True):
+        _check_gpu_store_sleep(pool.mooncake_store)
     payload = build_mooncake_json(mooncake_store=pool.mooncake_store, master_address=address, is_npu=is_npu)
     out = Path(environ.get("MOONCAKE_CONFIG_PATH") or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0")))
     _atomic_write_text(out, json.dumps(payload, indent=2))

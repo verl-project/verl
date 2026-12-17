@@ -928,3 +928,49 @@ def test_spawn_disabled_pool_skips_pool_env_and_keeps_kv_cfg():
     _, env_vars, remote_kwargs = _spawn(replica, kv_transfer_config=preexisting)
     assert "MOONCAKE_CONFIG_PATH" not in env_vars
     assert remote_kwargs["disaggregation_kv_transfer_config"] is preexisting
+
+
+def _gpu_materialize(tmp_path, *, store, sleep=True, address="10.0.0.1:50051"):
+    config = SimpleNamespace(
+        enable_sleep_mode=sleep,
+        kv_cache_pool=KVCachePoolConfig(enabled=True, mooncake_master={"address": address}, mooncake_store=store),
+    )
+    dest = tmp_path / "mooncake.json"
+    with patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="cuda"):
+        materialize_mooncake_config(config, {"MOONCAKE_CONFIG_PATH": str(dest)})
+    return json.loads(dest.read_text())
+
+
+def test_materialize_missing_address_explains_setup(tmp_path):
+    with pytest.raises(ValueError, match="setup_kv_cache_pool"):
+        _gpu_materialize(tmp_path, store={"device_name": "mlx5_0"}, address=None)
+
+
+def test_materialize_tcp_with_sleep_says_how_to_fix(tmp_path):
+    with pytest.raises(ValueError, match="only sleeps over RDMA") as ei:
+        _gpu_materialize(tmp_path, store={"protocol": "tcp"})
+    assert "enable_sleep_mode=False" in str(ei.value)
+
+
+def test_materialize_rdma_without_device_name_names_the_nic(tmp_path):
+    with pytest.raises(ValueError, match="ibv_devices"):
+        _gpu_materialize(tmp_path, store={"protocol": "rdma"})
+
+
+def test_materialize_tcp_without_sleep_writes_json(tmp_path):
+    data = _gpu_materialize(tmp_path, store={"protocol": "tcp"}, sleep=False)
+    assert data["protocol"] == "tcp"
+    assert data["device_name"] == ""
+
+
+def test_materialize_npu_skips_gpu_sleep_rules(tmp_path):
+    dest = tmp_path / "mooncake.json"
+    config = SimpleNamespace(
+        enable_sleep_mode=True,
+        kv_cache_pool=KVCachePoolConfig(
+            enabled=True, mooncake_master={"address": "10.0.0.1:50051"}, mooncake_store={"protocol": "tcp"}
+        ),
+    )
+    with patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="npu"):
+        materialize_mooncake_config(config, {"MOONCAKE_CONFIG_PATH": str(dest)})
+    assert json.loads(dest.read_text())["protocol"] == "ascend"
