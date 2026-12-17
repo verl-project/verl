@@ -848,18 +848,42 @@ def _selected_logprob_grad(
     num_tokens,
     TOPK: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    QUERY_BLOCK_SIZE: tl.constexpr = 1,
 ):
     mask = global_ids[None, :] == labels[:, None]
     d_logits = d_logprobs[:, None] * (probs - mask)
     if TOPK > 1:
-        # Each repeated ID has its own upstream gradient.
+        # Every query contributes to the softmax term, even on other TP ranks.
+        # Keep its accumulation order independent of the local matches.
         total_extra = tl.full((BLOCK_SIZE_M,), 0, tl.float32)
         for q in range(1, TOPK):
-            label = tl.load(labels_ptr + offs_am * stride_labels + q, mask=offs_am < num_tokens, other=-1)
+            if QUERY_BLOCK_SIZE == 1:
+                label = tl.load(labels_ptr + offs_am * stride_labels + q, mask=offs_am < num_tokens, other=-1)
             grad = tl.load(d_logprobs_ptr + offs_am * stride_d_logprobs + q, mask=offs_am < num_tokens, other=0.0)
             total_extra += grad
-            match = global_ids[None, :] == label[:, None]
-            d_logits += tl.where(match, grad[:, None], 0.0)
+            if QUERY_BLOCK_SIZE == 1:
+                match = global_ids[None, :] == label[:, None]
+                d_logits += tl.where(match, grad[:, None], 0.0)
+
+        if QUERY_BLOCK_SIZE > 1:
+            # For wide queries, only touch the full logits tile for local matches.
+            # Pop the first matching column per row so repeated IDs retain query order.
+            tile_start = tl.min(global_ids, axis=0)
+            tile_end = tile_start + global_ids.shape[0]
+            label_rows = labels_ptr + offs_am.to(tl.int64) * stride_labels
+            grad_rows = d_logprobs_ptr + offs_am.to(tl.int64) * stride_d_logprobs
+            for start in range(1, TOPK, QUERY_BLOCK_SIZE):
+                cols = start + tl.arange(0, QUERY_BLOCK_SIZE)
+                valid = (offs_am[:, None] < num_tokens) & (cols[None, :] < TOPK)
+                ids = tl.load(label_rows[:, None] + cols[None, :], mask=valid, other=-1)
+                pending = tl.where((ids >= tile_start) & (ids < tile_end), cols[None, :], TOPK)
+                first = tl.min(pending, axis=1)
+                while tl.min(first, axis=0) < TOPK:
+                    label = tl.load(label_rows + first, mask=first < TOPK, other=-1)
+                    grad = tl.load(grad_rows + first, mask=first < TOPK, other=0.0)
+                    d_logits += tl.where(global_ids[None, :] == label[:, None], grad[:, None], 0.0)
+                    pending = tl.where(pending == first[:, None], TOPK, pending)
+                    first = tl.min(pending, axis=1)
         d_logits -= probs * total_extra[:, None]
     return d_logits
 
@@ -1570,7 +1594,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
 @triton.autotune(
     configs=[
         triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 16},
+            {"BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 16},
             num_stages=3,
             num_warps=8,
         ),
@@ -1618,6 +1642,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     GROUP_SIZE_M: tl.constexpr,
     USE_TMA: tl.constexpr,
     TOPK: tl.constexpr = 1,
+    QUERY_BLOCK_SIZE: tl.constexpr = 1,
     HAS_BIAS: tl.constexpr = False,
     COMPUTE_BIAS_GRAD: tl.constexpr = False,
     HAS_SOFTCAP: tl.constexpr = False,
@@ -1720,6 +1745,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         num_tokens,
         TOPK,
         BLOCK_SIZE_M,
+        QUERY_BLOCK_SIZE,
     )
     d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
@@ -1784,6 +1810,9 @@ def efficient_entropy_backward(
 
     num_tokens, hidden_size = hidden.shape
     topk = labels.shape[1] if labels.ndim == 2 else 1
+    # One action plus at least 32 extra queries. Halve the row tile to keep
+    # register pressure down while both probabilities and gradients are live.
+    query_block_size = 32 if topk > 32 else 1
     vocab_size, hidden_size = weight.shape
     assert hidden_size % 128 == 0
 
@@ -1977,6 +2006,8 @@ def efficient_entropy_backward(
                 inv_softcap_val,
                 USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
                 TOPK=topk,
+                QUERY_BLOCK_SIZE=query_block_size,
+                BLOCK_SIZE_M=64 if query_block_size > 1 else 128,
                 HAS_BIAS=has_bias,
                 COMPUTE_BIAS_GRAD=need_bias_grad,
                 HAS_SOFTCAP=has_softcap,
