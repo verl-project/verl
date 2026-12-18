@@ -32,7 +32,9 @@ ASCEND_RT_VISIBLE_DEVICES=0,1 python -m pytest -s "$d/ipc" "$d/hccl"
 
 Both tests load A, B and A again into the same rollout. IPC uses two colocated ranks and a TP2 rollout. Each update includes level-2 sleep, weight reload and full wake-up. Broadcast uses a TP1 rollout on the first device and a trainer on the second, reusing one communicator.
 
-After each update, every TP rank reports the names, shapes, dtypes and SHA-256 digests of all tensors in its model state dict. The test compares these against the same rank after a cold load, including fused experts the prompts never select. It also compares greedy token IDs and log probabilities exactly.
+After each update, every TP rank reports the names, shapes, dtypes and SHA-256 digests of all tensors in its model state dict. Weights, including fused experts the prompts never select, must match the same rank after a cold load. Greedy token IDs and log probabilities must also match exactly.
+
+The BF16 checkpoints do not supply the scalar FP32 attention buffers `_k_scale`, `_v_scale`, `_q_scale` and `_prob_scale`. vLLM randomizes them during Dummy initialization. Each rank checks these buffers against its own pre-update snapshot on every round. Parameters with the same names still use the cold-load reference.
 
 Both tests run packed and unpacked transfers. Use `-k unpacked` to run only the unpacked cases, or `-k "not unpacked"` for packed only. The default 2048 MiB packed buffer fits the GLM embedding and LM head individually. The Ascend HCCL trainer does not support `use_load_plan=True`.
 

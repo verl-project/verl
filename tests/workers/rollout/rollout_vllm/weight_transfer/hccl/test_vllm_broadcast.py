@@ -14,6 +14,7 @@ from tests.workers.rollout.rollout_vllm.weight_transfer.reference import (
     cold_signatures,
     rollout,
     signature,
+    weight_snapshot,
 )
 
 
@@ -33,6 +34,7 @@ def test_vllm_broadcast(transfer_case, two_devices, packed):
     # device 1 joins the transfer group as rank 0, independently of device ID.
     with rollout(path_a, tensor_parallel_size=1, backend=backend, **model_kwargs) as llm:
         assert signature(llm) != references[path_a].generation, "Dummy weights match the first checkpoint"
+        dummy_scales = weight_snapshot(llm, 1, scales_only=True)
         two_devices.set_device(1)
         actor = CheckpointActor(path_a, torch.device(two_devices.device_name, 1))
         engine = CheckpointEngineRegistry.new(
@@ -49,6 +51,6 @@ def test_vllm_broadcast(transfer_case, two_devices, packed):
             for step, path in enumerate((path_a, path_b, path_a), start=1):
                 actor.path = path
                 asyncio.run(engine.send_weights(actor, global_steps=step))
-                check_update(llm, references[path], step)
+                check_update(llm, references[path], step, dummy_scales)
         finally:
             engine.finalize()

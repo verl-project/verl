@@ -2,7 +2,7 @@
 # Copyright 2026 Individual Contributor
 """Check the shared actor stream and the request envelopes used for offline vLLM tests."""
 
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -26,14 +26,39 @@ def test_update_detects_stale_expert_on_second_rank():
     worker = Mock(rank=1)
     worker.get_model.return_value.state_dict.return_value = {"experts.w13_weight": experts}
     llm = Mock()
-    llm.collective_rpc.side_effect = lambda method: [WeightInspector.weight_digests(worker), (0, {"w": "unchanged"})]
+    llm.collective_rpc.side_effect = lambda method, kwargs: [
+        WeightInspector.weight_digests(worker, **kwargs),
+        (0, {"w": "unchanged"}),
+    ]
     reference = Reference([], weight_snapshot(llm, 2))
 
     # A single changed value in an unrouted expert must fail before generation.
     experts[-1, -1, -1] = 1
     with pytest.raises(AssertionError, match="Update 3, TP rank 1: experts.w13_weight"):
-        check_update(llm, reference, 3)
+        check_update(llm, reference, 3, {0: {}, 1: {}})
     llm.generate.assert_not_called()
+
+
+def test_dummy_scales_are_checked_separately_from_weights():
+    model = torch.nn.Module()
+    scales = {"_k_scale", "_v_scale", "_q_scale", "_prob_scale"}
+    for name in scales:
+        model.register_buffer(name, torch.tensor(1.0))
+    model.proj = torch.nn.Module()
+    model.proj._k_scale = torch.nn.Parameter(torch.tensor(1.0))
+    worker = Mock(rank=0)
+    worker.get_model.return_value = model
+    llm = Mock()
+    llm.collective_rpc.side_effect = lambda method, kwargs: [WeightInspector.weight_digests(worker, **kwargs)]
+    reference = Reference([], weight_snapshot(llm, 1))
+    model._k_scale.fill_(0.25)
+    dummy = weight_snapshot(llm, 1, scales_only=True)
+    assert dummy[0].keys() == scales
+    with patch("tests.workers.rollout.rollout_vllm.weight_transfer.reference.signature", return_value=[]):
+        check_update(llm, reference, 1, dummy)
+    model._v_scale.zero_()
+    with pytest.raises(AssertionError, match="_v_scale changed from Dummy"):
+        check_update(llm, reference, 2, dummy)
 
 
 @pytest.mark.parametrize("ranks", [[0], [0, 0], [0, 2]])

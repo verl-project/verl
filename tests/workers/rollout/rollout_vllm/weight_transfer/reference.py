@@ -18,13 +18,28 @@ class Reference(NamedTuple):
 class WeightInspector:
     """Run on each vLLM worker after sharding, packing and weight postprocessing."""
 
-    def weight_digests(self):
+    def weight_digests(self, *, scales_only=False):
         import torch
+
+        model = self.get_model()
+        tensors = model.state_dict()
+        if scales_only:
+            # Dummy initialization randomizes these runtime buffers. The BF16
+            # checkpoints never supply them. Keep aliases from the state dict.
+            scales = {"_k_scale", "_v_scale", "_q_scale", "_prob_scale"}
+            tensors = {
+                name: buf
+                for name, buf in model.named_buffers(remove_duplicate=False)
+                if name in tensors
+                and name.rsplit(".", 1)[-1] in scales
+                and buf.ndim == 0
+                and buf.dtype == torch.float32
+            }
 
         # Read the full logical contents, including fused experts never routed to
         # by our prompts. Only small per-tensor fingerprints cross the RPC boundary.
         digests = {}
-        for name, tensor in self.get_model().state_dict().items():
+        for name, tensor in tensors.items():
             data = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
             digests[name] = (str(tensor.dtype), list(tensor.shape), hashlib.sha256(data.numpy()).hexdigest())
         return self.rank, digests
@@ -85,22 +100,26 @@ def rollout(
         llm.llm_engine.engine_core.shutdown(timeout=30)
 
 
-def weight_snapshot(llm, tp_size):
-    results = llm.collective_rpc("weight_digests")
+def weight_snapshot(llm, tp_size, *, scales_only=False):
+    results = llm.collective_rpc("weight_digests", kwargs={"scales_only": scales_only})
     ranks = dict(results)
     assert len(results) == tp_size and set(ranks) == set(range(tp_size)), "Missing or duplicate TP ranks"
-    assert all(ranks.values()), "Empty worker state dict"
+    if not scales_only:
+        assert all(ranks.values()), "Empty worker state dict"
     return ranks
 
 
-def check_update(llm, reference, step):
+def check_update(llm, reference, step, dummy_scales):
     expected, weights = reference
     actual = weight_snapshot(llm, len(weights))
     for rank, tensors in weights.items():
         prefix = f"Update {step}, TP rank {rank}"
         assert actual[rank].keys() == tensors.keys(), f"{prefix}: tensor names differ"
         for name, digest in tensors.items():
-            assert actual[rank][name] == digest, f"{prefix}: {name} differs from cold loading"
+            if name in dummy_scales[rank]:
+                assert actual[rank][name] == dummy_scales[rank][name], f"{prefix}: {name} changed from Dummy"
+            else:
+                assert actual[rank][name] == digest, f"{prefix}: {name} differs from cold loading"
     assert signature(llm) == expected, f"Update {step}: generation differs from cold loading"
 
 

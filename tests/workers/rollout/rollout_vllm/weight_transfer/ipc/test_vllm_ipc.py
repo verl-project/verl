@@ -18,6 +18,7 @@ from tests.workers.rollout.rollout_vllm.weight_transfer.reference import (
     cold_signatures,
     rollout,
     signature,
+    weight_snapshot,
 )
 
 
@@ -44,6 +45,8 @@ def _train(rank: int, paths: tuple[Path, Path], store: Path, backend: str, packe
     dist.init_process_group("gloo", init_method=store.as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=300))
     try:
         path_a, path_b = paths
+        if rank == 0:
+            dummy_scales = weight_snapshot(llm, 2, scales_only=True)
         for step, path in enumerate((path_a, path_b, path_a), start=1):
             actor.path = path
             if rank == 0:
@@ -56,7 +59,7 @@ def _train(rank: int, paths: tuple[Path, Path], store: Path, backend: str, packe
             if rank == 0:
                 fully_awake = llm.wake_up(tags=["kv_cache"])
                 assert fully_awake, f"IPC update {step} did not fully wake the rollout"
-                check_update(llm, references[path], step)
+                check_update(llm, references[path], step, dummy_scales)
     finally:
         try:
             engine.finalize()
