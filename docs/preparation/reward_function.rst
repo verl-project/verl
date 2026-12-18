@@ -1,7 +1,7 @@
 Implement Reward Function for Dataset
 ======================================
 
-Last updated: 11/12/2026.
+Last updated: 12/05/2026.
 
 For each dataset, we need to implement a reward function or utilize a reward model to compute the rewards for the generated responses.
 We already pre-implemented some reward functions in `reward_score directory <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score>`_.
@@ -49,6 +49,10 @@ We already pre-implemented some reward functions in `reward_score directory <htt
   use string matching to compare with the ground truth.
 - In the `MATH example <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score/math_reward.py>`_ (``math_reward``), we follow
   the implementation in `lm-evaluation-harness repository <https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/hendrycks_math/utils.py>`_.
+  Unlike that implementation, a standalone number with three-digit thousands groups, such as ``10,000``,
+  ``10,\!000`` or ``10{,}000``, is equivalent to ``10000`` in either the prediction or the ground truth.
+  As in lm-evaluation-harness's Minerva math grader, a bare list whose items look like thousands groups,
+  such as ``70,110``, is read the same way.
 - Additional built-in presets include ``math_dapo``, ``math_verify``, and ``geo3k``.
 
 Selecting a Fallback Preset via CLI without Modifying Parquet Files
