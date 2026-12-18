@@ -93,8 +93,12 @@ def _extract_batch_rollout_ns(batch: Any) -> list[int] | None:
     if isinstance(values, NonTensorData):
         return [_parse_rollout_n(values.data)] * batch_len
     if isinstance(values, torch.Tensor | np.ndarray):
+        if values.ndim > 1 and len(values) == batch_len and all(d == 1 for d in values.shape[1:]):
+            values = values.reshape(batch_len)
         if values.ndim != 1:
-            raise ValueError(f"__rollout_n__ array/tensor must be 1D, got shape {tuple(values.shape)}")
+            raise ValueError(
+                f"__rollout_n__ array/tensor must be 1D or have one element per row, got shape {tuple(values.shape)}"
+            )
         if len(values) != batch_len:
             raise ValueError(f"__rollout_n__ length ({len(values)}) does not match batch size ({batch_len})")
         return [_parse_rollout_n(values[i]) for i in range(batch_len)]
@@ -514,7 +518,7 @@ class StreamingDataloader:
         batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
         return tu.get_tensordict(batch_dict)
 
-    def _next_train_batch(self, num_prompts: int) -> TensorDict:
+    def _fetch_train_chunks(self, num_prompts: int) -> list[TensorDict]:
         if num_prompts <= 0 or num_prompts % self.gen_batch_size != 0:
             raise ValueError(
                 f"num_prompts ({num_prompts}) must be a positive multiple of gen_batch_size ({self.gen_batch_size})"
@@ -535,46 +539,85 @@ class StreamingDataloader:
                     raise
                 # Async refill may consume the source tail; submit it before draining.
                 break
-        return self._coalesce_train_chunks(chunks)
+        return chunks
 
-    def _coalesce_train_chunks(self, chunks: list[TensorDict]) -> TensorDict:
-        """Combine fetched prompt chunks into one dispatch batch, preserving per-prompt ``__rollout_n__``."""
+    def _next_train_batch(self, num_prompts: int) -> TensorDict:
+        return self._coalesce_train_chunks(self._fetch_train_chunks(num_prompts))
+
+    def _coalesce_train_chunks_with_rollout_ns(
+        self, chunks: list[TensorDict]
+    ) -> tuple[TensorDict, list[int | None] | None]:
+        """Combine fetched prompt chunks into one dispatch batch and track explicit per-prompt ``rollout_n`` values.
+
+        Returns ``(batch, explicit_rollout_ns)``. ``explicit_rollout_ns`` is ``None`` unless the coalesced batch mixes
+        chunks that specified ``__rollout_n__`` with chunks that omitted it, in which case ``batch["__rollout_n__"]``
+        carries the resolved defaults for dispatch while ``explicit_rollout_ns`` preserves ``None`` for omitted rows so
+        TransferQueue prompt tags keep the legacy (no ``rollout_n`` key) schema.
+        """
+        explicit_rollout_ns: list[int | None] | None = None
         if len(chunks) == 1:
             batch = chunks[0]
         else:
             has_rollout_n = any(hasattr(chunk, "keys") and "__rollout_n__" in chunk for chunk in chunks)
             if has_rollout_n:
-                default_n = getattr(self, "default_rollout_n", None)
-                if default_n is None:
-                    default_n = int(self.config.actor_rollout_ref.rollout.n)
+                default_n: int | None = None
                 all_rollout_ns: list[int] = []
+                explicit_per_row: list[int | None] = []
+                has_omitted = False
                 stripped_chunks: list[TensorDict] = []
                 for chunk in chunks:
                     chunk_ns = _extract_batch_rollout_ns(chunk)
                     if chunk_ns is None:
+                        if default_n is None:
+                            raw_default_n = getattr(self, "default_rollout_n", None)
+                            if raw_default_n is None:
+                                raw_default_n = self.config.actor_rollout_ref.rollout.n
+                            default_n = tq_schema.validate_rollout_n(raw_default_n)
+                        has_omitted = True
                         all_rollout_ns.extend([default_n] * len(chunk))
+                        explicit_per_row.extend([None] * len(chunk))
                         stripped_chunks.append(chunk)
                     else:
                         all_rollout_ns.extend(chunk_ns)
+                        explicit_per_row.extend(chunk_ns)
                         stripped_chunks.append(chunk.select(*[k for k in chunk.keys() if k != "__rollout_n__"]))
                 batch = tu.concat_tensordict(stripped_chunks)
                 tu.assign_non_tensor_stack(batch, "__rollout_n__", all_rollout_ns)
+                if has_omitted:
+                    explicit_rollout_ns = explicit_per_row
             else:
                 batch = tu.concat_tensordict(chunks)
         tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
+        return batch, explicit_rollout_ns
+
+    def _coalesce_train_chunks(self, chunks: list[TensorDict]) -> TensorDict:
+        """Combine fetched prompt chunks into one dispatch batch, preserving per-prompt ``__rollout_n__``."""
+        batch, _ = self._coalesce_train_chunks_with_rollout_ns(chunks)
         return batch
 
-    def _submit_batch_to_rollout(self, batch: TensorDict, partition_id: str) -> int:
+    def _submit_batch_to_rollout(
+        self,
+        batch: TensorDict,
+        partition_id: str,
+        *,
+        explicit_rollout_ns: list[int | None] | None = None,
+    ) -> int:
         if self.agent_loop_manager is None:
             raise RuntimeError("AgentLoopManager is not initialized; call init_agent_loop_manager() first.")
-        self._register_prompts(batch, partition_id)
+        if explicit_rollout_ns is None:
+            self._register_prompts(batch, partition_id)
+        else:
+            self._register_prompts(batch, partition_id, explicit_rollout_ns=explicit_rollout_ns)
         self.agent_loop_manager.generate_sequences(batch)
         return len(batch)
 
     def _refill_exact(self, num_prompts: int) -> int:
         if num_prompts <= 0:
             return 0
-        return self._submit_batch_to_rollout(self._next_train_batch(num_prompts), "train")
+        batch, explicit_rollout_ns = self._coalesce_train_chunks_with_rollout_ns(self._fetch_train_chunks(num_prompts))
+        if explicit_rollout_ns is None:
+            return self._submit_batch_to_rollout(batch, "train")
+        return self._submit_batch_to_rollout(batch, "train", explicit_rollout_ns=explicit_rollout_ns)
 
     # ------------------------------------------------------------------ #
     # TransferQueue control plane
@@ -597,16 +640,31 @@ class StreamingDataloader:
             )
             self._last_debug_time = now
 
-    def _register_prompts(self, batch: TensorDict, partition_id: str) -> None:
+    def _register_prompts(
+        self,
+        batch: TensorDict,
+        partition_id: str,
+        *,
+        explicit_rollout_ns: list[int | None] | None = None,
+    ) -> None:
         """Register freshly sampled prompts as pending groups before they are dispatched to rollout."""
         keys = list(batch["uid"])
-        rollout_ns = _extract_batch_rollout_ns(batch)
+        rollout_ns: list[int | None] | None
+        if explicit_rollout_ns is not None:
+            if len(explicit_rollout_ns) != len(keys):
+                raise ValueError(
+                    f"explicit_rollout_ns length ({len(explicit_rollout_ns)}) does not match batch size ({len(keys)})"
+                )
+            rollout_ns = [None if n is None else _parse_rollout_n(n) for n in explicit_rollout_ns]
+        else:
+            rollout_ns = _extract_batch_rollout_ns(batch)
         if rollout_ns is not None:
             tags = [tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, self.global_steps, rollout_n=n) for n in rollout_ns]
             prompt_rollout_n = getattr(self, "prompt_rollout_n", None)
             if prompt_rollout_n is not None:
                 for uid, n in zip(keys, rollout_ns, strict=True):
-                    prompt_rollout_n[partition_id][uid] = n
+                    if n is not None:
+                        prompt_rollout_n[partition_id][uid] = n
         else:
             tags = [tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, self.global_steps) for _ in keys]
         if partition_id == "train" and self._persist_prompt_fields:
@@ -1327,8 +1385,11 @@ class StreamingDataloaderAsync(StreamingDataloader):
 
         if not admitted:
             return 0
-        batch = self._coalesce_train_chunks(admitted)
-        submitted = self._submit_batch_to_rollout(batch, "train")
+        batch, explicit_rollout_ns = self._coalesce_train_chunks_with_rollout_ns(admitted)
+        if explicit_rollout_ns is None:
+            submitted = self._submit_batch_to_rollout(batch, "train")
+        else:
+            submitted = self._submit_batch_to_rollout(batch, "train", explicit_rollout_ns=explicit_rollout_ns)
         if self.input_exhausted and getattr(self, "_wakeup", None) is not None:
             self._wakeup.set()
         return submitted

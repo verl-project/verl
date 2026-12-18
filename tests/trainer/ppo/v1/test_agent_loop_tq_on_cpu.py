@@ -420,17 +420,19 @@ def test_coalesced_variable_rollout_n_batches_drive_agent_loop_worker_tq(monkeyp
         # Single-row batches (len == 1) across all supported __rollout_n__ representations.
         single_batches = [
             actor._coalesce_train_chunks([_chunk("s_tensor", torch.tensor([2]), 0)]),
-            actor._coalesce_train_chunks([_chunk("s_stack", NonTensorStack(3), 1)]),
-            actor._coalesce_train_chunks([_chunk("s_data", NonTensorData(1), 2)]),
-            actor._coalesce_train_chunks([_chunk("s_default", None, 3)]),
+            actor._coalesce_train_chunks([_chunk("s_tensor_2d", torch.tensor([[2]]), 1)]),
+            actor._coalesce_train_chunks([_chunk("s_stack", NonTensorStack(3), 2)]),
+            actor._coalesce_train_chunks([_chunk("s_data", NonTensorData(1), 3)]),
+            actor._coalesce_train_chunks([_chunk("s_default", None, 4)]),
         ]
-        # Multi-row batch (len > 1) mixing torch.Tensor, omitted default, NonTensorData, and NonTensorStack.
+        # Multi-row batch (len > 1) mixing torch.Tensor (1D & [1, 1]), omitted default, NonTensorData, NonTensorStack.
         multi_batch = actor._coalesce_train_chunks(
             [
-                _chunk("m_tensor", torch.tensor([2]), 4),
-                _chunk("m_default", None, 5),
-                _chunk("m_data", NonTensorData(1), 6),
-                _chunk("m_stack", NonTensorStack(3), 7),
+                _chunk("m_tensor", torch.tensor([2]), 5),
+                _chunk("m_tensor_2d", torch.tensor([[2]]), 6),
+                _chunk("m_default", None, 7),
+                _chunk("m_data", NonTensorData(1), 8),
+                _chunk("m_stack", NonTensorStack(3), 9),
             ]
         )
 
@@ -440,10 +442,12 @@ def test_coalesced_variable_rollout_n_batches_drive_agent_loop_worker_tq(monkeyp
 
         assert {uid: sorted(sids) for uid, sids in sessions_by_uid.items()} == {
             "s_tensor": [0, 1],
+            "s_tensor_2d": [0, 1],
             "s_stack": [0, 1, 2],
             "s_data": [0],
             "s_default": [0, 1, 2, 3],
             "m_tensor": [0, 1],
+            "m_tensor_2d": [0, 1],
             "m_default": [0, 1, 2, 3],
             "m_data": [0],
             "m_stack": [0, 1, 2],

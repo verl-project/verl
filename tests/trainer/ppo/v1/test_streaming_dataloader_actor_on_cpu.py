@@ -1072,13 +1072,110 @@ def test_variable_rollout_n_coalesces_mixed_explicit_and_default_chunks():
     submitted = []
     actor._fetch_one_gen_batch = lambda: next(chunks)
     actor.unfinished_session_count = lambda *_args: 0
-    actor._submit_batch_to_rollout = lambda batch, _pid: submitted.append(batch) or len(batch)
+    actor._submit_batch_to_rollout = lambda batch, _pid, *, explicit_rollout_ns=None: (
+        submitted.append((batch, explicit_rollout_ns)) or len(batch)
+    )
 
     assert actor._refill_to_watermark() == 4
     assert len(submitted) == 1
-    assert list(submitted[0]["uid"]) == ["p0", "p1", "p2", "p3"]
-    assert list(submitted[0]["__rollout_n__"]) == [2, 4, 1, 3]
-    assert int(submitted[0]["global_steps"]) == 4
+    batch, explicit_rollout_ns = submitted[0]
+    assert list(batch["uid"]) == ["p0", "p1", "p2", "p3"]
+    assert list(batch["__rollout_n__"]) == [2, 4, 1, 3]
+    assert explicit_rollout_ns == [2, None, 1, 3]
+    assert int(batch["global_steps"]) == 4
+
+
+def test_mixed_coalesced_registration_preserves_legacy_tag_for_omitted_rows(monkeypatch):
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor.global_steps = 4
+    actor.watermark_sessions = 6
+    actor.default_rollout_n = 4
+    actor.max_outstanding_groups = None
+    chunks = iter(
+        [
+            _prompt_chunk("pdefault", rollout_n=None, index=0),
+            _prompt_chunk("pexplicit", rollout_n=torch.tensor([[2]]), index=1),
+        ]
+    )
+    actor._fetch_one_gen_batch = lambda: next(chunks)
+    dispatched = []
+    actor.agent_loop_manager = SimpleNamespace(generate_sequences=dispatched.append)
+
+    tq_store: dict[str, dict] = {}
+    puts = []
+
+    def fake_kv_batch_put(*, keys, partition_id, tags, fields=None):
+        puts.append({"keys": list(keys), "partition_id": partition_id, "tags": list(tags), "fields": fields})
+        for key, tag in zip(keys, tags, strict=True):
+            tq_store[key] = dict(tag)
+
+    def fake_kv_clear(*, partition_id, keys):
+        del partition_id
+        for key in keys:
+            tq_store.pop(key, None)
+
+    monkeypatch.setattr(streaming_module.tq, "kv_batch_put", fake_kv_batch_put)
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda *_a, **_k: {"train": dict(tq_store)})
+    monkeypatch.setattr(streaming_module.tq, "kv_clear", fake_kv_clear)
+
+    assert actor._refill_to_watermark() == 2
+
+    # Dispatched worker batch carries resolved [4, 2] so AgentLoopWorkerTQ spawns the right session counts.
+    assert len(dispatched) == 1
+    assert list(dispatched[0]["uid"]) == ["pdefault", "pexplicit"]
+    assert list(dispatched[0]["__rollout_n__"]) == [4, 2]
+
+    # TQ prompt tags keep the legacy schema (no rollout_n key) for omitted rows and persist rollout_n only for
+    # rows that explicitly specified __rollout_n__.
+    assert len(puts) == 1
+    assert puts[0]["keys"] == ["pdefault", "pexplicit"]
+    assert puts[0]["tags"] == [
+        {"is_prompt": True, "status": "pending", "global_steps": 4},
+        {"is_prompt": True, "status": "pending", "global_steps": 4, "rollout_n": 2},
+    ]
+    assert "rollout_n" not in puts[0]["tags"][0]
+    assert "__rollout_n__" not in puts[0]["fields"].keys()
+    assert actor.prompt_rollout_n["train"] == {"pexplicit": 2}
+
+    # Metadata sync, unfinished_session_count fallback, and group cleanup all handle mixed tags cleanly.
+    actor._sync_metadata_from_transfer_queue()
+    assert actor.prompt_rollout_n["train"] == {"pexplicit": 2}
+    assert actor.unfinished_session_count("train") == 6
+    assert actor.unfinished_session_count("train", default_rollout_n=6) == 8
+
+    actor._clear_groups("train", {"pdefault", "pexplicit"})
+    assert actor.prompt_rollout_n["train"] == {}
+    assert tq_store == {}
+
+    # Sync _refill_exact also preserves the legacy tag for omitted rows when coalescing mixed chunks.
+    sync_actor = _sync_stub()
+    sync_actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    sync_actor.trainer_mode = "sync"
+    sync_actor.gen_batch_size = 1
+    sync_actor.global_steps = 2
+    sync_actor.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 4}}})
+    sync_chunks = iter(
+        [
+            _prompt_chunk("sdefault", rollout_n=None, index=0),
+            _prompt_chunk("sexplicit", rollout_n=2, index=1),
+        ]
+    )
+    sync_actor._fetch_one_gen_batch = lambda: next(sync_chunks)
+    sync_dispatched = []
+    sync_actor.agent_loop_manager = SimpleNamespace(generate_sequences=sync_dispatched.append)
+
+    assert sync_actor._refill_exact(2) == 2
+    assert list(sync_dispatched[0]["__rollout_n__"]) == [4, 2]
+    assert puts[-1]["tags"] == [
+        {"is_prompt": True, "status": "pending", "global_steps": 2},
+        {"is_prompt": True, "status": "pending", "global_steps": 2, "rollout_n": 2},
+    ]
+    assert sync_actor.prompt_rollout_n["train"] == {"sexplicit": 2}
 
 
 def test_head_of_line_oversized_prompt_still_respects_max_outstanding_groups():
@@ -1331,10 +1428,36 @@ def test_refill_and_load_state_dict_validate_chunk_shapes_and_split_multi_row_st
     assert len(actor._staged_prompts) == 2
     assert [list(item["uid"])[0] for item in actor._staged_prompts] == ["s0", "s1"]
 
-    # Non-1D numpy arrays and tensors (including 0-D scalar ndarray) are rejected with ValueError.
-    for bad_arr in (np.array(4), np.array([[2], [4]]), torch.tensor([[2], [4]])):
+    # One-element rows like shape [B, 1] (and [B, 1, 1]) are accepted for numpy arrays and tensors.
+    for valid_arr in (
+        np.array([[2], [4]]),
+        torch.tensor([[2], [4]]),
+        torch.tensor([[[2]], [[4]]]),
+    ):
+        assert streaming_module._extract_batch_rollout_ns({"uid": ["u0", "u1"], "__rollout_n__": valid_arr}) == [2, 4]
+    assert streaming_module._extract_batch_rollout_ns(_prompt_chunk("s0", rollout_n=torch.tensor([[2]]))) == [2]
+
+    # 0-D scalars and multi-element rows like shape [2, 2] are rejected with ValueError.
+    for bad_arr in (
+        np.array(4),
+        torch.tensor(4),
+        np.array([[2, 3], [4, 5]]),
+        torch.tensor([[2, 3], [4, 5]]),
+    ):
         with pytest.raises(ValueError, match="must be 1D"):
             streaming_module._extract_batch_rollout_ns({"uid": ["u0", "u1"], "__rollout_n__": bad_arr})
+
+    # Invalid element values inside [B, 1] rows (bools, floats, <= 0) are still rejected.
+    for bad_values in (
+        np.array([[True], [False]]),
+        torch.tensor([[True], [False]]),
+        np.array([[2.0], [4.0]]),
+        torch.tensor([[2.0], [4.0]]),
+        torch.tensor([[0], [4]]),
+        torch.tensor([[-1], [4]]),
+    ):
+        with pytest.raises(ValueError, match="rollout_n must be"):
+            streaming_module._extract_batch_rollout_ns({"uid": ["u0", "u1"], "__rollout_n__": bad_values})
 
 
 def test_eof_with_staged_prompt_drains_staged_before_raising_exhausted():
