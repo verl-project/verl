@@ -25,6 +25,7 @@ from pprint import pprint
 from typing import Any, Callable, Optional
 
 import ray
+import torch
 import vllm.entrypoints.cli.serve
 from packaging import version
 from ray.actor import ActorHandle
@@ -60,6 +61,7 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.rollout.qwen4_r3 import supports_qwen4_r3_build, validate_qwen4_routes
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -234,6 +236,7 @@ class vLLMHttpServer:
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
         # admitted after the pause is invisible to the drain's liveness check.
         self._submission_paused = False
+        self._qwen4_reload_incomplete = False
         self._admitting = 0
         self._resume_event = asyncio.Event()
         self._resume_event.set()
@@ -318,6 +321,16 @@ class vLLMHttpServer:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ):
+        # IPC applies PLE shards in place. An aborted base sync must block new
+        # requests until all workers finish a full reload. Adapter updates cannot repair it.
+        base_reload = (
+            method == "update_weights_from_ipc"
+            and getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+            and not (kwargs and kwargs.get("peft_config") and kwargs.get("base_sync_done"))
+        )
+        if base_reload:
+            self._qwen4_reload_incomplete = True
+
         engine_core = getattr(self.engine, "engine_core", None)
         core_engines = getattr(engine_core, "core_engines", None)
         if core_engines and len(core_engines) > 1 and hasattr(engine_core, "call_utility_all_async"):
@@ -326,13 +339,12 @@ class vLLMHttpServer:
             # Flatten every managed DP EngineCore's per-worker results in DP rank order so
             # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
             per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
-            return [item for engine_results in per_engine for item in engine_results]
-        return await self.engine.collective_rpc(
-            method=method,
-            timeout=timeout,
-            args=args,
-            kwargs=kwargs,
-        )
+            results = [item for engine_results in per_engine for item in engine_results]
+        else:
+            results = await self.engine.collective_rpc(method=method, timeout=timeout, args=args, kwargs=kwargs)
+        if base_reload:
+            self._qwen4_reload_incomplete = False
+        return results
 
     async def init_weight_transfer_engine(self, init_info: dict[str, Any]):
         """Initialize vLLM's native weight transfer engine across all workers."""
@@ -567,7 +579,9 @@ class vLLMHttpServer:
             # releases either lack the feature or under-size the routed-experts host
             # buffer and crash with an IndexError. Fail fast with an actionable message
             # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
+            if _VLLM_VERSION < version.parse("0.22.0") and not supports_qwen4_r3_build(
+                _VLLM_VERSION, self.model_config.hf_config, AsyncEngineArgs
+            ):
                 raise RuntimeError(
                     "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
                     f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
@@ -609,6 +623,13 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        if (
+            getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+            and self.config.enable_rollout_routing_replay
+            and self.model_config.override_config.get("head_dtype") == "float32"
+            and getattr(vllm_config.model_config, "head_dtype", None) != torch.float32
+        ):
+            raise RuntimeError("Qwen4 FP32 head requires rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32")
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
@@ -795,6 +816,7 @@ class vLLMHttpServer:
             warned_signatures=budget_warnings,
         )
         self._topk_budget_warnings = budget_warnings
+        actor_prompt_ids = prompt_ids
         prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
         multi_modal_data = {}
         if image_data is not None:
@@ -900,6 +922,16 @@ class vLLMHttpServer:
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
+            if (
+                getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+                and final_res.outputs[0].finish_reason != "abort"
+                and len(token_ids) > 0
+            ):
+                validate_qwen4_routes(
+                    routed_experts, self.model_config.hf_config.text_config, final_res.prompt_token_ids, len(token_ids)
+                )
+                if list(final_res.prompt_token_ids) != list(actor_prompt_ids):
+                    raise ValueError("Qwen4 R3 prompt IDs changed during vLLM multimodal expansion")
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
@@ -1406,6 +1438,8 @@ class vLLMHttpServer:
                 )
             logger.debug("parking request %s until weight sync completes", request_id)
             await self._resume_event.wait()
+        if self._qwen4_reload_incomplete:
+            raise RuntimeError("Qwen4 weight sync incomplete. Reload all base weights before serving requests.")
         # No await between the final gate check and the bump: on the actor's single event loop
         # that keeps "gate closed and _admitting == 0" from being observed mid-admission.
         self._admitting += 1

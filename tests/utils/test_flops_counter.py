@@ -16,7 +16,7 @@ import math
 
 import pytest
 
-from verl.utils.profiler.flops_counter import FlopsCounter, get_device_flops
+from verl.utils.profiler.flops_counter import FlopsCounter, _qwen4_qsa_pairs, get_device_flops
 
 VALID_CONFIG_TYPE = {
     "llama",
@@ -604,3 +604,53 @@ def test_qwen3_5_text_only_flops_counter(vl_key: str, text_model_type: str):
     text_flops, _ = FlopsCounter(Config(text_cfg)).estimate_flops(seqlens, 1.0)
     assert text_flops > 0
     assert math.isclose(text_flops, vl_flops)
+
+
+@pytest.mark.parametrize("ratio,budget", [(1, 4), (4, 8), (4, 10), (4, 2048)])
+def test_qwen4_qsa_pairs(ratio, budget):
+    lengths = [1, ratio, budget - 1, budget, budget + ratio, budget * 2 + 1]
+    # A direct prefix scan provides an independent check of the closed form.
+    prefixes = [n for length in lengths for n in range(1, length + 1)]
+    blocks = sum(n // ratio for n in prefixes)
+    visible = sum(min(n // ratio, budget // ratio) * ratio + n % ratio for n in prefixes)
+    assert _qwen4_qsa_pairs(lengths, ratio, budget) == (visible, blocks)
+
+
+def test_qwen4_moe_flops():
+    # This checkpoint shares projection dimensions and a 30 GDN / 10 QSA split with Qwen3.5-35B.
+    base = CONFIG["qwen3_5_moe"]["config"]
+    text = dict(
+        base["text_config"],
+        model_type="qwen4_moe_text",
+        hc_count=4,
+        hc_lowrank=256,
+        ple_layer_ids=[2],
+        ple_embed_dim=2048,
+        ple_conv_kernel_size=4,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+    )
+    lengths = [512, 2048, 3072]
+    # Count active parameters from the model's matrix shapes, using only eight routed experts per token.
+    attn = 10 * 2048 * (8192 + 512 + 512 + 4096) + 30 * (2048 * (8192 + 4096 + 64 + 4096) + 8192 * 4)
+    moe = 40 * 2048 * (256 + 3 * 512 * 9 + 1)
+    residual = 81 * 2 * 8192 * 256 + 80 * 8192 * 4
+    ple = 2048 * (8192 + 2048) + 8192 * 4
+    per_token = 6 * (attn + moe + residual + ple + 2 * 248320 * 2048) + 30 * 15 * 128 * 128 * 32
+    per_token += 10 * 2 * 2048 * 5 * 128
+    expected = per_token * sum(lengths)
+    for length in lengths:
+        for prefix in range(1, length + 1):
+            visible = min(prefix // 4, 512) * 4 + prefix % 4
+            expected += 10 * (12 * 16 * 256 * visible + 2 * 4 * 128 * (prefix // 4))
+    config = Config({"model_type": "qwen4_moe", "text_config": text, "vision_config": base["vision_config"]})
+    counter = FlopsCounter(config)
+    assert counter.estimate_flops(lengths, 2)[0] == pytest.approx(expected / 2e12)
+    assert counter.estimate_flops(lengths, 2, images_seqlens=[256])[0] > expected / 2e12
+
+    text["layer_types"] = ["indexed_attention" if t == "full_attention" else t for t in text["layer_types"]]
+    assert FlopsCounter(Config(text)).estimate_flops(lengths, 1)[0] == pytest.approx(expected / 1e12)
+    assert get_device_flops(device_name="Ascend950DT") == 432

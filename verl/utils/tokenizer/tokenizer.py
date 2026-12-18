@@ -102,7 +102,8 @@ def _split_videos_and_metadata(videos):
 def build_multimodal_processor_inputs(
     processor,
     *,
-    text,
+    text=None,
+    input_ids=None,
     images=None,
     videos=None,
     audio=None,
@@ -127,7 +128,8 @@ def build_multimodal_processor_inputs(
         processor_kwargs.setdefault("video_metadata", video_metadata)
         processor_kwargs.setdefault("do_sample_frames", False)
 
-    processor_inputs = {"text": text, "images": images, "videos": videos, **processor_kwargs}
+    sequence_input = {"text": text} if input_ids is None else {"input_ids": input_ids}
+    processor_inputs = {**sequence_input, "images": images, "videos": videos, **processor_kwargs}
     if audio is not None:
         processor_inputs["audio"] = audio
 
@@ -214,6 +216,10 @@ def hf_processor(name_or_path, **kwargs):
                 from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
 
                 model_class = Qwen2_5_VLModel
+            case "Qwen4VLProcessor" if processor.config.model_type == "qwen4_moe":
+                from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
+
+                model_class = Qwen4MoeModel
             case "Qwen3VLProcessor":
                 from transformers.models.qwen3_vl import Qwen3VLModel
 

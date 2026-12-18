@@ -50,6 +50,7 @@ actor_rollout_ref:
       forward_only: false
       strategy: fsdp
       dtype: bfloat16
+      qwen4_ple_sharded_load: false
       turbo_config:
         distributed:
           fully_shard_parallel_size: 16
@@ -257,6 +258,7 @@ actor_rollout_ref:
       forward_only: true
       strategy: fsdp
       dtype: bfloat16
+      qwen4_ple_sharded_load: false
       turbo_config:
         distributed:
           fully_shard_parallel_size: 16
@@ -584,6 +586,7 @@ critic:
     forward_only: false
     strategy: fsdp
     dtype: bfloat16
+    qwen4_ple_sharded_load: false
     turbo_config:
       distributed:
         fully_shard_parallel_size: 16

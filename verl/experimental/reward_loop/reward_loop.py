@@ -118,11 +118,14 @@ class RewardLoopWorker:
         self.loop = get_event_loop()
 
     def _init_reward_fn(self):
-        input_tokenizer_path = self.config.actor_rollout_ref.model.tokenizer_path
+        model_config = self.config.actor_rollout_ref.model
+        input_tokenizer_path = model_config.tokenizer_path
         if input_tokenizer_path is None:
-            input_tokenizer_path = self.config.actor_rollout_ref.model.path
+            input_tokenizer_path = model_config.path
         input_tokenizer_local_path = copy_to_local(input_tokenizer_path)
-        self.input_tokenizer = hf_tokenizer(input_tokenizer_local_path, trust_remote_code=True)
+        self.input_tokenizer = hf_tokenizer(
+            input_tokenizer_local_path, trust_remote_code=getattr(model_config, "trust_remote_code", False)
+        )
         self.reward_model_tokenizer = None
         if self.config.reward.reward_model.enable:
             reward_model_tokenizer_local_path = copy_to_local(self.config.reward.reward_model.model_path)

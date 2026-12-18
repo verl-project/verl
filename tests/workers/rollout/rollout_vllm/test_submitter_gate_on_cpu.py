@@ -117,12 +117,32 @@ def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server.engine = _FakeEngine()
     server.engine.server = server
     server._submission_paused = False
+    server._qwen4_reload_incomplete = False
     server._admitting = 0
     server._resume_event = asyncio.Event()
     server._resume_event.set()
     server._rejecting = False
     server._disaggregation_role = "null"
     return server
+
+
+def test_qwen4_failed_ipc_requires_complete_base_reload():
+    from unittest.mock import AsyncMock
+
+    async def main():
+        server = _make_server()
+        server.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_moe"))
+        server.engine.collective_rpc = AsyncMock(side_effect=[RuntimeError("transfer aborted"), None, None])
+        with pytest.raises(RuntimeError, match="transfer aborted"):
+            await server.collective_rpc("update_weights_from_ipc")
+        await server.collective_rpc("update_weights_from_ipc", kwargs={"peft_config": {"r": 8}, "base_sync_done": True})
+        with pytest.raises(RuntimeError, match="weight sync incomplete"):
+            await server._park_until_admitted("stale")
+        assert server._admitting == 0
+        await server.collective_rpc("update_weights_from_ipc", kwargs={"base_sync_done": True})
+        assert await server._park_until_admitted("fresh") is None
+
+    asyncio.run(main())
 
 
 def test_abort_does_not_pause_until_inflight_admissions_land():
