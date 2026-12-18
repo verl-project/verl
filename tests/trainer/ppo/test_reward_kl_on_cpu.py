@@ -33,7 +33,8 @@ def _make_batch(mask):
 
 @pytest.mark.parametrize("padding", [0, 1, 6])
 def test_reward_kl_ignores_padding(padding):
-    mask = torch.tensor([[1]] * 10 + [[0]] * padding)
+    # Ten responses contribute fifteen tokens. The controller counts responses.
+    mask = torch.tensor([[1, 0], [1, 1]] * 5 + [[0, 0]] * padding)
     data = _make_batch(mask)
     ctrl = AdaptiveKLController(init_kl_coef=1.0, target_kl=0.1, horizon=100)
 
@@ -41,20 +42,20 @@ def test_reward_kl_ignores_padding(padding):
 
     assert metrics["actor/reward_kl_penalty"] == pytest.approx(0.11)
     assert metrics["actor/reward_kl_penalty_coeff"] == 1.0
-    # A 10% error over ten contributing responses increases the coefficient by 1%.
     assert ctrl.value == pytest.approx(1.01)
     torch.testing.assert_close(data.batch["token_level_rewards"], -0.11 * mask)
 
 
 def test_fully_masked_batch_leaves_controller_unchanged():
     data = _make_batch(torch.zeros(3, 2, dtype=torch.long))
+    data.batch["token_level_scores"].fill_(1.0)
     ctrl = AdaptiveKLController(init_kl_coef=0.5, target_kl=0.1, horizon=100)
 
     data, metrics = apply_kl_penalty(data, ctrl)
 
     assert metrics["actor/reward_kl_penalty"] == 0.0
     assert ctrl.value == 0.5
-    torch.testing.assert_close(data.batch["token_level_rewards"], torch.zeros(3, 2))
+    torch.testing.assert_close(data.batch["token_level_rewards"], torch.ones(3, 2))
 
 
 def test_reward_kl_weights_responses_equally_across_lengths():

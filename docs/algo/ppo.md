@@ -72,7 +72,7 @@ Options to use KL penalty in the reward:
 - `algorithm.kl_ctrl.horizon`: See source code of AdaptiveKLController for details.
 - `algorithm.kl_ctrl.target_kl`: See source code of AdaptiveKLController for details.
 
-The reward KL metric averages the per-response KL over responses with at least one unmasked token. The adaptive controller uses the same response count for its update. If every response is fully masked, the trainer reports zero reward KL and leaves the coefficient unchanged.
+Within each training iteration, the reward KL metric averages the per-response KL over responses with at least one unmasked token. The adaptive controller uses the same response count for its update. If every response is fully masked, the trainer reports zero reward KL for that iteration and leaves the coefficient unchanged.
 
 ### Dual-clip PPO
 
