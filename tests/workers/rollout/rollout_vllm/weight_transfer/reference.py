@@ -74,6 +74,15 @@ def rollout(
 ):
     from vllm import LLM
 
+    from verl.plugin.platform import get_platform
+
+    # Match verl's Ascend RL defaults even on cold loads so both engines retain
+    # the same parameters after weight postprocessing.
+    if get_platform().device_name == "npu":
+        additional_config = dict(model_kwargs.get("additional_config") or {})
+        additional_config["rl_config"] = {"enabled": True, **(additional_config.get("rl_config") or {})}
+        model_kwargs["additional_config"] = additional_config
+
     llm = LLM(
         model=str(path),
         load_format="dummy" if backend else "safetensors",

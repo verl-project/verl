@@ -11,9 +11,7 @@ def rollout_kwargs(device: str) -> dict:
         return {}
     # Ascend expands the TP1 hybrid cache page to 4352 tokens. With a
     # 1024-token limit the sparse MLA table has 34 columns but only 8 slots.
-    # Match verl's RL rollout so SFA retains kv_b_proj after building W_UK_T
-    # and W_UV, even on the cold reference without a transfer backend.
-    return {"block_size": 128, "max_model_len": 16384, "additional_config": {"rl_config": {"enabled": True}}}
+    return {"block_size": 128, "max_model_len": 16384}
 
 
 def model_config():
