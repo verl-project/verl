@@ -171,18 +171,22 @@ def _construct_trainer(
     *,
     enable_switch: bool = True,
     disaggregation: bool = False,
+    fault_tolerance: bool | None = None,
 ):
+    rollout = {
+        "nnodes": 1,
+        "n_gpus_per_node": 8,
+        "checkpoint_engine": {"backend": "nccl"},
+        "disaggregation": {"enabled": disaggregation},
+    }
+    if fault_tolerance is not None:
+        rollout["fault_tolerance"] = {"enabled": fault_tolerance}
     config = OmegaConf.create(
         {
             "data": {"train_batch_size": 64},
             "actor_rollout_ref": {
                 "actor": {"ppo_mini_batch_size": 16},
-                "rollout": {
-                    "nnodes": 1,
-                    "n_gpus_per_node": 8,
-                    "checkpoint_engine": {"backend": "nccl"},
-                    "disaggregation": {"enabled": disaggregation},
-                },
+                "rollout": rollout,
             },
             "trainer": {
                 "nnodes": 1,
@@ -430,6 +434,18 @@ def test_switching_rejects_a_ratio_outside_the_unit_interval(ratio):
 def test_switching_rejects_rollout_disaggregation(monkeypatch):
     with pytest.raises(ValueError, match="does not support rollout disaggregation"):
         _construct_trainer(monkeypatch, disaggregation=True)
+
+
+def test_switching_rejects_rollout_fault_tolerance(monkeypatch):
+    """Refused before any rollout engine launches: the standalone pool is requested before the
+    hybrid pool, so the manager's own refusal would come too late. The rule is the rollout
+    side's (LLMServerManager.check_fault_tolerance_support); the trainer only says that it
+    will have a hybrid pool."""
+    with pytest.raises(NotImplementedError, match="requires standalone rollout replicas"):
+        _construct_trainer(monkeypatch, fault_tolerance=True)
+
+    trainer = _construct_trainer(monkeypatch, fault_tolerance=False)
+    assert trainer._enable_hybrid_replicas is True
 
 
 def test_disabled_switching_does_not_create_hybrid_replicas(monkeypatch):

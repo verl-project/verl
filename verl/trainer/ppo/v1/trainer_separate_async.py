@@ -99,6 +99,11 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                     "trainer.v1.separate_async.hybrid_rollout.enable_switch does not support rollout disaggregation: "
                     "step-boundary redistribution relies on paused replicas queueing new requests"
                 )
+            # The standalone pool is requested before the hybrid pool, so the manager's own
+            # check would come after the standalone engines launched.
+            LLMServerManager.check_fault_tolerance_support(
+                rollout_cfg, self.config.actor_rollout_ref.get("model", None), hybrid=True
+            )
             self._init_hybrid_rollout_state()
 
     def _init_resource_pool_mgr(self):

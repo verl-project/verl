@@ -421,6 +421,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
             "_check_pool_absent",
             "_taken_ranks",
             "_commit_pool",
+            "_fault_tolerance_enabled",
         ],
         "LLMServerManager",
         RolloutPool=types.SimpleNamespace,
@@ -490,6 +491,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
         _commit_pool=lambda name, replicas, rollout_config: methods._commit_pool(
             manager, name, replicas, rollout_config
         ),
+        _fault_tolerance_enabled=lambda rollout_config: methods._fault_tolerance_enabled(rollout_config),
     )
     ranks = (0, 1)
     asyncio.run(methods.init_hybrid_pool(manager, [object()] * world_size))
