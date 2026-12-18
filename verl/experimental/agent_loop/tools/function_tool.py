@@ -91,7 +91,9 @@ def function_tool(
         def search(...): ...
 
     Args:
-        name: Tool name exposed to the LLM. Defaults to the function name.
+        name: Tool name exposed to the LLM. Defaults to the function name, or
+            to ``function.name`` of ``schema`` when one is supplied. If both
+            ``name`` and ``schema`` are given, they must agree.
             When used as a bare ``@function_tool`` (no parentheses), this
             position receives the function being decorated.
         schema: Skip schema inference entirely and use the supplied
@@ -102,14 +104,24 @@ def function_tool(
 
     def _make_decorator(tool_name_override: Optional[str]):
         def decorator(fn: Callable):
-            tool_name = tool_name_override or fn.__name__
-
             if isinstance(schema, OpenAIFunctionToolSchema):
                 built_schema = schema
             elif isinstance(schema, dict):
                 built_schema = OpenAIFunctionToolSchema.model_validate(schema)
             else:
+                built_schema = None
+
+            if built_schema is None:
+                tool_name = tool_name_override or fn.__name__
                 built_schema = _build_schema_from_fn(fn, tool_name)
+            else:
+                # The LLM calls the tool by the schema's name, so the tool must be registered under it.
+                tool_name = tool_name_override or built_schema.function.name
+                if built_schema.function.name != tool_name:
+                    raise ValueError(
+                        f"Function tool name '{tool_name}' does not match the supplied schema's "
+                        f"function.name '{built_schema.function.name}'."
+                    )
 
             entry = FunctionTool(
                 name=tool_name,

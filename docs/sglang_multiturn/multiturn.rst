@@ -1,7 +1,7 @@
 Multi-turn Rollout Support
 ==========================
 
-Last updated: 05/09/2026.
+Last updated: 12/16/2026.
 
 Basic Configuration
 ~~~~~~~~~~~~~~~~~~~
@@ -124,7 +124,7 @@ A few notes on the inferred schema:
 - Parameters without a default value are marked ``required``.
 - The function may be sync or async; sync functions are dispatched through ``asyncio.to_thread`` so they don't block the event loop.
 - ``*args`` / ``**kwargs`` are not representable in JSON Schema and will be rejected at registration time. Use a ``param: list[T]`` argument instead for variable-length inputs.
-- Pass ``schema=`` to the decorator if you want to bypass inference entirely and supply your own ``OpenAIFunctionToolSchema`` (or a dict with the same shape).
+- Pass ``schema=`` to the decorator if you want to bypass inference entirely and supply your own ``OpenAIFunctionToolSchema`` (or a dict with the same shape). The tool is then registered under the schema's ``function.name``; if you also pass a name to the decorator, it must match.
 
 If the function violates ``transformers.get_json_schema``'s contract -- no docstring, missing type hint on a parameter, or a parameter that isn't documented in ``Args:`` -- registration raises a ``DocstringParsingException`` or ``TypeHintParsingException`` that points at the offending function. Fix the function rather than catching the exception.
 
