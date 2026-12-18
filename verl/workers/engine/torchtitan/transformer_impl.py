@@ -28,6 +28,7 @@ import torch.distributed
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental._context_parallel._load_balancer import _HeadTailLoadBalancer
+from torch.nn.attention.flex_attention import _DEFAULT_SPARSE_BLOCK_SIZE
 from torchtitan.components.checkpoint import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.optimizer import LRSchedulersContainer, OptimizersContainer, ParamGroupConfig
@@ -188,7 +189,9 @@ class TorchTitanEngine(BaseEngine):
             initial_load_path=model_config.path,
         )
         compile_config = CompileConfig(enable=self.engine_config.use_torch_compile)
-        training_kwargs = {}
+        # torchtitan graphs only its own train step, which verl never calls. Left on, it rejects EP > 1
+        # with every token dispatcher but HybridEP with a capacity factor and MinimalAsyncEP.
+        training_kwargs = {"disable_cuda_graphs": True}
         if self.engine_config.max_seq_len is not None:
             training_kwargs["seq_len"] = self.engine_config.max_seq_len
         if self.engine_config.offload_policy or self.engine_config.forward_only:
@@ -237,8 +240,10 @@ class TorchTitanEngine(BaseEngine):
         # Re-enable FSDP's gradient division for verl's loss scaling.
         # TorchTitan disables gradient division by default (for global token normalization),
         # but verl's loss function multiplies by dp_size to compensate for gradient averaging.
-        if self.engine_config.data_parallel_shard_size > 1:
-            dp_size = self.get_data_parallel_size()
+        # The model is wrapped by fully_shard (HSDP when replicated) even when data_parallel_shard_size
+        # is 1, so this also applies to replicate-only data parallelism.
+        dp_size = self.get_data_parallel_size()
+        if dp_size > 1:
             for model_part in self.trainer.model_parts:
                 enable_fsdp_gradient_division(model_part, dp_size)
 
@@ -377,11 +382,14 @@ class TorchTitanEngine(BaseEngine):
 
         Rounds up to the next ``pad_to_length_bucket`` boundary when ``pad_to_length`` is set, and to a
         multiple of ``2 * cp`` under context parallelism (the head-tail load balancer splits the
-        sequence into ``2 * cp`` equal chunks).
+        sequence into ``2 * cp`` equal chunks). With FlexAttention, CP also shards the BlockMask, which
+        needs a multiple of ``cp * BLOCK_SIZE``.
         """
         alignment = self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else 1
         if self.parallel_dims.cp_enabled:
             alignment = math.lcm(alignment, 2 * self.parallel_dims.cp)
+            if self.engine_config.attn_type in ("flex", "flex_flash"):
+                alignment = math.lcm(alignment, self.parallel_dims.cp * _DEFAULT_SPARSE_BLOCK_SIZE)
         return ceildiv(packed_length, alignment) * alignment - packed_length
 
     def _gather_context_parallel(self, tensor: torch.Tensor, seq_len: int) -> torch.Tensor:
