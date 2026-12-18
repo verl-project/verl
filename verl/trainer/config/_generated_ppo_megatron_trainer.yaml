@@ -64,6 +64,7 @@ actor_rollout_ref:
       entropy_from_logits_with_chunking: ${oc.select:actor_rollout_ref.actor.entropy_from_logits_with_chunking,False}
       entropy_from_logits_chunk_size: ${oc.select:actor_rollout_ref.actor.entropy_from_logits_chunk_size,2048}
       seed: 42
+      full_determinism: false
       override_ddp_config: {}
       override_transformer_config:
         recompute_granularity: null
@@ -278,6 +279,7 @@ actor_rollout_ref:
       entropy_from_logits_with_chunking: ${oc.select:actor_rollout_ref.actor.entropy_from_logits_with_chunking,False}
       entropy_from_logits_chunk_size: ${oc.select:actor_rollout_ref.actor.entropy_from_logits_chunk_size,2048}
       seed: ${oc.select:actor_rollout_ref.actor.megatron.seed,42}
+      full_determinism: false
       override_ddp_config: {}
       override_transformer_config: ${oc.select:actor_rollout_ref.actor.megatron.override_transformer_config,{}}
       override_mcore_model_config: {}
@@ -625,6 +627,7 @@ critic:
     entropy_from_logits_with_chunking: false
     entropy_from_logits_chunk_size: 2048
     seed: 42
+    full_determinism: false
     override_ddp_config: {}
     override_transformer_config:
       recompute_granularity: null
