@@ -56,7 +56,6 @@ PolicyLossFn = Callable[
     tuple[torch.Tensor, dict[str, Any]],
 ]
 
-
 PrepareMiniBatchFn = Callable[[TensorDict, ActorConfig, torch.distributed.ProcessGroup | None, int], dict[str, Any]]
 
 
@@ -1193,14 +1192,12 @@ def agg_loss(
         dp_size: data parallel size
         batch_num_tokens: number of valid tokens in global batch
         global_batch_size: global batch size
-        loss_scale_factor: Fixed horizon for "seq-mean-token-sum-norm" in an optimizer window.
-            Standalone calls without global metadata default to the full input width.
+        loss_scale_factor: Positive fixed horizon required for "seq-mean-token-sum-norm".
 
     Returns:
         loss: `a scalar torch.Tensor`
             aggregated loss
     """
-    has_window_metadata = batch_num_tokens is not None or global_batch_size is not None or dp_size > 1
     if loss_agg_mode == "token-mean":
         if batch_num_tokens is None:
             if dp_size > 1:
@@ -1230,14 +1227,10 @@ def agg_loss(
         )
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
         if loss_agg_mode == "seq-mean-token-sum-norm":
-            if loss_scale_factor is None:
-                if has_window_metadata:
-                    raise ValueError(
-                        "loss_scale_factor is required for an optimizer window; use rollout.response_length"
-                    )
-                loss_scale_factor = loss_mask.shape[-1]
-            if loss_scale_factor <= 0:
-                raise ValueError("loss_scale_factor must be positive")
+            if loss_scale_factor is None or loss_scale_factor <= 0:
+                raise ValueError(
+                    "seq-mean-token-sum-norm requires a positive loss_scale_factor; use rollout.response_length"
+                )
             loss /= loss_scale_factor
     elif loss_agg_mode == "seq-mean-token-mean":
         seq_mask = torch.sum(loss_mask, dim=-1)  # per-sequence token count
@@ -2302,7 +2295,7 @@ def compute_value_loss(
         global_batch_size (Optional[int], optional):
             Global batch size, forwarded to `agg_loss` for the seq-mean modes. Defaults to None.
         loss_scale_factor (Optional[int], optional):
-            Scale factor for the "seq-mean-token-sum-norm" mode, forwarded to `agg_loss`. Defaults to None.
+            Positive fixed horizon required for "seq-mean-token-sum-norm", forwarded to `agg_loss`.
 
     Returns:
         vf_loss (torch.FloatTensor):

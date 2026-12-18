@@ -84,9 +84,10 @@ def test_global_counts_exclude_padding_rows(nested):
     assert reduce_global_batch_counts(mask, device="cpu", all_reduce=False) == (20, 5)
 
 
-def test_window_drgrpo_requires_fixed_horizon():
+@pytest.mark.parametrize("batch_info", [{}, {"batch_num_tokens": 20, "global_batch_size": 5}])
+def test_drgrpo_requires_fixed_horizon(batch_info):
     with pytest.raises(ValueError, match="loss_scale_factor"):
-        agg_loss(MASK.double(), MASK, "seq-mean-token-sum-norm", batch_num_tokens=20, global_batch_size=5)
+        agg_loss(MASK.double(), MASK, "seq-mean-token-sum-norm", **batch_info)
 
 
 def test_window_sequence_mean_requires_global_sequence_count():
