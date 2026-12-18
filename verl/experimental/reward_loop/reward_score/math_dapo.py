@@ -63,56 +63,25 @@ def remove_boxed(s: str) -> str:
 
 
 # Constants for normalization
+# Units and internal spaces are part of the answer: deleting them lets
+# "Answer: 42 km" or "Answer: 4 2" match gold "42" on the Minerva path.
 SUBSTITUTIONS = [
     ("an ", ""),
     ("a ", ""),
     (".$", "$"),
     ("\\$", ""),
-    (r"\ ", ""),
-    (" ", ""),
     ("mbox", "text"),
     (",\\text{and}", ","),
     ("\\text{and}", ","),
     ("\\text{m}", "\\text{}"),
 ]
 
+# Only LaTeX typesetting noise is removed; unit words ("km", "dollars", ...) are kept.
 REMOVED_EXPRESSIONS = [
-    "square",
-    "ways",
-    "integers",
-    "dollars",
-    "mph",
-    "inches",
-    "hours",
-    "km",
-    "units",
     "\\ldots",
-    "sue",
-    "points",
-    "feet",
-    "minutes",
-    "digits",
-    "cents",
-    "degrees",
-    "cm",
-    "gm",
-    "pounds",
-    "meters",
-    "meals",
-    "edges",
-    "students",
-    "childrentickets",
-    "multiples",
-    "\\text{s}",
     "\\text{.}",
-    "\\text{\ns}",
-    "\\text{}^2",
-    "\\text{}^3",
     "\\text{\n}",
     "\\text{}",
-    r"\mathrm{th}",
-    r"^\circ",
-    r"^{\circ}",
     r"\;",
     r",\!",
     "{,}",
@@ -121,8 +90,31 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
+_UNIT_SUFFIX_RE = re.compile(
+    r"(?i)\s*(?:°|\^\{?\\circ\}?|cm|km|mm|m|inches?|feet|ft|dollars?|hours?|minutes?|mph|kg|grams?|gm|pounds?|lbs?|miles?|meters?|cents?)$"
+)
+
+
+def _answers_match(prediction: str, ground_truth: str) -> bool:
+    """Compare normalized answers while allowing omitted units on the prediction.
+
+    A prediction that invents a unit absent from the gold answer is not accepted.
+    If the gold answer includes a recognized unit, a numerically identical
+    unit-free prediction remains compatible with legacy dataset conventions.
+    """
+    if prediction == ground_truth:
+        return True
+    if _UNIT_SUFFIX_RE.search(prediction) is None and _UNIT_SUFFIX_RE.search(ground_truth):
+        prediction_value = prediction.strip()
+        ground_truth_value = _UNIT_SUFFIX_RE.sub("", ground_truth).strip()
+        return prediction_value == ground_truth_value
+    return False
+
+
 def normalize_final_answer(final_answer: str) -> str:
     """Normalize a final answer to a quantitative reasoning question.
+
+    LaTeX typesetting noise is removed, but units and internal spaces are kept.
 
     Args:
         final_answer: The answer string to normalize
@@ -130,7 +122,7 @@ def normalize_final_answer(final_answer: str) -> str:
     Returns:
         Normalized answer string
     """
-    final_answer = final_answer.split("=")[-1]
+    final_answer = final_answer.split("=")[-1].strip()
 
     # Apply substitutions and removals
     for before, after in SUBSTITUTIONS:
@@ -138,12 +130,13 @@ def normalize_final_answer(final_answer: str) -> str:
     for expr in REMOVED_EXPRESSIONS:
         final_answer = final_answer.replace(expr, "")
 
-    # Extract and normalize LaTeX math
-    final_answer = re.sub(r"(.*?)(\$)(.*?)(\$)(.*)", "$\\3$", final_answer)
-    final_answer = re.sub(r"(\\text\{)(.*?)(\})", "\\2", final_answer)
-    final_answer = re.sub(r"(\\textbf\{)(.*?)(\})", "\\2", final_answer)
-    final_answer = re.sub(r"(\\overline\{)(.*?)(\})", "\\2", final_answer)
-    final_answer = re.sub(r"(\\boxed\{)(.*)(\})", "\\2", final_answer)
+    # Extract and normalize LaTeX math with bounded linear scans. The previous
+    # unanchored lazy regex could repeatedly backtrack on long answer strings.
+    dollar_start = final_answer.find("$")
+    if dollar_start >= 0:
+        dollar_end = final_answer.find("$", dollar_start + 1)
+        if dollar_end >= 0:
+            final_answer = "$" + final_answer[dollar_start + 1 : dollar_end] + "$"
 
     # Normalize shorthand TeX:
     #  \fracab -> \frac{a}{b}
@@ -170,6 +163,9 @@ def is_correct_minerva(
 ) -> tuple[bool, str]:
     """Check if the solution is correct according to Minerva criteria.
 
+    The single ``Answer:`` label must close the completion; multiple labels or
+    text after the label invalidate the prediction.
+
     Args:
         solution_str: The solution string to check
         gt: The ground truth answer
@@ -180,8 +176,13 @@ def is_correct_minerva(
         Tuple of (is_correct, normalized_prediction)
     """
     # A bold Markdown label (**Answer:** 16) must not add its closing ** to the answer.
-    match = re.findall(answer_pattern, solution_str)
-    extracted_answer = match[-1] if match else "[INVALID]"
+    # The committed answer must be the only label and must close the completion:
+    # a label followed by more text (or hedged labels) is not a final answer.
+    matches = list(re.finditer(answer_pattern, solution_str))
+    if len(matches) == 1 and not solution_str[matches[0].end() :].strip():
+        extracted_answer = matches[0].group(1) if matches[0].groups() else matches[0].group(0)
+    else:
+        extracted_answer = "[INVALID]"
     pred = normalize_final_answer(extracted_answer)
 
     # Process ground truth
@@ -190,7 +191,25 @@ def is_correct_minerva(
     else:
         gt = normalize_final_answer(gt)
 
-    return (pred == gt), pred
+    return _answers_match(pred, gt), pred
+
+
+_NUMBER_RE = re.compile(r"\d")
+
+
+def _boxed_answer(pred: str) -> Optional[str]:
+    """Return the last boxed content unless text after it states another number.
+
+    ``last_boxed_only_string`` picks up a ``\\boxed{...}`` embedded in prose, so
+    ``A boxed \\boxed{42} is wrong; the real value is 43.`` would otherwise score 42.
+    """
+    boxed = last_boxed_only_string(pred)
+    if boxed is None:
+        return None
+    trailing = pred[pred.rfind("\\boxed{") + len(boxed) :]
+    if _NUMBER_RE.search(trailing):
+        return None
+    return remove_boxed(boxed)
 
 
 def is_correct_strict_box(
@@ -214,8 +233,7 @@ def is_correct_strict_box(
         pred = pred[-100:]
 
     # Extract and check the boxed answer
-    boxed_pred = last_boxed_only_string(pred)
-    extracted_pred = remove_boxed(boxed_pred) if boxed_pred is not None else None
+    extracted_pred = _boxed_answer(pred)
 
     return 1 if (extracted_pred == gt) else -1, extracted_pred
 
@@ -238,15 +256,48 @@ def verify(
         correct, pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
         return correct == 1, pred
 
-    # Prefer Minerva (`Answer: ...`); fall back to `\boxed{}` when it fails.
+    # A present but rejected Answer label is a committed failure, not permission
+    # to rescue the completion with an unrelated boxed value. The boxed fallback
+    # is reserved for genuinely unlabeled completions.
+    has_answer_label = re.search(r"(?i)(?:\*\*Answer|(?<!\*)Answer\s*:)", solution_str) is not None
     correct, pred = is_correct_minerva(solution_str, answer)
-    if pred != "[INVALID]":
+
+    if pred != "[INVALID]" or has_answer_label:
         return correct, pred
 
     box_correct, box_pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
     if box_pred is not None:
         return box_correct == 1, box_pred
     return correct, pred
+
+
+# Degenerate completions (padding, repeated filler) are rejected before any tail window.
+_MIN_REPEAT_CHECK_CHARS = 1024
+_MAX_REPEAT_PERIOD = 32
+_REPEAT_WINDOW_CHARS = 512
+
+
+def _is_repeated_window(window):
+    """Return True when ``window`` is a prefix of repetitions of a short unit."""
+    for period in range(1, min(_MAX_REPEAT_PERIOD, len(window)) + 1):
+        unit = window[:period]
+        if window == (unit * (len(window) // period + 1))[: len(window)]:
+            return True
+    return False
+
+
+def _is_degenerate_solution(solution_str: str) -> bool:
+    """Reject padded or mechanically repeated completions.
+
+    The 300-character tail slice lets `"Step. " * 6000 + "Answer: 42"` score 1.0.
+    """
+    if len(solution_str) < _MIN_REPEAT_CHECK_CHARS:
+        return False
+    last_start = len(solution_str) - _REPEAT_WINDOW_CHARS
+    for start in (0, last_start // 4, last_start // 2, last_start * 3 // 4, last_start):
+        if _is_repeated_window(solution_str[start : start + _REPEAT_WINDOW_CHARS]):
+            return True
+    return False
 
 
 def compute_score(
@@ -266,8 +317,11 @@ def compute_score(
     Returns:
         Reward score (1.0 for correct, -1.0 for incorrect)
     """
-    # Limit solution length for efficiency
-    solution_str = solution_str[-300:]  # The longest answer in MATH-500 has 159 characters
+    if _is_degenerate_solution(solution_str):
+        return {"score": -1.0, "acc": False, "pred": "[INVALID]"}
+
+    # is_correct_minerva scans the full completion so an earlier hedged label stays
+    # visible; is_correct_strict_box keeps its own 100-character window.
 
     # Verify the solution (Minerva first, then `\boxed{}` fallback unless strict_box_verify)
     correct, pred = verify(solution_str, ground_truth, strict_box_verify, pause_tokens_index)
