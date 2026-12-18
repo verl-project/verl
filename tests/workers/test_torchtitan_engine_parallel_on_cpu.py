@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from torch.distributed.fsdp import FSDPModule
 
 _stubs = {}
 if importlib.util.find_spec("torchtitan") is None:
@@ -118,12 +119,23 @@ def test_single_data_parallel_rank_keeps_torchtitan_default():
     built.grad_division.assert_not_called()
 
 
+@pytest.mark.parametrize("shard", [1, 2])
+def test_eval_mode_reshards_the_fsdp_root(shard):
+    # FSDP2 leaves the root unsharded after forward, and torchtitan wraps the model in every layout.
+    engine = TorchTitanEngine.__new__(TorchTitanEngine)
+    engine.engine_config = TorchtitanEngineConfig(data_parallel_shard_size=shard)
+    root = MagicMock(spec=FSDPModule)
+    engine.module = [root]
+    with transformer_impl.EngineEvalModeCtx(engine, disable_auto_offload=True):
+        pass
+    root.reshard.assert_called_once_with()
+
+
 def _pad_engine(cp, attn_type="flex", pad_to_length=False, bucket=1024):
     engine = TorchTitanEngine.__new__(TorchTitanEngine)
     engine.engine_config = TorchtitanEngineConfig(
-        attn_type=attn_type, pad_to_length=pad_to_length, pad_to_length_bucket=bucket
+        context_parallel_size=cp, attn_type=attn_type, pad_to_length=pad_to_length, pad_to_length_bucket=bucket
     )
-    engine.parallel_dims = SimpleNamespace(cp=cp, cp_enabled=cp > 1)
     return engine
 
 
@@ -154,3 +166,25 @@ def test_flex_context_parallel_with_buckets(bucket, multiple):
 def test_no_context_parallel_no_padding():
     engine = _pad_engine(cp=1)
     assert engine._get_packed_pad_size(3172) == 0
+
+
+@pytest.mark.parametrize(
+    "engine_kwargs",
+    [
+        dict(context_parallel_size=32),  # pads to multiples of 32 * 128 = 4096
+        dict(context_parallel_size=2, pad_to_length=True, pad_to_length_bucket=1000),  # lcm(1000, 256) = 32000
+        dict(pad_to_length=True, pad_to_length_bucket=4096),
+    ],
+)
+def test_padding_alignment_must_fit_the_rope_cache(engine_kwargs):
+    # Pad positions index the RoPE cache, 2048 positions by default.
+    with pytest.raises(ValueError, match="RoPE cache length"):
+        _construct(**engine_kwargs)
+
+
+@pytest.mark.parametrize(
+    "engine_kwargs",
+    [dict(context_parallel_size=16), dict(context_parallel_size=2, pad_to_length=True), dict(pad_to_length=True)],
+)
+def test_padding_alignment_within_the_rope_cache_is_accepted(engine_kwargs):
+    _construct(**engine_kwargs)

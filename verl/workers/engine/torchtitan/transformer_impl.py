@@ -26,6 +26,7 @@ from typing import Any, Callable, Optional
 import torch
 import torch.distributed
 from tensordict import TensorDict
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental._context_parallel._load_balancer import _HeadTailLoadBalancer
 from torchtitan.components.checkpoint import CheckpointManager
@@ -198,11 +199,15 @@ class TorchTitanEngine(BaseEngine):
             training = TrainingConfig(enable_cpu_offload=True, **training_kwargs)
         else:
             training = TrainingConfig(**training_kwargs)
-        # Pad positions run 0..pad_size-1 (< bucket) and index the RoPE cache sized by seq_len.
-        if self.engine_config.pad_to_length and self.engine_config.pad_to_length_bucket > training.seq_len:
+        # Pad positions run 0..pad_size-1 (< alignment) and index the RoPE cache sized by seq_len.
+        alignment = self._packed_alignment()
+        if alignment > training.seq_len:
             raise ValueError(
-                f"pad_to_length_bucket ({self.engine_config.pad_to_length_bucket}) must not exceed the RoPE "
-                f"cache length ({training.seq_len}); raise engine.max_seq_len or lower the bucket"
+                f"packed micro-batches are padded to a multiple of {alignment} (pad_to_length_bucket="
+                f"{self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None}, "
+                f"context_parallel_size={self.engine_config.context_parallel_size}, attn_type="
+                f"{self.engine_config.attn_type}), which must not exceed the RoPE cache length ({training.seq_len}); "
+                "raise engine.max_seq_len, or use a bucket that is a multiple of 128 * context_parallel_size"
             )
 
         # Activation checkpointing mode. Note: under spmd_backend="spmd_types" with
@@ -377,19 +382,24 @@ class TorchTitanEngine(BaseEngine):
         """Data-parallel mesh (dp_replicate x dp_shard). Excludes cp: CP ranks share the same samples."""
         return self.parallel_dims.get_optional_mesh("batch")
 
-    def _get_packed_pad_size(self, packed_length: int) -> int:
-        """Right-padding for a packed micro-batch.
+    def _packed_alignment(self) -> int:
+        """Multiple that a packed micro-batch is right-padded to.
 
-        Rounds up to the next ``pad_to_length_bucket`` boundary when ``pad_to_length`` is set, and to a
-        multiple of ``2 * cp`` under context parallelism (the head-tail load balancer splits the
-        sequence into ``2 * cp`` equal chunks). With FlexAttention, CP also shards the BlockMask, which
-        needs a multiple of ``cp * BLOCK_SIZE``.
+        The ``pad_to_length_bucket`` when ``pad_to_length`` is set. Under context parallelism also a
+        multiple of ``2 * cp`` (the head-tail load balancer splits the sequence into ``2 * cp`` equal
+        chunks), and with FlexAttention of ``cp * BLOCK_SIZE``, since CP shards the BlockMask by blocks.
         """
+        cp = self.engine_config.context_parallel_size
         alignment = self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else 1
-        if self.parallel_dims.cp_enabled:
-            alignment = math.lcm(alignment, 2 * self.parallel_dims.cp)
+        if cp > 1:
+            alignment = math.lcm(alignment, 2 * cp)
             if self.engine_config.attn_type in ("flex", "flex_flash"):
-                alignment = math.lcm(alignment, self.parallel_dims.cp * FLEX_ATTENTION_BLOCK_SIZE)
+                alignment = math.lcm(alignment, cp * FLEX_ATTENTION_BLOCK_SIZE)
+        return alignment
+
+    def _get_packed_pad_size(self, packed_length: int) -> int:
+        """Right-padding for a packed micro-batch, up to the next multiple of :meth:`_packed_alignment`."""
+        alignment = self._packed_alignment()
         return ceildiv(packed_length, alignment) * alignment - packed_length
 
     def _gather_context_parallel(self, tensor: torch.Tensor, seq_len: int) -> torch.Tensor:
@@ -744,9 +754,10 @@ class EngineEvalModeCtx(BaseEngineCtx):
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, TorchTitanEngine)
 
-        # Reshard the root FSDP module
-        if self.engine.engine_config.data_parallel_shard_size > 1:
-            for module in self.engine.module:
+        # Reshard the root FSDP module, which FSDP2 keeps unsharded after forward. torchtitan wraps the
+        # model with fully_shard in every layout, not only when data_parallel_shard_size > 1.
+        for module in self.engine.module:
+            if isinstance(module, FSDPModule):
                 module.reshard()
 
         super().__exit__(exc_type, exc_value, traceback)
