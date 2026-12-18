@@ -83,6 +83,7 @@ from ..utils import (
     pad_packed_inputs,
     postprocess_batch_func,
     prepare_micro_batches,
+    reduce_global_batch_counts,
 )
 from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
 
@@ -683,12 +684,11 @@ class FSDPEngine(BaseEngine):
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
         return_model_output = tu.get_non_tensor_data(data=data, key="return_model_output", default=False)
 
-        # compute num_tokens in global batch for loss normalization
-        batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
-        torch.distributed.all_reduce(
-            batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
+        # compute global valid token and sequence counts for loss normalization
+        batch_num_tokens, global_batch_size = reduce_global_batch_counts(
+            data["loss_mask"], device=get_device_id(), dp_group=self.get_data_parallel_group()
         )
-        tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
+        tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens, global_batch_size=global_batch_size)
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(
