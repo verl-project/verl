@@ -18,7 +18,12 @@ from typing import Any, Optional
 from verl.base_config import BaseConfig
 from verl.workers.config.rollout_correction import RolloutCorrectionConfig
 
-__all__ = ["AlgoConfig", "FilterGroupsConfig", "KLControlConfig", "RolloutCorrectionConfig"]
+__all__ = [
+    "AlgoConfig",
+    "FilterGroupsConfig",
+    "KLControlConfig",
+    "RolloutCorrectionConfig",
+]
 
 
 @dataclass
