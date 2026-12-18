@@ -16,8 +16,8 @@ import re
 
 _SOLUTION_CLIP_CHARS = 300
 # A committed answer is a single `#### <number>` marker whose number ends its line.
-_ANSWER_MARKER_RE = re.compile(r"####[ \t]+-?[0-9.,]+")
-_STRICT_ANSWER_RE = re.compile(r"####[ \t]+(-?[0-9.,]+)[ \t]*(?=\r?$)", re.MULTILINE)
+_ANSWER_MARKER_RE = re.compile(r"(?m)^[ \t]*####[ \t]+-?[0-9.,]+")
+_STRICT_ANSWER_RE = re.compile(r"(?m)^[ \t]*####[ \t]+(-?[0-9.,]+)[ \t]*(?=\r?$)")
 
 # Degenerate completions (padding, repeated filler) are rejected before the tail window.
 _MIN_REPEAT_CHECK_CHARS = 1024
