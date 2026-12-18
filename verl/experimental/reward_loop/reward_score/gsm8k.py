@@ -12,12 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""GSM8K reward scoring helpers.
+
+The built-in GSM8K reward uses ``compute_score`` with ``method="strict"`` by
+default, so it intentionally requires the ``#### <answer>`` format and measures
+format following in addition to answer correctness. For format-independent
+evaluation, provide a custom reward function (for example one using the
+``math_verify`` parser) instead of changing this default.
+"""
+
 import re
 
 _SOLUTION_CLIP_CHARS = 300
 
 
 def extract_solution(solution_str, method="strict"):
+    """Extract the final answer from a GSM8K response.
+
+    ``strict`` (the default) requires the ``#### <answer>`` format; this is
+    intentional and checks format following. ``flexible`` only extracts the
+    last numeric token.
+    """
     assert method in ["strict", "flexible"]
 
     # Optimization: Regular expression matching on very long strings can be slow.
@@ -54,6 +69,9 @@ def compute_score(solution_str, ground_truth, method="strict", format_score=0.0,
 
     Reference: Trung, Luong, et al. "Reft: Reasoning with reinforced fine-tuning." Proceedings of the 62nd Annual
     Meeting of the Association for Computational Linguistics (Volume 1: Long Papers). 2024.
+
+    The default ``strict`` method requires the ``#### <answer>`` format and
+    intentionally measures format following in addition to answer correctness.
 
     Args:
         solution_str: the solution text
