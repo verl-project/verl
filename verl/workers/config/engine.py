@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional
 
@@ -36,6 +37,7 @@ __all__ = [
     "EngineConfig",
     "EngineRouterReplayConfig",
     "QATEngineConfig",
+    "warn_megatron_gradient_checkpointing_ignored",
 ]
 
 logger = logging.getLogger(__name__)
@@ -260,6 +262,58 @@ class McoreEngineConfig(EngineConfig):
         if self.tensor_model_parallel_size == 1:
             warnings.warn("set sequence parallel to false as TP size is 1", stacklevel=2)
             self.sequence_parallel = False
+
+
+def warn_megatron_gradient_checkpointing_ignored(
+    engine_config: Any,
+    model_config: Any,
+    *,
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Warn when model.enable_gradient_checkpointing=True is ignored by Megatron.
+
+    Megatron controls activation recomputation via
+    ``override_transformer_config.recompute_granularity`` rather than
+    ``model.enable_gradient_checkpointing``. Returns True if a warning was emitted.
+    """
+    if engine_config is None or model_config is None:
+        return False
+    forward_only = (
+        engine_config.get("forward_only", False)
+        if isinstance(engine_config, Mapping)
+        else getattr(engine_config, "forward_only", False)
+    )
+    if forward_only:
+        return False
+
+    enable_gc = (
+        model_config.get("enable_gradient_checkpointing", False)
+        if isinstance(model_config, Mapping)
+        else getattr(model_config, "enable_gradient_checkpointing", False)
+    )
+    if not enable_gc:
+        return False
+
+    overrides = (
+        engine_config.get("override_transformer_config")
+        if isinstance(engine_config, Mapping)
+        else getattr(engine_config, "override_transformer_config", None)
+    ) or {}
+    if overrides.get("recompute_granularity"):
+        return False
+
+    msg = (
+        "model.enable_gradient_checkpointing=True is ignored by the Megatron engine; "
+        "activation recomputation is disabled unless "
+        "override_transformer_config.recompute_granularity is set "
+        "(for example, recompute_granularity='full', recompute_method='uniform', "
+        "recompute_num_layers=1). Set model.enable_gradient_checkpointing=False to silence this warning."
+    )
+    if logger is not None:
+        logger.warning(msg)
+    else:
+        warnings.warn(msg, UserWarning, stacklevel=3)
+    return True
 
 
 @dataclass
