@@ -541,6 +541,9 @@ def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap):
     embed_tokens in ModulesToSaveWrapper, breaking isinstance(module, nn.Embedding).
     When tie_word_embeddings is True, embed_tokens and lm_head share weights and
     must not be wrapped separately.
+    Selected modules own their descendants; sharding a child after its parent
+    would try to shard parameters that are already DTensors. The root is handled
+    separately by apply_fsdp2.
     """
     _tie = getattr(model.config, "tie_word_embeddings", False)
     # Fused output-head adapters invoke lm_head through fused_lm_head_forward
@@ -548,7 +551,10 @@ def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap):
     _wrap_by_name = set() if _tie else {"embed_tokens", "lm_head"}
 
     modules = []
+    selected_prefixes = []
     for name, module in model.named_modules():
+        if not name or any(name.startswith(prefix + ".") for prefix in selected_prefixes):
+            continue
         leaf_name = name.rsplit(".", 1)[-1] if "." in name else name
         if (
             module.__class__.__name__ in fsdp_transformer_layer_cls_to_wrap
@@ -556,6 +562,7 @@ def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap):
             or (leaf_name in _wrap_by_name and hasattr(module, "weight"))
         ):
             modules.append(module)
+            selected_prefixes.append(name)
     return modules
 
 

@@ -23,6 +23,8 @@ from typing import Any, Callable, ContextManager, Optional
 
 import torch
 import torch.distributed
+import transformers
+from packaging.version import Version
 from peft import LoraConfig, TaskType, get_peft_model
 from tensordict import TensorDict
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
@@ -280,6 +282,12 @@ class FSDPEngine(BaseEngine):
             use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
         )
 
+        model_loading_kwargs = {}
+        if Version(transformers.__version__).major >= 5:
+            # Hub kernels cannot handle the meta tensors used on non-loading ranks.
+            # Disable them on every rank so the module structure stays consistent.
+            model_loading_kwargs["use_kernels"] = False
+
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
@@ -291,6 +299,7 @@ class FSDPEngine(BaseEngine):
                     torch_dtype=torch_dtype,
                     config=self.model_config.hf_config,
                     trust_remote_code=self.model_config.trust_remote_code,
+                    **model_loading_kwargs,
                 )
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
@@ -315,6 +324,7 @@ class FSDPEngine(BaseEngine):
                     torch_dtype=torch_dtype,
                     model_config=self.model_config.hf_config,
                     trust_remote_code=self.model_config.trust_remote_code,
+                    **model_loading_kwargs,
                 )
 
             use_liger = self.model_config.use_liger
