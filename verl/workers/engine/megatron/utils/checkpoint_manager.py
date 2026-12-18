@@ -702,6 +702,12 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         return apply_peft_adapter_filter_to_state_dict(state_dict, self.peft_cls)
 
     def _load_megatron_fsdp_checkpoint(self, local_path: str, del_local_after_load=False):
+        if "hf_model" in self.checkpoint_load_contents and not self.should_load_model:
+            raise ValueError(
+                "Megatron-FSDP does not support resuming from 'hf_model'. Include 'model' in "
+                "load_contents to restore the native checkpoint from model/dist_ckpt/."
+            )
+
         # Megatron-FSDP writes a single combined DTensor checkpoint at the
         # model dist path (see ``_save_megatron_fsdp_checkpoint``); load it
         # back from the same location under the v2 layout.
@@ -709,16 +715,22 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         if not os.path.isfile(os.path.join(dist_checkpoint_path, ".metadata")):
             raise FileNotFoundError(f"Megatron-FSDP checkpoint metadata not found at {dist_checkpoint_path}/.metadata.")
 
-        # Build a full template (model + optimizer + extra) regardless of the
-        # ``should_load_*`` flags so the DTensor loader can match every entry
-        # written at save time.  Per-section gating happens below when the
-        # loaded tensors are applied back to the live objects.
+        # DCP writes into the template's tensor storage before load_state_dict
+        # is called, so excluded contents must not enter the load template.
+        # Bridge preprocessing still requires a model mapping, even if empty.
         metadata = self._build_sharded_state_dict_metadata()
-        sharded_state_dict = {}
-        model_sharded_state_dict = self._build_model_sharded_state_dict(metadata)
-        sharded_state_dict.update(model_sharded_state_dict)
-        sharded_state_dict.update(self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True))
-        sharded_state_dict.update(self._build_extra_state_dict())
+        sharded_state_dict = {"model": {}}
+        model_sharded_state_dict = {}
+        if self.should_load_model or self.should_load_optimizer:
+            model_sharded_state_dict = self._build_model_sharded_state_dict(metadata)
+        if self.should_load_model:
+            sharded_state_dict.update(model_sharded_state_dict)
+        if self.should_load_optimizer:
+            sharded_state_dict.update(
+                self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True)
+            )
+        if self.should_load_extra:
+            sharded_state_dict.update(self._build_extra_state_dict())
 
         from megatron.bridge.training.checkpointing import load_fsdp_dtensor_checkpoint
 
