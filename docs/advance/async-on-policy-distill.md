@@ -122,7 +122,7 @@ Driver (TaskRunner)
 | Section | Purpose | Notable Keys |
 |---------|---------|-------------|
 | actor_rollout_ref.teacher | Teacher server | server_ip, server_port, n_server_workers |
-| trainer | Global training control | total_epochs, save_freq, scheduler (one_step_off | two_step_off), n_gpus_per_node, nnodes |
+| trainer | Global training control | total_epochs, save_freq, scheduler (one_step_off \| two_step_off), n_gpus_per_node, nnodes |
 | rollout | Resource split for rollout | n_gpus_per_node, nnodes |
 
 **Remember to set `trainer.n_gpus_per_node`, `trainer.nnodes`, `rollout.n_gpus_per_node` and `rollout.nnodes` to allocate GPU resources.**
