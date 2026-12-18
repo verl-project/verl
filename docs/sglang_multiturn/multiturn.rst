@@ -312,6 +312,21 @@ Although the above approach fixes the delta mismatch issue, the removal of reaso
 
 This mismatch can affect model performance in unpredictable ways. To avoid it, we default to using the full response (including reasoning) for both training and rollout.
 
+.. note::
+
+   The active agent loop records an append-only, token-in-token-out trajectory and
+   preserves generated reasoning tokens from previous turns. This is intentional:
+   training uses the exact token ids produced by policy rollouts. If the serving
+   stack uses a chat template that drops prior reasoning, the serving prompt will
+   differ from the training prompt. To keep them aligned, deploy with a
+   prefix-preserving or custom chat template that retains prior reasoning, or use
+   a custom agent loop that explicitly re-renders the history. When a custom loop
+   re-renders history, every trained assistant turn must be trained under the same
+   context that was used to generate it; otherwise, exclude turns whose generation
+   context differs from the training sample. Masking prior reasoning tokens in the
+   loss alone is not equivalent because those tokens still affect the context and
+   positions.
+
 However, this approach comes with trade-offs:
 
 1. Long reasoning contents can easily exceed the model's context window, especially in multi-turn rollout.
