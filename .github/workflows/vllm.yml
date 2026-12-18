@@ -131,6 +131,7 @@ jobs:
             tests/workers/rollout/test_vllm_cli_args_on_cpu.py \
             tests/workers/rollout/test_vision_placeholder_tokens_on_cpu.py \
             tests/workers/rollout/test_vllm_pd_disaggregation_on_cpu.py \
+            tests/workers/rollout/test_kv_cache_pool_on_cpu.py \
             tests/workers/rollout/rollout_vllm/test_submitter_gate_on_cpu.py \
             tests/utils/test_vllm_weight_name_normalization_on_cpu.py
       - name: Prepare gsm8k dataset
@@ -153,6 +154,11 @@ jobs:
         run: |
           $UV_RUN ray stop --force
           $UV_RUN pytest tests/workers/rollout/rollout_vllm/test_vllm_prefix_cache_versioning.py -v -s
+      # Skips until mooncake_master is installed in the image (the mooncake extra from #8828).
+      - name: Test vLLM shared Mooncake KV cache pool
+        run: |
+          $UV_RUN ray stop --force
+          $UV_RUN pytest tests/workers/rollout/rollout_vllm/test_vllm_kv_cache_pool.py -v -s -rs
       - name: Test vLLM score-centering support coverage
         run: |
           $UV_RUN ray stop --force
