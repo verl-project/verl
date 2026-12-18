@@ -377,10 +377,11 @@ class MultiTurnSFTDataset(Dataset):
                 position_ids = F.pad(position_ids, (0, self.max_length - sequence_length), value=0)
             elif sequence_length > self.max_length:
                 if self.truncation == "left":
-                    input_ids = input_ids[-self.max_length :]
-                    attention_mask = attention_mask[-self.max_length :]
-                    loss_mask = loss_mask[-self.max_length :]
-                    position_ids = position_ids[..., -self.max_length :]
+                    start = sequence_length - self.max_length
+                    input_ids = input_ids[start:]
+                    attention_mask = attention_mask[start:]
+                    loss_mask = loss_mask[start:]
+                    position_ids = position_ids[..., start:]
                 elif self.truncation == "right":
                     input_ids = input_ids[: self.max_length]
                     attention_mask = attention_mask[: self.max_length]
@@ -401,13 +402,20 @@ class MultiTurnSFTDataset(Dataset):
                 res["multi_modal_inputs"] = multi_modal_inputs
             return res
         elif self.pad_mode == DatasetPadMode.NO_PADDING:
-            if sequence_length > self.max_length and self.truncation == "error":
-                raise ValueError(f"{sequence_length=} is larger than {self.max_length=}")
-            # truncate input_ids if it is longer than max_length
-            if len(input_ids) > self.max_length:
-                input_ids = input_ids[: self.max_length]
-                loss_mask = loss_mask[: self.max_length]
-                position_ids = position_ids[..., : self.max_length]
+            if sequence_length > self.max_length:
+                if self.truncation == "left":
+                    start = sequence_length - self.max_length
+                    input_ids = input_ids[start:]
+                    loss_mask = loss_mask[start:]
+                    position_ids = position_ids[..., start:]
+                elif self.truncation == "right":
+                    input_ids = input_ids[: self.max_length]
+                    loss_mask = loss_mask[: self.max_length]
+                    position_ids = position_ids[..., : self.max_length]
+                elif self.truncation == "error":
+                    raise ValueError(f"{sequence_length=} is larger than {self.max_length=}")
+                else:
+                    raise ValueError(f"Unknown truncation method {self.truncation}")
 
             # return nested tensor with out padding
             res = {
