@@ -158,6 +158,55 @@ def test_preprocess_thd_engine_mxfp8_alignment(monkeypatch):
     assert params_mxfp8.cu_seqlens_q_padded[-1] % 128 == 0
 
 
+def test_preprocess_thd_engine_min_local_rows_respects_quant_and_zigzag_alignment(monkeypatch):
+    rows = [torch.arange(1, 5, dtype=torch.long)]
+    input_ids = torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+
+    # When min_local_rows exceeds total_align / cp_size, quant total_align must still hold.
+    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1, cp_size=2, cp_rank=0)
+    local_ids, params_quant, _ = mcore_util.preprocess_thd_engine(
+        input_ids,
+        pre_process=True,
+        quant_align_size=16,
+        cp_layout="contiguous",
+        min_local_rows=200,
+    )
+    _, total_align = mcore_util.get_thd_padding_alignment(1, 2, quant_align_size=16, cp_layout="contiguous")
+    assert local_ids.shape[1] >= 200
+    assert (_padded_seqlens(params_quant) % 16 == 0).all()
+    assert params_quant.cu_seqlens_q_padded[-1] % total_align == 0
+
+    # Odd min_local_rows under zigzag CP must keep per-sequence alignment across preprocess/postprocess.
+    rank_locals = []
+    params_zigzag = None
+    for cp_rank in range(2):
+        util_rank = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1, cp_size=2, cp_rank=cp_rank)
+        local_rank, params_zigzag, _ = util_rank.preprocess_thd_engine(
+            input_ids,
+            pre_process=True,
+            cp_layout="zigzag",
+            min_local_rows=3,
+        )
+        rank_locals.append(local_rank)
+
+    assert all(local.shape[1] >= 3 and local.shape[1] % 2 == 0 for local in rank_locals)
+
+    def fake_all_gather(outputs, local_output, group):
+        del group
+        for destination, source in zip(outputs, rank_locals, strict=True):
+            destination.copy_(source)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
+    restored = util_rank.postprocess_thd_engine(
+        rank_locals[-1],
+        params_zigzag,
+        input_ids,
+        batch_size=1,
+        cp_layout="zigzag",
+    )
+    torch.testing.assert_close(restored.unbind()[0], rows[0])
+
+
 @pytest.mark.parametrize(
     "tp_size, cp_size, quant_align_size, bucket, cp_layout, budget",
     [

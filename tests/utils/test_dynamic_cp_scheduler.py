@@ -96,6 +96,33 @@ def test_padding_masks_count_real_tokens(cp_size, tp_size):
     assert sum(mask.numel() - mask.sum().item() for mask in masks) == 27
 
 
+@pytest.mark.parametrize(
+    ("seq_lens", "cp_size", "tp_size", "cp_layout", "min_local_rows"),
+    [
+        ([4], 2, 1, "zigzag", 3),
+        ([3, 4], 4, 2, "zigzag", 9),
+        ([4], 2, 4, "contiguous", 5),
+        ([4], 1, 4, "zigzag", 5),
+    ],
+)
+def test_padding_masks_preserve_alignment_with_min_local_rows(seq_lens, cp_size, tp_size, cp_layout, min_local_rows):
+    masks = [
+        _local_padding_mask(
+            seq_lens,
+            cp_size=cp_size,
+            cp_rank=rank,
+            tp_size=tp_size,
+            cp_layout=cp_layout,
+            min_local_rows=min_local_rows,
+        )
+        for rank in range(cp_size)
+    ]
+    cp_layout_factor = 2 if cp_layout == "zigzag" and cp_size > 1 else 1
+    assert sum(mask.numel() - mask.sum().item() for mask in masks) == sum(seq_lens)
+    assert all(mask.numel() >= min_local_rows for mask in masks)
+    assert all(mask.numel() % (tp_size * cp_layout_factor) == 0 for mask in masks)
+
+
 def test_scheduler_rejects_invalid_capacity_and_group(monkeypatch):
     with pytest.raises(ValueError, match="positive integers"):
         DynamicCPScheduler(0, 1, 1)
