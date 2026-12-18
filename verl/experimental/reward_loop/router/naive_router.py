@@ -38,9 +38,13 @@ async def _read_async_response(resp: aiohttp.ClientResponse) -> dict[str, Any]:
 
     try:
         return await resp.json(content_type=None)
+    except asyncio.TimeoutError:
+        raise
     except Exception:
         try:
             text = await resp.text()
+        except asyncio.TimeoutError:
+            raise
         except Exception:
             return {}
         return {

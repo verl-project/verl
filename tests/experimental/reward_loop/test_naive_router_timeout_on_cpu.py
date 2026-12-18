@@ -42,3 +42,22 @@ def test_startup_uses_configured_timeout(monkeypatch):
     asyncio.run(router._on_startup())
 
     assert captured["timeout"].total == 0.25
+
+
+class _TimeoutResponse:
+    status = 200
+    content_length = 10
+    headers = {}
+
+    async def json(self, content_type=None):
+        raise TimeoutError
+
+    async def text(self):
+        raise TimeoutError
+
+
+def test_read_async_response_propagates_timeout():
+    from verl.experimental.reward_loop.router import naive_router
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(naive_router._read_async_response(_TimeoutResponse()))
