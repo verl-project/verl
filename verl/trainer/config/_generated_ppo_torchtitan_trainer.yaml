@@ -19,7 +19,7 @@ actor_rollout_ref:
       clip_grad: 1.0
       eps: 1.0e-08
       decay_type: linear
-      min_lr_factor: 0.0
+      min_lr_factor: 1.0
     torchtitan:
       _target_: verl.workers.config.TorchtitanEngineConfig
       param_offload: false
@@ -177,7 +177,7 @@ actor_rollout_ref:
       clip_grad: 1.0
       eps: 1.0e-08
       decay_type: linear
-      min_lr_factor: 0.0
+      min_lr_factor: 1.0
     torchtitan:
       _target_: verl.workers.config.TorchtitanEngineConfig
       param_offload: false
@@ -537,7 +537,7 @@ critic:
     clip_grad: 1.0
     eps: 1.0e-08
     decay_type: linear
-    min_lr_factor: 0.0
+    min_lr_factor: 1.0
   torchtitan:
     _target_: verl.workers.config.TorchtitanEngineConfig
     param_offload: false
