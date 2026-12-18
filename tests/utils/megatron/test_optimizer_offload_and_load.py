@@ -25,7 +25,14 @@ from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 
-from verl.workers.engine.megatron.utils.megatron_utils import load_megatron_optimizer, offload_megatron_optimizer
+from verl.workers.engine.megatron.utils.megatron_utils import (
+    copy_megatron_model_to_cpu,
+    load_megatron_model_to_gpu,
+    load_megatron_optimizer,
+    offload_megatron_model_to_cpu,
+    offload_megatron_optimizer,
+    restore_megatron_model_from_cpu,
+)
 
 # ==== Helper functions ==== #
 
@@ -110,6 +117,55 @@ def precision_aware_optimizer_is_on_device(optimizer, device):
 # ==== Tests ==== #
 
 
+def test_model_and_optimizer_offload_round_trip(tmp_path):
+    """Exercise a training step, weights-only export and snapshot restore on real MCore buffers."""
+    torch.cuda.set_device(0)
+    dist.init_process_group(
+        backend="cpu:gloo,cuda:nccl", init_method=f"file://{tmp_path / 'rdzv'}", rank=0, world_size=1
+    )
+    mpu.initialize_model_parallel()
+    model_parallel_cuda_manual_seed(123)
+    try:
+        model = init_model(bf16_all=True)
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                optimizer="adam", lr=1e-5, use_distributed_optimizer=True, bf16=True, params_dtype=torch.bfloat16
+            ),
+            model,
+        )
+        chunk = model[0]
+        chunk.zero_grad_buffer()
+        optimizer.zero_grad()
+        assert optimizer.step()[0]
+        buffer = chunk.buffers[0]
+        param = next(chunk.parameters())
+        expected = param.detach().clone()
+        offload_megatron_model_to_cpu(model)
+        offload_megatron_optimizer(optimizer)
+        backup = buffer.param_data_cpu
+        assert backup.is_pinned()
+        assert param.untyped_storage().nbytes() == 0
+        snapshot = copy_megatron_model_to_cpu(model)
+
+        load_megatron_model_to_gpu(model, load_grad=False)
+        torch.testing.assert_close(param, expected, rtol=0, atol=0)
+        assert buffer.grad_data.untyped_storage().nbytes() == 0
+        with torch.no_grad():
+            param.add_(1)
+        offload_megatron_model_to_cpu(model)
+        assert buffer.param_data_cpu is backup
+        restore_megatron_model_from_cpu(model, snapshot)
+        load_megatron_model_to_gpu(model)
+        load_megatron_optimizer(optimizer)
+        torch.testing.assert_close(param, expected, rtol=0, atol=0)
+        assert buffer.grad_data.count_nonzero().item() == 0
+        optimizer.zero_grad()
+        assert optimizer.step()[0]
+    finally:
+        mpu.destroy_model_parallel()
+        dist.destroy_process_group()
+
+
 def test_precision_aware_optimizer_offload_and_load(tmp_path):
     # Initialize torch distributed and Megatron parallel state.
     rendezvous_file = tmp_path / "rdzv_optimizer"
@@ -183,8 +239,7 @@ def gpu_sub_optimizer_state_ids(optimizer):
     """Collect (object id, device) of the GPU sub-optimizer's Adam-moment state
     tensors (``exp_avg`` / ``exp_avg_sq``) of an HDO — the tensors that must
     stay on GPU across offload (issue #8237). ``master_param`` is excluded
-    deliberately: it is a weight shard that ``offload_megatron_copy_params``
-    legitimately offloads."""
+    deliberately: it is a weight shard that verl legitimately offloads."""
 
     opts = optimizer.chained_optimizers if isinstance(optimizer, ChainedOptimizer) else [optimizer]
     gpu_state = []
