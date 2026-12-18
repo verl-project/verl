@@ -781,9 +781,9 @@ def compute_is_metrics(
     weights_for_ess: torch.Tensor = rollout_is_weights.clamp(min=0.0, max=rollout_is_threshold)
     mean_for_ess: torch.Tensor = verl_F.masked_mean(weights_for_ess, response_mask)
     is_weights_normalized: torch.Tensor = weights_for_ess / (mean_for_ess + 1e-8)  # Avoid division by zero
-    metrics["rollout_is_eff_sample_size"] = (
-        1.0 / verl_F.masked_mean(is_weights_normalized.square(), response_mask).item()
-    )
+    ess_denominator = verl_F.masked_mean(is_weights_normalized.square(), response_mask).item()
+    # IcePop can reject every valid token, leaving no effective samples.
+    metrics["rollout_is_eff_sample_size"] = 1.0 / ess_denominator if ess_denominator > 0.0 else 0.0
 
     # Add sequence-level metrics if weights have batch dimension
     if rollout_is_weights.dim() > 1:

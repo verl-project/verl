@@ -18,6 +18,7 @@ every micro-batch has the same shape. Such rows must not change the logged metri
 metrics of batches without empty rows must stay what they were.
 """
 
+import math
 from datetime import timedelta
 
 import pytest
@@ -305,6 +306,55 @@ def test_batch_without_valid_tokens_contributes_zero(rollout_is, rollout_is_thre
     assert not compute_offpolicy_metrics(old_log_prob, rollout_log_prob, empty)
 
 
+@pytest.mark.parametrize("rollout_is", ["token", "sequence"])
+@pytest.mark.parametrize("one_token", [False, True])
+def test_is_metrics_zero_weights_with_valid_tokens(rollout_is, one_token):
+    """A nonempty mask with no applied importance weight has finite ESS zero."""
+    mask = torch.tensor([[1, 0 if one_token else 1, 0], [0 if one_token else 1, 0, 0]], dtype=torch.bool)
+    weights = torch.zeros(mask.shape, dtype=torch.float64)
+    log_ratio = torch.zeros((2, 1) if rollout_is == "sequence" else mask.shape, dtype=weights.dtype)
+    metrics = compute_is_metrics(weights, mask.to(weights.dtype), log_ratio, mask, rollout_is, 2.0)
+
+    assert metrics["rollout_is_eff_sample_size"] == 0.0
+    assert all(math.isfinite(value) for value in metrics.values())
+
+
+@pytest.mark.parametrize("rollout_is", ["token", "sequence"])
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize("retained", [False, True])
+def test_icepop_ess_for_zero_and_positive_weight(rollout_is, normalize, retained):
+    """All-rejected IcePop returns ESS zero while positive-weight controls retain their formula."""
+    ratios = torch.tensor([[3.0, 4.0, 5.0]], dtype=torch.float64)
+    expected = torch.zeros_like(ratios)
+    expected_ess = 0.0
+    if retained:
+        if rollout_is == "token":
+            ratios = ratios.new_tensor([[1.0, 3.0, 1.0]])
+            expected = ratios.new_tensor([[1.0, 0.0, 1.0]])
+            expected_ess = 2 / 3
+        else:
+            ratios = ratios.new_tensor([[1.0, 1.0, 1.0], [3.0, 4.0, 5.0]])
+            expected = ratios.new_tensor([[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]])
+            expected_ess = 1 / 2
+    mask = torch.ones_like(ratios, dtype=torch.bool)
+    weights, modified_mask, metrics = compute_rollout_correction_and_rejection_mask(
+        ratios.log(),
+        torch.zeros_like(ratios),
+        mask,
+        rollout_is=rollout_is,
+        rollout_is_threshold="0.5_2.0",
+        rollout_is_batch_normalize=normalize,
+    )
+
+    factor = expected.mean().item() if retained else 1.0
+    torch.testing.assert_close(weights.batch["rollout_is_weights"], expected / factor if normalize else expected)
+    torch.testing.assert_close(modified_mask, mask)
+    assert metrics["rollout_corr/rollout_is_eff_sample_size"] == pytest.approx(expected_ess, abs=1e-7)
+    assert all(math.isfinite(value) for value in metrics.values())
+    if normalize:
+        assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(factor)
+
+
 def test_icepop_empty_batch_does_not_dilute_oob_ratio():
     ratios = torch.tensor([[1.0, 3.0, 1.0]], dtype=torch.float64)
     observations = []
@@ -440,6 +490,45 @@ def _assert_icepop_empty_rank_metrics(rank, group):
     assert Metric.aggregate_dp(observations, dp_size=2) == pytest.approx(1 / 3)
 
 
+def _assert_icepop_zero_weight_rank_metrics(rank, group, device="cpu"):
+    """Zero-weight and empty ranks still join normalization with retained or rejected peers."""
+    for level in ("token", "sequence"):
+        for peer in ("retained", "empty", "rejected"):
+            kept = rank % 2 == 1 and peer == "retained"
+            empty = rank % 2 == 1 and peer == "empty"
+            ratios = torch.tensor([[1.0, 1.0, 1.0] if kept else [3.0, 4.0, 5.0]], dtype=torch.float64, device=device)
+            mask = torch.full_like(ratios, not empty, dtype=torch.bool)
+            weights, modified_mask, metrics = compute_rollout_correction_and_rejection_mask(
+                ratios.log(),
+                torch.zeros_like(ratios),
+                mask,
+                rollout_is=level,
+                rollout_is_threshold="0.5_2.0",
+                rollout_is_batch_normalize=True,
+                dp_group=group,
+            )
+            torch.testing.assert_close(modified_mask, mask)
+            torch.testing.assert_close(
+                weights.batch["rollout_is_weights"], torch.full_like(ratios, 2.0 if kept else 0.0)
+            )
+            assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(
+                0.5 if peer == "retained" else 1.0
+            )
+            if empty:
+                assert "rollout_corr/rollout_is_eff_sample_size" not in metrics
+                assert "rollout_corr/rollout_is_oob_ratio" not in metrics
+            else:
+                assert metrics["rollout_corr/rollout_is_eff_sample_size"] == pytest.approx(float(kept), abs=1e-7)
+            assert all(math.isfinite(value) for value in metrics.values())
+
+            accumulated = {}
+            append_to_dict(accumulated, Metric.from_dict(metrics, aggregation="mean"))
+            gathered = verl_F.allgather_dict_into_dict(accumulated, group=group)
+            assert Metric.aggregate_dp(gathered["rollout_corr/rollout_is_eff_sample_size"], dp_size=2) == pytest.approx(
+                0.5 if peer == "retained" else 0.0, abs=1e-7
+            )
+
+
 def _distributed_worker(rank, path):
     torch.set_num_threads(1)
     torch.distributed.init_process_group(
@@ -449,6 +538,7 @@ def _distributed_worker(rank, path):
         groups = [torch.distributed.new_group([0, 1]), torch.distributed.new_group([2, 3])]
         group = groups[rank // 2]
         _assert_icepop_empty_rank_metrics(rank, group)
+        _assert_icepop_zero_weight_rank_metrics(rank, group)
         ratios = torch.tensor([[1.0, 2.0]], dtype=torch.float64) * (rank // 2 + 1)
         mask = torch.full_like(ratios, rank % 2)
         for level in ("token", "sequence"):
