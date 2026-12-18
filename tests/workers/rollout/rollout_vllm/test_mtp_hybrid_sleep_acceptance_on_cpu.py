@@ -124,3 +124,30 @@ def test_kv_cache_release_keeps_adapter_weights_with_resync_base(monkeypatch):
     asyncio.run(server.release_kv_cache())
 
     assert sleep_calls == [(1, False)]
+
+
+@pytest.mark.parametrize(
+    ("supported", "overrides", "expected"),
+    [
+        (True, {}, {"per_request_spec_decode_metrics": "summary"}),
+        (False, {}, {}),
+        (True, {"per_request_spec_decode_metrics": "none"}, {"per_request_spec_decode_metrics": "none"}),
+        (True, {"per-request-spec-decode-metrics": "detailed"}, {"per-request-spec-decode-metrics": "detailed"}),
+    ],
+)
+def test_mtp_spec_decode_collection(monkeypatch, supported, overrides, expected):
+    engine_args = SimpleNamespace(per_request_spec_decode_metrics="none") if supported else SimpleNamespace()
+    monkeypatch.setattr(vllm_async_server, "AsyncEngineArgs", engine_args)
+    mtp = SimpleNamespace(enable=True, enable_rollout=True, method="mtp", num_speculative_tokens=3)
+    args = dict(overrides)
+    vllm_async_server._configure_mtp_args(args, SimpleNamespace(mtp=mtp))
+    assert args == {"speculative_config": {"method": "mtp", "num_speculative_tokens": 3}, **expected}
+
+
+@pytest.mark.parametrize(
+    "mtp", [None, SimpleNamespace(enable=False), SimpleNamespace(enable=True, enable_rollout=False)]
+)
+def test_no_collection_default_without_mtp_rollout(mtp):
+    args = {}
+    vllm_async_server._configure_mtp_args(args, SimpleNamespace(mtp=mtp))
+    assert args == {}
