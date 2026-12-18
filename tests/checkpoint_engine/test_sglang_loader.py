@@ -16,9 +16,8 @@
 Builds sparse ``indices``-encoding flushes exactly as the sharded engines
 assemble them (int32 within-parameter flat positions viewed as bytes + a value
 stream + checksum) and feeds each through :func:`delta_loader.apply_delta`
-against a stand-in model whose ``load_weights`` mimics SGLang's
-``param.copy_(loaded)`` semantics. Verifies the masked in-place apply: changed
-positions land bit-exactly, and positions outside the delta are never touched.
+against stand-in models that write through ``copy_`` or slice assignment.
+Changed positions land bit-exactly, and positions outside the delta are never touched.
 """
 
 from __future__ import annotations
@@ -40,6 +39,24 @@ class _FakeModel:
     def load_weights(self, chunk):
         for name, tensor in chunk:
             self.params[name].copy_(tensor)
+
+
+class _SliceModel(torch.nn.Module):
+    """One TP rank of a GDN convolution, with one row per rank in each Q/K/V group."""
+
+    def __init__(self, weight, rank):
+        super().__init__()
+        self.rank = rank
+        self.weight = torch.nn.Parameter(weight[rank::2].clone(), requires_grad=False)
+        self.register_buffer("scratch", torch.zeros_like(weight), persistent=False)
+
+    def load_weights(self, chunk):
+        for _, tensor in chunk:
+            # Even a registered scratch buffer must carry NaNs through to the final write.
+            self.scratch[:] = tensor
+            for row in range(self.weight.size(0)):
+                start = 2 * row + self.rank
+                self.weight.data[row : row + 1, ...] = self.scratch[start : start + 1]
 
 
 def _make_named(dtype=torch.bfloat16) -> list[tuple[str, torch.Tensor]]:
@@ -137,6 +154,18 @@ def test_untouched_positions_preserved():
     assert live[7] == new_named[0][1].view(-1)[7]
 
 
+def test_slice_assignment_preserves_untouched_weights():
+    old = torch.arange(24, dtype=torch.bfloat16).view(6, 1, 4)
+    new = old.clone()
+    new[3, 0, 1] = -1
+    flush = _named_tensors(*_sparse_indices_flush([("weight", old)], [("weight", new)]))
+
+    for rank in (0, 1):
+        model = _SliceModel(old, rank)
+        apply_delta(model, flush)
+        assert torch.equal(model.weight.view(torch.int16), new[rank::2].view(torch.int16))
+
+
 def test_checksum_mismatch_raises():
     import pytest
 
@@ -227,3 +256,16 @@ def test_verify_sweep_fails_loud_on_divergence():
     model = _FakeModel(diverged)
     with pytest.raises(RuntimeError, match="verification FAILED"):
         apply_delta(model, _dense_verify_flush(named))
+
+
+def test_verify_sweep_detects_slice_assignment_divergence():
+    """Verification must detect a wrong finite value even when the replay overwrites it."""
+    import pytest
+
+    weight = torch.arange(24, dtype=torch.bfloat16).view(6, 1, 4)
+    model = _SliceModel(weight, rank=0)
+    verify = _dense_verify_flush([("weight", weight)])
+    apply_delta(model, verify)
+    model.weight[1, 0, 2] = -1
+    with pytest.raises(RuntimeError, match="verification FAILED"):
+        apply_delta(model, verify)
