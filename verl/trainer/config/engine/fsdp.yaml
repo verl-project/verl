@@ -84,6 +84,9 @@ strategy: fsdp
 # Mixed precision training param dtype
 dtype: bfloat16 # ["bfloat16", "float16"]
 
+# Stream Qwen4 PLE initialization in bounded chunks; requires row-sharded VP.
+qwen4_ple_sharded_load: false
+
 turbo_config:
   distributed:
     fully_shard_parallel_size: 16

@@ -328,6 +328,8 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length: bool = False
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
+    # Opt-in bounded-memory PLE initialization for Qwen4 FSDP Turbo.
+    qwen4_ple_sharded_load: bool = False
     turbo_config: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):

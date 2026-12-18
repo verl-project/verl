@@ -86,6 +86,9 @@ from ..utils import (
 )
 from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -264,6 +267,14 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
+    if _QWEN4_RL_ALIGNMENT:
+        def _init_language_model(self, model_cls, torch_dtype):
+            return model_cls.from_pretrained(
+                pretrained_model_name_or_path=self.model_config.local_path,
+                torch_dtype=torch_dtype,
+                config=self.model_config.hf_config,
+                trust_remote_code=self.model_config.trust_remote_code,
+            )
     def _build_module(self):
         from verl.utils.tensor.model import get_hf_auto_model_class
         from verl.utils.tensor.torch_dtypes import PrecisionType
@@ -280,73 +291,137 @@ class FSDPEngine(BaseEngine):
             use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
         )
 
-        with init_context(), warnings.catch_warnings():
-            warnings.simplefilter("ignore")
+        if _QWEN4_RL_ALIGNMENT:
+            with init_context(), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
 
-            if self.model_config.model_type == "language_model":
-                auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+                if self.model_config.model_type == "language_model":
+                    auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
 
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
+                    module = self._init_language_model(auto_class, torch_dtype)
+
+                    # Strip sub-modules listed in _verl_strip_modules (e.g.
+                    # talker / code2wav for Qwen3-Omni Thinker-only training).
+                    _strip_list = getattr(module, "_verl_strip_modules", [])
+                    for attr in _strip_list:
+                        if hasattr(module, attr):
+                            delattr(module, attr)
+                            logger.info(f"Stripped unused sub-module '{attr}' to reduce memory")
+                else:
+                    from verl.utils.tensor.model import load_valuehead_model
+
+                    assert self.model_config.model_type == "value_model", (
+                        f"Unsupported model type: {self.model_config.model_type}"
+                    )
+                    self.model_config.hf_config.num_labels = 1
+                    self.model_config.hf_config.classifier_dropout = 0.0
+                    self.model_config.hf_config.hidden_dropout = "0"
+                    self.model_config.hf_config.summary_dropout_prob = 0.0
+                    module = load_valuehead_model(
+                        local_path=self.model_config.local_path,
+                        torch_dtype=torch_dtype,
+                        model_config=self.model_config.hf_config,
+                        trust_remote_code=self.model_config.trust_remote_code,
+                    )
+
+                use_liger = self.model_config.use_liger
+                # Apply Liger kernel; disable fused_linear_cross_entropy (conflicts with verl's forward patching)
+                if use_liger:
+                    from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+
+                    _apply_liger_kernel_to_instance(
+                        model=module,
+                        fused_linear_cross_entropy=False,
+                        swiglu=True,
+                    )
+
+                fused_kernel_options = self.model_config.fused_kernel_options
+                fused_kernels_backend = resolve_fused_kernel_backend(
+                    fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
                 )
 
-                # Strip sub-modules listed in _verl_strip_modules (e.g.
-                # talker / code2wav for Qwen3-Omni Thinker-only training).
-                _strip_list = getattr(module, "_verl_strip_modules", [])
-                for attr in _strip_list:
-                    if hasattr(module, attr):
-                        delattr(module, attr)
-                        logger.info(f"Stripped unused sub-module '{attr}' to reduce memory")
-            else:
-                from verl.utils.tensor.model import load_valuehead_model
-
-                assert self.model_config.model_type == "value_model", (
-                    f"Unsupported model type: {self.model_config.model_type}"
-                )
-                self.model_config.hf_config.num_labels = 1
-                self.model_config.hf_config.classifier_dropout = 0.0
-                self.model_config.hf_config.hidden_dropout = "0"
-                self.model_config.hf_config.summary_dropout_prob = 0.0
-                module = load_valuehead_model(
-                    local_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    model_config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
-
-            use_liger = self.model_config.use_liger
-            # Apply Liger kernel; disable fused_linear_cross_entropy (conflicts with verl's forward patching)
-            if use_liger:
-                from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
-
-                _apply_liger_kernel_to_instance(
+                use_fused_kernels = self.model_config.use_fused_kernels and self.model_config.model_type == "language_model"
+                apply_monkey_patch(
                     model=module,
-                    fused_linear_cross_entropy=False,
-                    swiglu=True,
+                    use_remove_padding=self.use_remove_padding,
+                    ulysses_sp_size=self.ulysses_sequence_parallel_size,
+                    use_fused_kernels=use_fused_kernels,
+                    fused_kernels_backend=fused_kernels_backend,
                 )
 
-            fused_kernel_options = self.model_config.fused_kernel_options
-            fused_kernels_backend = resolve_fused_kernel_backend(
-                fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
-            )
+                # some parameters may not in torch_dtype
+                module.to(torch_dtype)
 
-            use_fused_kernels = self.model_config.use_fused_kernels and self.model_config.model_type == "language_model"
-            apply_monkey_patch(
-                model=module,
-                use_remove_padding=self.use_remove_padding,
-                ulysses_sp_size=self.ulysses_sequence_parallel_size,
-                use_fused_kernels=use_fused_kernels,
-                fused_kernels_backend=fused_kernels_backend,
-            )
+                if self.model_config.enable_gradient_checkpointing:
+                    module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        else:
+            with init_context(), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
 
-            # some parameters may not in torch_dtype
-            module.to(torch_dtype)
+                if self.model_config.model_type == "language_model":
+                    auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
 
-            if self.model_config.enable_gradient_checkpointing:
-                module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                    module = auto_class.from_pretrained(
+                        pretrained_model_name_or_path=self.model_config.local_path,
+                        torch_dtype=torch_dtype,
+                        config=self.model_config.hf_config,
+                        trust_remote_code=self.model_config.trust_remote_code,
+                    )
+
+                    # Strip sub-modules listed in _verl_strip_modules (e.g.
+                    # talker / code2wav for Qwen3-Omni Thinker-only training).
+                    _strip_list = getattr(module, "_verl_strip_modules", [])
+                    for attr in _strip_list:
+                        if hasattr(module, attr):
+                            delattr(module, attr)
+                            logger.info(f"Stripped unused sub-module '{attr}' to reduce memory")
+                else:
+                    from verl.utils.tensor.model import load_valuehead_model
+
+                    assert self.model_config.model_type == "value_model", (
+                        f"Unsupported model type: {self.model_config.model_type}"
+                    )
+                    self.model_config.hf_config.num_labels = 1
+                    self.model_config.hf_config.classifier_dropout = 0.0
+                    self.model_config.hf_config.hidden_dropout = "0"
+                    self.model_config.hf_config.summary_dropout_prob = 0.0
+                    module = load_valuehead_model(
+                        local_path=self.model_config.local_path,
+                        torch_dtype=torch_dtype,
+                        model_config=self.model_config.hf_config,
+                        trust_remote_code=self.model_config.trust_remote_code,
+                    )
+
+                use_liger = self.model_config.use_liger
+                # Apply Liger kernel; disable fused_linear_cross_entropy (conflicts with verl's forward patching)
+                if use_liger:
+                    from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+
+                    _apply_liger_kernel_to_instance(
+                        model=module,
+                        fused_linear_cross_entropy=False,
+                        swiglu=True,
+                    )
+
+                fused_kernel_options = self.model_config.fused_kernel_options
+                fused_kernels_backend = resolve_fused_kernel_backend(
+                    fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
+                )
+
+                use_fused_kernels = self.model_config.use_fused_kernels and self.model_config.model_type == "language_model"
+                apply_monkey_patch(
+                    model=module,
+                    use_remove_padding=self.use_remove_padding,
+                    ulysses_sp_size=self.ulysses_sequence_parallel_size,
+                    use_fused_kernels=use_fused_kernels,
+                    fused_kernels_backend=fused_kernels_backend,
+                )
+
+                # some parameters may not in torch_dtype
+                module.to(torch_dtype)
+
+                if self.model_config.enable_gradient_checkpointing:
+                    module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         return module
 
     def _build_lora_module(self, module):
@@ -1023,22 +1098,39 @@ class FSDPEngine(BaseEngine):
             offload_fsdp_model_to_cpu(self.module)
         log_gpu_memory_usage("After offload_fsdp_model_to_cpu", logger=logger)
 
-        if peft_config is not None and base_sync_done:
-            per_tensor_param = params.items()
+        if _QWEN4_RL_ALIGNMENT:
+            if peft_config is not None and base_sync_done:
+                per_tensor_param = params.items()
+            else:
+                device = get_device_id()  # used when fsdp2 set cpu_offload_policy
+
+                def iter_weights():
+                    for name, param in params.items():
+                        yield from self._export_weight(name, param, device)
+
+                per_tensor_param = iter_weights()
+                per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
         else:
-            device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-            per_tensor_param = (
-                (
-                    name,
-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
+            if peft_config is not None and base_sync_done:
+                per_tensor_param = params.items()
+            else:
+                device = get_device_id()  # used when fsdp2 set cpu_offload_policy
+                per_tensor_param = (
+                    (
+                        name,
+                        param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
+                    )
+                    for name, param in params.items()
                 )
-                for name, param in params.items()
-            )
-            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+                per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
 
+    if _QWEN4_RL_ALIGNMENT:
+        def _export_weight(self, name, param, device):
+            """Allow backends to stream oversized parameters before DTensor materialization."""
+            yield name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
     def _merged_lora_per_tensor_param(self):
         """Stream merged (base + LoRA) weights for rollout weight sync.
 
@@ -1264,18 +1356,35 @@ class FSDPEngineWithLMHead(FSDPEngine):
             model_inputs["cu_seqlens_cpu"] = model_cu_seqlens.cpu()
 
         extra_args = {}
-        if use_fused_kernels:
-            extra_args["temperature"] = temperature_item
-            extra_args["return_dict"] = True
-            # We have already computed `input_ids_rmpad_rolled` from the *full*
-            # global sequence and (when SP>1) SP-sliced it. Pass it into the model
-            # so the fused forward uses these labels verbatim instead of redoing
-            # `torch.roll` on the local SP shard, which would wrap around the
-            # shard boundary rather than the global sequence (issue #6068). This
-            # mirrors what the veomni engine already does for fused kernels.
-            extra_args["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
-            if topk_labels_rmpad is not None:
-                extra_args["topk_labels"] = topk_labels_rmpad
+        if _QWEN4_RL_ALIGNMENT:
+            if use_fused_kernels:
+                extra_args["calculate_entropy"] = tu.get_non_tensor_data(
+                    data=micro_batch, key="calculate_entropy", default=False
+                )
+                extra_args["temperature"] = temperature_item
+                extra_args["return_dict"] = True
+                # We have already computed `input_ids_rmpad_rolled` from the *full*
+                # global sequence and (when SP>1) SP-sliced it. Pass it into the model
+                # so the fused forward uses these labels verbatim instead of redoing
+                # `torch.roll` on the local SP shard, which would wrap around the
+                # shard boundary rather than the global sequence (issue #6068). This
+                # mirrors what the veomni engine already does for fused kernels.
+                extra_args["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+                if topk_labels_rmpad is not None:
+                    extra_args["topk_labels"] = topk_labels_rmpad
+        else:
+            if use_fused_kernels:
+                extra_args["temperature"] = temperature_item
+                extra_args["return_dict"] = True
+                # We have already computed `input_ids_rmpad_rolled` from the *full*
+                # global sequence and (when SP>1) SP-sliced it. Pass it into the model
+                # so the fused forward uses these labels verbatim instead of redoing
+                # `torch.roll` on the local SP shard, which would wrap around the
+                # shard boundary rather than the global sequence (issue #6068). This
+                # mirrors what the veomni engine already does for fused kernels.
+                extra_args["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+                if topk_labels_rmpad is not None:
+                    extra_args["topk_labels"] = topk_labels_rmpad
 
         model_inputs.update(multi_modal_inputs)
         model_inputs.update(extra_args)
@@ -1432,6 +1541,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
         # autocast is a no-op at best and a footgun at worst, so skip it entirely.
         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__
         # and _build_fsdp_module, so self._autocast_dtype may not be set.
+        if _QWEN4_RL_ALIGNMENT:
+            if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp"):
+                prompt_tokens = qwen4_actor_prompt_tokens(micro_batch)
+                model_inputs["q4_phase_prefix"] = qwen4_gdn_prefix_length(prompt_tokens)
+                model_inputs["q4_hc_prompt_tokens"] = prompt_tokens
+                if not getattr(self, "_q4_phase_reported", False):
+                    print("Q4_ACTOR_PROMPT_CHUNK rows=", model_inputs["q4_phase_prefix"], flush=True)
+                    self._q4_phase_reported = True
         autocast_dtype = getattr(self, "_autocast_dtype", torch.bfloat16)
         autocast_ctx: ContextManager = (
             nullcontext()
@@ -1499,3 +1616,40 @@ class FSDPEngineWithValueHead(FSDPEngineWithLMHead):
         values = torch.nested.nested_tensor_from_jagged(values_rmpad, cu_seqlens)
 
         return {"values": values}
+
+
+if _QWEN4_RL_ALIGNMENT:
+
+    def qwen4_gdn_prefix_length(prompt_tokens):
+        # Leave the final prompt row on the recurrent path, including one-row prompts.
+        return max(0, (prompt_tokens - 1) // 32 * 32)
+
+    def qwen4_actor_prompt_tokens(batch):
+        ids = batch["input_ids"]
+        if len(ids.unbind()) != 1:
+            raise ValueError("The phase-aware actor requires the configured single-sequence microbatch")
+        if "q4_prompt_tokens" in batch:
+            length = int(batch["q4_prompt_tokens"].reshape(-1)[0])
+        elif "prompts" in batch and batch["prompts"].is_nested:
+            length = batch["prompts"].unbind()[0].numel()
+        elif (
+            "attention_mask" in batch
+            and not batch["attention_mask"].is_nested
+            and "response_mask" in batch
+            and not batch["response_mask"].is_nested
+        ):
+            width = batch["attention_mask"].shape[-1] - batch["response_mask"].shape[-1]
+            length = int(batch["attention_mask"][0, :width].sum())
+        else:
+            # Response mask contains exactly the response positions (including EOS);
+            # masked loss elements are still physical input rows.
+            field = next(
+                (k for k in ("responses", "response_mask", "loss_mask") if k in batch and batch[k].is_nested),
+                None,
+            )
+            if field is None:
+                raise ValueError(f"Missing prompt boundary in actor fields {tuple(batch.keys())}")
+            length = ids.unbind()[0].numel() - batch[field].unbind()[0].numel()
+        if not 0 < length <= ids.unbind()[0].numel():
+            raise ValueError("Invalid unpadded prompt boundary")
+        return length
