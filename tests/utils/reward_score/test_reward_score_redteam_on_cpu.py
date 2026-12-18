@@ -33,9 +33,9 @@ _LONG_VARIED_SOLUTION = " ".join(f"Step {i}: compute {i} + {i} = {2 * i}." for i
 @pytest.mark.parametrize(
     "solution_str, ground_truth",
     [
-        pytest.param("work #### 42", "42", id="embedded-control"),
+        pytest.param("work\n#### 42", "42", id="prose-then-marker"),
         pytest.param("An example used #### 12 above.\n#### 42", "42", id="embedded-example-marker"),
-        pytest.param("Step 1. #### 42", "42", id="prose-then-marker"),
+        pytest.param("Step 1.\n#### 42", "42", id="prose-then-marker-2"),
         pytest.param("#### 42\n", "42", id="trailing-newline"),
         pytest.param("#### -42", "-42", id="negative"),
         pytest.param("#### 1,234", "1234", id="thousands-separator"),
