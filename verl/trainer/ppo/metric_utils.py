@@ -713,7 +713,8 @@ def compute_variance_proxy_metrics(batch: DataProto, gradient_norm: float = None
 
     # Compute W(τ) = Σ_t[1 - 2π_t(y_t) + Σπ²]
     pi_t = torch.exp(batch.batch["old_log_probs"])
-    w_per_timestep = 1 - 2 * pi_t + batch.batch["sum_pi_squared"]
+    w_base = 1 - 2 * pi_t + batch.batch["sum_pi_squared"]
+    w_per_timestep = w_base
 
     # Get response mask to only consider valid tokens
     response_mask = batch.batch["response_mask"]
@@ -752,11 +753,9 @@ def compute_variance_proxy_metrics(batch: DataProto, gradient_norm: float = None
     if rollout_is_weights is not None:
         # Off-policy with IS correction applied: use clamped weights consistently with actual gradient computation
         rollout_is_weights_scalar = verl_F.masked_mean(rollout_is_weights, response_mask, axis=-1)
-        # Recover original W (before IS correction was applied in line 657)
-        # Clamp to avoid division by zero when IS weights are zero
-        w_original = verl_F.masked_sum(
-            w_per_timestep / torch.clamp((rollout_is_weights**2).detach(), min=1e-10), response_mask, axis=-1
-        )
+        # Use the unweighted W directly; recovering it by dividing the IS-scaled tensor by a clamped
+        # rho^2 loses accuracy whenever rho^2 is tiny and zeroes out the contribution for rho == 0.
+        w_original = verl_F.masked_sum(w_base, response_mask, axis=-1)
         # Clamp W to avoid negative values (which would cause NaN in sqrt)
         w_original = torch.clamp(w_original, min=0.0)
         # Proxy 2 for off-policy: E[ρ̄² × A² × W]
