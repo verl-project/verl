@@ -35,6 +35,7 @@ from tqdm import tqdm
 from transfer_queue import KVBatchMeta
 
 from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
+from verl.experimental.agent_loop.agent_loop import compute_prefix_cache_metrics
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.protocol import DataProto, DataProtoFuture
@@ -1922,6 +1923,7 @@ class PPOTrainer(ABC):
             "returns",
             "rm_scores",
             "num_turns",
+            "metrics",
         ]
         if self.config.algorithm.use_kl_in_reward:
             fields.append("token_level_rewards")
@@ -1965,6 +1967,7 @@ class PPOTrainer(ABC):
         spec_drafts, spec_accepts, spec_verifies = metric_data["spec_decode"]
 
         num_turns = np.array(data.pop("num_turns").tolist())
+        trajectory_metrics = data.pop("metrics").tolist()
         prompt_length = data["prompts"].offsets().diff()
         response_length = data["responses"].offsets().diff()
         global_token_num = (prompt_length + response_length).tolist()
@@ -2014,6 +2017,13 @@ class PPOTrainer(ABC):
                 "training/num_turns/max": num_turns.max(),
                 "training/num_turns/min": num_turns.min(),
             }
+        )
+
+        # Padding rows copy the first real trajectory's metrics, so only real rows count.
+        metrics.update(
+            compute_prefix_cache_metrics(
+                [metric for metric, real in zip(trajectory_metrics, non_padding_mask, strict=True) if real]
+            )
         )
 
         # 4. per-request speculative-decoding aggregation (same metrics async PPO logs;

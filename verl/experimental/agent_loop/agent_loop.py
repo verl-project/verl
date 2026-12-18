@@ -83,6 +83,32 @@ class AgentLoopMetrics(BaseModel):
     tool_calls: float = 0.0
     compute_score: float = 0.0
     num_preempted: int = -1  # -1 means not available
+    # Summed over every generate call of the trajectory, so multi-turn loops report all turns.
+    num_prefill_tokens: int = 0
+    num_cached_tokens: int = -1  # -1 means the server did not report prefix-cache hits
+
+
+def record_prefill(metrics: dict[str, Any], prompt_ids: list[int], extra_fields: dict[str, Any]) -> None:
+    """Add one generate call's prompt length and prefix-cache hits to a trajectory's metrics."""
+    metrics["num_prefill_tokens"] = metrics.get("num_prefill_tokens", 0) + len(prompt_ids)
+    cached = extra_fields.get("num_cached_tokens")
+    if cached is not None:
+        metrics["num_cached_tokens"] = max(metrics.get("num_cached_tokens", 0), 0) + int(cached)
+
+
+def compute_prefix_cache_metrics(trajectory_metrics: list[dict[str, Any]]) -> dict[str, float]:
+    """Mean prompt tokens per trajectory, and the prefix-cache hit rate over trajectories whose server reported hits."""
+    if not trajectory_metrics:
+        return {}
+    num_prefill_tokens = np.array([metric.get("num_prefill_tokens", 0) for metric in trajectory_metrics])
+    num_cached_tokens = np.array([metric.get("num_cached_tokens", -1) for metric in trajectory_metrics])
+    reported = num_cached_tokens >= 0
+    result = {"agent_loop/num_prefill_tokens/mean": float(num_prefill_tokens.mean())}
+    if reported.any() and num_prefill_tokens[reported].sum() > 0:
+        result["agent_loop/prefix_cache_hit_rate"] = float(
+            num_cached_tokens[reported].sum() / num_prefill_tokens[reported].sum()
+        )
+    return result
 
 
 class AgentLoopOutput(BaseModel):
@@ -1406,6 +1432,8 @@ class AgentLoopManager:
         timing["agent_loop/compute_score/min"] = t_compute_score.min()
         timing["agent_loop/compute_score/max"] = t_compute_score.max()
         timing["agent_loop/compute_score/mean"] = t_compute_score.mean()
+
+        timing.update(compute_prefix_cache_metrics([metric for chunk in metrics for metric in chunk]))
 
         # batch sequence generation is bounded by the slowest sample
         slowest = np.argmax(t_generate_sequences + t_tool_calls + t_compute_score)
