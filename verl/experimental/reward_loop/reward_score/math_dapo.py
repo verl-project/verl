@@ -122,7 +122,7 @@ def _unwrap_complete_box(final_answer: str) -> str:
     """Unwrap a boxed expression only when it is the complete answer."""
     stripped = final_answer.strip()
     boxed = last_boxed_only_string(stripped)
-    if boxed is None or not stripped.startswith(r"\\boxed{"):
+    if boxed is None or not stripped.startswith(r"\boxed{"):
         return final_answer
     trailing = stripped[len(boxed) :]
     if trailing.strip(" \\t\\r\\n.,;:!?"):
@@ -233,7 +233,7 @@ def _boxed_answer(pred: str) -> Optional[str]:
     pred = pred.strip()
     if pred.startswith("$") and pred.endswith("$") and pred.count("$") == 2:
         pred = pred[1:-1].strip()
-    elif pred.startswith(r"\\[") and pred.endswith(r"\\]"):
+    elif pred.startswith(r"\[") and pred.endswith(r"\]"):
         pred = pred[2:-2].strip()
     boxed = last_boxed_only_string(pred)
     if boxed is None:
