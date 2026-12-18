@@ -20,6 +20,7 @@ import os
 import time
 import uuid
 import zlib
+from collections import OrderedDict
 from collections.abc import Mapping
 from pprint import pprint
 from typing import Any, Callable, Optional
@@ -102,6 +103,8 @@ _VERL_MANAGED_VLLM_ARGS = {
 
 # Max wait for admissions already past the submission gate to reach the engine.
 _GATE_BARRIER_TIMEOUT_S = 60.0
+# Upper bound on sessions remembered by carried_cache_salt_max_age (least recently used are dropped).
+_MAX_PINNED_SESSIONS = 65536
 
 if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
     get_encoding()
@@ -826,7 +829,12 @@ class vLLMHttpServer:
         if rejected is not None:
             return rejected
 
-        cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        # Weight version this request starts on. A weight sync that keeps in-flight requests
+        # (no abort) can advance ``self.global_steps`` before the request finishes, so the
+        # version read after generation is the *end* version; staleness metrics need both.
+        start_global_steps = self.global_steps
+        salt_global_steps = self._session_salt_version(session_id, start_global_steps)
+        cache_salt = prefix_cache_salt(self.config, salt_global_steps)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
 
@@ -844,7 +852,12 @@ class vLLMHttpServer:
             )
             assert final_res is not None
 
-        extra_fields = {"global_steps": self.global_steps}
+        # Before the first set_global_steps the admission version is None; report the end version then, so that
+        # LLMServerClient's setdefault() does not keep a None start version.
+        min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
+        extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
+        if cache_salt is not None:
+            extra_fields["salt_global_steps"] = salt_global_steps
         # Handle abort case: when the request is aborted by pause_generation(abort),
         # outputs may be empty. Return empty results with stop_reason="aborted"
         # instead of crashing with "IndexError: list index out of range".
@@ -1251,6 +1264,40 @@ class vLLMHttpServer:
     async def set_global_steps(self, global_steps: int):
         """Set the global steps of the model weights."""
         self.global_steps = global_steps
+        max_age = getattr(self.config, "carried_cache_salt_max_age", 0) or 0
+        pinned = getattr(self, "_session_salt_versions", None)
+        if pinned and global_steps is not None:
+            # Sessions past the age limit would be re-pinned on their next request anyway.
+            for session_id in [s for s, v in pinned.items() if global_steps - v > max_age]:
+                del pinned[session_id]
+
+    def _session_salt_version(self, session_id: Optional[str], current: Optional[int]) -> Optional[int]:
+        """Weight version to salt a request with: the session's pinned version while it is at most
+        ``carried_cache_salt_max_age`` versions old, otherwise (and when disabled) the current one.
+
+        Pinning lets a multi-turn episode reuse the KV of its own earlier turns across syncs that keep
+        in-flight requests. The salt holds the version only, not the session: sessions pinned to the same
+        version share that salt (so they keep sharing a common prefix such as the system prompt), while
+        sessions pinned to other versions, and sessions started after a version change, never match it.
+        Any block under ``<run>:k`` was computed by weights between versions ``k`` and ``k + max_age``.
+        """
+        max_age = getattr(self.config, "carried_cache_salt_max_age", 0) or 0
+        if max_age <= 0 or session_id is None or current is None:
+            return current
+        if getattr(self.config, "external_kv_cache_invalidation", "reset") != "salt":
+            return current
+        if getattr(self.config, "full_determinism", False):
+            return current
+        pinned = self.__dict__.get("_session_salt_versions")
+        if pinned is None:
+            pinned = self.__dict__["_session_salt_versions"] = OrderedDict()
+        version = pinned.get(session_id)
+        if version is None or current - version > max_age or version > current:
+            pinned[session_id] = version = current
+        pinned.move_to_end(session_id)
+        while len(pinned) > _MAX_PINNED_SESSIONS:
+            pinned.popitem(last=False)  # least recently used; it re-pins to the current version if it returns
+        return version
 
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
