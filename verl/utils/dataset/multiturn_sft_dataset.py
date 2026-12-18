@@ -54,6 +54,11 @@ def once(func):
 
 
 @once
+def _warn_input_ids_mismatch(error_message: str):
+    logger.warning(error_message)
+
+
+@once
 def print_assembled_message(tokenizer, message_list, input_ids, loss_mask, attn_mask, tools):
     """
     Print the message after applying the chat template
@@ -450,6 +455,6 @@ class MultiTurnSFTDataset(Dataset):
 
         if not torch.equal(input_ids, inputs["input_ids"].squeeze(0)):
             if self.ignore_input_ids_mismatch:
-                logger.warning_once(error_message)
+                _warn_input_ids_mismatch(error_message)
             else:
                 raise AssertionError(error_message)
