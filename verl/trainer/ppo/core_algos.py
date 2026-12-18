@@ -273,6 +273,7 @@ def compute_gae_advantage_return(
             shape: (bs, response_length)
 
     """
+    response_mask = response_mask.to(dtype=token_level_rewards.dtype)
     with torch.no_grad():
         nextvalues = 0
         lastgaelam = 0
@@ -745,6 +746,7 @@ def compute_reinforce_plus_plus_outcome_advantage(
     """
     assert config is not None
     gamma = config.gamma
+    response_mask = response_mask.to(dtype=token_level_rewards.dtype)
     with torch.no_grad():
         returns = torch.zeros_like(token_level_rewards)
         running_return = 0
