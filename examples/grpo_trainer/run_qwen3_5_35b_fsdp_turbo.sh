@@ -15,7 +15,7 @@ NNODES=${NNODES:-1}
 
 GEN_TP=${GEN_TP:-4}
 SP_SIZE=${SP_SIZE:-1}
-EP_SIZE=${EP_SIZE:-8}
+EP_SIZE=${EP_SIZE:-}
 FSDP_SIZE=${FSDP_SIZE:-}
 ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.5}
 
@@ -36,6 +36,7 @@ ep_use_fused_ops=False
 
 case "${DEVICE}" in
     gpu)
+        EP_SIZE=${EP_SIZE:-8}
         ;;
     npu)
         export HCCL_CONNECT_TIMEOUT=1500
@@ -47,9 +48,9 @@ case "${DEVICE}" in
         export TASK_QUEUE_ENABLE=2
         export MULTI_STREAM_MEMORY_REUSE=1
         export HCCL_OP_EXPANSION_MODE="AIV"
-        n_devices_per_node=16
-        fsdp_size=16
-        EP_SIZE=16
+        n_devices_per_node=${NDEVICES_PER_NODE:-16}
+        fsdp_size=${FSDP_SIZE:-16}
+        EP_SIZE=${EP_SIZE:-${fsdp_size}}
         ep_use_fused_ops=True
         ;;
     *)
