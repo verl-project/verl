@@ -121,15 +121,28 @@ def test_vocab_parallel_entropy():
         logits[:, tp_rank * vocab_size_per_tp : (tp_rank + 1) * vocab_size_per_tp], vocab_parallel_logits
     )
 
-    # chunked entropy backpropagates through every chunk and matches the unchunked gradient
-    unchunked_grad = vocab_parallel_logits.grad.clone()
+    # Exercise both packed and batched strided shards, including a short final chunk.
+    unchunked_grad = vocab_parallel_logits.grad
     vocab_parallel_logits.grad = None
-    chunked_entropy = vocab_parallel_entropy_with_chunking(
-        vocab_parallel_logits.view(batch_size, seqlen, -1), chunk_size=seqlen // 4
-    )
-    torch.testing.assert_close(chunked_entropy.view(-1), target_entropy)
-    chunked_entropy.backward(grad_output.view(batch_size, seqlen))
-    torch.testing.assert_close(vocab_parallel_logits.grad, unchunked_grad)
+    saved_numel = []
+
+    def record_size(tensor):
+        saved_numel.append(tensor.numel())
+        return tensor.detach()
+
+    for shape in [(batch_size, seqlen), (batch_size * seqlen,)]:
+        shard = vocab_parallel_logits.view(*shape, -1)
+        upstream = grad_output.view(*shape)
+        saved_numel.clear()
+        with torch.autograd.graph.saved_tensors_hooks(record_size, lambda t: t):
+            chunked = vocab_parallel_entropy_with_chunking(shard, chunk_size=seqlen // 4 + 1)
+        # Allow the input and three per-token reductions, but no additional full softmax.
+        assert sum(saved_numel) <= shard.numel() + 3 * chunked.numel()
+        torch.testing.assert_close(chunked, target_entropy.view(*shape))
+        # Backward must not overwrite any of the saved activations.
+        for retain_graph in (True, False):
+            (grad,) = torch.autograd.grad(chunked, shard, upstream, retain_graph=retain_graph)
+            torch.testing.assert_close(grad.reshape_as(unchunked_grad), unchunked_grad)
 
     if mpu.get_tensor_model_parallel_rank() == 0:
         print("test_vocab_parallel_entropy passes")
