@@ -1,7 +1,7 @@
 Adding DeepSeek V4 support
 ==========================
 
-Last updated: 11/4/2026.
+Last updated: 12/18/2026.
 
 This guide describes the DeepSeek-V4-Flash integration for a Megatron actor and
 a vLLM rollout model. Most of the model-specific work is at two boundaries:
@@ -14,6 +14,20 @@ Weight synchronization is required for online training. Router replay is a
 separate feature and is required only when R2 or R3 is enabled. DeepSeek V4
 also needs a few independent compatibility fixes for model construction and
 fused kernels.
+
+Vision-language input processing
+--------------------------------
+
+For ``model_type=deepseek_v4``, an image processor selects
+``DeepSeekV4VLContinuousTokenBuilder`` for the initial prompt and subsequent
+turns. Without it, automatic selection keeps the text builder. The explicit
+``deepseekv4vl`` family requires a processor and compatible training and rollout models.
+
+For expanded image blocks, implement ``collapse_media_blocks(input_ids)`` on
+the processor. Return one placeholder per image, including adjacent images.
+When the image token ID is available, the agent loop checks that decoding
+with ``skip_special_tokens=True`` and re-encoding preserves the image count.
+A leftover placeholder with no image also raises an error.
 
 Synchronizing quantized weights
 -------------------------------
