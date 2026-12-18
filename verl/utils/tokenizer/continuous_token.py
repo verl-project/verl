@@ -1504,8 +1504,7 @@ class DeepSeekVL2ContinuousTokenBuilder(DeepSeekContinuousTokenBuilder):
         del mm_inputs_out
         if images is None:
             images = self._extract_images_from_messages(messages)
-        if not images:
-            return self._render_tokens(messages, add_generation_prompt=True, tools=tools)
+        # VL2 has no tokenizer chat template; text-only prompts must also go through the processor.
         return self._render_via_processor(messages, images, add_generation_prompt=True)
 
     def merge_context_tokens(
