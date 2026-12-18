@@ -49,6 +49,14 @@ class TensorMeta:
     """The offset of the weight tensor in the bucket."""
 
 
+class CheckpointEngineStallError(TimeoutError):
+    """A weight sync made no progress (no bucket completed) within the engine's stall timeout."""
+
+
+class CheckpointEngineAbortedError(RuntimeError):
+    """The sender failed during a weight sync and told the receivers to stop waiting."""
+
+
 class CheckpointEngineRegistry:
     """Checkpoint engine registry."""
 
