@@ -24,10 +24,11 @@ import torch
 import torch.distributed
 from omegaconf import DictConfig
 from safetensors.torch import save_file
+from torch.distributed.fsdp import FlatParameter, ShardedOptimStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp import ShardedOptimStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.fsdp._common_utils import clean_tensor_name
 from transformers import PreTrainedTokenizer, ProcessorMixin
+from transformers.core_model_loading import build_glob_alternation
 from transformers.dynamic_module_utils import custom_object_save
 
 from verl.utils.distributed.device import is_device_available
@@ -78,7 +79,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             collectively on every rank.
         hf_export_dtype: Optional dtype the forward computes parameters in (the mixed-precision param_dtype).
             fp32 parameters are exported in this dtype; buffers and parameters of modules excluded from mixed
-            precision keep their dtype, as the forward uses them unconverted.
+            precision keep their dtype, as do parameters covered by Hugging Face's FP32-preservation declarations.
     """
 
     def __init__(
@@ -120,7 +121,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         return set(convert_weight_keys(names, unwrap_model))
 
     def _get_dtype_preserved_names(self, unwrap_model: torch.nn.Module) -> set[str]:
-        """Tensors the forward uses in their stored dtype: buffers and params of mixed-precision-ignored modules."""
+        """Buffers, mixed-precision-ignored modules, and HF-declared FP32 parameters."""
         names = [name for name, _ in unwrap_model.named_buffers()]
         get_ignored_modules = getattr(unwrap_model, "get_ignore_modules_in_mixed_precision", None)
         ignored_classes = get_ignored_modules() if get_ignored_modules is not None else None
@@ -128,6 +129,30 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             for module_name, module in unwrap_model.named_modules():
                 if isinstance(module, ignored_classes):
                     names.extend(f"{module_name}.{name}" for name, _ in module.named_parameters())
+        get_dtype_plan = getattr(unwrap_model, "_get_dtype_plan", None)
+        dtype_plan = get_dtype_plan(self.hf_export_dtype) if get_dtype_plan is not None else {}
+        fp32_patterns = [name for name, dtype in dtype_plan.items() if dtype == torch.float32]
+        if fp32_patterns:
+            # Match HF names before any legacy checkpoint-key conversion, just as from_pretrained does.
+            pattern, _, _ = build_glob_alternation(fp32_patterns)
+            parameters = {}
+            for name, parameter in unwrap_model.named_parameters(remove_duplicate=False):
+                if isinstance(parameter, FlatParameter):
+                    # Recover each original parameter without unsharding (this runs only on rank 0).
+                    # Sharing flat storage does not make unrelated parameters tied aliases.
+                    prefix = name.rpartition(".")[0]
+                    for info in parameter._param_infos:
+                        original_name = ".".join(filter(None, (prefix, info.module_name, info.param_name)))
+                        parameters[clean_tensor_name(original_name)] = (id(info.module), info.param_name)
+                    for info in parameter._shared_param_infos:
+                        alias = ".".join(filter(None, (prefix, info.module_name, info.param_name)))
+                        parameters[clean_tensor_name(alias)] = (id(info.prim_module), info.prim_param_name)
+                else:
+                    parameters[clean_tensor_name(name)] = id(parameter)
+            parameters = normalize_peft_param_name(parameters)
+            preserved_ids = {identity for name, identity in parameters.items() if pattern.search(name)}
+            # A tied alias may carry the declaration while a different alias is written to disk.
+            names.extend(name for name, identity in parameters.items() if identity in preserved_ids)
         return self._to_export_names(unwrap_model, names)
 
     def _get_tied_alias_names(self, unwrap_model: torch.nn.Module) -> set[str]:
