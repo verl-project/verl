@@ -285,14 +285,16 @@ def test_one_valid_row_among_empty_rows(config):
             assert value == 0.0, key
 
 
-def test_batch_without_valid_tokens_contributes_zero():
+@pytest.mark.parametrize("rollout_is", ["token", "sequence"])
+@pytest.mark.parametrize("rollout_is_threshold", [2.0, "0.5_2.0"])
+def test_batch_without_valid_tokens_contributes_zero(rollout_is, rollout_is_threshold):
     """An empty local window has zero contribution and no local diagnostic observations."""
     old_log_prob, rollout_log_prob, response_mask = _make_batch(seed=6)
     empty = torch.zeros_like(response_mask)
     log_ratio = old_log_prob - rollout_log_prob
 
     weights, mask, metrics = compute_rollout_correction_and_rejection_mask(
-        old_log_prob, rollout_log_prob, empty, rollout_is="sequence"
+        old_log_prob, rollout_log_prob, empty, rollout_is=rollout_is, rollout_is_threshold=rollout_is_threshold
     )
     assert not weights.batch["rollout_is_weights"].any() and not mask.any() and not metrics
     mask, metrics = compute_rollout_rejection_mask(
@@ -301,6 +303,22 @@ def test_batch_without_valid_tokens_contributes_zero():
     assert not mask.any() and not metrics
     assert not compute_is_metrics(log_ratio.exp(), log_ratio.exp(), log_ratio, empty, "token", rollout_is_threshold=2.0)
     assert not compute_offpolicy_metrics(old_log_prob, rollout_log_prob, empty)
+
+
+def test_icepop_empty_batch_does_not_dilute_oob_ratio():
+    ratios = torch.tensor([[1.0, 3.0, 1.0]], dtype=torch.float64)
+    observations = []
+    for valid in (True, False):
+        mask = torch.full_like(ratios, valid)
+        weights, _, metrics = compute_rollout_correction_and_rejection_mask(
+            ratios.log(), torch.zeros_like(ratios), mask, rollout_is="token", rollout_is_threshold="0.5_2.0"
+        )
+        torch.testing.assert_close(weights.batch["rollout_is_weights"], ratios.new_tensor([[1.0, 0.0, 1.0]]) * mask)
+        if valid:
+            observations.append(Metric("mean", metrics["rollout_corr/rollout_is_oob_ratio"]))
+        else:
+            assert not metrics
+    assert Metric.aggregate_dp(observations, dp_size=2) == pytest.approx(1 / 3)
 
 
 @pytest.mark.parametrize("level", ["token", "sequence"])
@@ -396,6 +414,32 @@ def _assert_singleton_dp_loss(rank, level, loss_type, group):
     torch.testing.assert_close(logp.grad, expected_gradient, rtol=1e-7, atol=1e-9)
 
 
+def _assert_icepop_empty_rank_metrics(rank, group):
+    scale = 1.0 if rank // 2 == 0 else 0.75
+    ratios = torch.tensor([[1.0, 3.0, 1.0]], dtype=torch.float64) * scale
+    mask = torch.full_like(ratios, rank % 2)
+    weights, _, metrics = compute_rollout_correction_and_rejection_mask(
+        ratios.log(),
+        torch.zeros_like(ratios),
+        mask,
+        rollout_is="token",
+        rollout_is_threshold="0.5_2.0",
+        rollout_is_batch_normalize=True,
+        dp_group=group,
+    )
+    # Empty ranks must participate and receive the same subgroup normalization factor.
+    assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(2 * scale / 3)
+    torch.testing.assert_close(weights.batch["rollout_is_weights"], ratios.new_tensor([[1.5, 0.0, 1.5]]) * mask)
+    if rank % 2 == 0:
+        assert "rollout_corr/rollout_is_oob_ratio" not in metrics
+    accumulated = {}
+    append_to_dict(accumulated, Metric.from_dict(metrics, aggregation="mean"))
+    gathered = verl_F.allgather_dict_into_dict(accumulated, group=group)
+    observations = gathered["rollout_corr/rollout_is_oob_ratio"]
+    assert len(observations) == 1 and len(observations[0].values) == 1
+    assert Metric.aggregate_dp(observations, dp_size=2) == pytest.approx(1 / 3)
+
+
 def _distributed_worker(rank, path):
     torch.set_num_threads(1)
     torch.distributed.init_process_group(
@@ -404,6 +448,7 @@ def _distributed_worker(rank, path):
     try:
         groups = [torch.distributed.new_group([0, 1]), torch.distributed.new_group([2, 3])]
         group = groups[rank // 2]
+        _assert_icepop_empty_rank_metrics(rank, group)
         ratios = torch.tensor([[1.0, 2.0]], dtype=torch.float64) * (rank // 2 + 1)
         mask = torch.full_like(ratios, rank % 2)
         for level in ("token", "sequence"):

@@ -634,7 +634,8 @@ def compute_rollout_correction_weights(
         rollout_is_threshold_lower=rollout_is_threshold_lower,
         seq_valid_mask=seq_valid_mask,
     )
-    if use_icepop:
+    # Empty masks have no local observations, but still join normalization below.
+    if use_icepop and metrics:
         assert rollout_is_threshold_lower is not None
         oob_mask = (raw_rollout_is_weights < rollout_is_threshold_lower) | (
             raw_rollout_is_weights > rollout_is_threshold_upper
