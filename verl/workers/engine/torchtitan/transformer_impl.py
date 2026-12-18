@@ -28,7 +28,6 @@ import torch.distributed
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental._context_parallel._load_balancer import _HeadTailLoadBalancer
-from torch.nn.attention.flex_attention import _DEFAULT_SPARSE_BLOCK_SIZE
 from torchtitan.components.checkpoint import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.optimizer import LRSchedulersContainer, OptimizersContainer, ParamGroupConfig
@@ -58,6 +57,7 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     offload_fsdp_optimizer,
 )
 from verl.workers.engine.torchtitan.utils import (
+    FLEX_ATTENTION_BLOCK_SIZE,
     ContextParallelGather,
     NoOpDataLoader,
     derive_torchtitan_name_and_flavor,
@@ -389,7 +389,7 @@ class TorchTitanEngine(BaseEngine):
         if self.parallel_dims.cp_enabled:
             alignment = math.lcm(alignment, 2 * self.parallel_dims.cp)
             if self.engine_config.attn_type in ("flex", "flex_flash"):
-                alignment = math.lcm(alignment, self.parallel_dims.cp * _DEFAULT_SPARSE_BLOCK_SIZE)
+                alignment = math.lcm(alignment, self.parallel_dims.cp * FLEX_ATTENTION_BLOCK_SIZE)
         return ceildiv(packed_length, alignment) * alignment - packed_length
 
     def _gather_context_parallel(self, tensor: torch.Tensor, seq_len: int) -> torch.Tensor:
