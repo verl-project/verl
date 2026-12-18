@@ -69,10 +69,7 @@ class SFTTensorCollator:
         for key in tensor_keys:
             if isinstance(batch[0][key], torch.Tensor):
                 tensors = [item[key] for item in batch]
-                if tensors[0].dim() >= 2:
-                    final_batch[key] = nested_tensor_from_tensor_list(tensors)
-                else:
-                    final_batch[key] = torch.nested.as_nested_tensor(tensors, layout=torch.jagged)
+                final_batch[key] = nested_tensor_from_tensor_list(tensors)
             else:
                 tensors = [NonTensorData(item.get(key)) for item in batch]
                 final_batch[key] = torch.stack(tensors, dim=0)

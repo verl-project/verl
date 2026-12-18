@@ -27,6 +27,47 @@ import torch
 from verl.checkpoint_engine.delta_sync.sparse_gather import shard_delta_indices
 
 
+def test_large_identity_slot_preserves_offsets_on_all_ranks():
+    from verl.workers.engine.spec import ShardSpec
+    from verl.workers.engine.utils import _hf_entry_identity
+
+    spec = ShardSpec(full_shape=(256, 4096, 4096))
+    for local in ([], [10]):
+        idx = torch.tensor(local, dtype=torch.int64)
+        *_, pos, _ = _hf_entry_identity("w", spec, 255 * 4096**2, idx, torch.ones(len(local)))
+        assert pos.dtype == torch.int64
+        assert pos.tolist() == ([4_278_190_090] if local else [])
+
+
+def test_mixed_width_delta_flush_roundtrip():
+    """A wide offset after an odd int32 count cannot use an unaligned int64 view."""
+    from verl.checkpoint_engine.delta_checkpoint_engine import (
+        DeltaShardedCheckpointEngine,
+        _bucket_sliced,
+        _FlushBucket,
+    )
+    from verl.workers.rollout.sglang.utils.delta_loader import _decode_indices, _decode_one
+
+    engine = object.__new__(DeltaShardedCheckpointEngine)
+    engine.encoding = "indices"
+    bucket = _FlushBucket(1024, engine._assemble_flush, None)
+    offsets = [2, 4_278_190_090, 1]
+    for i, (shape, offset) in enumerate(zip([(4,), (256, 4096, 4096), (2,)], offsets, strict=True)):
+        _bucket_sliced(
+            bucket, str(i), "bfloat16", shape, torch.tensor([offset]), torch.tensor([i], dtype=torch.bfloat16)
+        )
+    assert bucket.nbytes == 4 + 8 + 4 + 3 * 2
+    bucket.seal()
+    flush = bucket.pending
+    assert flush.wire_bytes == 22
+    assert [p.pos_width for p in flush.params] == [4, 8, 4]
+    for i, p in enumerate(flush.params):
+        assert _decode_indices(flush.positions_cpu, vars(p)).tolist() == [offsets[i]]
+    # Exercise the full decoder without allocating a 4B-element CPU tensor.
+    small = _decode_one("indices", flush.positions_cpu, flush.values_gpu, vars(flush.params[2]))
+    assert small[0].isnan() and small[1] == 2
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_shard_delta_indices_matches_bytewise_diff(dtype):
     torch.manual_seed(0)
@@ -124,17 +165,13 @@ def test_mcore_shard_runs_replay_nan_probe_order():
 def test_gather_slot_entries_sub_rounds_world1():
     """max_round_bytes splits the slot list into deterministic sub-rounds; the
     reassembled output must equal the single-round result (world=1 mechanics)."""
-    import os
-
     import torch.distributed as dist
 
     from verl.checkpoint_engine.delta_sync.sparse_gather import gather_slot_entries_to_rank0
 
     owns_pg = not dist.is_initialized()
     if owns_pg:
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", "29512")
-        dist.init_process_group(backend="gloo", rank=0, world_size=1)
+        dist.init_process_group(backend="gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
         torch.manual_seed(7)
         k = 9

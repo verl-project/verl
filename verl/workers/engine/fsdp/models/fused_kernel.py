@@ -11,24 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused LM-head forward and backend patching for HF/FSDP models.
+"""Fused LM-head forward patching for HF/FSDP models.
 
-Computes token log-probs (plus optional top-k log-probs) and entropy directly
-from ``hidden_states`` and ``lm_head.weight`` via ``linear_cross_entropy``
-(``triton``, ``liger``, or ``tilelang``) without materializing full
-``[batch, seq, vocab]`` logits.
-
-Patches provided in this module:
-- FSDP2 head lifecycle (``fused_lm_head_forward``): registers a dedicated
-  ``_verl_fused_forward`` entry point on FSDP2-wrapped ``lm_head`` modules via
-  ``register_fsdp_forward_method`` so untied heads still unshard, apply mixed
-  precision/offload, and run backward hooks normally while plain
-  ``lm_head(hidden_states)`` continues to return logits.
-- HF CausalLM/VLM patch (``patch_forward_with_backends``): replaces
-  ``model.forward`` on the instance with ``fused_causal_lm_forward`` for
-  standard HF ``self.model`` + ``self.lm_head`` models. Handles pre-rolled
-  ``shift_labels`` (e.g. FSDP + Ulysses SP), VLM fallback label slicing, and
-  returns ``CausalLMOutputForPPO``.
+Delegates FSDP2 head lifecycle hooks, LM-head postprocess specs, and backend
+validation to :mod:`verl.workers.engine.fused_lm_head` and patches standard HF
+``self.model`` + ``self.lm_head`` instances via ``patch_forward_with_backends``.
 """
 
 from types import MethodType
@@ -39,95 +26,13 @@ from transformers.cache_utils import Cache
 from transformers.modeling_utils import PreTrainedModel
 
 from verl.utils.tensor.model import CausalLMOutputForPPO
-
-try:
-    from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
-except ImportError:
-    from torch.distributed._composable.fsdp import FSDPModule, register_fsdp_forward_method
-
-SUPPORTED_FUSED_BACKENDS = ("triton", "liger", "tilelang")
-
-
-def resolve_and_validate_fused_backend(fused_kernels_backend: Optional[str]) -> str:
-    if fused_kernels_backend in (None, "auto"):
-        from verl.workers.config.model import resolve_fused_kernel_backend
-
-        fused_kernels_backend = resolve_fused_kernel_backend(fused_kernels_backend)
-    if fused_kernels_backend not in SUPPORTED_FUSED_BACKENDS:
-        raise ValueError(
-            f"Unsupported fused_kernels_backend: {fused_kernels_backend}. Choose 'triton', 'liger', or 'tilelang'."
-        )
-    return fused_kernels_backend
-
-
-def _fused_forward(
-    self,
-    hidden_states,
-    labels,
-    temperature,
-    backend,
-):
-    from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
-
-    weight = self.weight
-    device_type = hidden_states.device.type
-    try:
-        autocast_enabled = torch.is_autocast_enabled(device_type)
-    except RuntimeError:
-        autocast_enabled = False
-    target_dtype = torch.get_autocast_dtype(device_type) if autocast_enabled else weight.dtype
-    hidden_states = hidden_states.to(target_dtype)
-    weight = weight.to(target_dtype)
-    return linear_cross_entropy(hidden_states, weight, labels, temperature, "none", impl_backend=backend)
-
-
-def fused_lm_head_forward(
-    lm_head,
-    hidden_states,
-    labels,
-    temperature,
-    backend,
-):
-    """Run fused projection inside the head's FSDP2 forward/backward lifecycle.
-
-    Reading a separately sharded head's weight from its parent bypasses
-    unsharding, mixed precision, offload and backward bookkeeping. Register a
-    separate entry point so ordinary ``lm_head(hidden_states)`` still returns
-    logits and the head keeps its own FSDP communication group.
-    """
-    args = (hidden_states, labels, temperature, backend)
-    if isinstance(lm_head, FSDPModule):
-        if not hasattr(lm_head, "_verl_fused_forward"):
-            lm_head._verl_fused_forward = MethodType(_fused_forward, lm_head)
-            register_fsdp_forward_method(lm_head, "_verl_fused_forward")
-        return lm_head._verl_fused_forward(*args)
-    return _fused_forward(lm_head, *args)
-
-
-def compute_fused_log_probs_and_entropy(
-    lm_head,
-    hidden_states: torch.Tensor,
-    target_labels: torch.LongTensor,
-    temperature: float,
-    backend: str,
-    topk_labels: Optional[torch.LongTensor] = None,
-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-    kernel_labels = target_labels
-    if topk_labels is not None:
-        if topk_labels.shape[:-1] != target_labels.shape:
-            raise ValueError("topk_labels must have target_labels.shape as its leading dimensions")
-        kernel_labels = torch.cat((target_labels.unsqueeze(-1), topk_labels), dim=-1)
-
-    all_log_probs, entropy = fused_lm_head_forward(
-        lm_head,
-        hidden_states,
-        kernel_labels,
-        temperature,
-        backend,
-    )
-    log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
-    topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
-    return log_probs, topk_log_probs, entropy
+from verl.workers.engine.fused_lm_head import (
+    SUPPORTED_FUSED_BACKENDS,
+    fused_lm_head_forward,
+    resolve_and_validate_fused_backend,
+    resolve_hf_lm_head_postprocess,
+    validate_fused_backend_for_head,
+)
 
 
 def fused_causal_lm_forward(
@@ -149,6 +54,36 @@ def fused_causal_lm_forward(
     topk_labels: Optional[torch.LongTensor] = None,
     **kwargs,
 ) -> tuple | CausalLMOutputForPPO:
+    """Run causal LM forward with fused LM-head log-prob and entropy computation.
+
+    Executes the backbone ``self.model`` to obtain hidden states, prepares shifted
+    labels (respecting pre-rolled ``shift_labels`` and Ulysses sequence-parallel
+    slicing), and delegates fused linear cross-entropy to ``fused_lm_head_forward``
+    without materializing full vocabulary logits.
+
+    Args:
+        self: Standard HuggingFace ``PreTrainedModel`` with ``model`` and ``lm_head``.
+        input_ids: Input token IDs.
+        attention_mask: Attention mask forwarded to ``self.model``.
+        position_ids: Position IDs forwarded to ``self.model``.
+        past_key_values: Optional KV cache forwarded to ``self.model``.
+        inputs_embeds: Optional input embeddings forwarded to ``self.model``.
+        labels: Unshifted target token IDs (rolled by ``-1`` when ``shift_labels`` is None).
+        use_cache: Whether to return KV cache from ``self.model``.
+        output_attentions: Whether to return attention weights.
+        output_hidden_states: Whether to return intermediate hidden states.
+        return_dict: Must evaluate to ``True``; tuple return is not supported.
+        cache_position: Optional cache positions forwarded to ``self.model``.
+        logits_to_keep: Kept for HuggingFace forward signature compatibility.
+        temperature: Softmax temperature applied inside the fused LM-head kernel.
+        shift_labels: Optional pre-shifted target labels (e.g. globally rolled under Ulysses SP).
+        topk_labels: Optional top-k token IDs for computing top-k log probabilities.
+        **kwargs: Additional keyword arguments forwarded to ``self.model``.
+
+    Returns:
+        CausalLMOutputForPPO containing ``log_probs``, ``topk_log_probs``, ``entropy``,
+        and optional backbone outputs (``past_key_values``, ``hidden_states``, ``attentions``).
+    """
     return_dict = (
         return_dict
         if return_dict is not None
@@ -206,13 +141,14 @@ def fused_causal_lm_forward(
             rolled_labels, position_ids_rmpad=None, sp_size=ulysses_sequence_parallel_size
         )
 
-    log_probs, topk_log_probs, entropy = compute_fused_log_probs_and_entropy(
+    log_probs, topk_log_probs, entropy = fused_lm_head_forward(
         self.lm_head,
         hidden_states,
         rolled_labels,
         temperature,
         getattr(self, "_verl_fused_kernels_backend", "triton"),
         topk_labels=topk_labels,
+        head_spec=getattr(self, "_verl_lm_head_spec", None),
     )
 
     return CausalLMOutputForPPO(
@@ -244,6 +180,23 @@ def patch_forward_with_backends(
             "Set `use_fused_kernels=False`."
         )
 
+    head_spec = resolve_hf_lm_head_postprocess(model)
+    validate_fused_backend_for_head(
+        fused_kernels_backend,
+        has_bias=getattr(model.lm_head, "bias", None) is not None,
+        spec=head_spec,
+    )
+
+    model._verl_lm_head_spec = head_spec
     model._verl_fused_kernels_backend = fused_kernels_backend
     model.forward = MethodType(fused_causal_lm_forward, model)
     print(f"Using {fused_kernels_backend.capitalize()} backend for fused kernels in {model.__class__.__name__}")
+
+
+__all__ = [
+    "SUPPORTED_FUSED_BACKENDS",
+    "fused_causal_lm_forward",
+    "fused_lm_head_forward",
+    "patch_forward_with_backends",
+    "resolve_and_validate_fused_backend",
+]

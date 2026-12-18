@@ -64,7 +64,7 @@ from verl.checkpoint_engine.sharded_nixl_layout import (
     ParamEntry,
     WriteSlice,
     align_up,
-    contribution_range,
+    contribution_ranges,
     expand_fused_moe_entry,
     index_runs,
     local_entry,
@@ -77,6 +77,7 @@ from verl.checkpoint_engine.sharded_nixl_layout import (
     plan_rank_local_writes,
     plan_writes,
     slices_digest,
+    split_indexed_runs_for_expanded,
 )
 from verl.workers.rollout.base import RolloutLayout
 
@@ -220,8 +221,10 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         self.world_size: Optional[int] = None
         self.num_trainers: Optional[int] = None
         self._layout: Optional[BucketLayout] = None
-        self._plan_cache: dict[str, tuple[Optional[tuple[int, int]], list[WriteSlice]]] = {}  # src -> (range, writes)
+        # src -> (ranges, writes)
+        self._plan_cache: dict[str, tuple[Optional[list[tuple[int, int, int]]], list[WriteSlice]]] = {}
         self._entries_by_src: dict[str, list[ParamEntry]] = {}
+        self._hf_raw_keys: dict[str, list[tuple]] = {}
         self._uses_hf_shard_export = False
         self._hf_runs: dict[str, list[list[tuple[int, int, int]]]] = {}  # src_name -> index_runs per entry
         self._sync_counter = 0
@@ -234,6 +237,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         self._rl_layouts: dict[str, BucketLayout] = {}
         self._rl_plans: dict[str, dict[str, list[BoxWriteSlice]]] = {}
         self._rl_merged: Optional[tuple[tuple, dict[str, list[BoxWriteSlice]], int]] = None
+        self._named_need: Optional[int] = None
         self.active_wire_format = NAMED
         # per sync
         self._sync_task: Optional[asyncio.Task] = None  # the running send_weights / receive
@@ -310,15 +314,19 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         """Trainer only: grow the staging buffers to ``nbytes``.
 
         In rank-local mode a trainer packs one copy per distinct box, so with T trainers and a
-        TP=t replica a bucket needs up to ~ceil(t / T) x bucket_size of staging. Generators never
-        address trainer buffers, so the advertised ``bucket_size`` is unchanged.
+        TP=t replica a bucket needs up to ~ceil(t / T) x bucket_size of staging. In named mode,
+        multi-run shards with small non-8-byte-aligned runs can also exceed ``bucket_size`` once
+        each slice is 8-byte aligned in the staging buffer. Generators never address trainer
+        buffers, so the advertised ``bucket_size`` is unchanged.
         """
         if self.bufs and self.bufs[0].numel() >= nbytes:
             return
         assert not self._inflight, "sharded_nixl: cannot resize staging buffers with transfers in flight"
         new = align_up(nbytes, 1 << 20)
         old = self.bufs[0].numel() if self.bufs else 0
-        logger.warning(f"sharded_nixl: growing trainer staging buffers {old} -> {new} bytes (rank-local)")
+        logger.warning(
+            f"sharded_nixl: growing trainer staging buffers {old} -> {new} bytes ({self.active_wire_format})"
+        )
         self._free_buffers()
         self._alloc_buffers(new)
 
@@ -595,40 +603,114 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         model_type = self._model_type(engine)
         builder = LayoutBuilder(self.bucket_size, self.align)
         entries_by_src: dict[str, list[ParamEntry]] = {}
-        plan: dict[str, tuple[Optional[tuple[int, int]], list[WriteSlice]]] = {}
+        plan: dict[str, tuple[Optional[list[tuple[int, int, int]]], list[WriteSlice]]] = {}
         slots_by_name: dict[str, list] = {}
         for src_name, local, spec in self._iter_export(engine):
             entries = expand_fused_moe_entry(src_name, tuple(spec.full_shape), self._wire_dtype(local), model_type)
             entries_by_src[src_name] = entries
             for e in entries:
                 slots_by_name[e.name] = builder.add(e)
-            rng = contribution_range(spec, local.numel(), entries[0].itemsize)
-            plan[src_name] = (rng, plan_writes(slots_by_name, entries, rng) if rng is not None else [])
+            rngs = contribution_ranges(spec, local.numel(), entries[0].itemsize)
+            plan[src_name] = (rngs, plan_writes(slots_by_name, entries, rngs) if rngs else [])
             del local
         layout = builder.build()
         self._entries_by_src = entries_by_src
         self._plan_cache = plan
+        self._named_need = None
         return layout
 
     def _build_hf_layout(self, engine) -> BucketLayout:
-        """Build the layout from backend-converted HF-coordinate shards."""
+        """Build the layout from backend-converted HF-coordinate shards.
+
+        Handles both standard 2-D per-expert HF exports (e.g. Qwen3-MoE) and
+        Megatron-Bridge ``is_grouped_export=True`` 3-D fused-MoE exports
+        (e.g. Qwen3.5-MoE, Qwen3-VL-MoE), where multiple per-expert rows share
+        one stacked 3-D HF slot name (``*.mlp.experts.gate_up_proj`` /
+        ``down_proj``). Any 3-D fused-MoE slot is expanded via
+        :func:`expand_fused_moe_entry` into per-expert 2-D entries so
+        ``LayoutBuilder`` sees unique names, ``owned_name_filter`` preserves
+        vLLM EP filtering, and bucket order stays monotonic across rows.
+        """
+        model_type = self._model_type(engine)
+        raw_keys: dict[str, list[tuple]] = {}
+        rows: list[tuple[str, list[ParamEntry], dict[str, list[tuple[int, int, int]]]]] = []
+        local_expanded_per_row: list[list[tuple[str, tuple[int, ...], str]]] = []
+        has_expanded = False
+
+        for src_name, slots, dtype_name, counts, indices, values, _group in self._iter_hf_export(engine):
+            raw_entries = self._hf_entries(src_name, slots, dtype_name)
+            raw_keys[src_name] = [e.key() for e in raw_entries]
+            raw_runs = index_runs(counts, indices)
+            static_entries: list[ParamEntry] = []
+            local_runs_by_name: dict[str, list[tuple[int, int, int]]] = {}
+            row_exp_meta: list[tuple[str, tuple[int, ...], str]] = []
+            for entry, slot_runs in zip(raw_entries, raw_runs, strict=True):
+                expanded = expand_fused_moe_entry(entry.name, entry.shape, entry.dtype, model_type)
+                if len(expanded) == 1:
+                    static_entries.append(entry)
+                    local_runs_by_name[entry.name] = slot_runs
+                else:
+                    has_expanded = True
+                    for sub, sub_runs in split_indexed_runs_for_expanded(expanded, slot_runs):
+                        local_runs_by_name[sub.name] = sub_runs
+                        row_exp_meta.append((sub.name, sub.shape, str(sub.dtype).removeprefix("torch.")))
+            rows.append((src_name, static_entries, local_runs_by_name))
+            local_expanded_per_row.append(row_exp_meta)
+            del counts, indices, values
+
+        # When any 3-D grouped-export MoE slots were expanded, gather the per-row active
+        # sub-entries across all trainer ranks once so every rank builds the exact same
+        # global BucketLayout in deterministic row-then-rank order.
+        if has_expanded:
+            if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                gathered_expanded: list[list[list[tuple[str, tuple[int, ...], str]]]] = [
+                    None  # type: ignore[list-item]
+                ] * torch.distributed.get_world_size()
+                torch.distributed.all_gather_object(gathered_expanded, local_expanded_per_row)
+            else:
+                gathered_expanded = [local_expanded_per_row]
+        else:
+            gathered_expanded = []
+
         builder = LayoutBuilder(self.bucket_size, self.align)
         entries_by_src: dict[str, list[ParamEntry]] = {}
-        for src_name, slots, dtype_name, counts, indices, values, _group in self._iter_hf_export(engine):
-            entries = self._hf_entries(src_name, slots, dtype_name)
-            entries_by_src[src_name] = entries
-            for entry in entries:
+        hf_runs: dict[str, list[list[tuple[int, int, int]]]] = {}
+        seen_expanded: set[str] = set()
+
+        for row_idx, (src_name, static_entries, local_runs_by_name) in enumerate(rows):
+            row_entries = list(static_entries)
+            if has_expanded:
+                for rank_rows in gathered_expanded:
+                    for sub_name, sub_shape, sub_dt_str in rank_rows[row_idx]:
+                        if sub_name in seen_expanded:
+                            continue
+                        seen_expanded.add(sub_name)
+                        sub_dtype = getattr(torch, sub_dt_str)
+                        row_entries.append(ParamEntry(sub_name, tuple(sub_shape), sub_dtype, src_name, 0))
+            entries_by_src[src_name] = row_entries
+            hf_runs[src_name] = [local_runs_by_name.get(e.name, []) for e in row_entries]
+            for entry in row_entries:
                 builder.add(entry)
-            del counts, indices, values
+
         layout = builder.build()
         self._entries_by_src = entries_by_src
-        self._plan_cache = {}
-        for src_name, slots, dtype_name, counts, indices, values, _group in self._iter_hf_export(engine):
-            runs = self._hf_runs[src_name] = index_runs(counts, indices)
-            self._plan_cache[src_name] = (None, plan_indexed_writes(layout, entries_by_src[src_name], runs))
-            del slots, dtype_name, counts, indices, values
+        self._hf_raw_keys = raw_keys
+        self._hf_runs = hf_runs
+        self._plan_cache = {
+            src_name: (None, plan_indexed_writes(layout, row_entries, hf_runs[src_name]))
+            for src_name, row_entries in entries_by_src.items()
+        }
         self._uses_hf_shard_export = True
+        self._named_need = None
         return layout
+
+    def _named_staging_bytes(self) -> int:
+        """Peak trainer staging bytes needed in ``named_tensors`` mode, including 8-byte per-slice padding."""
+        per_bucket: dict[int, int] = {}
+        for _rng, slices in self._plan_cache.values():
+            for s in slices:
+                per_bucket[s.bucket_id] = align_up(per_bucket.get(s.bucket_id, 0), 8) + s.length
+        return max(per_bucket.values(), default=0)
 
     def _tables_for(self, layout: BucketLayout, owns) -> dict[int, list[tuple[int, int]]]:
         """Per-bucket sorted ``(dst, len)`` of this rank's writes to a generator with ``owns``."""
@@ -735,6 +817,10 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 self._rl_merged = (mkey, box_plan, max(per_bucket.values(), default=0))
             _mk, box_plan, need = self._rl_merged
             self._ensure_send_capacity(need)
+        else:
+            if self._named_need is None:
+                self._named_need = self._named_staging_bytes()
+            self._ensure_send_capacity(self._named_need)
 
         async def _flush(k: int, items: list[tuple[WriteSlice, torch.Tensor]]):
             """Pack this rank's part of bucket ``k`` and WRITE it to every generator."""
@@ -824,8 +910,8 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
             if self._uses_hf_shard_export:
                 src_name, slots, dtype_name, counts, indices, local, _group = record
                 entries = self._hf_entries(src_name, slots, dtype_name)
-                cached = self._entries_by_src.get(src_name)
-                if cached is None or [e.key() for e in cached] != [e.key() for e in entries]:
+                cached = self._hf_raw_keys.get(src_name)
+                if cached is None or [e.key() for e in entries] != cached:
                     raise RuntimeError(f"sharded_nixl: HF shard export changed between syncs at {src_name!r}")
                 n_idx = local.numel() if indices is None else indices.numel()
                 if sum(counts.tolist()) != local.numel() or n_idx != local.numel():
@@ -838,18 +924,27 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 if cached is None or [e.key() for e in cached] != [e.key() for e in exp]:
                     raise RuntimeError(f"sharded_nixl: shard export changed between syncs at {src_name!r}")
             slices = box_plan.get(src_name, []) if wire_format == RANK_LOCAL else self._plan_cache[src_name][1]
-            if not slices:
-                continue
-            local = local.detach()
-            if local.is_floating_point() and local.dtype != self.rollout_dtype:
-                local = local.to(self.rollout_dtype)
-            u8 = local.contiguous().view(-1).view(torch.uint8)
-            for s_ in slices:
-                while s_.bucket_id > next_k:
+            if slices:
+                local = local.detach()
+                if local.is_floating_point() and local.dtype != self.rollout_dtype:
+                    local = local.to(self.rollout_dtype)
+                u8 = local.contiguous().view(-1).view(torch.uint8)
+                for s_ in slices:
+                    while s_.bucket_id > next_k:
+                        await _flush(next_k, pending)
+                        pending = []
+                        next_k += 1
+                    pending.append((s_, u8))
+            # Advancing the HF iterator can enter the next ETP collective. Even a
+            # rank with no writes must send SNX for completed buckets first, or
+            # the owner can be waiting for its ACK while this rank waits in NCCL.
+            # Only the last bucket of the global row can still receive later rows.
+            if self._uses_hf_shard_export and (row := self._entries_by_src[src_name]):
+                last_bucket = layout.slots_by_name[row[-1].name][-1].bucket_id
+                while next_k < last_bucket:
                     await _flush(next_k, pending)
                     pending = []
                     next_k += 1
-                pending.append((s_, u8))
         # the remaining buckets, including empty ones (their SNX is still due)
         for k in range(next_k, layout.num_buckets):
             await _flush(k, pending)

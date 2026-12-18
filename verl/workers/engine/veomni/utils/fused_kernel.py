@@ -21,9 +21,11 @@ import torch
 import torch.nn as nn
 from transformers.modeling_utils import PreTrainedModel
 
-from verl.workers.engine.fsdp.models.fused_kernel import (
-    compute_fused_log_probs_and_entropy,
+from verl.workers.engine.fused_lm_head import (
+    fused_lm_head_forward,
     resolve_and_validate_fused_backend,
+    resolve_hf_lm_head_postprocess,
+    validate_fused_backend_for_head,
 )
 
 
@@ -53,6 +55,11 @@ def patch_veomni_forward_with_backends(
     if getattr(model, "_verl_veomni_fused_linear_patched", False):
         return
 
+    head_spec = resolve_hf_lm_head_postprocess(model)
+    initial_lm_head = _resolve_veomni_lm_head(model)
+    has_bias = initial_lm_head is not None and getattr(initial_lm_head, "bias", None) is not None
+    validate_fused_backend_for_head(fused_kernels_backend, has_bias=has_bias, spec=head_spec)
+
     def fused_loss_function(
         logits=None,
         labels=None,
@@ -65,12 +72,13 @@ def patch_veomni_forward_with_backends(
         assert kwargs.pop("return_log_probs", False), "return_log_probs must be True"
 
         hidden_states = kwargs.pop("hidden_states", None)
+        assert hidden_states is not None, "hidden_states must be provided"
         kwargs.pop("weights", None)
         topk_labels = kwargs.pop("topk_labels", None)
         temperature = kwargs.pop("temperature", 1.0)
         lm_head = _resolve_veomni_lm_head(model)
-        if hidden_states is None or lm_head is None:
-            raise ValueError("VeOmni fused log-prob computation requires hidden_states and an output head module")
+        if lm_head is None:
+            raise ValueError("VeOmni fused log-prob computation requires an output head module")
 
         if shift_labels is not None:
             target_labels = shift_labels
@@ -79,13 +87,14 @@ def patch_veomni_forward_with_backends(
         else:
             raise ValueError("VeOmni fused log-prob computation requires labels or shift_labels")
 
-        log_probs, topk_log_probs, entropy = compute_fused_log_probs_and_entropy(
+        log_probs, topk_log_probs, entropy = fused_lm_head_forward(
             lm_head,
             hidden_states,
             target_labels,
             temperature,
             fused_kernels_backend,
             topk_labels=topk_labels,
+            head_spec=head_spec,
         )
 
         auxiliary_output = SimpleNamespace(

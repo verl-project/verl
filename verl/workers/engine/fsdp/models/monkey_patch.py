@@ -31,6 +31,7 @@
   head patcher.
 """
 
+from inspect import signature
 from typing import Optional
 
 from transformers.modeling_utils import PreTrainedModel
@@ -44,6 +45,32 @@ from verl.workers.engine.fsdp.models.ulysses import (
     validate_ulysses_heads,
 )
 from verl.workers.engine.fsdp.models.vlm import patch_vlm_model
+
+_PACKED_CU_SEQLENS_ATTR = "_verl_accepts_packed_cu_seqlens"
+
+
+def supports_packed_cu_seqlens(module) -> bool:
+    """Return True when ``module.forward`` should receive packed ``cu_seqlens`` kwargs.
+
+    Patched models whose forward accepts ``**kwargs`` (including HF Qwen3.5 / Qwen3.5-MoE
+    and models wrapped by ``fused_causal_lm_forward`` or PEFT/FSDPTurbo) opt in via
+    ``_verl_accepts_packed_cu_seqlens``. Other models fall back to checking whether
+    ``cu_seqlens`` is an explicit parameter of ``module.forward``.
+    """
+    seen: set[int] = set()
+    cur = module
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, _PACKED_CU_SEQLENS_ATTR, False):
+            return True
+        next_mod = getattr(cur, "base_model", None)
+        if next_mod is None or next_mod is cur:
+            next_mod = getattr(cur, "model", None)
+        cur = next_mod
+    try:
+        return "cu_seqlens" in signature(module.forward).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def apply_monkey_patch(
@@ -63,17 +90,19 @@ def apply_monkey_patch(
         fused_kernels_backend: The backend to use for fused kernels (``triton``, ``liger``, or ``tilelang``).
     """
     validate_ulysses_heads(model.config, ulysses_sp_size)
+    if not use_remove_padding:
+        raise ValueError("apply_monkey_patch only supports `use_remove_padding=True`.")
 
     model_type = model.config.model_type
     patch_vlm_model(model_type, ulysses_sp_size=ulysses_sp_size)
 
-    if model_type in ("qwen3_5", "qwen3_5_moe"):
+    if model_type in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"):
         from verl.workers.engine.fsdp.models.qwen3_5 import patch_qwen3_5_linear_attention
 
-        patch_qwen3_5_linear_attention(model_type)
+        if patch_qwen3_5_linear_attention(model_type):
+            setattr(model, _PACKED_CU_SEQLENS_ATTR, True)
 
-    if use_remove_padding or ulysses_sp_size > 1:
-        patch_flash_attention_for_ulysses()
+    patch_flash_attention_for_ulysses()
 
     patch_forward_with_backends(model, use_fused_kernels=use_fused_kernels, fused_kernels_backend=fused_kernels_backend)
 
@@ -82,4 +111,5 @@ __all__ = [
     "apply_monkey_patch",
     "patch_forward_with_backends",
     "patch_vlm_for_ulysses_input_slicing",
+    "supports_packed_cu_seqlens",
 ]

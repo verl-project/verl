@@ -1,6 +1,6 @@
 # 模型迁移至NPU指南
 
-Last updated: 05/14/2026
+Last updated: 11/17/2026
 
 本文为开发者提供从GPU迁移至NPU或在NPU上独立适配模型的完整实践经验，涵盖前期准备、各组件打通、精度对齐、性能优化及长跑评测全流程。
 
@@ -14,7 +14,7 @@ Last updated: 05/14/2026
 
 ### 1.2 模型权重
 
-BF16为verl框架中FSDP与Megatron等训练后端**默认混合精度训练数据类型**。昇腾NPU环境统一采用 **BF16** 作为基准精度格式，权重需对齐反量化为BF16。目前A2、A3机型**暂不支持FP8精度训练**，仅支持BF16精度；Ascend 950PR&950DT系列产品后续版本将开放FP8低精度训练能力。
+BF16 为 verl 框架中 FSDP 与 Megatron 等训练后端**默认混合精度训练数据类型**。昇腾 NPU 环境统一采用 **BF16** 作为基准精度格式，权重需对齐反量化为 BF16。目前 A2、A3 机型**暂不支持 FP8 精度训练**，仅支持 BF16 精度；Ascend 950PR&950DT系列产品 后续版本将开放 FP8 低精度训练能力。
 
 ### 1.3 数据准备
 
@@ -22,23 +22,25 @@ BF16为verl框架中FSDP与Megatron等训练后端**默认混合精度训练数�
 
 ## 二、各组件联调打通
 
-verl框架采用推理引擎、训练引擎与权重同步桥接（Checkpoint Engine）相解耦的架构设计，可实现计算与数据的深度分离，为模型向昇腾NPU迁移适配提供了灵活的扩展基础。在开展模型在NPU上的迁移与适配工作时，建议优先完成推理引擎、训练引擎、Megatron-Bridge各组件的单独适配与验证，待各组件运行稳定后，再推进verl整网链路的打通与调试。关于verl不同推理、训练后端在昇腾NPU上的具体特性支持，可参考[昇腾后端特性指南](../../feature_support/ascend_backend_features.md)。
+verl 框架采用推理引擎、训练引擎与权重同步桥接（Checkpoint Engine）相解耦的架构设计，可实现计算与数据的深度分离，为模型向昇腾 NPU 迁移适配提供了灵活的扩展基础。在开展模型在NPU上的迁移与适配工作时，建议优先完成推理引擎、训练引擎、Megatron-Bridge 各组件的单独适配与验证，待各组件运行稳定后，再推进 verl 整网链路的打通与调试。关于 verl 不同推理、训练后端在昇腾 NPU 上的具体特性支持，可参考[昇腾后端特性指南](../../feature_support/ascend_backend_features.md)。
+
+带 `+` 或 `++` 的配置片段是追加到训练命令的 Hydra 覆盖项：`+` 添加新键，`++` 添加或覆盖键。它们不是独立 shell 变量赋值，也不是 diff 标记。
 
 ### 2.1 推理引擎适配
 
-verl推理引擎采用分层架构设计，通过抽象接口与工厂模式，实现vLLM、SGLang等多种主流推理后端的灵活支持。在完成GPU向NPU的迁移适配过程中，推理引擎适配推荐按以下流程操作：
+verl 推理引擎采用分层架构设计，通过抽象接口与工厂模式，实现 vllm、sglang 等多种主流推理后端的灵活支持。在完成 GPU 向 NPU 的迁移适配过程中，推理引擎适配推荐按以下流程操作：
 
-在NPU上跑通verl整网链路前，建议参考 [vllm-ascend](https://github.com/vllm-project/vllm-ascend/tree/main/docs/source/tutorials/models)、[sglang](https://github.com/sgl-project/sglang/tree/main/docs/docs/basic_usage) 官方模型部署教程，优先调通**单实例推理链路**，完整验证模型加载与初始化、Tokenizer加载正常、单轮 / 批量生成、停止词终止、长上下文推理等**基础推理功能**，前置底层推理引擎稳定可用后，再接入verl训练流程。
+在 NPU 上跑通 verl 整网链路前，建议参考 [vllm-ascend](https://github.com/vllm-project/vllm-ascend/tree/main/docs/source/tutorials/models)、[sglang](https://github.com/sgl-project/sglang/tree/main/docs/docs/basic_usage) 官方模型部署教程，优先调通**单实例推理链路**，完整验证模型加载与初始化、Tokenizer 加载正常、单轮 / 批量生成、停止词终止、长上下文推理等**基础推理功能**，前置底层推理引擎稳定可用后，再接入 verl 训练流程。
 
 ### 2.2 训练引擎选择与适配
 
-verl主线代码将训练引擎抽象为 `Engine`类，通过标准化接口层实现调度逻辑与底层训练实现的解耦。该架构设计支持FSDP、Megatron等多种训练后端灵活接入、即插即用，无需修改verl核心算法与调度逻辑，大幅降低迁移适配成本。
+verl 主线代码将训练引擎抽象为 `Engine`类，通过标准化接口层实现调度逻辑与底层训练实现的解耦。该架构设计支持 FSDP、Megatron 等多种训练后端灵活接入、即插即用，无需修改 verl 核心算法与调度逻辑，大幅降低迁移适配成本。
 
-当前NPU已通过 `is_npu_available` 接口完成设备自动检测，并自动应用对应的NPU设备适配补丁。目前只需通过配置model_engine=fsdp/megatron，即可一键切换训练后端至FSDP、Megatron，系统会自动加载对应后端的NPU适配逻辑，无需额外修改代码。verl中昇腾对Megatron做了适配与优化，具体特性配置参考[MindSpeed-verl文档](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/zh/user-guide/verl.md)设置。
+当前 NPU 已通过 `is_npu_available` 接口完成设备自动检测，并自动应用对应的 NPU 设备适配补丁。目前只需通过配置 model_engine=fsdp/megatron，即可一键切换训练后端至 FSDP、Megatron，系统会自动加载对应后端的 NPU 适配逻辑，无需额外修改代码。verl中昇腾对Megatron做了适配与优化，具体特性配置参考[verl-MindSpeed特性文档](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/zh/user-guide/verl.md)设置。
 
 ### 2.3 Megatron-Bridge适配
 
-Megatron-Bridge主要用于在verl框架下，完成推理引擎依赖的HuggingFace权重与Megatron-Core所需mcore权重的双向转换，可通过以下配置启用该功能：
+Megatron-Bridge 主要用于在 verl 框架下，完成推理引擎依赖的 HuggingFace 权重与 Megatron-Core 所需 mcore 权重的双向转换，可通过以下配置启用该功能：
 
 ```text
 actor_rollout_ref.actor.megatron.use_mbridge=True
@@ -52,7 +54,7 @@ Megatron-Bridge已在社区原生适配大量主流模型结构，支持列表�
 
 ### 2.4 整网功能打通
 
-完成推理引擎适配验证、训练引擎适配开发，参照[训练配置参数与指标说明](parameter_and_metrics.md)根据实际业务需求，配置推理引擎、训练引擎的相关参数，完成verl整网功能打通，确保全流程稳定运行。
+完成推理引擎适配验证、训练引擎适配开发，参照[训练配置参数与指标说明](parameter_and_metrics.md)根据实际业务需求，配置推理引擎、训练引擎的相关参数，完成 verl 整网功能打通，确保全流程稳定运行。
 
 ## 三、精度对齐
 
@@ -79,7 +81,7 @@ Megatron-Bridge已在社区原生适配大量主流模型结构，支持列表�
 
 ### 3.3 训推差异点排查与对齐实践
 
-完成数据采集后，优先读取 `construction.json` 文件进行模块级数据比对。先保证 `layer.0.input_layernorm` 输入数据完全一致，再逐模块逐层校验，定位训练与推理输出首次出现不一致的位置。
+完成数据采集后，优先读取 `construct.json` 文件进行模块级数据比对。先保证 `layer.0.input_layernorm` 输入数据完全一致，再逐模块逐层校验，定位训练与推理输出首次出现不一致的位置。
 
 而对于大尺寸模型，微小数值差异会随着逐层累积、放大，导致训练（training）和推理（rollout）的结果差异明显，甚至会出现同一个token训推输出概率分别为0和1的现象，因此需尽可能将每一处差异点对齐至完全相等。
 
@@ -106,6 +108,8 @@ Megatron-Bridge已在社区原生适配大量主流模型结构，支持列表�
 * **根因**：尽管已在verl参数中添加了 `swiglu` 使能配置，但Megatron-Bridge在NPU适配PR中，未显式配置 `provider.bias_activation_fusion=True`，导致代码未进入NPU融合算子分支。
 * **修复方案**：在Megatron-Bridge中添加配置项使训练侧正确调用融合算子：
 
+* **根因**：尽管已在 verl 参数中添加了 `swiglu` 使能配置，但 Megatron-Bridge 在 NPU 适配 PR 中，未显式配置 `provider.bias_activation_fusion=True`，导致代码未进入 NPU 融合算子分支。
+* **修复方案**：在 Megatron-Bridge 中添加配置项使训练侧正确调用融合算子：
   ```
   +actor_rollout_ref.actor.megatron.override_transformer_config.swiglu=True \
   +actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_swiglu=True \
@@ -120,8 +124,9 @@ Megatron-Bridge已在社区原生适配大量主流模型结构，支持列表�
 * **超参差异**：GLM5推理侧vLLM继承DeepSeek-V3.2逻辑，`k_norm` 的EPS值被硬编码为 `1e-6`；而训练引擎及官方技术报告统一采用 `1e-5`。
 * **修复方案**：将推理侧EPS修改为 `1e-5` 与训练侧对齐。
 
-```
-self.k_norm=LayerNorm(self.head_dim,eps=1e-6 -> 1e-5)
+```diff
+-self.k_norm = LayerNorm(self.head_dim, eps=1e-6)
++self.k_norm = LayerNorm(self.head_dim, eps=1e-5)
 ```
 
 #### 3.3.4 案例三：lightning_indexer模块逻辑缺失与冗余
@@ -130,14 +135,14 @@ self.k_norm=LayerNorm(self.head_dim,eps=1e-6 -> 1e-5)
 
 * **缺失（推理侧遗漏）**：推理侧缺失了 `weights` 的缩放逻辑。参考Megatron训练侧、slime及transformers的标准实现，均包含该缩放，故在推理侧补齐以对齐前向：
 
-```
+```diff
 weights, _ = self.weights_proj(x)
 +weights = weights * (self.n_head**-0.5) * (self.head_dim**-0.5)
 ```
 
-* **冗余（训练侧多余错误实现）**：训练侧Megatron实现中多出了 `rotate_activation`（哈达玛变换）。经查阅大量资料确认，该操作专用于量化场景，在BF16格式中属于错误实现。参考 [Transformer PR#45017](https://github.com/huggingface/transformers/pull/45017)，将训练侧该冗余逻辑移除。
+* **冗余（训练侧多余错误实现）**：训练侧 Megatron 实现中多出了 `rotate_activation`（哈达玛变换）。经查阅大量资料确认，该操作专用于量化场景，在 BF16 格式中属于错误实现。参考 [Transformer PR#45017](https://github.com/huggingface/transformers/pull/45017) 中“rotate_activation 仅服务于 FP8 量化场景”的结论，将训练侧该冗余逻辑移除。
 
-```
+```diff
 class DSAIndexer(MegatronModule):
     def forward_with_scores(
 -        q = rotate_activation(q)
@@ -176,7 +181,7 @@ VeOmni后端请改用 `actor_rollout_ref.actor.veomni.router_replay.mode="R3"`�
 
 ## 四、性能优化
 
-在昇腾NPU上进行大模型RL（强化学习）训练性能优化时，基础配置调优可优先参考官方文档：[perf_tuning.rst](https://github.com/verl-project/verl/blob/04833f01/docs/perf/perf_tuning.rst)。为实现更高效的优化，建议遵循**数据采集→瓶颈定位→配置调优→迭代验证**的标准化流程，该流程可显著提升 Rollout、Reward、Update等核心阶段的吞吐量，同时有效缓解资源空转与负载不均问题。性能分析与调优的具体操作，可严格参照以下官方指引：
+在昇腾 NPU 上进行大模型 RL（强化学习）训练性能优化时，基础配置调优可优先参考官方文档：[perf_tuning.rst](../../../../perf/perf_tuning.rst)。为实现更高效的优化，建议遵循**数据采集​​→​瓶颈定位​→配置调优→迭代验证**的标准化流程，该流程可显著提升 Rollout、Reward、Update 等核心阶段的吞吐量，同时有效降低资源空转与负载不均问题。性能分析与调优的具体操作，可严格参照以下官方指引：
 
 1. [昇腾性能分析指南](../performance/ascend_performance_analysis_guide.md)
 2. [Profiling采集指导](../performance/ascend_profiling.rst)
@@ -201,6 +206,8 @@ actor_rollout_ref.rollout.enforce_eager=False
 ++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.enable_cpu_binding=True
 # 异步调度启用
 ++actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling=True
+# HCCL 通信算法 AIV 模式（环境变量，需在启动训练命令前导出）
+export HCCL_OP_EXPANSION_MODE="AIV"
 ```
 
 ### 4.2 训练性能优化
@@ -212,31 +219,44 @@ actor_rollout_ref.rollout.enforce_eager=False
 
 ## 五、评测验证
 
-训练完成后，需对目标数据集进行评测验证，确保模型迁移后的业务效果达标。不同模型的评测步骤一致，以下以GLM-5为例，详细说明评测流程（采用AISBenchmark工具，支持vLLM/SGLang多种推理后端的评估）。
+训练完成后，需对目标数据集进行评测验证，确保模型迁移后的业务效果达标。不同模型的评测步骤一致，以下以 GLM-5 为例，详细说明评测流程（采用 AISBench 工具，支持 vllm/sglang 多种推理后端的评估）。
 
 评测采用了数学类的数据集aime2025与研究生级专业理科数据集gpqa，验证在目标方向上分数上升，且无关方向不会出现知识灾难性遗忘情况。
 
-### 5.1 安装aisbench
+### 5.1 安装 AISBench
 
-```shell
-git clone https://gitee.com/aisbench/benchmark.git
-cd benchmark
+在实际执行评测客户端的 shell/容器中安装 AISBench，也可在能访问推理服务的独立主机安装。复用本地仓库时设置 `AIS_BENCH_ROOT`。[官方 Gitee 仓库](https://gitee.com/aisbench/benchmark)也是获取渠道。网络均不可达时，在联网机器下载源码及依赖后传入。下方 Python 配置遵循[已核对的上游流式模板](https://github.com/AISBench/benchmark/blob/5205238fbaaff7dfb1894c5f7745cc1eae00529b/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py)，旧版的类名和导入路径可能不同，需与所选 AISBench 版本自带模板保持一致。
+
+```bash
+export AIS_BENCH_ROOT="${AIS_BENCH_ROOT:-${HOME}/benchmark}"
+if [ ! -d "${AIS_BENCH_ROOT}/ais_bench" ]; then
+    git clone https://github.com/aisbench/benchmark.git "$AIS_BENCH_ROOT"
+fi
+cd "$AIS_BENCH_ROOT"
 pip install -e .
+pip install math_verify latex2sympy2_extended
+pip check
+ais_bench --help
 ```
 
-### 5.2 下载评估数据集
+### 5.2 准备评测数据集
 
-```shell
-# linux服务器内，处于工具根路径下
-cd path/to/benchmark/ais_bench/datasets
-wget http://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/aime2025.zip
-unzip aime2025.zip
-rm aime2025.zip
+```bash
+cd "$AIS_BENCH_ROOT"
+mkdir -p ais_bench/datasets
+wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/aime2025.zip -O ais_bench/datasets/aime2025.zip
+unzip -o ais_bench/datasets/aime2025.zip -d ais_bench/datasets
+test -f ais_bench/datasets/aime2025/aime2025.jsonl
+wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/gpqa.zip -O ais_bench/datasets/gpqa.zip
+unzip -o ais_bench/datasets/gpqa.zip -d ais_bench/datasets
+test -f ais_bench/datasets/gpqa/gpqa_diamond.csv
 ```
 
-### 5.3 修改AISBench配置代码使能vLLM/SGLang推理评测
+最后一条命令验证数据集配置所需的文件。下载超时时可重试，或在联网机器下载同一压缩包并传至 `$AIS_BENCH_ROOT/ais_bench/datasets`，解压后需存在 `ais_bench/datasets/aime2025/aime2025.jsonl`，也可修改数据集配置为绝对路径。数据集配置名（如 `math500_gen_0_shot_cot_chat_prompt`）不是压缩包文件名。
 
-打开benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py文件，这是推理评测配置文件，输出长度`max_out_len`建议与训练的`data.max_response_length`保持一致。
+### 5.3 配置流式客户端
+
+在 `$AIS_BENCH_ROOT` 中编辑 `ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py`，此嵌套路径属于 AISBench 仓库。将 `path` 替换为实际的本地 GLM-5 tokenizer/模型目录，`model` 与推理服务的 served model name 一致。`max_out_len` 按训练的响应长度上限调整。本例使用端口 30006，服务端也需使用相同端口。
 
 ```python
 from ais_bench.benchmark.models import VLLMCustomAPIChat
@@ -246,39 +266,38 @@ models = [
     dict(
         attr="service",
         type=VLLMCustomAPIChat,
-        abbr='vllm-api-general-chat',
-        path="/path/to/GLM-5", # 修改为 GLM-5 模型路径
+        abbr="vllm-api-stream-chat",
+        path="/path/to/GLM-5",
         model="GLM-5",
         stream=True,
-        request_rate = 0,
-        use_timestamp=False,
-        max_seq_len=2048,
-        retry = 2,
-        api_key="",
-        host_ip = "localhost", # 推理服务的IP
-        host_port = 12890 , # 推理服务的端口
-        max_out_len = 8192,  # 最大输出tokens长度
-        batch_size=48, # 推理的最大并发数
+        request_rate=0,
+        retry=2,
+        host_ip="localhost",
+        host_port=30006,
+        max_out_len=8192,
+        batch_size=1,
         trust_remote_code=False,
-        generation_kwargs = dict(
-            temperature = 0,
-            seed = 1234,
-        ),
-        pred_postprocessor=dict(type=extract_non_reasoning_content)
+        generation_kwargs=dict(temperature=0, seed=1234),
+        pred_postprocessor=dict(type=extract_non_reasoning_content),
     )
 ]
 ```
 
 ### 5.4 多机拉起推理服务端
 
-参考[vllm_ascend GLM5指南](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/GLM5.md)拉起双机A3推理服务，`host_port`与上一小节配置保持一致，`max_model_len`设置为训练时的`data.max_prompt_length`与`data.max_response_length`之和。
+参考[vllm_ascend GLM5指南](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/GLM5.md)拉起双机A3推理服务，`host_port`与上一小节配置保持一致，`max_model_len`设置为训练时的`max_prompt_length`与`max_response_length`之和。
+
+与上方客户端配置配套的服务端命令需设置 `--port 30006 --served-model-name GLM-5`。如使用其他端口或模型服务名，应同步修改客户端 `host_port` 和 `model`。
 
 ### 5.5 启动vLLM评测任务
 
-执行以下命令启动在线推理评测任务，调用已部署的vLLM推理后端，加载对应模型配置完成自动化评测：
+在已安装 AISBench 的环境、`$AIS_BENCH_ROOT` 目录执行客户端命令，确保配置的服务地址和端口已可访问。离线使用 vLLM-Ascend 源码时，GLM 指南位于该仓库的 `docs/source/tutorials/models/GLM5.md`。
 
-```
-ais_bench --models vllm_api_stream_chat --datasets aime2025_gen_0_shot_chat_prompt
+执行以下命令启动在线推理评测任务，调用已部署的 vLLM 推理后端，加载对应模型配置完成自动化评测：
+
+```bash
+cd "$AIS_BENCH_ROOT"
+ais_bench --models vllm_api_stream_chat --datasets aime2025_gen_0_shot_chat_prompt gpqa_gen_0_shot_cot_chat_prompt
 ```
 
 模型经过训练后，核心能力指标实现稳定提升：在AIME2025数学推理数据集上评测得分稳步上涨，同时在GPQA研究生级专业理科数据集上也实现了持续的分数增益，无知识退化、无灾难性遗忘问题，训练优化效果符合预期。
