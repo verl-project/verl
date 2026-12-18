@@ -22,6 +22,7 @@ from datetime import timedelta
 
 import pytest
 import torch
+from tensordict import TensorDict
 
 import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.ppo.rollout_corr_helper import (
@@ -32,6 +33,9 @@ from verl.trainer.ppo.rollout_corr_helper import (
     compute_rollout_rejection_mask,
     compute_rs_metrics,
 )
+from verl.utils.tensor import tensordict_utils as tu
+from verl.workers.config.actor import ActorConfig, PolicyLossConfig
+from verl.workers.utils.losses import ppo_loss
 
 CORRECTION_CONFIGS = [
     pytest.param(dict(rollout_is="token", rollout_is_threshold=2.0), id="token_is"),
@@ -344,6 +348,52 @@ def test_empty_rows_do_not_change_training_offpolicy_metrics(seed):
     )
 
 
+def _assert_singleton_dp_loss(rank, level, loss_type, group):
+    ratios = torch.tensor([[1.0, 2.0, 1.0], [1.0, 2.0, 5.0]], dtype=torch.float64) * (rank // 2 + 1)
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1]], dtype=torch.bool)
+    logp = ratios.log().requires_grad_()
+    data = TensorDict(
+        {
+            "prompts": torch.ones((2, 1), dtype=torch.long),
+            "responses": torch.ones((2, 3), dtype=torch.long),
+            "attention_mask": torch.cat([torch.ones((2, 1), dtype=torch.bool), mask], dim=-1),
+            "response_mask": mask,
+            "old_log_probs": torch.zeros_like(logp),
+            "advantages": torch.ones_like(logp),
+        },
+        batch_size=2,
+    )
+    tu.assign_non_tensor(data, dp_size=1, batch_num_tokens=5, global_batch_size=2)
+    config = ActorConfig(
+        strategy="fsdp",
+        rollout_n=1,
+        ppo_micro_batch_size_per_gpu=1,
+        policy_loss=PolicyLossConfig(
+            loss_mode="bypass_mode",
+            rollout_correction=dict(
+                loss_type=loss_type,
+                rollout_is=level,
+                rollout_is_threshold=100.0,
+                rollout_is_batch_normalize=True,
+            ),
+        ),
+    )
+    output = {"log_probs": torch.cat([logp[0, :2], logp.new_zeros(1), logp[1], logp.new_zeros(1)])}
+    loss, metrics = ppo_loss(config, output, data, dp_group=group)
+    raw = ratios if level == "token" else ratios.masked_fill(~mask, 1).prod(-1, keepdim=True).expand_as(ratios)
+    factor = (raw * mask).sum() / 5 if level == "token" else raw[:, 0].mean()
+    assert metrics["rollout_corr/rollout_is_batch_norm_factor"].aggregate() == pytest.approx(factor.item(), rel=1e-7)
+    if loss_type == "reinforce":
+        expected_gradient = -raw / factor * mask / 5
+        expected_loss = (expected_gradient * logp.detach()).sum()
+    else:
+        expected_loss = -(ratios.clamp(max=1.2) * mask).sum() / 5
+        expected_gradient = -torch.where(ratios < 1.2, ratios, 0) * mask / 5
+    torch.testing.assert_close(loss, expected_loss, rtol=1e-7, atol=1e-9)
+    loss.backward()
+    torch.testing.assert_close(logp.grad, expected_gradient, rtol=1e-7, atol=1e-9)
+
+
 def _distributed_worker(rank, path):
     torch.set_num_threads(1)
     torch.distributed.init_process_group(
@@ -368,9 +418,37 @@ def _distributed_worker(rank, path):
             assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(factor.item())
             raw = ratios if level == "token" else ratios.prod(-1, keepdim=True).expand_as(ratios)
             torch.testing.assert_close(weights.batch["rollout_is_weights"], raw * mask / factor)
+
+        # Omitted logical size/group retains the direct-helper WORLD behavior.
+        for level, factor in (("token", 2.25), ("sequence", 5.0)):
+            weights, _, metrics = compute_rollout_correction_and_rejection_mask(
+                old_log_prob=ratios.log(),
+                rollout_log_prob=torch.zeros_like(ratios),
+                response_mask=mask,
+                rollout_is=level,
+                rollout_is_threshold=100.0,
+                rollout_is_batch_normalize=True,
+            )
+            assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(factor)
+            raw = ratios if level == "token" else ratios.prod(-1, keepdim=True).expand_as(ratios)
+            torch.testing.assert_close(weights.batch["rollout_is_weights"], raw * mask / factor)
+
+        # Each pair models PP=2, DP=1: earlier stages only wait for backward.
+        payload = torch.zeros(1)
+        if rank % 2 == 0:
+            torch.distributed.recv(payload, src=rank + 1)
+            assert payload.item() == 1
+        else:
+            for level in ("token", "sequence"):
+                for loss_type in ("reinforce", "ppo_clip"):
+                    for group in (None, torch.distributed.group.WORLD):
+                        _assert_singleton_dp_loss(rank, level, loss_type, group)
+            payload.fill_(1)
+            torch.distributed.send(payload, dst=rank - 1)
+        torch.distributed.barrier()
     finally:
         torch.distributed.destroy_process_group()
 
 
-def test_real_gloo_is_normalization_is_scoped_to_dp_group_with_empty_rank(tmp_path):
+def test_real_gloo_is_normalization_dp_groups_and_singleton_pipeline(tmp_path):
     torch.multiprocessing.spawn(_distributed_worker, args=(str(tmp_path / "gloo_init"),), nprocs=4, join=True)

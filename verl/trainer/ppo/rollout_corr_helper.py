@@ -539,6 +539,7 @@ def compute_rollout_correction_weights(
     seq_valid_mask: Optional[torch.Tensor] = None,
     *,
     dp_group=None,
+    dp_size: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute importance sampling weights to correct for off-policy distribution shifts.
 
@@ -566,6 +567,9 @@ def compute_rollout_correction_weights(
             default False.
         seq_valid_mask: Boolean mask of the sequences with at least one valid token, shape (batch_size,),
             passed to compute_is_metrics. Computed from ``response_mask`` if not given.
+        dp_group: Process group used for distributed IS normalization.
+        dp_size: Logical DP size. An explicit 1 normalizes locally even with None/WORLD as the group;
+            None preserves the supplied/default process-group behavior.
 
     Returns:
         Tuple containing:
@@ -653,7 +657,7 @@ def compute_rollout_correction_weights(
             seq_mask = (response_mask.sum(dim=-1) > 0).to(rollout_is_weights.dtype)
             total, count = (seq_weights * seq_mask).sum(), seq_mask.sum()
         stats = torch.stack([total, count])
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
+        if dp_size != 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
             torch.distributed.all_reduce(stats, group=dp_group)
         weights_mean = stats[0] / stats[1].clamp_min(1e-8)
 
@@ -820,6 +824,7 @@ def compute_rollout_correction_and_rejection_mask(
     rollout_rs_threshold: Optional[str | float] = None,
     *,
     dp_group=None,
+    dp_size: int | None = None,
 ) -> tuple[Optional[DataProto], torch.Tensor, dict[str, float]]:
     """Unified interface for computing IS weights and rejection masks.
 
@@ -849,6 +854,8 @@ def compute_rollout_correction_and_rejection_mask(
             ``lower_upper`` to denote the lower/upper ratio bounds.
         rollout_is_batch_normalize: Whether to normalize IS weights to have mean=1.0 per batch.
             Default: False.
+        dp_group: Process group used for distributed IS normalization.
+        dp_size: Logical DP size; an explicit 1 keeps normalization local.
 
     Returns:
         Tuple containing:
@@ -890,6 +897,7 @@ def compute_rollout_correction_and_rejection_mask(
             rollout_is_batch_normalize=rollout_is_batch_normalize,
             seq_valid_mask=seq_valid_mask,
             dp_group=dp_group,
+            dp_size=dp_size,
         )
         metrics.update(is_metrics)
 

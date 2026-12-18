@@ -2651,6 +2651,7 @@ def compute_policy_loss_bypass_mode(
                 rollout_rs=rollout_rs,
                 rollout_rs_threshold=rollout_rs_threshold,
                 dp_group=dp_group,
+                dp_size=config.global_batch_info.get("dp_size"),
             )
         )
 
