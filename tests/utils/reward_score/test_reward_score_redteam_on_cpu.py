@@ -179,3 +179,53 @@ def test_math_dapo_keeps_legacy_gold_normalization(solution_str, ground_truth):
     res = math_dapo_compute_score(solution_str, ground_truth)
     assert res["score"] == 1.0
     assert res["acc"] is True
+
+
+@pytest.mark.parametrize(
+    "solution_str, ground_truth",
+    [
+        pytest.param("Answer: \\boxed{42}", "42", id="labelled-boxed-answer"),
+        pytest.param("Answer: $\\boxed{42}$", "42", id="labelled-math-boxed-answer"),
+        pytest.param("Answer: $42$", "42", id="labelled-dollar-math"),
+        pytest.param("Answer: $42$ km", "42", id="dollar-math-must-preserve-trailing-unit"),
+    ],
+)
+def test_math_dapo_preserves_complete_math_and_box_semantics(solution_str, ground_truth):
+    result = math_dapo_compute_score(solution_str, ground_truth)
+    if solution_str.endswith(" km"):
+        assert result["score"] <= 0
+        assert result["acc"] is False
+    else:
+        assert result["score"] == 1.0
+        assert result["acc"] is True
+
+
+@pytest.mark.parametrize(
+    "solution_str, ground_truth",
+    [
+        pytest.param("Answer: x", "xm", id="unit-like-suffix-is-not-a-number"),
+        pytest.param("Answer: 42", "42 km", id="numeric-unit-omission-remains-compatible"),
+    ],
+)
+def test_math_dapo_unit_omission_requires_numeric_values(solution_str, ground_truth):
+    result = math_dapo_compute_score(solution_str, ground_truth)
+    if ground_truth == "xm":
+        assert result["score"] <= 0
+        assert result["acc"] is False
+    else:
+        assert result["score"] == 1.0
+        assert result["acc"] is True
+
+
+@pytest.mark.parametrize(
+    "solution_str",
+    [
+        pytest.param(r"\\boxed{42}$", id="unbalanced-math-wrapper-not-accepted"),
+        pytest.param(r"$\\boxed{42}$ km", id="boxed-math-with-trailing-unit"),
+        pytest.param(r"$\\boxed{42}$ followed by explanation", id="boxed-math-with-trailing-prose"),
+    ],
+)
+def test_math_dapo_boxed_math_rejects_uncommitted_suffixes(solution_str):
+    result = math_dapo_compute_score(solution_str, "42", strict_box_verify=True)
+    assert result["score"] <= 0
+    assert result["acc"] is False
