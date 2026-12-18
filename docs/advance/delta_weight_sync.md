@@ -207,6 +207,14 @@ weight transfer backend, alongside ``vllm_ipc``, ``vllm_nccl``,
 ``vllm_sharded_rdt``, and ``vllm_nccl_m2n``). Selecting any other rollout engine
 with ``delta_sharded`` raises ``NotImplementedError`` at worker startup.
 
+On Ascend, set `actor_rollout_ref.rollout.checkpoint_engine.backend=vllm_sparse_hccl`.
+This requires a compatible vLLM and vLLM Ascend build with the
+[native sparse HCCL engine](https://github.com/vllm-project/vllm-ascend/pull/18915).
+Use disaggregated, unquantized BF16 rollout with ND weights
+(`weight_nz_mode=0`), rollout pipeline parallelism disabled, and EPLB disabled.
+Set `skip_seed=True` in the backend's engine kwargs only when the trainer and
+rollout already hold identical checkpoint weights.
+
 ## Roadmap
 
 Planned extensions, in design order:
