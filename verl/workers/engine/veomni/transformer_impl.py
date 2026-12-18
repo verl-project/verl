@@ -59,6 +59,7 @@ from .utils.veomni_utils import (
     load_veomni_optimizer,
     offload_veomni_model_to_cpu,
     offload_veomni_optimizer,
+    patch_qwen4_exp_ple_output_dtype,
 )
 
 logger = logging.getLogger(__file__)
@@ -511,6 +512,9 @@ class VeOmniEngine(FSDPEngine):
             freeze_ple_embeddings=self.engine_config.freeze_ple_embeddings,
             frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
         )
+        patched_ple = patch_qwen4_exp_ple_output_dtype(module)
+        if patched_ple:
+            logger.info(f"Installed Qwen4Exp PLE output dtype hook on {patched_ple} layer(s).")
         log_gpu_memory_usage("After parallelize model", logger=logger)
 
         if not self.engine_config.forward_only:
