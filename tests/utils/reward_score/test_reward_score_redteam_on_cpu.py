@@ -222,7 +222,7 @@ def test_math_dapo_unit_omission_requires_numeric_values(solution_str, ground_tr
     [
         pytest.param(r"\boxed{42}$", id="unbalanced-math-wrapper-not-accepted"),
         pytest.param(r"$\boxed{42}$ km", id="boxed-math-with-trailing-unit"),
-        pytest.param(r"$\\boxed{42}$ followed by explanation", id="boxed-math-with-trailing-prose"),
+        pytest.param(r"$\boxed{42}$ followed by explanation", id="boxed-math-with-trailing-prose"),
     ],
 )
 def test_math_dapo_boxed_math_rejects_uncommitted_suffixes(solution_str):
