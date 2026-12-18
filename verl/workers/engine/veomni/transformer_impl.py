@@ -469,7 +469,14 @@ class VeOmniEngine(FSDPEngine):
         veomni_mixed_precision_config = MixedPrecisionConfig(enable=self.engine_config.mixed_precision)
 
         # Load base model with specified configuration and dtype
+        # VeOmni reloads the config from disk. Preserve the actor's explicit
+        # projection precision when the Qwen4 MoE checkpoint omits it.
+        hf_config = self.model_config.hf_config
+        config_kwargs = {}
+        if hf_config.model_type == "qwen4_moe" and getattr(hf_config, "head_dtype", None) is not None:
+            config_kwargs["head_dtype"] = hf_config.head_dtype
         module = build_foundation_model(
+            config_kwargs=config_kwargs,
             config_path=self._get_model_config_path(),
             weights_path=self.model_config.local_path,
             torch_dtype="float32" if veomni_mixed_precision_config.enable else "bfloat16",
@@ -1042,6 +1049,15 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         ``postprocess_batch_func`` restores batch order like any other
         per-token output.
         """
+        # Fused log-probability kernels do not materialize logits.
+        logits = getattr(output, "logits", None)
+        if (
+            logits is not None
+            and self.module.config.model_type == "qwen4_moe"
+            and getattr(self.model_config.hf_config, "head_dtype", None) == "float32"
+            and logits.dtype != torch.float32
+        ):
+            raise RuntimeError("Qwen4 MoE requested an FP32 head but VeOmni returned lower-precision logits.")
         model_output = super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
         rr = self._router_replay

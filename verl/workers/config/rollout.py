@@ -401,6 +401,8 @@ class RolloutConfig(BaseConfig):
     moe_load_balance_metrics_interval: int = 0
 
     enable_sleep_mode: bool = True
+    # Opt in only when every weight sync restores the complete base model.
+    allow_full_weight_sleep: bool = False
 
     mtp: MtpConfig = field(default_factory=MtpConfig)
 

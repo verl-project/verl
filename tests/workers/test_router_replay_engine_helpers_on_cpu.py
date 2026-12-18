@@ -39,6 +39,7 @@ multi-rank SP slice/all-gather, end-to-end forward through the patched
 """
 
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -287,6 +288,18 @@ class TestPrepareModelOutputs:
             "prepare_model_outputs",
             lambda self, output, output_args, micro_batch, logits_processor_func: {"log_probs": None},
         )
+
+    @pytest.mark.parametrize("dtype", [None, torch.float32, torch.bfloat16])
+    def test_qwen4_fp32_guard_only_checks_materialized_logits(self, dtype):
+        engine = _make_engine(controller=None)
+        engine.module = SimpleNamespace(config=SimpleNamespace(model_type="qwen4_moe"))
+        engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(head_dtype="float32"))
+        output = SimpleNamespace(logits=None if dtype is None else torch.ones(1, dtype=dtype))
+        if dtype == torch.bfloat16:
+            with pytest.raises(RuntimeError, match="FP32 head"):
+                engine.prepare_model_outputs(output, {}, None, None)
+        else:
+            assert engine.prepare_model_outputs(output, {}, None, None) == {"log_probs": None}
 
     def test_record_output_is_unpadded_and_wrapped_per_sample(self, controller):
         """The recorded indices arrive as ``[nnz + pad, L, topk]``; the pad

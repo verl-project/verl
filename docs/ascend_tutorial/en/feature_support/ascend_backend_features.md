@@ -407,3 +407,20 @@ actor_rollout_ref.rollout.checkpoint_engine.backend=nccl
 actor_rollout_ref.rollout.checkpoint_engine.backend=mooncake
 +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.mooncake.device=npu
 ```
+
+## Qwen4 MoE with VeOmni and vLLM on A3
+
+For a Qwen4 MoE checkpoint, set `+actor_rollout_ref.model.override_config.head_dtype=float32`
+and `actor_rollout_ref.model.use_fused_kernels=False` to materialize FP32
+logits in a VeOmni version with native `qwen4_moe` support. Fused log-probability
+kernels can return log probabilities directly without materializing logits. R3 also needs `actor_rollout_ref.rollout.enable_rollout_routing_replay=True`.
+A completed rollout with tokens must supply expert IDs for replay.
+
+An untagged vLLM build reporting `0.1.dev` must expose both the routed-expert
+option and the auxiliary-output connector. For hybrid EP4 on Ascend, a
+parameter-aware worker can use level 2 sleep when the naive checkpoint
+backend reloads the complete dummy-initialized base model on every update.
+For this path, set `+actor_rollout_ref.rollout.allow_full_weight_sleep=True`
+only after verifying full synchronization on every wake-up. The default
+keeps level 1 for older Ascend builds, including FSDP-Turbo runs with the
+same EP size. Adapter-only, speculative and sparse updates retain level 1.

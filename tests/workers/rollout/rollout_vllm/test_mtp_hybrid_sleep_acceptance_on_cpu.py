@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -124,3 +125,62 @@ def test_kv_cache_release_keeps_adapter_weights_with_resync_base(monkeypatch):
     asyncio.run(server.release_kv_cache())
 
     assert sleep_calls == [(1, False)]
+
+
+@pytest.mark.parametrize(
+    "release,router,aux,expected",
+    [
+        ("0.21.0", True, True, False),
+        ("0.22.0", False, False, True),
+        ("0.1.dev0", False, True, False),
+        ("0.1.dev0", True, False, False),
+        ("0.1.dev0", True, True, True),
+    ],
+)
+def test_r3_source_build_capabilities(monkeypatch, release, router, aux, expected):
+    engine_args = SimpleNamespace(__dataclass_fields__={"aux_output_config": None} if aux else {})
+    if router:
+        engine_args.enable_return_routed_experts = False
+    monkeypatch.setattr(vllm_async_server, "AsyncEngineArgs", engine_args)
+    monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", vllm_async_server.version.parse(release))
+    assert vllm_async_server._supports_rollout_routing_replay() is expected
+
+
+@pytest.mark.parametrize(
+    "mode,ep,adapter,parameter_aware,spec_key,expected",
+    [
+        ("HYBRID", 4, False, True, None, 2),
+        ("HYBRID", 4, False, True, "speculative_config", 1),
+        ("HYBRID", 4, False, True, "speculative-config", 1),
+        ("HYBRID", 4, False, False, None, 1),
+        ("HYBRID", 4, True, True, None, 1),
+        ("HYBRID", 2, False, True, None, 1),
+        ("COLOCATED", 4, False, True, None, 1),
+    ],
+)
+def test_qwen4_hybrid_npu_sleep(monkeypatch, mode, ep, adapter, parameter_aware, spec_key, expected):
+    worker = SimpleNamespace(_discardable_parameters=lambda model: set()) if parameter_aware else SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.worker", SimpleNamespace(NPUWorker=worker))
+    monkeypatch.setattr(vllm_async_server, "is_torch_npu_available", lambda check_device=False: True)
+    monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", vllm_async_server.version.parse("0.1.dev0"))
+    server = object.__new__(vllm_async_server.vLLMHttpServer)
+    server.config = SimpleNamespace(
+        checkpoint_engine=SimpleNamespace(backend="naive"), load_format="dummy", expert_parallel_size=ep
+    )
+    if spec_key:
+        server.config.engine_kwargs = {"vllm": {spec_key: {"model": "draft"}}}
+    server.rollout_mode = getattr(vllm_async_server.RolloutMode, mode)
+    server.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="qwen4_moe"), lora_rank=8 if adapter else 0, lora={}
+    )
+    # A Turbo run with the same model and EP size must retain level 1
+    # unless its launcher explicitly guarantees a full base-model refresh.
+    assert server._resolve_sleep_level() == 1
+    server.config.allow_full_weight_sleep = True
+    assert server._resolve_sleep_level() == expected
+    if spec_key:
+        server.config.engine_kwargs["vllm"][spec_key] = {}
+        assert server._resolve_sleep_level() == 1
+    elif expected == 2:
+        server.config.checkpoint_engine.backend = "vllm_sparse_nccl"
+        assert server._resolve_sleep_level() == 1
