@@ -557,6 +557,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             rr_mode = self.config.actor.megatron.router_replay.mode
         elif actor_strategy == "veomni":
             rr_mode = self.config.actor.veomni.router_replay.mode
+        elif actor_strategy == "veomni_omni":
+            rr_mode = self.config.actor.veomni_omni.router_replay.mode
         else:
             rr_mode = "disabled"
         self.enable_routing_replay = rr_mode != "disabled"
