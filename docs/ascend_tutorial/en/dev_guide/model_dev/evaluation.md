@@ -47,7 +47,7 @@ python -m verl.model_merger merge \
     --target_dir /path/to/Qwen3-30B
 ```
 
-For Megatron sharded checkpoints, refer to the [checkpoint to HF chapter](../../../../advance/checkpoint.rst#convert-fsdp-and-megatron-checkpoints-to-huggingface-format-model). The migration script referenced in that document exists in the current source code. Only the old directory layout requires migration. Run the merge tool in a matching verl/Transformers environment. Import errors such as a missing `AutoModelForVision2Seq` indicate a dependency version mismatch.
+For Megatron sharded checkpoints, refer to the [checkpoint to HF chapter](../../../advance/checkpoint.rst#convert-fsdp-and-megatron-checkpoints-to-huggingface-format-model). The migration script referenced in that document exists in the current source code. Only the old directory layout requires migration. Run the merge tool in a matching verl/Transformers environment. Import errors such as a missing `AutoModelForVision2Seq` indicate a dependency version mismatch.
 
 ## 4. vLLM evaluation
 
