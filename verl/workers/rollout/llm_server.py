@@ -83,6 +83,7 @@ class LLMServerClient:
         self,
         config: DictConfig,
         load_balancer_handle: ray.actor.ActorHandle = None,
+        rollout_config: Any = None,
         **kwargs,
     ):
         """Initialize the LLMServerClient.
@@ -92,8 +93,12 @@ class LLMServerClient:
             load_balancer_handle (ray.actor.ActorHandle): the LLMServerManager
                 actor handle (hosts the load balancer). Optional; subclasses
                 that manage server routing externally can pass None.
+            rollout_config (Any, optional): RolloutConfig or DictConfig for the
+                target server pool (e.g. a teacher model's ``inference`` config).
+                Defaults to ``config.actor_rollout_ref.rollout`` when omitted.
         """
         self.config = config
+        self._rollout_config = rollout_config
         self._load_balancer = load_balancer_handle
         # Balancer field declarations, queried lazily once.
         self._lb_require_acquire_fields: list[str] | None = None
@@ -119,11 +124,17 @@ class LLMServerClient:
         fields = {name: pool[name] for name in self._lb_require_release_fields if name in pool}
         self._load_balancer.release_server.remote(server_id=server_id, **fields)
 
+    def _get_rollout_config(self) -> Any:
+        rollout_config = getattr(self, "_rollout_config", None)
+        if rollout_config is not None:
+            return rollout_config
+        return getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
+
     def _vllm_request_id(self, request_id: str) -> str:
         # request_id passed to vLLM. Default: a fresh uuid per turn so each turn
         # is an independent vLLM request. Under full_determinism the caller's
         # request_id is passed straight through so vLLM sees a stable id across runs.
-        if getattr(self.config.actor_rollout_ref.rollout, "full_determinism", False):
+        if getattr(self._get_rollout_config(), "full_determinism", False):
             return request_id
         return uuid4().hex
 
@@ -171,14 +182,13 @@ class LLMServerClient:
             # processor produced no pixel_values_videos, e.g. a non-Qwen-VL family) and never the raw
             # frames -- dropping video beats sending SGLang tensors it cannot parse. vLLM keeps the
             # frames and never enters this branch. Neither server signature accepts **kwargs, so pop.
+            rollout_name = getattr(self._get_rollout_config(), "name", None)
             mm_processor_output = kwargs.pop("mm_processor_output", None)
-            if self.config.actor_rollout_ref.rollout.name == "sglang":
+            if rollout_name == "sglang":
                 video_data = mm_processor_output
             # priority is only supported by vLLM rollout server.
             priority = kwargs.pop("priority", 0)
-            priority_kwargs = (
-                {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
-            )
+            priority_kwargs = {"priority": priority} if priority != 0 and rollout_name == "vllm" else {}
             output: TokenOutput = await server.generate.remote(
                 request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
                 prompt_ids=prompt_ids,
@@ -248,7 +258,7 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         Tests and lightweight callers may pass a config stub without the rollout section; in that
         case the resume loop keeps its previous behaviour of deferring to the server default.
         """
-        rollout_config = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
+        rollout_config = self._get_rollout_config()
         response_length = getattr(rollout_config, "response_length", None)
         if isinstance(response_length, int) and response_length > 0:
             return response_length
