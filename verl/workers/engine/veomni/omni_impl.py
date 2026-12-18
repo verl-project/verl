@@ -336,8 +336,8 @@ class VeOmniOmniEngine(BaseEngine):
 
         if device == "cpu":
             for rt in self.model.module_runtimes.values():
+                uses_policy = self._uses_fsdp2_cpu_offload_policy(rt)
                 if model and not rt.reads_offline_cache:
-                    uses_policy = self._uses_fsdp2_cpu_offload_policy(rt)
                     if isinstance(rt.model, FSDPModule):
                         if uses_policy:
                             from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
@@ -352,15 +352,16 @@ class VeOmniOmniEngine(BaseEngine):
                             offload_veomni_model_to_cpu(rt.model, empty_cache=False)
                     elif not uses_policy:
                         rt.model.cpu()
-                if optimizer and rt.optimizer is not None:
+                if optimizer and rt.optimizer is not None and not uses_policy:
                     offload_veomni_optimizer(rt.optimizer)
             get_torch_device().empty_cache()
         else:
             device_id = get_device_id()
             for rt in self.model.module_runtimes.values():
-                if model and not rt.reads_offline_cache and not self._uses_fsdp2_cpu_offload_policy(rt):
+                uses_policy = self._uses_fsdp2_cpu_offload_policy(rt)
+                if model and not rt.reads_offline_cache and not uses_policy:
                     load_veomni_model_to_gpu(rt.model)
-                if optimizer and rt.optimizer is not None:
+                if optimizer and rt.optimizer is not None and not uses_policy:
                     load_veomni_optimizer(rt.optimizer, device_id)
 
     def optimizer_zero_grad(self) -> None:
