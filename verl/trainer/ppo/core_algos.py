@@ -2240,12 +2240,15 @@ def compute_policy_loss_triage(
     return pg_loss, pg_metrics
 
 
-def compute_entropy_loss(logits, response_mask, loss_agg_mode: str = "token-mean"):
+def compute_entropy_loss(
+    logits, response_mask, loss_agg_mode: str = "token-mean", loss_scale_factor: Optional[int] = None
+):
     """Compute categorical entropy loss (For backward compatibility)
 
     Args:
         logits (torch.Tensor): shape is (bs, response_length, vocab_size)
         response_mask (torch.Tensor): shape is (bs, response_length)
+        loss_scale_factor: Positive fixed horizon required for "seq-mean-token-sum-norm".
 
     Returns:
         entropy: a scalar torch.Tensor
@@ -2253,7 +2256,12 @@ def compute_entropy_loss(logits, response_mask, loss_agg_mode: str = "token-mean
     """
     # compute entropy
     token_entropy = verl_F.entropy_from_logits(logits)  # (bs, response_len)
-    entropy_loss = agg_loss(loss_mat=token_entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+    entropy_loss = agg_loss(
+        loss_mat=token_entropy,
+        loss_mask=response_mask,
+        loss_agg_mode=loss_agg_mode,
+        loss_scale_factor=loss_scale_factor,
+    )
     return entropy_loss
 
 

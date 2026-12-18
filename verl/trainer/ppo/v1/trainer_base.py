@@ -1700,11 +1700,14 @@ class PPOTrainer(ABC):
 
         # 3. calculate actor entroy metrics
         actor_config = self.config.actor_rollout_ref.actor
+        loss_scale_factor = actor_config.loss_scale_factor
+        if actor_config.loss_agg_mode == "seq-mean-token-sum-norm" and loss_scale_factor is None:
+            loss_scale_factor = self.config.actor_rollout_ref.rollout.response_length
         entropy_agg = agg_loss(
             loss_mat=data.batch["entropy"],
             loss_mask=data.batch["response_mask"],
             loss_agg_mode=actor_config.loss_agg_mode,
-            loss_scale_factor=actor_config.loss_scale_factor,
+            loss_scale_factor=loss_scale_factor,
         )
         old_log_prob_metrics = {
             "actor/entropy": entropy_agg.detach().item(),

@@ -20,7 +20,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.trainer.ppo.core_algos import agg_loss, compute_policy_loss_geo_mean
+from verl.trainer.ppo.core_algos import agg_loss, compute_entropy_loss, compute_policy_loss_geo_mean
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.utils import reduce_global_batch_counts
 from verl.workers.utils.losses import get_loss_scale_factor
@@ -104,3 +104,20 @@ def test_drgrpo_uses_trainer_horizon_and_explicit_override():
     assert get_loss_scale_factor(config, data) == 256
     config.loss_scale_factor = 19
     assert get_loss_scale_factor(config, data) == 19
+
+
+def test_entropy_helper_accepts_fixed_horizon_and_preserves_token_mean():
+    logits = torch.zeros((2, 3, 4), dtype=torch.float64, requires_grad=True)
+    mask = torch.tensor([[1, 1, 1], [1, 0, 0]], dtype=torch.bool)
+    loss = compute_entropy_loss(logits, mask, "seq-mean-token-sum-norm", loss_scale_factor=16)
+    expected = 4 * torch.log(torch.tensor(4.0, dtype=torch.float64)) / (2 * 16)
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(compute_entropy_loss(logits, mask), torch.log(logits.new_tensor(4)))
+    loss.backward()
+    assert torch.isfinite(logits.grad).all()
+
+
+@pytest.mark.parametrize("horizon", [None, 0, -1])
+def test_entropy_helper_rejects_invalid_fixed_horizon(horizon):
+    with pytest.raises(ValueError, match="positive loss_scale_factor"):
+        compute_entropy_loss(torch.zeros((1, 3, 4)), torch.ones((1, 3)), "seq-mean-token-sum-norm", horizon)

@@ -33,6 +33,8 @@ from verl.trainer.ppo.rollout_corr_helper import (
     compute_rollout_rejection_mask,
     compute_rs_metrics,
 )
+from verl.utils.logger.metric import Metric
+from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig
 from verl.workers.utils.losses import ppo_loss
@@ -432,6 +434,61 @@ def _distributed_worker(rank, path):
             assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(factor)
             raw = ratios if level == "token" else ratios.prod(-1, keepdim=True).expand_as(ratios)
             torch.testing.assert_close(weights.batch["rollout_is_weights"], raw * mask / factor)
+
+        # Exercise the worker's actual accumulation/gather/reduction path with skipped diagnostics.
+        for empty_rank in (False, True):
+            config = ActorConfig(
+                strategy="fsdp",
+                rollout_n=1,
+                ppo_micro_batch_size_per_gpu=1,
+                policy_loss=PolicyLossConfig(
+                    loss_mode="bypass_mode",
+                    rollout_correction=dict(
+                        loss_type="reinforce",
+                        rollout_is="token",
+                        rollout_is_threshold=2.0,
+                        rollout_is_batch_normalize=True,
+                    ),
+                ),
+            )
+            accumulated, losses = {}, []
+            for micro in range(2):
+                valid = rank % 2 == 1 or (micro == 1 and not empty_rank)
+                data = TensorDict(
+                    {
+                        "prompts": torch.ones((1, 1), dtype=torch.long),
+                        "responses": torch.ones((1, 2), dtype=torch.long),
+                        "attention_mask": torch.ones((1, 3), dtype=torch.bool),
+                        "response_mask": torch.full((1, 2), valid, dtype=torch.bool),
+                        "old_log_probs": torch.full((1, 2), -2.0, dtype=torch.float64),
+                        "advantages": torch.ones((1, 2), dtype=torch.float64),
+                    },
+                    batch_size=1,
+                )
+                tu.assign_non_tensor(
+                    data, dp_size=2, batch_num_tokens=4 if empty_rank else 6, global_batch_size=2 if empty_rank else 3
+                )
+                logp = torch.full((3,), -2.0, dtype=torch.float64, requires_grad=True)
+                loss, metrics = ppo_loss(config, {"log_probs": logp}, data, dp_group=group)
+                loss.backward()
+                torch.testing.assert_close(
+                    logp.grad, torch.tensor([-2 / (4 if empty_rank else 6) * valid] * 2 + [0.0], dtype=logp.dtype)
+                )
+                losses.append(loss.detach())
+                append_to_dict(accumulated, metrics)
+                if valid:
+                    # This key is entirely absent on a fully empty rank, as can happen for optional metrics.
+                    append_to_dict(accumulated, {"valid_loss": Metric("sum", value=loss)})
+            gathered = verl_F.allgather_dict_into_dict(accumulated, group=group)
+            ppl_metrics = gathered["rollout_corr/training_ppl"]
+            assert [len(metric.values) for metric in ppl_metrics] == ([2] if empty_rank else [1, 2])
+            reduced = {key: Metric.aggregate_dp(value, dp_size=2) for key, value in gathered.items()}
+            assert reduced["rollout_corr/training_ppl"] == pytest.approx(torch.exp(torch.tensor(2.0)).item())
+            assert reduced["actor/pg_loss"] == pytest.approx(2.0)
+            assert reduced["valid_loss"] == pytest.approx(2.0)
+            total = torch.stack(losses).sum()
+            torch.distributed.all_reduce(total, group=group)
+            assert total.item() / 2 == pytest.approx(reduced["actor/pg_loss"])
 
         # Each pair models PP=2, DP=1: earlier stages only wait for backward.
         payload = torch.zeros(1)
