@@ -8,6 +8,11 @@ actor_rollout_ref:
     optim:
       _target_: verl.workers.config.VeOmniOptimizerConfig
       optimizer: adamw
+      logra:
+        _target_: verl.workers.config.LoGRAConfig
+        rank: 128
+        update_rule: rowadam
+        target_modules: null
       lr: 1.0e-06
       lr_min: 0.0
       lr_start: 0.0
@@ -564,6 +569,11 @@ critic:
   optim:
     _target_: verl.workers.config.VeOmniOptimizerConfig
     optimizer: adamw
+    logra:
+      _target_: verl.workers.config.LoGRAConfig
+      rank: 128
+      update_rule: rowadam
+      target_modules: null
     lr: 1.0e-05
     lr_min: 0.0
     lr_start: 0.0
