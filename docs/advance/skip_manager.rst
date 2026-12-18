@@ -1,7 +1,7 @@
 SkipManager: Cache and Replay Rollouts
 =====================================
 
-Last updated: 12/03/2026.
+Last updated: 12/12/2026.
 
 ``skip.rollout_tq`` caches sampled training trajectories from TransferQueue and replays
 them in place of regular training-batch generation. It is integrated into all V1 trainer modes: ``sync``,
@@ -106,9 +106,13 @@ Replay behavior
 ---------------
 
 Replay loads one inner batch per ``sample`` call, groups trajectories by their
-original prompt UID (``tq_schema.uid_of(key)``), and maps those groups onto the
-fresh prompt UIDs. If fewer groups or responses are cached than requested, they
-are reused cyclically; excess groups are omitted. ``global_steps`` is updated to
+original prompt UID, and maps cached groups 1-to-1 onto the fresh prompt UIDs
+without cyclic duplication. Every cached trajectory in each replayed group—including
+multi-trajectory sessions with ``index > 0``—is replayed with its original
+``(session_id, index)`` suffix preserved and its ``uid`` field updated to the new
+prompt UID. Excess cached groups beyond the requested batch size are omitted; in the
+synchronous ``submit`` path, any trailing prompts not covered by the cache are
+submitted for live rollout. ``global_steps`` is updated to
 the current trainer step, and cached ``min_global_steps`` / ``max_global_steps``
 tags are shifted by the offset between the current trainer step and the loaded
 cache step. Trajectory fields are written to TransferQueue and the exact
