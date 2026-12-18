@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Prepare Kimi-K3's vLLM-Ascend package in each Ray pod before training."""
+"""Prepare vLLM-Ascend and check Kimi-K3 training kernels in the Ray pods."""
 
 import ctypes
 import hashlib
@@ -60,6 +60,21 @@ def split_patches(patch):
         return [mail.read_bytes() for mail in sorted(Path(directory).iterdir())]
 
 
+def check_kda_backend():
+    """Check the backend FSDPTurbo actually selects, including its optional imports."""
+    import triton_ascend_kernels
+    from fsdp_turbo.ops.npu.chunk_kda import _CHUNK_KDA_BACKEND
+
+    host = socket.gethostname()
+    source = Path(triton_ascend_kernels.__file__).resolve()
+    expected = Path(os.environ["KIMI_BACKEND_ROOT"]) / ".runtime-site" / "triton_ascend_kernels"
+    print(f"{host}: KDA backend={_CHUNK_KDA_BACKEND}, triton_ascend_kernels={source}", flush=True)
+    if source.parent != expected.resolve():
+        raise RuntimeError(f"{host}: expected Triton kernels in {expected}, got {source}")
+    if _CHUNK_KDA_BACKEND not in {"ascendc", "triton"}:
+        raise RuntimeError(f"{host}: Kimi-K3 needs accelerated KDA, got {_CHUNK_KDA_BACKEND}")
+
+
 def prepare_node(root, patches, *, worker):
     """Patch the local image's Python package and check its own AttnRes library."""
     spec = importlib.util.find_spec("vllm_ascend")
@@ -93,6 +108,7 @@ def prepare_node(root, patches, *, worker):
         for symbol in ("aclnnAttnResFwd", "aclnnAttnResFwdGetWorkspaceSize"):
             getattr(ops, symbol)
         print(f"{host}: AArch64 AttnResFwd symbols resolved", flush=True)
+        check_kda_backend()
 
     digest = hashlib.sha256()
     for path in sorted(package.rglob("*.py")):
@@ -118,8 +134,24 @@ def main():
         root = Path(sys.argv[1])
         patches = split_patches(patch)
         expected = prepare_node(root, patches, worker=False)
+        backend = Path(os.environ["KIMI_BACKEND_ROOT"])
+        paths = [str(backend / ".runtime-site"), str(backend / "FSDPTurbo")]
+        if os.environ.get("PYTHONPATH"):
+            paths.append(os.environ["PYTHONPATH"])
+        env_vars = {
+            key: os.environ[key]
+            for key in ("LD_LIBRARY_PATH", "KIMI_BACKEND_ROOT", "TORCH_EXTENSIONS_DIR", "TRITON_CACHE_DIR")
+            if key in os.environ
+        }
+        env_vars["PYTHONPATH"] = os.pathsep.join(paths)
+        # KDA queries the NPU model at import time. Use one short-lived process
+        # per worker so its NPU context is released before the trainer starts.
         prepare = ray.remote(
-            num_cpus=1, max_retries=0, runtime_env={"env_vars": {"LD_LIBRARY_PATH": os.environ["LD_LIBRARY_PATH"]}}
+            num_cpus=1,
+            resources={"NPU": 1},
+            max_calls=1,
+            max_retries=0,
+            runtime_env={"env_vars": env_vars},
         )(prepare_node)
         tasks = [
             prepare.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)).remote(

@@ -150,6 +150,19 @@ jobs:
           # unpatched vllm_ascend. Search the pod-local patched package first.
           sed -i 's|:${vllm_path}:${vllm_ascend_path}:|:${vllm_ascend_path}:${vllm_path}:|' "$KIMI_TRAINER"
 
+      - name: Stage Kimi-K3 Triton kernels
+        run: |
+          set -euo pipefail
+          # The A3 recipe pins these Python kernels separately from the Triton
+          # compiler. Keep the image's torch, torch_npu and triton-ascend versions.
+          commit=3365d7053f6743fa4399e0ea3819c5342812b559
+          repo="$RUNNER_TEMP/triton-ascend-kernels"
+          runtime_site="$KIMI_CI_ROOT/kimi_backend/.runtime-site"
+          git init -q "$repo"
+          git -C "$repo" fetch --depth=1 https://gitcode.com/Ascend/triton-ascend-kernels.git "$commit"
+          mkdir -p "$runtime_site"
+          git -C "$repo" archive "${commit}:src" triton_ascend_kernels | tar -xf - -C "$runtime_site"
+
       - name: Prepare CountBenchQA dataset
         env:
           HF_DATASETS_CACHE: /tmp/kimi_ci_cache/datasets
@@ -210,6 +223,7 @@ jobs:
       - name: Run Kimi-K3 multinode RayJob
         run: |
           for file in launch.sh prepare_kimi_k3_nodes.py vllm-ascend.patch \
+              kimi_backend/.runtime-site/triton_ascend_kernels/attention/fla/kda/chunk.py \
               verl/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh \
               verl/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py \
               FSDPTurbo/fsdp_turbo/__init__.py; do
