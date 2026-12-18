@@ -278,11 +278,6 @@ sampling. Token IS divides by the valid-token weight mean; sequence IS divides
 by the mean of one weight per valid sequence, excluding empty rows. Distributed
 calls reduce weight sums and counts within the supplied DP group.
 
-The actor also supplies the engine's logical DP size. When it is 1, normalization
-stays local even if the group is `None` or `WORLD`, so a final pipeline stage does
-not require earlier stages to join a default-group collective. Direct helper
-calls that omit the logical size retain the supplied/default-group behavior.
-
 In bypass mode these weights depend on the current training policy, and the
 helper runs during each micro-step. Its DP reduction covers that step's
 micro-batches across the group, rather than all micro-steps in the complete

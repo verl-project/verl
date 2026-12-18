@@ -646,10 +646,6 @@ passed to the normalization helper, with sums and counts reduced over its
 supplied DP group. Sequence means count only sequences with at least one valid
 token; the mask is the original valid mask before rejection sampling.
 
-An explicitly supplied logical DP size of 1 uses local statistics without a
-collective, including when the process group is `None` or `WORLD`. Omitting the
-logical size retains the supplied/default-group reduction semantics.
-
 For a complete optimizer-update mini-batch $W$ split into micro-steps $M_j$, a
 mini-batch formulation would use the same detached factor $c_W$ for every step.
 The current bypass implementation instead uses $c_{M_j}$ from the current
