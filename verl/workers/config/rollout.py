@@ -333,6 +333,12 @@ class RolloutConfig(BaseConfig):
     # Ray max_concurrency of the rollout server actor.
     ray_actor_max_concurrency: int = 1024
 
+    # Seconds to wait for rollout server initialization (engine startup) before killing the
+    # server actors and failing loudly. Engines can hang instead of raising during startup
+    # (e.g. engine core death during KV-cache validation); this bounds the wait. null waits
+    # indefinitely (preserves the previous behavior).
+    server_init_timeout: Optional[float] = None
+
     # note that the logprob computation should belong to the actor
     log_prob_micro_batch_size: Optional[int] = None
     log_prob_micro_batch_size_per_gpu: Optional[int] = None

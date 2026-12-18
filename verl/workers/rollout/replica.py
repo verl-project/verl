@@ -91,6 +91,33 @@ class RolloutMode(Enum):
     STANDALONE = "standalone"
 
 
+async def launch_servers_with_timeout(replica: "RolloutReplica") -> None:
+    """Launch ``replica``'s servers, bounded by ``rollout.server_init_timeout`` when set.
+
+    Engine startup can hang instead of raising: on some platforms the engine core
+    process dies during initialization (e.g. KV-cache validation) without surfacing
+    the error, and the driver waits forever (verl-project/verl#8794). When the
+    timeout fires, kill the replica's server actors to release their resources and
+    fail with a pointer to the underlying startup error.
+    """
+    timeout = getattr(getattr(replica, "config", None), "server_init_timeout", None)
+    if timeout is None:
+        await replica.launch_servers()
+        return
+    try:
+        await asyncio.wait_for(replica.launch_servers(), timeout=timeout)
+    except asyncio.TimeoutError:
+        for server in getattr(replica, "servers", []):
+            ray.kill(server, no_restart=True)
+        raise RuntimeError(
+            f"Rollout server of replica {replica.replica_rank} did not finish initializing within "
+            f"rollout.server_init_timeout={timeout}s. The engine likely died during startup "
+            "without surfacing the error: check the rollout server actor logs (actor names like "
+            "`rollout_standalone_0_server_0`) for the underlying exception, and raise the timeout "
+            "if startup legitimately takes longer."
+        ) from None
+
+
 class RolloutReplica(ABC):
     """Rollout replica is an individual server instance, which may be deployed on single or multiple nodes.
     It is equivalent to launch server in each node with command line:
@@ -164,7 +191,7 @@ class RolloutReplica(ABC):
         """
         self.rollout_mode = RolloutMode.HYBRID
         self.workers = worker_handles
-        await self.launch_servers()
+        await launch_servers_with_timeout(self)
 
     async def init_hybrid_colocated(
         self,
@@ -188,7 +215,7 @@ class RolloutReplica(ABC):
         if bundle_offset is None:
             bundle_offset = self.replica_rank * self.world_size
         self.bundle_indices = [bundle_offset + idx for idx in range(self.world_size)]
-        await self.launch_servers()
+        await launch_servers_with_timeout(self)
 
     # TODO(sgm): this should be the default solution, but need to make the RolloutMode more clear.
     async def init_colocated(self, resource_pool: RayResourcePool):
@@ -218,7 +245,7 @@ class RolloutReplica(ABC):
             device_name=get_device_name(),
         )
         self.workers = worker_group.workers
-        await self.launch_servers()
+        await launch_servers_with_timeout(self)
 
     async def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
         """Create the resource pool and the worker group of a standalone replica.
@@ -328,7 +355,7 @@ class RolloutReplica(ABC):
                 stays under their ResourcePoolManager.
         """
         await self.prepare_standalone(resource_pool)
-        await self.launch_servers()
+        await launch_servers_with_timeout(self)
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
         """Get rollout worker actor class for colocated and standalone mode."""
