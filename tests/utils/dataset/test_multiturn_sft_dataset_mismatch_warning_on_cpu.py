@@ -79,6 +79,11 @@ def test_ignore_input_ids_mismatch_warns_once(tmp_path, monkeypatch):
 
     warnings = []
     monkeypatch.setattr(multiturn_sft_dataset.logger, "warning", warnings.append)
+    monkeypatch.setattr(
+        multiturn_sft_dataset,
+        "_warn_input_ids_mismatch",
+        multiturn_sft_dataset.once(multiturn_sft_dataset._warn_input_ids_mismatch.__wrapped__),
+    )
 
     dataset[0]
     dataset[0]
