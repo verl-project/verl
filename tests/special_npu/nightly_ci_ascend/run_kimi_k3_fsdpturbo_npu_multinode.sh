@@ -125,11 +125,13 @@ if [[ -n "${KIMI_VLLM_ASCEND_PATCH:-}" ]]; then
     export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 fi
 
-# Transformers copies local model code non-atomically. Let Ray's worker shell
-# expand $$ so concurrent workers never import a partially copied module.
-WORKER_PYTHON="env -u HCCL_OP_EXPANSION_MODE HF_MODULES_CACHE=$HF_MODULES_CACHE/worker-\$\$ $PYTHON_BIN"
+# Transformers copies modules non-atomically and MindSpeed can delete the entire
+# Torch extension cache on import. Expand $$ in each Ray worker's shell and keep
+# its extensions outside the driver and preflight cache.
+WORKER_PYTHON="env -u HCCL_OP_EXPANSION_MODE"
+WORKER_PYTHON+=" HF_MODULES_CACHE=$HF_MODULES_CACHE/worker-\$\$"
+WORKER_PYTHON+=" TORCH_EXTENSIONS_DIR=$XDG_CACHE_HOME/worker-\$\$/torch_extensions $PYTHON_BIN"
 EXTRA_ENV=("++ray_kwargs.ray_init.runtime_env.env_vars.LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
-    "++ray_kwargs.ray_init.runtime_env.env_vars.TORCH_EXTENSIONS_DIR=$TORCH_EXTENSIONS_DIR"
     "++ray_kwargs.ray_init.runtime_env.py_executable='$WORKER_PYTHON'")
 [[ -z "${IBV_DRIVERS:-}" ]] || EXTRA_ENV+=("++ray_kwargs.ray_init.runtime_env.env_vars.IBV_DRIVERS=$IBV_DRIVERS")
 printf 'Source trainer: %s\nCheckpoint save/resume: disabled\n' "$TRAINER"
