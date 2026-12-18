@@ -20,7 +20,12 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.trainer.ppo.core_algos import agg_loss, compute_entropy_loss, compute_policy_loss_geo_mean
+from verl.trainer.ppo.core_algos import (
+    agg_loss,
+    compute_entropy_loss,
+    compute_policy_loss,
+    compute_policy_loss_geo_mean,
+)
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.utils import reduce_global_batch_counts
 from verl.workers.utils.losses import get_loss_scale_factor
@@ -121,3 +126,44 @@ def test_entropy_helper_accepts_fixed_horizon_and_preserves_token_mean():
 def test_entropy_helper_rejects_invalid_fixed_horizon(horizon):
     with pytest.raises(ValueError, match="positive loss_scale_factor"):
         compute_entropy_loss(torch.zeros((1, 3, 4)), torch.ones((1, 3)), "seq-mean-token-sum-norm", horizon)
+
+
+@pytest.mark.parametrize("width", [3, 8])
+@pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-sum-norm"])
+def test_legacy_policy_loss_fixed_horizon_and_positional_compatibility(width, mode):
+    logp = torch.zeros((3, width), dtype=torch.float64)
+    logp[:2, :2] = torch.tensor([[1.1, 0.9], [1.05, 1.0]], dtype=logp.dtype).log()
+    logp.requires_grad_()
+    mask = torch.zeros_like(logp, dtype=torch.bool)
+    mask[0, :2] = True
+    mask[1, 0] = True
+    advantages = torch.full_like(logp, 99.0)
+    advantages[0, :2] = torch.tensor([1.0, 2.0], dtype=logp.dtype)
+    advantages[1, 0] = -3.0
+
+    # Existing positional callers need no new argument outside Dr.GRPO.
+    kwargs = {"loss_scale_factor": 16} if mode == "seq-mean-token-sum-norm" else {}
+    result = compute_policy_loss(torch.zeros_like(logp), logp, advantages, mask, 0.2, None, None, 3.0, mode, **kwargs)
+    assert len(result) == 4
+    loss = result[0]
+    denominator = 2 * 16 if mode == "seq-mean-token-sum-norm" else 3
+    expected_gradient = -advantages * logp.detach().exp() * mask / denominator
+    torch.testing.assert_close(loss, expected_gradient.sum(), rtol=1e-12, atol=1e-12)
+    loss.backward()
+    torch.testing.assert_close(logp.grad, expected_gradient, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("horizon", [None, 0, -1])
+def test_legacy_policy_loss_rejects_missing_or_invalid_horizon(horizon):
+    logp = torch.zeros((1, 3))
+    kwargs = {} if horizon is None else {"loss_scale_factor": horizon}
+    with pytest.raises(ValueError, match="positive loss_scale_factor"):
+        compute_policy_loss(
+            logp,
+            logp,
+            torch.ones_like(logp),
+            torch.ones_like(logp),
+            cliprange=0.2,
+            loss_agg_mode="seq-mean-token-sum-norm",
+            **kwargs,
+        )
