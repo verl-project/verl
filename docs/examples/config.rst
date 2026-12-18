@@ -585,6 +585,7 @@ Algorithm
    algorithm:
      gamma: 1.0
      lam: 1.0
+     lam_critic: null
      adv_estimator: gae
      adv_extra_fields: []
      use_kl_in_reward: False
@@ -602,7 +603,8 @@ Algorithm
        rollout_rs_threshold: null  # RS upper threshold
 
 - ``gamma``: discount factor
-- ``lam``: Trade-off between bias and variance in the GAE estimator
+- ``lam``: GAE lambda for actor advantages.
+- ``lam_critic``: GAE lambda for critic returns. Defaults to ``lam`` when omitted or null.
 - ``adv_estimator``: Support ``gae``, ``grpo``, ``reinforce_plus_plus``, ``reinforce_plus_plus_baseline``, ``rloo``, ``rloo_vectorized``, ``grpo_vectorized``
 - ``adv_extra_fields``: Additional top-level TransferQueue fields fetched for V1 advantage
   estimation. Defaults to ``[]``. Tensor fields are passed through ``batch`` and metadata
