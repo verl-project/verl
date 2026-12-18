@@ -94,6 +94,9 @@ _UNIT_SUFFIX_RE = re.compile(
     r"(?i)\s*(?:°|\^\{?\\circ\}?|\\text\s*\{\s*(?:cm|km|mm|m|inches?|feet|ft|dollars?|hours?|minutes?|mph|kg|grams?|gm|pounds?|lbs?|miles?|meters?|cents?)\s*\}|cm|km|mm|m|inches?|feet|ft|dollars?|hours?|minutes?|mph|kg|grams?|gm|pounds?|lbs?|miles?|meters?|cents?)$"
 )
 _NUMBER_ONLY_RE = re.compile(r"^[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)$")
+_TRAILING_PUNCTUATION = " \t\r\n.,;:!?"
+_ANSWER_LABEL_ONLY_RE = re.compile(r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|(?<!\*)Answer\s*:)\s*[.,;:!?]*")
+_COMPLETE_LATEX_WRAPPERS = ("boxed", "textbf", "overline", "text")
 
 
 def _answers_match(prediction: str, ground_truth: str) -> bool:
@@ -118,16 +121,42 @@ def _answers_match(prediction: str, ground_truth: str) -> bool:
     return False
 
 
-def _unwrap_complete_box(final_answer: str) -> str:
-    """Unwrap a boxed expression only when it is the complete answer."""
-    stripped = final_answer.strip()
-    boxed = last_boxed_only_string(stripped)
-    if boxed is None or not stripped.startswith(r"\boxed{"):
-        return final_answer
-    trailing = stripped[len(boxed) :]
-    if trailing.strip(" \t\r\n.,;:!?"):
-        return final_answer
-    return remove_boxed(boxed)
+def _unwrap_complete_latex_command(answer: str, command: str) -> str:
+    """Unwrap a presentation command only when it spans the complete answer."""
+    stripped = answer.strip()
+    prefix = f"\\{command}{{"
+    if not stripped.startswith(prefix):
+        return answer
+    depth = 0
+    for index in range(len(prefix) - 1, len(stripped)):
+        char = stripped[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                trailing = stripped[index + 1 :]
+                if trailing.strip(_TRAILING_PUNCTUATION):
+                    return answer
+                return stripped[len(prefix) : index]
+    return answer
+
+
+def _unwrap_complete_math(answer: str) -> str:
+    """Unwrap one balanced top-level dollar block, preserving any suffix."""
+    stripped = answer.strip()
+    core = stripped.rstrip(_TRAILING_PUNCTUATION)
+    if len(core) >= 2 and core.startswith("$") and core.endswith("$") and core.count("$") == 2:
+        return core[1:-1].strip()
+    return answer
+
+
+def _unwrap_complete_wrappers(answer: str) -> str:
+    for command in _COMPLETE_LATEX_WRAPPERS:
+        unwrapped = _unwrap_complete_latex_command(answer, command)
+        if unwrapped != answer:
+            return unwrapped
+    return answer
 
 
 def normalize_final_answer(final_answer: str) -> str:
@@ -149,20 +178,6 @@ def normalize_final_answer(final_answer: str) -> str:
     for expr in REMOVED_EXPRESSIONS:
         final_answer = final_answer.replace(expr, "")
 
-    # Extract and normalize LaTeX math with bounded linear scans. The previous
-    # unanchored lazy regex could repeatedly backtrack on long answer strings.
-    dollar_start = final_answer.find("$")
-    if dollar_start >= 0:
-        dollar_end = final_answer.find("$", dollar_start + 1)
-        if dollar_end >= 0:
-            # Remove only the delimiters. Preserve prefixes/suffixes so that
-            # "$42$ km" cannot be normalized into "$42$" and accepted as 42.
-            final_answer = (
-                final_answer[:dollar_start]
-                + final_answer[dollar_start + 1 : dollar_end]
-                + final_answer[dollar_end + 1 :]
-            )
-
     # Normalize shorthand TeX:
     #  \fracab -> \frac{a}{b}
     #  \frac{abc}{bef} -> \frac{abc}{bef}
@@ -171,8 +186,15 @@ def normalize_final_answer(final_answer: str) -> str:
     #  \sqrtab -> sqrt{a}b
     final_answer = re.sub(r"(frac)([^{])(.)", "frac{\\2}{\\3}", final_answer)
     final_answer = re.sub(r"(sqrt)([^{])", "sqrt{\\2}", final_answer)
-    final_answer = final_answer.replace("$", "")
-    final_answer = _unwrap_complete_box(final_answer)
+    # Unwrap complete presentation-only wrappers with bounded linear scans.
+    # Malformed or partial delimiters stay in the string so they cannot splice
+    # separate numeric fragments (for example, `$4$$2$` or `4$2$`) into 42.
+    while True:
+        previous = final_answer
+        final_answer = _unwrap_complete_math(final_answer)
+        final_answer = _unwrap_complete_wrappers(final_answer)
+        if final_answer == previous:
+            break
 
     # Normalize numbers
     if final_answer.replace(",", "").isdigit():
@@ -181,11 +203,14 @@ def normalize_final_answer(final_answer: str) -> str:
     return final_answer.strip()
 
 
+_DEFAULT_ANSWER_PATTERN = r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|(?<!\*)Answer\s*:)\s*([^\n]+)"
+
+
 def is_correct_minerva(
     solution_str: str,
     gt: str,
     gt_need_extract: bool = False,
-    answer_pattern: str = r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|(?<!\*)Answer\s*:)\s*([^\n]+)",
+    answer_pattern: str = _DEFAULT_ANSWER_PATTERN,
 ) -> tuple[bool, str]:
     """Check if the solution is correct according to Minerva criteria.
 
@@ -242,7 +267,7 @@ def _boxed_answer(pred: str) -> Optional[str]:
     # A boxed answer is committed only when it closes the completion. Permit
     # whitespace and terminal punctuation, but not a later confirmation,
     # correction, or competing numeric statement.
-    if trailing.strip(" \t\r\n.,;:!?"):
+    if trailing.strip(_TRAILING_PUNCTUATION) and not _ANSWER_LABEL_ONLY_RE.fullmatch(trailing.strip()):
         return None
     return remove_boxed(boxed)
 
@@ -291,13 +316,13 @@ def verify(
         correct, pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
         return correct == 1, pred
 
-    # A present but rejected Answer label is a committed failure, not permission
-    # to rescue the completion with an unrelated boxed value. The boxed fallback
-    # is reserved for genuinely unlabeled completions.
-    has_answer_label = re.search(r"(?i)(?:\*\*Answer|(?<!\*)Answer\s*:)", solution_str) is not None
+    # A present but rejected Answer claim is a committed failure, not permission
+    # to rescue the completion with an unrelated boxed value. A bare label with
+    # no captured answer keeps the legacy boxed-fallback behaviour.
+    has_answer_claim = re.search(_DEFAULT_ANSWER_PATTERN, solution_str) is not None
     correct, pred = is_correct_minerva(solution_str, answer)
 
-    if pred != "[INVALID]" or has_answer_label:
+    if pred != "[INVALID]" or has_answer_claim:
         return correct, pred
 
     box_correct, box_pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)

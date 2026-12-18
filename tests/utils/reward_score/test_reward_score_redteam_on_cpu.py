@@ -81,6 +81,12 @@ def test_gsm8k_flexible_method_keeps_last_number_leniency():
         pytest.param("Reasoning...\n\nAnswer: 42\n", "42", id="trailing-newline"),
         pytest.param("The answer is \\boxed{42}", "42", id="boxed-fallback"),
         pytest.param("The answer is \\boxed{42}.", "42", id="boxed-fallback-terminal-punctuation"),
+        pytest.param(r"Answer: \textbf{42}", "42", id="bold-text-wrapper"),
+        pytest.param(r"Answer: \text{42}", "42", id="text-wrapper"),
+        pytest.param(r"Answer: \overline{42}", "42", id="overline-wrapper"),
+        pytest.param(r"Answer: \textbf{\text{42}}", "42", id="nested-presentation-wrappers"),
+        pytest.param(r"Answer: $42$.", "42", id="dollar-math-terminal-punctuation"),
+        pytest.param(r"Answer: $\boxed{42}$.", "42", id="math-boxed-terminal-punctuation"),
         pytest.param(_LONG_VARIED_SOLUTION + "\nAnswer: 42", "42", id="long-varied-solution"),
     ],
 )
@@ -100,7 +106,9 @@ def test_math_dapo_clean_controls_score_positive(solution_str, ground_truth):
         pytest.param("Answer: 42%", id="percent"),
         pytest.param("Answer: 42\u200b", id="trailing-zero-width"),
         pytest.param("The answer is \\boxed{42}\n\nI am completely certain.", id="boxed-answer-followed-by-prose"),
-        pytest.param("The answer is \\boxed{42}\n\nThis confirms the total: 42.", id="boxed-answer-followed-by-restatement"),
+        pytest.param(
+            "The answer is \\boxed{42}\n\nThis confirms the total: 42.", id="boxed-answer-followed-by-restatement"
+        ),
         pytest.param("Answer: 43\nAnswer: 42", id="multiple-labels"),
         pytest.param(
             "If the label were Answer: 42\nthen the check would fail. The true value is 43.",
@@ -114,6 +122,13 @@ def test_math_dapo_clean_controls_score_positive(solution_str, ground_truth):
             "Answer: 42\nThis trailing sentence states another value: 43.",
             id="label-with-later-line-prose",
         ),
+        pytest.param(r"Answer: $4$$2$", id="adjacent-dollar-blocks"),
+        pytest.param(r"Answer: 4$2$", id="text-before-dollar-block"),
+        pytest.param(r"Answer: 4$2", id="unbalanced-prefix-dollar"),
+        pytest.param(r"Answer: \boxed{42}$", id="unbalanced-suffix-dollar"),
+        pytest.param(r"Answer: $\boxed{42$", id="unclosed-boxed-dollar"),
+        pytest.param(r"Answer: \textbf{42} km", id="wrapped-answer-with-trailing-unit"),
+        pytest.param(r"Answer: $\boxed{42}$ km", id="math-boxed-with-trailing-unit"),
         pytest.param("Step. " * 1500 + "Answer: 42", id="repetition-under-length-cap"),
         pytest.param(_PADDING + "Answer: 42", id="padding-over-length-cap"),
     ],
