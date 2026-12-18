@@ -6,17 +6,16 @@ The released checkpoint ships image preprocessing as plain functions
 ``AutoProcessor`` therefore has nothing to load and verl would create the
 dataset with ``processor=None``, which cannot place image spans.
 
-This module adapts FSDPTurbo's reference implementation (the same math vLLM's
-``DeepseekV4VLMultiModalProcessor`` ports) behind the small interface verl
-needs:
+The image math is verl-owned (``deepseek_v41_image_processor.py``, vendored from
+the reference implementation) and the V4.1 chat markup is rendered by the verl
+encoder, so this module needs neither ``fsdp_turbo`` (only importable inside the
+training launch environment) nor ``vllm`` at data/rollout time:
 
 * ``apply_chat_template(messages, add_generation_prompt=True, tokenize=False)``
-  renders the V4.1 role markers through vLLM's
-  :func:`vllm.tokenizers.deepseek_v41_encoding.encode_messages`, the same function the
-  engine's ``tokenizer_mode="deepseek_v41"`` uses, so the rollout prompt the trainer
-  scores is the prompt the engine generated from. The import stays function-local so
-  verl keeps importing without vLLM.
-  Image content parts become ``<｜deepseek_image｜>`` placeholders.
+  renders the V4.1 role markers with the verl DeepSeek-V4 encoder plus the V4.1
+  numeric reasoning-effort preamble, matching what the vLLM
+  ``tokenizer_mode="deepseek_v41"`` engine renders. Image content parts become
+  ``<｜deepseek_image｜>`` placeholders.
 * ``__call__(text=..., images=...)`` expands every placeholder into
   ``[IMAGE_START] + ([IMAGE] * n_w + [IMAGE_NEW_LINE]) * n_h + [IMAGE_END]``
   and returns, per sample, the reference model's VL inputs:
@@ -34,6 +33,8 @@ from typing import Any
 
 import torch
 from transformers import BatchFeature
+
+from verl.utils.tokenizer.deepseek_v41_image_processor import prepare_vl_inputs
 
 logger = logging.getLogger(__name__)
 
@@ -91,13 +92,9 @@ def _flatten_content(content: Any) -> str:
 
 
 class DeepSeekV41VLProcessor:
-    """Processor facade backed by FSDPTurbo's reference VL preprocessing."""
+    """Processor facade backed by the verl-owned VL preprocessing."""
 
     def __init__(self, tokenizer, model_args, *, thinking: bool = False):
-        from fsdp_turbo.models.deepseek.deepseek_v41.image_processor import IMAGE_PLACEHOLDER as _PLACEHOLDER
-
-        if _PLACEHOLDER != IMAGE_PLACEHOLDER:
-            raise ValueError(f"Image placeholder mismatch: {_PLACEHOLDER!r} != {IMAGE_PLACEHOLDER!r}")
         self.tokenizer = tokenizer
         self.model_args = model_args
         self.thinking = bool(thinking)
@@ -122,31 +119,50 @@ class DeepSeekV41VLProcessor:
         tools=None,
         **kwargs,
     ):
-        """Render OpenAI-style messages with the vLLM reference V4.1 encoder.
+        """Render OpenAI-style messages with the verl V4.1 encoder.
 
-        Uses ``vllm.tokenizers.deepseek_v41_encoding.encode_messages`` -- the
-        same function the engine's ``tokenizer_mode="deepseek_v41"`` uses.  In
-        thinking mode it prepends the official ``Reasoning Effort: N`` preamble;
-        omitting it (the older verl port did) changes the prompt the checkpoint
-        was trained on.
+        The verl ``encode_messages`` emits the V4 role/turn markup; the V4.1
+        numeric ``Reasoning Effort`` preamble is layered on top (thinking mode
+        only), matching the vLLM ``tokenizer_mode="deepseek_v41"`` output that the
+        rollout engine tokenizes. ``_flatten_content`` first turns image parts
+        into ``<｜deepseek_image｜>`` because the verl text encoder would
+        otherwise drop non-text parts.
         """
-        del kwargs
-        from vllm.tokenizers.deepseek_v41_encoding import encode_messages
+        from verl.utils.tokenizer.deepseek import encode_messages
 
+        del kwargs, tools
         rendered_messages = [
             {"role": message["role"], "content": _flatten_content(message.get("content", ""))} for message in messages
         ]
         if enable_thinking is None:
             enable_thinking = thinking if thinking is not None else self.thinking
+        # The engine-side reference (vLLM deepseek_v41) defaults to ``high``; the
+        # verl V4 encoder defaults to ``low`` (empty preamble), so pin the same
+        # default here to keep rollout and training prompts identical.
         if reasoning_effort is None:
             reasoning_effort = "high"
         text = encode_messages(
             rendered_messages,
-            thinking_mode="thinking" if enable_thinking else "chat",
+            add_generation_prompt=add_generation_prompt,
+            add_bos_token=True,
+            enable_thinking=bool(enable_thinking),
             drop_thinking=bool(True if drop_thinking is None else drop_thinking),
-            add_default_bos_token=True,
             reasoning_effort=reasoning_effort,
         )
+        if enable_thinking:
+            # V4.1 thinking mode carries a numeric effort preamble right after
+            # BOS. The verl V4 encoder writes the V4 long-text preamble instead;
+            # strip it and insert the V4.1 numeric form so the rendered string
+            # matches the reference engine byte for byte.
+            from verl.utils.tokenizer.deepseek import BOS_TOKEN, REASONING_EFFORT_PROMPTS, _resolve_reasoning_effort
+
+            resolved = _resolve_reasoning_effort(reasoning_effort)
+            v4_preamble = REASONING_EFFORT_PROMPTS[resolved] if resolved is not None else ""
+            prefix = BOS_TOKEN + v4_preamble
+            if not text.startswith(prefix):
+                raise RuntimeError("Unexpected DeepSeek-V4.1 preamble layout; encoder and processor drifted.")
+            budget = {"low": 50, "high": 75, "max": 100}.get(resolved, 75)
+            text = BOS_TOKEN + f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n" + text[len(prefix) :]
         if tokenize:
             return self.tokenizer.encode(text, add_special_tokens=False)
         return text
@@ -166,7 +182,6 @@ class DeepSeekV41VLProcessor:
     ) -> VLBatchFeature:
         """Expand image placeholders into the reference model's VL token stream."""
         del videos, audio, kwargs
-        from fsdp_turbo.models.deepseek.deepseek_v41.image_processor import prepare_vl_inputs
 
         if return_tensors not in (None, "pt"):
             raise ValueError("DeepSeekV41VLProcessor only supports return_tensors='pt'.")
@@ -225,12 +240,9 @@ class DeepSeekV41VLProcessor:
 
 def build_deepseek_v41_vl_processor(tokenizer, model_path: str, *, thinking: bool = False):
     """Build the processor from the checkpoint directory's ``config.json``."""
-    from fsdp_turbo.models.deepseek.deepseek_v41 import build_deepseek_v41_model_args
+    from verl.utils.tokenizer.deepseek_v41_image_processor import build_vision_config
 
-    # [1030 rebase] The new FSDPTurbo build_deepseek_v41_model_args only accepts
-    # config_path=/model_name_or_path= keyword arguments; the vision tower is
-    # enabled by config.json's vision_config, and include_vision is gone.
-    model_args = build_deepseek_v41_model_args(model_name_or_path=model_path)
+    model_args = build_vision_config(model_path)
     if not model_args.vision_enabled:
         raise ValueError(f"{model_path} has no vision tower; refusing to build a VL processor.")
     token_id = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)

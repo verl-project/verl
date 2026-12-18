@@ -18,6 +18,10 @@ These helpers turn one verl packed micro-batch into the single packed token
 stream the FSDP-Turbo TND runtime expects (and back). They are plain tensor
 transforms on purpose: no fsdp_turbo import and no accelerator access, so they
 can be unit-tested on CPU and the engine module stays about wiring.
+
+The generic per-document pad/trim transforms now live in
+``verl.utils.tensor.nested_padding`` so other packed runtimes can reuse them;
+this module only keeps the DeepSeek-V4.1-specific layout surgery.
 """
 
 from __future__ import annotations
@@ -28,60 +32,7 @@ from dataclasses import replace
 
 import torch
 
-from verl.utils.tensor import tensordict_utils as tu
-
 logger = logging.getLogger(__name__)
-
-
-def pad_nested_to_multiple(micro_batch, multiple: int) -> None:
-    """Pad every nested per-token tensor to a multiple of ``multiple``.
-
-    The packed-TND runtime cuts the packed stream at compression-unit
-    boundaries, so every document length must be divisible by the model's
-    compression-ratio LCM. Padding is appended per document; only nested
-    tensors that share ``input_ids``' offsets are touched (response-side
-    tensors such as ``old_log_probs`` keep their own layout).
-    """
-    input_ids = micro_batch.get("input_ids")
-    if not isinstance(input_ids, torch.Tensor) or not input_ids.is_nested or multiple <= 1:
-        return
-
-    offsets = input_ids.offsets()
-    lengths = offsets.diff()
-    new_lengths = (lengths + multiple - 1) // multiple * multiple
-    if torch.equal(new_lengths, lengths):
-        return
-
-    new_offsets = torch.cat([offsets.new_zeros(1), torch.cumsum(new_lengths, dim=0)])
-    pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
-    fill_values = {"input_ids": pad_token_id, "token_types": -1}
-    for key in list(micro_batch.keys()):
-        tensor = micro_batch.get(key)
-        if not isinstance(tensor, torch.Tensor) or not tensor.is_nested:
-            continue
-        if not torch.equal(tensor.offsets(), offsets):
-            continue
-        values = tensor.values()
-        chunks = []
-        for start, length, target in zip(offsets[:-1].tolist(), lengths.tolist(), new_lengths.tolist(), strict=True):
-            chunks.append(values[start : start + length])
-            if target > length:
-                fill = fill_values.get(key, 0)
-                chunks.append(values.new_full((target - length, *values.shape[1:]), fill))
-        micro_batch[key] = torch.nested.nested_tensor_from_jagged(torch.cat(chunks), new_offsets)
-
-
-def trim_nested_to_offsets(tensor: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
-    """Drop the per-document padding appended before the packed-TND split."""
-    padded_offsets = tensor.offsets()
-    if torch.equal(padded_offsets, offsets):
-        return tensor
-
-    lengths = offsets.diff().tolist()
-    starts = padded_offsets[:-1].tolist()
-    values = tensor.values()
-    chunks = [values[start : start + length] for start, length in zip(starts, lengths, strict=True)]
-    return torch.nested.nested_tensor_from_jagged(torch.cat(chunks), offsets)
 
 
 def normalize_dsv41_images(images):
@@ -93,7 +44,7 @@ def normalize_dsv41_images(images):
     so rebuild the dataclass here (and restore the bf16 patch dtype) instead of
     failing at the first training forward.
     """
-    from fsdp_turbo.models.deepseek.deepseek_v41.image_processor import ImageInput
+    from verl.utils.tokenizer.deepseek_v41_image_processor import ImageInput
 
     normalized = []
     for sample in images:

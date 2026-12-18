@@ -490,6 +490,8 @@ def test_builtin_family_surface():
         "glm4v",
         "deepseekvl2",
         "deepseekv4",
+        "deepseekv41",
+        "deepseekv41vl",
     )
     assert list_continuous_token_builder_families() == CONTINUOUS_TOKEN_BUILDER_FAMILIES
 
@@ -2060,6 +2062,50 @@ class TestWiringVLFactory:
         )
         assert isinstance(builder, QwenVLContinuousTokenBuilder)
         assert builder.supports_multimodal() is True
+
+    def test_deepseek_v41_with_processor_upgrades_to_vl(self):
+        """deepseek_v41 (unified text checkpoint) + processor -> DeepSeek V4.1 VL builder."""
+        from verl.utils.tokenizer.deepseek import DeepSeekV41VLContinuousTokenBuilder
+        from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
+
+        class MockTokenizer:
+            name_or_path = "deepseek-ai/DeepSeek-V4.1-Flash"
+
+            def encode(self, text, add_special_tokens=False):
+                del add_special_tokens
+                return [1, 2, 3]
+
+            def convert_tokens_to_ids(self, token):
+                del token
+                return 0
+
+        class MockProcessor:
+            image_processor = type("IP", (), {"merge_size": 2})()
+
+        builder = create_continuous_token_builder(
+            MockTokenizer(),
+            hf_model_type="deepseek_v41",
+            processor=MockProcessor(),
+        )
+        assert isinstance(builder, DeepSeekV41VLContinuousTokenBuilder)
+        assert builder.supports_multimodal() is True
+
+    def test_deepseek_v4_with_processor_raises(self):
+        """deepseek_v4 stays a text-only family: a multimodal processor is rejected."""
+        from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
+
+        class MockTokenizer:
+            name_or_path = "deepseek-ai/DeepSeek-V4"
+
+        class MockProcessor:
+            image_processor = type("IP", (), {"merge_size": 2})()
+
+        with pytest.raises(ValueError, match="multimodal processor was provided"):
+            create_continuous_token_builder(
+                MockTokenizer(),
+                hf_model_type="deepseek_v4",
+                processor=MockProcessor(),
+            )
 
     def test_text_specific_family_with_processor_raises(self):
         """A recognized text-only family paired with a multimodal processor is a misconfiguration."""

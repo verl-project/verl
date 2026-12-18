@@ -306,7 +306,8 @@ ACTOR=(
     "+${ACTOR_TURBO}.model.engram_storage_backend=host_offload"
     "+${ACTOR_TURBO}.model.use_fused_clipped_swiglu=True"
     # Chunked lm head: the [tokens, 129280] logits stay in vocab chunks and the
-    # per-chunk cast bounds the fp32 transient.
+    # per-chunk cast bounds the fp32 transient. model.logprob_chunk_size (default 512)
+    # sets the token slab per projection slice.
     "++${ACTOR_TURBO}.model.head_cast=per_chunk"
     "++${ACTOR_TURBO}.model.head_vocab_chunk=16384"
     "+${ACTOR_TURBO}.ops=${OPS_MAP}"
@@ -373,10 +374,6 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1
     # Rollout log-probs run through the same chunked head as the trainer.
     "++actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=12288"
-    # VL single-turn agent loop (prompts render through the DeepSeek-V4.x
-    # continuous tokenizer; no image column in this dataset).
-    "++actor_rollout_ref.rollout.agent.default_agent_loop=deepseek_v41_vl_single_turn"
-
     actor_rollout_ref.rollout.gpu_memory_utilization=0.6
     actor_rollout_ref.rollout.max_model_len=${max_model_len}
     # One prompt+response-long chunk per prefill step, as in the 4-node recipe.

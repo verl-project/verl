@@ -447,9 +447,9 @@ class DeepSeekV41VLContinuousTokenBuilder(DeepSeekV4ContinuousTokenBuilder):
     must stay compact: this builder renders the V4.1 role markers through the
     VL processor's chat template (which emits ``<｜deepseek_image｜>`` for image
     content parts) and tokenizes the result without expanding the spans.  The
-    agent loop expands ``prompt_ids`` afterwards, from the same reference
-    preprocessing, so the trainer sees the exact token stream vLLM generated
-    from.
+    generic single-turn loop then calls :meth:`expand_prompt_tokens` so the
+    trainer sees the exact expanded token stream vLLM generated from -- no
+    model-specific agent loop is needed.
     """
 
     @classmethod
@@ -492,8 +492,64 @@ class DeepSeekV41VLContinuousTokenBuilder(DeepSeekV4ContinuousTokenBuilder):
                 f"{image_count} images were supplied."
             )
         if mm_inputs_out is not None:
-            # The agent loop expands the compact ids with the same reference
+            # The single-turn loop expands the compact ids with the same
             # preprocessing; hand it the rendered text so it does not have to
             # re-render (and risk drifting from the rollout prompt).
             mm_inputs_out["rendered_text"] = rendered
         return token_ids
+
+    def expand_prompt_tokens(
+        self,
+        rendered_text: str,
+        images: list[Any] | None,
+        compact_ids: list[int],
+    ) -> tuple[list[int], list[int], list[Any]]:
+        """Expand compact image placeholders into the trainer-side token stream.
+
+        Args:
+            rendered_text: the exact string ``build_initial_tokens`` rendered; the
+                expansion re-encodes it with the verl-owned VL preprocessing, the
+                same math the vLLM rollout engine applies.
+            images: PIL images matching the placeholders in document order.
+            compact_ids: the compact prompt token ids handed to the rollout
+                engine; used to cross-check that the expansion matches.
+
+        Returns:
+            ``(expanded_ids, token_types, image_inputs)`` where ``token_types``
+            marks text (-1), image delimiters and patch positions, and
+            ``image_inputs`` carries the per-image patch records for the trainer.
+        """
+        from verl.utils.tokenizer.deepseek_v41_image_processor import prepare_vl_inputs
+
+        image_list = list(images or [])
+        tokens, token_types, image_inputs = prepare_vl_inputs(
+            rendered_text, image_list, self.tokenizer, self.processor.model_args
+        )
+        image_inputs = list(image_inputs or [])
+
+        # Cross-check the compact ids against the expansion: the rollout engine
+        # performs the same replacement, so a mismatch means the builder and the
+        # reference processor rendered different prompts.
+        rebuilt: list[int] = []
+        image_iter = iter(image_inputs)
+        image_token_id = self.processor.image_token_id
+        for token_id in compact_ids:
+            if token_id == image_token_id:
+                try:
+                    image = next(image_iter)
+                except StopIteration as exc:
+                    raise ValueError("Compact prompt has more image placeholders than processed images.") from exc
+                rebuilt.extend([image_token_id] * int(image.types.numel()))
+            else:
+                rebuilt.append(token_id)
+        try:
+            next(image_iter)
+            raise ValueError("Processed more images than the compact prompt has placeholders.")
+        except StopIteration:
+            pass
+        if rebuilt != tokens:
+            raise ValueError(
+                "Compact prompt expansion does not match the reference VL processor output. "
+                "The rollout prompt and trainer token stream would diverge."
+            )
+        return tokens, token_types, image_inputs

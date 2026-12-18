@@ -1364,7 +1364,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     )
                     v = self._gather_and_unpad_packed(v, output_args["pad_size"])
                     model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
-        elif output_args.get("chunked_logprob", False):
+        elif getattr(output, "log_probs", None) is not None:
             # The model reduced the vocabulary itself (chunked log-prob head)
             # and returned per-token log-probs/entropy instead of dense logits,
             # so there is no [tokens, vocab] tensor to process here.

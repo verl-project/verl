@@ -42,17 +42,13 @@ import sys
 from dataclasses import asdict
 
 import torch
-import torch.distributed as dist
 
 from verl.utils.distributed.device import get_device_id
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.nested_padding import pad_nested_to_multiple, trim_nested_to_offsets
 
 from ..base import EngineRegistry
-from .dsv41_tnd_batch import (
-    pack_tnd_vision_inputs,
-    pad_nested_to_multiple,
-    trim_nested_to_offsets,
-)
+from .dsv41_tnd_batch import pack_tnd_vision_inputs
 from .fsdp_turbo_impl import FSDPTurboEngineWithLMHead
 
 logger = logging.getLogger(__name__)
@@ -302,6 +298,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             cp_gather_output=config.distributed.cp_plan.gather_output,
             head_cast=config.model.head_cast,
             head_vocab_chunk=config.model.head_vocab_chunk,
+            logprob_chunk_size=config.model.logprob_chunk_size,
         )
         return prepare_deepseek_v41_model_for_fsdp(
             model,
@@ -430,13 +427,9 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             model_inputs.pop(key, None)
         offsets = micro_batch["input_ids"].offsets()
         pack_tnd_vision_inputs(model_inputs, micro_batch, offsets)
-        images = model_inputs.get("images")
-        has_images = images is not None and any(len(sample or ()) for sample in images)
-        if has_images and dist.get_world_size(runtime.group) > 1:
-            raise NotImplementedError(
-                "Packed-TND context parallelism does not support image inputs yet; run the "
-                "vision arm with turbo_config.distributed.kv_allgather_parallel_size=1."
-            )
+        # Image spans are merged locally by TNDVisionTransformer.merge_image_embeddings_tnd:
+        # each rank writes only its intersection with the global span, and image-free ranks run a
+        # keep-alive vision call so FSDP reduce-scatter counts stay aligned across ranks.
         model_inputs["sfa_layout"] = "TND"
         model_inputs["actual_seq_len"] = offsets[1:].to(device=model_inputs["input_ids"].device, dtype=torch.int32)
         model_inputs = runtime.split_batch(model_inputs)
@@ -446,7 +439,6 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         # the shifted next-token targets on this rank's cut of the stream.
         logprob_targets = output_args["input_ids_rmpad_rolled"]
         model_inputs["logprob_targets"] = logprob_targets[plan.local_start : plan.local_end].unsqueeze(0)
-        model_inputs["logprob_chunk_size"] = self.engine_config.logprob_chunk_size
         model_inputs["logprob_need_entropy"] = tu.get_non_tensor_data(
             data=micro_batch, key="calculate_entropy", default=False
         )
@@ -467,7 +459,6 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
                 temperature = torch.tensor([float(temperature)], dtype=torch.float32)
             logprob_temperature = temperature.to(logprob_targets.device).reshape(1)
         model_inputs["logprob_temperature"] = logprob_temperature
-        output_args["chunked_logprob"] = True
         output_args["dsv41_original_offsets"] = original_offsets
         return model_inputs, output_args
 
