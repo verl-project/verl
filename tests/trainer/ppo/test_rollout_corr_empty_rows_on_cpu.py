@@ -18,6 +18,8 @@ every micro-batch has the same shape. Such rows must not change the logged metri
 metrics of batches without empty rows must stay what they were.
 """
 
+from datetime import timedelta
+
 import pytest
 import torch
 
@@ -340,3 +342,35 @@ def test_empty_rows_do_not_change_training_offpolicy_metrics(seed):
     _assert_metrics_match(
         compute_rollout_corr_metrics_from_logprobs(*padded), compute_rollout_corr_metrics_from_logprobs(*batch)
     )
+
+
+def _distributed_worker(rank, path):
+    torch.set_num_threads(1)
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{path}", rank=rank, world_size=4, timeout=timedelta(seconds=45)
+    )
+    try:
+        groups = [torch.distributed.new_group([0, 1]), torch.distributed.new_group([2, 3])]
+        group = groups[rank // 2]
+        ratios = torch.tensor([[1.0, 2.0]], dtype=torch.float64) * (rank // 2 + 1)
+        mask = torch.full_like(ratios, rank % 2)
+        for level in ("token", "sequence"):
+            weights, _, metrics = compute_rollout_correction_and_rejection_mask(
+                old_log_prob=ratios.log(),
+                rollout_log_prob=torch.zeros_like(ratios),
+                response_mask=mask,
+                rollout_is=level,
+                rollout_is_threshold=100.0,
+                rollout_is_batch_normalize=True,
+                dp_group=group,
+            )
+            factor = ratios.mean() if level == "token" else ratios.prod(-1).mean()
+            assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(factor.item())
+            raw = ratios if level == "token" else ratios.prod(-1, keepdim=True).expand_as(ratios)
+            torch.testing.assert_close(weights.batch["rollout_is_weights"], raw * mask / factor)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_real_gloo_is_normalization_is_scoped_to_dp_group_with_empty_rank(tmp_path):
+    torch.multiprocessing.spawn(_distributed_worker, args=(str(tmp_path / "gloo_init"),), nprocs=4, join=True)

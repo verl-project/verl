@@ -18,9 +18,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import agg_loss, compute_policy_loss_geo_mean
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.utils import reduce_global_batch_counts
+from verl.workers.utils.losses import get_loss_scale_factor
 
 MODES = ["token-mean", "token-sum", "seq-mean-token-mean", "seq-mean-token-sum", "seq-mean-token-sum-norm"]
 MASK = torch.arange(7)[None, :] < torch.tensor([7, 1, 4, 0, 2, 6])[:, None]
@@ -89,3 +92,14 @@ def test_window_drgrpo_requires_fixed_horizon():
 def test_window_sequence_mean_requires_global_sequence_count():
     with pytest.raises(ValueError, match="global_batch_size"):
         agg_loss(MASK.double(), MASK, "seq-mean-token-mean", batch_num_tokens=20)
+
+
+def test_drgrpo_uses_trainer_horizon_and_explicit_override():
+    config = SimpleNamespace(loss_agg_mode="seq-mean-token-sum-norm", loss_scale_factor=None)
+    data = TensorDict({}, batch_size=1)
+    with pytest.raises(ValueError, match="rollout_response_length"):
+        get_loss_scale_factor(config, data)
+    tu.assign_non_tensor(data, rollout_response_length=256)
+    assert get_loss_scale_factor(config, data) == 256
+    config.loss_scale_factor = 19
+    assert get_loss_scale_factor(config, data) == 19
