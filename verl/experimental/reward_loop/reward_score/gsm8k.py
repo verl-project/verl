@@ -54,10 +54,14 @@ def _extract_strict_solution(solution_str):
     markers = _ANSWER_MARKER_RE.findall(solution_str)
     if len(markers) != 1:
         return None
-    answers = _STRICT_ANSWER_RE.findall(solution_str)
-    if len(answers) != 1:
+    matches = list(_STRICT_ANSWER_RE.finditer(solution_str))
+    if len(matches) != 1:
         return None
-    return answers[0].replace(",", "").replace("$", "")
+    # The answer marker must close the completion. New-line prose can hedge
+    # or replace the committed value just as trailing same-line prose can.
+    if solution_str[matches[0].end() :].strip():
+        return None
+    return matches[0].group(1).replace(",", "").replace("$", "")
 
 
 def extract_solution(solution_str, method="strict"):
