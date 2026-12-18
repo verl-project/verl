@@ -354,7 +354,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     mini_batch_td,
                     global_token_num=NonTensorData(global_token_num),
                     update_lr_scheduler=batch_idx == total_num_iterations - 1,
-                    loss_selection_seed=tu.get_non_tensor_data(data, "loss_selection_seed", seed) + batch_idx,
                     disable_auto_offload=True,
                 )
                 # Name the mini-batch in the trace so each iteration of this otherwise identical
@@ -415,15 +414,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
             Timer(name="train_batch", logger=None) as timer,
         ):
             if self.prepare_batch_fn is not None:
-                prepare_kwargs = {}
-                if getattr(self.prepare_batch_fn, "needs_current_policy", False):
-                    prepare_kwargs["engine"] = self.engine
-                    prepare_kwargs["loss_function"] = self.loss_fn
                 batch_info = self.prepare_batch_fn(
-                    data,
-                    dp_group=self.engine.get_data_parallel_group(),
-                    dp_size=self.engine.get_data_parallel_size(),
-                    **prepare_kwargs,
+                    data, dp_group=self.engine.get_data_parallel_group(), dp_size=self.engine.get_data_parallel_size()
                 )
                 tu.assign_non_tensor(data, loss_batch_info=batch_info)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)

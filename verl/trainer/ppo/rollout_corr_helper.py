@@ -538,9 +538,7 @@ def compute_rollout_correction_weights(
     rollout_is_batch_normalize: bool = False,
     seq_valid_mask: Optional[torch.Tensor] = None,
     *,
-    rollout_is_norm_factor: float | None = None,
     dp_group=None,
-    compute_metrics: bool = True,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute importance sampling weights to correct for off-policy distribution shifts.
 
@@ -622,21 +620,17 @@ def compute_rollout_correction_weights(
         )
 
     # Compute IS weight metrics.
-    metrics: dict[str, float] = (
-        compute_is_metrics(
-            rollout_is_weights=rollout_is_weights,
-            raw_rollout_is_weights=raw_rollout_is_weights,
-            log_ratio_for_metrics=log_ratio_for_metrics,
-            response_mask=response_mask,
-            rollout_is=rollout_is,
-            rollout_is_threshold=rollout_is_threshold_upper,
-            rollout_is_threshold_lower=rollout_is_threshold_lower,
-            seq_valid_mask=seq_valid_mask,
-        )
-        if compute_metrics
-        else {}
+    metrics: dict[str, float] = compute_is_metrics(
+        rollout_is_weights=rollout_is_weights,
+        raw_rollout_is_weights=raw_rollout_is_weights,
+        log_ratio_for_metrics=log_ratio_for_metrics,
+        response_mask=response_mask,
+        rollout_is=rollout_is,
+        rollout_is_threshold=rollout_is_threshold_upper,
+        rollout_is_threshold_lower=rollout_is_threshold_lower,
+        seq_valid_mask=seq_valid_mask,
     )
-    if use_icepop and compute_metrics:
+    if use_icepop:
         assert rollout_is_threshold_lower is not None
         oob_mask = (raw_rollout_is_weights < rollout_is_threshold_lower) | (
             raw_rollout_is_weights > rollout_is_threshold_upper
@@ -651,20 +645,17 @@ def compute_rollout_correction_weights(
     if rollout_is_batch_normalize:
         # Compute mean based on aggregation level
         mask_float = response_mask.to(dtype=rollout_is_weights.dtype)
-        if rollout_is_norm_factor is not None:
-            weights_mean = torch.as_tensor(rollout_is_norm_factor, device=log_ratio.device, dtype=log_ratio.dtype)
+        if rollout_is == "token":
+            total = (rollout_is_weights * mask_float).sum()
+            count = mask_float.sum()
         else:
-            if rollout_is == "token":
-                total = (rollout_is_weights * mask_float).sum()
-                count = mask_float.sum()
-            else:
-                seq_weights = verl_F.masked_mean(rollout_is_weights, response_mask, axis=-1)
-                seq_mask = (response_mask.sum(dim=-1) > 0).to(rollout_is_weights.dtype)
-                total, count = (seq_weights * seq_mask).sum(), seq_mask.sum()
-            stats = torch.stack([total, count])
-            if torch.distributed.is_available() and torch.distributed.is_initialized():
-                torch.distributed.all_reduce(stats, group=dp_group)
-            weights_mean = stats[0] / stats[1].clamp_min(1e-8)
+            seq_weights = verl_F.masked_mean(rollout_is_weights, response_mask, axis=-1)
+            seq_mask = (response_mask.sum(dim=-1) > 0).to(rollout_is_weights.dtype)
+            total, count = (seq_weights * seq_mask).sum(), seq_mask.sum()
+        stats = torch.stack([total, count])
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(stats, group=dp_group)
+        weights_mean = stats[0] / stats[1].clamp_min(1e-8)
 
         # Normalize to mean=1.0 (avoid division by zero)
         if weights_mean > 1e-8:
@@ -828,7 +819,6 @@ def compute_rollout_correction_and_rejection_mask(
     rollout_rs: Optional[str] = None,
     rollout_rs_threshold: Optional[str | float] = None,
     *,
-    rollout_is_norm_factor: float | None = None,
     dp_group=None,
 ) -> tuple[Optional[DataProto], torch.Tensor, dict[str, float]]:
     """Unified interface for computing IS weights and rejection masks.
@@ -871,7 +861,7 @@ def compute_rollout_correction_and_rejection_mask(
                 - Rejection sampling rates
                 - Policy mismatch metrics (KL, PPL, etc.)
     """
-    # Empty local windows still participate in shared IS normalization collectives.
+    # Empty local micro-batches still join DP-group IS normalization collectives.
     if old_log_prob.shape != rollout_log_prob.shape:
         raise ValueError(
             f"old_log_prob shape {old_log_prob.shape} does not match rollout_log_prob shape {rollout_log_prob.shape}."
@@ -899,7 +889,6 @@ def compute_rollout_correction_and_rejection_mask(
             rollout_is_threshold=rollout_is_threshold,
             rollout_is_batch_normalize=rollout_is_batch_normalize,
             seq_valid_mask=seq_valid_mask,
-            rollout_is_norm_factor=rollout_is_norm_factor,
             dp_group=dp_group,
         )
         metrics.update(is_metrics)

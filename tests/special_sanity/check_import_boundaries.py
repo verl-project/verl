@@ -86,8 +86,6 @@ LAYER_HIERARCHY_WHITELIST: list[tuple[str, str]] = [
     ("verl/workers/engine_workers.py", "verl.trainer.ppo.score_centering"),
     # Worker loss wrapper delegates pure policy/value/KL math to core_algos
     ("verl/workers/utils/losses.py", "verl.trainer.ppo.core_algos"),
-    # Optimizer-window IS preparation reuses the existing numerical weight computation
-    ("verl/workers/utils/losses.py", "verl.trainer.ppo.rollout_corr_helper"),
 ]
 
 IMPORT_BOUNDARY_WHITELIST: list[tuple[str, str]] = (
