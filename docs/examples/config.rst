@@ -645,6 +645,11 @@ Trainer
      val_before_train: True
      test_freq: 2
      critic_warmup: 0
+     no_learning_signal_check:
+       enable: False
+       warmup_steps: 20
+       grad_eps: 1.0e-9
+       max_consecutive_dead_steps: 50
      default_hdfs_dir: null # hdfs checkpoint path
      default_local_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name} # local checkpoint path
      resume_mode: auto # or disable or resume_path if resume_from_path is set
@@ -667,6 +672,21 @@ Trainer
 - ``trainer.test_freq``: The validation frequency (by iteration).
 - ``trainer.critic_warmup``: The number of iteration to train the critic
   model before actual policy learning.
+- ``trainer.no_learning_signal_check``: Off by default. When ``enable`` is
+  True, the run fails with ``NoLearningSignalError`` once ``actor/grad_norm``
+  stays at or below ``grad_eps`` for ``max_consecutive_dead_steps``
+  consecutive steps after the first ``warmup_steps`` steps. This catches runs
+  that train nothing, e.g. when every response in each prompt group gets the
+  same reward, so every GRPO advantage is zero. Steps without an actor update
+  (critic warmup) are not counted. The streak is saved with each checkpoint, so
+  a resumed run continues it.
+  With ``actor_rollout_ref.actor.megatron.use_megatron_fsdp=True`` the check
+  needs a positive effective clip value: ``actor_rollout_ref.actor.optim.clip_grad``,
+  replaced by the deprecated ``optim.grad_clip`` when set, and by
+  ``optim.override_optimizer_config.clip_grad`` when set. Without clipping,
+  Megatron reports a grad norm of 0 instead of measuring it.
+  A run resumed with no steps left (step or epoch budget spent) still fails if
+  the saved streak had reached the limit.
 - ``trainer.resume_mode``: The mode of resuming training. Support
   ``disable``, ``auto`` and ``resume_path``. If set to ``auto`` as default, the
   program will automatically resume from the latest checkpoint in the
