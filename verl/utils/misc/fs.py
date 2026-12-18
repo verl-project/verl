@@ -351,11 +351,16 @@ def should_save_ckpt_esi(max_steps_duration: float, save_ckpt_duration: float = 
             and remaining <= save_ckpt_duration + max_steps_duration + redundant_time
         )
     elif exp_ts_aws:
-        from datetime import datetime, timedelta
+        try:
+            import time
 
-        expiration_time = datetime.fromtimestamp(int(exp_ts_aws))
-        time_difference = expiration_time - datetime.now()
-        threshold_minutes = (save_ckpt_duration + max_steps_duration + redundant_time) / 60
-        return time_difference < timedelta(minutes=threshold_minutes)
+            remaining = float(exp_ts_aws) - time.time()
+        except ValueError:
+            return False
+        return (
+            remaining > 0
+            and max_steps_duration > 0
+            and remaining <= save_ckpt_duration + max_steps_duration + redundant_time
+        )
     else:
         return False
