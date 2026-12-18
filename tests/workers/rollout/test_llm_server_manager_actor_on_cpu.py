@@ -866,6 +866,50 @@ def test_hybrid_replicas_receive_disjoint_worker_slices_in_rank_order(in_process
     assert [replica.workers for replica in replicas] == [workers[0:2], workers[2:4]]
 
 
+def test_vllm_replicas_receive_actor_strategy(in_process_manager):
+    """FSDP merged LoRA sleep level is chosen on the vLLM server, so both pools pass actor.strategy through."""
+
+    class _StrategyReplica(_ReplicaStub):
+        def __init__(self, replica_rank, config, model_config, gpus_per_node=8, actor_strategy=None):
+            super().__init__(
+                replica_rank=replica_rank,
+                config=config,
+                model_config=model_config,
+                gpus_per_node=gpus_per_node,
+                actor_strategy=actor_strategy,
+            )
+
+    manager = in_process_manager
+    manager.config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(actor=SimpleNamespace(strategy="fsdp")))
+    manager.rollout_replica_class = _StrategyReplica
+    workers = [SimpleNamespace(training_worker=rank) for rank in range(2)]
+
+    assert asyncio.run(manager.init_hybrid_pool(workers)) == 2
+    hybrid = manager._pools[manager.HYBRID_POOL].replicas
+    assert [replica.kwargs["actor_strategy"] for replica in hybrid] == ["fsdp", "fsdp"]
+
+    assert asyncio.run(manager.init_standalone_pool()) == 2
+    standalone = manager._pools[manager.STANDALONE_POOL].replicas
+    assert [replica.kwargs["actor_strategy"] for replica in standalone] == ["fsdp", "fsdp"]
+
+
+def test_replica_classes_without_actor_strategy_still_construct(in_process_manager):
+    """SGLang and TensorRT-LLM replicas do not take actor_strategy."""
+
+    class _PlainReplica(_ReplicaStub):
+        def __init__(self, replica_rank, config, model_config, gpus_per_node=8):
+            super().__init__(
+                replica_rank=replica_rank, config=config, model_config=model_config, gpus_per_node=gpus_per_node
+            )
+
+    manager = in_process_manager
+    manager.rollout_replica_class = _PlainReplica
+    workers = [SimpleNamespace(training_worker=rank) for rank in range(2)]
+
+    assert asyncio.run(manager.init_hybrid_pool(workers)) == 2
+    assert "actor_strategy" not in manager._pools[manager.HYBRID_POOL].replicas[0].kwargs
+
+
 @pytest.mark.parametrize("pool", ["hybrid", "standalone"])
 def test_cleanup_after_a_failed_launch_waits_for_the_sibling_launches(in_process_manager, monkeypatch, pool):
     """One launch fails while a sibling is still starting its engine. The cleanup
