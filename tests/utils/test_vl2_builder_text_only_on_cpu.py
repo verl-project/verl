@@ -14,6 +14,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from verl.utils.tokenizer.continuous_token import DeepSeekVL2ContinuousTokenBuilder
@@ -55,3 +56,13 @@ def test_deepseek_vl2_text_only_build_initial_tokens_uses_processor():
     ]
     assert images == []
     assert force_batchify is True
+
+
+def test_deepseek_vl2_rejects_tool_schemas():
+    processor = _RecordingVL2Processor()
+    builder = DeepSeekVL2ContinuousTokenBuilder(tokenizer=_TokenizerWithoutChatTemplate(), processor=processor)
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+
+    with pytest.raises(ValueError, match="does not support tool schemas"):
+        builder.build_initial_tokens([{"role": "user", "content": "hello"}], tools=tools)
+    assert processor.calls == []

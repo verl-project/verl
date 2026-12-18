@@ -1502,6 +1502,8 @@ class DeepSeekVL2ContinuousTokenBuilder(DeepSeekContinuousTokenBuilder):
     ) -> list[int]:
         # DeepSeek-VL2 renders through its own processor and has no video path here.
         del mm_inputs_out
+        if tools:
+            raise ValueError("DeepSeek-VL2 continuous token builder does not support tool schemas")
         if images is None:
             images = self._extract_images_from_messages(messages)
         # VL2 has no tokenizer chat template; text-only prompts must also go through the processor.
@@ -1521,6 +1523,8 @@ class DeepSeekVL2ContinuousTokenBuilder(DeepSeekContinuousTokenBuilder):
         VL2 tokenizer has no chat_template, so all rendering goes through
         the processor. Prefix stability is guaranteed by the processor.
         """
+        if tools:
+            raise ValueError("DeepSeek-VL2 continuous token builder does not support tool schemas")
         self._assert_append_only(previous_messages, updated_messages)
 
         # Always use full render + prefix diff (VL2 has no apply_chat_template)
