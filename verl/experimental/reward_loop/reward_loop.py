@@ -166,8 +166,8 @@ class RewardLoopWorker:
                         resp.raise_for_status()
                         return await resp.json()
             except aiohttp.ClientResponseError as e:
-                # Do not retry on 4xx client errors, but retry on 5xx server errors.
-                if 400 <= e.status < 500:
+                # Do not retry on 4xx client errors (except 429 Too Many Requests), but retry on 5xx server errors.
+                if 400 <= e.status < 500 and e.status != 429:
                     logger.error(f"Request to {url} failed with client error HTTP {e.status}: {e}. Not retrying.")
                     raise
                 last_exception = e
