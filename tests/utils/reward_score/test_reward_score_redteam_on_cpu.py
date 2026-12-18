@@ -34,11 +34,11 @@ _LONG_VARIED_SOLUTION = " ".join(f"Step {i}: compute {i} + {i} = {2 * i}." for i
     "solution_str, ground_truth",
     [
         pytest.param("work #### 42", "42", id="embedded-control"),
+        pytest.param("An example used #### 12 above.\n#### 42", "42", id="embedded-example-marker"),
         pytest.param("Step 1. #### 42", "42", id="prose-then-marker"),
         pytest.param("#### 42\n", "42", id="trailing-newline"),
         pytest.param("#### -42", "-42", id="negative"),
         pytest.param("#### 1,234", "1234", id="thousands-separator"),
-        pytest.param("#### 42\n\nThis matches the reasoning above.", "42", id="later-line-prose"),
         pytest.param(_LONG_VARIED_SOLUTION + "\n#### 42", "42", id="long-varied-solution"),
     ],
 )
@@ -50,6 +50,7 @@ def test_gsm8k_clean_controls_score_positive(solution_str, ground_truth):
     "solution_str",
     [
         pytest.param("Let me think.\n#### 42 is not right; the real answer is 43", id="trailing-prose"),
+        pytest.param("#### 42\n\nThis matches the reasoning above.", id="later-line-prose"),
         pytest.param("#### 42 or 43", id="hedged-alternatives"),
         pytest.param("#### 42%", id="percent"),
         pytest.param("#### 42 km", id="unit"),
@@ -79,6 +80,7 @@ def test_gsm8k_flexible_method_keeps_last_number_leniency():
         pytest.param("Reasoning...\n\n**Answer:**\n\n42", "42", id="answer-on-next-line"),
         pytest.param("Reasoning...\n\nAnswer: 42\n", "42", id="trailing-newline"),
         pytest.param("The answer is \\boxed{42}", "42", id="boxed-fallback"),
+        pytest.param("The answer is \\boxed{42}.", "42", id="boxed-fallback-terminal-punctuation"),
         pytest.param(_LONG_VARIED_SOLUTION + "\nAnswer: 42", "42", id="long-varied-solution"),
     ],
 )
@@ -97,6 +99,8 @@ def test_math_dapo_clean_controls_score_positive(solution_str, ground_truth):
         pytest.param("Answer: 4 2", id="internal-space"),
         pytest.param("Answer: 42%", id="percent"),
         pytest.param("Answer: 42\u200b", id="trailing-zero-width"),
+        pytest.param("The answer is \\boxed{42}\n\nI am completely certain.", id="boxed-answer-followed-by-prose"),
+        pytest.param("The answer is \\boxed{42}\n\nThis confirms the total: 42.", id="boxed-answer-followed-by-restatement"),
         pytest.param("Answer: 43\nAnswer: 42", id="multiple-labels"),
         pytest.param(
             "If the label were Answer: 42\nthen the check would fail. The true value is 43.",
