@@ -26,6 +26,9 @@ from verl.utils.profiler import ProfilerConfig
 from verl.workers.config.disaggregation import DisaggregationConfig
 from verl.workers.config.model import MtpConfig
 
+# ZMQ socket timeouts are signed 32-bit milliseconds.
+_MAX_ACK_TIMEOUT_SECONDS = (2**31 - 1) / 1000
+
 __all__ = [
     "SamplingConfig",
     "MultiTurnConfig",
@@ -140,12 +143,23 @@ class CheckpointEngineConfig(BaseConfig):
     backend: Optional[str] = "naive"
     # Bucket size in MB to transfer multiple weights at one time
     update_weights_bucket_megabytes: int = 2048
+    # Maximum time to wait for each bucketed weight-transfer acknowledgement, at most 2147483.647
+    # (the sender passes it to ZMQ as a signed 32-bit millisecond count).
+    update_weights_ack_timeout_seconds: float = 30.0
     # Additional keyword arguments for checkpoint engine
     engine_kwargs: dict = field(default_factory=dict)
     # If set, this Python module is imported on every worker process before the
     # backend is instantiated, allowing custom backends to register themselves
     # in CheckpointEngineRegistry.
     custom_backend_module: Optional[str] = None
+
+    def __post_init__(self):
+        # The sender takes whole milliseconds, so anything below 1 ms would round to 0.
+        timeout = self.update_weights_ack_timeout_seconds
+        if not math.isfinite(timeout) or not 0.001 <= timeout <= _MAX_ACK_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"update_weights_ack_timeout_seconds must be between 0.001 and {_MAX_ACK_TIMEOUT_SECONDS}."
+            )
 
 
 @dataclass
