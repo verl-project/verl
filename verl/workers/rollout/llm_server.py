@@ -374,7 +374,12 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             # and keep min/max monotonic across retries that may hit an older replica)
             global_steps = output.extra_fields.get("global_steps", None)
             if global_steps is not None and len(output.token_ids) > 0:
-                min_global_steps = global_steps if min_global_steps is None else min(min_global_steps, global_steps)
+                # The version the server admitted this attempt on: a keep-mode weight sync can land
+                # mid-request, so ``global_steps`` is the version the attempt *finished* on.
+                start = output.extra_fields.get("min_global_steps")
+                if start is None:  # a server that does not report it, or reports None
+                    start = global_steps
+                min_global_steps = start if min_global_steps is None else min(min_global_steps, start)
                 max_global_steps = global_steps if max_global_steps is None else max(max_global_steps, global_steps)
 
             # 3. update max_new_tokens
