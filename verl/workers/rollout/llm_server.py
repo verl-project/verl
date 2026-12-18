@@ -41,6 +41,7 @@ from verl.workers.rollout.replica import (
     TokenOutput,
     collect_rollout_pool_targets,
     get_rollout_replica_class,
+    launch_servers_with_timeout,
 )
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config  # noqa: F401
 
@@ -929,7 +930,7 @@ class LLMServerManager:
         try:
             for replica in replicas:
                 await replica.prepare_standalone()
-            await self._launch_all([replica.launch_servers() for replica in replicas])
+            await self._launch_all([launch_servers_with_timeout(replica) for replica in replicas])
             async with self._pool_lock:
                 self._commit_pool(self.STANDALONE_POOL, replicas, rollout_config)
         except BaseException:
