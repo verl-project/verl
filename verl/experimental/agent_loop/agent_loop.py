@@ -61,6 +61,7 @@ from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
     get_processor_token_id,
+    normalize_token_ids,
 )
 from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
 from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
@@ -1002,6 +1003,17 @@ class AgentLoopWorker:
             # cannot be fed back as separate videos. Only rebuild media features:
             # use one placeholder per media item and keep the trajectory IDs.
             current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
+        elif callable(collapse_media_blocks := getattr(self.processor, "collapse_media_blocks", None)):
+            # Structured image blocks can collapse to adjacent, identical placeholders. Keep both.
+            collapsed_ids = collapse_media_blocks(input_ids.reshape(-1).tolist())
+            current_text = self.tokenizer.decode(normalize_token_ids(collapsed_ids), skip_special_tokens=True)
+            image_token_id = get_processor_token_id(self.processor, "image")
+            if image_token_id is not None:
+                roundtrip_ids = normalize_token_ids(self.tokenizer.encode(current_text, add_special_tokens=False))
+                placeholders = roundtrip_ids.count(image_token_id)
+                num_images = len(images) if images is not None else 0
+                if placeholders != num_images:
+                    raise RuntimeError(f"Found {placeholders} image placeholders for {num_images} images.")
         else:
             # Collapse expanded vision placeholder runs back to a single placeholder
             # per media item before decoding, so the processor re-expands cleanly.
