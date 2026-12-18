@@ -377,10 +377,11 @@ class MultiTurnSFTDataset(Dataset):
                 position_ids = F.pad(position_ids, (0, self.max_length - sequence_length), value=0)
             elif sequence_length > self.max_length:
                 if self.truncation == "left":
-                    input_ids = input_ids[-self.max_length :]
-                    attention_mask = attention_mask[-self.max_length :]
-                    loss_mask = loss_mask[-self.max_length :]
-                    position_ids = position_ids[..., -self.max_length :]
+                    start = sequence_length - self.max_length
+                    input_ids = input_ids[start:]
+                    attention_mask = attention_mask[start:]
+                    loss_mask = loss_mask[start:]
+                    position_ids = position_ids[..., start:]
                 elif self.truncation == "right":
                     input_ids = input_ids[: self.max_length]
                     attention_mask = attention_mask[: self.max_length]
@@ -403,9 +404,10 @@ class MultiTurnSFTDataset(Dataset):
         elif self.pad_mode == DatasetPadMode.NO_PADDING:
             if sequence_length > self.max_length:
                 if self.truncation == "left":
-                    input_ids = input_ids[-self.max_length :]
-                    loss_mask = loss_mask[-self.max_length :]
-                    position_ids = position_ids[..., -self.max_length :]
+                    start = sequence_length - self.max_length
+                    input_ids = input_ids[start:]
+                    loss_mask = loss_mask[start:]
+                    position_ids = position_ids[..., start:]
                 elif self.truncation == "right":
                     input_ids = input_ids[: self.max_length]
                     loss_mask = loss_mask[: self.max_length]

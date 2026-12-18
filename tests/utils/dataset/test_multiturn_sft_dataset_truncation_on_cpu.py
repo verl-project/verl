@@ -90,3 +90,10 @@ def test_no_padding_right_truncation_keeps_head(tmp_path):
     assert item["input_ids"].tolist() == [900, 10, 104, 105]
     assert item["loss_mask"].tolist() == [0, 0, 0, 0]
     assert item["position_ids"].tolist() == [0, 1, 2, 3]
+
+
+def test_no_padding_zero_max_length_truncates_to_empty(tmp_path):
+    item = _make_dataset(tmp_path, truncation="left", max_length=0)[0]
+    assert item["input_ids"].numel() == 0
+    assert item["loss_mask"].numel() == 0
+    assert item["position_ids"].numel() == 0
