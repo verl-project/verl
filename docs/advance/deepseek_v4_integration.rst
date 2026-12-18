@@ -1,7 +1,7 @@
 Adding DeepSeek V4 support
 ==========================
 
-Last updated: 11/4/2026.
+Last updated: 12/16/2026.
 
 This guide describes the DeepSeek-V4-Flash integration for a Megatron actor and
 a vLLM rollout model. Most of the model-specific work is at two boundaries:
@@ -14,6 +14,18 @@ Weight synchronization is required for online training. Router replay is a
 separate feature and is required only when R2 or R3 is enabled. DeepSeek V4
 also needs a few independent compatibility fixes for model construction and
 fused kernels.
+
+Flash Vision with context parallelism
+-------------------------------------
+
+For a DeepSeek V4 Flash Vision checkpoint (``vision_dim`` set), use a registered
+Vision provider with support for splitting activations after image embedding.
+With MindSpeed-Bridge, enable static CP2 on the unfused THD actor with
+``context_parallel_size=2`` and ``context_parallel_algo=kvallgather_cp_algo``.
+The provider needs ``build_image_records`` and must honor
+``packed_seq_params.dsv4_split_after_embedding``. Each rank receives the complete
+image block, even when it crosses a partition. Labels and decoder outputs
+use contiguous rows of the padded batch.
 
 Synchronizing quantized weights
 -------------------------------
