@@ -125,7 +125,7 @@ def _unwrap_complete_box(final_answer: str) -> str:
     if boxed is None or not stripped.startswith(r"\boxed{"):
         return final_answer
     trailing = stripped[len(boxed) :]
-    if trailing.strip(" \\t\\r\\n.,;:!?"):
+    if trailing.strip(" \t\r\n.,;:!?"):
         return final_answer
     return remove_boxed(boxed)
 
