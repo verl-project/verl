@@ -882,7 +882,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @_with_routing_replay_flag(enabled=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
         if _QWEN4_RL_ALIGNMENT:
-            from q4_accept34 import record_actor_rows
+            from verl.qwen4_alignment.q4_accept34 import record_actor_rows
             record_actor_rows(data)
         output = self.actor.infer_batch(data)
 

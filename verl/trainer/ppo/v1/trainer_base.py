@@ -642,7 +642,7 @@ class PPOTrainer(ABC):
         self.on_train_end()
         if _QWEN4_RL_ALIGNMENT:
             if __import__("os").environ.get("Q4_EXACT_EVIDENCE") and not source_exhausted:
-                from q4_final_policy_probe import score_final_policy
+                from verl.qwen4_alignment.q4_final_policy_probe import score_final_policy
                 score_final_policy(self)
         self._shutdown_dump_executor()
 
@@ -1727,7 +1727,7 @@ class PPOTrainer(ABC):
             questions = data.pop("extra_info", None)
             prompts = data.get("prompts", None)
             if "prompts" in data:
-                from q4_policy_witness import record_prompts
+                from verl.qwen4_alignment.q4_policy_witness import record_prompts
                 record_prompts(data.pop("prompts"), int(self.global_steps))
         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
         data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
@@ -1754,7 +1754,7 @@ class PPOTrainer(ABC):
         # 4. calculate rollout vs actor logprobs diff
         if _QWEN4_RL_ALIGNMENT:
             if self.config.actor_rollout_ref.rollout.calculate_log_probs:
-                from q4_accept34 import capture
+                from verl.qwen4_alignment.q4_accept34 import capture
                 capture(data.batch['rollout_log_probs'],data.batch['old_log_probs'],data.batch['response_mask'],'old',data.batch['responses'],int(self.global_steps), questions, prompts)
                 metrics.update(calculate_debug_metrics(data))
         else:

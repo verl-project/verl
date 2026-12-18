@@ -496,7 +496,7 @@ class vLLMColocateWorkerExtension:
             if lora_sync:
                 logger.info("LoRA adapter sync, no post-process needed")
             else:
-                from q4_policy_witness import record
+                from verl.qwen4_alignment.q4_policy_witness import record
                 for model in self._iter_all_models():
                     record(model, "rollout")
         else:

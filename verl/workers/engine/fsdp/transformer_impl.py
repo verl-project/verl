@@ -1543,7 +1543,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         # and _build_fsdp_module, so self._autocast_dtype may not be set.
         if _QWEN4_RL_ALIGNMENT:
             if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp"):
-                from q4_phase_gdn import actor_prompt_tokens, prefix_length
+                from verl.qwen4_alignment.q4_phase_gdn import actor_prompt_tokens, prefix_length
                 prompt_tokens = actor_prompt_tokens(micro_batch)
                 model_inputs["q4_phase_prefix"] = prefix_length(prompt_tokens)
                 model_inputs["q4_hc_prompt_tokens"] = prompt_tokens

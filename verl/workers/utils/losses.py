@@ -154,7 +154,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
     if _QWEN4_RL_ALIGNMENT:
-        from q4_accept34 import capture
+        from verl.qwen4_alignment.q4_accept34 import capture
         responses = trace.get("responses", None)
         if responses is not None and responses.is_nested:
             responses = responses.to_padded_tensor(padding=0)

@@ -274,7 +274,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         """
         if _QWEN4_RL_ALIGNMENT:
             from time import perf_counter
-            from q4_policy_witness import record
+            from verl.qwen4_alignment.q4_policy_witness import record
             record(self.module, "actor_before")
             started = perf_counter()
         assert self.optimizer_config.clip_grad is not None

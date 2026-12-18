@@ -379,7 +379,7 @@ if _QWEN4_RL_ALIGNMENT:
         if effective_softcap is not None:
             kernel_kwargs["softcap"] = effective_softcap
 
-        from q4_head27 import Score
+        from verl.qwen4_alignment.q4_head27 import Score
         assert topk_labels is None and bias is None and effective_temperature==1.0 and effective_softcap is None
         lp, ent = Score.apply(hidden_states, weight, target_labels, calculate_entropy)
         return lp,None,ent
