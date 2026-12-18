@@ -139,8 +139,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if _QWEN4_RL_ALIGNMENT:
             self._routing = None
             if replay:
-                from .qwen4_routing import Qwen4Routing
-
                 self._routing = Qwen4Routing(module)
                 self._logged_phases = set()
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -154,7 +152,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._uses_fsdp2_cpu_offload_policy = True
         if _QWEN4_RL_ALIGNMENT:
             if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
-                from .qwen4_ple import load_state_dict_with_sharded_ple, restore_ple_device
+                from verl.workers.engine.fsdp.utils.fsdp_utils import load_state_dict_with_sharded_ple, restore_ple_device
 
                 fsdp2_load_full_state_dict(
                     module, full_state, None, offload_policy, state_dict_loader=load_state_dict_with_sharded_ple
@@ -173,7 +171,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             if self.model_config.hf_config.model_type == "qwen4_moe" and name.endswith(
                 ".ple.ple_embedding.ngram_embedding.weight"
             ):
-                from .qwen4_ple import iter_ple_shards
+                from verl.workers.engine.fsdp.utils.fsdp_utils import iter_ple_shards
 
                 yield from iter_ple_shards(name, param, self.model_config.local_path, device)
             else:
@@ -274,8 +272,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         """
         if _QWEN4_RL_ALIGNMENT:
             from time import perf_counter
-            from verl.qwen4_alignment.q4_policy_witness import record
-            record(self.module, "actor_before")
+            from verl.utils.logger.rollout_trace import record_qwen4_policy
+            record_qwen4_policy(self.module, "actor_before")
             started = perf_counter()
         assert self.optimizer_config.clip_grad is not None
 
@@ -309,5 +307,77 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if _QWEN4_RL_ALIGNMENT:
             print(f"Q4_OPT rank={self.rank} grad_clip_s={clipped-started:.6f} "
                   f"optimizer_host_s={perf_counter()-clipped:.6f}", flush=True)
-            record(self.module, "actor_after")
+            record_qwen4_policy(self.module, "actor_after")
         return grad_norm.item()
+
+
+if _QWEN4_RL_ALIGNMENT:
+    from functools import partial
+
+    class Qwen4Routing:
+        """Bind each gate to its decoder slot, independent of forward or recompute order."""
+
+        def __init__(self, model):
+            layers = model.model.language_model.layers
+            gates = [layer.mlp.gate for layer in layers]
+            if not gates or len(set(gates)) != len(gates):
+                raise ValueError("Qwen4 R3 requires a distinct gate per decoder layer")
+            self.layer_count = len(gates)
+            self.top_k = model.config.text_config.num_experts_per_tok
+            if self.top_k < 2:
+                raise ValueError("Qwen4 R3 requires top_k >= 2 to recognize zero-filled rows")
+            self.clear()
+            for index, gate in enumerate(gates):
+                gate.register_forward_hook(partial(self._select, index))
+
+        def clear(self):
+            self._routes = None
+            self._seen = set()
+
+        def prepare(self, micro_batch, pad_size):
+            """Keep the current packed routes alive through the matching backward."""
+            self.clear()
+            routes = micro_batch.get("routed_experts")
+            if routes is None:
+                raise RuntimeError("Missing rollout routes. Enable rollout.enable_rollout_routing_replay.")
+            ids = micro_batch["input_ids"]
+            if routes.is_nested:
+                if not torch.equal(routes.offsets(), ids.offsets()):
+                    raise ValueError("Qwen4 R3 route offsets do not match packed input_ids")
+                routes = routes.values()
+            expected = (ids.values().numel(), self.layer_count, self.top_k)
+            if routes.shape != expected or routes.dtype not in (
+                torch.uint8,
+                torch.int16,
+                torch.int32,
+                torch.int64,
+            ):
+                raise ValueError(
+                    f"Qwen4 R3 expected integer routes {expected}, got {routes.shape} {routes.dtype}"
+                )
+            # The agent zero-fills the final unobserved token. Static packing adds a suffix.
+            if pad_size:
+                routes = torch.nn.functional.pad(routes, (0, 0, 0, 0, 0, pad_size))
+            self._routes = routes.long()
+
+        def validate_replay(self):
+            if len(self._seen) != self.layer_count:
+                missing = sorted(set(range(self.layer_count)) - self._seen)
+                raise RuntimeError(f"Qwen4 R3 missed decoder gates {missing}")
+
+        def _select(self, index, gate, inputs, output):
+            if self._routes is None:
+                return None
+            logits, weights, native_ids = output
+            targets = self._routes[:, index]
+            if targets.shape != native_ids.shape:
+                raise ValueError(f"Qwen4 R3 gate {index} expected {targets.shape}, got {native_ids.shape}")
+            self._seen.add(index)
+            missing = (targets == 0).all(dim=-1, keepdim=True) | (targets < 0).any(dim=-1, keepdim=True)
+            ids = torch.where(missing, native_ids, targets)
+            if gate.norm_topk_prob:
+                # Gathering after a full softmax can underflow every replayed expert to zero.
+                selected = torch.softmax(logits.gather(-1, ids), dim=-1, dtype=torch.float32)
+            else:
+                selected = torch.softmax(logits, dim=-1, dtype=torch.float32).gather(-1, ids)
+            return logits, selected.to(weights.dtype), ids

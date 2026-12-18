@@ -469,3 +469,203 @@ def rollout_trace_op(func):
             return func(self, *args, **kwargs)
 
     return async_wrapper if inspect.iscoroutinefunction(func) else wrapper
+
+
+if os.environ.get("QWEN4_RL_ALIGNMENT") == "1":
+    import hashlib
+    import uuid
+    from collections import Counter
+    from pathlib import Path
+
+    import torch
+
+    def qwen4_digest(prompt, response):
+        ids = torch.cat([prompt.cpu().flatten(), response.cpu().flatten()]).to(torch.int32)
+        return hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+
+    def qwen4_record_actor_rows(data):
+        target = os.getenv("Q4_EXACT_EVIDENCE")
+        if not target:
+            return
+        step = data.get("q4_policy_step", None)
+        rank = torch.distributed.get_rank()
+        if step is None or "responses" not in data or "prompts" not in data:
+            print("Q4_RANK_FIELDS", rank, tuple(data.keys()), flush=True)
+            return
+        step = int(getattr(step, "data", step))
+        keys = [
+            qwen4_digest(p, r)
+            for p, r in zip(data["prompts"].unbind(), data["responses"].unbind(), strict=True)
+        ]
+        dest = Path(target) / "rank_map"
+        dest.mkdir(exist_ok=True)
+        (dest / f"{step}-{rank}.json").write_text(json.dumps(keys))
+
+    @torch.no_grad()
+    def capture_qwen4_logprobs(old, current, mask, phase, ids=None, step=None, questions=None, prompts=None):
+        target = os.getenv("Q4_EXACT_EVIDENCE")
+        if not target:
+            return
+        root = Path(target)
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
+        if old.dtype != torch.float32 or current.dtype != torch.float32:
+            raise TypeError((old.dtype, current.dtype))
+        assert old.shape == current.shape == mask.shape and old.ndim == 2
+        old, current, mask = old.cpu(), current.cpu(), mask.bool().cpu()
+        if ids is not None:
+            ids = ids.cpu()
+            assert ids.shape == mask.shape
+        rows, bad, total, peak = [], 0, 0, 0.0
+        first = None
+        for j, keep in enumerate(mask):
+            a, b = old[j][keep], current[j][keep]
+            nz = (
+                ((a.view(torch.int32) != b.view(torch.int32)) | ~torch.isfinite(a) | ~torch.isfinite(b))
+                .nonzero()
+                .flatten()
+            )
+            bad += len(nz)
+            total += len(a)
+            if len(a):
+                peak = max(peak, float((a - b).abs().max()))
+            tokens = ids[j][keep] if ids is not None else None
+            positions = keep.nonzero().flatten()
+            row = dict(index=j, positions=positions, ids=tokens, base=a, independent=b, first=nz[:10])
+            if len(nz):
+                row["valid_mask"] = keep
+                if questions is not None:
+                    info = questions[j]
+                    info = getattr(info, "data", info)
+                    if isinstance(info, dict):
+                        row["question_id"] = info.get("question_id", info.get("index"))
+                if prompts is not None:
+                    row["prompt_ids"] = prompts[j].detach().cpu()
+                    row["first_causal_positions"] = positions[nz[:10]] + len(row["prompt_ids"]) - 1
+                if first is None:
+                    k = int(nz[0])
+                    first = dict(
+                        row=j,
+                        question_id=row.get("question_id"),
+                        response_position=int(positions[k]),
+                        token_id=int(tokens[k]) if tokens is not None else None,
+                        causal_position=int(row["first_causal_positions"][0])
+                        if prompts is not None
+                        else None,
+                        valid_mask=keep.tolist(),
+                        base_fp32=float(a[k]),
+                        independent_fp32=float(b[k]),
+                        base_bits=int(a.view(torch.int32)[k]),
+                        independent_bits=int(b.view(torch.int32)[k]),
+                    )
+            rows.append(row)
+        key = f"{phase}-{rank}-{uuid.uuid4().hex}.pt"
+        desc = dict(
+            phase=phase,
+            step=step,
+            policy_version=step - 1 if step is not None else None,
+            rank=rank,
+            total=total,
+            bad=bad,
+            peak=peak,
+        )
+        torch.save(dict(**desc, rows=rows), root / key)
+        print("Q4_EXACT", phase, step, rank, total, bad, peak, key, flush=True)
+        if first is not None:
+            actor_ranks = [rank] if phase == "update" else []
+            if phase == "old" and prompts is not None and ids is not None:
+                j = first["row"]
+                signature = qwen4_digest(prompts[j], rows[j]["ids"])
+                for path in sorted((root / "rank_map").glob(f"{step}-*.json")):
+                    if signature in json.loads(path.read_text()):
+                        actor_ranks.append(int(path.stem.split("-")[-1]))
+            detail = dict(
+                **desc,
+                **first,
+                actor_ranks=actor_ranks,
+                raw=key,
+                config="../hydra/.hydra/config.yaml",
+                log="../stdout.log",
+                status="FAILED",
+            )
+            (root / (key + ".json")).write_text(json.dumps(detail, default=str))
+            try:
+                with (root / "first_logprob_difference.json").open("x") as f:
+                    json.dump(detail, f, default=str)
+            except FileExistsError:
+                pass
+            if (root / "FAIL_ON_NONZERO").exists():
+                raise RuntimeError(f"Saved {bad} bitwise differences in {root / key}")
+
+    _qwen4_policy_calls = Counter()
+
+    def qwen4_record_prompts(prompts, step):
+        root = os.getenv("Q4_EXACT_EVIDENCE")
+        if not root:
+            return
+        rows = [
+            row.reshape(-1).detach().to(device="cpu", dtype=torch.int32).contiguous()
+            for row in prompts.unbind()
+        ]
+        digests = [hashlib.sha256(row.numpy().tobytes()).hexdigest() for row in rows]
+        path = Path(root) / f"prompts-{step:04d}"
+        torch.save(rows, path.with_suffix(".pt"))
+        path.with_suffix(".json").write_text(json.dumps(digests))
+
+    @torch.no_grad()
+    def record_qwen4_policy(model, phase):
+        root = os.getenv("Q4_EXACT_EVIDENCE")
+        if not root:
+            return
+        sequence = _qwen4_policy_calls[phase]
+        _qwen4_policy_calls[phase] += 1
+        steps = int(os.environ.get("Q4_POLICY_STEPS", "2"))
+        if sequence >= {"actor_before": 1, "actor_after": steps, "rollout": steps + 1}[phase]:
+            return
+        block = next(
+            (m for name, m in model.named_modules() if name.endswith("layers.0.attn_hyper_connection")), None
+        )
+        if block is None:
+            print("Q4_POLICY_MISSING_LAYER", phase, sequence, flush=True)
+            return
+        dest = Path(root) / "policy"
+        dest.mkdir(exist_ok=True)
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
+        weights, layout = {}, {}
+        for name in ("hc_norm", "input_mix_weight_up"):
+            param = getattr(block, name).weight.detach()
+            placements = getattr(param, "placements", ())
+            mesh = getattr(param, "device_mesh", None)
+            local = param.to_local() if hasattr(param, "to_local") else param
+            weights[name] = local.to(dtype=torch.bfloat16).contiguous().cpu()
+            layout[name] = dict(
+                global_shape=list(param.shape),
+                local_shape=list(local.shape),
+                placements=[str(s) for s in placements],
+                mesh_ranks=mesh.mesh.flatten().tolist() if mesh is not None else None,
+            )
+        gamma = getattr(block, "_textgr_gamma", None)
+        gamma_ok = None
+        if phase == "rollout" and gamma is not None:
+            gamma_ok = torch.equal(gamma, block.hc_norm.weight.detach().float())
+        path = dest / f"{phase}-{sequence}-{rank}-{os.getpid()}.pt"
+        digests = {}
+        if phase == "rollout" and steps > 2:
+            digests = {
+                name: hashlib.sha256(t.view(torch.uint8).numpy().tobytes()).hexdigest()
+                for name, t in weights.items()
+            }
+            weights = {}
+        torch.save(
+            dict(
+                phase=phase,
+                sequence=sequence,
+                rank=rank,
+                pid=os.getpid(),
+                weights=weights,
+                digests=digests,
+                layout=layout,
+                gamma_matches_current_weight=gamma_ok,
+            ),
+            path,
+        )
+        print("Q4_POLICY", phase, sequence, rank, path.name, gamma_ok, flush=True)

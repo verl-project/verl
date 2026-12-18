@@ -65,8 +65,6 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-if _QWEN4_RL_ALIGNMENT:
-    from verl.workers.rollout.qwen4_r3 import supports_qwen4_r3_build, validate_qwen4_routes
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -2016,3 +2014,31 @@ class vLLMReplica(RolloutReplica):
     def _get_server_name_prefix(self) -> str:
         """Return the Ray actor name prefix (e.g. 'vllm_')."""
         return "vllm_"
+
+
+if _QWEN4_RL_ALIGNMENT:
+    import numpy as np
+
+    def supports_qwen4_r3_build(version, hf_config, engine_args_cls):
+        """Older numbered development builds need the KV-group-aware AuxOutput API."""
+        if getattr(hf_config, "model_type", None) != "qwen4_moe" or not version.is_devrelease:
+            return False
+        fields = getattr(engine_args_cls, "__dataclass_fields__", {})
+        return "enable_return_routed_experts" in fields and "aux_output_config" in fields
+
+    def validate_qwen4_routes(routes, text_config, prompt_ids, response_len):
+        """Check the expanded VLM input positions before the agent loop pads the final token."""
+        if prompt_ids is None or not isinstance(routes, np.ndarray) or routes.dtype.kind not in "iu":
+            raise ValueError("Qwen4 R3 needs expanded prompt IDs and integer routed_experts from vLLM")
+        expected = (
+            len(prompt_ids) + response_len - 1,
+            text_config.num_hidden_layers,
+            text_config.num_experts_per_tok,
+        )
+        if routes.shape != expected or not routes.size:
+            raise ValueError(f"Qwen4 R3 expected {expected} routed_experts, received {routes.shape}")
+        if routes.min() < 0 or routes.max() >= text_config.num_experts:
+            raise ValueError("Qwen4 R3 expert IDs out of range")
+        ordered = np.sort(routes, axis=-1)
+        if np.any(ordered[..., 1:] == ordered[..., :-1]):
+            raise ValueError("Qwen4 R3 received duplicate or unrecorded experts in active token rows")

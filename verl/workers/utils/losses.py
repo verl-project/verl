@@ -154,14 +154,14 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
     if _QWEN4_RL_ALIGNMENT:
-        from verl.qwen4_alignment.q4_accept34 import capture
+        from verl.utils.logger.rollout_trace import capture_qwen4_logprobs
         responses = trace.get("responses", None)
         if responses is not None and responses.is_nested:
             responses = responses.to_padded_tensor(padding=0)
         step = trace.get("q4_policy_step", None)
         if step is not None:
             step = int(getattr(step, "data", step))
-        capture(old_log_prob, log_prob, response_mask, "update", responses, step,
+        capture_qwen4_logprobs(old_log_prob, log_prob, response_mask, "update", responses, step,
                 trace.get("extra_info", None), trace.get("prompts", None))
     old_logprobs_mismatch = ((log_prob.float() != old_log_prob.float()) & response_mask).sum()
     metrics["actor/old_logprobs_mismatch_count"] = Metric(
