@@ -8,6 +8,9 @@ num_workers: 8
 # `default_compute_score`. Options: math_dapo, math_reward, math_verify, gsm8k, geo3k.
 preset: null
 
+# CPU reserved per reward loop worker actor; 0 reserves none
+num_cpus_per_worker: 0.0
+
 # custom reward function definition
 custom_reward_function:
   # The path to the file containing your customized reward function.
