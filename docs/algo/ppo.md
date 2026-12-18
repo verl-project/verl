@@ -1,6 +1,6 @@
 # Proximal Policy Optimization (PPO)
 
-Last updated: 06/19/2025.
+Last updated: 12/18/2026.
 
 Proximal Policy Optimization (PPO) is a family of policy gradient methods for reinforcement learning, proposed by OpenAI in 2017. PPO strikes a balance between simplicity, stability, and performance, making it one of the most widely used algorithms in modern RL applications, including large-scale language model fine-tuning.
 
@@ -71,6 +71,8 @@ Options to use KL penalty in the reward:
 - `algorithm.kl_ctrl.type`: 'fixed' for FixedKLController and 'adaptive' for AdaptiveKLController.
 - `algorithm.kl_ctrl.horizon`: See source code of AdaptiveKLController for details.
 - `algorithm.kl_ctrl.target_kl`: See source code of AdaptiveKLController for details.
+
+The reward KL metric averages the per-response KL over responses with at least one unmasked token. The adaptive controller uses the same response count for its update. If every response is fully masked, the trainer reports zero reward KL and leaves the coefficient unchanged.
 
 ### Dual-clip PPO
 
