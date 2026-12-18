@@ -1329,6 +1329,9 @@ class PPOTrainer(ABC):
 
         for k, v in reward_extra_infos_dict.items():
             if len(v) == n:
+                # Validation pads missing reward extras with None for scalar scorers.
+                if k == "score":
+                    v = [score if extra is None else extra for score, extra in zip(scores, v, strict=True)]
                 base_data[k] = v
 
         def json_encode_default(obj):
