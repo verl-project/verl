@@ -62,6 +62,26 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     return loss, {}
 
 
+def get_old_log_probs_key(config: ActorConfig, data: TensorDict) -> str:
+    """Return the old-policy log-probability field for a policy-gradient loss."""
+    bypass_mode = tu.get(data, "bypass_mode", None)
+    if bypass_mode is not None:
+        key = "rollout_log_probs" if bypass_mode else "old_log_probs"
+        if key in data:
+            return key
+        raise KeyError(key)
+
+    if "old_log_probs" in data:
+        return "old_log_probs"
+    if "rollout_log_probs" in data:
+        rollout_correction = config.policy_loss.get("rollout_correction")
+        if config.policy_loss.get("loss_mode", "vanilla") == "bypass_mode" or (
+            rollout_correction and rollout_correction.get("bypass_mode", False)
+        ):
+            return "rollout_log_probs"
+    raise KeyError("old_log_probs")
+
+
 def get_ppo_batch_prepare_fn(config: ActorConfig):
     """Bind the optional policy loss hook to the same actor config used by ppo_loss."""
     spec = get_policy_loss_spec(config.policy_loss.get("loss_mode", "vanilla"))
@@ -114,17 +134,18 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         policy_loss_kwargs.update(tu.get_non_tensor_data(data, "loss_batch_info", {}))
 
     # select fields and convert to padded tensor
-    fields = ["response_mask", "old_log_probs", "advantages"]
+    old_log_probs_key = get_old_log_probs_key(config, data)
+    fields = ["response_mask", old_log_probs_key, "advantages"]
     if "rollout_is_weights" in data:
         fields.append("rollout_is_weights")
-    fields.extend(key for key in spec.extra_tensor_fields if key in data)
+    fields.extend(key for key in spec.extra_tensor_fields if key in data and key not in fields)
     if "ref_log_prob" in data:
         fields.append("ref_log_prob")
     data = data.select(*fields).to_padded_tensor()
 
     response_mask = data["response_mask"].to(bool)
     # compute policy loss
-    old_log_prob = data["old_log_probs"]
+    old_log_prob = data[old_log_probs_key]
     advantages = data["advantages"]
     rollout_is_weights = data.get("rollout_is_weights", None)
     for key in spec.extra_tensor_fields:
