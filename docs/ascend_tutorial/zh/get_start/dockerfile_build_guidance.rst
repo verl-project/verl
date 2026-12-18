@@ -11,6 +11,14 @@ Last updated: 12/01/2026.
 
 最新构建镜像名格式：latest-{推理后端}-{适用产品信息}-{操作系统}-{其他字段}
 
+A3 vLLM 的最新镜像也可从国内 SWR 仓库拉取。
+
+.. code-block:: bash
+   :name: docker-image-vllm-a3
+
+   export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+   docker pull "$IMAGE"
+
 verl release版本镜像名格式：{verl release版本号}-{CANN版本}-{TorchNPU版本}[-{适用产品信息}-{操作系统}]-{Python版本}[-{推理后端}-{其他字段}]
 
 verl v0.9.1 的 vLLM 镜像使用 CANN 9.1.0、Python 3.12 和 vLLM 0.23.0，支持 ``linux/amd64`` 和 ``linux/arm64``。对应镜像名如下：
@@ -168,6 +176,17 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
 
 镜像构建命令示例
 --------------------
+
+在 verl 仓库根目录执行以下命令，以便 Docker 读取构建所需的补丁。
+Dockerfile 将 verl 上游默认分支的源码及其子模块克隆到镜像的 ``/verl``，再从该目录安装 verl。
+
+.. code-block:: bash
+   :name: docker-build-vllm-a3
+
+   docker build \
+       -f docker/ascend/Dockerfile.ascend_9.2.1_a3 \
+       --build-arg PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}" \
+       -t "${IMAGE:-verl-ascend:9.2.1-a3}" .
 
 .. code:: bash
 
