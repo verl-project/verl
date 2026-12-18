@@ -16,6 +16,8 @@
 import types
 import warnings
 
+from omegaconf import OmegaConf
+
 __all__ = [
     "hf_tokenizer",
     "hf_processor",
@@ -99,6 +101,24 @@ def _split_videos_and_metadata(videos):
     return videos, None
 
 
+def to_plain_mm_processor_kwargs(mm_processor_kwargs) -> dict:
+    """Resolve config values before passing nested arguments to a processor."""
+
+    def convert(value):
+        if OmegaConf.is_config(value):
+            return OmegaConf.to_container(value, resolve=True)
+        if isinstance(value, dict):
+            return {key: convert(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(convert(item) for item in value)
+        return value
+
+    # A shallow copy of a DictConfig can still contain DictConfig/ListConfig values.
+    return convert(dict(mm_processor_kwargs or {}))
+
+
 def build_multimodal_processor_inputs(
     processor,
     *,
@@ -114,7 +134,7 @@ def build_multimodal_processor_inputs(
     This keeps the existing VL flow intact while extending it with audio-aware
     paths for processors that accept audio inputs.
     """
-    processor_kwargs = dict(mm_processor_kwargs or {})
+    processor_kwargs = to_plain_mm_processor_kwargs(mm_processor_kwargs)
     if audio is not None and "sampling_rate" not in processor_kwargs:
         sampling_rate = getattr(getattr(processor, "feature_extractor", None), "sampling_rate", None)
         if sampling_rate is not None:
