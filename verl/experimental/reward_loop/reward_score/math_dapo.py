@@ -91,7 +91,7 @@ REMOVED_EXPRESSIONS = [
 
 
 _UNIT_SUFFIX_RE = re.compile(
-    r"(?i)\s*(?:°|\^\{?\\circ\}?|cm|km|mm|m|inches?|feet|ft|dollars?|hours?|minutes?|mph|kg|grams?|gm|pounds?|lbs?|miles?|meters?|cents?)$"
+    r"(?i)\s*(?:°|\^\{?\\circ\}?|\\text\s*\{\s*(?:cm|km|mm|m|inches?|feet|ft|dollars?|hours?|minutes?|mph|kg|grams?|gm|pounds?|lbs?|miles?|meters?|cents?)\s*\}|cm|km|mm|m|inches?|feet|ft|dollars?|hours?|minutes?|mph|kg|grams?|gm|pounds?|lbs?|miles?|meters?|cents?)$"
 )
 
 
@@ -207,7 +207,10 @@ def _boxed_answer(pred: str) -> Optional[str]:
     if boxed is None:
         return None
     trailing = pred[pred.rfind("\\boxed{") + len(boxed) :]
-    if _NUMBER_RE.search(trailing):
+    # A boxed answer is committed only when it closes the completion. Permit
+    # whitespace and terminal punctuation, but not a later confirmation,
+    # correction, or competing numeric statement.
+    if trailing.strip(" \t\r\n.,;:!?"):
         return None
     return remove_boxed(boxed)
 
