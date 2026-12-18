@@ -1318,10 +1318,9 @@ def unfuse_moe_params(weights, model_type: str | None = None):
     weight sync, so stream those keys without materializing a full dict.
     """
     for name, tensor in weights:
-        # GPT-OSS checkpoint weights use packed 3D expert tensors directly.
-        # Splitting them into per-expert 2D tensors makes vLLM's GPT-OSS loader
-        # index a 2D tensor as 3D during TP slicing.
-        if model_type == "gpt_oss" and ".mlp.experts." in name and tensor.dim() == 3:
+        # GPT-OSS and Ergo use packed experts. Ergo has non-gated up_proj,
+        # so the Qwen conversion would split only its down projection.
+        if model_type in ("gpt_oss", "ergo") and ".mlp.experts." in name and tensor.dim() == 3:
             yield name, tensor
             continue
 
