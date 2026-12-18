@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+from functools import partial
+
 import torch
 from tensordict import TensorDict
 
@@ -23,11 +25,13 @@ from verl.trainer.ppo.core_algos import (
     get_policy_loss_prepare_fn,
     get_policy_loss_spec,
     kl_penalty,
+    needs_current_policy,
 )
 from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.utils.distributed.device import get_torch_device
 from verl.utils.logger.metric import AggregationType, Metric
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.padding import no_padding_2_padding
+from verl.utils.tensor.padding import no_padding_2_padding, response_from_nested
 from verl.utils.tensor.torch_functional import masked_mean, masked_sum
 from verl.workers.config import ActorConfig, CriticConfig
 
@@ -71,8 +75,61 @@ def get_loss_scale_factor(config, data):
     return horizon
 
 
+class _CurrentPolicyPrepareFn(partial):
+    """Mark a worker preparation hook that needs the engine and logits processor."""
+
+    needs_current_policy = True
+
+
+def prepare_policy_loss_window(data: TensorDict, *, config, engine, loss_function=None, dp_group=None, dp_size=1):
+    """Run a no-grad engine forward with the training budget, before the optimizer step."""
+    if getattr(engine.engine_config, "dynamic_context_parallel", False):
+        raise ValueError("Current-policy window statistics are not supported with dynamic CP")
+    if getattr(engine, "enable_routing_replay", False) or getattr(
+        getattr(engine.model_config, "mtp", None), "enable", False
+    ):
+        raise ValueError("Current-policy window statistics require routing replay and MTP disabled")
+    inference_data = data.clone(recurse=False)
+    tu.assign_non_tensor(
+        inference_data,
+        calculate_entropy=False,
+        calculate_sum_pi_squared=False,
+        distillation_use_topk=False,
+        distillation_only=False,
+    )
+
+    def statistics_forward(**kwargs):
+        # The logits processor still runs for score centering; skip the final policy loss.
+        if kwargs.get("student_logits") is not None or kwargs.get("student_topk_log_probs") is not None:
+            if loss_function is None:
+                raise ValueError("Score centering requires the actor logits processor in the statistics forward")
+            return loss_function(**kwargs)
+        logp = kwargs["model_output"]["log_probs"]
+        values = logp.values() if logp.is_nested else logp
+        return values.sum() * 0, {}
+
+    device = get_torch_device()
+    devices = [device.current_device()] if device.is_available() else []
+    with torch.no_grad(), torch.random.fork_rng(devices=devices, device_type=device.__name__.split(".")[-1]):
+        output = engine.infer_batch(inference_data, loss_function=statistics_forward)
+    if not output:
+        # Non-output pipeline stages have separate DP groups and no policy statistics.
+        return {}
+    model_output = output["model_output"]
+    logp = model_output["log_probs"]
+    if "sc_log_support_mass" in model_output:
+        logp = torch.nested.nested_tensor_from_jagged(
+            logp.values() - model_output["sc_log_support_mass"].values(), logp.offsets()
+        )
+    response_logp = response_from_nested(logp, data["response_mask"])
+    prepare = get_policy_loss_prepare_fn(config)
+    return prepare(data, response_logp, dp_group=dp_group, dp_size=dp_size)
+
+
 def get_ppo_batch_prepare_fn(config: ActorConfig):
     """Bind the optional policy loss hook to the same actor config used by ppo_loss."""
+    if needs_current_policy(config):
+        return _CurrentPolicyPrepareFn(prepare_policy_loss_window, config=config)
     return get_policy_loss_prepare_fn(config)
 
 

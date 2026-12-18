@@ -22,17 +22,21 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.trainer.ppo.core_algos import get_policy_loss_fn
-from verl.trainer.ppo.loss_window import (
+from verl.trainer.ppo.core_algos import (
+    get_policy_loss_fn,
     needs_current_policy,
     prepare_cov_loss_window,
     prepare_is_loss_window,
-    prepare_policy_loss_window,
 )
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig
 from verl.workers.engine.utils import reduce_global_batch_counts
-from verl.workers.utils.losses import get_loss_scale_factor, get_ppo_batch_prepare_fn, ppo_loss
+from verl.workers.utils.losses import (
+    get_loss_scale_factor,
+    get_ppo_batch_prepare_fn,
+    ppo_loss,
+    prepare_policy_loss_window,
+)
 
 LENGTHS = [7, 1, 4, 1, 2, 6]
 MASK = torch.arange(7)[None, :] < torch.tensor([7, 1, 4, 0, 2, 6])[:, None]
