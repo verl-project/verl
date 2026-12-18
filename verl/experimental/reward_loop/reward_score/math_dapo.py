@@ -198,10 +198,10 @@ _NUMBER_RE = re.compile(r"\d")
 
 
 def _boxed_answer(pred: str) -> Optional[str]:
-    """Return the last boxed content unless text after it states another number.
+    """Return a boxed answer only when it closes the completion.
 
-    ``last_boxed_only_string`` picks up a ``\\boxed{...}`` embedded in prose, so
-    ``A boxed \\boxed{42} is wrong; the real value is 43.`` would otherwise score 42.
+    A later explanation, confirmation, or correction is not part of a committed
+    boxed answer; only whitespace and terminal punctuation may follow it.
     """
     boxed = last_boxed_only_string(pred)
     if boxed is None:
