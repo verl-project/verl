@@ -20,7 +20,9 @@ import os
 import time
 import uuid
 import zlib
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pprint import pprint
 from typing import Any, Callable, Optional
 
@@ -45,6 +47,7 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
+    get_device_name,
     get_resource_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
@@ -61,6 +64,7 @@ from verl.utils.profiler import (
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.router import get_router_handle
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -109,6 +113,33 @@ if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+
+_pd_release: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("pd_release")
+
+
+@asynccontextmanager
+async def _pd_dispatch_scope():
+    # Keep the release callback local to this dispatch, even when several turns share a session.
+    token = _pd_release.set(None)
+    cancelled = None
+    try:
+        yield
+    except asyncio.CancelledError as exc:
+        cancelled = exc
+    finally:
+        release = _pd_release.get()
+        _pd_release.reset(token)
+        if release is not None:
+            # Cancelling the waiter does not undo the remote acquire. Finish cleanup before propagating cancellation.
+            cleanup = asyncio.create_task(release())
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    cancelled = cancelled or exc
+    if cancelled is not None:
+        raise cancelled
 
 
 def _build_mooncake_decode_kv_params(
@@ -189,10 +220,14 @@ class vLLMHttpServer:
             )
         self._disaggregation_role = disaggregation_role
         self._disaggregation_kv_transfer_config = disaggregation_kv_transfer_config
-        # Filled by vLLMPDReplica.set_pd_peer for prefill-side routing.
+        # All prefill servers in a replica share the same decode peers but track reservations independently.
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_prefill_side_channel_port: Optional[int] = None
         self._pd_prefill_engine_id: Optional[str] = None
+        self._pd_router: Optional[ActorHandle] = None
+        self._pd_router_acquire_fields: tuple[str, ...] = ()
+        self._pd_router_release_fields: tuple[str, ...] = ()
+        self._pd_decode_peer_ids: set[str] = set()
         self._pd_peer_idx: int = 0
         self._placement_group = placement_group
 
@@ -375,6 +410,34 @@ class vLLMHttpServer:
         self._pd_decode_peers = list(decode_peers)
         self._pd_prefill_side_channel_port = prefill_side_channel_port
         self._pd_prefill_engine_id = prefill_engine_id
+        self._pd_router = None
+        config_path = (self.config.custom or {}).get("pd_router_config_path")
+        # Keep custom PD decode routing disabled on GPU until it has been validated there.
+        if not config_path or get_device_name() != "npu":
+            return
+
+        try:
+            addresses = await asyncio.gather(*(peer.get_server_address.remote() for peer in decode_peers))
+            servers = {}
+            for (host, port), peer in zip(addresses, decode_peers, strict=True):
+                address = f"[{host}]" if is_valid_ipv6_address(host) else host
+                servers[f"http://{address}:{port}"] = peer
+            # Each prefill server owns a separate router actor for decode selection and cache tracking.
+            router = get_router_handle(
+                servers,
+                router_config_path=config_path,
+                full_determinism=getattr(self.config, "full_determinism", False),
+            )
+            acquire, release = await asyncio.gather(
+                router.require_acquire_fields.remote(), router.require_release_fields.remote()
+            )
+            self._pd_router_acquire_fields = tuple(acquire)
+            self._pd_router_release_fields = tuple(release)
+            self._pd_decode_peer_ids = set(servers)
+            self._pd_router = router
+            logger.info("PD decode router: %s (%d peers)", config_path, len(servers))
+        except Exception as exc:
+            logger.warning("PD decode router %r failed to build; falling back to round-robin: %s", config_path, exc)
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
         if self.node_rank != 0:
@@ -703,6 +766,7 @@ class vLLMHttpServer:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
         """
+        # Select a peer only once. The local prefill call re-enters generate with KV transfer parameters.
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,
@@ -949,6 +1013,45 @@ class vLLMHttpServer:
         self._pd_peer_idx += 1
         return peer
 
+    async def _select_decode_peer_for_dispatch(self, routing_key: str, params: dict[str, Any]) -> ActorHandle:
+        router = self._pd_router
+        if router is None:
+            return self._select_decode_peer()
+
+        # The router uses request_id for session affinity and reservation_id for per-call accounting.
+        identity = {"request_id": routing_key, "reservation_id": uuid.uuid4().hex}
+        release_fields = {k: identity[k] for k in self._pd_router_release_fields if k in identity}
+        # Forward only declared fields. Never serialize self or overwrite the routing key with the engine request ID.
+        fields = {
+            k: params[k] for k in self._pd_router_acquire_fields if k in params and k not in {"self", "request_id"}
+        }
+        if "reservation_id" in self._pd_router_acquire_fields:
+            fields["reservation_id"] = identity["reservation_id"]
+
+        async def release():
+            try:
+                server_id, _ = await acquire
+            except Exception:
+                return  # The failed acquire has no server to release.
+            try:
+                await router.release_server.remote(server_id=server_id, **release_fields)
+            except Exception as exc:
+                logger.warning("PD decode router release failed: %s", exc)
+
+        try:
+            if fields.get("prompt_ids") is not None and not isinstance(fields["prompt_ids"], list):
+                fields["prompt_ids"] = list(fields["prompt_ids"])
+            acquire = asyncio.ensure_future(router.acquire_server.remote(request_id=routing_key, **fields))
+            # Register cleanup before awaiting the reply so a cancelled caller can still release the chosen peer.
+            _pd_release.set(release)
+            server_id, peer = await asyncio.shield(acquire)
+        except Exception as exc:
+            logger.warning("PD decode router failed; falling back to round-robin: %s", exc)
+            return self._select_decode_peer()
+        if server_id not in self._pd_decode_peer_ids:
+            raise RuntimeError(f"decode router returned unknown server: {server_id!r}")
+        return peer
+
     def _build_pd_decode_kv_params(
         self,
         prefill_out: TokenOutput,
@@ -984,6 +1087,7 @@ class vLLMHttpServer:
             return None
         return zlib.crc32(str(session_id).encode()) % dp_size
 
+    @_pd_dispatch_scope()
     async def _pd_dispatch(
         self,
         prompt_ids: list[int],
@@ -997,7 +1101,7 @@ class vLLMHttpServer:
         session_id: Optional[str] = None,
     ) -> TokenOutput:
         """Select a round-robin decode peer, run prefill, then dispatch decode."""
-        decode_peer = self._select_decode_peer()
+        decode_peer = await self._select_decode_peer_for_dispatch(session_id or request_id, locals())
         connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.
@@ -1049,6 +1153,16 @@ class vLLMHttpServer:
             session_id=session_id,
         )
 
+    async def _clear_pd_router_cache(self) -> None:
+        if self._pd_router is None:
+            return
+        try:
+            await self._pd_router.clear_sticky_cache.remote()
+        except Exception as exc:
+            # New requests fall back to round-robin. In-flight callbacks retain the original router handle.
+            self._pd_router = None
+            logger.warning("PD decode router cache clear failed (%s). Switching this P to round-robin.", exc)
+
     @RLInsightLogger.trace_state_decorator(
         "wake_up", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
     )
@@ -1061,13 +1175,14 @@ class vLLMHttpServer:
             # processes across all DP shards (unlike collective_rpc which only reaches
             # TP workers within a single shard).
             await self.engine.wake_up(tags=tags or self._get_wake_up_tags())
-            await self._reset_prefix_cache()
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # Directly call engine to wake up without sync weights.
             await self.engine.wake_up(tags=self._get_wake_up_tags())
-            await self._reset_prefix_cache()
-        elif self.rollout_mode == RolloutMode.STANDALONE:
+        else:
             logger.info("skip wake_up in standalone mode")
+            return
+        await self._reset_prefix_cache()
+        await self._clear_pd_router_cache()
 
     @RLInsightLogger.trace_state_decorator(
         "sleep", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1081,8 +1196,10 @@ class vLLMHttpServer:
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # A colocated teacher or reward server can wake without an actor weight upload.
             await self._engine_sleep(level=1)
-        elif self.rollout_mode == RolloutMode.STANDALONE:
+        else:
             logger.info("skip sleep in standalone mode")
+            return
+        await self._clear_pd_router_cache()
 
     async def _engine_sleep(self, level: int):
         # Sleep discards the KV cache and, by default, resets the KV connector, which for a shared store
@@ -1115,6 +1232,7 @@ class vLLMHttpServer:
 
             await self.engine.reset_mm_cache()
             await self.engine.reset_encoder_cache()
+            await self._clear_pd_router_cache()
 
     @RLInsightLogger.trace_state_decorator(
         "release_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
