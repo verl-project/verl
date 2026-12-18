@@ -261,7 +261,7 @@ def _megatron_gptmodel_postprocess(
     return logits.transpose(0, 1).contiguous()
 
 
-def patch_mtp_layer_get_embeddings(model: torch.nn.Module):
+def patch_mtp_layer_get_embeddings(model: torch.nn.Module, detach_encoder: bool = True):
     """Patch the _get_embeddings method of MultiTokenPredictionLayer"""
     from megatron.core.models.gpt.gpt_model import GPTModel
     from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
@@ -288,9 +288,16 @@ def patch_mtp_layer_get_embeddings(model: torch.nn.Module):
         for layer in target_layers:
             if hasattr(layer, "_get_embeddings_backup"):
                 continue
-            layer._get_embeddings_has_padding_mask = "padding_mask" in signature(layer._get_embeddings).parameters
+            has_padding_mask = "padding_mask" in signature(layer._get_embeddings).parameters
+            if detach_encoder:
+                get_embeddings = _patched_get_embeddings_for_detach
+            elif has_padding_mask and not _ROLL_TENSOR_HAS_FILL_VALUE:
+                get_embeddings = _get_embeddings_with_legacy_padding
+            else:
+                continue
+            layer._get_embeddings_has_padding_mask = has_padding_mask
             layer._get_embeddings_backup = layer._get_embeddings
-            layer._get_embeddings = _patched_get_embeddings_for_detach.__get__(layer, layer.__class__)
+            layer._get_embeddings = get_embeddings.__get__(layer, layer.__class__)
             patched_count += 1
         if patched_count:
             print(f"Found and patched {patched_count} MTP layer(s) in any of the actor modules")
@@ -418,6 +425,45 @@ def unpatch_mtp_layer_checkpointed_forward(model: torch.nn.Module):
     return False
 
 
+def _roll_mtp_padding_mask(layer, padding_mask, input_ids, packed_seq_params):
+    # Packed boundaries refer to the entire CP-local sequence, including tokens on other TP ranks.
+    sp_sharded = padding_mask.size(-1) != input_ids.size(-1)
+    if sp_sharded:
+        padding_mask = tensor_parallel.gather_from_sequence_parallel_region(
+            padding_mask.transpose(0, 1).contiguous(), tensor_parallel_output_grad=False, group=layer.tp_group
+        ).transpose(0, 1)
+    # A zero inserted at a sequence end means the next token is invalid.
+    valid, _ = roll_tensor(
+        ~padding_mask,
+        shifts=-1,
+        dims=-1,
+        cp_group=_resolve_cp_group(layer, packed_seq_params),
+        packed_seq_params=packed_seq_params,
+    )
+    padding_mask = ~valid
+    if sp_sharded:
+        padding_mask = (
+            tensor_parallel.scatter_to_sequence_parallel_region(
+                padding_mask.transpose(0, 1).contiguous(), group=layer.tp_group
+            )
+            .transpose(0, 1)
+            .contiguous()
+        )
+    return padding_mask
+
+
+def _get_embeddings_with_legacy_padding(
+    self, input_ids, position_ids, embedding, hidden_states, packed_seq_params=None, padding_mask=None
+):
+    outputs = self._get_embeddings_backup(
+        input_ids, position_ids, embedding, hidden_states, packed_seq_params=packed_seq_params
+    )
+    if padding_mask is None:
+        return outputs
+    padding_mask = _roll_mtp_padding_mask(self, padding_mask, input_ids, packed_seq_params)
+    return (*outputs[:2], padding_mask, *outputs[3:])
+
+
 def _patched_get_embeddings_for_detach(
     self,
     input_ids: torch.Tensor,
@@ -462,15 +508,7 @@ def _patched_get_embeddings_for_detach(
         packed_seq_params=packed_seq_params,
     )
     if padding_mask is not None:
-        roll_kwargs = {"fill_value": True} if _ROLL_TENSOR_HAS_FILL_VALUE else {}
-        padding_mask, _ = roll_tensor(
-            padding_mask,
-            shifts=-1,
-            dims=-1,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            **roll_kwargs,
-        )
+        padding_mask = _roll_mtp_padding_mask(self, padding_mask, input_ids, packed_seq_params)
 
     # embedding computation - you can modify this part
     decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
@@ -564,5 +602,4 @@ def patch_engine_mtp(module, model_config):
     for m in modules:
         patch_postprocess(m)
         patch_mtp_layer_checkpointed_forward(m)
-        if model_config.mtp.detach_encoder:
-            patch_mtp_layer_get_embeddings(m)
+        patch_mtp_layer_get_embeddings(m, detach_encoder=model_config.mtp.detach_encoder)

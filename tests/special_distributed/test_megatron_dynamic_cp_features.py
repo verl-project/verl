@@ -142,12 +142,8 @@ def test_mtp_roll_and_backward_use_each_microbatch_cp_group():
     local_ids, packed, position_ids = preprocess_thd_engine(input_ids, local_cp_size=cp_size)
     expected_labels, _ = roll_tensor(local_ids, cp_group=packed.cp_group, packed_seq_params=packed)
     padding_mask = torch.zeros_like(local_ids, dtype=torch.bool)
-    expected_padding, _ = roll_tensor(
-        padding_mask,
-        cp_group=packed.cp_group,
-        packed_seq_params=packed,
-        fill_value=True,
-    )
+    # All IDs in this fixture are positive, so only the inserted boundary token is zero.
+    expected_padding = expected_labels == 0
 
     layer = SimpleNamespace(cp_group=parallel_state.get_context_parallel_group(), _get_embeddings_has_padding_mask=True)
     rolled_ids, _, rolled_padding, _, _ = _patched_get_embeddings_for_detach(
