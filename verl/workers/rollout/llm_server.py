@@ -72,6 +72,44 @@ class RolloutPool:
     server_handles: list["ray.actor.ActorHandle"]
 
 
+# stop_reason of a request that a TailMigrationLoadBalancer aborted mid-generation to continue it on another server
+MIGRATED = "migrated"
+
+
+def _merge_resumed_output(final_output: TokenOutput, output: TokenOutput) -> None:
+    """Append one generate attempt's ``output`` (a continuation of ``final_output``) in place."""
+    final_output.token_ids.extend(output.token_ids)
+    if output.log_probs is not None:
+        final_output.log_probs.extend(output.log_probs)
+    # On partial rollout resume the model version may differ, so keep
+    # existing routing and only append routing for newly generated tokens.
+    if output.routed_experts is not None and len(output.token_ids) > 0:
+        if final_output.routed_experts is None:
+            final_output.routed_experts = output.routed_experts
+        else:
+            final_output.routed_experts = np.concatenate(
+                [final_output.routed_experts, output.routed_experts[-len(output.token_ids) :]]
+            )
+    if output.num_preempted is not None:
+        final_output.num_preempted = (final_output.num_preempted or 0) + output.num_preempted
+    # sampler top-k heads for score centering, one row per newly generated token
+    for key in ("response_topk_ids", "response_topk_log_probs"):
+        if key in output.extra_fields:
+            previous = final_output.extra_fields.get(key)
+            final_output.extra_fields[key] = (
+                output.extra_fields[key] if previous is None else np.concatenate([previous, output.extra_fields[key]])
+            )
+    if "response_topk_ids" in output.extra_fields:
+        current = output.extra_fields.get("response_support_complete")
+        if current is None:
+            current = np.zeros(len(output.extra_fields["response_topk_ids"]), dtype=np.bool_)
+        previous = final_output.extra_fields.get("response_support_complete")
+        if previous is None:
+            previous = np.zeros(len(final_output.token_ids) - len(output.token_ids), dtype=np.bool_)
+        final_output.extra_fields["response_support_complete"] = np.concatenate([previous, current])
+    final_output.stop_reason = output.stop_reason
+
+
 class LLMServerClient:
     """
     A class to manage multiple OpenAI compatible LLM servers. This class provides
@@ -150,6 +188,89 @@ class LLMServerClient:
         Returns:
             TokenOutput | DiffusionOutput: token or diffusion output
         """
+        gen_kwargs = dict(
+            image_data=image_data,
+            video_data=video_data,
+            audio_data=audio_data,
+            mm_processor_kwargs=mm_processor_kwargs,
+            **kwargs,
+        )
+        output = await self._generate_once(
+            request_id, prompt_ids=prompt_ids, sampling_params=sampling_params, **gen_kwargs
+        )
+        if getattr(output, "stop_reason", None) != MIGRATED:
+            return output
+        return await self._continue_migrated(output, request_id, prompt_ids, sampling_params, gen_kwargs)
+
+    def _configured_response_length(self) -> Optional[int]:
+        """Per-response token budget from the rollout config, or ``None`` when unavailable.
+
+        Tests and lightweight callers may pass a config stub without the rollout section; in that
+        case the resume loop keeps its previous behaviour of deferring to the server default.
+        """
+        rollout_config = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
+        response_length = getattr(rollout_config, "response_length", None)
+        if isinstance(response_length, int) and response_length > 0:
+            return response_length
+        return None
+
+    async def _continue_migrated(
+        self,
+        first: TokenOutput,
+        request_id: str,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        gen_kwargs: dict[str, Any],
+    ) -> TokenOutput:
+        """Continue a request the load balancer moved mid-generation (``stop_reason == "migrated"``).
+
+        The balancer has already re-pinned the session, so re-acquiring lands on the new server, which
+        re-prefills prompt + tokens generated so far and continues within the remaining token budget.
+        """
+        final_output = first
+        final_output.token_ids = list(final_output.token_ids)
+        if final_output.log_probs is not None:
+            final_output.log_probs = list(final_output.log_probs)
+        prompt_ids = normalize_token_ids(prompt_ids)
+        sampling_params = dict(sampling_params)
+        limit_key = next((k for k in ("max_tokens", "max_new_tokens") if k in sampling_params), None)
+        budget = sampling_params.get(limit_key) if limit_key else None
+        if budget is None:
+            # pin the budget the server's default granted the first attempt
+            limit_key, budget = "max_tokens", self._configured_response_length()
+            rollout_config = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
+            prompt_length = getattr(rollout_config, "prompt_length", None)
+            if budget is not None and isinstance(prompt_length, int) and prompt_length > 0:
+                budget = min(budget, prompt_length + budget - len(prompt_ids))
+        while final_output.stop_reason == MIGRATED:
+            if budget is not None:
+                if len(final_output.token_ids) >= budget:
+                    final_output.stop_reason = "length"
+                    break
+                sampling_params[limit_key] = budget - len(final_output.token_ids)
+            output = await self._generate_once(
+                request_id,
+                prompt_ids=prompt_ids + final_output.token_ids,
+                sampling_params=sampling_params,
+                **gen_kwargs,
+            )
+            _merge_resumed_output(final_output, output)
+            final_output.extra_fields["max_global_steps"] = output.extra_fields.get("global_steps")
+        return final_output
+
+    async def _generate_once(
+        self,
+        request_id,
+        *,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        image_data: Optional[list[Any]] = None,
+        video_data: Optional[list[Any]] = None,
+        audio_data: Optional[list[Any]] = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> TokenOutput:
+        """One generate call on one server: acquire, request, release."""
         server_id, server = await self._acquire_server(
             request_id,
             prompt_ids=prompt_ids,
@@ -242,18 +363,6 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 else:
                     raise
 
-    def _configured_response_length(self) -> Optional[int]:
-        """Per-response token budget from the rollout config, or ``None`` when unavailable.
-
-        Tests and lightweight callers may pass a config stub without the rollout section; in that
-        case the resume loop keeps its previous behaviour of deferring to the server default.
-        """
-        rollout_config = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
-        response_length = getattr(rollout_config, "response_length", None)
-        if isinstance(response_length, int) and response_length > 0:
-            return response_length
-        return None
-
     @rollout_trace_op
     async def generate(
         self,
@@ -333,38 +442,7 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             )
 
             # 2. merge output into final_output
-            final_output.token_ids.extend(output.token_ids)
-            if output.log_probs is not None:
-                final_output.log_probs.extend(output.log_probs)
-            # On partial rollout resume the model version may differ, so keep
-            # existing routing and only append routing for newly generated tokens.
-            if output.routed_experts is not None and len(output.token_ids) > 0:
-                if final_output.routed_experts is None:
-                    final_output.routed_experts = output.routed_experts
-                else:
-                    final_output.routed_experts = np.concatenate(
-                        [final_output.routed_experts, output.routed_experts[-len(output.token_ids) :]]
-                    )
-            if output.num_preempted is not None:
-                final_output.num_preempted += output.num_preempted
-            # sampler top-k heads for score centering, one row per newly generated token
-            for key in ("response_topk_ids", "response_topk_log_probs"):
-                if key in output.extra_fields:
-                    previous = final_output.extra_fields.get(key)
-                    final_output.extra_fields[key] = (
-                        output.extra_fields[key]
-                        if previous is None
-                        else np.concatenate([previous, output.extra_fields[key]])
-                    )
-            if "response_topk_ids" in output.extra_fields:
-                current = output.extra_fields.get("response_support_complete")
-                if current is None:
-                    current = np.zeros(len(output.extra_fields["response_topk_ids"]), dtype=np.bool_)
-                previous = final_output.extra_fields.get("response_support_complete")
-                if previous is None:
-                    previous = np.zeros(len(final_output.token_ids) - len(output.token_ids), dtype=np.bool_)
-                final_output.extra_fields["response_support_complete"] = np.concatenate([previous, current])
-            final_output.stop_reason = output.stop_reason
+            _merge_resumed_output(final_output, output)
 
             # carry the initial prefill's prefix-cache hit count forward
             if num_cached_tokens is None:
