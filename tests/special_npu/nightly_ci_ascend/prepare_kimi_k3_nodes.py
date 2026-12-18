@@ -112,7 +112,11 @@ def prepare_node(root, patches, *, worker):
 
     digest = hashlib.sha256()
     for path in sorted(package.rglob("*.py")):
-        digest.update(path.relative_to(package).as_posix().encode())
+        relative = path.relative_to(package).as_posix()
+        # A docs-only commit can change the generated version metadata between images.
+        if relative == "_version.py":
+            continue
+        digest.update(relative.encode())
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
