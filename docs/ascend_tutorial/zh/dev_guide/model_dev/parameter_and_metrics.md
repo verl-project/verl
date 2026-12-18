@@ -157,7 +157,7 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 | `actor_rollout_ref.rollout.multi_turn.max_parallel_calls` | `1` | 最大并行工具调用数 |
 | `actor_rollout_ref.rollout.multi_turn.max_tool_response_length` | `256` | 工具响应最大长度 |
 | `actor_rollout_ref.rollout.multi_turn.tool_response_truncate_side` | `middle` | 工具响应截断方向 |
-| `actor_rollout_ref.rollout.multi_turn.use_inference_chat_template` | `false` | 是否使用推理聊天模板 |
+| `actor_rollout_ref.rollout.multi_turn.use_inference_chat_template` | `false` | 已废弃；在 agent-loop rollout 路径中不生效 |
 | `actor_rollout_ref.rollout.multi_turn.tokenization_sanity_check_mode` | `strict` | 分词完整性检查模式 |
 | `actor_rollout_ref.rollout.multi_turn.format` | `hermes` | 多轮对话格式 |
 | `actor_rollout_ref.rollout.multi_turn.num_repeat_rollouts` | `null` | 重复rollout次数 |

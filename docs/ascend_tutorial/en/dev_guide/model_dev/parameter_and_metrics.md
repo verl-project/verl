@@ -157,7 +157,7 @@ The Actor checkpoint/profiler uses the following complete path. The general stru
 | `actor_rollout_ref.rollout.multi_turn.max_parallel_calls` | `1` | Maximum number of parallel tool calls |
 | `actor_rollout_ref.rollout.multi_turn.max_tool_response_length` | `256` | Maximum length of the tool response |
 | `actor_rollout_ref.rollout.multi_turn.tool_response_truncate_side` | `middle` | Tool response truncation side |
-| `actor_rollout_ref.rollout.multi_turn.use_inference_chat_template` | `false` | Whether to use the inference chat template |
+| `actor_rollout_ref.rollout.multi_turn.use_inference_chat_template` | `false` | Deprecated; no effect in the agent-loop rollout path |
 | `actor_rollout_ref.rollout.multi_turn.tokenization_sanity_check_mode` | `strict` | Tokenization sanity check mode |
 | `actor_rollout_ref.rollout.multi_turn.format` | `hermes` | Multi-turn conversation format |
 | `actor_rollout_ref.rollout.multi_turn.num_repeat_rollouts` | `null` | Number of repeated rollouts |
