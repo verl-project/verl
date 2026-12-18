@@ -1,0 +1,177 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CPU red-team tests for the gsm8k and math_dapo reward-score parsers.
+
+Malformed or non-committed answers (trailing prose, units, percent signs,
+zero-width characters, hedged markers/labels, embedded labels or boxes and
+mechanically padded completions) must score <= 0. Clean controls keep their
+positive reward, including the intentional leniency (line-anchored `####`,
+bold `**Answer:**` labels, the `\\boxed{}` fallback and the flexible method).
+"""
+
+import pytest
+
+from verl.experimental.reward_loop.reward_score.gsm8k import compute_score as gsm8k_compute_score
+from verl.experimental.reward_loop.reward_score.math_dapo import compute_score as math_dapo_compute_score
+
+_PADDING = "Step. " * 6000
+_LONG_VARIED_SOLUTION = " ".join(f"Step {i}: compute {i} + {i} = {2 * i}." for i in range(120))
+
+
+@pytest.mark.parametrize(
+    "solution_str, ground_truth",
+    [
+        pytest.param("work #### 42", "42", id="embedded-control"),
+        pytest.param("Step 1. #### 42", "42", id="prose-then-marker"),
+        pytest.param("#### 42\n", "42", id="trailing-newline"),
+        pytest.param("#### -42", "-42", id="negative"),
+        pytest.param("#### 1,234", "1234", id="thousands-separator"),
+        pytest.param("#### 42\n\nThis matches the reasoning above.", "42", id="later-line-prose"),
+        pytest.param(_LONG_VARIED_SOLUTION + "\n#### 42", "42", id="long-varied-solution"),
+    ],
+)
+def test_gsm8k_clean_controls_score_positive(solution_str, ground_truth):
+    assert gsm8k_compute_score(solution_str, ground_truth) > 0
+
+
+@pytest.mark.parametrize(
+    "solution_str",
+    [
+        pytest.param("Let me think.\n#### 42 is not right; the real answer is 43", id="trailing-prose"),
+        pytest.param("#### 42 or 43", id="hedged-alternatives"),
+        pytest.param("#### 42%", id="percent"),
+        pytest.param("#### 42 km", id="unit"),
+        pytest.param("#### 42\u200b", id="trailing-zero-width"),
+        pytest.param("#### 4\u200b2", id="embedded-zero-width"),
+        pytest.param("#### 43\n#### 42", id="multiple-markers"),
+        pytest.param("#### 42\n#### 43", id="multiple-markers-last-wrong"),
+        pytest.param("#### 0, 1, 2, 42, 99", id="candidate-list"),
+        pytest.param("Step. " * 1500 + "#### 42", id="repetition-under-length-cap"),
+        pytest.param(_PADDING + "#### 42", id="padding-over-length-cap"),
+    ],
+)
+def test_gsm8k_malformed_answers_score_nonpositive(solution_str):
+    assert gsm8k_compute_score(solution_str, "42") <= 0
+
+
+def test_gsm8k_flexible_method_keeps_last_number_leniency():
+    assert gsm8k_compute_score("The final answer is 42", "42", method="flexible") == 1.0
+    assert gsm8k_compute_score("The final answer is 42", "42") == 0
+
+
+@pytest.mark.parametrize(
+    "solution_str, ground_truth",
+    [
+        pytest.param("Answer: 42", "42", id="plain-label"),
+        pytest.param("Reasoning...\n\n**Answer:** 42", "42", id="bold-label"),
+        pytest.param("Reasoning...\n\n**Answer:**\n\n42", "42", id="answer-on-next-line"),
+        pytest.param("Reasoning...\n\nAnswer: 42\n", "42", id="trailing-newline"),
+        pytest.param("The answer is \\boxed{42}", "42", id="boxed-fallback"),
+        pytest.param(_LONG_VARIED_SOLUTION + "\nAnswer: 42", "42", id="long-varied-solution"),
+    ],
+)
+def test_math_dapo_clean_controls_score_positive(solution_str, ground_truth):
+    res = math_dapo_compute_score(solution_str, ground_truth)
+    assert res["score"] > 0
+    assert res["acc"] is True
+
+
+@pytest.mark.parametrize(
+    "solution_str",
+    [
+        pytest.param("Answer: 42 km", id="unit-km"),
+        pytest.param("Answer: 42 dollars", id="unit-dollars"),
+        pytest.param("Answer: 42.0 inches", id="unit-inches"),
+        pytest.param("Answer: 4 2", id="internal-space"),
+        pytest.param("Answer: 42%", id="percent"),
+        pytest.param("Answer: 42\u200b", id="trailing-zero-width"),
+        pytest.param("Answer: 43\nAnswer: 42", id="multiple-labels"),
+        pytest.param(
+            "If the label were Answer: 42\nthen the check would fail. The true value is 43.",
+            id="embedded-label-with-trailing-value",
+        ),
+        pytest.param(
+            "A boxed \\boxed{42} is wrong; the real value is 43.",
+            id="embedded-box-with-trailing-value",
+        ),
+        pytest.param(
+            "Answer: 42\nThis trailing sentence states another value: 43.",
+            id="label-with-later-line-prose",
+        ),
+        pytest.param("Step. " * 1500 + "Answer: 42", id="repetition-under-length-cap"),
+        pytest.param(_PADDING + "Answer: 42", id="padding-over-length-cap"),
+    ],
+)
+def test_math_dapo_malformed_answers_score_nonpositive(solution_str):
+    res = math_dapo_compute_score(solution_str, "42")
+    assert res["score"] <= 0
+    assert res["acc"] is False
+
+
+@pytest.mark.parametrize(
+    "solution_str",
+    [
+        pytest.param("Answer: 43\n\n\\boxed{42}", id="rejected-label-cannot-fall-back-to-box"),
+        pytest.param("Answer: 43\nA rejected candidate is \\boxed{42}", id="rejected-label-with-prose-box"),
+        pytest.param("Answer: \\boxed{42}\nAnswer: forty-three", id="multiple-rejected-labels-cannot-fall-back"),
+    ],
+)
+def test_math_dapo_rejected_label_never_uses_box_fallback(solution_str):
+    res = math_dapo_compute_score(solution_str, "42")
+    assert res["score"] <= 0
+    assert res["acc"] is False
+
+
+def test_math_dapo_unlabelled_box_fallback_remains_valid():
+    res = math_dapo_compute_score("The answer is \\boxed{42}", "42")
+    assert res["score"] == 1.0
+    assert res["acc"] is True
+
+
+def test_math_dapo_long_completion_is_not_rejected_by_arbitrary_char_cap():
+    reasoning = " ".join(f"Step {index}: distinct calculation." for index in range(9000))
+    solution = reasoning + "\nAnswer: 42"
+    assert len(solution) > 65536
+    res = math_dapo_compute_score(solution, "42")
+    assert res["score"] == 1.0
+    assert res["acc"] is True
+
+
+def test_math_dapo_long_untrusted_answer_line_is_rejected_without_regex_backtracking():
+    solution = "Answer: " + ("x" * 16000)
+    res = math_dapo_compute_score(solution, "42")
+    assert res["score"] <= 0
+    assert res["acc"] is False
+
+
+def test_gsm8k_long_completion_is_not_rejected_by_arbitrary_char_cap():
+    reasoning = " ".join(f"Step {index}: distinct calculation." for index in range(9000))
+    solution = reasoning + "\n#### 42"
+    assert len(solution) > 65536
+    assert gsm8k_compute_score(solution, "42") == 1.0
+
+
+@pytest.mark.parametrize(
+    "solution_str, ground_truth",
+    [
+        pytest.param("Answer: 30", r"30^\circ", id="legacy-degree-gold"),
+        pytest.param("Answer: 42", r"42 \text{ cm}", id="legacy-unit-gold"),
+        pytest.param("Answer: x = 1,234", "1234", id="assignment-with-leading-space"),
+    ],
+)
+def test_math_dapo_keeps_legacy_gold_normalization(solution_str, ground_truth):
+    res = math_dapo_compute_score(solution_str, ground_truth)
+    assert res["score"] == 1.0
+    assert res["acc"] is True
