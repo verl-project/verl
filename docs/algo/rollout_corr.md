@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 12/08/2026.
+Last updated: 12/18/2026.
 
 ---
 
@@ -271,6 +271,28 @@ Apply batch normalization to IS weights. Default: `False`
 - Reduces variance by ensuring average weight is 1.0 per batch
 - Applied AFTER truncation to preserve truncation semantics
 - Only affects IS weight values, not rejection sampling
+
+**Implementation scope and tradeoff:** Normalization uses the truncated weights
+and original valid mask from the current helper invocation, before rejection
+sampling. Token IS divides by the valid-token weight mean; sequence IS divides
+by the mean of one weight per valid sequence, excluding empty rows. Distributed
+calls reduce weight sums and counts within the supplied DP group.
+
+In bypass mode these weights depend on the current training policy, and the
+helper runs during each micro-step. Its DP reduction covers that step's
+micro-batches across the group, rather than all micro-steps in the complete
+optimizer-update mini-batch. This deliberately uses partial statistics to retain
+the existing training forward and avoid adding a separate current-policy
+forward for a shared mini-batch normalizer. It differs from normalization over
+the complete mini-batch: changing the micro-batch partition can change IS
+coefficients, accumulated loss and gradients. The shared loss denominators do
+not remove this difference. The cost tradeoff has not been benchmarked here.
+
+In decoupled mode, the helper uses the frozen old-policy log-probabilities and
+normalizes over the batch supplied by the caller; slicing precomputed weights
+does not recompute their normalizer. See [the mathematical scope note](rollout_corr_math.md#34-batch-normalization)
+for the distinction between a complete mini-batch normalizer and the retained
+micro-step approximation.
 
 ### `rollout_rs` (str or null)
 
@@ -822,7 +844,9 @@ IS weights (`rollout_is_weights`) go through a fixed processing pipeline:
 
 **Stage 4: Optional Batch Normalization**
 
-- If `rollout_is_batch_normalize=True`: Normalize weights to mean=1.0 within batch
+- If `rollout_is_batch_normalize=True`: Normalize weights to mean=1.0 within the
+  helper call's batch (the current DP micro-step in bypass mode; see the scope
+  note above)
 - Applied after truncation to preserve truncation semantics
 
 **Rejection Sampling (Separate Mechanism)**

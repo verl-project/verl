@@ -1192,8 +1192,7 @@ def agg_loss(
         dp_size: data parallel size
         batch_num_tokens: number of valid tokens in global batch
         global_batch_size: global batch size
-        loss_scale_factor: scale factor for "seq-mean-token-sum-norm" mode. If None, uses loss_mask.shape[-1].
-            Set this to a constant value to ensure consistent normalization throughout training.
+        loss_scale_factor: Positive fixed horizon required for "seq-mean-token-sum-norm".
 
     Returns:
         loss: `a scalar torch.Tensor`
@@ -1220,23 +1219,30 @@ def agg_loss(
         seq_losses = torch.sum(loss_mat * loss_mask, dim=-1)  # token-sum
         seq_mask = (torch.sum(loss_mask, dim=-1) > 0).float()  # exclude fully masked sequences
         if global_batch_size is None:
-            if dp_size > 1:
-                raise ValueError("global_batch_size is required when dp_size > 1")
+            if dp_size > 1 or batch_num_tokens is not None:
+                raise ValueError("global_batch_size is required for an optimizer window")
             global_batch_size = seq_mask.sum()
+        global_batch_size = (
+            global_batch_size.clamp(min=1) if isinstance(global_batch_size, torch.Tensor) else max(global_batch_size, 1)
+        )
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
         if loss_agg_mode == "seq-mean-token-sum-norm":
-            if loss_scale_factor is None:
-                horizon = loss_mask.shape[-1]
-                loss_scale_factor = horizon
+            if loss_scale_factor is None or loss_scale_factor <= 0:
+                raise ValueError(
+                    "seq-mean-token-sum-norm requires a positive loss_scale_factor; use rollout.response_length"
+                )
             loss /= loss_scale_factor
     elif loss_agg_mode == "seq-mean-token-mean":
         seq_mask = torch.sum(loss_mask, dim=-1)  # per-sequence token count
         seq_losses = torch.sum(loss_mat * loss_mask, dim=-1) / (seq_mask + 1e-8)  # token-mean
         seq_mask = (seq_mask > 0).float()  # exclude fully masked sequences
         if global_batch_size is None:
-            if dp_size > 1:
-                raise ValueError("global_batch_size is required when dp_size > 1")
+            if dp_size > 1 or batch_num_tokens is not None:
+                raise ValueError("global_batch_size is required for an optimizer window")
             global_batch_size = seq_mask.sum()
+        global_batch_size = (
+            global_batch_size.clamp(min=1) if isinstance(global_batch_size, torch.Tensor) else max(global_batch_size, 1)
+        )
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
@@ -1255,6 +1261,7 @@ def compute_policy_loss(
     cliprange_high=None,
     clip_ratio_c=3.0,
     loss_agg_mode: str = "token-mean",
+    loss_scale_factor: Optional[int] = None,
 ):
     """
     Compute the clipped policy objective and related metrics for PPO.
@@ -1283,6 +1290,8 @@ def compute_policy_loss(
             Defaults to 3.0.
         loss_agg_mode (str, optional):
             Aggregation mode for `agg_loss`. Defaults to "token-mean".
+        loss_scale_factor (int, optional):
+            Positive fixed horizon required for "seq-mean-token-sum-norm".
     """
     assert clip_ratio_c > 1.0, (
         "The lower bound of the clip_ratio_c for dual-clip PPO should be greater than 1.0,"
@@ -1315,7 +1324,12 @@ def compute_policy_loss(
     )
 
     pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
-    pg_loss = agg_loss(loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+    pg_loss = agg_loss(
+        loss_mat=pg_losses,
+        loss_mask=response_mask,
+        loss_agg_mode=loss_agg_mode,
+        loss_scale_factor=loss_scale_factor,
+    )
 
     return pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower
 
@@ -2056,7 +2070,17 @@ def compute_policy_loss_geo_mean(
         )
         pg_losses = pg_losses * seq_is_weights
 
-    pg_loss = torch.mean(pg_losses)
+    # Each call contributes to the optimizer-window sequence mean, including DP=1.
+    if config.global_batch_info.get("global_batch_size") is None:
+        raise ValueError("geo_mean requires an optimizer-window global_batch_size")
+    if config.global_batch_info.get("dp_size", 1) <= 0:
+        raise ValueError("geo_mean requires a positive dp_size")
+    pg_loss = agg_loss(
+        pg_losses.unsqueeze(-1),
+        (response_mask_sum > 0).unsqueeze(-1),
+        "seq-mean-token-sum",
+        **config.global_batch_info,
+    )
 
     # higher: ratio is too large that need clamp to clip_high (when adv > 0)
     clipped = torch.ne(negative_approx_kl, negative_approx_kl_clamp)
@@ -2224,12 +2248,15 @@ def compute_policy_loss_triage(
     return pg_loss, pg_metrics
 
 
-def compute_entropy_loss(logits, response_mask, loss_agg_mode: str = "token-mean"):
+def compute_entropy_loss(
+    logits, response_mask, loss_agg_mode: str = "token-mean", loss_scale_factor: Optional[int] = None
+):
     """Compute categorical entropy loss (For backward compatibility)
 
     Args:
         logits (torch.Tensor): shape is (bs, response_length, vocab_size)
         response_mask (torch.Tensor): shape is (bs, response_length)
+        loss_scale_factor: Positive fixed horizon required for "seq-mean-token-sum-norm".
 
     Returns:
         entropy: a scalar torch.Tensor
@@ -2237,7 +2264,12 @@ def compute_entropy_loss(logits, response_mask, loss_agg_mode: str = "token-mean
     """
     # compute entropy
     token_entropy = verl_F.entropy_from_logits(logits)  # (bs, response_len)
-    entropy_loss = agg_loss(loss_mat=token_entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+    entropy_loss = agg_loss(
+        loss_mat=token_entropy,
+        loss_mask=response_mask,
+        loss_agg_mode=loss_agg_mode,
+        loss_scale_factor=loss_scale_factor,
+    )
     return entropy_loss
 
 
@@ -2279,7 +2311,7 @@ def compute_value_loss(
         global_batch_size (Optional[int], optional):
             Global batch size, forwarded to `agg_loss` for the seq-mean modes. Defaults to None.
         loss_scale_factor (Optional[int], optional):
-            Scale factor for the "seq-mean-token-sum-norm" mode, forwarded to `agg_loss`. Defaults to None.
+            Positive fixed horizon required for "seq-mean-token-sum-norm", forwarded to `agg_loss`.
 
     Returns:
         vf_loss (torch.FloatTensor):
@@ -2546,6 +2578,7 @@ def compute_policy_loss_bypass_mode(
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
     sc_correction: Optional[torch.Tensor] = None,
+    dp_group=None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Bypass mode policy loss supporting both REINFORCE and PPO-clip.
 
@@ -2633,6 +2666,8 @@ def compute_policy_loss_bypass_mode(
                 rollout_is_batch_normalize=rollout_is_batch_normalize,
                 rollout_rs=rollout_rs,
                 rollout_rs_threshold=rollout_rs_threshold,
+                dp_group=dp_group,
+                dp_size=config.global_batch_info.get("dp_size"),
             )
         )
 

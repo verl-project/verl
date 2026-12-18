@@ -1700,11 +1700,14 @@ class PPOTrainer(ABC):
 
         # 3. calculate actor entroy metrics
         actor_config = self.config.actor_rollout_ref.actor
+        loss_scale_factor = actor_config.loss_scale_factor
+        if actor_config.loss_agg_mode == "seq-mean-token-sum-norm" and loss_scale_factor is None:
+            loss_scale_factor = self.config.actor_rollout_ref.rollout.response_length
         entropy_agg = agg_loss(
             loss_mat=data.batch["entropy"],
             loss_mask=data.batch["response_mask"],
             loss_agg_mode=actor_config.loss_agg_mode,
-            loss_scale_factor=actor_config.loss_scale_factor,
+            loss_scale_factor=loss_scale_factor,
         )
         old_log_prob_metrics = {
             "actor/entropy": entropy_agg.detach().item(),
@@ -1853,6 +1856,7 @@ class PPOTrainer(ABC):
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.critic.ppo_epochs,
             "seed": self.config.critic.data_loader_seed,
+            "rollout_response_length": self.config.actor_rollout_ref.rollout.response_length,
             "dataloader_kwargs": {"shuffle": self.config.critic.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
@@ -1899,6 +1903,7 @@ class PPOTrainer(ABC):
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
             "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
+            "rollout_response_length": self.config.actor_rollout_ref.rollout.response_length,
             "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }

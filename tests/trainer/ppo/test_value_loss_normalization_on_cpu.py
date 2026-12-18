@@ -52,17 +52,14 @@ def _make_value_batch(batch_size, resp_len, seed=0, lengths=None):
 def _global_kwargs(mask, mode, dp_size=1):
     """The normalization info ``value_loss`` forwards to ``compute_value_loss`` for the given mode.
 
-    ``loss_scale_factor`` stays at its default (None), which ``value_loss`` reads from
-    ``config.loss_scale_factor`` (also None by default). For "seq-mean-token-sum-norm" the None
-    scale factor falls back to the padded width, so invariance below holds because all micro-batches
-    share the same width; in the engine, differing padded widths need a constant
-    ``loss_scale_factor`` (the same requirement the actor has).
+    Dr.GRPO requires a fixed optimizer-window horizon, also supplied by ``value_loss``.
     """
     return {
         "loss_agg_mode": mode,
         "dp_size": dp_size,
         "batch_num_tokens": int(mask.sum()),
         "global_batch_size": mask.shape[0],
+        "loss_scale_factor": mask.shape[-1] if mode == "seq-mean-token-sum-norm" else None,
     }
 
 

@@ -370,12 +370,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
             if self.engine.is_mp_src_rank_with_outputs():
                 actor_output = [tu.get(output, "metrics") for output in output_lst]
                 metrics = {}
+                dp_size = self.engine.get_data_parallel_size()
                 for output in actor_output:
                     for key, val in output.items():
                         # flattn dp and micro batch
                         if isinstance(val, list):
                             output[key] = (
-                                Metric.aggregate_dp(val)
+                                Metric.aggregate_dp(val, dp_size=dp_size)
                                 if isinstance(val[0], Metric)
                                 else list(chain.from_iterable(val))
                             )

@@ -22,6 +22,7 @@ import pytest
 import torch
 import transfer_queue as tq
 from omegaconf import OmegaConf
+from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 
 import verl.trainer.ppo.v1.trainer_base as trainer_module
@@ -44,6 +45,47 @@ class _StubTrainer(PPOTrainer):
 
     def on_sample_end(self):
         pass
+
+
+@pytest.mark.parametrize(
+    "mode, override, expected",
+    [("seq-mean-token-sum-norm", None, 5 / 256), ("seq-mean-token-sum-norm", 16, 5 / 16), ("token-mean", None, 2.5)],
+)
+def test_old_log_prob_entropy_resolves_fixed_horizon(mode, override, expected):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {},
+            "actor_rollout_ref": {
+                "actor": {"loss_agg_mode": mode, "loss_scale_factor": override},
+                "rollout": {"response_length": 256, "temperature": 1.0, "calculate_log_probs": False},
+            },
+        }
+    )
+    batch = MagicMock()
+    batch.extra_info = {}
+    batch.__len__.return_value = 2
+    trainer.actor_rollout_wg = MagicMock()
+    trainer.actor_rollout_wg.compute_log_prob.return_value = batch
+    data = TensorDict(
+        {
+            "response_mask": torch.nested.as_nested_tensor([torch.ones(3), torch.ones(1)], layout=torch.jagged),
+            "entropy": torch.nested.as_nested_tensor(
+                [torch.tensor([1.0, 2.0, 3.0, 99.0]), torch.tensor([4.0, 99.0])], layout=torch.jagged
+            ),
+            "log_probs": torch.nested.as_nested_tensor([torch.zeros(4), torch.zeros(2)], layout=torch.jagged),
+        },
+        batch_size=2,
+    )
+    metrics = {}
+    with (
+        patch.object(tq, "kv_batch_get", return_value=data),
+        patch.object(tq, "kv_batch_put", return_value=batch) as put,
+    ):
+        assert trainer._compute_old_log_prob(batch, metrics) is batch
+    assert metrics["actor/entropy"] == pytest.approx(expected)
+    assert set(put.call_args.kwargs["fields"].keys()) == {"old_log_probs", "entropy"}
+    trainer.actor_rollout_wg.compute_log_prob.assert_called_once_with(batch)
 
 
 def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync") -> _StubTrainer:

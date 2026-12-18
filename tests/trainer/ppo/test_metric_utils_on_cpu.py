@@ -241,15 +241,44 @@ class TestMetric(unittest.TestCase):
         self.assertEqual(result, 1.0)
 
     def test_aggregate_dp_mismatched_lengths(self):
-        """Test aggregate_dp raises error with mismatched value lengths."""
+        """SUM averages accumulated contributions when ranks log different numbers of observations."""
         metric1 = Metric(aggregation="sum")
         metric1.extend([1.0, 2.0])
 
         metric2 = Metric(aggregation="sum")
         metric2.extend([3.0, 4.0, 5.0])  # Different length
 
+        self.assertEqual(Metric.aggregate_dp([metric1, metric2]), 7.5)
+
+    def test_aggregate_dp_skipped_observations(self):
+        """MEAN/MIN/MAX ignore missing observations; SUM still divides by the full DP size."""
+        for values, expected in [
+            ([[1.0], [3.0, 5.0]], {"mean": 3.0, "sum": 4.5, "min": 1.0, "max": 5.0}),
+            ([[], [3.0, 5.0]], {"mean": 4.0, "sum": 4.0, "min": 3.0, "max": 5.0}),
+        ]:
+            for aggregation, result in expected.items():
+                with self.subTest(values=values, aggregation=aggregation):
+                    metrics = [Metric(aggregation=aggregation) for _ in values]
+                    for metric, observed in zip(metrics, values, strict=True):
+                        metric.extend(observed)
+                    self.assertEqual(Metric.aggregate_dp(metrics), result)
+
+    def test_aggregate_dp_sum_accounts_for_rank_missing_key(self):
+        """A rank absent from the gathered list still counts in the SUM divisor."""
+        metric = Metric(aggregation="sum")
+        metric.extend([3.0, 5.0])
+        self.assertEqual(Metric.aggregate_dp([metric], dp_size=2), 4.0)
+
+    def test_aggregate_dp_empty_metrics(self):
+        """Empty metric lists preserve their existing NumPy reduction behavior."""
+        self.assertEqual(Metric.aggregate_dp([Metric("sum"), Metric("sum")]), 0.0)
+        with self.assertWarns(RuntimeWarning):
+            self.assertTrue(np.isnan(Metric.aggregate_dp([Metric("mean"), Metric("mean")])))
+        for aggregation in ("min", "max"):
+            with self.subTest(aggregation=aggregation), self.assertRaises(ValueError):
+                Metric.aggregate_dp([Metric(aggregation), Metric(aggregation)])
         with self.assertRaises(ValueError):
-            Metric.aggregate_dp([metric1, metric2])
+            Metric.aggregate_dp([])
 
     def test_from_dict(self):
         """Test from_dict creates Metrics from dictionary."""
