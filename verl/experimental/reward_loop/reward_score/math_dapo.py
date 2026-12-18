@@ -93,6 +93,7 @@ REMOVED_EXPRESSIONS = [
 _UNIT_SUFFIX_RE = re.compile(
     r"(?i)\s*(?:°|\^\{?\\circ\}?|\\text\s*\{\s*(?:cm|km|mm|m|inches?|feet|ft|dollars?|hours?|minutes?|mph|kg|grams?|gm|pounds?|lbs?|miles?|meters?|cents?)\s*\}|cm|km|mm|m|inches?|feet|ft|dollars?|hours?|minutes?|mph|kg|grams?|gm|pounds?|lbs?|miles?|meters?|cents?)$"
 )
+_NUMBER_ONLY_RE = re.compile(r"^[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)$")
 
 
 def _answers_match(prediction: str, ground_truth: str) -> bool:
@@ -107,8 +108,26 @@ def _answers_match(prediction: str, ground_truth: str) -> bool:
     if _UNIT_SUFFIX_RE.search(prediction) is None and _UNIT_SUFFIX_RE.search(ground_truth):
         prediction_value = prediction.strip()
         ground_truth_value = _UNIT_SUFFIX_RE.sub("", ground_truth).strip()
-        return prediction_value == ground_truth_value
+        # Do not treat arbitrary text ending in a unit-like suffix (e.g. "xm")
+        # as a numeric quantity with an omitted unit.
+        return (
+            _NUMBER_ONLY_RE.fullmatch(prediction_value) is not None
+            and _NUMBER_ONLY_RE.fullmatch(ground_truth_value) is not None
+            and prediction_value == ground_truth_value
+        )
     return False
+
+
+def _unwrap_complete_box(final_answer: str) -> str:
+    """Unwrap a boxed expression only when it is the complete answer."""
+    stripped = final_answer.strip()
+    boxed = last_boxed_only_string(stripped)
+    if boxed is None or not stripped.startswith(r"\\boxed{"):
+        return final_answer
+    trailing = stripped[len(boxed) :]
+    if trailing.strip(" \\t\\r\\n.,;:!?"):
+        return final_answer
+    return remove_boxed(boxed)
 
 
 def normalize_final_answer(final_answer: str) -> str:
@@ -136,7 +155,13 @@ def normalize_final_answer(final_answer: str) -> str:
     if dollar_start >= 0:
         dollar_end = final_answer.find("$", dollar_start + 1)
         if dollar_end >= 0:
-            final_answer = "$" + final_answer[dollar_start + 1 : dollar_end] + "$"
+            # Remove only the delimiters. Preserve prefixes/suffixes so that
+            # "$42$ km" cannot be normalized into "$42$" and accepted as 42.
+            final_answer = (
+                final_answer[:dollar_start]
+                + final_answer[dollar_start + 1 : dollar_end]
+                + final_answer[dollar_end + 1 :]
+            )
 
     # Normalize shorthand TeX:
     #  \fracab -> \frac{a}{b}
@@ -147,6 +172,7 @@ def normalize_final_answer(final_answer: str) -> str:
     final_answer = re.sub(r"(frac)([^{])(.)", "frac{\\2}{\\3}", final_answer)
     final_answer = re.sub(r"(sqrt)([^{])", "sqrt{\\2}", final_answer)
     final_answer = final_answer.replace("$", "")
+    final_answer = _unwrap_complete_box(final_answer)
 
     # Normalize numbers
     if final_answer.replace(",", "").isdigit():
@@ -203,6 +229,12 @@ def _boxed_answer(pred: str) -> Optional[str]:
     A later explanation, confirmation, or correction is not part of a committed
     boxed answer; only whitespace and terminal punctuation may follow it.
     """
+    # Accept a balanced math delimiter around the entire boxed expression.
+    pred = pred.strip()
+    if pred.startswith("$") and pred.endswith("$") and pred.count("$") == 2:
+        pred = pred[1:-1].strip()
+    elif pred.startswith(r"\\[") and pred.endswith(r"\\]"):
+        pred = pred[2:-2].strip()
     boxed = last_boxed_only_string(pred)
     if boxed is None:
         return None
