@@ -93,6 +93,14 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             weights = export_weights(weights)
         return weights, peft_config
 
+    def _get_hf_export_per_tensor_param(self):
+        weights, peft_config = super()._get_hf_export_per_tensor_param()
+        if getattr(self, "_is_lora", False):
+            export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
+            if callable(export_weights):
+                weights = export_weights(weights)
+        return weights, peft_config
+
     def _is_cp_enabled(self):
         return self._parallel_state.get_cp_group_size() > 1
 

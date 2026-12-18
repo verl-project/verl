@@ -175,3 +175,26 @@ def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
     assert out is module
     assert len(created) == 1
     assert engine._turbo is created[0]
+
+
+def test_lora_hf_checkpoint_export_delegates_once_to_export_hf_weights(monkeypatch):
+    calls = []
+
+    class _StubTurbo:
+        def export_hf_weights(self, weights):
+            calls.append(True)
+            for name, tensor in weights:
+                yield f"hf.{name}", tensor
+
+    monkeypatch.setattr(
+        transformer_impl.FSDPEngineWithLMHead,
+        "_merged_lora_per_tensor_param",
+        lambda self: iter([("merged.w", torch.ones(2))]),
+    )
+
+    engine = _make_engine(turbo=_StubTurbo())
+    engine._is_lora = True
+    ckpt_weights, peft_config = engine._get_hf_export_per_tensor_param()
+    assert peft_config is None
+    assert [name for name, _ in ckpt_weights] == ["hf.merged.w"]
+    assert len(calls) == 1
