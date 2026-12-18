@@ -65,13 +65,15 @@ class SFTTensorCollator:
 
         tensor_keys = set().union(*(d.keys() for d in batch))
 
-        # Handle tensor values by creating a NestedTensor.
+        # Handle tensor values by creating a NestedTensor. Samples may omit optional keys
+        # (for example mixed text-only / multimodal batches), so inspect each sample's value
+        # instead of indexing batch[0] and assuming every sample has the key.
         for key in tensor_keys:
-            if isinstance(batch[0][key], torch.Tensor):
-                tensors = [item[key] for item in batch]
-                final_batch[key] = nested_tensor_from_tensor_list(tensors)
+            values = [item.get(key) for item in batch]
+            if all(isinstance(value, torch.Tensor) for value in values):
+                final_batch[key] = nested_tensor_from_tensor_list(values)
             else:
-                tensors = [NonTensorData(item.get(key)) for item in batch]
+                tensors = [NonTensorData(value) for value in values]
                 final_batch[key] = torch.stack(tensors, dim=0)
 
         return final_batch
