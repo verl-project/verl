@@ -281,3 +281,60 @@ def test_to_cpu_and_optimizer_step_call_turbo_on_step_end(monkeypatch):
     calls.clear()
     assert engine.optimizer_step() == pytest.approx(0.5)
     assert calls == ["opt_step", "on_step_end"]
+
+
+def test_replay_disabled_tolerates_legacy_fsdp_turbo_without_rl_accelerate_or_on_step_end(monkeypatch):
+    """Older FSDPTurbo revisions lacking rl_accelerate / on_step_end must still work when R3 is disabled."""
+    fsdp_turbo_cfg_mod = pytest.importorskip("fsdp_turbo.fsdp_turbo_config")
+    parallel_state_mod = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
+    device_mod = pytest.importorskip("fsdp_turbo.utils.device")
+    clip_grads_mod = pytest.importorskip("fsdp_turbo.training.clip_grads")
+    from verl.workers.engine.fsdp import transformer_impl
+
+    legacy_cfg = SimpleNamespace(distributed=SimpleNamespace(fsdp_plan=SimpleNamespace(cpu_offload=False)))
+    monkeypatch.setattr(device_mod, "set_accelerator_compatible", lambda: None)
+    monkeypatch.setattr(fsdp_turbo_cfg_mod, "_dict_to_dataclass", lambda cls, data: legacy_cfg)
+    monkeypatch.setattr(parallel_state_mod, "init_parallel_state", lambda cfg: None)
+    monkeypatch.setattr(
+        parallel_state_mod,
+        "get_parallel_state",
+        lambda: SimpleNamespace(get_cp_group_size=lambda: 1),
+    )
+
+    engine = object.__new__(FSDPTurboEngineWithLMHead)
+    engine.engine_config = SimpleNamespace(
+        turbo_config={},
+        offload_policy=False,
+        forward_only=False,
+        router_replay={"mode": "disabled"},
+    )
+    engine._init_turbo_config()
+
+    # Enabling R3 against an older FSDPTurbo without rl_accelerate.router_replay_plan fails clearly.
+    engine_r3 = object.__new__(FSDPTurboEngineWithLMHead)
+    engine_r3.engine_config = SimpleNamespace(
+        turbo_config={},
+        offload_policy=False,
+        forward_only=False,
+        router_replay={"mode": "R3"},
+    )
+    with pytest.raises(RuntimeError, match="rl_accelerate.router_replay_plan"):
+        engine_r3._init_turbo_config()
+
+    # optimizer_step and to("cpu") also skip cleanly when _turbo has no on_step_end().
+    calls = []
+    engine._turbo = SimpleNamespace()
+    monkeypatch.setattr(
+        transformer_impl.FSDPEngineWithLMHead, "to", lambda self, **kw: calls.append(("to", kw["device"]))
+    )
+    engine.to("cpu")
+    assert calls == [("to", "cpu")]
+
+    param = torch.nn.Parameter(torch.zeros(1))
+    engine.module = SimpleNamespace(parameters=lambda: iter([param]))
+    engine.optimizer_config = SimpleNamespace(clip_grad=1.0)
+    engine.optimizer = SimpleNamespace(step=lambda: calls.append("opt_step"), zero_grad=lambda: None)
+    engine.scaler = None
+    monkeypatch.setattr(clip_grads_mod, "clip_grad_norm", lambda model, max_norm: 0.25)
+    assert engine.optimizer_step() == pytest.approx(0.25)
+    assert calls == [("to", "cpu"), "opt_step"]

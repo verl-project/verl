@@ -42,19 +42,28 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         rr_mode = (
             rr_cfg.get("mode", "disabled") if hasattr(rr_cfg, "get") else getattr(rr_cfg, "mode", "disabled")
         ) or "disabled"
+        rl_accel = getattr(self.fsdp_turbo_config, "rl_accelerate", None)
+        rr_plan = getattr(rl_accel, "router_replay_plan", None)
         if rr_mode != "disabled":
             if rr_mode not in ("R3", "rollout_routing_replay"):
                 raise ValueError(
                     f"Unsupported fsdp_turbo router_replay.mode: {rr_mode!r}; "
                     "FSDPTurboEngineWithLMHead only supports 'disabled' or 'R3' ('rollout_routing_replay')."
                 )
-            self.fsdp_turbo_config.rl_accelerate.router_replay_plan.mode = "rollout_routing_replay"
-            self.fsdp_turbo_config.validate_router_replay_config()
-        elif self.fsdp_turbo_config.rl_accelerate.router_replay_plan.enabled:
+            if rr_plan is None:
+                raise RuntimeError(
+                    "fsdp_config.router_replay.mode='R3' requires a newer FSDPTurbo providing "
+                    "rl_accelerate.router_replay_plan."
+                )
+            rr_plan.mode = "rollout_routing_replay"
+            validate_rr = getattr(self.fsdp_turbo_config, "validate_router_replay_config", None)
+            if callable(validate_rr):
+                validate_rr()
+        elif getattr(rr_plan, "enabled", False):
             if getattr(self.engine_config, "forward_only", False):
                 # Ref workers may inherit the actor's turbo_config with router_replay_plan enabled
                 # while keeping verl router_replay disabled.
-                self.fsdp_turbo_config.rl_accelerate.router_replay_plan.mode = "disabled"
+                rr_plan.mode = "disabled"
             else:
                 raise ValueError(
                     "fsdp_config.turbo_config.rl_accelerate.router_replay_plan.mode is enabled, "
@@ -245,12 +254,15 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 else:
                     self.optimizer.step()
         finally:
-            if getattr(self, "_turbo", None) is not None:
-                self._turbo.on_step_end()
+            on_step_end = getattr(getattr(self, "_turbo", None), "on_step_end", None)
+            if callable(on_step_end):
+                on_step_end()
 
         return grad_norm.item()
 
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
-        if device == "cpu" and getattr(self, "_turbo", None) is not None:
-            self._turbo.on_step_end()
+        if device == "cpu":
+            on_step_end = getattr(getattr(self, "_turbo", None), "on_step_end", None)
+            if callable(on_step_end):
+                on_step_end()
         return super().to(device=device, model=model, optimizer=optimizer, grad=grad)
