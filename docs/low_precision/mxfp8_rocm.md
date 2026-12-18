@@ -92,31 +92,19 @@ compilation (436 s for BF16, 420 s for MXFP8).
 |---|---|---|
 | step time (s) | 323.5 | 312.3 |
 | generation (s) | 138.9 | 119.5 |
-| `old_log_prob` (s) | 35.7 | 36.6 |
-| ref (s) | 35.9 | 37.9 |
 | `update_actor` (s) | 110.2 | 112.6 |
-| `update_weights` (s) | 2.2 | 5.2 |
-| throughput (tokens/s/GPU) | 2434 | 2489 |
 | `rollout_corr/kl` | 0.0021 | 0.0066 |
 | score | 0.147 | 0.152 |
-| response length (tokens) | 5991 | 5921 |
-| `max_memory_reserved` (GB) | 161 | 171 |
 
-| | BF16/BF16 | MXFP8/MXFP8 |
-|---|---|---|
-| score, mean of steps 2–10 → 41–50 | 0.003 → 0.289 | −0.007 → 0.331 |
-| response length, steps 2–10 → 41–50 | 6248 → 5508 | 6225 → 5289 |
-| `rollout_corr/kl`, steps 2–10 → 41–50 | 0.0015 → 0.0026 | 0.0044 → 0.0083 |
-
-![Qwen3-30B-A3B on DAPO-Math-17k, 4×MI355X, BF16 vs MXFP8, per step](https://github.com/user-attachments/assets/08761b49-7a8f-4616-92ba-0d7c40e861cf)
+![Qwen3-30B-A3B on DAPO-Math-17k, 4×MI355X, BF16 vs MXFP8, per step](https://github.com/user-attachments/assets/0256b172-65cf-40a3-b065-132a8ceb911b)
 *Per step on one 4×MI355X machine. Blue: BF16, vermillion: MXFP8 end to end. W&B:
 [wei-cai/verl_mxfp8_rocm_mi355](https://wandb.ai/wei-cai/verl_mxfp8_rocm_mi355)*
 
 Results and observations:
 
 - Generation is 14.0% shorter in MXFP8 (faster in all 49 paired steps). End to end the step takes 3.5% less (the
-  per-step ratio has a median of 0.978, and MXFP8 is faster in 39 of the 49 paired steps) and throughput is 2.3%
-  higher; `update_actor` takes 2.2% longer, `old_log_prob` and ref 3–6% longer, and `update_weights` 3.0 s longer.
+  per-step ratio has a median of 0.978, and MXFP8 is faster in 39 of the 49 paired steps); `update_actor` takes
+  2.2% longer.
 - Training follows BF16 over the 50 steps: the score rises to about 0.29–0.33 and the responses shorten from about
   6,200 to 5,300–5,500 tokens in both runs.
 - The rollout–trainer mismatch grows in both runs as training proceeds and stays at about 3× BF16's (0.0044 against
