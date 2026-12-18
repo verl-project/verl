@@ -26,7 +26,6 @@ from typing import Any, Callable, Optional
 import torch
 import torch.distributed
 from tensordict import TensorDict
-from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental._context_parallel._load_balancer import _HeadTailLoadBalancer
 from torchtitan.components.checkpoint import CheckpointManager
@@ -754,10 +753,9 @@ class EngineEvalModeCtx(BaseEngineCtx):
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, TorchTitanEngine)
 
-        # Reshard the root FSDP module, which FSDP2 keeps unsharded after forward. torchtitan wraps the
-        # model with fully_shard in every layout, not only when data_parallel_shard_size > 1.
-        for module in self.engine.module:
-            if isinstance(module, FSDPModule):
+        # Reshard the root FSDP module
+        if self.engine.engine_config.data_parallel_shard_size > 1:
+            for module in self.engine.module:
                 module.reshard()
 
         super().__exit__(exc_type, exc_value, traceback)

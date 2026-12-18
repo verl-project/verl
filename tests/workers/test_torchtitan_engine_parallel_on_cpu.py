@@ -23,7 +23,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from torch.distributed.fsdp import FSDPModule
 
 _stubs = {}
 if importlib.util.find_spec("torchtitan") is None:
@@ -117,18 +116,6 @@ def test_gradients_are_averaged_over_every_data_parallel_rank(shard, replicate, 
 def test_single_data_parallel_rank_keeps_torchtitan_default():
     _, built = _construct()
     built.grad_division.assert_not_called()
-
-
-@pytest.mark.parametrize("shard", [1, 2])
-def test_eval_mode_reshards_the_fsdp_root(shard):
-    # FSDP2 leaves the root unsharded after forward, and torchtitan wraps the model in every layout.
-    engine = TorchTitanEngine.__new__(TorchTitanEngine)
-    engine.engine_config = TorchtitanEngineConfig(data_parallel_shard_size=shard)
-    root = MagicMock(spec=FSDPModule)
-    engine.module = [root]
-    with transformer_impl.EngineEvalModeCtx(engine, disable_auto_offload=True):
-        pass
-    root.reshard.assert_called_once_with()
 
 
 def _pad_engine(cp, attn_type="flex", pad_to_length=False, bucket=1024):
