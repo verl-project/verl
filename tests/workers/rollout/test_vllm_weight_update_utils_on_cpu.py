@@ -157,6 +157,7 @@ def _load_vllm_rollout_utils():
         "verl.workers.rollout.vllm.patch": fake_vllm_rollout_patch_pkg,
         "verl.workers.rollout.vllm.patch.lora_patch": fake_vllm_lora,
         "verl.workers.rollout.vllm.patch.model_patch": fake_vllm_patch,
+        "verl.workers.rollout.vllm.patch.npu_patch": types.SimpleNamespace(apply_npu_vllm_patches=lambda: None),
         "verl.workers.rollout.vllm.patch.quant_patch": fake_vllm_quant_patch,
         "verl.workers.rollout.vllm.patch.reload_patch": _reload_patch,
         "verl.workers.rollout.vllm.patch.rocm_patch": fake_rocm_patch,

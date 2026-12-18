@@ -201,6 +201,7 @@ def _load_vllm_rollout_utils():
         "verl.workers.rollout.vllm.patch": fake_vllm_rollout_patch_pkg,
         "verl.workers.rollout.vllm.patch.lora_patch": fake_vllm_lora,
         "verl.workers.rollout.vllm.patch.model_patch": fake_vllm_patch,
+        "verl.workers.rollout.vllm.patch.npu_patch": types.SimpleNamespace(apply_npu_vllm_patches=lambda: None),
         "verl.workers.rollout.vllm.patch.quant_patch": fake_vllm_quant_patch,
         "verl.workers.rollout.vllm.patch.reload_patch": _reload_patch,
         "verl.workers.rollout.vllm.patch.rocm_patch": fake_rocm_patch,
@@ -877,6 +878,7 @@ def _install_fake_receiver(monkeypatch, buckets):
 
 def _install_fake_reload(monkeypatch, events):
     """Record vLLM's reload lifecycle calls (start_reload / finish_reload)."""
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
     reload = types.ModuleType("vllm.model_executor.model_loader.reload")
     reload.start_reload = lambda model: events.append("start_reload")
     reload.finish_reload = lambda model, model_config, device: events.append("finish_reload")
