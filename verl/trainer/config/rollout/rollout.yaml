@@ -555,3 +555,68 @@ disaggregation:
 
   # InfiniBand device (required for mooncake over RDMA).
   ib_device: null
+
+# KV Cache Pool. PD builds MultiConnector (P2P + Store). Non-PD builds one Store connector.
+kv_cache_pool:
+
+  # Master switch. Requires rollout.name=vllm and enable_prefix_caching=true.
+  enabled: False
+
+  # Merged into the Store connector extra after first-class fields.
+  extra_config: {}
+
+  # mooncake_master lifecycle.
+  mooncake_master:
+
+    # If true, LLMServerManager starts or reuses one mooncake_master for this driver.
+    auto_start: True
+
+    # host:port. Required when auto_start=false and mooncake_store.config_path is null.
+    # Overwritten with the actor bind address when auto_start=true.
+    address: null
+
+    # Bind port when auto_start=true. null or 0 = pick a free port. Negative values raise.
+    port: null
+
+    # mooncake_master --eviction_high_watermark_ratio. null = omit.
+    eviction_high_watermark_ratio: 0.9
+
+    # mooncake_master --eviction_ratio. null = omit.
+    eviction_ratio: 0.1
+
+    # mooncake_master --default_kv_lease_ttl, milliseconds. null = omit.
+    default_kv_lease_ttl: 60000
+
+    # mooncake_master --client_ttl, seconds. null = omit.
+    client_ttl: 120
+
+    # When true, the master actor prints all mooncake_master stdout/stderr.
+    log_output: False
+
+  # Fields written into mooncake_config.json.
+  mooncake_store:
+
+    # If set, skip JSON generation and point MOONCAKE_CONFIG_PATH here.
+    # Mutually exclusive with mooncake_master.auto_start=true.
+    config_path: null
+
+    # GPU only. null = rdma. Allowed: rdma|tcp.
+    protocol: null
+
+    # Per-rank CPU segment. NPU must be 1GB-aligned.
+    global_segment_size: 4GB
+
+    # GPU only.
+    local_buffer_size: 4GB
+
+    # GPU only. Independent from disaggregation.ib_device.
+    device_name: ""
+
+  # Store child kv_connector_extra_config first-class fields.
+  kv_connector:
+
+    # null = omit (GPU default true, NPU default false in vLLM).
+    load_async: null
+
+    # PD decode on GPU and NPU. Written only when true. Non-PD rejects true.
+    save_decode_cache: False

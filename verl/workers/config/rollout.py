@@ -24,6 +24,7 @@ from omegaconf import MISSING, DictConfig, OmegaConf
 from verl.base_config import BaseConfig
 from verl.utils.profiler import ProfilerConfig
 from verl.workers.config.disaggregation import DisaggregationConfig
+from verl.workers.config.kv_cache_pool import KVCachePoolConfig
 from verl.workers.config.model import MtpConfig
 
 __all__ = [
@@ -406,6 +407,8 @@ class RolloutConfig(BaseConfig):
 
     disaggregation: DisaggregationConfig = field(default_factory=DisaggregationConfig)
 
+    kv_cache_pool: KVCachePoolConfig = field(default_factory=KVCachePoolConfig)
+
     router_config_path: Optional[str] = None
 
     def __post_init__(self):
@@ -484,6 +487,42 @@ class RolloutConfig(BaseConfig):
             raise ValueError(
                 f"rollout.disaggregation.enabled=True requires rollout.name in ('sglang', 'vllm'); got {self.name!r}."
             )
+
+        if isinstance(self.kv_cache_pool, dict):
+            object.__setattr__(self, "kv_cache_pool", KVCachePoolConfig(**self.kv_cache_pool))
+        elif not isinstance(self.kv_cache_pool, KVCachePoolConfig):
+            if not isinstance(self.kv_cache_pool, DictConfig):
+                raise TypeError(
+                    f"rollout.kv_cache_pool must be dict, DictConfig, or KVCachePoolConfig; "
+                    f"got {type(self.kv_cache_pool).__name__}."
+                )
+            object.__setattr__(
+                self,
+                "kv_cache_pool",
+                KVCachePoolConfig(**OmegaConf.to_container(self.kv_cache_pool, resolve=True)),
+            )
+
+        if self.kv_cache_pool.enabled:
+            if self.name != "vllm":
+                raise ValueError(f"rollout.kv_cache_pool.enabled=True requires rollout.name='vllm'; got {self.name!r}.")
+            if not self.enable_prefix_caching:
+                raise ValueError("rollout.kv_cache_pool.enabled=True requires enable_prefix_caching=True.")
+            if self.disaggregation.enabled:
+                if self.disaggregation.transfer_backend != "mooncake":
+                    raise ValueError(
+                        "rollout.kv_cache_pool.enabled=True requires disaggregation.transfer_backend='mooncake'; "
+                        f"got {self.disaggregation.transfer_backend!r}."
+                    )
+            else:
+                connector = self.kv_cache_pool.kv_connector
+                if connector.save_decode_cache:
+                    raise ValueError(
+                        "kv_cache_pool.kv_connector.save_decode_cache requires rollout.disaggregation.enabled=True"
+                    )
+            # The pool builds kv_transfer_config itself and would silently overwrite a user payload.
+            vllm_kwargs = (self.engine_kwargs or {}).get("vllm") or {}
+            if vllm_kwargs.get("kv_transfer_config"):
+                raise ValueError("engine_kwargs.vllm.kv_transfer_config conflicts with kv_cache_pool.enabled=True")
 
         if self.external_kv_cache_invalidation == "salt":
             # PD dispatch runs before the server's pause gate and salts prefill and decode apart.

@@ -31,6 +31,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from omegaconf import OmegaConf
 
 ROOT = Path(__file__).resolve().parents[3]
 SERVER = "verl/workers/rollout/vllm/vllm_async_server.py"
@@ -78,6 +79,8 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
         worker.__ray_call__ = _remote(invoke)
         return worker
 
+    from verl.workers.rollout.vllm.kv_cache_pool import build_pd_kv_transfer_config
+
     methods = _load_functions(
         REPLICA,
         [
@@ -92,6 +95,7 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
         release_pd_ports=release,
         get_device_name=lambda: device,
         is_valid_ipv6_address=lambda host: ip_address(host).version == 6,
+        build_pd_kv_transfer_config=build_pd_kv_transfer_config,
     )
     spawned = []
 
@@ -115,7 +119,8 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
         name_suffix="",
         workers=[make_worker(i) for i in range(n_prefill * prefill_tp + n_decode * decode_tp)],
         config=types.SimpleNamespace(
-            disaggregation=types.SimpleNamespace(transfer_backend=backend, mooncake_protocol="tcp")
+            disaggregation=types.SimpleNamespace(transfer_backend=backend, mooncake_protocol="tcp"),
+            kv_cache_pool=types.SimpleNamespace(enabled=False),
         ),
         _prefill_servers=[],
         _decode_servers=[],
@@ -141,7 +146,7 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
     [
         ("cuda", "nixl", "NixlConnector"),
         ("cuda", "mooncake", "MooncakeConnector"),
-        ("npu", "mooncake", "MooncakeConnectorV1"),
+        ("npu", "mooncake", "MooncakeConnectorV2"),
     ],
 )
 def test_launch_discovers_every_pd_metrics_endpoint_without_changing_request_entry(device, backend, connector):
@@ -410,6 +415,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
 ):
     register = Mock()
     update_prometheus = AsyncMock()
+    pool_address = _load_functions(MANAGER, ["_apply_kv_cache_pool_address"], OmegaConf=OmegaConf)
     methods = _load_functions(
         MANAGER,
         [
@@ -426,6 +432,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
         RolloutPool=types.SimpleNamespace,
         RLInsightLogger=types.SimpleNamespace(enabled=lambda: insight, register_rollout_metrics=register),
         update_prometheus_config_async=update_prometheus,
+        _apply_kv_cache_pool_address=pool_address._apply_kv_cache_pool_address,
     )
     default_metrics = _load_functions(
         BASE_REPLICA, ["get_metrics_server_endpoints"], "RolloutReplica"
@@ -527,7 +534,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
         update_prometheus.assert_not_called()
 
 
-@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector", "MooncakeConnectorV1"])
+@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector", "MooncakeConnectorV2"])
 @pytest.mark.parametrize("outcome", ["success", "prefill_error", "decode_error", "cancelled"])
 def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
     helper = _load_functions(SERVER, ["_build_mooncake_decode_kv_params"])
@@ -627,11 +634,28 @@ def test_pd_resume_failure_keeps_all_gates_closed():
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
 def test_ascend_connector_config_carries_asymmetric_tp(role):
-    build = _load_functions(REPLICA, ["_build_kv_transfer_config"], "vLLMPDReplica", get_device_name=lambda: "npu")
-    cfg = build._build_kv_transfer_config(
-        role, role, "mooncake", use_ascend_mooncake_v1=True, kv_port=39000, prefill_tp=4, decode_tp=2
+    from verl.workers.config.kv_cache_pool import KVCachePoolConfig
+    from verl.workers.rollout.vllm.kv_cache_pool import build_pd_kv_transfer_config
+
+    build = _load_functions(
+        REPLICA,
+        ["_build_kv_transfer_config"],
+        "vLLMPDReplica",
+        get_device_name=lambda: "npu",
+        build_pd_kv_transfer_config=build_pd_kv_transfer_config,
     )
-    assert cfg["kv_connector"] == "MooncakeConnectorV1"
+    cfg = build._build_kv_transfer_config(
+        role,
+        role,
+        "mooncake",
+        mooncake_protocol="nvlink",
+        use_ascend_mooncake=True,
+        kv_port=39000,
+        prefill_tp=4,
+        decode_tp=2,
+        kv_cache_pool=KVCachePoolConfig(enabled=False),
+    )
+    assert cfg["kv_connector"] == "MooncakeConnectorV2"
     assert cfg["kv_role"] == {"prefill": "kv_producer", "decode": "kv_consumer"}[role]
     assert cfg["engine_id"] == role
     assert cfg["kv_buffer_device"] == "npu"
@@ -641,7 +665,7 @@ def test_ascend_connector_config_carries_asymmetric_tp(role):
         "decode": {"dp_size": 1, "tp_size": 2},
     }
     with pytest.raises(ValueError, match="requires kv_port"):
-        build._build_kv_transfer_config("decode", "d", "mooncake", use_ascend_mooncake_v1=True)
+        build._build_kv_transfer_config("decode", "d", "mooncake", use_ascend_mooncake=True)
 
 
 def test_port_ranges_are_contiguous_and_disjoint():
@@ -716,7 +740,7 @@ def test_round_robin_still_visits_every_decode():
     assert [select(stub) for _ in range(5)] == [peers[0], peers[1], peers[0], peers[1], peers[0]]
 
 
-@pytest.mark.parametrize("connector,remote", [("MooncakeConnector", True), ("MooncakeConnectorV1", False)])
+@pytest.mark.parametrize("connector,remote", [("MooncakeConnector", True), ("MooncakeConnectorV2", False)])
 def test_empty_prefill_respects_connector_specific_semantics(connector, remote):
     helper = _load_functions(SERVER, ["_build_mooncake_decode_kv_params"])
     build = _load_functions(
