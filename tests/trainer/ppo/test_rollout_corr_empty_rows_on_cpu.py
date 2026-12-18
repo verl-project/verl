@@ -277,20 +277,22 @@ def test_one_valid_row_among_empty_rows(config):
             assert value == 0.0, key
 
 
-def test_batch_without_valid_tokens_is_rejected():
-    """A batch whose rows are all empty is rejected as before, so no reduction runs over zero sequences."""
+def test_batch_without_valid_tokens_contributes_zero():
+    """An empty local window has zero contribution and no local diagnostic observations."""
     old_log_prob, rollout_log_prob, response_mask = _make_batch(seed=6)
     empty = torch.zeros_like(response_mask)
     log_ratio = old_log_prob - rollout_log_prob
 
-    with pytest.raises(ValueError, match="at least one valid token"):
-        compute_rollout_correction_and_rejection_mask(old_log_prob, rollout_log_prob, empty, rollout_is="sequence")
-    with pytest.raises(ValueError, match="at least one valid token"):
-        compute_rollout_rejection_mask(log_ratio, empty, rollout_rs="seq_mean_k1", rollout_rs_threshold="0.9_1.1")
-    with pytest.raises(ValueError, match="at least one valid token"):
-        compute_is_metrics(log_ratio.exp(), log_ratio.exp(), log_ratio, empty, "token", rollout_is_threshold=2.0)
-    with pytest.raises(AssertionError, match="at least one valid token"):
-        compute_offpolicy_metrics(old_log_prob, rollout_log_prob, empty)
+    weights, mask, metrics = compute_rollout_correction_and_rejection_mask(
+        old_log_prob, rollout_log_prob, empty, rollout_is="sequence"
+    )
+    assert not weights.batch["rollout_is_weights"].any() and not mask.any() and not metrics
+    mask, metrics = compute_rollout_rejection_mask(
+        log_ratio, empty, rollout_rs="seq_mean_k1", rollout_rs_threshold="0.9_1.1"
+    )
+    assert not mask.any() and not metrics
+    assert not compute_is_metrics(log_ratio.exp(), log_ratio.exp(), log_ratio, empty, "token", rollout_is_threshold=2.0)
+    assert not compute_offpolicy_metrics(old_log_prob, rollout_log_prob, empty)
 
 
 @pytest.mark.parametrize("level", ["token", "sequence"])

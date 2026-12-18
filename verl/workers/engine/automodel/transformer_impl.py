@@ -48,7 +48,7 @@ from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import AutomodelEngineConfig, AutomodelOptimizerConfig, CheckpointConfig, HFModelConfig
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
+from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches, reduce_global_batch_counts
 from .utils import (
     build_automodel_model,
     build_distributed_config_from_engine_config,
@@ -224,11 +224,10 @@ class AutomodelEngine(BaseEngine):
         return scheduler
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
-        batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
-        torch.distributed.all_reduce(
-            batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
+        batch_num_tokens, global_batch_size = reduce_global_batch_counts(
+            data["loss_mask"], device=get_device_id(), dp_group=self.get_data_parallel_group()
         )
-        tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
+        tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens, global_batch_size=global_batch_size)
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(

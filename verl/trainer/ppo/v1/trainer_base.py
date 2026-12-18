@@ -1853,6 +1853,7 @@ class PPOTrainer(ABC):
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.critic.ppo_epochs,
             "seed": self.config.critic.data_loader_seed,
+            "rollout_response_length": self.config.actor_rollout_ref.rollout.response_length,
             "dataloader_kwargs": {"shuffle": self.config.critic.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
@@ -1869,6 +1870,13 @@ class PPOTrainer(ABC):
 
     def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Update the actor network."""
+        if self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode") in ("clip_cov", "kl_cov"):
+            # Carry identities through DP dispatch, shuffling, packing and micro-batch slicing.
+            batch = tq.kv_batch_put(
+                keys=batch.keys,
+                partition_id=batch.partition_id,
+                fields=TensorDict({"loss_sample_id": torch.arange(len(batch))}, batch_size=len(batch)),
+            )
         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
         calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
@@ -1899,6 +1907,8 @@ class PPOTrainer(ABC):
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
             "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
+            "rollout_response_length": self.config.actor_rollout_ref.rollout.response_length,
+            "loss_selection_seed": self.global_steps,
             "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }

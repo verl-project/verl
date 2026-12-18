@@ -23,7 +23,8 @@ __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Optional
+from functools import partial
+from typing import Any, Callable, Optional, Protocol
 
 import numpy as np
 import torch
@@ -56,7 +57,13 @@ PolicyLossFn = Callable[
     tuple[torch.Tensor, dict[str, Any]],
 ]
 
-PrepareMiniBatchFn = Callable[[TensorDict, ActorConfig, torch.distributed.ProcessGroup | None, int], dict[str, Any]]
+
+class PrepareMiniBatchFn(Protocol):
+    """Preparation hooks accept named configuration and DP arguments."""
+
+    def __call__(
+        self, data: TensorDict, config: ActorConfig, dp_group: torch.distributed.ProcessGroup | None, dp_size: int
+    ) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -115,6 +122,22 @@ def get_policy_loss_fn(name):
 def get_policy_loss_spec(name: str) -> PolicyLossSpec:
     """Losses added directly to the callable registry use the standard PPO inputs."""
     return POLICY_LOSS_SPECS.get(name) or PolicyLossSpec()
+
+
+class _CurrentPolicyPrepareFn(partial):
+    """Mark a preparation hook that also needs the current engine and logits processor."""
+
+    needs_current_policy = True
+
+
+def get_policy_loss_prepare_fn(config: ActorConfig):
+    """Resolve policy-owned window preparation without exposing trainer internals to workers."""
+    from verl.trainer.ppo.loss_window import needs_current_policy, prepare_policy_loss_window
+
+    if needs_current_policy(config):
+        return _CurrentPolicyPrepareFn(prepare_policy_loss_window, config=config)
+    spec = get_policy_loss_spec(config.policy_loss.get("loss_mode", "vanilla"))
+    return partial(spec.prepare_mini_batch, config=config) if spec.prepare_mini_batch is not None else None
 
 
 class AdvantageEstimator(str, Enum):
@@ -1192,13 +1215,14 @@ def agg_loss(
         dp_size: data parallel size
         batch_num_tokens: number of valid tokens in global batch
         global_batch_size: global batch size
-        loss_scale_factor: scale factor for "seq-mean-token-sum-norm" mode. If None, uses loss_mask.shape[-1].
-            Set this to a constant value to ensure consistent normalization throughout training.
+        loss_scale_factor: Fixed horizon for "seq-mean-token-sum-norm" in an optimizer window.
+            Standalone calls without global metadata default to the full input width.
 
     Returns:
         loss: `a scalar torch.Tensor`
             aggregated loss
     """
+    has_window_metadata = batch_num_tokens is not None or global_batch_size is not None or dp_size > 1
     if loss_agg_mode == "token-mean":
         if batch_num_tokens is None:
             if dp_size > 1:
@@ -1220,23 +1244,34 @@ def agg_loss(
         seq_losses = torch.sum(loss_mat * loss_mask, dim=-1)  # token-sum
         seq_mask = (torch.sum(loss_mask, dim=-1) > 0).float()  # exclude fully masked sequences
         if global_batch_size is None:
-            if dp_size > 1:
-                raise ValueError("global_batch_size is required when dp_size > 1")
+            if dp_size > 1 or batch_num_tokens is not None:
+                raise ValueError("global_batch_size is required for an optimizer window")
             global_batch_size = seq_mask.sum()
+        global_batch_size = (
+            global_batch_size.clamp(min=1) if isinstance(global_batch_size, torch.Tensor) else max(global_batch_size, 1)
+        )
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
         if loss_agg_mode == "seq-mean-token-sum-norm":
             if loss_scale_factor is None:
-                horizon = loss_mask.shape[-1]
-                loss_scale_factor = horizon
+                if has_window_metadata:
+                    raise ValueError(
+                        "loss_scale_factor is required for an optimizer window; use rollout.response_length"
+                    )
+                loss_scale_factor = loss_mask.shape[-1]
+            if loss_scale_factor <= 0:
+                raise ValueError("loss_scale_factor must be positive")
             loss /= loss_scale_factor
     elif loss_agg_mode == "seq-mean-token-mean":
         seq_mask = torch.sum(loss_mask, dim=-1)  # per-sequence token count
         seq_losses = torch.sum(loss_mat * loss_mask, dim=-1) / (seq_mask + 1e-8)  # token-mean
         seq_mask = (seq_mask > 0).float()  # exclude fully masked sequences
         if global_batch_size is None:
-            if dp_size > 1:
-                raise ValueError("global_batch_size is required when dp_size > 1")
+            if dp_size > 1 or batch_num_tokens is not None:
+                raise ValueError("global_batch_size is required for an optimizer window")
             global_batch_size = seq_mask.sum()
+        global_batch_size = (
+            global_batch_size.clamp(min=1) if isinstance(global_batch_size, torch.Tensor) else max(global_batch_size, 1)
+        )
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
@@ -1799,7 +1834,7 @@ def compute_policy_loss_gpg(
     return pg_loss, {}
 
 
-@register_policy_loss("clip_cov")
+@register_policy_loss("clip_cov", extra_tensor_fields=("cov_selected_mask",))
 def compute_policy_loss_clip_cov(
     old_log_prob: torch.Tensor,
     log_prob: torch.Tensor,
@@ -1808,6 +1843,7 @@ def compute_policy_loss_clip_cov(
     loss_agg_mode: str = "token-mean",
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
+    cov_selected_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """
     Compute the clipped policy objective and related metrics for Clip-Cov.
@@ -1848,8 +1884,6 @@ def compute_policy_loss_clip_cov(
     cliprange = config.clip_ratio
     cliprange_low = config.clip_ratio_low if config.clip_ratio_low is not None else cliprange
     cliprange_high = config.clip_ratio_high if config.clip_ratio_high is not None else cliprange
-    clip_cov_ub = config.policy_loss.clip_cov_ub if config.policy_loss.clip_cov_ub is not None else 5.0
-    clip_cov_lb = config.policy_loss.clip_cov_lb if config.policy_loss.clip_cov_lb is not None else 1.0
 
     assert clip_cov_ratio > 0, "clip_ratio should be larger than 0."
 
@@ -1864,27 +1898,11 @@ def compute_policy_loss_clip_cov(
     if cliprange_high is None:
         cliprange_high = cliprange
 
-    corr = torch.ones_like(advantages)
     pg_losses2 = -advantages * torch.clamp(ratio, 1 - cliprange_low, 1 + cliprange_high)
-    clip_by_origin = (pg_losses2 > pg_losses1) & (response_mask > 0)
 
-    cov_all = (advantages - verl_F.masked_mean(advantages, response_mask)) * (
-        log_prob - verl_F.masked_mean(log_prob.detach(), response_mask)
-    )
-    cov_all[response_mask == 0] = -torch.inf
-    cov_all[clip_by_origin] = -torch.inf
-
-    clip_num = max(int(clip_cov_ratio * response_mask.sum().item()), 1)
-    top_k_idx = (cov_all < clip_cov_ub) & (cov_all > clip_cov_lb) & (response_mask > 0)
-    top_k_idx = torch.nonzero(top_k_idx)
-
-    if len(top_k_idx) > 0:
-        perm = torch.randperm(len(top_k_idx))
-        top_k_idx = top_k_idx[perm[: min(clip_num, len(top_k_idx))]]
-    else:
-        top_k_idx = torch.empty((0, 2), device=cov_all.device, dtype=torch.long)
-
-    corr[top_k_idx[:, 0], top_k_idx[:, 1]] = 0
+    if cov_selected_mask is None:
+        raise ValueError("Clip-Cov requires cov_selected_mask prepared over the optimizer window")
+    corr = (~cov_selected_mask.bool()).to(advantages.dtype)
 
     pg_clipfrac = verl_F.masked_mean((corr == 0).float(), response_mask)
 
@@ -1904,7 +1922,7 @@ def compute_policy_loss_clip_cov(
     return pg_loss, pg_metrics
 
 
-@register_policy_loss("kl_cov")
+@register_policy_loss("kl_cov", extra_tensor_fields=("cov_selected_mask",))
 def compute_policy_loss_kl_cov(
     old_log_prob: torch.Tensor,
     log_prob: torch.Tensor,
@@ -1913,6 +1931,7 @@ def compute_policy_loss_kl_cov(
     loss_agg_mode: str = "token-mean",
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
+    cov_selected_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """
     Compute the clipped policy objective and related metrics for Clip-Cov.
@@ -1951,25 +1970,9 @@ def compute_policy_loss_kl_cov(
     ppo_kl_abs = verl_F.masked_mean(negative_approx_kl.abs(), response_mask)
     pg_losses1 = -advantages * ratio
     pg_losses_kl = -advantages * ratio + ppo_kl_coef * abs_kl
-    pg_losses = pg_losses1
-
-    all_valid = response_mask > 0
-    all_valid_idx = torch.nonzero(all_valid.reshape(-1), as_tuple=True)[0]
-    all_valid_adv = advantages[all_valid].detach().reshape(-1).cpu()
-    all_valid_logp = log_prob[all_valid].detach().reshape(-1).cpu()
-
-    k = min(kl_cov_ratio, len(all_valid_adv))
-
-    if k != 0:
-        cov_lst_all = (all_valid_adv - all_valid_adv.mean()) * (all_valid_logp - all_valid_logp.mean())
-        k_percent_nums = max(1, int(len(cov_lst_all) * kl_cov_ratio))
-        large_cov_idxs = torch.topk(cov_lst_all, k_percent_nums, largest=True).indices
-
-        if len(large_cov_idxs) != 0:
-            large_cov_idxs = all_valid_idx[large_cov_idxs]
-            pg_losses[large_cov_idxs // advantages.shape[1], large_cov_idxs % advantages.shape[1]] = pg_losses_kl[
-                large_cov_idxs // advantages.shape[1], large_cov_idxs % advantages.shape[1]
-            ]
+    if cov_selected_mask is None:
+        raise ValueError("KL-Cov requires cov_selected_mask prepared over the optimizer window")
+    pg_losses = torch.where(cov_selected_mask.bool(), pg_losses_kl, pg_losses1)
 
     # Apply rollout correction weights if provided
     if rollout_is_weights is not None:
@@ -2056,7 +2059,17 @@ def compute_policy_loss_geo_mean(
         )
         pg_losses = pg_losses * seq_is_weights
 
-    pg_loss = torch.mean(pg_losses)
+    # Each call contributes to the optimizer-window sequence mean, including DP=1.
+    if config.global_batch_info.get("global_batch_size") is None:
+        raise ValueError("geo_mean requires an optimizer-window global_batch_size")
+    if config.global_batch_info.get("dp_size", 1) <= 0:
+        raise ValueError("geo_mean requires a positive dp_size")
+    pg_loss = agg_loss(
+        pg_losses.unsqueeze(-1),
+        (response_mask_sum > 0).unsqueeze(-1),
+        "seq-mean-token-sum",
+        **config.global_batch_info,
+    )
 
     # higher: ratio is too large that need clamp to clip_high (when adv > 0)
     clipped = torch.ne(negative_approx_kl, negative_approx_kl_clamp)
@@ -2546,6 +2559,8 @@ def compute_policy_loss_bypass_mode(
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
     sc_correction: Optional[torch.Tensor] = None,
+    rollout_is_norm_factor: float | None = None,
+    dp_group=None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Bypass mode policy loss supporting both REINFORCE and PPO-clip.
 
@@ -2616,6 +2631,14 @@ def compute_policy_loss_bypass_mode(
     rollout_is_batch_normalize = rollout_corr_config.get("rollout_is_batch_normalize", False)
     rollout_rs = rollout_corr_config.get("rollout_rs", None)
     rollout_rs_threshold = rollout_corr_config.get("rollout_rs_threshold", None)
+    normalize_is = (
+        loss_type == "reinforce"
+        and rollout_is is not None
+        and rollout_is_threshold is not None
+        and rollout_is_batch_normalize
+    )
+    if normalize_is and rollout_is_norm_factor is None:
+        raise ValueError("Normalized bypass REINFORCE requires rollout_is_norm_factor from the optimizer window")
 
     # In bypass mode: old_log_prob IS rollout_log_prob
     rollout_log_prob = old_log_prob
@@ -2630,9 +2653,11 @@ def compute_policy_loss_bypass_mode(
                 response_mask=response_mask,
                 rollout_is=rollout_is,
                 rollout_is_threshold=rollout_is_threshold,
-                rollout_is_batch_normalize=rollout_is_batch_normalize,
+                rollout_is_batch_normalize=normalize_is,
                 rollout_rs=rollout_rs,
                 rollout_rs_threshold=rollout_rs_threshold,
+                rollout_is_norm_factor=rollout_is_norm_factor,
+                dp_group=dp_group,
             )
         )
 

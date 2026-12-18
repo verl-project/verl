@@ -13,8 +13,6 @@
 # limitations under the License.
 
 
-from functools import partial
-
 import torch
 from tensordict import TensorDict
 
@@ -22,6 +20,7 @@ from verl.trainer.ppo.core_algos import (
     agg_loss,
     compute_value_loss,
     get_policy_loss_fn,
+    get_policy_loss_prepare_fn,
     get_policy_loss_spec,
     kl_penalty,
 )
@@ -62,10 +61,19 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     return loss, {}
 
 
+def get_loss_scale_factor(config, data):
+    """Resolve Dr.GRPO's fixed horizon before micro-batch padding can change it."""
+    if config.loss_agg_mode != "seq-mean-token-sum-norm" or config.loss_scale_factor is not None:
+        return config.loss_scale_factor
+    horizon = tu.get_non_tensor_data(data, "rollout_response_length", None)
+    if horizon is None or horizon <= 0:
+        raise ValueError("Set loss_scale_factor or pass the configured rollout_response_length for Dr.GRPO")
+    return horizon
+
+
 def get_ppo_batch_prepare_fn(config: ActorConfig):
     """Bind the optional policy loss hook to the same actor config used by ppo_loss."""
-    spec = get_policy_loss_spec(config.policy_loss.get("loss_mode", "vanilla"))
-    return partial(spec.prepare_mini_batch, config=config) if spec.prepare_mini_batch is not None else None
+    return get_policy_loss_prepare_fn(config)
 
 
 def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
@@ -91,7 +99,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     config.global_batch_info["dp_size"] = data["dp_size"]
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
-    config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    config.global_batch_info["loss_scale_factor"] = get_loss_scale_factor(config, data)
 
     # assumes that if any of the global batch info is set, the policy_loss_fn will
     # normalize using dp_size/global_bsz/global_token; in this case, metric aggregation should be SUM
@@ -110,8 +118,9 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     policy_loss_fn = get_policy_loss_fn(loss_mode)
     spec = get_policy_loss_spec(loss_mode)
     policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
-    if spec.prepare_mini_batch is not None:
-        policy_loss_kwargs.update(tu.get_non_tensor_data(data, "loss_batch_info", {}))
+    policy_loss_kwargs.update(tu.get_non_tensor_data(data, "loss_batch_info", {}))
+    if loss_mode == "bypass_mode":
+        policy_loss_kwargs["dp_group"] = dp_group
 
     # select fields and convert to padded tensor
     fields = ["response_mask", "old_log_probs", "advantages"]
@@ -225,6 +234,7 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
     dp_size = data["dp_size"]
     batch_num_tokens = data["batch_num_tokens"]
     global_batch_size = data["global_batch_size"]
+    loss_scale_factor = get_loss_scale_factor(config, data)
 
     # When the loss is normalized over the global batch, each micro-batch contributes a partial sum,
     # so the loss metric must be aggregated with SUM to reflect the global-batch mean.
@@ -254,7 +264,7 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
         dp_size=dp_size,
         batch_num_tokens=batch_num_tokens,
         global_batch_size=global_batch_size,
-        loss_scale_factor=config.loss_scale_factor,
+        loss_scale_factor=loss_scale_factor,
     )
 
     metrics = {
