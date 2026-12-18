@@ -1,6 +1,6 @@
 # Supported tags
 
-> Last updated: 12/04/2026.
+> Last updated: 12/10/2026.
 
 A full list of tags that are supported with Verl on ascend.
 
@@ -13,6 +13,7 @@ A full list of tags that are supported with Verl on ascend.
 | 910b | 9.2.1 | vLLM | `latest-vllm-910b-ubuntu` | [Dockerfile.ascend_9.2.1_a2](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a2) |
 | A3 | 9.2.1 | vLLM | `latest-vllm-a3-ubuntu` | [Dockerfile.ascend_9.2.1_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a3) |
 | A5 | 9.2.1 | vLLM | `latest-vllm-950-ubuntu` | [Dockerfile.ascend_9.2.1_a5](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a5) |
+| A5 | 9.1.0 | SGLang | `latest-sglang-950-ubuntu` | [Dockerfile.ascend.sglang_9.1.0_a5](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a5) |
 
 ---
 

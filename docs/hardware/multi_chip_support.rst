@@ -1,7 +1,7 @@
 Multi-Chip Support
 ==================
 
-Last updated: 10/14/2026.
+Last updated: 12/06/2026.
 
 Overview
 --------
@@ -167,6 +167,42 @@ Environment variable overrides for engine selection:
 
 - ``VERL_ENGINE_DEVICE`` — override detected device name
 - ``VERL_ENGINE_VENDOR`` — override detected vendor name
+
+P2P RDMA Backend Registration
+-----------------------------
+
+Alongside collective communication (``nccl``, ``hccl``, etc.),
+``verl.plugin.platform.p2p`` exposes a hardware-neutral one-sided RDMA
+READ/WRITE interface (``P2PEngine``) through ``PlatformBase.new_p2p_engine()``.
+
+Built-in backends:
+
+- ``nixl`` — default for CUDA and ROCm (inherited from ``PlatformCUDA``)
+- ``hixl`` — default for Huawei Ascend NPU (via
+  `cann/hixl <https://gitcode.com/cann/hixl>`_)
+- ``loopback`` — TCP socket backend for CPU testing
+
+External hardware plugins can register a custom P2P backend or override a
+built-in platform's default by vendor via ``P2PBackendRegistry`` without
+modifying verl core:
+
+.. code-block:: python
+
+   from verl.plugin.platform.p2p import P2PBackendRegistry, P2PEngine
+
+
+   @P2PBackendRegistry.register("mori", vendor="amd")
+   class MoriEngine(P2PEngine):
+       ...
+
+Backend resolution priority:
+
+1. Explicit ``backend`` argument (when not ``"auto"``)
+2. Vendor-registered backend matching ``platform.vendor_name``
+3. ``platform.default_p2p_backend()`` (returns ``None`` if unsupported)
+
+See ``verl/plugin/platform/README.md`` for the full ``P2PEngine`` lifecycle,
+backend notes, and ``VERL_P2P_*`` environment variables.
 
 Adding New Hardware
 -------------------

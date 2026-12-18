@@ -60,8 +60,11 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         )
     from verl.trainer.config.algorithm import RolloutCorrectionConfig
 
-    # the actor-side mirror is a plain mapping, so run the dataclass checks on it here
+    # both sides are plain mappings here, so run the dataclass checks on each
+    RolloutCorrectionConfig(**algorithm_rc)
     RolloutCorrectionConfig(**actor_rc)
+    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "bypass_mode":
+        raise ValueError("score centering requires actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode.")
     for key in ("bypass_mode", "loss_type", "rollout_is", "rollout_is_threshold"):
         if actor_rc.get(key) != algorithm_rc.get(key):
             raise ValueError(
@@ -70,14 +73,50 @@ def _validate_score_centering_config(config: DictConfig) -> None:
             )
     if config.actor_rollout_ref.actor.get("strategy") not in ("fsdp", "fsdp2", "veomni", "megatron"):
         raise ValueError("score centering requires actor_rollout_ref.actor.strategy=fsdp, fsdp2, veomni or megatron.")
-    if config.actor_rollout_ref.rollout.get("name") != "vllm":
-        raise ValueError("score centering requires actor_rollout_ref.rollout.name=vllm.")
-    if not config.actor_rollout_ref.rollout.get("topk_log_probs", 0):
+    rollout = config.actor_rollout_ref.rollout
+    if rollout.get("name") not in ("vllm", "sglang"):
+        raise ValueError("score centering requires actor_rollout_ref.rollout.name to be vllm or sglang.")
+    if rollout.get("topk_log_probs", 0) <= 0:
         raise ValueError("score centering requires actor_rollout_ref.rollout.topk_log_probs > 0.")
-    if config.actor_rollout_ref.rollout.get("temperature", 1.0) <= 0:
+    if rollout.get("temperature", 1.0) <= 0:
         raise ValueError("score centering requires stochastic training rollouts with temperature > 0.")
+    if rollout.get("name") == "sglang":
+        from verl.workers.config.rollout import (
+            validate_sglang_sampling_mask_config,
+            validate_sglang_score_centering_sampling,
+        )
+
+        top_k = rollout.get("top_k", -1)
+        validate_sglang_score_centering_sampling(
+            top_k,
+            rollout.get("top_p", 1.0),
+            temperature=rollout.get("temperature", 1.0),
+        )
+        if top_k > 0:
+            validate_sglang_sampling_mask_config(
+                mtp=rollout.get("mtp"),
+                engine_kwargs=rollout.get("engine_kwargs") or {},
+                disaggregation=rollout.get("disaggregation"),
+            )
     if (config.get("distillation") or {}).get("enabled", False):
         raise ValueError("score centering cannot be combined with distillation.")
+
+
+def _validate_triage_config(config: DictConfig) -> None:
+    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "triage":
+        return
+    if not config.actor_rollout_ref.rollout.get("calculate_log_probs", False):
+        raise ValueError("policy_loss.loss_mode='triage' requires actor_rollout_ref.rollout.calculate_log_probs=True.")
+    rc = config.algorithm.get("rollout_correction") or {}
+    if not rc.get("bypass_mode", False):
+        return
+    # In bypass mode the trainer supplies rollout log-probs as old_log_probs and skips rejection sampling.
+    actor_rc = config.actor_rollout_ref.actor.policy_loss.get("rollout_correction") or {}
+    for correction in (rc, actor_rc):
+        if correction.get("loss_type", "ppo_clip") != "ppo_clip":
+            raise ValueError("TRIAGE in bypass mode requires loss_type=ppo_clip.")
+        if correction.get("rollout_rs") is not None:
+            raise ValueError("TRIAGE in bypass mode requires rollout_rs=null.")
 
 
 def validate_config(
@@ -147,6 +186,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
+    _validate_triage_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:

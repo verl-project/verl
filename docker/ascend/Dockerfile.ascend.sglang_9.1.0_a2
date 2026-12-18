@@ -3,7 +3,7 @@ FROM swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.
 
 ARG SOC_VERSION="ascend910b1"
 ARG MAX_JOBS="8"
-ARG SGLANG_KERNEL_NPU_TAG="2026.9.0"
+ARG SGLANG_KERNEL_NPU_TAG="2026.11.0.post8"
 ARG VERL_REPOSITORY="https://github.com/verl-project/verl.git"
 
 SHELL ["/bin/bash", "-c"]
@@ -26,7 +26,7 @@ RUN ARCH=$(uname -m) && \
         pip config set global.extra-index-url "https://download.pytorch.org/whl/cpu/"; \
     fi && \
     # Clone libs
-    git clone --depth 1 --branch v0.5.20 https://github.com/sgl-project/sglang.git && \
+    git clone --depth 1 --branch v1.0.0 https://github.com/sgl-project/sglang.git && \
     git clone --branch core_r0.18.0 https://gitcode.com/Ascend/MindSpeed.git && \
     git clone --depth 1 --branch core_v0.18.0 https://github.com/NVIDIA/Megatron-LM.git && \
     git clone --depth 1 --branch core_r0.18.0 https://gitcode.com/ascend/MegatronAdaptor.git && \
@@ -48,8 +48,8 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
     fi && \
     cd sglang && \
     cp python/pyproject_npu.toml python/pyproject.toml && \
-    # Upstream ZBAL 1.1.2 only ships CPython 3.11 wheels; 1.1.3 provides the 3.12 build.
-    sed -i 's/memfabric-zbal==1.1.2/memfabric-zbal==1.1.3/' python/pyproject.toml && \
+    # Keep the previous NPU Transformers pin within verl's supported range (<5.19).
+    sed -i 's/"transformers==5\.19\.0"/"transformers==5.12.1"/' python/pyproject.toml && \
     # torch-npu post6 has no CPython 3.12 x86_64 wheel.
     if [ "$ARCH" = "x86_64" ]; then \
         TORCH_NPU_VERSION=2.10.0.post4; \
@@ -57,28 +57,23 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
         TORCH_NPU_VERSION=2.10.0.post6; \
     fi && \
     pip install -e python "torch-npu==${TORCH_NPU_VERSION}" && \
+    pip install memfabric-hybrid==1.3.0 memcache-hybrid==1.3.0 memfabric-zbal==1.1.3 && \
+    mfcli kernel install --soc-version A2 && \
     cd .. && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge
 
-# Install sgl-kernel-npu and CANN custom ops
+# The post8 a3 archive targets arch 2201, which includes Ascend 910B.
 RUN ARCH=$(uname -m) && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
     mkdir sgl-kernel-npu && cd sgl-kernel-npu && \
-    wget -nv https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/sgl-kernel-npu-${SGLANG_KERNEL_NPU_TAG}-torch2.10.0-py312-cann9.1.0-910b-${ARCH}.zip && \
-    wget -nv https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/custom-ops-${SGLANG_KERNEL_NPU_TAG}-torch2.10.0-cann9.1.0-910b-${ARCH}.zip && \
-    wget -nv https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/ops-transformer-${SGLANG_KERNEL_NPU_TAG}-torch2.10.0-cann9.1.0-910b-${ARCH}.zip && \
+    wget -nv https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/sgl-kernel-npu-${SGLANG_KERNEL_NPU_TAG}-torch2.10.0-py312-cann9.1.0-a3-${ARCH}.zip && \
     unzip 'sgl-kernel-npu-*.zip' && \
-    unzip 'custom-ops-*.zip' && \
-    unzip 'ops-transformer-*.zip' && \
-    chmod +x *.run && \
-    ./CANN-custom_ops-none-linux.${ARCH}.run --install-path=${ASCEND_HOME_PATH}/opp && \
-    ./cann-ops-transformer-custom_linux-${ARCH}.run --install-path=${ASCEND_HOME_PATH}/opp && \
-    source ${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash && \
-    source ${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash && \
-    pip install --no-deps torch_memory_saver*.whl sgl_kernel_npu*.whl deep_ep*.whl attentions*.whl custom_ops*.whl && \
+    pip install --no-deps torch_memory_saver*.whl sgl_kernel_npu*.whl deep_ep*.whl && \
+    # Make the DeepEP extension importable as a top-level module.
+    (cd "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')" && ln -s deep_ep/deep_ep_cpp*.so .) && \
     cd .. && rm -rf sgl-kernel-npu && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
@@ -87,8 +82,6 @@ RUN ARCH=$(uname -m) && \
 # Install Megatron & MindSpeed
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && \
-    source ${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash && \
-    source ${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash && \
     # Build dependency required by Megatron-LM before verl requirements are installed
     pip install pybind11 && \
     pip install -e Megatron-LM --no-build-isolation --no-deps && \
@@ -133,5 +126,5 @@ ENV SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
 RUN pip list
 
 # Setting Default Commands
-ENTRYPOINT ["/bin/bash", "-c", "source /usr/local/Ascend/ascend-toolkit/set_env.sh && source /usr/local/Ascend/cann-9.1.0/share/info/ascendnpu-ir/bin/set_env.sh && source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && source ${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash && source ${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash && exec \"$@\"", "--"]
+ENTRYPOINT ["/bin/bash", "-c", "source /usr/local/Ascend/ascend-toolkit/set_env.sh && source /usr/local/Ascend/cann-9.1.0/share/info/ascendnpu-ir/bin/set_env.sh && source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && exec \"$@\"", "--"]
 CMD ["/bin/bash"]

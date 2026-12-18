@@ -373,10 +373,9 @@ class VeOmniEngineConfig(EngineConfig):
             7. `native-sparse`
             default "flash_attention_2"
             Note: In case VeOmni add more attn_implementation, please check https://github.com/ByteDance-Seed/VeOmni/
-        moe_implementation (str): MoE implementation to use.
-            1. `eager`
-            2. `fused`
-            default "fused"
+        moe_implementation (Optional[str]): MoE implementation to use.
+            Default None lets VeOmni select its platform-compatible kernel.
+            Explicit choices include `eager`, `fused_triton`, and `fused_quack` (SM90+).
             Note: In case VeOmni add more moe_implementation, please check https://github.com/ByteDance-Seed/VeOmni/
         cross_entropy_loss_implementation (str): Cross-entropy kernel selected via VeOmni's
             ``OpsImplementationConfig``. Common values: ``"eager"`` (default), ``"liger_kernel"``,
@@ -482,7 +481,7 @@ class VeOmniEngineConfig(EngineConfig):
     broadcast_model_weights_from_rank0: bool = False
     ep_sharded_stream_load: bool = True
     attn_implementation: str = "flash_attention_2"
-    moe_implementation: str = "fused"
+    moe_implementation: Optional[str] = None
     # Kernel-backend selectors for VeOmni's per-model patches; passed into
     # OpsImplementationConfig and consumed by apply_per_model_patches in each
     # model's device_patch.py. Defaults match VeOmni's OpsImplementationConfig
