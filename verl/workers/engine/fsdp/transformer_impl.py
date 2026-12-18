@@ -481,7 +481,22 @@ class FSDPEngine(BaseEngine):
                 "offload_policy": offload_policy,
                 "reshard_after_forward": self.engine_config.reshard_after_forward,
             }
+            chunked = None
+            if self.engine_config.embedding_chunk_path is not None:
+                from verl.workers.engine.fsdp.models.chunked_embedding import replace_input_embedding
+
+                if self._is_lora or self.model_config.model_type != "language_model":
+                    raise ValueError("Embedding chunks require full-parameter language model training")
+                if self.model_config.enable_activation_offload:
+                    raise ValueError("Embedding chunks do not support activation offloading")
+                chunked = replace_input_embedding(
+                    module, self.engine_config.embedding_chunk_path, self.engine_config.embedding_chunk_bytes
+                )
+                module._verl_chunked_embedding_path = self.engine_config.embedding_chunk_path
+            # Capture the new keys before any parameters become DTensors.
             full_state = module.state_dict()
+            if chunked is not None:
+                chunked.shard_children(**fsdp_kwargs)
             apply_fsdp2(module, fsdp_kwargs, self.engine_config)
             fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
         else:
@@ -896,6 +911,8 @@ class FSDPEngine(BaseEngine):
         ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
         tensor. Pure DTensor export, no side effects -- delta bookkeeping lives in
         :meth:`get_per_tensor_param_delta_shard`. Non-LoRA base path only."""
+        if getattr(self.module, "_verl_chunked_embedding_path", None):
+            raise NotImplementedError("Embedding chunks are only supported for SFT")
         if self._is_lora:
             raise NotImplementedError("FSDP shard export does not support LoRA")
 
@@ -953,6 +970,8 @@ class FSDPEngine(BaseEngine):
         return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        if getattr(self.module, "_verl_chunked_embedding_path", None):
+            raise NotImplementedError("Embedding chunks are only supported for SFT")
         per_tensor_param, peft_config = self._get_per_tensor_param(
             layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
         )
@@ -1015,6 +1034,12 @@ class FSDPEngine(BaseEngine):
                 return self._merged_lora_per_tensor_param(), None
         else:
             params = self.module.state_dict()
+            path = getattr(self.module, "_verl_chunked_embedding_path", None)
+            if path:
+                # Order DTensor references on every rank before gathering. The HF writer
+                # can then release the complete embedding before buffering other weights.
+                prefix = f"{path}.chunks."
+                params = dict(sorted(params.items(), key=lambda item: not item[0].startswith(prefix)))
 
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 
