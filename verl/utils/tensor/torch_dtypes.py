@@ -36,14 +36,15 @@ class PrecisionType:
     FULL = "64"
     BFLOAT = "bf16"
     MIXED = "mixed"
+    _SUPPORTED_TYPES = (HALF, FLOAT, FULL, BFLOAT, MIXED)
 
     @staticmethod
     def supported_type(precision: str | int) -> bool:
-        return any(x == precision for x in PrecisionType)
+        return str(precision) in PrecisionType._SUPPORTED_TYPES
 
     @staticmethod
     def supported_types() -> list[str]:
-        return [x.value for x in PrecisionType]
+        return list(PrecisionType._SUPPORTED_TYPES)
 
     @staticmethod
     def is_fp16(precision):
