@@ -60,7 +60,7 @@ from typing import Any, Optional
 
 import torch
 
-from verl.workers.engine.spec import ShardSpec
+from verl.workers.engine.spec import ShardSpec, derive_dtensor_placement
 
 logger = logging.getLogger(__name__)
 
@@ -424,7 +424,75 @@ class McoreParamExport:
     shard_view: Optional[McoreParamExport] = None
 
 
-def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -> list[McoreParamExport]:
+@dataclass
+class _FusedExportGroup:
+    """One HF slot backed by several ordered source parameters, not an MoE row."""
+
+    target: str
+    members: tuple[McoreParamExport, ...]
+    pp_stage: Optional[int] = None  # local owner stage, even for a non-contributing replica
+    slots: Optional[list] = None
+
+    @property
+    def megatron_name(self) -> str:
+        return self.members[0].megatron_name
+
+    @property
+    def spec(self) -> ShardSpec:
+        return self.members[0].spec
+
+
+McoreExportRow = McoreParamExport | _FusedExportGroup
+
+
+def _shard_placement(spec):
+    if spec.place is not None:
+        return spec.place, spec.contributes, spec.gather_group
+    return derive_dtensor_placement(spec)
+
+
+def _make_export_rows(index, markers, pp_stage):
+    """Coalesce annotated members at first occurrence; leave the raw directory ordered."""
+    by_target = {}
+    for rec in index:
+        if (marker := markers.get(rec.megatron_name)) is not None:
+            by_target.setdefault(marker.group_key, []).append((marker, rec))
+
+    groups = {}
+    for target, items in by_target.items():
+        roles = items[0][0].required_roles
+        members = {marker.role: rec for marker, rec in items}
+        if (
+            len(roles) < 2
+            or len(items) != len(roles)
+            or len(members) != len(roles)
+            or set(members) != set(roles)
+            or any(marker.required_roles != roles for marker, _ in items)
+        ):
+            raise ValueError(f"{target}: expected one fused export member per role {roles}, got {list(members)}")
+        ordered = tuple(members[role] for role in roles)
+        local_stage = pp_stage if any(rec.param is not None for rec in ordered) else None
+        groups[target] = _FusedExportGroup(target, ordered, local_stage)
+
+    rows: list[McoreExportRow] = []
+    emitted = set()
+    for rec in index:
+        marker = markers.get(rec.megatron_name)
+        if marker is None:
+            rows.append(rec)
+        elif marker.group_key not in emitted:
+            rows.append(groups[marker.group_key])
+            emitted.add(marker.group_key)
+    return rows
+
+
+def build_export_index(
+    bridge,
+    megatron_model,
+    slot_cache: dict | None = None,
+    *,
+    raw_index: list[McoreParamExport] | None = None,
+) -> list[McoreExportRow]:
     """Enumerate every mcore parameter through the bridge's conversion tasks
     and precompute its probe + wire routing.
 
@@ -433,7 +501,8 @@ def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -
     know WHICH group's entries to merge per parameter (the spec's
     ``gather_group``; ``full_shape`` is the nominal local shape) and which
     ranks contribute. The index is built once (parameter sets are static) and
-    reused by both the shard export and the delta entry hook.
+    reused by the HF shard and delta exports. If requested, ``raw_index`` is
+    populated with the original member directory for shard callers and seeding.
 
     Lockstep: ``get_conversion_tasks`` already enumerates the GLOBAL parameter
     list in an order identical on every rank (the bridge allgathers and sorts
@@ -466,12 +535,18 @@ def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -
     tasks = bridge.get_conversion_tasks(megatron_model)
     hf_shape_cache: dict[str, Optional[tuple[int, ...]]] = {}
     index: list[McoreParamExport] = []
+    markers = {}
     n_expert = 0
     n_etp_coalesce = 0
     for task in tasks:
         mapping = task.mapping
         param = task.param_weight
         name = task.global_param_name
+        marker = getattr(mapping, "fused_export_spec", None)
+        if marker is not None:
+            if mapping.is_expert or getattr(mapping, "is_grouped_export", False):
+                raise ValueError(f"{name}: fused export does not support expert mappings")
+            markers[name] = marker
         if param is None:
             if pp_world == 1:
                 # not a pp placeholder (e.g. a skipped mapping); nothing to ship
@@ -589,75 +664,66 @@ def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -
             )
         )
 
-    _exchange_slot_tables(index, slot_cache)
-    # a row with an empty union has no owner on ANY rank: the bridge skipped
-    # it everywhere (no mapping / missing HF key), so it is outside the
-    # bridge's own export scope -- exactly what PP=1 does by skipping
-    # param_weight=None tasks. Drop it (all ranks agree: the exchange result
-    # is identical) instead of shipping unsized rows.
-    unowned = [rec.megatron_name for rec in index if rec.slots is None]
+    pp_stage = mpu.get_pipeline_model_parallel_rank() if markers and pp_world > 1 else None
+    rows = _make_export_rows(index, markers, pp_stage) if markers else index
+    _exchange_slot_tables(rows, slot_cache)
+    # Ordinary rows with an empty union are outside the bridge's export scope.
+    unowned = [rec.megatron_name for rec in rows if rec.slots is None]
     if unowned:
-        kept = [rec for rec in index if rec.slots is not None]
-        _verify_no_stateful_drop(kept, unowned, slot_cache)
         logger.warning(
             "delta export drops %d row(s) the bridge skipped on every rank "
             "(no mapping or missing HF key; out of export scope): %s",
             len(unowned),
             unowned[:8],
         )
-        index = kept
-    return index
+        rows = [rec for rec in rows if rec.slots is not None]
+    if raw_index is not None:
+        raw_index.extend(rec for rec in index if rec.slots is not None or rec.megatron_name in markers)
+    return rows
 
 
-def _verify_no_stateful_drop(
-    kept: list[McoreParamExport],
-    unowned: list[str],
-    slot_cache: Optional[dict],
-) -> None:
-    """Re-probe retained rows once when any row was dropped as unowned.
+def _probe_fused_group(group: _FusedExportGroup, inputs) -> torch.Tensor:
+    """Run the existing stateful converters back-to-back in declared order."""
+    for member in group.members[:-1]:
+        if member.probe.megatron_to_hf(next(inputs), member.module):
+            raise ValueError(f"{group.target}: {member.megatron_name} emitted an output before the final role")
+    last = group.members[-1]
+    outs = last.probe.megatron_to_hf(next(inputs), last.module)
+    if outs.keys() != {group.target}:
+        raise ValueError(f"{group.target}: final fused export member returned {list(outs)}")
+    return outs[group.target]
 
-    ``delta_export`` assumes every param's ``megatron_to_hf`` probe is stateless
-    and self-contained. Stateful many-to-one bridge mappings (e.g. a shared
-    cache where an earlier param returns ``{}`` while waiting for a partner
-    param that merges and clears the cache) silently break this assumption: the
-    first param is dropped as unowned, the partner survives index build by
-    consuming the buffered first param, and every subsequent export of the
-    partner returns ``{}`` (silent zero-update freeze for the whole merged
-    weight). Re-probing each retained owned row standalone catches this at index
-    build because the partner's second probe sees an empty cache and no longer
-    reproduces its local slots.
-    """
-    local_inconsistent: list[str] = []
-    for rec in kept:
-        if rec.param is None:
-            continue
-        expected_local = slot_cache.get(rec.megatron_name) if slot_cache is not None else None
-        if expected_local is not None:
-            expected_keys = {name for name, _shape in expected_local}
-        else:
-            expected_keys = {name for name, _shape in rec.slots}
-        if not expected_keys:
-            continue
-        probe_dtype = rec.param.dtype if rec.param.is_floating_point() else torch.bfloat16
-        buf = torch.full(tuple(rec.param.shape), float("nan"), dtype=probe_dtype, device=rec.param.device)
-        outs = rec.probe.megatron_to_hf(buf, rec.module)
-        if set(outs.keys()) != expected_keys:
-            local_inconsistent.append(rec.megatron_name)
 
-    world = torch.distributed.get_world_size()
-    gathered: list[Optional[list[str]]] = [None] * world
-    torch.distributed.all_gather_object(gathered, local_inconsistent)
-    inconsistent = sorted({name for names in gathered if names for name in names})
-    if inconsistent:
-        raise RuntimeError(
-            "delta export detected stateful cross-parameter bridge mapping(s): "
-            f"{len(unowned)} row(s) returned empty on every rank ({unowned[:4]}) and "
-            f"{len(inconsistent)} retained row(s) failed standalone re-probing ({inconsistent[:4]}). "
-            "Dropping the empty rows would silently freeze the merged HF weights during delta sync."
+@dataclass(frozen=True)
+class _FusedSlotRow:
+    target: str
+    pp_stage: Optional[int]
+    shape: Optional[tuple[int, ...]] = None
+    error: Optional[str] = None
+
+
+def _fused_slot_row(group: _FusedExportGroup) -> _FusedSlotRow:
+    try:
+        placement = _shard_placement(group.spec)
+        owned = group.members[0].param is not None
+        for member in group.members[1:]:
+            if (member.param is not None) != owned or _shard_placement(member.spec) != placement:
+                raise ValueError("members must share the same ownership and shard routing")
+        if not owned or not placement[1]:
+            return _FusedSlotRow(group.target, group.pp_stage)
+        inputs = (
+            torch.full(tuple(m.param.shape), float("nan"), dtype=torch.bfloat16, device=m.param.device)
+            for m in group.members
         )
+        shape = tuple(_probe_fused_group(group, inputs).shape)
+        return _FusedSlotRow(group.target, group.pp_stage, shape=shape)
+    except (RuntimeError, ValueError) as exc:
+        # A group may only be locally visible on its owner stage. Report a
+        # failed joint probe in the existing metadata exchange, not before it.
+        return _FusedSlotRow(group.target, group.pp_stage, error=str(exc))
 
 
-def _exchange_slot_tables(index: list[McoreParamExport], slot_cache: dict) -> None:
+def _exchange_slot_tables(index: list[McoreExportRow], slot_cache: dict) -> None:
     """One-time GLOBAL slot-table exchange, run at every world size, keyed by
     DIRECTORY ROW (not by param name).
 
@@ -676,6 +742,9 @@ def _exchange_slot_tables(index: list[McoreParamExport], slot_cache: dict) -> No
     lists; PP placeholder rows inherit the owners' union."""
     local_rows: list = []
     for rec in index:
+        if isinstance(rec, _FusedExportGroup):
+            local_rows.append(_fused_slot_row(rec))
+            continue
         if rec.param is None:
             local_rows.append(None)
             continue
@@ -695,6 +764,22 @@ def _exchange_slot_tables(index: list[McoreParamExport], slot_cache: dict) -> No
         "the bridge's global enumeration is expected to be structurally parallel"
     )
     for k, rec in enumerate(index):
+        # Fused rows always carry metadata, including on non-owner stages.
+        if isinstance(rec, _FusedExportGroup):
+            peers = [rows[k] for rows in gathered]
+            if not all(isinstance(row, _FusedSlotRow) and row.target == rec.target for row in peers):
+                raise ValueError(f"{rec.target}: fused export directory differs across ranks")
+            for rank, row in enumerate(peers):
+                if row.error is not None:
+                    raise ValueError(f"{rec.target}: fused export probe on rank {rank}: {row.error}")
+            stages = {row.pp_stage for row in peers if row.pp_stage is not None}
+            shapes = {row.shape for row in peers if row.shape is not None}
+            if len(stages) > 1 or len(shapes) != 1:
+                raise ValueError(
+                    f"{rec.target}: expected one owning PP stage and one HF shape; got {stages=}, {shapes=}"
+                )
+            rec.slots = [(rec.target, shapes.pop())]
+            continue
         union: dict = {}
         transposed = set()
         for rows in gathered:  # rank order -> identical result on every rank
@@ -962,9 +1047,88 @@ def _mcore_etp_coalesced_entry(
     return slots, dtype_str, counts, hf_idx, hf_val
 
 
+def _local_shard(rec: McoreParamExport, device) -> torch.Tensor:
+    if rec.param is None:
+        return torch.empty(0, dtype=torch.bfloat16, device=device)
+    local = rec.param.detach()
+    if local.is_floating_point() and local.dtype != torch.bfloat16:
+        local = local.to(torch.bfloat16)
+    return local.reshape(-1)
+
+
+def mcore_local_shards(rows, device):
+    """Raw rows use their own shard; an HF group row starts with its first role."""
+    for row in rows:
+        rec = row.members[0] if isinstance(row, _FusedExportGroup) else row
+        yield row.megatron_name, _local_shard(rec, device), rec.spec
+
+
+def _empty_fused_entry(group, local):
+    slots = group.slots
+    return (
+        slots,
+        str(local.dtype).removeprefix("torch."),
+        torch.zeros(1, dtype=torch.int64),
+        torch.empty(0, dtype=_slot_idx_dtype(slots), device=local.device),
+        local[:0],
+    )
+
+
+def _fused_entry(group, local, inputs, expected_count):
+    out = _probe_fused_group(group, inputs)
+    slots = group.slots
+    if tuple(out.shape) != slots[0][1]:
+        raise ValueError(f"{group.target}: fused output shape {tuple(out.shape)} does not match slot {slots[0][1]}")
+    flat = out.reshape(-1)
+    pos = (~torch.isnan(flat)).nonzero(as_tuple=True)[0]
+    if pos.numel() != expected_count:
+        raise ValueError(f"{group.target}: fused export retained {pos.numel()} of {expected_count} local elements")
+    return (
+        slots,
+        str(local.dtype).removeprefix("torch."),
+        torch.tensor([pos.numel()], dtype=torch.int64),
+        pos.to(_slot_idx_dtype(slots)),
+        flat[pos],
+    )
+
+
+def _fused_delta_entry(group, local, snaps, contributes):
+    from verl.workers.engine.utils import _diff_shard
+
+    deltas = []
+    for i, member in enumerate(group.members):
+        shard = local if i == 0 else _local_shard(member, local.device)
+        deltas.append(_diff_shard(member.megatron_name, shard.contiguous(), snaps, contributes))
+    changed = sum(indices.numel() for indices, _ in deltas)
+    if not changed:
+        return _empty_fused_entry(group, local)
+
+    def inputs():
+        for member, (indices, values) in zip(group.members, deltas, strict=True):
+            buf = torch.full(tuple(member.param.shape), float("nan"), dtype=values.dtype, device=values.device)
+            buf.view(-1)[indices] = values
+            yield buf
+
+    return _fused_entry(group, local, inputs(), changed)
+
+
+def mcore_hf_delta_export(gen, records_by_name: dict[str, McoreExportRow], slot_cache: dict, snaps: dict):
+    """Build one sparse HF entry per logical row, retaining member-level diff bases."""
+    from verl.workers.engine.utils import _diff_shard
+
+    for name, local, spec in gen:
+        place, contributes, pg = _shard_placement(spec)
+        rec = records_by_name[name]
+        if isinstance(rec, _FusedExportGroup):
+            yield (*_fused_delta_entry(rec, local, snaps, contributes), pg)
+        else:
+            lidx, lval = _diff_shard(name, local.contiguous(), snaps, contributes)
+            yield (*mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg)
+
+
 def mcore_hf_shard_export(
     gen,
-    records_by_name: dict[str, McoreParamExport],
+    records_by_name: dict[str, McoreExportRow],
     slot_cache: dict,
     with_indices: bool = True,
 ):
@@ -978,16 +1142,24 @@ def mcore_hf_shard_export(
     planning / staging-padding explosions). ``delta_checkpoint_engine`` uses
     :func:`mcore_hf_delta_entry` directly and remains 100% collective-free.
     """
-    from verl.workers.engine.spec import derive_dtensor_placement
-
     for name, local, spec in gen:
         local = local.detach().contiguous().view(-1)
-        if spec.place is not None:
-            place, contributes, pg = spec.place, spec.contributes, spec.gather_group
-        else:
-            place, contributes, pg = derive_dtensor_placement(spec)
-
+        place, contributes, pg = _shard_placement(spec)
         rec = records_by_name[name]
+        if isinstance(rec, _FusedExportGroup):
+            if contributes:
+                inputs = (
+                    (local if i == 0 else _local_shard(m, local.device)).view(m.param.shape)
+                    for i, m in enumerate(rec.members)
+                )
+                count = sum(m.param.numel() for m in rec.members)
+                slots, dtype, counts, indices, values = _fused_entry(rec, local, inputs, count)
+            else:
+                slots, dtype, counts, indices, values = _empty_fused_entry(rec, local)
+            # Same HF order as the indexed pass; no group-specific replay cache.
+            yield name, slots, dtype, counts, indices if with_indices else None, values, pg
+            continue
+
         rec = rec.shard_view or rec
         if contributes and rec.etp_coalesce is not None:
             yield name, *_mcore_etp_coalesced_entry(rec, local, slot_cache, with_indices), pg

@@ -212,6 +212,24 @@ def _hf_entry_identity(name, spec, place, lidx, lval):
     return [(name, tuple(spec.full_shape))], str(lval.dtype).replace("torch.", ""), counts, gidx, lval
 
 
+def _diff_shard(name, local, snaps, contributes):
+    from verl.checkpoint_engine.delta_sync.sparse_gather import shard_delta_indices
+
+    snap = snaps.get(name)
+    assert snap is not None and snap.numel() == local.numel(), (
+        f"{name}: no seed snapshot for this shard; run the seed export first"
+    )
+    if contributes:
+        base = snap.to(local.device, non_blocking=True)
+        lidx, lval = shard_delta_indices(local, base, 0)
+    else:
+        # Replicas still track their snapshot, but ship an empty delta.
+        lidx = torch.empty(0, dtype=torch.int64, device=local.device)
+        lval = torch.empty(0, dtype=local.dtype, device=local.device)
+    snap.copy_(local, non_blocking=True)
+    return lidx, lval
+
+
 def hf_delta_export(gen, snaps: dict, entry_fn):
     """STEADY export: wrap a raw ``(name, local_shard, spec)`` exporter into final
     HF-coordinate delta entries ``(slots, dtype_str, counts, hf_idx, hf_val,
@@ -221,30 +239,17 @@ def hf_delta_export(gen, snaps: dict, entry_fn):
     The delta engine consumes these entries verbatim (batch -> gather -> wire); no
     spec, no placement and no conversion cross the boundary. Requires a prior seed
     pass."""
-    from verl.checkpoint_engine.delta_sync.sparse_gather import shard_delta_indices
-
     from .spec import derive_dtensor_placement
 
     for name, local, spec in gen:
         local = local.detach().contiguous().view(-1)
-        snap = snaps.get(name)
-        assert snap is not None and snap.numel() == local.numel(), (
-            f"{name}: no seed snapshot for this shard; run the seed export first"
-        )
         if spec.place is not None:
             # explicit exporter override: the backend declared the whole triple
             # (hybrid geometries are not derivable from DTensor facts alone).
             place, contributes, pg = spec.place, spec.contributes, spec.gather_group
         else:
             place, contributes, pg = derive_dtensor_placement(spec)
-        if contributes:
-            base = snap.to(local.device, non_blocking=True)
-            lidx, lval = shard_delta_indices(local, base, 0)
-        else:
-            # replicated param owned by another rank; empty delta keeps lockstep.
-            lidx = torch.empty(0, dtype=torch.int64, device=local.device)
-            lval = torch.empty(0, dtype=local.dtype, device=local.device)
-        snap.copy_(local, non_blocking=True)
+        lidx, lval = _diff_shard(name, local, snaps, contributes)
         yield (*entry_fn(name, spec, place, lidx, lval), pg)
 
 
