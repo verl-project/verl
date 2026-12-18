@@ -604,6 +604,110 @@ class TestProcessValidationMetrics(unittest.TestCase):
         self.assertNotIn("acc", result["reward_source"])
         self.assertNotIn("acc_success_only", result["reward_source"])
 
+    def test_process_validation_metrics_counts_missing_sessions_as_incorrect_in_maj(self):
+        # prompt1: 3/4 correct. prompt2: 3 wrong answers + 1 failed (missing) session.
+        failed = process_validation_metrics(
+            data_sources=["source1"] * 7,
+            sample_uids=["prompt1"] * 4 + ["prompt2"] * 3,
+            infos_dict={
+                "reward": [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                "acc": [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                "pred": ["A", "A", "A", "B", "B", "B", "B"],
+            },
+            expected_acc_counts={("source1", "prompt1"): 4, ("source1", "prompt2"): 4},
+        )
+        # Same data, but the 4th prompt2 session finished with a distinct wrong answer.
+        wrong = process_validation_metrics(
+            data_sources=["source1"] * 8,
+            sample_uids=["prompt1"] * 4 + ["prompt2"] * 4,
+            infos_dict={
+                "reward": [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "acc": [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "pred": ["A", "A", "A", "B", "B", "B", "B", "C"],
+            },
+            expected_acc_counts={("source1", "prompt1"): 4, ("source1", "prompt2"): 4},
+        )
+
+        self.assertAlmostEqual(failed["source1"]["acc"]["mean@4"], 0.375)
+        self.assertAlmostEqual(wrong["source1"]["acc"]["maj@4/mean"], 0.431)
+        # A failed session must not drop prompt2 out of majority voting (was 0.862 = prompt1 alone).
+        self.assertAlmostEqual(failed["source1"]["acc"]["maj@4/mean"], 0.431)
+        # Every acc metric, including best@N / worst@N, treats the failure like a distinct wrong answer.
+        self.assertEqual(dict(failed["source1"]["acc"]), dict(wrong["source1"]["acc"]))
+        # Success-only views keep voting over materialized sessions only.
+        self.assertIn("maj@4/mean", failed["source1"]["acc_success_only"])
+        self.assertIn("maj@3/mean", failed["source1"]["acc_success_only"])
+        self.assertIn("maj@3/mean", failed["source1"]["reward"])
+
+    def test_process_validation_metrics_counts_all_failed_prompt_in_maj(self):
+        failed = process_validation_metrics(
+            data_sources=["source1"] * 4,
+            sample_uids=["prompt1"] * 4,
+            infos_dict={"acc": [1.0, 1.0, 1.0, 0.0], "pred": ["A", "A", "A", "B"]},
+            expected_acc_counts={("source1", "prompt1"): 4, ("source1", "prompt2"): 4},
+        )
+        only_prompt1 = process_validation_metrics(
+            data_sources=["source1"] * 4,
+            sample_uids=["prompt1"] * 4,
+            infos_dict={"acc": [1.0, 1.0, 1.0, 0.0], "pred": ["A", "A", "A", "B"]},
+        )
+
+        self.assertAlmostEqual(failed["source1"]["acc"]["mean@4"], 0.375)
+        self.assertAlmostEqual(
+            failed["source1"]["acc"]["worst@4/mean"], only_prompt1["source1"]["acc"]["worst@4/mean"] / 2
+        )
+        # prompt2 has no materialized session; its majority vote is 0 instead of being skipped.
+        self.assertAlmostEqual(failed["source1"]["acc"]["maj@4/mean"], only_prompt1["source1"]["acc"]["maj@4/mean"] / 2)
+        self.assertAlmostEqual(failed["source1"]["acc"]["maj@2/mean"], only_prompt1["source1"]["acc"]["maj@2/mean"] / 2)
+
+    def test_process_validation_metrics_failed_sessions_do_not_vote_together(self):
+        # Two failed sessions must behave like two different wrong answers, not one repeated answer.
+        failed = process_validation_metrics(
+            data_sources=["source1"] * 2,
+            sample_uids=["prompt1"] * 2,
+            infos_dict={"acc": [1.0, 0.0], "pred": ["A", "B"]},
+            expected_acc_counts={("source1", "prompt1"): 4},
+        )
+        wrong = process_validation_metrics(
+            data_sources=["source1"] * 4,
+            sample_uids=["prompt1"] * 4,
+            infos_dict={"acc": [1.0, 0.0, 0.0, 0.0], "pred": ["A", "B", "C", "D"]},
+            expected_acc_counts={("source1", "prompt1"): 4},
+        )
+
+        self.assertEqual(dict(failed["source1"]["acc"]), dict(wrong["source1"]["acc"]))
+
+    def test_process_validation_metrics_maj_unchanged_without_failures(self):
+        data_sources = ["source1"] * 8
+        sample_uids = ["prompt1"] * 4 + ["prompt2"] * 4
+        infos_dict = {
+            "acc": [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            "pred": ["A", "A", "A", "B", "B", "B", "C", "D"],
+        }
+
+        with_counts = process_validation_metrics(
+            data_sources,
+            sample_uids,
+            infos_dict,
+            expected_acc_counts={("source1", "prompt1"): 4, ("source1", "prompt2"): 4},
+        )
+        without_counts = process_validation_metrics(data_sources, sample_uids, infos_dict)
+
+        self.assertEqual(dict(with_counts["source1"]["acc"]), dict(without_counts["source1"]["acc"]))
+        # Pinned to the value produced before failed sessions took part in voting.
+        self.assertAlmostEqual(with_counts["source1"]["acc"]["maj@4/mean"], 0.52)
+
+    def test_process_validation_metrics_missing_sessions_without_pred_have_no_maj(self):
+        result = process_validation_metrics(
+            data_sources=["source1"] * 3,
+            sample_uids=["prompt1"] * 3,
+            infos_dict={"acc": [1.0, 1.0, 0.0]},
+            expected_acc_counts={("source1", "prompt1"): 4, ("source1", "prompt2"): 4},
+        )
+
+        self.assertAlmostEqual(result["source1"]["acc"]["mean@4"], (2 / 4) / 2)
+        self.assertFalse(any(name.startswith("maj@") for name in result["source1"]["acc"]))
+
 
 if __name__ == "__main__":
     unittest.main()
