@@ -913,6 +913,7 @@ reward:
     url: null
     max_concurrent: 64
     memory_limit_mb: 1024
+  skip_special_tokens: true
 algorithm:
   rollout_correction:
     rollout_is: null

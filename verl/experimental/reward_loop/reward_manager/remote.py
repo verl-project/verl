@@ -93,7 +93,7 @@ class RemoteRewardManager(RewardManagerBase):
         extra_info["rollout_reward_scores"] = rollout_reward_scores
 
         response_str = await self.loop.run_in_executor(
-            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
+            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=self.skip_special_tokens)
         )
 
         extra_reward_kwargs = (

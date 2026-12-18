@@ -393,6 +393,14 @@ class RateLimitedRewardManager(RewardManagerBase):
                 ),
             )
 
+    def _decode_response_and_preview(self, response_ids):
+        """Decode the scorer input and a sanitized diagnostic preview together."""
+        response_str = self.tokenizer.decode(response_ids, skip_special_tokens=self.skip_special_tokens)
+        if self.skip_special_tokens:
+            return response_str, response_str[:100]
+        response_preview = self.tokenizer.decode(response_ids, skip_special_tokens=True)
+        return response_str, response_preview[:100]
+
     async def run_single(self, data: DataProto) -> dict:
         data = data[-1:]  # for multi-sequence outputs, we only compute reward based on the last sequence
         data_item = data[0]
@@ -409,8 +417,8 @@ class RateLimitedRewardManager(RewardManagerBase):
         if tool_extra_fields is not None:
             extra_info.update(tool_extra_fields.items())
 
-        response_str = await self.loop.run_in_executor(
-            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
+        response_str, response_preview = await self.loop.run_in_executor(
+            None, lambda: self._decode_response_and_preview(valid_response_ids)
         )
 
         reward_extra_info = {}
@@ -449,7 +457,7 @@ class RateLimitedRewardManager(RewardManagerBase):
             except asyncio.TimeoutError:
                 logger.warning(
                     f"Reward computation timed out after {self.timeout}s for data_source={data_source}. "
-                    f"Response preview: {response_str[:100]}..."
+                    f"Response preview: {response_preview}..."
                 )
                 reward = 0.0
                 reward_extra_info["timeout"] = True
@@ -458,7 +466,7 @@ class RateLimitedRewardManager(RewardManagerBase):
             except Exception as e:
                 logger.error(
                     f"Reward computation failed for data_source={data_source}: {e}. "
-                    f"Response preview: {response_str[:100]}..."
+                    f"Response preview: {response_preview}..."
                 )
                 reward = 0.0
                 reward_extra_info["error"] = str(e)
