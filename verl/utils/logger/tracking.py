@@ -28,7 +28,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 from urllib.parse import quote
 
-import orjson
+import meteorjson
 from packaging.version import Version
 
 logger = logging.getLogger(__name__)
@@ -659,7 +659,7 @@ class FileLogger:
 
     def log(self, data, step):
         data = {"step": step, "data": data}
-        self.fp.write(orjson.dumps(data, option=orjson.OPT_SERIALIZE_NUMPY) + b"\n")
+        self.fp.write(meteorjson.dumps(data, option=meteorjson.OPT_SERIALIZE_NUMPY) + b"\n")
 
     def finish(self):
         self.fp.close()
