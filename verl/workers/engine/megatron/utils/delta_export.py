@@ -1093,14 +1093,20 @@ def _fused_entry(group, local, inputs, expected_count):
 
 
 def _fused_delta_entry(group, local, snaps, contributes):
-    from verl.workers.engine.utils import _diff_shard
+    from verl.workers.engine.utils import _compute_shard_delta
 
+    shards = []
     deltas = []
     for i, member in enumerate(group.members):
-        shard = local if i == 0 else _local_shard(member, local.device)
-        deltas.append(_diff_shard(member.megatron_name, shard.contiguous(), snaps, contributes))
+        shard = (local if i == 0 else _local_shard(member, local.device)).contiguous()
+        shards.append(shard)
+        deltas.append(_compute_shard_delta(member.megatron_name, shard, snaps, contributes))
     changed = sum(indices.numel() for indices, _ in deltas)
-    if not changed:
+
+    if not contributes or not changed:
+        # Unchanged members need no conversion; replicas still track their shard.
+        for member, shard in zip(group.members, shards, strict=True):
+            snaps[member.megatron_name].copy_(shard, non_blocking=True)
         return _empty_fused_entry(group, local)
 
     def inputs():
@@ -1109,7 +1115,14 @@ def _fused_delta_entry(group, local, snaps, contributes):
             buf.view(-1)[indices] = values
             yield buf
 
-    return _fused_entry(group, local, inputs(), changed)
+    entry = _fused_entry(group, local, inputs(), changed)
+
+    # Advance the member snapshots only after the whole group converts and
+    # validates successfully; a failed export can then be retried without
+    # losing the delta (the diff is re-computed against the old snapshot).
+    for member, shard in zip(group.members, shards, strict=True):
+        snaps[member.megatron_name].copy_(shard, non_blocking=True)
+    return entry
 
 
 def mcore_hf_delta_export(gen, records_by_name: dict[str, McoreExportRow], slot_cache: dict, snaps: dict):

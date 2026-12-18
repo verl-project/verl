@@ -45,7 +45,7 @@ class _FusedExportSpec:
 class _FakeFusedMapping:
     is_expert = False
 
-    def __init__(self, spec, width, pending, calls, tp_size, tp_rank):
+    def __init__(self, spec, width, pending, calls, tp_size, tp_rank, fail=None):
         self.fused_export_spec = spec
         self.hf_param = spec.group_key
         self.width = width
@@ -53,6 +53,7 @@ class _FakeFusedMapping:
         self.calls = calls
         self.tp_size = tp_size
         self.tp_rank = tp_rank
+        self.fail = fail
 
     def megatron_to_hf(self, weights, _module):
         spec = self.fused_export_spec
@@ -65,8 +66,17 @@ class _FakeFusedMapping:
         self.pending[spec.role] = weights.reshape(_HEADS, self.width, _INPUT_WIDTH)
         if len(self.pending) < len(spec.required_roles):
             return {}
-        fused = torch.cat([self.pending.pop(role) for role in spec.required_roles], dim=1)
-        return {spec.group_key: fused.reshape(-1, _INPUT_WIDTH)}
+        fused = torch.cat([self.pending.pop(role) for role in spec.required_roles], dim=1).reshape(-1, _INPUT_WIDTH)
+        if self.fail is not None and self.fail["armed"] and spec.role == spec.required_roles[-1]:
+            self.fail["armed"] = False
+            if self.fail["mode"] == "shape":
+                return {spec.group_key: fused[:, :1]}
+            if self.fail["mode"] == "count":
+                flat = fused.reshape(-1).clone()
+                flat[(~flat.isnan()).nonzero(as_tuple=False).view(-1)[0]] = float("nan")
+                return {spec.group_key: flat.reshape(-1, _INPUT_WIDTH)}
+            raise RuntimeError("injected fused export failure")
+        return {spec.group_key: fused}
 
 
 class _FakeNormMapping:
@@ -125,9 +135,12 @@ def _engine_and_weights(monkeypatch, fusion, *, pp_group=None, tp_group=None, ow
         for start, width in zip((10, 40), widths, strict=True)
     )
     calls, pending = [], {}
+    fail_state = {"armed": False, "mode": "raise"}
     members = []
     for name, role, width, full in zip(_SRC_NAMES, roles, widths, weights, strict=True):
-        mapping = _FakeFusedMapping(_FusedExportSpec(target, role, roles), width, pending, calls, tp_size, tp_rank)
+        mapping = _FakeFusedMapping(
+            _FusedExportSpec(target, role, roles), width, pending, calls, tp_size, tp_rank, fail=fail_state
+        )
         local = full.chunk(tp_size, dim=0)[tp_rank] if owns_weights else None
         if local is not None and tp_size > 1:
             local.tensor_model_parallel = True
@@ -140,6 +153,7 @@ def _engine_and_weights(monkeypatch, fusion, *, pp_group=None, tp_group=None, ow
     engine.bridge = SimpleNamespace(get_conversion_tasks=lambda _module: tasks)
     engine.module = None
     engine.peft_cls = None
+    engine._fused_fail = fail_state
     return engine, weights, calls
 
 
@@ -222,6 +236,55 @@ def test_glm_fused_delta_five_rounds(monkeypatch, _gloo_world1, fusion):
         rollout.view(-1).index_copy_(0, indices, values)
         torch.testing.assert_close(rollout, expected, atol=0, rtol=0)
         assert calls == (list(zip(roles, touched, strict=True)) if changes else [])
+
+
+@pytest.mark.parametrize("fusion", _FUSIONS)
+@pytest.mark.parametrize("mode", ["raise", "shape", "count"])
+def test_glm_fused_delta_snapshot_not_advanced_on_failure(monkeypatch, _gloo_world1, fusion, mode):
+    """A failed fused export must leave member snapshots untouched so the same
+    weights can be retried without silently losing their delta."""
+    engine, weights, calls = _engine_and_weights(monkeypatch, fusion)
+    target, roles, widths = fusion
+    rollout = _full_reference(weights, widths)
+    slot = (target, tuple(rollout.shape))
+
+    engine.prime_delta_snapshots()
+    snapshot_before = {name: snap.clone() for name, snap in engine._delta_shard_snap.items()}
+    calls.clear()
+
+    # Change only the first member, then arm the final role to fail once.
+    weights[0][0, 0] = 123
+    engine._fused_fail["armed"] = True
+    engine._fused_fail["mode"] = mode
+    expected = _full_reference(weights, widths)
+    positions = (expected != rollout).flatten().nonzero().flatten()
+
+    exc, match = {
+        "raise": (RuntimeError, "injected fused export failure"),
+        "shape": (ValueError, "does not match slot"),
+        "count": (ValueError, "retained"),
+    }[mode]
+    with pytest.raises(exc, match=match):
+        entries, _ = engine.get_per_tensor_param_delta_shard()
+        list(entries)
+
+    # Snapshots must not have been advanced by the failed attempt.
+    for name, snap in engine._delta_shard_snap.items():
+        torch.testing.assert_close(snap, snapshot_before[name], atol=0, rtol=0)
+
+    # Retrying with the same weights must export the real delta.
+    entries, _ = engine.get_per_tensor_param_delta_shard()
+    fused, _norm = entries
+    indices, values = _check_delta(fused, slot, positions, expected, group=None)
+    rollout.view(-1).index_copy_(0, indices, values)
+    torch.testing.assert_close(rollout, expected, atol=0, rtol=0)
+
+    # A third export with unchanged weights is empty again.
+    calls.clear()
+    entries, _ = engine.get_per_tensor_param_delta_shard()
+    fused, _norm = entries
+    assert fused[2].tolist() == [0] and fused[3].numel() == 0
+    assert calls == []
 
 
 @pytest.mark.parametrize("fusion", _FUSIONS)

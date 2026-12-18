@@ -212,7 +212,10 @@ def _hf_entry_identity(name, spec, place, lidx, lval):
     return [(name, tuple(spec.full_shape))], str(lval.dtype).replace("torch.", ""), counts, gidx, lval
 
 
-def _diff_shard(name, local, snaps, contributes):
+def _compute_shard_delta(name, local, snaps, contributes):
+    """Read-only shard diff: return ``(positions, values)`` without advancing the
+    snapshot, so a caller that validates its conversion afterwards can retry a
+    failure against the same base instead of silently losing the delta."""
     from verl.checkpoint_engine.delta_sync.sparse_gather import shard_delta_indices
 
     snap = snaps.get(name)
@@ -221,12 +224,19 @@ def _diff_shard(name, local, snaps, contributes):
     )
     if contributes:
         base = snap.to(local.device, non_blocking=True)
-        lidx, lval = shard_delta_indices(local, base, 0)
-    else:
-        # Replicas still track their snapshot, but ship an empty delta.
-        lidx = torch.empty(0, dtype=torch.int64, device=local.device)
-        lval = torch.empty(0, dtype=local.dtype, device=local.device)
-    snap.copy_(local, non_blocking=True)
+        return shard_delta_indices(local, base, 0)
+    # Replicas still track their snapshot, but ship an empty delta.
+    return (
+        torch.empty(0, dtype=torch.int64, device=local.device),
+        torch.empty(0, dtype=local.dtype, device=local.device),
+    )
+
+
+def _diff_shard(name, local, snaps, contributes):
+    """Compute the shard delta and advance the snapshot in one step. Used by the
+    single-parameter steady path, whose entry build has no deferred validation."""
+    lidx, lval = _compute_shard_delta(name, local, snaps, contributes)
+    snaps[name].copy_(local, non_blocking=True)
     return lidx, lval
 
 
