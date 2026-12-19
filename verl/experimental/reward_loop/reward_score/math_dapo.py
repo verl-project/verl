@@ -121,6 +121,26 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
+_ASSIGNMENT_NAME = r"(?:\\[A-Za-z]+|[^\W\d_])\w*(?:_\{[^{}]+\})?"
+
+
+def _multiple_assignments(answer: str) -> str | None:
+    """Keep assignment lists intact without treating a chained equality as a list."""
+    if answer.count("=") < 2:
+        return None
+
+    # Normalize delimiters before splitting. Removing articles first would erase "a =".
+    answer = answer.replace(r"\ ", "").replace(" ", "").replace(r"\;", "").replace("mbox", "text")
+    answer = answer.replace(r",\text{and}", ",").replace(r"\text{and}", ",")
+    answer = re.sub(r"\\text\{([^{}]+)\}(?==)", r"\1", answer)
+    if not re.search(rf"=[^=]+,\s*{_ASSIGNMENT_NAME}\s*=", answer.replace("$", "")):
+        return None
+
+    # Strip prose only if every assignment lies inside the delimited list.
+    spans = re.fullmatch(r"[^$=]*\$([^$]+(?:\$,?\$[^$]+)*)\$[^$=]*", answer)
+    return spans[1] if spans else answer
+
+
 def normalize_final_answer(final_answer: str) -> str:
     """Normalize a final answer to a quantitative reasoning question.
 
@@ -130,25 +150,14 @@ def normalize_final_answer(final_answer: str) -> str:
     Returns:
         Normalized answer string
     """
-    # Apply separator substitutions before looking for comma-separated assignments.
+    assignments = _multiple_assignments(final_answer)
+    final_answer = assignments if assignments is not None else final_answer.split("=")[-1]
     for before, after in SUBSTITUTIONS:
         final_answer = final_answer.replace(before, after)
-
-    has_multiple_assignments = re.search(
-        r"=[^=]+,\s*(?:\\[A-Za-z]+|[^\W\d_])\w*(?:_\{[^{}]+\})?\s*=", final_answer.replace("$", "")
-    )
-    if not has_multiple_assignments:
-        final_answer = final_answer.split("=")[-1]
-
     for expr in REMOVED_EXPRESSIONS:
         final_answer = final_answer.replace(expr, "")
 
-    if has_multiple_assignments:
-        # Strip surrounding prose only when one math span contains every assignment.
-        math_span = re.fullmatch(r"[^$=]*\$([^$]+)\$[^$=]*", final_answer)
-        if math_span:
-            final_answer = math_span[1]
-    else:
+    if assignments is None:
         final_answer = re.sub(r"(.*?)(\$)(.*?)(\$)(.*)", "$\\3$", final_answer)
 
     # Normalize LaTeX math
@@ -168,7 +177,14 @@ def normalize_final_answer(final_answer: str) -> str:
     final_answer = final_answer.replace("$", "")
 
     # Normalize numbers
-    if final_answer.replace(",", "").isdigit():
+    if assignments is not None:
+        # Only collapse complete grouped numbers, not commas in tuples or lists.
+        final_answer = re.sub(
+            r"=[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?" rf"(?=$|,{_ASSIGNMENT_NAME}=)",
+            lambda match: match[0].replace(",", ""),
+            final_answer,
+        )
+    elif final_answer.replace(",", "").isdigit():
         final_answer = final_answer.replace(",", "")
 
     return final_answer.strip()

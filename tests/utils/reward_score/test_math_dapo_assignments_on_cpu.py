@@ -81,3 +81,24 @@ def test_compute_score_assignment_format(answer_format, values, expected_score):
 )
 def test_compute_score_compares_assignments_on_both_sides(answer, ground_truth):
     assert compute_score(f"Answer: {answer}", ground_truth)["score"] == -1.0
+
+
+@pytest.mark.parametrize(
+    "answer, ground_truth, expected_score",
+    [
+        ("a = 1, b = 3", "a=1,b=3", 1.0),
+        ("x=2, a = 3", "x=1, a = 3", -1.0),
+        (r"x=2,\text{y}=3", r"x=1,\text{y}=3", -1.0),
+        (r"x=1,\text{y}=3", "x=1,y=3", 1.0),
+        (r"x=2,\;y=3", r"x=1,\;y=3", -1.0),
+        ("x=1,000, y=3", "x=1000,y=3", 1.0),
+        ("x=-1,234,567, y=3", "x=-1234567,y=3", 1.0),
+        ("x=1,000.25, y_1=3", "x=1000.25,y_1=3", 1.0),
+        ("x=1,23, y=3", "x=123,y=3", -1.0),
+        ("The values are $x=1$, $y=3$.", "x=1,y=3", 1.0),
+        ("The values are $x=2$, $y=3$.", "x=1,y=3", -1.0),
+        ("a number", "number", 1.0),
+    ],
+)
+def test_assignment_normalization(answer, ground_truth, expected_score):
+    assert compute_score(f"Answer: {answer}", ground_truth)["score"] == expected_score
