@@ -212,7 +212,7 @@ def _copy_task(task: _LoadTask, accessor) -> None:
 
 
 @torch.no_grad()
-def load_kimi_k3_checkpoint_to_local_shards(
+def load_kimi_k31_checkpoint_to_local_shards(
     model: torch.nn.Module,
     checkpoint_path: str | None,
     *,

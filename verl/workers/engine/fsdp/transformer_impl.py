@@ -1134,10 +1134,7 @@ class FSDPEngine(BaseEngine):
         self._rollout_weight_quantizer = quantizer
 
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
-        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) in {
-            "kimi_k3",
-            "kimi_k31",
-        }:
+        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) == "kimi_k31":
             return self._get_kimi_per_tensor_param(layered_summon, base_sync_done, **kwargs)
         """Full HF-keyed weights in training precision, before any rollout quantization."""
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
@@ -1210,7 +1207,7 @@ class FSDPEngine(BaseEngine):
 
     def _get_kimi_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         kimi_rollout_layout = kwargs.pop("rollout_layout", None)
-        kimi_model = self.model_config.hf_config.model_type in {"kimi_k3", "kimi_k31"}
+        kimi_model = self.model_config.hf_config.model_type == "kimi_k31"
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
         # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
@@ -1400,10 +1397,7 @@ class EngineTrainModeCtx(BaseEngineCtx):
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
 class FSDPEngineWithLMHead(FSDPEngine):
     def prepare_model_inputs(self, micro_batch: TensorDict):
-        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) in {
-            "kimi_k3",
-            "kimi_k31",
-        }:
+        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) == "kimi_k31":
             return self._kimi_prepare_model_inputs(micro_batch)
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:
@@ -1761,10 +1755,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         return model_inputs, output_args
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
-        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) in {
-            "kimi_k3",
-            "kimi_k31",
-        }:
+        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) == "kimi_k31":
             return self._kimi_prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:

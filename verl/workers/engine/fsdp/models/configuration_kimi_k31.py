@@ -1,7 +1,7 @@
 # Copyright 2026 Individual Contributor
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-License-Identifier: Apache-2.0
-"""Native K3.1 configuration exports with existing checkpoint loader aliases."""
+"""Native K3.1 configuration exports."""
 
 from importlib.util import find_spec
 
@@ -34,6 +34,4 @@ else:
 
     KimiK31VisionConfig = KimiK31ProVisionConfig
 
-KimiK3Config = KimiK31Config
-KimiK3VisionConfig = KimiK31VisionConfig
-__all__ = ["KimiK31Config", "KimiK31VisionConfig", "KimiK3Config", "KimiK3VisionConfig", "KimiLinearConfig"]
+__all__ = ["KimiK31Config", "KimiK31VisionConfig", "KimiLinearConfig"]

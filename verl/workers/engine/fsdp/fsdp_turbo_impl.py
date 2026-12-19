@@ -64,9 +64,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         vision_config = getattr(self.model_config.hf_config, "vision_config", None)
         if vision_config is not None:
             vision_config._attn_implementation = (
-                "flash_attention_2"
-                if self.model_config.hf_config.model_type in {"kimi_k3", "kimi_k31"}
-                else attn_implementation
+                "flash_attention_2" if self.model_config.hf_config.model_type == "kimi_k31" else attn_implementation
             )
         init_parallel_state(self.fsdp_turbo_config)
         self._parallel_state = get_parallel_state()
@@ -75,7 +73,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
     def _build_module(self):
         if self.model_config.hf_config.model_type == "kimi_k31":
-            # The checkpoint's reviewed HF view supplies the DSA and replay wrappers.
+            # The checkpoint's reviewed HF view supplies the native DSA adapter.
             # Build on meta, then load only final local shards after Turbo wrapping.
             cp_size = self.ulysses_sequence_parallel_size
             self.ulysses_sequence_parallel_size = 1
@@ -109,7 +107,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
-        if self.model_config.hf_config.model_type in {"kimi_k3", "kimi_k31"}:
+        if self.model_config.hf_config.model_type == "kimi_k31":
             # Wrap the meta model first, then materialize only final local shards.
             module = FSDPTurbo(self.fsdp_turbo_config, module).model
             if self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload:
@@ -117,7 +115,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 self._is_offload_optimizer = False
                 self._uses_fsdp2_cpu_offload_policy = True
 
-            from .streaming_loader import load_kimi_k3_checkpoint_to_local_shards
+            from .streaming_loader import load_kimi_k31_checkpoint_to_local_shards
 
             materialize_device = "cpu" if self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload else get_device_id()
             zero_init = os.environ.get("VERL_KIMI_ZERO_INIT") == "1"
@@ -125,7 +123,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 logger.warning(
                     "KIMI_ZERO_INIT: materializing zero local parameter shards without reading model weights"
                 )
-            load_kimi_k3_checkpoint_to_local_shards(
+            load_kimi_k31_checkpoint_to_local_shards(
                 module,
                 None if zero_init else self.model_config.local_path,
                 materialize_device=materialize_device,

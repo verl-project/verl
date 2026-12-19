@@ -230,8 +230,9 @@ def hf_processor(name_or_path, **kwargs):
                 model_class = Glm46VModel
             case "MllamaProcessor":
                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
-            case "KimiK31Processor" | "KimiK3Processor":
-                pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
+            case "KimiK31Processor" | "KimiK3Processor" if config.model_type == "kimi_k31":
+                # K3.1 checkpoints may retain the KimiK3Processor class name.
+                pass  # K3.1 uses standard 1D positions; no get_rope_index to bind.
             case "Gemma4Processor":
                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                 # per-image-token check (which Qwen's processor lacks).
