@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/19/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -245,7 +245,7 @@ Actor/Rollout/Reference Policy
         top_p: 1.0
         temperature: 0
         n: 1
-        do_sample: False # default eager for validation
+        do_sample: False # keep temperature at 0 for greedy validation
 
       agent:
         custom_async_server: # Use custom async server implementation for rollout
@@ -437,15 +437,15 @@ Reference model will be enabled when ``actor.use_kl_loss`` or/and ``algorithm.us
 - ``actor_rollout_ref.rollout.do_sample``: Whether to sample during training rollout. If set to False, the rollout model
   will perform greedy sampling.
 
-- ``actor_rollout_ref.rollout.val_kwargs```: Sampling parameters used specifically during validation.
+- ``actor_rollout_ref.rollout.val_kwargs`` controls sampling during validation.
 
   - ``top_k``: Top-k sampling parameter. Default to -1 for vLLM rollout or 0 for HF rollout.
   - ``top_p``: Top-p sampling parameter. Default is 1.0 (disabled).
-  - ``temperature``: Sampling temperature. Default is 0 (deterministic greedy).
+  - ``temperature`` defaults to 0 and is independent of the training temperature.
   - ``n``: Number of responses to generate during validation. Default is 1.
-  - ``do_sample``: Whether to use sampling during validation. Default is False for
-    deterministic outputs. When set to True, the rollout will use the ``actor_rollout_ref.rollout.val_kwargs`` parameters
-    (top_k, top_p, temperature) to control the sampling behavior.
+  - ``do_sample=True`` requires a positive ``val_kwargs.temperature``. The V1 rollout worker passes
+    the configured validation temperature to the sampler even when ``do_sample=False``.
+    For greedy validation, keep the defaults ``do_sample=False`` and ``temperature=0``.
 
 - ``actor_rollout_ref.rollout.engine_kwargs.vllm``: extra vllm engine args, please refer vllm official doc for detail
 
