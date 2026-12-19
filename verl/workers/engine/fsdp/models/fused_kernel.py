@@ -52,6 +52,7 @@ def fused_causal_lm_forward(
     temperature: float = 1.0,
     shift_labels: Optional[torch.LongTensor] = None,
     topk_labels: Optional[torch.LongTensor] = None,
+    logprob_index: Optional[torch.LongTensor] = None,
     **kwargs,
 ) -> tuple | CausalLMOutputForPPO:
     """Run causal LM forward with fused LM-head log-prob and entropy computation.
@@ -78,6 +79,7 @@ def fused_causal_lm_forward(
         temperature: Softmax temperature applied inside the fused LM-head kernel.
         shift_labels: Optional pre-shifted target labels (e.g. globally rolled under Ulysses SP).
         topk_labels: Optional top-k token IDs for computing top-k log probabilities.
+        logprob_index: Optional 1D token indices to restrict the fused vocab projection to.
         **kwargs: Additional keyword arguments forwarded to ``self.model``.
 
     Returns:
@@ -149,6 +151,7 @@ def fused_causal_lm_forward(
         getattr(self, "_verl_fused_kernels_backend", "triton"),
         topk_labels=topk_labels,
         head_spec=getattr(self, "_verl_lm_head_spec", None),
+        logprob_index=logprob_index,
     )
 
     return CausalLMOutputForPPO(
