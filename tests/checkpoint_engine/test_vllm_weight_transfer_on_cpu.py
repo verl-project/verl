@@ -860,6 +860,32 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     with pytest.raises(ValueError, match="distributed_executor_backend='ray'"):
         _make_server("vllm_sharded_rdt")._preprocess_engine_kwargs({"distributed_executor_backend": "mp"})
 
+    # vllm_sparse_nccl pins moe_backend=triton by default: FlashInfer/AITER MoE
+    # backends re-lay w13 after load and sparse patches would corrupt it (#9357).
+    ek = {}
+    _make_server("vllm_sparse_nccl")._preprocess_engine_kwargs(ek)
+    assert ek["weight_transfer_config"] == {"backend": "sparse_nccl"}
+    assert ek["moe_backend"] == "triton"
+    ek = {"moe_backend": "auto"}
+    _make_server("vllm_sparse_nccl")._preprocess_engine_kwargs(ek)
+    assert ek["moe_backend"] == "triton"
+    # An explicit safe pick is respected; known-unsafe picks fail fast.
+    ek = {"moe_backend": "triton"}
+    _make_server("vllm_sparse_nccl")._preprocess_engine_kwargs(ek)
+    assert ek["moe_backend"] == "triton"
+    # A hyphenated duplicate must not survive alongside the validated key.
+    ek = {"moe_backend": "triton", "moe-backend": "flashinfer_cutedsl"}
+    _make_server("vllm_sparse_nccl")._preprocess_engine_kwargs(ek)
+    assert ek["moe_backend"] == "triton"
+    assert "moe-backend" not in ek
+    for unsafe in ("flashinfer_cutedsl", "flashinfer_trtllm", "flashinfer_cutlass", "aiter"):
+        with pytest.raises(ValueError, match="vllm_sparse_nccl"):
+            _make_server("vllm_sparse_nccl")._preprocess_engine_kwargs({"moe_backend": unsafe})
+    # Other backends do not pin moe_backend.
+    ek = {}
+    _make_server("vllm_nccl")._preprocess_engine_kwargs(ek)
+    assert "moe_backend" not in ek
+
     # vllm_sparse_nccl uses sleep level 1 so live weights survive KV cache release.
     assert _make_server("vllm_sparse_nccl")._resolve_sleep_level() == 1
     assert _make_server("vllm_nccl")._resolve_sleep_level() == 2

@@ -207,6 +207,12 @@ weight transfer backend, alongside ``vllm_ipc``, ``vllm_nccl``,
 ``vllm_sharded_rdt``, and ``vllm_nccl_m2n``). Selecting any other rollout engine
 with ``delta_sharded`` raises ``NotImplementedError`` at worker startup.
 
+With ``vllm_sparse_nccl``, sparse patches are applied in checkpoint order
+without re-running MoE post-load weight-layout conversions, so FlashInfer and
+AITER MoE backends (which re-lay expert gate/up weights after load) are not
+supported: verl defaults ``moe_backend`` to ``triton`` for this backend and
+raises at startup if a FlashInfer/AITER ``moe_backend`` is set explicitly.
+
 ## Roadmap
 
 Planned extensions, in design order:

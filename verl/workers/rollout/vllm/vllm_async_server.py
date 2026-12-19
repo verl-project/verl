@@ -1607,6 +1607,29 @@ class vLLMHttpServer:
                         f"got {exec_backend!r}"
                     )
                 engine_kwargs["distributed_executor_backend"] = "ray"
+            if wt_backend == "sparse_nccl":
+                # Sparse patches are applied in checkpoint order without re-running
+                # quant-method post-load hooks, so MoE backends that re-lay w13
+                # after load (FlashInfer CuTe-DSL/TRT-LLM/CUTLASS, AITER) silently
+                # corrupt expert gate/up weights. Pin the layout-preserving
+                # Triton backend (as vLLM's own sparse example does) unless the
+                # user picked a backend explicitly, and refuse known-unsafe picks.
+                moe_backend = engine_kwargs.get("moe_backend", engine_kwargs.get("moe-backend"))
+                if "moe_backend" in engine_kwargs:
+                    # Drop the hyphenated duplicate so it cannot override the
+                    # validated value downstream.
+                    engine_kwargs.pop("moe-backend", None)
+                normalized = str(moe_backend).strip().lower().replace("-", "_") if moe_backend else None
+                if normalized is None or normalized == "auto":
+                    engine_kwargs.pop("moe-backend", None)
+                    engine_kwargs["moe_backend"] = "triton"
+                elif normalized.startswith("flashinfer") or normalized.startswith("aiter"):
+                    raise ValueError(
+                        f"checkpoint_engine.backend='vllm_sparse_nccl' does not support "
+                        f"moe_backend={moe_backend!r}: FlashInfer/AITER MoE backends re-lay expert "
+                        "gate/up weights after load, and sparse patches would silently corrupt them. "
+                        "Use moe_backend='triton' or another checkpoint_engine.backend."
+                    )
 
         ce_backend = getattr(checkpoint_config, "backend", None)
         if ce_backend == "sharded_p2p":
