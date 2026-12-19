@@ -155,3 +155,23 @@ Things to know before enabling it:
   configures no external store for it.
 - The salt is computed when a request passes the server's pause gate, so a
   request held across a weight update is salted with the weights it runs on.
+
+## GPU validation
+
+On 19 December 2026, **all nine cases passed** at [`20100105`](https://github.com/ElenaViewSynthesis/verl/commit/201001052d23f6fdf42ce76a97e75a9da266cf51) with Qwen2.5-0.5B-Instruct on NVIDIA H100 80 GB HBM3 GPUs (driver 620.70.10). Mooncake used TCP with sleep disabled.
+
+| Test case | H100s allocated | Pytest call (s) | Result |
+|---|---:|---:|---|
+| Two-replica Mooncake pool, reset | 2 | 113.78 | Pass |
+| Two-replica Mooncake pool, salt | 2 | 78.04 | Pass |
+| CPU-offload prefix versioning, reset | 2 | 66.01 | Pass |
+| CPU-offload prefix versioning, salt | 2 | 57.29 | Pass |
+| Mooncake 1P1D, TP1 | 4 | 99.30 | Pass |
+| Mooncake 1P1D, TP2 | 4 | 80.85 | Pass |
+| Mooncake 1P1D with pool, TP1 | 4 | 82.35 | Pass |
+| NIXL 1P1D, TP1 | 4 | 74.21 | Pass with UCX override |
+| NIXL 1P1D, TP2 | 4 | 80.25 | Pass with UCX override |
+
+The counts show the GPUs allocated per job. Each 1P1D test ran one prefill and one decode engine, using two GPUs at TP1 and four at TP2. Times exclude pytest setup and teardown. They measure test execution, not rollout throughput.
+
+Only the two NIXL cases used `kv_connector_extra_config.ucx_backend_params.ucx_error_handling_mode="none"` in the Modal container. This disables UCX peer failure reporting. The tests kept all assertions. Neither case establishes a pass with default UCX settings.
