@@ -264,6 +264,37 @@ Both enable the dense-model fused kernels (``model_name_or_path=qwen3_5``,
 1 training step (``FSDP_SIZE=8``); the nightly script runs for 5
 (``FSDP_SIZE=4``).
 
+Qwen4 MoE on Ascend
+-------------------
+
+For Qwen4-35B-A3B GRPO, use Transformers 5.26.0, vLLM with Qwen4 support,
+and FSDP-Turbo with the vocabulary-parallel loading and export APIs
+(`Ascend/FSDPTurbo #611 <https://gitcode.com/Ascend/FSDPTurbo/pull/611>`_).
+Set ``MODEL_PATH``, ``TRAIN_FILE`` and ``TEST_FILE`` for your environment.
+The example uses FP32 logits on the actor and rollout and disables Hub
+kernels. Review the checkpoint code before enabling ``TRUST_REMOTE_CODE``.
+
+.. code-block:: bash
+
+   # Select a5 (8 devices) or a3 (16 devices). Remove --dry-run to train.
+   bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh a5 --dry-run
+
+For non-LoRA models, ``fsdp_config.qwen4_ple_sharded_load=true`` defers
+PLE initialization until vocabulary parallelism has partitioned the tables.
+All ranks must see the same safetensors checkpoint. Each rank reads its own
+rows. For weight sync, the actor streams updated BF16 parts in
+``split_ngram_parts`` order to avoid gathering a whole PLE table.
+
+Training resumes automatically from the latest checkpoint in
+``CHECKPOINT_DIR`` (default ``checkpoints/$EXPERIMENT_NAME``). Use a new
+directory for a fresh run. Set ``SAVE_FREQ`` to change the default interval
+of 10 steps, or to -1 to disable saving. The following single-node A5
+test uses a fresh directory, saves at step 2 and resumes for step 3.
+
+.. code-block:: bash
+
+   bash tests/special_npu/run_qwen4_35b_fsdp_turbo.sh
+
 Source of truth
 ---------------
 

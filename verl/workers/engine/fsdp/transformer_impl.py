@@ -264,6 +264,14 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
+    def _init_language_model(self, model_cls, torch_dtype):
+        return model_cls.from_pretrained(
+            pretrained_model_name_or_path=self.model_config.local_path,
+            torch_dtype=torch_dtype,
+            config=self.model_config.hf_config,
+            trust_remote_code=self.model_config.trust_remote_code,
+        )
+
     def _build_module(self):
         from verl.utils.tensor.model import get_hf_auto_model_class
         from verl.utils.tensor.torch_dtypes import PrecisionType
@@ -286,12 +294,7 @@ class FSDPEngine(BaseEngine):
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
 
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+                module = self._init_language_model(auto_class, torch_dtype)
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
                 # talker / code2wav for Qwen3-Omni Thinker-only training).
@@ -1027,17 +1030,20 @@ class FSDPEngine(BaseEngine):
             per_tensor_param = params.items()
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-            per_tensor_param = (
-                (
-                    name,
-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
-                )
-                for name, param in params.items()
-            )
+
+            def iter_weights():
+                for name, param in params.items():
+                    yield from self._export_weight(name, param, device)
+
+            per_tensor_param = iter_weights()
             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
+
+    def _export_weight(self, name, param, device):
+        """Allow backends to stream oversized parameters before DTensor materialization."""
+        yield name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
 
     def _merged_lora_per_tensor_param(self):
         """Stream merged (base + LoRA) weights for rollout weight sync.

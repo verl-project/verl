@@ -21,8 +21,20 @@ from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
 
 
+class _Float32LMHead(torch.nn.Linear):
+    """Project the same BF16 parameters as vLLM without rounding the logits to BF16."""
+
+    def forward(self, hidden_states, loss_function=None, labels=None):
+        if loss_function is not None:
+            return loss_function(hidden_states, self.weight, self.bias, labels)
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            return torch.nn.functional.linear(hidden_states.float(), self.weight.float())
+
+
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+    _fp32_head = False
+
     def _init_device_mesh(self):
         super()._init_device_mesh()
         self._init_turbo_config()
@@ -41,6 +53,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self._parallel_state = get_parallel_state()
         if self._is_cp_enabled():
             self._process_cp_config()
+
+    def _init_language_model(self, model_cls, torch_dtype):
+        config = self.model_config.hf_config
+        if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
+            if config.model_type != "qwen4_moe" or self._is_lora:
+                raise ValueError("qwen4_ple_sharded_load requires a non-LoRA qwen4_moe model")
+            from .qwen4_ple import init_ple_model
+
+            return init_ple_model(model_cls, config, self.model_config.local_path, torch_dtype)
+        return super()._init_language_model(model_cls, torch_dtype)
 
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name
@@ -68,6 +90,25 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
+        config = getattr(module, "config", None)
+        is_qwen4 = getattr(config, "model_type", None) == "qwen4_moe"
+        self._fp32_head = is_qwen4 and getattr(config, "head_dtype", None) == "float32"
+        if self._fp32_head:
+            if self.model_config.use_fused_kernels:
+                raise ValueError("Qwen4 FP32 projection requires model.use_fused_kernels=False")
+            head = module.lm_head
+            if (
+                not isinstance(head, torch.nn.Linear)
+                or type(head).__name__ not in ("Linear", "Qwen4MoeLMHead")
+                or head.bias is not None
+            ):
+                raise ValueError("The Qwen4 FP32 head requires an unquantized, bias-free Linear")
+            # Keep the parameter object, its state-dict key and optimizer state.
+            module.lm_head = _Float32LMHead(head.in_features, head.out_features, bias=False, device="meta")
+            module.lm_head.weight = head.weight
+            # FSDP wraps both the head and the root; preserve native output dtypes.
+            self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
+
         full_state = module.state_dict()
         module = FSDPTurbo(self.fsdp_turbo_config, module).model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -79,9 +120,39 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
+            from functools import partial
 
+            from .qwen4_ple import load_state_dict_with_sharded_ple, materialize_ple_shards, restore_ple_device
+
+            materialize_ple_shards(module)
+            loader = partial(
+                load_state_dict_with_sharded_ple,
+                model_dir=self.model_config.local_path,
+                expected_parts=config.text_config.split_ngram_parts,
+            )
+
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy, state_dict_loader=loader)
+            if offload_policy:
+                restore_ple_device(module)
+        else:
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
         return module
+
+    def _export_weight(self, name, param, device):
+        config = self.model_config.hf_config
+        if config.model_type == "qwen4_moe" and name.endswith(".ple.ple_embedding.ngram_embedding.weight"):
+            from .qwen4_ple import iter_ple_shards
+
+            expected = getattr(getattr(config, "text_config", config), "split_ngram_parts", None)
+            yield from iter_ple_shards(name, param, self.model_config.local_path, expected, device)
+            return
+        yield from super()._export_weight(name, param, device)
+
+    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
+        if self._fp32_head and output.logits.dtype != torch.float32:
+            raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
+        return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
     def _is_cp_enabled(self):
         return self._parallel_state.get_cp_group_size() > 1

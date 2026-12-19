@@ -1002,6 +1002,7 @@ class AgentLoopWorker:
             # cannot be fed back as separate videos. Only rebuild media features:
             # use one placeholder per media item and keep the trajectory IDs.
             current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
+            sequence_input = {"text": [current_text]}
         else:
             # Collapse expanded vision placeholder runs back to a single placeholder
             # per media item before decoding, so the processor re-expands cleanly.
@@ -1017,11 +1018,15 @@ class AgentLoopWorker:
                     continue
                 collapsed_ids.append(token_id)
                 prev_id = token_id
-            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)
+            if type(self.processor).__name__ == "Qwen4VLProcessor":
+                # Qwen4 expands visual placeholders directly from token IDs.
+                sequence_input = {"input_ids": collapsed_ids}
+            else:
+                sequence_input = {"text": [self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)]}
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
-            text=[current_text],
+            **sequence_input,
             images=images,
             videos=videos,
             audio=audios,
