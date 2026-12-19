@@ -450,8 +450,10 @@ class vLLMColocateWorkerExtension:
                 and any(is_engram_table_param(name) for name, _ in weights)
             ):
                 received_engram_from_ipc = True
+            # Copy out of the reused IPC buffer: vLLM's layerwise reload keeps these tensors until the
+            # layer is complete, and the sender refills the buffer with the next bucket after the ack.
             self._update_weights(
-                weights,
+                [(name, tensor.clone()) for name, tensor in weights],
                 peft_config=peft_config,
                 base_sync_done=base_sync_done,
             )

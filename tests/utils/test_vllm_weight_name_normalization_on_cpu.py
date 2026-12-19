@@ -893,10 +893,10 @@ def _staging_sync_worker(model):
 
 
 def test_standard_sync_loads_between_start_and_finish_reload(monkeypatch):
-    """The tensors handed to load_weights are the receiver's views into its reused buffer."""
+    """load_weights gets copies of the receiver's views: the sender refills that buffer after the ack."""
     events = []
     _install_fake_reload(monkeypatch, events)
-    bucket_buffer = torch.zeros(2)
+    bucket_buffer = torch.tensor([1.0, 2.0])
     views = [bucket_buffer[0:1], bucket_buffer[1:2]]
     _install_fake_receiver(monkeypatch, [([("q.weight", views[0])], False), ([("k.weight", views[1])], True)])
     model = _FakeModel({"q.weight": torch.empty(0), "k.weight": torch.empty(0)})
@@ -911,7 +911,9 @@ def test_standard_sync_loads_between_start_and_finish_reload(monkeypatch):
     _staging_sync_worker(model).update_weights_from_ipc(peft_config=None, base_sync_done=False)
 
     assert events == ["start_reload", "load:q.weight", "load:k.weight", "finish_reload"]
-    assert [t.data_ptr() for t in loaded] == [v.data_ptr() for v in views]
+    assert all(t.data_ptr() != v.data_ptr() for t, v in zip(loaded, views, strict=True))
+    bucket_buffer.zero_()  # the next bucket overwrites the buffer
+    assert [t.item() for t in loaded] == [1.0, 2.0]
 
 
 def test_lora_adapter_sync_skips_the_reload(monkeypatch):
