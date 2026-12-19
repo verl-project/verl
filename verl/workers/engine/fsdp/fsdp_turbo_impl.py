@@ -243,6 +243,14 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 raise ValueError(
                     "Rollout routing replay requires routed_experts aligned with the absolute input token positions"
                 )
+        elif self._qwen4_r3:
+            # A matching packed total can still put a token's routes in the next sample.
+            if (
+                routes.ndim != 4
+                or routes.size(0) != input_ids.size(0)
+                or not torch.all(input_ids.offsets().diff() == routes.size(1))
+            ):
+                raise ValueError("Qwen4 R3 requires dense routes to match each input sequence length")
         elif routes.ndim < 3:
             raise ValueError(
                 "Rollout routing replay requires routed_experts with at least 3 dimensions (..., num_layers, top_k)"
@@ -353,17 +361,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
         scaler = getattr(self, "scaler", None)
 
-        # Unscale gradients before clip so the clip threshold is applied to true gradient
-        # magnitudes, not scaled ones. scaler.step() will skip the update if any grad is inf/nan.
-        if scaler is not None:
-            scaler.unscale_(self.optimizer)
-
-        from fsdp_turbo.training.clip_grads import clip_grad_norm
-
-        grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
-        grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
-
         try:
+            # Clip the true gradient magnitudes after undoing loss scaling.
+            if scaler is not None:
+                scaler.unscale_(self.optimizer)
+
+            from fsdp_turbo.training.clip_grads import clip_grad_norm
+
+            grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
+            grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
+
             if scaler is not None:
                 # scaler handles inf/nan skipping internally via _check_inf_per_device.
                 scaler.step(self.optimizer)
