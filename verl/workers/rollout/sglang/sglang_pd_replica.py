@@ -260,3 +260,99 @@ class SGLangPDReplica(SGLangReplica):
         self.servers.append(server)
         await server.launch_server.remote(master_address=None, master_port=None)
         return [server]
+
+    async def _call_server_group(
+        self,
+        servers: list[ActorHandle],
+        *,
+        role: str,
+        method_name: str,
+    ) -> None:
+        """Invoke an async control RPC concurrently across one PD role group."""
+        if not servers:
+            return
+
+        async def _invoke(server: ActorHandle):
+            return await getattr(server, method_name).remote()
+
+        group_future = asyncio.gather(*[_invoke(server) for server in servers], return_exceptions=True)
+        caller_cancel: asyncio.CancelledError | None = None
+        while True:
+            try:
+                results = await asyncio.shield(group_future)
+                break
+            except asyncio.CancelledError as exc:
+                if caller_cancel is None:
+                    caller_cancel = exc
+
+        if caller_cancel is not None:
+            raise caller_cancel
+
+        failures = [(idx, result) for idx, result in enumerate(results) if isinstance(result, BaseException)]
+        if not failures:
+            return
+
+        # Propagate non-Exception BaseExceptions (e.g. asyncio.CancelledError) untouched.
+        for _, exc in failures:
+            if not isinstance(exc, Exception):
+                raise exc
+
+        failed_targets = ", ".join(f"{role}[{idx}] ({type(exc).__name__}: {exc})" for idx, exc in failures)
+        _, first_exc = failures[0]
+        replica_rank = getattr(self, "replica_rank", None)
+        raise RuntimeError(
+            f"SGLangPDReplica rank={replica_rank}: {method_name} failed on {failed_targets}"
+        ) from first_exc
+
+    async def abort_all_requests(self, reject_request: bool = False):
+        """Abort and pause generation across all prefill and decode servers.
+
+        Prefill servers are paused first to block new request ingress, then all
+        decode servers are paused concurrently so every independent SGLang
+        engine is quiesced before weight updates or sleep.
+        """
+        if reject_request:
+            logger.warning(
+                "SGLang rollout ignores reject_request=True: requests arriving while generation "
+                "is paused will wait for the next resume_generation() instead of failing over."
+            )
+        prefill_servers = list(getattr(self, "_prefill_servers", None) or ())
+        decode_servers = list(getattr(self, "_decode_servers", None) or ())
+        await self._call_server_group(prefill_servers, role="prefill", method_name="abort_all_requests")
+        await self._call_server_group(decode_servers, role="decode", method_name="abort_all_requests")
+
+    async def resume_generation(self):
+        """Resume generation on all decode servers before reopening prefill ingress.
+
+        Decode servers are resumed concurrently first so every downstream
+        consumer is ready before prefill servers accept new requests. If the PD
+        group is only partially initialized or any decode server fails to
+        resume, prefill servers remain paused (fail-closed).
+        """
+        prefill_servers = list(getattr(self, "_prefill_servers", None) or ())
+        decode_servers = list(getattr(self, "_decode_servers", None) or ())
+        if not prefill_servers and not decode_servers:
+            return
+
+        expected_prefill = getattr(self, "_n_prefill", None)
+        expected_decode = getattr(self, "_n_decode", None)
+        prefill_ready = (
+            len(prefill_servers) == expected_prefill
+            if expected_prefill is not None
+            else (len(prefill_servers) == 1 if expected_decode is not None else bool(prefill_servers))
+        )
+        decode_ready = len(decode_servers) == expected_decode if expected_decode is not None else bool(decode_servers)
+        if not (prefill_ready and decode_ready):
+            replica_rank = getattr(self, "replica_rank", None)
+            exp_prefill = (
+                expected_prefill if expected_prefill is not None else (1 if expected_decode is not None else ">=1")
+            )
+            exp_decode = expected_decode if expected_decode is not None else ">=1"
+            raise RuntimeError(
+                f"SGLangPDReplica rank={replica_rank}: cannot resume_generation on partially initialized PD group "
+                f"(prefill={len(prefill_servers)}, expected={exp_prefill}; "
+                f"decode={len(decode_servers)}, expected={exp_decode})"
+            )
+
+        await self._call_server_group(decode_servers, role="decode", method_name="resume_generation")
+        await self._call_server_group(prefill_servers, role="prefill", method_name="resume_generation")
