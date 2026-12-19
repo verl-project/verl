@@ -644,9 +644,11 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        hf_config = self.model_config.hf_config
+        is_qwen4 = getattr(hf_config, "model_type", None) == "qwen4_moe"
         if (
-            getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
-            and self.model_config.override_config.get("head_dtype") == "float32"
+            is_qwen4
+            and getattr(hf_config, "head_dtype", None) == "float32"
             and getattr(vllm_config.model_config, "head_dtype", None) != torch.float32
         ):
             raise RuntimeError("Qwen4 FP32 head requires rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32")
@@ -688,6 +690,15 @@ class vLLMHttpServer:
         if "model_config" in build_app_sig.parameters:
             build_app_kwargs["model_config"] = engine_client.model_config
         app = build_app(args, **build_app_kwargs)
+        if is_qwen4:
+            from fastapi.responses import JSONResponse
+
+            # The OpenAI HTTP app calls the engine directly, bypassing the Ray admission gate.
+            @app.middleware("http")
+            async def guard_weight_reload(request, call_next):
+                if self._qwen4_reload_incomplete and request.method == "POST":
+                    return JSONResponse(status_code=503, content={"error": "Qwen4 weight sync incomplete"})
+                return await call_next(request)
 
         init_app_sig = inspect.signature(init_app_state)
         if "vllm_config" in init_app_sig.parameters:

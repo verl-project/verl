@@ -388,8 +388,8 @@ def _qwen4_qsa_pairs(batch_seqlens, compress_ratio, token_budget):
     return attention_pairs, indexer_pairs
 
 
-def _estimate_qwen4_moe_flops(config, tokens_sum, batch_seqlens, delta_time, **kargs):
-    """Estimate Qwen4 MoE training TFLOP/s with GDN, indexed attention, gated residuals and PLE."""
+def _estimate_qwen4_moe_flops(config, tokens_sum, batch_seqlens, delta_time, *, forward_only=False, **kargs):
+    """Estimate Qwen4 MoE TFLOP/s with GDN, indexed attention, gated residuals and PLE."""
     text = getattr(config, "text_config", None) or config
     hidden = text.hidden_size
     layers = text.num_hidden_layers
@@ -425,15 +425,20 @@ def _estimate_qwen4_moe_flops(config, tokens_sum, batch_seqlens, delta_time, **k
     flops = 6 * tokens_sum * params
     flops += _compute_qwen3_5_gdn_recurrence_flops(text, tokens_sum, linear_layers)
 
-    pairs, scores = _qwen4_qsa_pairs(batch_seqlens, text.indexer_compress_ratio, text.indexer_budget)
-    flops += 12 * pairs * head_dim * heads * qsa_layers
-    # The discrete top-k selection gives the QSA indexer no backward pass in GRPO.
-    indexer_proj = hidden * (text.indexer_n_heads + text.indexer_kv_heads) * text.indexer_head_dim
-    flops += 2 * qsa_layers * (tokens_sum * indexer_proj + scores * text.indexer_n_heads * text.indexer_head_dim)
+    indexer_flops = 0
+    if qsa_layers:
+        pairs, scores = _qwen4_qsa_pairs(batch_seqlens, text.indexer_compress_ratio, text.indexer_budget)
+        flops += 12 * pairs * head_dim * heads * qsa_layers
+        # The discrete top-k selection gives the QSA indexer no backward pass in GRPO.
+        indexer_proj = hidden * (text.indexer_n_heads + text.indexer_kv_heads) * text.indexer_head_dim
+        indexer_scores = scores * text.indexer_n_heads * text.indexer_head_dim
+        indexer_flops = 2 * qsa_layers * (tokens_sum * indexer_proj + indexer_scores)
 
     if kargs.get("images_seqlens") is not None:
         flops += _estimate_qwen3_vit_flop(kargs["images_seqlens"], getattr(config, "vision_config", None))
-    return flops / delta_time / 1e12
+    if forward_only:
+        flops /= 3.0
+    return (flops + indexer_flops) / delta_time / 1e12
 
 
 def _estimate_deepseek_v3_flops(config, tokens_sum, batch_seqlens, delta_time):
@@ -802,7 +807,7 @@ class FlopsCounter:
         self.config = config
 
     # TODO: actually we can make this a static method
-    def estimate_flops(self, batch_seqlens, delta_time, **kargs):
+    def estimate_flops(self, batch_seqlens, delta_time, *, forward_only=False, **kargs):
         """
         Estimate the FLOPS based on the number of valid tokens in the current batch and the time taken.
 
@@ -810,6 +815,7 @@ class FlopsCounter:
             batch_seqlens (List[int]): A list where each element represents the number of valid tokens in the
                 current batch.
             delta_time (float): The time taken to process the batch, in seconds.
+            forward_only (bool): Count only the forward pass for inference.
 
         Returns:
             estimated_flops (float): The estimated FLOPS based on the input tokens and time.
@@ -818,9 +824,13 @@ class FlopsCounter:
         tokens_sum = sum(batch_seqlens)
         func = ESTIMATE_FUNC.get(self.config.model_type, _estimate_unknown_flops)
         sig = inspect.signature(func)
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-            estimated_flops = func(self.config, tokens_sum, batch_seqlens, delta_time, **kargs)
-        else:
-            estimated_flops = func(self.config, tokens_sum, batch_seqlens, delta_time)
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kargs = {}
+        if "forward_only" in sig.parameters:
+            kargs["forward_only"] = forward_only
+        estimated_flops = func(self.config, tokens_sum, batch_seqlens, delta_time, **kargs)
+        # Estimators without an explicit forward mode report training FLOPs.
+        if forward_only and "forward_only" not in sig.parameters:
+            estimated_flops /= 3.0
         promised_flops = get_device_flops()
         return estimated_flops, promised_flops

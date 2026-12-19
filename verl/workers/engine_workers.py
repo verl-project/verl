@@ -278,11 +278,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         # compute mfu
         if global_token_num is not None and self.flops_counter is not None:
             estimated_flops, promised_flops = self.flops_counter.estimate_flops(
-                global_token_num, delta_time, images_seqlens=images_seqlens
+                global_token_num, delta_time, images_seqlens=images_seqlens, forward_only=forward_only
             )
             final_metrics["mfu"] = estimated_flops / promised_flops / torch.distributed.get_world_size()
-            if forward_only:
-                final_metrics["mfu"] /= 3.0
         # model outputs
         model_output = output.pop("model_output", {})
         # We only return final_metrics

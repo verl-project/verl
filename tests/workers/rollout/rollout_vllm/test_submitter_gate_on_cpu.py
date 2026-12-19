@@ -117,6 +117,7 @@ def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server.engine = _FakeEngine()
     server.engine.server = server
     server._submission_paused = False
+    server._qwen4_reload_incomplete = False
     server._admitting = 0
     server._resume_event = asyncio.Event()
     server._resume_event.set()
