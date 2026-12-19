@@ -307,9 +307,16 @@ class vLLMColocateWorkerExtension:
                 yield self._get_drafter_model(), draft_cfg
 
     def monkey_patch_model(self, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
+        config = self.model_runner.vllm_config.model_config
+        check_fp32 = (
+            getattr(config.hf_config, "model_type", None) == "qwen4_moe"
+            and getattr(config, "head_dtype", None) == torch.float32
+        )
         for model in self._iter_all_models():
-            # patch compute_logits to avoid sampling OOV and other illegal tokens
-            monkey_patch_compute_logits(model, vocab_size, banned_token_ids)
+            # A draft model can have its own projection precision.
+            monkey_patch_compute_logits(
+                model, vocab_size, banned_token_ids, check_fp32=check_fp32 and model is self.model_runner.model
+            )
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
         if self._nvfp4_per_token_config is not None:

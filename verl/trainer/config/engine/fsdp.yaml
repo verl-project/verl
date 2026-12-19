@@ -84,6 +84,9 @@ strategy: fsdp
 # Mixed precision training param dtype
 dtype: bfloat16 # ["bfloat16", "float16"]
 
+# Load each rank's PLE rows directly into its vocabulary-parallel shard (FSDP-Turbo only).
+ple_sharded_load: false
+
 turbo_config:
   distributed:
     fully_shard_parallel_size: 16
