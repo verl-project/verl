@@ -69,6 +69,7 @@ def _server(monkeypatch):
     server._generation_allowed.set()
     server._rejecting = False
     server._generation_control_lock = asyncio.Lock()
+    server._deterministic_sampling = False
     return server
 
 
@@ -200,15 +201,29 @@ def test_pd_prefill_rejection_cancels_paired_decode_without_waiting(monkeypatch)
         server._pd_bootstrap_host = "127.0.0.1"
         server._disaggregation_bootstrap_port = 12345
         aborted_rids = []
+        cancelled_refs = []
         decode_entered = asyncio.Event()
         decode_never_finishes = asyncio.Event()
+
+        class _FakeObjectRef:
+            def __init__(self, coro):
+                self._task = asyncio.create_task(coro)
+
+            def __await__(self):
+                return self._task.__await__()
+
+        monkeypatch.setattr(async_sglang_server.ray, "ObjectRef", _FakeObjectRef)
+        monkeypatch.setattr(async_sglang_server.ray, "cancel", cancelled_refs.append)
+        created_refs = []
 
         def start_decode(*args, **kwargs):
             async def _hang():
                 decode_entered.set()
                 await decode_never_finishes.wait()
 
-            return asyncio.create_task(_hang())
+            ref = _FakeObjectRef(_hang())
+            created_refs.append(ref)
+            return ref
 
         async def abort_decode(rid):
             aborted_rids.append(rid)
@@ -219,7 +234,7 @@ def test_pd_prefill_rejection_cancels_paired_decode_without_waiting(monkeypatch)
         )
         server._pd_decode_peers = [peer]
 
-        orig_park = server._park_until_allowed
+        orig_park = server._park_until_admitted
         calls = 0
 
         async def park_then_reject_recursive_prefill(req_id):
@@ -229,10 +244,116 @@ def test_pd_prefill_rejection_cancels_paired_decode_without_waiting(monkeypatch)
                 server._rejecting = True
             return await orig_park(req_id)
 
-        server._park_until_allowed = park_then_reject_recursive_prefill
+        server._park_until_admitted = park_then_reject_recursive_prefill
         output = await asyncio.wait_for(_generate(server), 1)
         assert output.stop_reason == "aborted"
         assert aborted_rids == ["late-request_D"]
+        assert cancelled_refs == created_refs
+
+    asyncio.run(run())
+
+
+def test_pd_decode_rejection_cancels_parked_prefill_without_waiting(monkeypatch):
+    async def run():
+        server = _server(monkeypatch)
+        server._disaggregation_role = "prefill"
+        server._pd_bootstrap_host = "127.0.0.1"
+        server._disaggregation_bootstrap_port = 12345
+
+        def reject_decode(*args, **kwargs):
+            async def _aborted():
+                return async_sglang_server.TokenOutput(
+                    token_ids=[],
+                    log_probs=None,
+                    stop_reason="aborted",
+                    extra_fields={"global_steps": 7},
+                )
+
+            return asyncio.create_task(_aborted())
+
+        peer = SimpleNamespace(generate=SimpleNamespace(remote=reject_decode))
+        server._pd_decode_peers = [peer]
+
+        orig_park = server._park_until_admitted
+        calls = 0
+
+        async def park_recursive_prefill(req_id):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                server._generation_allowed.clear()
+            return await orig_park(req_id)
+
+        server._park_until_admitted = park_recursive_prefill
+        output = await asyncio.wait_for(_generate(server), 1)
+        assert output.stop_reason == "aborted"
+        assert server.tokenizer_manager.generate_calls == 0
+
+    asyncio.run(run())
+
+
+def test_pd_parent_cancellation_cleans_up_prefill_and_decode(monkeypatch):
+    async def run():
+        server = _server(monkeypatch)
+        server._disaggregation_role = "prefill"
+        server._pd_bootstrap_host = "127.0.0.1"
+        server._disaggregation_bootstrap_port = 12345
+        aborted_rids = []
+        cancelled_refs = []
+        prefill_entered = asyncio.Event()
+        prefill_cancelled = False
+        decode_entered = asyncio.Event()
+        never = asyncio.Event()
+
+        class _FakeObjectRef:
+            def __init__(self, coro):
+                self._task = asyncio.create_task(coro)
+
+            def __await__(self):
+                return self._task.__await__()
+
+        monkeypatch.setattr(async_sglang_server.ray, "ObjectRef", _FakeObjectRef)
+        monkeypatch.setattr(async_sglang_server.ray, "cancel", cancelled_refs.append)
+        created_refs = []
+
+        async def hang_prefill(obj, _req):
+            nonlocal prefill_cancelled
+            prefill_entered.set()
+            try:
+                await never.wait()
+            except asyncio.CancelledError:
+                prefill_cancelled = True
+                raise
+            yield {}
+
+        server.tokenizer_manager.generate_request = hang_prefill
+
+        def start_decode(*args, **kwargs):
+            async def _hang():
+                decode_entered.set()
+                await never.wait()
+
+            ref = _FakeObjectRef(_hang())
+            created_refs.append(ref)
+            return ref
+
+        async def abort_decode(rid):
+            aborted_rids.append(rid)
+
+        peer = SimpleNamespace(
+            generate=SimpleNamespace(remote=start_decode),
+            abort_request=SimpleNamespace(remote=abort_decode),
+        )
+        server._pd_decode_peers = [peer]
+
+        parent = asyncio.create_task(_generate(server))
+        await asyncio.wait_for(asyncio.gather(prefill_entered.wait(), decode_entered.wait()), 1)
+        parent.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(parent, 1)
+        assert prefill_cancelled
+        assert aborted_rids == ["late-request_D"]
+        assert cancelled_refs == created_refs
 
     asyncio.run(run())
 
@@ -313,6 +434,7 @@ def test_legacy_object_new_fixture_without_rejecting_attribute_works(monkeypatch
         server.tokenizer_manager = _TokenizerManager()
         server._generation_allowed = asyncio.Event()
         server._generation_allowed.set()
+        server._deterministic_sampling = False
 
         assert (await _generate(server)).token_ids == [7, 8]
         await server.abort_all_requests(reject_request=True)
@@ -433,7 +555,7 @@ def test_cancelled_plain_pause_restores_gate_after_engine_rollback(monkeypatch):
         assert server._generation_allowed.is_set()
         assert not getattr(server, "_rejecting", False)
         assert not server._get_generation_control_lock().locked()
-        assert await asyncio.wait_for(server._park_until_allowed("after-cancel"), 1) is None
+        assert await asyncio.wait_for(server._park_until_admitted("after-cancel"), 1) is None
 
     asyncio.run(run())
 
@@ -461,7 +583,7 @@ def test_cancelled_plain_pause_with_failed_rollback_rejects_instead_of_stranding
 
         assert server._generation_allowed.is_set()
         assert server._rejecting is True
-        output = await asyncio.wait_for(server._park_until_allowed("late-after-failed-rollback"), 1)
+        output = await asyncio.wait_for(server._park_until_admitted("late-after-failed-rollback"), 1)
         assert output is not None and output.stop_reason == "aborted"
 
     asyncio.run(run())
@@ -486,7 +608,7 @@ def test_cancelled_deactivation_pause_keeps_rejecting(monkeypatch):
 
         assert server._generation_allowed.is_set()
         assert server._rejecting is True
-        output = await asyncio.wait_for(server._park_until_allowed("late-after-deactivation-cancel"), 1)
+        output = await asyncio.wait_for(server._park_until_admitted("late-after-deactivation-cancel"), 1)
         assert output is not None and output.stop_reason == "aborted"
 
     asyncio.run(run())
