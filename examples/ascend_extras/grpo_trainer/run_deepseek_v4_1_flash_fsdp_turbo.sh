@@ -11,9 +11,9 @@
 #     log-probs;
 #   * the chunked log-prob head keeps the [tokens, 129280] fp32 logits out of
 #     HBM, and the ref engine computes its log-probs with the same head;
-#   * parameters and gradients stay on the device while AdamWSwapSafe keeps the
-#     Adam moments on the host. The host moments cannot be restored yet, so
-#     trainer.save_freq must stay -1.
+#   * parameters and gradients stay on the device while FSDP-Turbo's AdamWSwap
+#     keeps the Adam moments on the host. Optimizer checkpointing is not
+#     implemented yet, so trainer.save_freq must stay -1.
 #
 # Prerequisites:
 #   * FSDPTurbo with the DeepSeek-V4.1 packed-TND runtime
@@ -250,8 +250,8 @@ ACTOR=(
     actor_rollout_ref.actor.strategy=fsdp_turbo_dsv41
 
     actor_rollout_ref.actor.optim.lr=${LR}
-    actor_rollout_ref.actor.optim.optimizer_impl=verl.workers.engine.fsdp.utils.dsv41_swap_optim
-    actor_rollout_ref.actor.optim.optimizer=AdamWSwapSafe
+    actor_rollout_ref.actor.optim.optimizer_impl=fsdp_turbo.memory.swap_optimizer
+    actor_rollout_ref.actor.optim.optimizer=AdamWSwap
     "actor_rollout_ref.actor.optim.override_optimizer_config={mem_fraction_static: 0.5}"
 
     actor_rollout_ref.actor.ppo_mini_batch_size=${TRAIN_BSZ}

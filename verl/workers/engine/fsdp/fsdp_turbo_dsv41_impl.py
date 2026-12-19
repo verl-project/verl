@@ -349,9 +349,8 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
 
         # Parameters outside the FSDP plan are replicated on every rank and
         # never gradient-reduced; any that are still trainable would train on
-        # unreduced gradients and the host-swap optimizer rejects plain (non
-        # DTensor) parameters outright. Freeze them: this covers the ignored
-        # modules (vision tower / aligner) and the model's image-span vectors.
+        # unreduced gradients. Freeze them: this covers the ignored modules
+        # (vision tower / aligner) and the model's image-span vectors.
         from torch.distributed.tensor import DTensor
 
         frozen_replicated = []
@@ -360,9 +359,9 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
                 param.requires_grad_(False)
                 frozen_replicated.append(name)
         if frozen_replicated:
-            # Replicated parameters are never gradient-reduced and the host-swap optimizer
-            # only updates DTensors, so they cannot train. Name them: freezing a parameter
-            # that was supposed to learn has to be visible in the log, not silent.
+            # Replicated parameters are never gradient-reduced, so they cannot train.
+            # Name them: freezing a parameter that was supposed to learn has to be
+            # visible in the log, not silent.
             logger.warning(
                 "Froze %d replicated parameters outside the FSDP plan: %s",
                 len(frozen_replicated),
