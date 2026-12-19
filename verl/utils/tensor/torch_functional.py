@@ -190,11 +190,17 @@ def logprobs_from_logits_naive(logits: torch.Tensor, labels: torch.Tensor) -> to
     return logpy
 
 
-def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> torch.Tensor:
-    """Memory-efficient log-probability computation using row-wise processing.
+# Bound one chunk's log_softmax output to about 32 MiB of float32 (the dtype
+# autocast computes it in for 16-bit logits), so chunking keeps the old
+# row-wise loop's peak-memory purpose without issuing one op per row.
+_LOGPROBS_V2_CHUNK_ELEMENTS = 32 * 1024 * 1024 // 4
 
-    Computes log-probabilities by processing one row at a time to reduce peak
-    memory consumption. Uses logsumexp for float32/float64, falls back to
+
+def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> torch.Tensor:
+    """Memory-efficient log-probability computation using chunked rows.
+
+    Computes log-probabilities over chunks of rows to reduce peak memory
+    consumption. Uses logsumexp for float32/float64, falls back to
     log_softmax for bfloat16 due to numerical stability concerns.
 
     The mathematical identity used is: log_softmax(x_i) = x_i - logsumexp(x)
@@ -208,23 +214,30 @@ def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> 
         torch.Tensor: Log-probabilities for target labels.
 
     Note:
-        This implementation trades compute for memory by iterating over batch
-        dimension, making it suitable for large vocabulary sizes.
+        Rows are the flattened leading dimensions, so the remove-padding
+        2-D (total_nnz, vocab_size) input is chunked by tokens instead of
+        looping once per token.
     """
-    if logits.dtype in [torch.float32, torch.float64]:
-        logits_labels = torch.gather(logits, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
-        # loop to reduce peak mem consumption
-        logsumexp_values = torch.stack([torch.logsumexp(logit, dim=-1) for logit in logits])
-        logprobs_labels = logits_labels - logsumexp_values  # log_softmax(x_i) = x_i - logsumexp(x)
-    else:
-        # logsumexp approach is unstable with bfloat16, fall back to slightly less efficent approach
-        logprobs_labels = []
-        for row_logits, row_labels in zip(logits, labels, strict=True):  # loop to reduce peak mem consumption
-            row_logprobs = F.log_softmax(row_logits, dim=-1)
-            row_logprobs_labels = row_logprobs.gather(dim=-1, index=row_labels.unsqueeze(-1)).squeeze(-1)
-            logprobs_labels.append(row_logprobs_labels)
-        logprobs_labels = torch.stack(logprobs_labels)
-    return logprobs_labels
+    batch_dim = logits.shape[:-1]
+    vocab_size = logits.shape[-1]
+    logits = logits.reshape(-1, vocab_size)
+    labels = labels.reshape(-1)
+    if logits.shape[0] == 0:
+        return logits.new_empty(batch_dim)
+    chunk_rows = max(1, _LOGPROBS_V2_CHUNK_ELEMENTS // max(1, vocab_size))
+    logprobs_labels = []
+    for chunk_logits, chunk_labels in zip(logits.split(chunk_rows), labels.split(chunk_rows), strict=True):
+        if chunk_logits.dtype in [torch.float32, torch.float64]:
+            chunk_logits_labels = torch.gather(chunk_logits, dim=-1, index=chunk_labels.unsqueeze(-1)).squeeze(-1)
+            # log_softmax(x_i) = x_i - logsumexp(x)
+            chunk_logprobs = chunk_logits_labels - torch.logsumexp(chunk_logits, dim=-1)
+        else:
+            # logsumexp approach is unstable with bfloat16, fall back to slightly less efficent approach
+            chunk_logprobs = F.log_softmax(chunk_logits, dim=-1).gather(
+                dim=-1, index=chunk_labels.unsqueeze(-1)
+            ).squeeze(-1)
+        logprobs_labels.append(chunk_logprobs)
+    return torch.cat(logprobs_labels).view(*batch_dim)
 
 
 def _sampler_chunk_logprobs(
