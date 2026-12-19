@@ -11,6 +11,7 @@ on:
       - ".github/workflows/nightly_kimi_k3_multinode.yml"
       - "tests/special_npu/nightly_ci_ascend/multinode/submit_and_wait_rayjob.sh"
       - "tests/special_npu/nightly_ci_ascend/kimi_k3_fsdpturbo_multinode_patches.json"
+      - "tests/special_npu/nightly_ci_ascend/kimi_k3_kda_layout.patch"
       - "tests/special_npu/nightly_ci_ascend/prepare_kimi_k3_nodes.py"
       - "tests/special_npu/nightly_ci_ascend/run_kimi_k3_fsdpturbo_npu_multinode.sh"
 
@@ -74,6 +75,8 @@ jobs:
           git -C /tmp/verl-ascend-recipe sparse-checkout set Kimi-K3/patch
           PATCH_DIR=/tmp/verl-ascend-recipe/Kimi-K3/patch
           ls -l "$PATCH_DIR"
+          git -C /tmp/verl-ascend-recipe rev-parse HEAD
+          sha256sum "$PATCH_DIR"/{verl,fsdpturbo,vllm-ascend}.patch
 
           # The recipe patches are `git format-patch` series, not flat diffs:
           # `git apply --3way` cannot handle files created by earlier commits
@@ -98,6 +101,7 @@ jobs:
           CI_DIR="$GITHUB_WORKSPACE/tests/special_npu/nightly_ci_ascend"
           install -m 0755 "$CI_DIR/run_kimi_k3_fsdpturbo_npu_multinode.sh" "$KIMI_CI_ROOT/launch.sh"
           install -m 0644 "$CI_DIR/prepare_kimi_k3_nodes.py" "$KIMI_CI_ROOT/"
+          cp "$CI_DIR/kimi_k3_kda_layout.patch" "$RUNNER_TEMP/"
           cp "$CI_DIR/multinode/submit_and_wait_rayjob.sh" "$RUNNER_TEMP/"
           cp "$CI_DIR/kimi_k3_fsdpturbo_multinode_patches.json" "$RUNNER_TEMP/"
           git -C "$GITHUB_WORKSPACE" rev-parse --verify "$VERL_PATCH_BASELINE"
@@ -134,6 +138,10 @@ jobs:
 
           mkdir -p "$KIMI_CI_ROOT/FSDPTurbo"
           cp -a "$FSDP_ROOT/fsdp_turbo" "$KIMI_CI_ROOT/FSDPTurbo/"
+          # Adapt the recipe's fused backward to the fla_npu API in each training pod.
+          # Keep the checkout untouched and fail here if the recipe changes unexpectedly.
+          git -C "$KIMI_CI_ROOT/FSDPTurbo" apply "$RUNNER_TEMP/kimi_k3_kda_layout.patch"
+          sha256sum "$KIMI_CI_ROOT/FSDPTurbo/fsdp_turbo/ops/npu/chunk_kda_ascendc.py"
 
           test -f "$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py"
           KIMI_TRAINER="$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh"

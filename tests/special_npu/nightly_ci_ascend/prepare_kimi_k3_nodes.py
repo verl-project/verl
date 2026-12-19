@@ -15,7 +15,9 @@
 
 import ctypes
 import hashlib
+import importlib.metadata
 import importlib.util
+import inspect
 import os
 import platform
 import shutil
@@ -60,6 +62,79 @@ def split_patches(patch):
         return [mail.read_bytes() for mail in sorted(Path(directory).iterdir())]
 
 
+def log_worker_versions(library):
+    """Report the training pod's packages and host mounts separately from the CI runner."""
+    versions = {}
+    for name in (
+        "torch",
+        "torch-npu",
+        "transformers",
+        "triton",
+        "triton-ascend",
+        "flash-linear-attention-npu-a3",
+        "ray",
+        "vllm",
+        "vllm-ascend",
+        "mindspeed",
+        "mindspeed-ops",
+        "transferqueue",
+    ):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = "unknown"
+    for name in ("driver", "firmware"):
+        try:
+            lines = Path(f"/usr/local/Ascend/{name}/version.info").read_text().splitlines()
+            versions[name] = next(
+                (line.removeprefix("Version=") for line in lines if line.startswith("Version=")), "unknown"
+            )
+        except OSError:
+            versions[name] = "unknown"
+    versions["CANN"] = Path(os.getenv("ASCEND_CANN_HOME", "/usr/local/Ascend/ascend-toolkit/latest")).resolve().name
+    print(f"{socket.gethostname()}: Python {platform.python_version()}, {versions}", flush=True)
+    digest = hashlib.sha256(library.read_bytes()).hexdigest()
+    print(f"{socket.gethostname()}: {library.name} SHA256={digest}", flush=True)
+
+
+def check_ascendc_backward():
+    """Exercise the fused KDA backward before loading the model, including the failing 96-head shape."""
+    import torch
+    from fsdp_turbo.ops.npu import chunk_kda_ascendc as kda
+
+    host = socket.gethostname()
+    print(f"{host}: fla_npu chunk_kda_bwd{inspect.signature(kda.ascendc_chunk_kda_bwd)}", flush=True)
+    torch.npu.set_device(0)
+    torch.manual_seed(123)
+    for length, heads, packed in ((561, 96, False), (128, 8, True)):
+        shape = (1, length, heads, 128)
+        print(f"{host}: checking AscendC KDA backward {shape}, packed={packed}", flush=True)
+        tensors = [torch.randn(shape, dtype=torch.bfloat16) for _ in range(4)]
+        tensors[3] = tensors[3] * 0.15 - 2.0
+        tensors.extend([torch.randn(shape[:-1]), torch.randn(heads) * 0.1, torch.randn(heads * 128) * 0.1])
+        inputs = [tensor.to("npu").requires_grad_() for tensor in tensors]
+        cu = torch.tensor([0, length // 2, length], device="npu", dtype=torch.int32) if packed else None
+        out, _ = kda.chunk_kda_ascendc(
+            *inputs[:5],
+            A_log=inputs[5],
+            dt_bias=inputs[6],
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            cu_seqlens=cu,
+            disable_recompute=True,
+        )
+        if not out.grad_fn.use_fused_kda_bwd:
+            raise RuntimeError(f"{host}: KDA probe did not select the fused AscendC backward")
+        grads = torch.autograd.grad(out, inputs, torch.randn_like(out))
+        for value, expected in zip((out, *grads), (inputs[0], *inputs), strict=True):
+            if value.shape != expected.shape or value.dtype != expected.dtype or not torch.isfinite(value).all().item():
+                raise RuntimeError(f"{host}: invalid KDA output or gradient for {shape}, packed={packed}")
+    print(f"{host}: AscendC KDA forward and backward passed", flush=True)
+
+
 def check_kda_backend():
     """Check the backend FSDPTurbo actually selects, including its optional imports."""
     import triton_ascend_kernels
@@ -73,6 +148,7 @@ def check_kda_backend():
         raise RuntimeError(f"{host}: expected Triton kernels in {expected}, got {source}")
     if _CHUNK_KDA_BACKEND not in {"ascendc", "triton"}:
         raise RuntimeError(f"{host}: Kimi-K3 needs accelerated KDA, got {_CHUNK_KDA_BACKEND}")
+    return _CHUNK_KDA_BACKEND
 
 
 def prepare_node(root, patches, *, worker):
@@ -108,7 +184,9 @@ def prepare_node(root, patches, *, worker):
         for symbol in ("aclnnAttnResFwd", "aclnnAttnResFwdGetWorkspaceSize"):
             getattr(ops, symbol)
         print(f"{host}: AArch64 AttnResFwd symbols resolved", flush=True)
-        check_kda_backend()
+        log_worker_versions(library)
+        if check_kda_backend() == "ascendc":
+            check_ascendc_backward()
 
     digest = hashlib.sha256()
     for path in sorted(package.rglob("*.py")):
@@ -148,8 +226,7 @@ def main():
             if key in os.environ
         }
         env_vars["PYTHONPATH"] = os.pathsep.join(paths)
-        # KDA queries the NPU model at import time. Use one short-lived process
-        # per worker so its NPU context is released before the trainer starts.
+        # Run one probe per idle node and release its NPU context before training.
         prepare = ray.remote(
             num_cpus=1,
             resources={"NPU": 1},
