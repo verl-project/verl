@@ -366,6 +366,13 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 final_output.extra_fields["response_support_complete"] = np.concatenate([previous, current])
             final_output.stop_reason = output.stop_reason
 
+            # Each resume is a new backend request. Only aggregate reported
+            # counters: some backends omit statistics for aborted segments.
+            for key in ("spec_num_draft_tokens", "spec_num_accepted_tokens", "spec_num_verify_steps"):
+                value = output.extra_fields.get(key)
+                if value is not None:
+                    final_output.extra_fields[key] = final_output.extra_fields.get(key, 0) + int(value)
+
             # carry the initial prefill's prefix-cache hit count forward
             if num_cached_tokens is None:
                 num_cached_tokens = output.extra_fields.get("num_cached_tokens")
