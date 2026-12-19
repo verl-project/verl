@@ -28,6 +28,7 @@ from verl.workers.config.model import MtpConfig
 
 __all__ = [
     "SamplingConfig",
+    "ToolRetryConfig",
     "MultiTurnConfig",
     "CustomAsyncServerConfig",
     "AgentLoopConfig",
@@ -50,6 +51,34 @@ class SamplingConfig(BaseConfig):
 
 
 @dataclass
+class ToolRetryConfig(BaseConfig):
+    """Opt-in bounded retry policy for recoverable BaseTool execution failures.
+
+    Enabling retries requires a tool-level guarantee that ambiguous post-commit transport or
+    timeout failures are safe to replay (e.g. idempotent or deduplicated on the backend):
+    releasing and recreating a BaseTool instance does not undo external side effects that
+    already committed before the error occurred.
+    """
+
+    enable: bool = False
+    max_retries: int = 1
+    retry_delay: float = 1.0
+
+    def __post_init__(self):
+        if not isinstance(self.enable, bool):
+            raise ValueError(f"`enable` must be a boolean, got {self.enable!r}.")
+        if isinstance(self.max_retries, bool) or not isinstance(self.max_retries, int) or self.max_retries < 0:
+            raise ValueError(f"`max_retries` must be a non-negative integer, got {self.max_retries!r}.")
+        if (
+            isinstance(self.retry_delay, bool)
+            or not isinstance(self.retry_delay, int | float)
+            or not math.isfinite(self.retry_delay)
+            or self.retry_delay < 0
+        ):
+            raise ValueError(f"`retry_delay` must be a finite non-negative number, got {self.retry_delay!r}.")
+
+
+@dataclass
 class MultiTurnConfig(BaseConfig):
     _mutable_fields = {"max_assistant_turns", "max_user_turns"}
 
@@ -65,6 +94,12 @@ class MultiTurnConfig(BaseConfig):
     tokenization_sanity_check_mode: str = "strict"
     format: str = "hermes"
     num_repeat_rollouts: Optional[int] = None
+    tool_retry: ToolRetryConfig = field(default_factory=ToolRetryConfig)
+
+    def __post_init__(self):
+        if isinstance(self.tool_retry, dict | DictConfig) and not isinstance(self.tool_retry, ToolRetryConfig):
+            kwargs = {k: v for k, v in self.tool_retry.items() if k != "_target_"}
+            object.__setattr__(self, "tool_retry", ToolRetryConfig(**kwargs))
 
 
 @dataclass
