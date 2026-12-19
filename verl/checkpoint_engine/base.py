@@ -779,6 +779,34 @@ class CheckpointEngineManager:
             return {}
 
         is_colocated = bool(getattr(self.backend_cls, "is_colocated", False))
+        if getattr(self.backend_cls, "manages_remote_quiesce", False):
+            n = self.actor_wg.world_size
+            await asyncio.gather(
+                *self.actor_wg.execute_checkpoint_engine(
+                    ["configure_targets"] * n,
+                    server_handles=[server_handles] * n,
+                    replica_world_sizes=[replica_world_sizes] * n,
+                )
+            )
+            try:
+                results = await asyncio.gather(
+                    *self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
+                )
+                self._weights_dirty = False
+                self._applied_global_steps = global_steps
+            except BaseException as exc:
+                err_s = str(exc)
+                if (
+                    getattr(exc, "remote_weights_dirty", False)
+                    or "REMOTE_WEIGHTS_DIRTY" in err_s
+                    or "commit_failed" in err_s
+                    or "init_reload_failed" in err_s
+                ):
+                    self._weights_dirty = True
+                raise
+            finally:
+                await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n))
+            return self._merge_sync_metrics(results)
         if is_colocated:
             if wake_servers:
                 await asyncio.gather(*[h.wake_up.remote(tags=["weights"]) for h in wake_servers])
@@ -810,6 +838,11 @@ class CheckpointEngineManager:
         return self._merge_sync_metrics(results)
 
     async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
+        if getattr(self.backend_cls, "is_vllm_native", False):
+            raise NotImplementedError(
+                f"Backend {self.backend!r} uses vLLM native weight transfer; "
+                "call update_weights() instead of submit_update()."
+            )
         # Salted external KV caches tell weights apart only by global_steps, and the shared KV store
         # is no longer wiped, so a weight change without a new version would serve stale KV.
         pool_targets = await self._pool_targets()
