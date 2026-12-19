@@ -16,6 +16,23 @@
 import re
 from typing import Optional
 
+_CLOSING = {"(": ")", "[": "]", "{": "}"}
+
+
+def _matching_close(text: str, start: int) -> int | None:
+    """Return the index of the matching delimiter, or None for an incomplete group."""
+    opening = text[start]
+    closing = _CLOSING[opening]
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == opening:
+            depth += 1
+        elif text[i] == closing:
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
 
 def last_boxed_only_string(string: str) -> Optional[str]:
     """Extract the last LaTeX boxed expression from a string.
@@ -30,21 +47,8 @@ def last_boxed_only_string(string: str) -> Optional[str]:
     if idx < 0:
         return None
 
-    i = idx
-    right_brace_idx = None
-    num_left_braces_open = 0
-
-    while i < len(string):
-        if string[i] == "{":
-            num_left_braces_open += 1
-        if string[i] == "}":
-            num_left_braces_open -= 1
-            if num_left_braces_open == 0:
-                right_brace_idx = i
-                break
-        i += 1
-
-    return string[idx : right_brace_idx + 1] if right_brace_idx is not None else None
+    end = _matching_close(string, idx + len(r"\boxed"))
+    return string[idx : end + 1] if end is not None else None
 
 
 def remove_boxed(s: str) -> str:
@@ -133,30 +137,29 @@ def _parse_assignments(answer: str) -> list[tuple[str, str]]:
         return []
 
     # Remove presentation around assignments before looking for separators.
-    answer = re.sub(r"\\[ ,;:!]", " ", answer)
+    while box := last_boxed_only_string(answer):
+        answer = answer.replace(box, remove_boxed(box))
     answer = re.sub(r"(?:[,;]\s*)?\\(?:text|mbox)\{\s*and\s*\}", ",", answer)
     answer = re.sub(r"\\(?:text|mbox|textbf|overline)\{([^{}]+)\}(?=\s*=)", r"\1", answer)
-    answer = re.sub(rf"(?:[,;]\s*)?\\q?quad\b(?=\s*\$?{_IDENTIFIER}\s*=)", ",", answer)
-    answer = re.sub(r"\\boxed\{([^{}=]+=[^{}]+)\}", r"\1", answer)
+    answer = re.sub(rf"(?:[,;]\s*)?\\(?:q?quad\b|[ ,;:!])(?=\s*\$?{_IDENTIFIER}\s*=)", ",", answer)
+    answer = re.sub(r"\\[ ,;:!]", " ", answer)
 
     # Drop surrounding prose only if all assignments are inside the math spans.
     spans = re.fullmatch(r"[^$=]*\$([^$]+(?:\$\s*[,;]?\s*(?:and\s*)?\$[^$]+)*)\$[^$=]*", answer)
     answer = spans[1] if spans else answer.strip().strip("$")
     answer = re.sub(rf"\$\s*(?:and\s*)?\$(?=\s*{_IDENTIFIER}\s*=)", ",", answer).replace("$", "").strip()
-    if answer.startswith(r"\boxed{") and last_boxed_only_string(answer) == answer:
-        answer = remove_boxed(answer).strip()
-    if len(answer) >= 2 and answer[0] + answer[-1] in ("()", "[]", "{}"):
+    while answer and answer[0] in _CLOSING and _matching_close(answer, 0) == len(answer) - 1:
         answer = answer[1:-1].strip()
 
     # Ignore nested equalities such as P(X=1,Y=2)=0.5.
     headers = []
     depth = 0
     for token in _ASSIGNMENT_TOKEN.finditer(answer):
-        if token[0] in "([{":
+        if token[0] in _CLOSING:
             depth += 1
-        elif token[0] in ")]}":
+        elif token[0] in _CLOSING.values():
             depth -= 1
-            if depth < 0:  # The outer pair did not enclose the whole answer.
+            if depth < 0:
                 return []
         elif depth == 0:
             headers.append(token)
@@ -178,7 +181,7 @@ def _can_reorder(pairs: list[tuple[str, str]]) -> bool:
         for token in re.finditer(_IDENTIFIER, value):
             # Treat xy as a possible product of assigned symbols, but keep function names whole.
             symbol = token[0]
-            bare = symbol.isalpha() and not value[token.end() :].lstrip().startswith("(")
+            bare = symbol.isalpha() and not value.startswith("(", token.end())
             if symbol in names or (bare and not names.isdisjoint(symbol)):
                 return False
     return True
@@ -197,9 +200,10 @@ def normalize_final_answer(final_answer: str) -> str:
     if not pairs:
         return _normalize_value(final_answer.rsplit("=", 1)[-1])
 
+    pairs = [(name, _normalize_value(value, assignment=True)) for name, value in pairs]
     if _can_reorder(pairs):
         pairs.sort()
-    return ",".join(f"{name}={_normalize_value(value, assignment=True)}" for name, value in pairs)
+    return ",".join(f"{name}={value}" for name, value in pairs)
 
 
 def _normalize_value(final_answer: str, *, assignment: bool = False) -> str:
