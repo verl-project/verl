@@ -100,6 +100,8 @@ This critical implementation mistake that leads to RL training collapse was iden
 
 See [Mathematical Formulations](rollout_corr_math.md#37-common-implementation-mistake) for detailed explanation.
 
+> **Runtime Diagnostic (`idle_clip_action`)**: In decoupled mode with both `rollout_is` and `rollout_rs` unset (the default in `ppo_trainer.yaml`), `PPOTrainer` monitors `rollout_corr/kl` alongside `actor/pg_clipfrac`. If `rollout_corr/kl` stays above `idle_clip_kl_threshold` (default `0.05` nat/token) while `actor/pg_clipfrac` remains near zero for `idle_clip_consecutive_steps` (default `3`) consecutive steps, verl logs a one-time warning (or raises `RuntimeError` when `idle_clip_action: raise`).
+
 ### Key Design Principle: Separation of IS Weights and Rejection Sampling
 
 The implementation cleanly separates two orthogonal mechanisms:
