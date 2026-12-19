@@ -349,6 +349,62 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
         assert events == ["start_reload", "bucket", "bucket", "finish_reload"]
 
 
+def test_bucketed_base_sync_survives_deferred_layerwise_load(monkeypatch):
+    """A fused module split across two buckets must load the sent values.
+
+    ``BucketedWeightReceiver`` yields views of one IPC buffer that the sender refills
+    for the next bucket after the ack. vLLM's layerwise reload keeps the tensors passed
+    to ``load_weights`` until the fused layer is complete, so the first shard must not
+    still alias that buffer when the second bucket arrives.
+    """
+    events = []
+    _install_fake_reload(monkeypatch, events)
+
+    model = torch.nn.Module()
+    model.qkv_proj = torch.nn.Parameter(torch.zeros(8, 4), requires_grad=False)
+    pending = []
+
+    def load_weights(updates):
+        # Like vLLM's layerwise loader: buffer the shards, process once the layer is complete.
+        pending.extend(updates)
+        if len(pending) == 2:
+            shards = dict(pending)
+            model.qkv_proj.data.copy_(torch.cat([shards["q_proj.weight"], shards["k_proj.weight"]]))
+
+    model.load_weights = load_weights
+    q, k = torch.full((4, 4), 1.0), torch.full((4, 4), 2.0)
+
+    class Receiver:
+        """Reuses one buffer for every bucket and yields views of it, like ``BucketedWeightReceiver``."""
+
+        def __init__(self, **kwargs):
+            self.buffer = torch.empty(16)
+
+        def receive_weights(self, on_bucket_received):
+            buckets = [[("q_proj.weight", q)], [("k_proj.weight", k)]]
+            for i, bucket in enumerate(buckets):
+                weights, offset = [], 0
+                for name, tensor in bucket:
+                    view = self.buffer[offset : offset + tensor.numel()].view(tensor.shape)
+                    view.copy_(tensor)  # the sender refills the shared buffer
+                    weights.append((name, view))
+                    offset += tensor.numel()
+                on_bucket_received(weights, i == len(buckets) - 1)
+
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(model)
+    monkeypatch.setattr(worker, "_iter_all_models", lambda: [model])
+    monkeypatch.setattr(worker, "_iter_all_models_with_config", lambda: [(model, None)])
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+
+    worker.update_weights_from_ipc()
+
+    assert events == ["start_reload", "finish_reload"]
+    torch.testing.assert_close(model.qkv_proj, torch.cat([q, k]))
+
+
 @pytest.mark.parametrize("mode", [None, "layerwise", "direct"])
 def test_ascend_ct_restores_layout_before_buckets_and_postprocesses_once(monkeypatch, mode):
     if mode is None:
