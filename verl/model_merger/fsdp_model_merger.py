@@ -114,13 +114,13 @@ class FSDPModelMerger(BaseModelMerger):
     def _extract_device_mesh_info(
         self, state_dict: dict, world_size: int
     ) -> tuple[torch.Tensor | np.ndarray, tuple[str, ...]]:
-        """Use the first DTensor's mesh, or load one copy of a fully replicated checkpoint."""
+        """Use the mesh of a sharded DTensor, or read one copy of a replicated checkpoint."""
         if not state_dict:
             raise ValueError("Cannot infer the device mesh from an empty state dict")
 
-        # Replicated buffers can precede sharded parameters in the same checkpoint.
+        # A replicated buffer can be a plain tensor or a DTensor on a smaller mesh.
         for weight in state_dict.values():
-            if isinstance(weight, DTensor):
+            if isinstance(weight, DTensor) and any(p.is_shard() for p in weight.placements):
                 device_mesh = weight.device_mesh
                 return device_mesh.mesh, device_mesh.mesh_dim_names
 
@@ -188,8 +188,10 @@ class FSDPModelMerger(BaseModelMerger):
                     state_dict[key].append(tensor._local_tensor.bfloat16())
 
                     placements = tuple(tensor.placements)
-                    # replicated placement at dp dimension can be discarded
-                    if mesh_dim_names[0] in ("dp", "ddp"):
+                    # A fully replicated DTensor can have its own mesh, independent of the weights' DDP dimension.
+                    if all(p.is_replicate() for p in placements):
+                        placements = placements[:1]
+                    elif mesh_dim_names[0] in ("dp", "ddp"):
                         placements = placements[1:]
 
                     if key not in param_placements:
@@ -233,6 +235,14 @@ class FSDPModelMerger(BaseModelMerger):
         print(f"Processing model shards with {total_shards} {mesh_shape} in total")
 
         merged_state_dict = self._load_and_merge_state_dicts(world_size, total_shards, mesh_shape, mesh_dim_names)
+
+        # A single shard count can truncate or duplicate weights sharded across different meshes.
+        for key, tensor in rank_zero_state_dict.items():
+            if isinstance(tensor, DTensor) and merged_state_dict[key].shape != tensor.shape:
+                raise ValueError(
+                    f"Shape mismatch for {key!r} after FSDP merge: expected {tuple(tensor.shape)}, "
+                    f"got {tuple(merged_state_dict[key].shape)}"
+                )
 
         if self.config.operation == "test":
             if not self.config.test_hf_dir:

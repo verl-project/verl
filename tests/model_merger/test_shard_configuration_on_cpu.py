@@ -17,8 +17,9 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from verl.model_merger.base_model_merger import ModelMergerConfig
 from verl.model_merger.fsdp_model_merger import FSDPModelMerger
@@ -51,9 +52,25 @@ def test_unknown_mesh_dim_names_are_still_rejected():
         _shard_configuration(("dp_shard", "tp"))
 
 
+def test_hybrid_mesh_counts_only_the_shard_dimension():
+    merger = FSDPModelMerger.__new__(FSDPModelMerger)
+    mesh = torch.arange(6).reshape(2, 3)
+    assert merger._calculate_shard_configuration(mesh, ("ddp", "fsdp")) == (3, (3,))
+
+
 def _write_mixed_checkpoints(rank, root):
+    def save(name, state):
+        path = root / name
+        path.mkdir(exist_ok=True)
+        if rank == 0:
+            (path / "fsdp_config.json").write_text('{"world_size": 2}', encoding="utf-8")
+        torch.save(state, path / f"model_world_size_2_rank_{rank}.pt")
+
     dist.init_process_group("gloo", init_method=(root / "rdzv").as_uri(), rank=rank, world_size=2)
     try:
+        # Create the same groups in the same order on both ranks.
+        local_mesh = [DeviceMesh("cpu", [i], mesh_dim_names=("fsdp",)) for i in range(2)][rank]
+        replica = DTensor.from_local(torch.ones(2), local_mesh, [Replicate()])
         for layout, (shape, names) in _MESHES.items():
             mesh = init_device_mesh("cpu", shape, mesh_dim_names=names)
             # BatchNorm's replicated buffers sort before the sharded linear weight.
@@ -61,7 +78,17 @@ def _write_mixed_checkpoints(rank, root):
             with torch.no_grad():
                 model[1].weight.copy_(torch.arange(8).reshape(4, 2))
             fully_shard(model, mesh=mesh)
-            torch.save(model.state_dict(), root / layout / f"model_world_size_2_rank_{rank}.pt")
+            state = model.state_dict()
+            save(f"{layout}_plain", state)
+            # The replica precedes the weight in insertion order but sorts after it by name.
+            save(f"{layout}_dtensor", {"z_scale": replica, "1.weight": state["1.weight"]})
+            if layout == "fsdp":
+                small = DTensor.from_local(torch.ones(2), local_mesh, [Shard(0)])
+                save("small_first", {"small": small, "1.weight": state["1.weight"]})
+                save("small_last", {"1.weight": state["1.weight"], "small": small})
+
+        dp_mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
+        save("replicated", {"scale": DTensor.from_local(torch.ones(2), dp_mesh, [Replicate()])})
     finally:
         dist.destroy_process_group()
 
@@ -69,25 +96,44 @@ def _write_mixed_checkpoints(rank, root):
 @pytest.fixture(scope="module")
 def mixed_checkpoints(tmp_path_factory):
     root = tmp_path_factory.mktemp("mixed_checkpoints")
-    for layout in _MESHES:
-        path = root / layout
-        path.mkdir()
-        (path / "fsdp_config.json").write_text('{"world_size": 2}', encoding="utf-8")
     mp.spawn(_write_mixed_checkpoints, args=(root,), nprocs=2)
     return root
 
 
-@pytest.mark.parametrize("layout", _MESHES)
-def test_merges_all_shards_when_replicated_buffers_sort_first(mixed_checkpoints, layout, monkeypatch):
+def _merger_for(path):
     merger = FSDPModelMerger.__new__(FSDPModelMerger)
-    merger.config = ModelMergerConfig(operation="merge", backend="fsdp", local_dir=str(mixed_checkpoints / layout))
+    merger.config = ModelMergerConfig(operation="merge", backend="fsdp", local_dir=str(path))
+    return merger
+
+
+@pytest.mark.parametrize("layout", _MESHES)
+@pytest.mark.parametrize(("kind", "buffer_key"), [("plain", "0.running_var"), ("dtensor", "z_scale")])
+def test_merges_all_shards_with_leading_replicas(mixed_checkpoints, layout, kind, buffer_key, monkeypatch):
+    merger = _merger_for(mixed_checkpoints / f"{layout}_{kind}")
     merged = {}
     monkeypatch.setattr(merger, "save_hf_model_and_tokenizer", merged.update)
 
     merger.merge_and_save()
 
     torch.testing.assert_close(merged["1.weight"], torch.arange(8, dtype=torch.bfloat16).reshape(4, 2))
-    torch.testing.assert_close(merged["0.running_var"], torch.ones(2, dtype=torch.bfloat16))
+    torch.testing.assert_close(merged[buffer_key], torch.ones(2, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize(("case", "key"), [("small_first", "1.weight"), ("small_last", "small")])
+def test_incompatible_shard_counts_fail_before_saving(mixed_checkpoints, case, key, monkeypatch):
+    merger = _merger_for(mixed_checkpoints / case)
+    monkeypatch.setattr(merger, "save_hf_model_and_tokenizer", lambda _: pytest.fail("Saved an invalid model"))
+
+    with pytest.raises(ValueError, match="Shape mismatch") as exc:
+        merger.merge_and_save()
+    assert key in str(exc.value)
+
+
+def test_replicated_dtensor_needs_no_shard_mesh(mixed_checkpoints):
+    merger = _merger_for(mixed_checkpoints / "replicated")
+    state = merger._load_rank_zero_state_dict(world_size=2)
+    mesh, names = merger._extract_device_mesh_info(state, world_size=2)
+    assert merger._calculate_shard_configuration(mesh, names) == (1, (1,))
 
 
 def test_plain_tensors_use_one_replicated_copy():
