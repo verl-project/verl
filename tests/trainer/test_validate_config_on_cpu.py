@@ -23,10 +23,12 @@ from verl.trainer.utils.config import validate_config
 @pytest.mark.parametrize(
     "do_sample, train_temperature, val_temperature, valid",
     [
+        (True, 1.0, 0.7, True),
         (True, 0.0, 0.7, True),
         (True, 1.0, 0.0, False),
         (True, 1.0, -0.1, False),
         (False, 1.0, 0.0, True),
+        (False, 1.0, 0.7, True),
     ],
 )
 def test_validation_sampling_temperature(do_sample, train_temperature, val_temperature, valid):
