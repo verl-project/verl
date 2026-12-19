@@ -285,6 +285,7 @@ class LayoutBuilder:
 
 
 def build_bucket_layout(entries: Iterable[ParamEntry], bucket_size: int, align: int = DEFAULT_ALIGN) -> BucketLayout:
+    """Pack ``entries`` into aligned fixed-size buckets via :class:`LayoutBuilder`."""
     b = LayoutBuilder(bucket_size, align)
     for e in entries:
         b.add(e)

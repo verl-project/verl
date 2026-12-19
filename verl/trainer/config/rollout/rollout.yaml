@@ -299,7 +299,7 @@ checkpoint_engine:
   _target_: verl.workers.config.CheckpointEngineConfig
 
   # Backend for checkpoint engine: naive, nccl, nixl, hccl, delta_sharded, sharded_p2p,
-  # vllm_ipc, vllm_nccl, vllm_sparse_nccl, vllm_sharded_rdt, vllm_nccl_m2n
+  # vllm_ipc, vllm_nccl, vllm_sparse_nccl, vllm_sharded_rdt, vllm_nccl_m2n, vllm_remote_delta
   backend: naive
 
   # Specifies the tensor bucket size (in megabytes) for batch weight updates during rollout operations.
@@ -555,3 +555,28 @@ disaggregation:
 
   # InfiniBand device (required for mooncake over RDMA).
   ib_device: null
+
+# External remote rollout cluster endpoints (zero shared Ray GCS with the trainer cluster).
+remote:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.workers.config.RemoteRolloutConfig
+
+  # HTTP(S) base URLs of standalone remote rollout replicas.
+  endpoints: []
+
+  # Optional Bearer token sent to remote rollout replicas.
+  api_key: null
+
+  # Per-request generation HTTP timeout in seconds.
+  request_timeout_s: 600.0
+
+  # Control and weight sync HTTP timeout in seconds.
+  control_timeout_s: 300.0
+
+  # Startup health check timeout in seconds.
+  health_check_timeout_s: 120.0
+
+  # Max retries on idempotent control/upload requests.
+  max_retries: 3
+
