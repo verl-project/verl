@@ -125,10 +125,9 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
-_NAME = r"[^\W\d_](?:_\{[^{}]+\}|\w)*"
-_IDENTIFIER = rf"\\?{_NAME}"
-# Leave \frac and \sqrt to the existing shorthand expansion.
-_TEX_ARGUMENT = re.compile(rf"(\\(?!frac\b|sqrt\b)[A-Za-z]+)\s+(\d*{_NAME})")
+_IDENTIFIER = r"\\?[^\W\d_](?:_\{[^{}]+\}|\w)*"
+# A coefficient ends a TeX command, even without whitespace in \sin2x.
+_DEPENDENCY_TOKEN = re.compile(rf"\\[A-Za-z]+(?=\d)|{_IDENTIFIER}")
 _ASSIGNMENT_TOKEN = re.compile(
     r"[\[\](){}]|" rf"(?:^(?:[^\W\d_]+\s+)*|[,;](?:\s*and\b)?|\band\b)\s*({_IDENTIFIER})\s*="
 )
@@ -144,8 +143,9 @@ def _parse_assignments(answer: str) -> list[tuple[str, str]]:
         answer = answer.replace(box, remove_boxed(box))
     answer = re.sub(r"(?:[,;]\s*)?\\(?:text|mbox)\{\s*and\s*\}", ",", answer)
     answer = re.sub(r"\\(?:text|mbox|textbf|overline)\{([^{}]+)\}(?=\s*=)", r"\1", answer)
-    answer = re.sub(rf"(?:[,;]\s*)?\\(?:q?quad\b|[ ,;:!])(?=\s*\$?{_IDENTIFIER}\s*=)", ",", answer)
+    answer = re.sub(rf"(?:[,;]\s*)?(?:\\(?:q?quad\b|[ ,;:!]))+(?=\s*\$?{_IDENTIFIER}\s*=)", ",", answer)
     answer = re.sub(r"\\[ ,;:!]", " ", answer)
+    answer = re.sub(r"\\(?:left|right)\s*\\?([()\[\]{}])", r"\1", answer)
 
     # Drop surrounding prose only if all assignments are inside the math spans.
     spans = re.fullmatch(r"[^$=]*\$([^$]+(?:\$\s*[,;]?\s*(?:and\s*)?\$[^$]+)*)\$[^$=]*", answer)
@@ -173,18 +173,32 @@ def _parse_assignments(answer: str) -> list[tuple[str, str]]:
     return [(header[1], answer[header.end() : end].strip()) for header, end in zip(headers, ends, strict=True)]
 
 
+def _expand_shorthand(value: str) -> str:
+    # Minerva accepts \fracab and \sqrta as shorthand for \frac{a}{b} and \sqrt{a}.
+    value = re.sub(r"frac([^{])(.)", r"frac{\1}{\2}", value)
+    return re.sub(r"sqrt([^{])", r"sqrt{\1}", value)
+
+
+def _symbol_key(name: str) -> str:
+    """Treat x_1 and x_{1} as the same symbol only when checking dependencies."""
+    return re.sub(r"_\{(\w)\}", r"_\1", name)
+
+
 def _can_reorder(pairs: list[tuple[str, str]]) -> bool:
-    """Match whole identifiers: 2x references x, but exp(2) does not."""
-    names = {name for name, _ in pairs}
+    """Check dependencies before whitespace removal joins TeX commands to their arguments."""
+    names = {_symbol_key(name) for name, _ in pairs}
     if len(names) != len(pairs):
         return False
     for _, value in pairs:
         if not value or "=" in value:
             return False
-        for token in re.finditer(_IDENTIFIER, value):
-            # Treat xy as a possible product of assigned symbols, but keep function names whole.
-            symbol = token[0]
-            bare = symbol.isalpha() and not value.startswith("(", token.end())
+        value = _expand_shorthand(value)
+        for token in _DEPENDENCY_TOKEN.finditer(value):
+            symbol = _symbol_key(token[0])
+            if symbol in REMOVED_EXPRESSIONS:
+                continue
+            # Treat xy as a possible product, but keep function names like exp(2) whole.
+            bare = symbol.isalpha() and not value[token.end() :].lstrip().startswith("(")
             if symbol in names or (bare and not names.isdisjoint(symbol)):
                 return False
     return True
@@ -208,17 +222,14 @@ def _normalize_assignments(answer: str) -> str | None:
     if not pairs:
         return None
 
-    pairs = [(name, _normalize_value(value, assignment=True)) for name, value in pairs]
     if _can_reorder(pairs):
         pairs.sort()
-    return ",".join(f"{name}={value}" for name, value in pairs)
+    return ",".join(f"{name}={_normalize_value(value, assignment=True)}" for name, value in pairs)
 
 
 def _normalize_value(final_answer: str, *, assignment: bool = False) -> str:
     """Apply Minerva substitutions only to the scalar or right-hand side."""
     if assignment:
-        # Keep \sin x distinct from \sinx so _can_reorder sees the dependency on x.
-        final_answer = _TEX_ARGUMENT.sub(r"\1{\2}", final_answer)
         # Preserve variables like "a" in "a + 1" before removing English articles.
         final_answer = "".join(final_answer.split())
     for before, after in SUBSTITUTIONS:
@@ -232,15 +243,7 @@ def _normalize_value(final_answer: str, *, assignment: bool = False) -> str:
     final_answer = re.sub(r"(\\overline\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\boxed\{)(.*)(\})", "\\2", final_answer)
 
-    # Normalize shorthand TeX:
-    #  \fracab -> \frac{a}{b}
-    #  \frac{abc}{bef} -> \frac{abc}{bef}
-    #  \fracabc -> \frac{a}{b}c
-    #  \sqrta -> \sqrt{a}
-    #  \sqrtab -> sqrt{a}b
-    final_answer = re.sub(r"(frac)([^{])(.)", "frac{\\2}{\\3}", final_answer)
-    final_answer = re.sub(r"(sqrt)([^{])", "sqrt{\\2}", final_answer)
-    final_answer = final_answer.replace("$", "")
+    final_answer = _expand_shorthand(final_answer).replace("$", "")
 
     # Only collapse complete grouped numbers in assignments. Keep legacy scalar behavior.
     digits = final_answer.replace(",", "")
