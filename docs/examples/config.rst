@@ -609,9 +609,12 @@ Algorithm
   through ``non_tensor_batch``, when accepted by the estimator. Example:
   ``[accuracy_reward, format_reward]`` (these fields must already exist in the queue).
 - ``use_kl_in_reward``: Whether to enable in-reward kl penalty. Default is False.
-- ``kl_penalty``: Support ``kl``, ``abs``, ``mse``, ``low_var_kl`` and ``full``. How to
-  calculate the kl divergence between actor and reference policy. For
-  specific options, refer to `kl_penalty()` in `core_algos.py <https://github.com/verl-project/verl/blob/main/verl/trainer/ppo/core_algos.py>`_ .
+- ``kl_penalty``: How to calculate the in-reward kl divergence between actor and reference
+  policy. With ``use_kl_in_reward=True``, only ``kl`` (``k1``) is accepted, because the penalty
+  reaches the policy only through the policy gradient and only k1 gives the reverse-KL gradient in
+  expectation. ``abs``, ``mse`` (``k2``), ``low_var_kl`` (``k3``) and their ``+`` variants raise an
+  error; use ``actor_rollout_ref.actor.use_kl_loss`` with ``kl_loss_type`` for those estimators.
+  For specific options, refer to `kl_penalty()` in `core_algos.py <https://github.com/verl-project/verl/blob/main/verl/trainer/ppo/core_algos.py>`_ .
 - ``kl_ctrl``: Config for in-reward kl_penalty controller
 
   - ``kl_coef``: The (initial) coefficient of in-reward kl_penalty. Default is 0.001.
