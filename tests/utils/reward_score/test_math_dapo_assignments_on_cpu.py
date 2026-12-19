@@ -33,6 +33,8 @@ from verl.experimental.reward_loop.reward_score.math_dapo import compute_score
         (r"\boxed{x=2,y=3}", r"\boxed{x=1,y=3}", False),
         ("P(X=1,Y=2)=0.5", "0.5", True),
         ("P(X=1,Y=2)=0.5", "0.4", False),
+        ("P(X=1 and Y=2)=0.5", "0.5", True),
+        ("f(X=1;Y=2)=7", "7", True),
         ("f([X=1,Y=2])=7", "7", True),
         ("x=P(X=1,Y=2),y=3", "x=P(X=2,Y=2),y=3", False),
         ("$x=1$, y=3", "x=1,y=3", True),
@@ -56,6 +58,16 @@ def test_compute_score_assignments(answer, ground_truth, expected_correct):
     "answer_format",
     [
         "x=%s, y=%s",
+        "x=%s; y=%s",
+        "x = %s and y = %s",
+        "x=%s, and y=%s",
+        "$x=%s$ $y=%s$",
+        "$x=%s$$y=%s$",
+        r"\boxed{x=%s}; \boxed{y=%s}",
+        "The values are $x=%s$ and $y=%s$.",
+        "(x=%s,y=%s)",
+        "[x=%s; y=%s]",
+        "{x=%s, y=%s}",
         r"x=%s,\!y=%s",
         r"x=%s,\textbf{y}=%s",
         r"x=%s,\overline{y}=%s",
@@ -113,3 +125,35 @@ def test_compute_score_compares_assignments_on_both_sides(answer, ground_truth):
 )
 def test_assignment_normalization(answer, ground_truth, expected_score):
     assert compute_score(f"Answer: {answer}", ground_truth)["score"] == expected_score
+
+
+@pytest.mark.parametrize(
+    "answer, ground_truth",
+    [
+        ("y=3, x=1", "x=1, y=3"),
+        (r"a=3, b=\frac{1}{2}", r"b=\frac{1}{2} and a=3"),
+        ("z=5; y=3 and x=1", "x=1, y=3, z=5"),
+        ("$y=3$ $x=1$", "$x=1$, $y=3$"),
+        (r"\boxed{y=3, x=1,000}", "x=1000, y=3"),
+        (r"\beta=3; y_{1}=(1,2)", r"y_{1}=(1,2),\beta=3"),
+    ],
+)
+def test_independent_assignments_ignore_order(answer, ground_truth):
+    assert compute_score(f"Answer: {answer}", ground_truth)["score"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "answer, ground_truth",
+    [
+        ("y=3; x=2", "x=1, y=3"),
+        ("x=1; x=2", "x=2; x=1"),
+        ("x=1 and y=2x", "y=2x and x=1"),
+        ("x=y+1,y=3", "y=3,x=y+1"),
+        ("x=1,y=z=3", "y=z=3,x=1"),
+        ("x=(1;2),y=3", "x=(1,2),y=3"),
+        ("1 and 2", "12"),
+        ("1;2", "12"),
+    ],
+)
+def test_preserve_order_and_separators_outside_independent_assignments(answer, ground_truth):
+    assert compute_score(f"Answer: {answer}", ground_truth)["score"] == -1.0

@@ -122,28 +122,41 @@ REMOVED_EXPRESSIONS = [
 
 
 _ASSIGNMENT_NAME = r"(?:\\[A-Za-z]+|[^\W\d_])\w*(?:_\{[^{}]+\})?"
-_NEXT_ASSIGNMENT = re.compile(rf"\s*{_ASSIGNMENT_NAME}\s*=")
+_ASSIGNMENT_SEPARATOR = re.compile(rf"(?:[,;](?:\s*and\b)?|\band\b)\s*(?={_ASSIGNMENT_NAME}\s*=)")
 
 
-def _has_assignment_list(answer: str) -> bool:
-    """Only count top-level assignments, ignoring arguments such as P(X=1,Y=2)."""
-    # A box around the whole answer is presentation, not a nested expression.
-    if answer.startswith(r"\boxed{") and answer.endswith("}"):
-        answer = remove_boxed(answer)
+def _unwrap_assignment_list(answer: str) -> str:
+    """Remove grouping only when the first pair encloses the whole answer."""
+    if answer.startswith(r"\boxed{") and last_boxed_only_string(answer) == answer:
+        answer = remove_boxed(answer).strip()
+    if len(answer) < 2 or answer[0] + answer[-1] not in ("()", "[]", "{}"):
+        return answer
+
     depth = 0
-    last_equals = None
     for index, char in enumerate(answer):
-        if char in "([{":
+        if char == answer[0]:
             depth += 1
-        elif char in ")]}":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            if char == "=":
-                last_equals = index
-            elif char == "," and last_equals is not None and index > last_equals + 1:
-                if _NEXT_ASSIGNMENT.match(answer, index + 1):
-                    return True
-    return False
+        elif char == answer[-1]:
+            depth -= 1
+            if depth == 0:
+                return answer[1:-1] if index == len(answer) - 1 else answer
+    return answer
+
+
+def _independent_assignments(parts: list[str]) -> bool:
+    """Avoid reordering repeated names, equality chains or dependent assignments."""
+    names = set()
+    values = []
+    for part in parts:
+        name, _, value = part.partition("=")
+        if not re.fullmatch(_ASSIGNMENT_NAME, name) or name in names or not value or "=" in value:
+            return False
+        names.add(name)
+        values.append(value)
+    # Match implicit products such as 2x, but not the "a" in \frac.
+    rhs = ",".join(values)
+    plain = re.sub(r"\\[A-Za-z]+", " ", rhs)
+    return not any(name in (rhs if name.startswith("\\") else plain) for name in names)
 
 
 def _multiple_assignments(answer: str) -> str | None:
@@ -151,17 +164,45 @@ def _multiple_assignments(answer: str) -> str | None:
     if answer.count("=") < 2:
         return None
 
-    # Normalize delimiters before splitting. Removing articles first would erase "a =".
-    answer = answer.replace(r"\ ", "").replace(" ", "").replace(r"\;", "").replace("mbox", "text")
-    answer = answer.replace(r",\text{and}", ",").replace(r"\text{and}", ",")
-    answer = answer.replace(r",\!", ",")
-    answer = re.sub(r"\\(?:text|textbf|overline)\{([^{}]+)\}(?==)", r"\1", answer)
-    if not _has_assignment_list(answer.replace("$", "")):
-        return None
+    # Normalize a candidate only. Single answers still use the original scalar path.
+    answer = answer.replace(r"\ ", "").replace(r"\;", "").replace("mbox", "text")
+    answer = re.sub(r",\s*\\!", ",", answer)
+    answer = re.sub(r"(?:,\s*)?\\text\{\s*and\s*\}", ",", answer)
+    answer = re.sub(r"\\boxed\{([^{}=]+=[^{}]+)\}", r"\1", answer)
+    answer = re.sub(r"\\(?:text|textbf|overline)\{([^{}]+)\}(?=\s*=)", r"\1", answer)
 
     # Strip prose only if every assignment lies inside the delimited list.
-    spans = re.fullmatch(r"[^$=]*\$([^$]+(?:\$,?\$[^$]+)*)\$[^$=]*", answer)
-    return spans[1] if spans else answer
+    spans = re.fullmatch(r"[^$=]*\$([^$]+(?:\$\s*[,;]?\s*(?:and\s*)?\$[^$]+)*)\$[^$=]*", answer)
+    if spans:
+        answer = spans[1]
+    answer = re.sub(rf"\$\s*(?:and\s*)?\$(?=\s*{_ASSIGNMENT_NAME}\s*=)", ",", answer.strip().strip("$"))
+    answer = _unwrap_assignment_list(answer.replace("$", "").strip())
+
+    # Split only before another assignment at depth zero, never inside P(X=1,Y=2).
+    parts = []
+    depth = start = 0
+    last_equals = None
+    for index, char in enumerate(answer):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and char == "=":
+            last_equals = index
+        elif depth == 0 and last_equals is not None and index > last_equals + 1:
+            separator = _ASSIGNMENT_SEPARATOR.match(answer, index)
+            if separator:
+                parts.append(answer[start:index])
+                start = separator.end()
+                last_equals = None
+    if not parts:
+        return None
+
+    parts.append(answer[start:])
+    parts = ["".join(part.split()) for part in parts]
+    if _independent_assignments(parts):
+        parts.sort()
+    return ",".join(parts)
 
 
 def normalize_final_answer(final_answer: str) -> str:
