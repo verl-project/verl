@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/19/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -441,7 +441,8 @@ Reference model will be enabled when ``actor.use_kl_loss`` or/and ``algorithm.us
 
   - ``top_k``: Top-k sampling parameter. Default to -1 for vLLM rollout or 0 for HF rollout.
   - ``top_p``: Top-p sampling parameter. Default is 1.0 (disabled).
-  - ``temperature``: Sampling temperature. Default is 0 (deterministic greedy).
+  - ``temperature`` defaults to 0 for greedy validation. When ``val_kwargs.do_sample=True``,
+    set ``val_kwargs.temperature`` to a positive value independently of the training temperature.
   - ``n``: Number of responses to generate during validation. Default is 1.
   - ``do_sample``: Whether to use sampling during validation. Default is False for
     deterministic outputs. When set to True, the rollout will use the ``actor_rollout_ref.rollout.val_kwargs`` parameters

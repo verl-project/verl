@@ -220,9 +220,10 @@ def validate_config(
         )
 
     # check eval config
-    if config.actor_rollout_ref.rollout.val_kwargs.do_sample:
-        assert config.actor_rollout_ref.rollout.temperature > 0, (
-            "validation gen temperature should be greater than 0 when enabling do_sample"
+    val_kwargs = config.actor_rollout_ref.rollout.val_kwargs
+    if val_kwargs.do_sample:
+        assert val_kwargs.temperature > 0, (
+            "actor_rollout_ref.rollout.val_kwargs.temperature must be greater than 0 when val_kwargs.do_sample=True"
         )
 
     # check LoRA rank in vLLM
