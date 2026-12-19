@@ -24,6 +24,7 @@ import ray
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
+from verl.plugin.platform import get_platform
 from verl.utils.distributed.net_utils import get_free_port
 
 try:
@@ -40,6 +41,8 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
     "vllm_sharded_rdt": "sharded_rdt",
     "vllm_nccl_m2n": "nccl_m2n",
 }
+
+_NPU_BACKENDS = {"ipc": "npu_ipc", "nccl": "hccl"}
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 _SPARSE_INDEX_LIMIT = 1 << 31
@@ -91,6 +94,19 @@ def _split_large_expert_delta(
         start = end
 
 
+def _worker_backend(backend: str, *, require_device: bool = False) -> str:
+    """Resolve dense transfers after Ray has assigned the worker's devices."""
+    if backend not in _NPU_BACKENDS:
+        return backend
+    platform = get_platform()
+    device = platform.device_name
+    # A Ray control process can resolve the rollout config without owning a
+    # device. A checkpoint worker must have one even if detection fell back to CUDA.
+    if require_device and not platform.is_available():
+        raise RuntimeError(f"vllm_{backend} requires a visible {device} device on the checkpoint worker")
+    return _NPU_BACKENDS[backend] if device == "npu" else backend
+
+
 def resolve_vllm_weight_transfer_backend(
     checkpoint_backend: str | None,
     engine_kwargs: Mapping[str, Any] | None = None,
@@ -108,6 +124,8 @@ def resolve_vllm_weight_transfer_backend(
         raise TypeError("rollout.engine_kwargs.vllm.weight_transfer_config must be a mapping")
     configured = wtc.get("backend") if wtc is not None else None
     expected = VLLM_NATIVE_BACKENDS.get(checkpoint_backend or "")
+    if expected is not None:
+        expected = _worker_backend(expected)
     if expected is not None and configured not in (None, expected):
         raise ValueError(
             f"checkpoint_engine.backend={checkpoint_backend!r} requires vLLM weight_transfer_config "
@@ -277,6 +295,33 @@ def _broadcast_rendezvous_endpoint(rank: int) -> tuple[str, int]:
     return endpoint[0]
 
 
+def _get_dense_trainer_init_info_cls(backend: str) -> type:
+    """Load only the selected vLLM transport and its optional platform dependencies."""
+    if backend in _NPU_BACKENDS.values():
+        from vllm.plugins import load_general_plugins
+
+        # Standalone trainers have no vLLM engine to register the Ascend factories.
+        load_general_plugins()
+
+    if backend == "npu_ipc":
+        from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
+
+        return NPUIPCTrainerInitInfo
+    if backend == "hccl":
+        from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
+
+        return HCCLTrainerInitInfo
+    if backend == "ipc":
+        from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+
+        return IPCTrainerInitInfo
+    if backend == "nccl":
+        from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
+
+        return NCCLTrainerInitInfo
+    raise ValueError(f"Unsupported dense weight transfer backend: {backend!r}")
+
+
 def _build_trainer_init_info(
     backend: str,
     *,
@@ -287,16 +332,14 @@ def _build_trainer_init_info(
     trainer_kwargs: dict[str, Any],
 ) -> Any:
     kw = dict(trainer_kwargs)
-    if backend == "ipc":
-        from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
-
-        return IPCTrainerInitInfo(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
-    if backend == "nccl":
-        from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
-
+    if backend in ("ipc", "npu_ipc"):
+        init_cls = _get_dense_trainer_init_info_cls(backend)
+        return init_cls(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
+    if backend in ("nccl", "hccl"):
+        init_cls = _get_dense_trainer_init_info_cls(backend)
         addr, port = _broadcast_rendezvous_endpoint(rank)
         defaults = {"packed": True, "packed_buffer_size_bytes": bucket_size, "packed_num_buffers": 2}
-        return NCCLTrainerInitInfo(
+        return init_cls(
             master_address=addr, master_port=port, world_size=1 + client.total_workers, rank=rank, **{**defaults, **kw}
         )
     if backend == "sparse_nccl":
@@ -350,6 +393,9 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         skip_seed: bool = False,
         **trainer_kwargs: Any,
     ) -> None:
+        self.vllm_backend = _worker_backend(self.vllm_backend, require_device=True)
+        if self.vllm_backend == "hccl" and trainer_kwargs.get("use_load_plan"):
+            raise ValueError("The vLLM-Ascend hccl trainer does not support use_load_plan=True")
         self.bucket_size = int(bucket_size)
         self.is_master = is_master
         self.rebuild_group = rebuild_group
