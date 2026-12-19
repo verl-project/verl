@@ -29,6 +29,12 @@ from verl.experimental.reward_loop.reward_score.math_dapo import compute_score
         ("x=3", "3", True),
         ("x=1,234", "1234", True),
         ("x=y=3", "3", True),
+        (r"\boxed{x=1,y=3}", "x=1,y=3", True),
+        (r"\boxed{x=2,y=3}", r"\boxed{x=1,y=3}", False),
+        ("P(X=1,Y=2)=0.5", "0.5", True),
+        ("P(X=1,Y=2)=0.5", "0.4", False),
+        ("f([X=1,Y=2])=7", "7", True),
+        ("x=P(X=1,Y=2),y=3", "x=P(X=2,Y=2),y=3", False),
         ("$x=1$, y=3", "x=1,y=3", True),
         ("$x=1$, y=4", "$x=1$, y=3", False),
         ("x=2, $y=3$", "x=1, $y=3$", False),
@@ -50,6 +56,9 @@ def test_compute_score_assignments(answer, ground_truth, expected_correct):
     "answer_format",
     [
         "x=%s, y=%s",
+        r"x=%s,\!y=%s",
+        r"x=%s,\textbf{y}=%s",
+        r"x=%s,\overline{y}=%s",
         r"x=%s,\text{and } y=%s",
         r"x=%s \text{and} y=%s",
         "The values are $x=%s, y=%s$.",
@@ -74,6 +83,8 @@ def test_compute_score_assignment_format(answer_format, values, expected_score):
 @pytest.mark.parametrize(
     "answer, ground_truth",
     [
+        (r"x=2,\textbf{y}=3", r"x=1,\textbf{y}=3"),
+        (r"x=2,\overline{y}=3", r"x=1,\overline{y}=3"),
         (r"x=2,\text{and } y=3", r"x=1,\text{and } y=3"),
         ("$x=1, y=3$, z=5", "$x=1, y=3$, z=4"),
         ("x=2, $y=3, z=4$", "x=1, $y=3, z=4$"),

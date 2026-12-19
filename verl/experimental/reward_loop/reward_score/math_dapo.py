@@ -122,6 +122,28 @@ REMOVED_EXPRESSIONS = [
 
 
 _ASSIGNMENT_NAME = r"(?:\\[A-Za-z]+|[^\W\d_])\w*(?:_\{[^{}]+\})?"
+_NEXT_ASSIGNMENT = re.compile(rf"\s*{_ASSIGNMENT_NAME}\s*=")
+
+
+def _has_assignment_list(answer: str) -> bool:
+    """Only count top-level assignments, ignoring arguments such as P(X=1,Y=2)."""
+    # A box around the whole answer is presentation, not a nested expression.
+    if answer.startswith(r"\boxed{") and answer.endswith("}"):
+        answer = remove_boxed(answer)
+    depth = 0
+    last_equals = None
+    for index, char in enumerate(answer):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if char == "=":
+                last_equals = index
+            elif char == "," and last_equals is not None and index > last_equals + 1:
+                if _NEXT_ASSIGNMENT.match(answer, index + 1):
+                    return True
+    return False
 
 
 def _multiple_assignments(answer: str) -> str | None:
@@ -132,8 +154,9 @@ def _multiple_assignments(answer: str) -> str | None:
     # Normalize delimiters before splitting. Removing articles first would erase "a =".
     answer = answer.replace(r"\ ", "").replace(" ", "").replace(r"\;", "").replace("mbox", "text")
     answer = answer.replace(r",\text{and}", ",").replace(r"\text{and}", ",")
-    answer = re.sub(r"\\text\{([^{}]+)\}(?==)", r"\1", answer)
-    if not re.search(rf"=[^=]+,\s*{_ASSIGNMENT_NAME}\s*=", answer.replace("$", "")):
+    answer = answer.replace(r",\!", ",")
+    answer = re.sub(r"\\(?:text|textbf|overline)\{([^{}]+)\}(?==)", r"\1", answer)
+    if not _has_assignment_list(answer.replace("$", "")):
         return None
 
     # Strip prose only if every assignment lies inside the delimited list.
