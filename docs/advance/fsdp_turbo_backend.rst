@@ -279,7 +279,7 @@ kernels. Review the checkpoint code before enabling ``TRUST_REMOTE_CODE``.
    # Select a5 (8 devices) or a3 (16 devices). Remove --dry-run to train.
    bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh a5 --dry-run
 
-For non-LoRA models, ``fsdp_config.qwen4_ple_sharded_load=true`` defers
+For non-LoRA Qwen4 MoE models, ``fsdp_config.ple_sharded_load=true`` defers
 PLE initialization until vocabulary parallelism has partitioned the tables.
 All ranks must see the same safetensors checkpoint. Each rank reads its own
 rows. For weight sync, the actor streams updated BF16 parts in

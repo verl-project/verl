@@ -129,7 +129,7 @@ for role in actor ref; do
 
     turbo_args+=(
         "$worker.strategy=fsdp_turbo"
-        "$worker.fsdp_config.qwen4_ple_sharded_load=True"
+        "$worker.fsdp_config.ple_sharded_load=True"
         "$turbo.distributed.fully_shard_parallel_size=$FSDP_SIZE"
         "$turbo.distributed.expert_parallel_size=$EP_SIZE"
         "+$turbo.distributed.fsdp_plan.apply_modules=$fsdp_modules"
