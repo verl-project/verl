@@ -59,7 +59,7 @@ from verl.utils.dataset.dataloader import (
 from verl.utils.dataset.dataloader import (
     resolve_gen_batch_size as resolve_custom_gen_batch_size,
 )
-from verl.utils.dataset.rl_dataset import collate_fn
+from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
 from verl.utils.misc.import_utils import load_class_from_fqn, load_extern_type
 from verl.utils.tensor import tensordict_utils as tu
 
@@ -405,7 +405,8 @@ class StreamingDataloader:
             dataloader_state = self.train_dataloader.state_dict()
             if self._is_custom_dataloader() and not isinstance(dataloader_state, dict):
                 raise TypeError("Custom dataloader state_dict() must return a dictionary.")
-            torch.save(dataloader_state, dataloader_path)
+            with RLHFDataset.strip_dataframe_when_pickling():
+                torch.save(dataloader_state, dataloader_path)
             return True
         if os.path.exists(dataloader_path):
             os.remove(dataloader_path)

@@ -13,7 +13,6 @@
 # limitations under the License.
 """Utils for tokenization."""
 
-import types
 import warnings
 
 __all__ = [
@@ -179,6 +178,27 @@ def hf_tokenizer(name_or_path, correct_pad_token=True, correct_gemma2=True, **kw
     return tokenizer
 
 
+class _BoundProcessorMethod:
+    """Picklable equivalent of types.MethodType(func, processor).
+
+    Python 3.14 defaults multiprocessing on Linux to ``forkserver``, which
+    pickles ``RLHFDataset`` (and its ``processor``) when spawning DataLoader
+    workers. ``types.MethodType`` pickles as ``getattr(instance, name)`` and
+    fails on unpickle when the method was only attached to the instance dict.
+    """
+
+    def __init__(self, func, instance):
+        self._func = func
+        self._instance = instance
+
+    def __call__(self, *args, **kwargs):
+        return self._func(self._instance, *args, **kwargs)
+
+
+def _noop_validate_inputs(*args, **kwargs):
+    return None
+
+
 def hf_processor(name_or_path, **kwargs):
     """Create a huggingface processor to process multimodal data.
 
@@ -231,14 +251,16 @@ def hf_processor(name_or_path, **kwargs):
             case "Gemma4Processor":
                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                 # per-image-token check (which Qwen's processor lacks).
-                processor.validate_inputs = lambda *args, **kwargs: None
+                processor.validate_inputs = _noop_validate_inputs
             case _:
                 raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
 
         if model_class is not None:
-            processor.get_rope_index = types.MethodType(model_class.get_rope_index, processor)
+            processor.get_rope_index = _BoundProcessorMethod(model_class.get_rope_index, processor)
             if hasattr(model_class, "get_vision_position_ids"):
-                processor.get_vision_position_ids = types.MethodType(model_class.get_vision_position_ids, processor)
+                processor.get_vision_position_ids = _BoundProcessorMethod(
+                    model_class.get_vision_position_ids, processor
+                )
     except Exception as e:
         processor = None
         # TODO(haibin.lin): try-catch should be removed after adding transformer version req to setup.py to avoid
