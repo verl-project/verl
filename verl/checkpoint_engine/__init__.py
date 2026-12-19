@@ -114,3 +114,11 @@ try:
 except ImportError as e:
     CheckpointEngineRegistry.record_import_error("sharded_p2p_checkpoint_engine", e)
     ShardedP2PCheckpointEngine = None
+
+try:
+    from .remote_delta_checkpoint_engine import CrossClusterDeltaCheckpointEngine
+
+    __all__ += ["CrossClusterDeltaCheckpointEngine"]
+except ImportError as e:
+    CheckpointEngineRegistry.record_import_error("remote_delta_checkpoint_engine", e)
+    CrossClusterDeltaCheckpointEngine = None

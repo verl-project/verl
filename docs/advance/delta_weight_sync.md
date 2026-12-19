@@ -1,6 +1,6 @@
 # Delta Weight Sync
 
-Last updated: 08/23/2026.
+Last updated: 12/19/2026.
 
 ## Motivation
 
@@ -201,11 +201,70 @@ and run from the pinned verl checkout with that recipe revision at ``recipe/``.
 
 Current scope is disaggregated (``hybrid_engine=False``) BF16 rollout. The
 producer side supports FSDP1, FSDP2, and TorchTitan training engines.
-``checkpoint_engine.backend=delta_sharded`` targets SGLang; for vLLM, use
-``checkpoint_engine.backend=vllm_sparse_nccl`` (vLLM's native ``sparse_nccl``
-weight transfer backend, alongside ``vllm_ipc``, ``vllm_nccl``,
-``vllm_sharded_rdt``, and ``vllm_nccl_m2n``). Selecting any other rollout engine
-with ``delta_sharded`` raises ``NotImplementedError`` at worker startup.
+``checkpoint_engine.backend=delta_sharded`` targets SGLang; for vLLM within a
+shared Ray cluster, use ``checkpoint_engine.backend=vllm_sparse_nccl`` (vLLM's
+native ``sparse_nccl`` weight transfer backend, alongside ``vllm_ipc``,
+``vllm_nccl``, ``vllm_sharded_rdt``, and ``vllm_nccl_m2n``). For cross-cluster
+external vLLM rollout without shared Ray GCS or shared storage, use
+``checkpoint_engine.backend=vllm_remote_delta`` (described below). Selecting any
+other rollout engine with ``delta_sharded`` raises ``NotImplementedError`` at
+worker startup.
+
+### ``vllm_remote_delta`` (cross-cluster external rollout via ``sparse_disk/2``)
+
+When rollout servers run on a separate physical cluster (zero shared Ray GCS,
+zero shared filesystem, and no ``vllm`` installation required on the trainer
+cluster), ``vllm_remote_delta`` synchronizes weights over HTTP/HTTPS using
+vLLM's native ``SparseDiskWeightTransferEngine`` ``sparse_disk/2`` format:
+
+1. **Standalone remote rollout service** (``verl/workers/rollout/vllm/remote_rollout_service.py``):
+   runs inside a pure ``vllm`` environment (no ``ray``, ``verl``, or
+   ``transfer_queue`` dependency) with ``WeightTransferConfig(backend="sparse_disk")``
+   and ``RemoteDeltaWorkerExtension``.
+2. **Zero-GPU forwarder replicas** (``rollout.nnodes=0``, ``rollout.n_gpus_per_node=0``,
+   ``rollout.remote.endpoints=[...]``): each external replica is represented in
+   the trainer's Ray cluster by a zero-CPU, zero-GPU ``RemoteVLLMHttpServer``
+   forwarder actor preserving sticky-session routing and submission gating.
+3. **Two-stage non-blocking ``sparse_disk/2`` sync with striped WAN upload & tree fan-out**:
+   - **Stage 1 (while serving)**: trainer rank 0 computes GPU-accelerated bitwise-XOR
+     (``old_bits ^ new_bits``) with 32-byte block coalescing, compression-aware
+     dense-XOR fallback (``compressed_xor_dense_ratio=0.04``), cached ``base_sha256``
+     digests, parallel ``target_sha256`` hashing, and multi-threaded ``SDZ1``
+     (Zstandard / zlib) compression in ``/dev/shm``. Across high-BDP WAN links,
+     rank 0 uploads each delta **once** using parallel multi-stream byte-range
+     striping (``upload_num_streams``, ``upload_chunk_mbytes``) to a lead replica
+     on the rollout cluster; sibling replicas pull the verified patch directly over
+     the rollout cluster's internal LAN in a ``k``-ary tree (``peer_fanout=True``,
+     ``fanout_degree=4``, ``rollout.remote.peer_endpoints``) while worker threads
+     concurrently stage ``_HostCopy`` in ``/dev/shm``.
+   - **Stage 2 (atomic GPU commit)**: once all replicas finish CPU staging,
+     admission pauses briefly, workers copy their staged host buffers into live
+     GPU parameters in place (``VLLM_RELOAD_MODE=direct``), reset KV caches,
+     and resume generation. Crashed/restarted replicas automatically catch up by
+     replaying retained ``SDZ1`` XOR patches or falling back to a full
+     ``replace`` baseline resync.
+
+```shell
+# Cluster B (rollout cluster, pure vllm container with TLS for WAN + internal LAN peer endpoint):
+export VERL_REMOTE_ROLLOUT_API_KEY="<cluster-bearer-token>"
+python verl/workers/rollout/vllm/remote_rollout_service.py \
+    --model Qwen/Qwen3-0.6B --host 0.0.0.0 --port 19080 \
+    --ssl-certfile /etc/tls/rollout.crt --ssl-keyfile /etc/tls/rollout.key \
+    --replica-rank 0 --tensor-parallel-size 1 --reload-mode direct
+
+# Cluster A (trainer cluster, vllm-free):
+export VERL_REMOTE_ROLLOUT_API_KEY="<cluster-bearer-token>"
+python -m verl.trainer.main_ppo \
+    trainer.v1.trainer_mode=separate_async \
+    trainer.v1.separate_async.hybrid_rollout.enable_switch=False \
+    actor_rollout_ref.rollout.name=vllm \
+    actor_rollout_ref.rollout.nnodes=0 \
+    actor_rollout_ref.rollout.n_gpus_per_node=0 \
+    'actor_rollout_ref.rollout.remote.endpoints=["https://rollout-0.example:19080","https://rollout-1.example:19081"]' \
+    'actor_rollout_ref.rollout.remote.peer_endpoints=["https://10.0.1.10:19080","https://10.0.1.11:19081"]' \
+    actor_rollout_ref.rollout.checkpoint_engine.backend=vllm_remote_delta \
+    '+actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.vllm_remote_delta={mode:xor,compression:auto,block_bytes:32,verify_sha256:true,skip_seed:true,peer_fanout:true,upload_num_streams:8}'
+```
 
 ## Roadmap
 

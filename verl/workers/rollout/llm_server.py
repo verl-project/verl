@@ -35,6 +35,7 @@ from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.logger.logging_utils import update_prometheus_config_async
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.logger.tracking import RLInsightLogger
+from verl.workers.config.rollout import parse_remote_endpoints
 from verl.workers.rollout.replica import (
     RolloutPoolTargets,
     RolloutReplica,
@@ -469,10 +470,15 @@ class LLMServerManager:
 
         # for recipe to change
         if not hasattr(self, "rollout_replica_class"):
-            self.rollout_replica_class = get_rollout_replica_class(
-                self.rollout_config.name,
-                disaggregation_enabled=self.rollout_config.disaggregation.enabled,
-            )
+            if self._remote_endpoints_of(self.rollout_config):
+                from verl.workers.rollout.vllm.remote_vllm_replica import RemoteVLLMReplica
+
+                self.rollout_replica_class = RemoteVLLMReplica
+            else:
+                self.rollout_replica_class = get_rollout_replica_class(
+                    self.rollout_config.name,
+                    disaggregation_enabled=self.rollout_config.disaggregation.enabled,
+                )
 
         if self.rollout_config.trace.enable_otel and self.rollout_config.name != "vllm":
             logger.warning(
@@ -739,6 +745,17 @@ class LLMServerManager:
             raise failure
 
     @staticmethod
+    def _remote_endpoints_of(rollout_config) -> list[str]:
+        remote_cfg = getattr(rollout_config, "remote", None)
+        return parse_remote_endpoints(getattr(remote_cfg, "endpoints", None) if remote_cfg is not None else None)
+
+    @staticmethod
+    def _remote_peer_endpoints_of(rollout_config) -> list[str] | None:
+        remote_cfg = getattr(rollout_config, "remote", None)
+        raw_peers = getattr(remote_cfg, "peer_endpoints", None) if remote_cfg is not None else None
+        return (parse_remote_endpoints(raw_peers) or None) if raw_peers is not None else None
+
+    @staticmethod
     def _check_standalone_topology(pool_rollout_config, manager_rollout_config) -> None:
         """Reject a pool config that would launch another kind of replica than the manager's.
 
@@ -749,7 +766,8 @@ class LLMServerManager:
 
         def engine_of(rollout_config) -> tuple:
             disaggregation = getattr(rollout_config, "disaggregation", None)
-            return rollout_config.name, getattr(disaggregation, "enabled", False)
+            is_remote = bool(LLMServerManager._remote_endpoints_of(rollout_config))
+            return rollout_config.name, getattr(disaggregation, "enabled", False), is_remote
 
         pool_engine = engine_of(pool_rollout_config)
         manager_engine = engine_of(manager_rollout_config)
@@ -898,9 +916,13 @@ class LLMServerManager:
             model_config = self.model_config if config is None else config.actor_rollout_ref.model
             self._check_metrics_config(rollout_config)
             self._check_standalone_topology(rollout_config, self.rollout_config)
-            assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
+            remote_endpoints = self._remote_endpoints_of(rollout_config)
             replica_world_size = self.replica_world_size(rollout_config)
-            num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
+            if remote_endpoints:
+                num_replicas = len(remote_endpoints)
+            else:
+                assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
+                num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
             if start_rank is None:
                 first_rank = max([self._next_replica_rank, *(ranks.stop for ranks in self._reserved_ranks.values())])
             else:
@@ -915,15 +937,42 @@ class LLMServerManager:
                 raise ValueError(
                     f"start_rank={start_rank} overlaps ranks taken by another pool: {sorted(taken_ranks)}."
                 )
-            replicas = [
-                self.rollout_replica_class(
-                    replica_rank=rank,
-                    config=rollout_config,
-                    model_config=model_config,
-                    gpus_per_node=rollout_config.n_gpus_per_node,
+            if remote_endpoints:
+                from verl.workers.rollout.vllm.remote_vllm_replica import RemoteVLLMReplica
+
+                remote_peer_endpoints = self._remote_peer_endpoints_of(rollout_config)
+                if remote_peer_endpoints is not None and len(remote_peer_endpoints) != len(remote_endpoints):
+                    raise ValueError(
+                        f"rollout.remote.peer_endpoints length ({len(remote_peer_endpoints)}) must match "
+                        f"rollout.remote.endpoints length ({len(remote_endpoints)})"
+                    )
+                peer_list: list[str | None] = (
+                    list(remote_peer_endpoints) if remote_peer_endpoints is not None else [None] * len(remote_endpoints)
                 )
-                for rank in range(first_rank, first_rank + num_replicas)
-            ]
+                effective_gpus_per_node = max(int(rollout_config.n_gpus_per_node or 0), replica_world_size)
+                replicas = [
+                    RemoteVLLMReplica(
+                        replica_rank=rank,
+                        config=rollout_config,
+                        model_config=model_config,
+                        gpus_per_node=effective_gpus_per_node,
+                        endpoint=endpoint,
+                        peer_endpoint=peer_ep,
+                    )
+                    for endpoint, peer_ep, rank in zip(
+                        remote_endpoints, peer_list, range(first_rank, first_rank + num_replicas), strict=True
+                    )
+                ]
+            else:
+                replicas = [
+                    self.rollout_replica_class(
+                        replica_rank=rank,
+                        config=rollout_config,
+                        model_config=model_config,
+                        gpus_per_node=rollout_config.n_gpus_per_node,
+                    )
+                    for rank in range(first_rank, first_rank + num_replicas)
+                ]
             self._reserved_ranks[self.STANDALONE_POOL] = range(first_rank, first_rank + num_replicas)
 
         try:
