@@ -190,11 +190,17 @@ def logprobs_from_logits_naive(logits: torch.Tensor, labels: torch.Tensor) -> to
     return logpy
 
 
-def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> torch.Tensor:
-    """Memory-efficient log-probability computation using row-wise processing.
+# Bound one chunk's log_softmax output to about 32 MiB of float32 (the dtype
+# autocast computes it in for 16-bit logits), so chunking keeps the old
+# row-wise loop's peak-memory purpose without issuing one op per row.
+_LOGPROBS_V2_CHUNK_ELEMENTS = 32 * 1024 * 1024 // 4
 
-    Computes log-probabilities by processing one row at a time to reduce peak
-    memory consumption. Uses logsumexp for float32/float64, falls back to
+
+def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> torch.Tensor:
+    """Memory-efficient log-probability computation using chunked rows.
+
+    Computes log-probabilities over chunks of rows to reduce peak memory
+    consumption. Uses logsumexp for float32/float64, falls back to
     log_softmax for bfloat16 due to numerical stability concerns.
 
     The mathematical identity used is: log_softmax(x_i) = x_i - logsumexp(x)
@@ -208,23 +214,102 @@ def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> 
         torch.Tensor: Log-probabilities for target labels.
 
     Note:
-        This implementation trades compute for memory by iterating over batch
-        dimension, making it suitable for large vocabulary sizes.
+        Rows are the flattened leading dimensions, so the remove-padding
+        2-D (total_nnz, vocab_size) input is chunked by tokens instead of
+        looping once per token. Non-contiguous leading slices are split
+        recursively along the leading dims until each piece holds at most
+        chunk_rows rows, and each piece is computed in its leading-dim
+        shape: flattening it to 2-D would copy it, and logsumexp would
+        retain that copy for backward, so the retained copies would add
+        up to the whole selected tensor.
     """
-    if logits.dtype in [torch.float32, torch.float64]:
-        logits_labels = torch.gather(logits, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
-        # loop to reduce peak mem consumption
-        logsumexp_values = torch.stack([torch.logsumexp(logit, dim=-1) for logit in logits])
-        logprobs_labels = logits_labels - logsumexp_values  # log_softmax(x_i) = x_i - logsumexp(x)
-    else:
-        # logsumexp approach is unstable with bfloat16, fall back to slightly less efficent approach
-        logprobs_labels = []
-        for row_logits, row_labels in zip(logits, labels, strict=True):  # loop to reduce peak mem consumption
-            row_logprobs = F.log_softmax(row_logits, dim=-1)
-            row_logprobs_labels = row_logprobs.gather(dim=-1, index=row_labels.unsqueeze(-1)).squeeze(-1)
-            logprobs_labels.append(row_logprobs_labels)
-        logprobs_labels = torch.stack(logprobs_labels)
-    return logprobs_labels
+    batch_dim = logits.shape[:-1]
+    vocab_size = logits.shape[-1]
+    if logits.numel() == 0:
+        # Empty input: do not return logits.new_empty(batch_dim). It detaches
+        # the result from the autograd graph and inherits the bf16 input
+        # dtype, while the non-empty path returns fp32 under autocast.
+        # Run the same ops on the empty tensor so both stay in sync.
+        flat_logits = logits.reshape(-1, vocab_size)
+        flat_labels = labels.reshape(-1)
+        if logits.dtype in [torch.float32, torch.float64]:
+            gathered = torch.gather(flat_logits, dim=-1, index=flat_labels.unsqueeze(-1)).squeeze(-1)
+            return (gathered - torch.logsumexp(flat_logits, dim=-1)).view(*batch_dim)
+        return (
+            F.log_softmax(flat_logits, dim=-1)
+            .gather(dim=-1, index=flat_labels.unsqueeze(-1))
+            .squeeze(-1)
+            .view(*batch_dim)
+        )
+    chunk_rows = max(1, _LOGPROBS_V2_CHUNK_ELEMENTS // max(1, vocab_size))
+    logprobs_labels = []
+    for chunk_logits, chunk_labels in _iter_logprobs_v2_chunks(logits, labels, chunk_rows, vocab_size):
+        if chunk_logits.dtype in [torch.float32, torch.float64]:
+            chunk_logits_labels = torch.gather(chunk_logits, dim=-1, index=chunk_labels.unsqueeze(-1)).squeeze(-1)
+            # log_softmax(x_i) = x_i - logsumexp(x)
+            chunk_logprobs = chunk_logits_labels - torch.logsumexp(chunk_logits, dim=-1)
+        else:
+            # logsumexp approach is unstable with bfloat16, fall back to slightly less efficent approach
+            chunk_logprobs = (
+                F.log_softmax(chunk_logits, dim=-1).gather(dim=-1, index=chunk_labels.unsqueeze(-1)).squeeze(-1)
+            )
+        # Only the per-row result is flattened; it is vocab_size times
+        # smaller than the logits chunk it came from.
+        logprobs_labels.append(chunk_logprobs.reshape(-1))
+    return torch.cat(logprobs_labels).view(*batch_dim)
+
+
+def _iter_logprobs_v2_chunks(logits, labels, chunk_rows, vocab_size):
+    """Yield (chunk_logits, chunk_labels) with each chunk bounded to chunk_rows rows.
+
+    Fast path: the leading dims flatten to a view, yielding 2-D chunks.
+    When a leading slice is non-contiguous (e.g. logits[:, 1:3, :] from
+    log_probs_from_logits_response), a plain reshape would copy the whole
+    selected tensor before chunking, so split the leading dims recursively
+    until every piece holds at most chunk_rows rows and yield the pieces
+    unflattened: they stay views of the caller's tensor, so no chunk copy
+    is retained for backward. Either way chunk_labels.shape equals
+    chunk_logits.shape[:-1] and the row count is bounded by chunk_rows.
+    """
+    try:
+        flat_logits = logits.view(-1, vocab_size)
+        flat_labels = labels.view(-1)
+    except RuntimeError:
+        flat_logits = flat_labels = None
+    if flat_logits is not None:
+        yield from zip(flat_logits.split(chunk_rows), flat_labels.split(chunk_rows), strict=True)
+        return
+    yield from _split_logprobs_v2_chunks(logits, labels, chunk_rows, vocab_size)
+
+
+def _split_logprobs_v2_chunks(logits, labels, chunk_rows, vocab_size):
+    """Halve leading dims until a piece holds at most chunk_rows rows.
+
+    Splitting along the first leading dim alone is not enough: when one
+    first-dim slice still holds more than chunk_rows rows (e.g. a
+    logits[:, :4096, :] response slice with a large vocab), the whole slice
+    would be reshaped and log_softmaxed in one go. Halving keeps going down
+    the leading dims, so the recursion only stops once the bound holds.
+    """
+    rows = logits.numel() // max(1, vocab_size)
+    if rows <= chunk_rows or logits.dim() <= 1:
+        yield logits, labels
+        return
+    for dim in range(logits.dim() - 1):
+        if logits.shape[dim] > 1:
+            half = logits.shape[dim] // 2
+            yield from _split_logprobs_v2_chunks(
+                logits.narrow(dim, 0, half), labels.narrow(dim, 0, half), chunk_rows, vocab_size
+            )
+            yield from _split_logprobs_v2_chunks(
+                logits.narrow(dim, half, logits.shape[dim] - half),
+                labels.narrow(dim, half, labels.shape[dim] - half),
+                chunk_rows,
+                vocab_size,
+            )
+            return
+    # All leading dims are size 1: a single row.
+    yield logits, labels
 
 
 def _sampler_chunk_logprobs(
