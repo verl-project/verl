@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -38,6 +39,46 @@ from verl.workers.rollout.vllm.kv_cache_pool import (
     setup_kv_cache_pool,
     warn_if_shared_reset,
 )
+
+
+@pytest.mark.parametrize("mode,fail", [("reset", False), ("salt", False), ("reset", True)])
+def test_reset_after_every_replica_pauses(mode, fail):
+    from verl.workers.rollout.replica import abort_rollout_replicas
+
+    events = []
+    config = SimpleNamespace(kv_cache_pool=SimpleNamespace(enabled=True), external_kv_cache_invalidation=mode)
+
+    def replica(rank):
+        async def abort(reject_request):
+            if rank:
+                await asyncio.sleep(0)
+                if fail:
+                    raise RuntimeError("pause failed")
+            events.append(rank)
+
+        async def reset():
+            events.append("reset")
+
+        server = SimpleNamespace(reset_managed_store=SimpleNamespace(remote=reset))
+        return SimpleNamespace(config=config, servers=[server], abort_all_requests=abort)
+
+    pause = abort_rollout_replicas([replica(0), replica(1)])
+    if fail:
+        with pytest.raises(RuntimeError, match="pause failed"):
+            asyncio.run(pause)
+        assert "reset" not in events
+    else:
+        asyncio.run(pause)
+        assert events == ([0, 1, "reset"] if mode == "reset" else [0, 1])
+
+
+def test_mooncake_paths_isolate_stores_in_one_job():
+    def path(address):
+        pool = KVCachePoolConfig(enabled=True, mooncake_master={"auto_start": False, "address": address})
+        return mooncake_json_path("same-job", pool)
+
+    assert path("a:1234") == path("a:1234")
+    assert path("a:1234") != path("b:1234")
 
 
 def test_gpu_json_keys():
@@ -848,7 +889,7 @@ def test_spawn_injects_pool_env():
     replica = _make_spawn_replica()
     preexisting = {"kv_connector": "preexisting"}
     _, env_vars, remote_kwargs = _spawn(replica, kv_transfer_config=preexisting)
-    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path("job-1")
+    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path("job-1", replica.config.kv_cache_pool)
     assert remote_kwargs["disaggregation_kv_transfer_config"] is preexisting
 
 
@@ -902,7 +943,7 @@ def test_prepare_kv_transfer_config_gpu_injects_store_and_env():
     replica = _make_unified_replica()
     kv_cfg, env_vars = _prepare_kv_transfer_config(replica)
     assert kv_cfg["kv_connector"] == "MooncakeStoreConnector"
-    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path("job-1")
+    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path("job-1", replica.config.kv_cache_pool)
     assert env_vars["VERL_RAY_JOB_ID"] == "job-1"
 
 

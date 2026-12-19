@@ -44,7 +44,7 @@ import ray
 from hydra import compose, initialize_config_dir
 from omegaconf import open_dict
 
-from verl.workers.rollout.replica import get_rollout_replica_class
+from verl.workers.rollout.replica import abort_rollout_replicas, get_rollout_replica_class
 from verl.workers.rollout.vllm.kv_cache_pool import setup_kv_cache_pool
 
 MODEL_PATH = os.path.expanduser(os.getenv("KV_POOL_TEST_MODEL_PATH", "~/models/Qwen/Qwen2.5-0.5B-Instruct"))
@@ -104,7 +104,7 @@ def _cached_tokens(handle, request_id):
 
 def _weight_sync(replicas, global_steps):
     # The trainer pauses every replica before it changes weights; mirror that ordering.
-    asyncio.run(_gather(*[r.abort_all_requests() for r in replicas]))
+    asyncio.run(abort_rollout_replicas(replicas))
     if global_steps is not None:
         ray.get([r._server_handle.set_global_steps.remote(global_steps) for r in replicas])
     asyncio.run(_gather(*[r.resume_generation() for r in replicas]))
@@ -118,6 +118,8 @@ async def _gather(*coros):
 def test_kv_cache_pool_shares_prefix_across_replicas(mode):
     ray.init(ignore_reinit_error=True, runtime_env={"env_vars": {"TOKENIZERS_PARALLELISM": "false"}})
     try:
+        if ray.cluster_resources().get("GPU", 0) < 2:
+            pytest.skip("The two standalone replicas require at least two Ray GPUs")
         config = _make_config(mode)
         rollout_cfg = config.actor_rollout_ref.rollout
         # LLMServerManager.create normally does this; standalone replicas need it explicitly.

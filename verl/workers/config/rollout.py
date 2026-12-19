@@ -515,7 +515,7 @@ class RolloutConfig(BaseConfig):
                     )
             else:
                 connector = self.kv_cache_pool.kv_connector
-                if connector.save_decode_cache:
+                if connector.save_decode_cache or self.kv_cache_pool.extra_config.get("save_decode_cache"):
                     raise ValueError(
                         "kv_cache_pool.kv_connector.save_decode_cache requires rollout.disaggregation.enabled=True"
                     )

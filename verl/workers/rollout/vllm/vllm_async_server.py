@@ -1093,10 +1093,12 @@ class vLLMHttpServer:
         # Sleep discards the KV cache and, by default, resets the KV connector, which for a shared store
         # (e.g. MooncakeStoreConnector) deletes entries other replicas still use. Under "salt" that is never
         # needed: unchanged weights keep the current salt, and new weights get a new one.
-        if self.config.external_kv_cache_invalidation == "salt":
+        if self.config.kv_cache_pool.enabled or self.config.external_kv_cache_invalidation == "salt":
             if "reset_connector" in inspect.signature(self.engine.sleep).parameters:
                 await self.engine.sleep(level=level, reset_connector=False)
                 return
+            if self.config.kv_cache_pool.enabled:
+                raise RuntimeError("Managed Mooncake sleep requires vLLM sleep(reset_connector=False)")
             logger.warning(
                 "external_kv_cache_invalidation='salt': this vLLM's sleep() cannot keep the KV connector's cache "
                 "(needs vllm-project/vllm#57810), so the external KV store is reset on sleep."
@@ -1104,12 +1106,20 @@ class vLLMHttpServer:
         await self.engine.sleep(level=level)
 
     async def _reset_prefix_cache(self):
-        # Under "reset", reset_connector=True also drops any attached external KV store
-        # (e.g. MooncakeStoreConnector) whose entries were computed against the previous
-        # weights; with no connector it is a no-op success. Under "salt" those entries
-        # are unreachable through their old salt, so the store, which other replicas may
-        # still be reading and writing, is left intact.
-        await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        # Only the coordinator can invalidate a managed store after all clients pause.
+        reset = self.config.external_kv_cache_invalidation == "reset" and not self.config.kv_cache_pool.enabled
+        cleared = await self.engine.reset_prefix_cache(reset_connector=reset)
+        if self.config.kv_cache_pool.enabled and cleared is False:
+            raise RuntimeError("Local cache reset failed before managed Mooncake invalidation")
+
+    async def reset_managed_store(self):
+        """Called once by the rollout coordinator after all local cache clears finish."""
+        if not self._submission_paused or not self.config.kv_cache_pool.enabled:
+            raise RuntimeError("Managed store reset requires a paused pool")
+        if self.config.external_kv_cache_invalidation != "reset":
+            raise RuntimeError("Cannot clear a salted store")
+        if await self.engine.reset_prefix_cache(reset_connector=True) is False:
+            raise RuntimeError("Managed Mooncake reset failed")
 
     @RLInsightLogger.trace_state_decorator(
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1327,7 +1337,7 @@ class vLLMHttpServer:
             deadline = time.monotonic() + _GATE_BARRIER_TIMEOUT_S
             while self._admitting > 0:
                 if time.monotonic() > deadline:
-                    if self.config.external_kv_cache_invalidation == "salt":
+                    if self.config.kv_cache_pool.enabled or self.config.external_kv_cache_invalidation == "salt":
                         # A straggler would run on the new weights under its old salt and write
                         # into the kept KV store, so do not proceed with the weight update.
                         raise RuntimeError(
@@ -1352,10 +1362,11 @@ class vLLMHttpServer:
             #    on this path, so any attached external KV store (e.g.
             #    MooncakeStoreConnector) is invalidated along with the
             #    local prefix cache — RL-correct hard-reset at every
-            #    weight update boundary. pause_generation cannot keep the
-            #    connector, so "salt" pauses without clearing and then
-            #    clears only the local caches via clear_kv_cache().
-            reset_connector = self.config.external_kv_cache_invalidation == "reset"
+            #    weight update boundary. Managed and salted stores instead
+            #    clear local caches separately to preserve the connector.
+            reset_connector = (
+                self.config.external_kv_cache_invalidation == "reset" and not self.config.kv_cache_pool.enabled
+            )
             clear_cache = reset_prefix_cache and reset_connector
             if _VLLM_VERSION >= version.parse("0.32.0"):
                 await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
@@ -1785,7 +1796,7 @@ class vLLMReplica(RolloutReplica):
         job_id = ray.get_runtime_context().get_job_id()
         env_vars = {
             "PYTHONHASHSEED": "0",
-            "MOONCAKE_CONFIG_PATH": pool.mooncake_store.config_path or mooncake_json_path(job_id),
+            "MOONCAKE_CONFIG_PATH": pool.mooncake_store.config_path or mooncake_json_path(job_id, pool),
             "VERL_RAY_JOB_ID": job_id,
         }
         return kv_cfg, env_vars

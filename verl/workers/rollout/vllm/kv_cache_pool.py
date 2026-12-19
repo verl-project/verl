@@ -14,6 +14,7 @@
 """Pure helpers for Mooncake JSON, connector assembly, and master actor."""
 
 import atexit
+import hashlib
 import json
 import logging
 import math
@@ -48,9 +49,11 @@ _ROLE_TO_KV_ROLE = {
 }
 
 
-def mooncake_json_path(job_id: str) -> str:
-    """Return the per-job Mooncake JSON path under the process temp dir."""
-    return str(Path(tempfile.gettempdir()) / f"verl_mooncake_{job_id}.json")
+def mooncake_json_path(job_id: str, pool: KVCachePoolConfig) -> str:
+    """Only engines with identical store settings may share a generated file."""
+    payload = build_mooncake_json(pool.mooncake_store, pool.mooncake_master.address, get_device_name() == "npu")
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    return str(Path(tempfile.gettempdir()) / f"verl_mooncake_{job_id}_{digest}.json")
 
 
 def build_mooncake_json(mooncake_store: MooncakeStoreConfig, master_address: str, is_npu: bool) -> dict:
@@ -282,7 +285,7 @@ def materialize_mooncake_config(config, environ) -> None:
     if not is_npu and getattr(config, "enable_sleep_mode", True):
         _check_gpu_store_sleep(pool.mooncake_store)
     payload = build_mooncake_json(mooncake_store=pool.mooncake_store, master_address=address, is_npu=is_npu)
-    out = Path(environ.get("MOONCAKE_CONFIG_PATH") or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0")))
+    out = Path(environ.get("MOONCAKE_CONFIG_PATH") or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0"), pool))
     _atomic_write_text(out, json.dumps(payload, indent=2))
 
 
@@ -478,13 +481,9 @@ class MooncakeMasterActor:
 
 
 _SHARED_RESET_WARNING = (
-    "rollout.kv_cache_pool is enabled with external_kv_cache_invalidation='reset'. Each replica's "
-    "weight-update reset runs remove_all(force=True) on the shared Mooncake master, so N replicas "
-    "clear the whole pool N times per update. vLLM requires that no Mooncake lookup or transfer is in "
-    "flight on any client during that reset, but verl only pauses the replica that resets. Synchronous "
-    "training pauses every replica before any resumes, so there the cost is redundant work; if "
-    "replicas update weights at different times, a reset can race with other replicas' lookups and "
-    "transfers. Prefer external_kv_cache_invalidation='salt' for non-PD rollout."
+    "Managed reset runs remove_all(force=True) after all replicas pause. The master must be exclusive "
+    "to this rollout pool. For independently paused non-PD pools sharing a master, use "
+    "external_kv_cache_invalidation='salt' on both."
 )
 _SHARED_RESET_WARNING_PD = (
     " PD rollout does not support 'salt' yet, so PD with kv_cache_pool must keep 'reset'; keep its "

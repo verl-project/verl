@@ -30,7 +30,7 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
-from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
+from verl.workers.rollout.replica import RolloutPoolTargets, abort_rollout_replicas, collect_rollout_pool_targets
 
 
 @dataclass
@@ -673,7 +673,7 @@ class CheckpointEngineManager:
         if self._rollout_pool is not None:
             await self._rollout_pool.abort_all_requests(reject_request=reject_request)
             return
-        await asyncio.gather(*[r.abort_all_requests(reject_request=reject_request) for r in self.replicas])
+        await abort_rollout_replicas(self.replicas, reject_request=reject_request)
 
     @auto_await
     async def resume_generation_replicas(self):

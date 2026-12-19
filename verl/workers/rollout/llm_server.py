@@ -39,6 +39,7 @@ from verl.workers.rollout.replica import (
     RolloutPoolTargets,
     RolloutReplica,
     TokenOutput,
+    abort_rollout_replicas,
     collect_rollout_pool_targets,
     get_rollout_replica_class,
 )
@@ -692,6 +693,30 @@ class LLMServerManager:
             rollout_config: The rollout section they were launched with. It is
                 kept with the pool for :meth:`_register_pool_metrics`.
         """
+        # Independently routed pools cannot provide a shared pause barrier.
+        # Check before publishing endpoints, under the same lock as registration.
+        store = getattr(rollout_config, "kv_cache_pool", None)
+        if store and store.enabled:
+            for other in self._pools.values():
+                peer = getattr(other.rollout_config, "kv_cache_pool", None)
+                if not peer or not peer.enabled:
+                    continue
+                if all(
+                    getattr(cfg, "external_kv_cache_invalidation", "reset") == "salt"
+                    for cfg in (rollout_config, other.rollout_config)
+                ):
+                    continue
+                # Explicit JSON files may alias the same master on remote hosts.
+                addresses = {
+                    p.mooncake_master.address
+                    for p in (store, peer)
+                    if not p.mooncake_store.config_path and p.mooncake_master.address
+                }
+                if len(addresses) != 2:
+                    raise ValueError(
+                        "Independently paused rollout pools require distinct Mooncake master addresses "
+                        "or external_kv_cache_invalidation='salt' on both pools."
+                    )
         request_endpoints = [endpoint for replica in replicas for endpoint in replica.get_request_server_endpoints()]
         pool = RolloutPool(
             name=name,
@@ -1035,7 +1060,7 @@ class LLMServerManager:
         async with self._pool_lock:
             pool = self._pool(name)
             self.global_load_balancer.remove_servers(pool.server_addresses)
-            await asyncio.gather(*[replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
+            await abort_rollout_replicas(pool.replicas, reject_request=True)
             await asyncio.gather(*[replica.sleep() for replica in pool.replicas])
 
     async def _call_pool(self, name: str, method: str, **kwargs) -> None:
@@ -1057,11 +1082,13 @@ class LLMServerManager:
             reject_request: Fail requests that arrive while generation is blocked
                 instead of holding them until the next resume.
         """
-        await self._call_pool(name, "abort_all_requests", reject_request=reject_request)
+        async with self._pool_lock:
+            await abort_rollout_replicas(self._pool(name).replicas, reject_request=reject_request)
 
     async def resume_generation_pool(self, name: str) -> None:
         """Resume generation on the engines of a pool after :meth:`abort_pool`."""
-        await self._call_pool(name, "resume_generation")
+        async with self._pool_lock:
+            await self._call_pool(name, "resume_generation")
 
     async def release_kv_cache_pool(self, name: str) -> None:
         """Release only the KV cache memory of a pool, keeping its model weights in place."""

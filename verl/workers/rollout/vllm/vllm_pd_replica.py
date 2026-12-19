@@ -374,23 +374,21 @@ class vLLMPDReplica(vLLMReplica):
         if not self._prefill_servers:
             raise RuntimeError("PD servers have not been launched")
 
-        async def _abort_role(servers: list[ActorHandle]) -> list[dict[str, Any]]:
-            return list(
-                await asyncio.gather(
-                    *[
-                        server.abort_all_requests.remote(
-                            reject_request=reject_request,
-                            reset_prefix_cache=reset_prefix_cache,
-                            abort_only=abort_only,
-                        )
-                        for server in servers
-                    ]
-                )
+        async def _abort(server: ActorHandle):
+            return await server.abort_all_requests.remote(
+                reject_request=reject_request,
+                reset_prefix_cache=reset_prefix_cache,
+                abort_only=abort_only,
             )
 
-        prefill_results = await _abort_role(self._prefill_servers)
-        decode_results = await _abort_role(self._decode_servers)
-        results = prefill_results + decode_results
+        # Settle each role, including synchronous submission failures. Even a failed
+        # prefill must not strand decode requests from an earlier handoff.
+        results = []
+        for servers in (self._prefill_servers, self._decode_servers):
+            results.extend(await asyncio.gather(*(_abort(s) for s in servers), return_exceptions=True))
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
         return {
             "aborted_count": sum(result.get("aborted_count", 0) for result in results),
             "request_ids": [request_id for result in results for request_id in result.get("request_ids", [])],
@@ -467,7 +465,7 @@ class vLLMPDReplica(vLLMReplica):
         pool = self.config.kv_cache_pool
         if pool.enabled:
             env_vars["PYTHONHASHSEED"] = "0"
-            env_vars["MOONCAKE_CONFIG_PATH"] = pool.mooncake_store.config_path or mooncake_json_path(job_id)
+            env_vars["MOONCAKE_CONFIG_PATH"] = pool.mooncake_store.config_path or mooncake_json_path(job_id, pool)
         # GPU Mooncake uses bootstrap; Ascend V2 does not.
         if mooncake_bootstrap_port is not None:
             env_vars["VLLM_MOONCAKE_BOOTSTRAP_PORT"] = str(mooncake_bootstrap_port)

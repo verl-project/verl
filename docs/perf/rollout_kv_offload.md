@@ -1,6 +1,6 @@
 # Rollout KV Cache Offload via Mooncake-Store
 
-Last updated: 12/14/2026.
+Last updated: 12/19/2026.
 
 Offload prefix KV blocks from the vLLM rollout engine to a shared
 [Mooncake](https://github.com/kvcache-ai/Mooncake) store so long shared
@@ -31,6 +31,10 @@ the driver and writes `kv_cache_pool.mooncake_master.address`.
 Requirements: `rollout.name=vllm`, `enable_prefix_caching=true`, and no
 `engine_kwargs.vllm.kv_transfer_config`.
 
+GPU sleep mode requires RDMA. Set `kv_cache_pool.mooncake_store.device_name`
+to your RDMA NIC (for example, `mlx5_0`). For standalone rollout without
+sleep, set `enable_sleep_mode=False`. Use this setting for TCP.
+
 ```yaml
 actor_rollout_ref:
   rollout:
@@ -38,6 +42,8 @@ actor_rollout_ref:
     enable_prefix_caching: true
     kv_cache_pool:
       enabled: true
+      mooncake_store:
+        device_name: mlx5_0  # Replace with your GPU host's RDMA NIC.
 ```
 
 Non-PD rollout attaches one Store connector with `kv_role=kv_both`. GPU uses
@@ -82,8 +88,15 @@ Or as a Hydra CLI override:
 
 ## RL correctness: hard reset on every weight update
 
-verl clears both local and Mooncake KV caches at every weight update boundary
-to avoid reusing KV from the previous policy.
+With managed `reset`, verl pauses every replica (including both PD roles)
+and clears local caches before one engine clears the store. Standalone drivers
+must call `abort_rollout_replicas(replicas)` from `verl.workers.rollout.replica`
+with every client before changing weights. A replica-local abort only clears
+local caches. Managed sleep requires vLLM support for `sleep(reset_connector=False)`.
+
+Give each independently paused pool an exclusive master. For non-PD connectors
+that support salt, both pools can instead use `external_kv_cache_invalidation=salt`
+to share a master. PD requires reset.
 
 **Required vLLM version**: use vLLM 0.22 or newer. Older builds may leave stale
 KV in the Mooncake master after a weight update.
@@ -95,7 +108,7 @@ HiCache storage), where the hard reset is either missing or too coarse. In vLLM
 0.29 (and still in 0.31), `LMCacheMPConnector` and `HF3FSKVConnector` have no
 `reset_cache()`, so the reset is a silent no-op and they keep serving KV from the
 previous policy. On SGLang, verl's reset leaves HiCache storage in place. Where
-the reset does work, each replica's pause, including fully-async rebalance
+the reset does work, an unmanaged connector's replica-local pause, including fully-async rebalance
 aborts that change no weights, wipes a store that other replicas may still be
 reading or writing. Set
 

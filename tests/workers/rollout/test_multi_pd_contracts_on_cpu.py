@@ -312,6 +312,47 @@ def test_abort_finishes_every_prefill_before_any_decode():
     assert result["request_ids"] == ["p0", "p1", "d0", "d1"]
 
 
+def test_failed_prefill_still_aborts_all_decodes():
+    abort = _load_functions(REPLICA, ["abort_all_requests"], "vLLMPDReplica").abort_all_requests
+    events = []
+
+    def server(name):
+        def record(**kwargs):
+            events.append(name)
+            if name == "p0":
+                raise RuntimeError("prefill failed")
+            return {}
+
+        return SimpleNamespace(abort_all_requests=_remote(record))
+
+    replica = SimpleNamespace(
+        _prefill_servers=[server("p0"), server("p1")], _decode_servers=[server("d0"), server("d1")]
+    )
+    with pytest.raises(RuntimeError, match="prefill failed"):
+        asyncio.run(abort(replica))
+    assert events == ["p0", "p1", "d0", "d1"]
+
+
+def test_managed_store_reset_is_separate_from_local_clear():
+    methods = _load_functions(SERVER, ["_reset_prefix_cache", "reset_managed_store"], "vLLMHttpServer")
+    reset = AsyncMock(return_value=True)
+    server = SimpleNamespace(
+        config=SimpleNamespace(kv_cache_pool=SimpleNamespace(enabled=True), external_kv_cache_invalidation="reset"),
+        engine=SimpleNamespace(reset_prefix_cache=reset),
+        _submission_paused=False,
+    )
+    asyncio.run(methods._reset_prefix_cache(server))
+    with pytest.raises(RuntimeError, match="paused"):
+        asyncio.run(methods.reset_managed_store(server))
+    reset.assert_awaited_once_with(reset_connector=False)
+    server._submission_paused = True
+    asyncio.run(methods.reset_managed_store(server))
+    reset.assert_awaited_with(reset_connector=True)
+    reset.return_value = False
+    with pytest.raises(RuntimeError, match="reset failed"):
+        asyncio.run(methods.reset_managed_store(server))
+
+
 def test_ascend_v2_reserves_scheduler_port_on_every_engine():
     replica, _spawned = _metrics_pd_replica(0, "npu", "mooncake", n_prefill=2, n_decode=2, prefill_tp=2, decode_tp=4)
     asyncio.run(replica.launch_servers())

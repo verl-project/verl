@@ -68,19 +68,21 @@ def test_rollout_cache_pool_default_disabled():
     assert cfg.kv_cache_pool.enabled is False
 
 
-def test_rollout_cache_pool_non_pd_rejects_save_decode_cache():
+@pytest.mark.parametrize("source", ["kv_connector", "extra_config"])
+def test_rollout_cache_pool_non_pd_rejects_save_decode_cache(source):
     with pytest.raises(ValueError, match="save_decode_cache"):
         RolloutConfig(
             name="vllm",
-            kv_cache_pool={"enabled": True, "kv_connector": {"save_decode_cache": True}},
+            kv_cache_pool={"enabled": True, source: {"save_decode_cache": True}},
         )
 
 
-def test_rollout_cache_pool_pd_allows_save_decode_cache():
+@pytest.mark.parametrize("source", ["kv_connector", "extra_config"])
+def test_rollout_cache_pool_pd_allows_save_decode_cache(source):
     RolloutConfig(
         name="vllm",
         disaggregation={"enabled": True, "transfer_backend": "mooncake"},
-        kv_cache_pool={"enabled": True, "kv_connector": {"save_decode_cache": True}},
+        kv_cache_pool={"enabled": True, source: {"save_decode_cache": True}},
     )
 
 

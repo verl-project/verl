@@ -421,6 +421,18 @@ class RolloutReplica(ABC):
         await asyncio.gather(*[server.stop_profile.remote() for server in self.servers])
 
 
+async def abort_rollout_replicas(replicas: list[RolloutReplica], reject_request: bool = False) -> None:
+    """Pause all owners before a single engine clears their shared Mooncake store."""
+    await asyncio.gather(*(r.abort_all_requests(reject_request=reject_request) for r in replicas))
+    # A failed pause above must never reach the global reset. PD replicas only
+    # return after both prefill and decode have drained. Server zero owns an engine.
+    if replicas:
+        config = getattr(replicas[0], "config", None)
+        pool = getattr(config, "kv_cache_pool", None)
+        if pool and pool.enabled and config.external_kv_cache_invalidation == "reset":
+            await replicas[0].servers[0].reset_managed_store.remote()
+
+
 @dataclass
 class RolloutPoolTargets:
     """The rollout-side actors a weight update has to reach, as they are when the call is made.
