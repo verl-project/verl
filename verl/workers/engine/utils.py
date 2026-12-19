@@ -212,6 +212,38 @@ def _hf_entry_identity(name, spec, place, lidx, lval):
     return [(name, tuple(spec.full_shape))], str(lval.dtype).replace("torch.", ""), counts, gidx, lval
 
 
+def _hf_entry_contiguous_slots(name, spec, place, lidx, lval):
+    """Contiguous-slot profile: ``spec.hf_slots`` partitions the flattened full
+    parameter contiguously in order with equal-sized slots (no value reordering,
+    e.g. packed 3-D MoE ``gate_up_proj`` / ``down_proj``). Translates shard-local
+    flat indices to global flat indices in int64 and maps each changed element
+    into its slot via ``searchsorted`` + modulo -- no rank materializes the full
+    tensor. Assumes ``lidx`` is sorted ascending (guaranteed by
+    ``shard_delta_indices`` / ``arange`` and preserved by
+    ``translate_flat_indices``)."""
+    from .spec import translate_flat_indices
+
+    slots = spec.hf_slots
+    assert slots, f"{name}: hf_slots must be a non-empty list of (hf_name, hf_shape)"
+    n_slots = len(slots)
+    slot_numels = [_prodshape(shape) for _, shape in slots]
+    slot_numel = slot_numels[0]
+    full_numel = _prodshape(spec.full_shape)
+    assert all(n == slot_numel for n in slot_numels) and n_slots * slot_numel == full_numel, (
+        f"{name}: hf_slots must partition full_shape {spec.full_shape} into equal contiguous slots"
+    )
+    dtype_str = str(lval.dtype).replace("torch.", "")
+    idx_dtype = torch.int64 if slot_numel >= 1 << 31 else torch.int32
+    if lidx.numel() == 0:
+        return slots, dtype_str, torch.zeros(n_slots, dtype=torch.int64), lidx.to(idx_dtype), lval
+
+    gidx = translate_flat_indices(lidx.to(torch.int64), place)
+    edges = torch.arange(n_slots + 1, device=gidx.device, dtype=torch.int64) * slot_numel
+    # One D2H for the run lengths; the diff's nonzero already synced this stream.
+    counts = torch.searchsorted(gidx, edges).diff().cpu()
+    return slots, dtype_str, counts, (gidx % slot_numel).to(idx_dtype), lval
+
+
 def hf_delta_export(gen, snaps: dict, entry_fn):
     """STEADY export: wrap a raw ``(name, local_shard, spec)`` exporter into final
     HF-coordinate delta entries ``(slots, dtype_str, counts, hf_idx, hf_val,

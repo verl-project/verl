@@ -88,7 +88,8 @@ class ShardSpec:
     # ``to_hf_chunk``) the engine can convert on the SENDER side: every rank
     # converts only its own touched dim-0 rows and ships final HF-coordinate
     # entries keyed by slot index -- rank 0 does no conversion at all.
-    # Without ``to_hf_chunk`` the split is the identity: slot ``e`` is ``full[e]``, handled by index math.
+    # Without ``to_hf_chunk`` the slots partition the flattened full tensor
+    # contiguously in order, handled by index math.
     hf_slots: Optional[list[tuple[str, tuple]]] = None
 
     @classmethod

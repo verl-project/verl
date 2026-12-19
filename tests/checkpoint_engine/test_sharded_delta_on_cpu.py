@@ -369,3 +369,394 @@ def test_hf_delta_export_requires_seed():
 
     with pytest.raises(AssertionError, match="seed snapshot"):
         list(hf_delta_export(raw(), {}, _hf_entry_identity))
+
+
+def _make_fake_packed_moe_fsdp_engine(
+    monkeypatch, *, model_type: str, num_experts: int = 4, inter: int = 6, hidden: int = 8
+):
+    """Build a minimal CPU-only FSDPEngine holding packed 3-D MoE params + a dense control."""
+    from types import SimpleNamespace
+
+    import torch.nn as nn
+
+    import verl.workers.engine.fsdp.transformer_impl as fsdp_impl
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+
+    class _SyntheticMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([nn.Module()])
+            layer = self.model.layers[0]
+            layer.self_attn = nn.Module()
+            layer.self_attn.q_proj = nn.Linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
+            layer.mlp = nn.Module()
+            layer.mlp.experts = nn.Module()
+            layer.mlp.experts.gate_up_proj = nn.Parameter(
+                torch.randn(num_experts, 2 * inter, hidden, dtype=torch.bfloat16)
+            )
+            layer.mlp.experts.down_proj = nn.Parameter(torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16))
+
+    monkeypatch.setattr(fsdp_impl, "get_device_id", lambda: torch.device("cpu"))
+    monkeypatch.setattr(fsdp_impl, "log_gpu_memory_usage", lambda *args, **kwargs: None)
+    engine = object.__new__(FSDPEngine)
+    engine.module = _SyntheticMoE()
+    engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type), lora={})
+    engine._is_lora = False
+    engine._uses_fsdp2_cpu_offload_policy = True
+    engine._is_offload_param = False
+    engine._delta_shard_snap = {}
+    return engine
+
+
+def _apply_delta_entries(target: dict[str, torch.Tensor], entries) -> None:
+    """Apply HF-coordinate delta entries onto a rollout weight dict (failing with KeyError on unknown names)."""
+    for slots, _dtype_str, counts, hf_idx, hf_val, _pg in entries:
+        off = 0
+        for (hf_name, hf_shape), c in zip(slots, counts.tolist(), strict=True):
+            assert hf_name in target, f"delta emitted key {hf_name!r} never delivered by seed export"
+            dst = target[hf_name]
+            assert tuple(dst.shape) == tuple(hf_shape)
+            if c:
+                flat = dst.reshape(-1)
+                flat[hf_idx[off : off + c].to(torch.int64)] = hf_val[off : off + c]
+            off += c
+        assert off == int(hf_idx.numel()) == int(hf_val.numel())
+
+
+def test_fsdp_delta_packed_moe_matches_full_unfused_export(monkeypatch):
+    """Issue #9257: FSDP steady delta export for packed 3-D MoE params (e.g. Qwen3-30B-A3B)
+    must emit the same per-expert HF names as ``_get_per_tensor_param`` (``unfuse_moe_params``)
+    and reconstruct every updated expert tensor bit-identically."""
+    torch.manual_seed(42)
+    engine = _make_fake_packed_moe_fsdp_engine(monkeypatch, model_type="qwen3_moe", num_experts=4, inter=6, hidden=8)
+
+    seed_gen, _ = engine._get_per_tensor_param()
+    rollout_weights = {name: tensor.clone() for name, tensor in seed_gen}
+    assert "model.layers.0.mlp.experts.gate_up_proj" not in rollout_weights
+    assert "model.layers.0.mlp.experts.down_proj" not in rollout_weights
+    assert "model.layers.0.mlp.experts.0.gate_proj.weight" in rollout_weights
+    assert "model.layers.0.mlp.experts.3.up_proj.weight" in rollout_weights
+    assert "model.layers.0.mlp.experts.3.down_proj.weight" in rollout_weights
+    assert "model.layers.0.self_attn.q_proj.weight" in rollout_weights
+
+    engine.prime_delta_snapshots()
+
+    with torch.no_grad():
+        experts = engine.module.model.layers[0].mlp.experts
+        experts.gate_up_proj[0, 1, 2] += 1.5  # expert 0 gate_proj
+        experts.gate_up_proj[0, 7, 5] -= 2.0  # expert 0 up_proj
+        experts.gate_up_proj[3, 11, 7] += 3.25  # expert 3 up_proj last element
+        experts.down_proj[2, 4, 3] -= 1.25  # expert 2 down_proj
+        engine.module.model.layers[0].self_attn.q_proj.weight[0, 0] += 0.5  # dense control
+
+    delta_gen, _ = engine.get_per_tensor_param_delta_shard()
+    entries = list(delta_gen)
+    emitted_names = [hf_name for slots, *_ in entries for hf_name, _ in slots]
+    assert set(emitted_names) == set(rollout_weights.keys())
+
+    _apply_delta_entries(rollout_weights, entries)
+
+    ref_gen, _ = engine._get_per_tensor_param()
+    reference = dict(ref_gen)
+    assert set(rollout_weights.keys()) == set(reference.keys())
+    for k, ref_t in reference.items():
+        assert torch.equal(rollout_weights[k].view(torch.int16), ref_t.view(torch.int16)), f"mismatch on {k}"
+
+    # No further changes -> all zero counts
+    delta_gen2, _ = engine.get_per_tensor_param_delta_shard()
+    for _slots, _dt, counts, hf_idx, hf_val, _pg in delta_gen2:
+        assert counts.sum().item() == 0 and hf_idx.numel() == 0 and hf_val.numel() == 0
+
+
+def test_fsdp_delta_gpt_oss_keeps_packed_moe_names(monkeypatch):
+    """GPT-OSS keeps packed 3-D expert tensors in both full and delta exports."""
+    torch.manual_seed(7)
+    engine = _make_fake_packed_moe_fsdp_engine(monkeypatch, model_type="gpt_oss", num_experts=3, inter=4, hidden=6)
+
+    seed_gen, _ = engine._get_per_tensor_param()
+    rollout_weights = {name: tensor.clone() for name, tensor in seed_gen}
+    assert "model.layers.0.mlp.experts.gate_up_proj" in rollout_weights
+    assert "model.layers.0.mlp.experts.down_proj" in rollout_weights
+
+    engine.prime_delta_snapshots()
+    with torch.no_grad():
+        experts = engine.module.model.layers[0].mlp.experts
+        experts.gate_up_proj[1, 5, 2] += 2.0
+        experts.down_proj[2, 3, 1] -= 1.5
+
+    delta_gen, _ = engine.get_per_tensor_param_delta_shard()
+    entries = list(delta_gen)
+    emitted_names = [hf_name for slots, *_ in entries for hf_name, _ in slots]
+    assert set(emitted_names) == set(rollout_weights.keys())
+
+    _apply_delta_entries(rollout_weights, entries)
+    ref_gen, _ = engine._get_per_tensor_param()
+    for k, ref_t in ref_gen:
+        assert torch.equal(rollout_weights[k].view(torch.int16), ref_t.view(torch.int16)), f"mismatch on {k}"
+
+
+def test_fsdp_hf_delta_entry_still_rejects_to_hf_chunk():
+    """Specs carrying an explicit ``to_hf_chunk`` converter still belong to the owning backend (e.g. veomni)."""
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+    from verl.workers.engine.spec import ShardSpec
+
+    engine = object.__new__(FSDPEngine)
+    spec = ShardSpec(full_shape=(2, 4), to_hf_chunk=lambda s, seg: [("w", seg)])
+    with pytest.raises(NotImplementedError, match="converter specs"):
+        engine._hf_delta_entry("w", spec, 0, torch.empty(0, dtype=torch.int64), torch.empty(0))
+
+
+def test_fused_moe_hf_slots_matches_unfuse_and_expand_entry():
+    """``fused_moe_hf_slots`` matches both ``unfuse_moe_params`` and ``expand_fused_moe_entry``."""
+    from verl.checkpoint_engine.sharded_p2p_layout import expand_fused_moe_entry
+    from verl.workers.engine.fsdp.utils.fsdp_utils import fused_moe_hf_slots, unfuse_moe_params
+
+    num_experts, inter, hidden = 4, 6, 8
+    cases = [
+        ("model.layers.0.mlp.experts.gate_up_proj", torch.randn(num_experts, 2 * inter, hidden, dtype=torch.bfloat16)),
+        ("model.layers.0.mlp.experts.down_proj", torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16)),
+        (
+            "language_model.model.layers.2.mlp.experts.gate_up_proj",
+            torch.randn(num_experts, 2 * inter, hidden, dtype=torch.bfloat16),
+        ),
+    ]
+    for name, tensor in cases:
+        slots = fused_moe_hf_slots(name, tuple(tensor.shape), "qwen3_moe")
+        ref = [(n, tuple(t.shape)) for n, t in unfuse_moe_params([(name, tensor)], "qwen3_moe")]
+        expanded = [
+            (e.name, e.shape) for e in expand_fused_moe_entry(name, tuple(tensor.shape), tensor.dtype, "qwen3_moe")
+        ]
+        assert slots == ref == expanded
+
+    # Non-expanded cases return None
+    assert (
+        fused_moe_hf_slots("model.layers.0.mlp.experts.gate_up_proj", (num_experts, 2 * inter, hidden), "gpt_oss")
+        is None
+    )
+    assert fused_moe_hf_slots("model.layers.0.mlp.experts.down_proj", (num_experts, hidden, inter), "gpt_oss") is None
+    assert fused_moe_hf_slots("model.layers.0.mlp.experts.0.gate_proj.weight", (inter, hidden), "qwen3_moe") is None
+    assert fused_moe_hf_slots("model.layers.0.self_attn.q_proj.weight", (hidden, hidden), "qwen3_moe") is None
+
+    with pytest.raises(AssertionError, match="2\\*intermediate"):
+        fused_moe_hf_slots("model.layers.0.mlp.experts.gate_up_proj", (num_experts, 7, hidden), "qwen3_moe")
+
+
+@pytest.mark.parametrize(
+    "param_name,full_shape,blocks",
+    [
+        # Shard(0) even across 2 ranks
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            (4, 6, 8),
+            [((2, 6, 8), (0, 0, 0)), ((2, 6, 8), (2, 0, 0))],
+        ),
+        # Shard(0) uneven across 3 ranks (2, 1, 1)
+        (
+            "model.layers.0.mlp.experts.down_proj",
+            (4, 8, 3),
+            [((2, 8, 3), (0, 0, 0)), ((1, 8, 3), (2, 0, 0)), ((1, 8, 3), (3, 0, 0))],
+        ),
+        # Shard(1) uneven straddling the gate/up boundary ([0:4) covers gate [0:3) + up row 0, [4:6) covers up rows 1-2)
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            (4, 6, 8),
+            [((4, 4, 8), (0, 0, 0)), ((4, 2, 8), (0, 4, 0))],
+        ),
+        # Shard(2) along hidden/inter dim
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            (4, 6, 8),
+            [((4, 6, 5), (0, 0, 0)), ((4, 6, 3), (0, 0, 5))],
+        ),
+        (
+            "model.layers.0.mlp.experts.down_proj",
+            (4, 8, 6),
+            [((4, 8, 4), (0, 0, 0)), ((4, 8, 2), (0, 0, 4))],
+        ),
+        # 2-D sharding (Shard(0), Shard(1)) with uneven dim-1 split
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            (4, 6, 8),
+            [
+                ((2, 4, 8), (0, 0, 0)),
+                ((2, 2, 8), (0, 4, 0)),
+                ((2, 4, 8), (2, 0, 0)),
+                ((2, 2, 8), (2, 4, 0)),
+            ],
+        ),
+    ],
+)
+def test_hf_entry_contiguous_slots_sharding_geometries(param_name, full_shape, blocks):
+    """Multi-rank sharded delta reconstruction over Shard(0), uneven Shard(1) straddling gate/up,
+    Shard(2), 2-D sharding, plus an HSDP non-contributing replica rank."""
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+    from verl.workers.engine.fsdp.utils.fsdp_utils import fused_moe_hf_slots, unfuse_moe_params
+    from verl.workers.engine.spec import BlockPlacement, ShardSpec
+    from verl.workers.engine.utils import hf_delta_export, prime_delta_snapshots
+
+    torch.manual_seed(123)
+    w0 = torch.randn(full_shape, dtype=torch.bfloat16)
+    w1 = w0.clone()
+    # Mutate ~25% of elements across all experts and dims
+    mask = torch.rand(full_shape) < 0.25
+    w1[mask] = w1[mask] + 1.75
+
+    rollout = {k: v.clone() for k, v in unfuse_moe_params([(param_name, w0)], "qwen3_moe")}
+    reference = dict(unfuse_moe_params([(param_name, w1)], "qwen3_moe"))
+    slots = fused_moe_hf_slots(param_name, full_shape, "qwen3_moe")
+    assert slots is not None
+
+    engine = object.__new__(FSDPEngine)
+
+    def _slice_block(tensor, local_shape, offset):
+        slices = tuple(slice(o, o + dim) for o, dim in zip(offset, local_shape, strict=True))
+        return tensor[slices].contiguous().reshape(-1)
+
+    # Include an extra HSDP replica rank (contributes=False) duplicating rank 0's block
+    rank_specs = [(local_shape, offset, True) for local_shape, offset in blocks] + [(blocks[0][0], blocks[0][1], False)]
+
+    seen_positions: dict[str, set[int]] = {k: set() for k in rollout}
+    for local_shape, offset, contributes in rank_specs:
+        spec = ShardSpec(
+            full_shape=full_shape,
+            place=BlockPlacement(local_shape, offset, full_shape),
+            contributes=contributes,
+            hf_slots=slots,
+        )
+        snaps: dict = {}
+        prime_delta_snapshots(iter([(param_name, _slice_block(w0, local_shape, offset), spec)]), snaps, pin=False)
+
+        updated_local = _slice_block(w1, local_shape, offset)
+        ((got_slots, dtype_str, counts, hf_idx, hf_val, _pg),) = list(
+            hf_delta_export(iter([(param_name, updated_local, spec)]), snaps, engine._hf_delta_entry)
+        )
+        assert got_slots == slots
+        assert dtype_str == "bfloat16"
+        assert hf_idx.dtype == torch.int32
+        assert torch.equal(snaps[param_name], updated_local)
+
+        if not contributes:
+            assert counts.sum().item() == 0 and hf_idx.numel() == 0 and hf_val.numel() == 0
+            continue
+
+        # Check disjoint index ownership across ranks and apply to rollout weights
+        off = 0
+        for (hf_name, _), c in zip(got_slots, counts.tolist(), strict=True):
+            if c:
+                pos_list = hf_idx[off : off + c].tolist()
+                assert seen_positions[hf_name].isdisjoint(pos_list), f"duplicate index on {hf_name}"
+                seen_positions[hf_name].update(pos_list)
+            off += c
+        _apply_delta_entries(rollout, [(got_slots, dtype_str, counts, hf_idx, hf_val, None)])
+
+    for k, ref_t in reference.items():
+        assert torch.equal(rollout[k].view(torch.int16), ref_t.view(torch.int16)), f"mismatch on {k}"
+
+
+def test_hf_entry_contiguous_slots_large_tensor_no_int32_overflow():
+    """Packed MoE tensors exceeding 2^31 total elements must translate offsets in int64
+    without overflowing int32 while keeping per-slot indices int32 (or int64 if a single slot >= 2^31)."""
+    from verl.workers.engine.fsdp.utils.fsdp_utils import fused_moe_hf_slots
+    from verl.workers.engine.spec import BlockPlacement, ShardSpec
+    from verl.workers.engine.utils import _hf_entry_contiguous_slots
+
+    # 256 * 4096 * 4096 = 4,294,967,296 > 2^31; each gate/up slot is (2048, 4096) = 8,388,608 < 2^31.
+    full_shape = (256, 4096, 4096)
+    slot_numel = 2048 * 4096
+    slots = fused_moe_hf_slots("model.layers.0.mlp.experts.gate_up_proj", full_shape, "qwen3_moe")
+    assert slots is not None and len(slots) == 512
+
+    spec = ShardSpec(full_shape=full_shape, hf_slots=slots)
+    place = BlockPlacement(local_shape=(1, 4096, 4096), global_offset=(255, 0, 0), full_shape=full_shape)
+
+    # Touch one element in expert 255 gate_proj (local 17) and one in expert 255 up_proj (local slot_numel + 42).
+    lidx = torch.tensor([17, slot_numel + 42], dtype=torch.int64)
+    lval = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
+    got_slots, _dt, counts, hf_idx, hf_val = _hf_entry_contiguous_slots(
+        "model.layers.0.mlp.experts.gate_up_proj", spec, place, lidx, lval
+    )
+    assert got_slots == slots
+    assert counts.sum().item() == 2
+    assert counts[510].item() == 1 and counts[511].item() == 1
+    assert hf_idx.dtype == torch.int32
+    assert hf_idx.tolist() == [17, 42]
+    assert torch.equal(hf_val, lval)
+
+    # Empty rank must agree on idx dtype (int32) and slot count (512).
+    _, _, empty_counts, empty_idx, _ = _hf_entry_contiguous_slots(
+        "model.layers.0.mlp.experts.gate_up_proj",
+        spec,
+        place,
+        torch.empty(0, dtype=torch.int64),
+        torch.empty(0, dtype=torch.bfloat16),
+    )
+    assert empty_counts.shape == (512,) and empty_counts.sum().item() == 0
+    assert empty_idx.dtype == torch.int32
+
+    # When a single slot itself >= 2^31, both non-empty and empty ranks must emit int64.
+    huge_spec = ShardSpec(full_shape=(2, 65536, 32768), hf_slots=[("e.0", (65536, 32768)), ("e.1", (65536, 32768))])
+    huge_slot_numel = 65536 * 32768  # 2^31
+    for idxs in ([huge_slot_numel - 1], []):
+        li = torch.tensor(idxs, dtype=torch.int64)
+        lv = torch.ones(len(idxs), dtype=torch.bfloat16)
+        _, _, c, hi, _ = _hf_entry_contiguous_slots("e", huge_spec, huge_slot_numel, li, lv)
+        assert hi.dtype == torch.int64
+        if idxs:
+            assert c.tolist() == [0, 1] and hi.tolist() == [huge_slot_numel - 1]
+        else:
+            assert c.tolist() == [0, 0]
+
+
+def test_fsdp_packed_moe_delta_flush_decode_roundtrip(monkeypatch):
+    """Packed MoE deltas flow cleanly through ``_GatherQueue`` -> ``_FlushBucket`` ->
+    ``DeltaShardedCheckpointEngine._assemble_flush`` -> ``delta_loader._decode_one``."""
+    from verl.checkpoint_engine.delta_checkpoint_engine import (
+        DeltaShardedCheckpointEngine,
+        _bucket_sliced,
+        _FlushBucket,
+        _GatherQueue,
+    )
+    from verl.workers.rollout.sglang.utils.delta_loader import _decode_one
+
+    torch.manual_seed(99)
+    engine = _make_fake_packed_moe_fsdp_engine(monkeypatch, model_type="qwen3_moe", num_experts=3, inter=4, hidden=6)
+
+    seed_gen, _ = engine._get_per_tensor_param()
+    rollout = {name: tensor.clone() for name, tensor in seed_gen}
+    engine.prime_delta_snapshots()
+
+    with torch.no_grad():
+        experts = engine.module.model.layers[0].mlp.experts
+        experts.gate_up_proj[1, 2, 3] += 2.5  # expert 1 gate_proj
+        experts.gate_up_proj[2, 6, 1] -= 1.75  # expert 2 up_proj
+        experts.down_proj[0, 5, 2] += 0.75  # expert 0 down_proj
+
+    ckpt_engine = object.__new__(DeltaShardedCheckpointEngine)
+    ckpt_engine.encoding = "indices"
+    flushes = []
+    bucket = _FlushBucket(1 << 20, ckpt_engine._assemble_flush, lambda flush, _is_last: flushes.append(flush))
+
+    def _consume(name, dtype_str, full_shape, _full_numel, aidx, aval):
+        if aidx is not None and aidx.numel():
+            _bucket_sliced(bucket, name, dtype_str, full_shape, aidx, aval)
+
+    gq = _GatherQueue(batch_k=4, max_round_bytes=1 << 20, is_r0=True, consume=_consume)
+    delta_gen, _ = engine.get_per_tensor_param_delta_shard()
+    for slots, dtype_str, counts, hf_idx, hf_val, pg in delta_gen:
+        gq.put(pg, slots, dtype_str, counts, hf_idx, hf_val)
+    gq.flush_all()
+    bucket.seal()
+    bucket.emit(is_last=True)
+
+    assert len(flushes) == 1
+    flush = flushes[0]
+    for p in flush.params:
+        assert p.name in rollout, f"wire flush shipped unknown key {p.name!r}"
+        decoded = _decode_one("indices", flush.positions_cpu, flush.values_gpu, vars(p))
+        mask = ~torch.isnan(decoded)
+        rollout[p.name][mask] = decoded[mask]
+
+    ref_gen, _ = engine._get_per_tensor_param()
+    for k, ref_t in ref_gen:
+        assert torch.equal(rollout[k].view(torch.int16), ref_t.view(torch.int16)), f"mismatch on {k}"
