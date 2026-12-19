@@ -1313,41 +1313,9 @@ def test_register_prompts_marks_pending_groups(tq_init, trainer_mode, persists_f
         tq.kv_clear(keys=uids, partition_id="train")
 
 
-def test_register_prompts_persists_per_prompt_rollout_n_and_cleans_up(tq_init):
-    rb = _make_rb(trainer_mode="colocate_async")
-    rb.global_steps = 3
-    uids = [_uid(), _uid()]
-    batch = tu.get_tensordict({"uid": uids, "index": torch.tensor([0, 1]), "__rollout_n__": torch.tensor([1, 6])})
-    try:
-        rb._register_prompts(batch, "train")
-        tags = tq.kv_list(partition_id="train").get("train", {})
-        assert tags[uids[0]] == {"is_prompt": True, "status": "pending", "global_steps": 3, "rollout_n": 1}
-        assert tags[uids[1]] == {"is_prompt": True, "status": "pending", "global_steps": 3, "rollout_n": 6}
-        assert rb.prompt_rollout_n["train"] == {uids[0]: 1, uids[1]: 6}
-        # Persisted train prompt fields strip __rollout_n__ (authoritative value lives in prompt tag).
-        stored = tq.kv_batch_get(keys=uids, partition_id="train")
-        assert "__rollout_n__" not in stored.keys()
-        assert list(stored["index"]) == [0, 1]
-
-        rb._sync_metadata_from_transfer_queue()
-        assert rb.prompt_rollout_n["train"][uids[0]] == 1
-        assert rb.prompt_rollout_n["train"][uids[1]] == 6
-
-        rb._clear_groups("train", {uids[0]})
-        assert uids[0] not in rb.prompt_rollout_n["train"]
-        assert rb.prompt_rollout_n["train"][uids[1]] == 6
-    finally:
-        tq.kv_clear(keys=uids, partition_id="train")
-
-
 @pytest.mark.parametrize("strategy", ["drop", "wait"])
 def test_async_dapo_and_off_policy_strategies_under_variable_rollout_n(tq_init, partition_id, strategy):
-    # Mix n_i in {1, 2, 3, 4}:
-    # - n=1 finished group is kept by DAPO (single-trajectory prompt).
-    # - n=3 constant (0.1 * 3) and n=4 constant (0.0 * 4) are filtered by DAPO.
-    # - n=2 mixed is kept by DAPO.
-    # - stale finished (n=2, gs=0) is evicted under drop and kept under wait.
-    # - stale inflight (n=6, gs=0) blocks wait until it finishes.
+    # n=1 finished is kept by DAPO; n=3 (0.1*3) and n=4 constant are filtered; stale_inflight (n=6) blocks wait.
     singleton = PromptSpec(uid=_uid(), status="finished", sessions=1, global_steps=5, rollout_n=1, rewards=[1.0])
     const_three = PromptSpec(
         uid=_uid(), status="finished", sessions=3, global_steps=5, rollout_n=3, rewards=[0.1, 0.1, 0.1]
@@ -1380,22 +1348,18 @@ def test_async_dapo_and_off_policy_strategies_under_variable_rollout_n(tq_init, 
     try:
         sampleable, metrics, ready = rb.poll_once(global_steps=5, partition_id=partition_id, target_count=2)
         assert metrics["validation/filter_groups/evicted_samples"] == 2
-        # Unfinished session count for stale_inflight uses its persisted rollout_n=6 minus 1 finished = 5.
         assert rb.unfinished_session_count(partition_id, default_rollout_n=2) == 5
-        assert const_three.uid not in rb.prompt_rollout_n[partition_id]
-        assert const_four.uid not in rb.prompt_rollout_n[partition_id]
+        assert not ({const_three.uid, const_four.uid} & rb.prompt_rollout_n[partition_id].keys())
 
         if strategy == "drop":
             assert sampleable == {singleton.uid, mixed_two.uid}
             assert ready is True
             assert metrics["validation/off_policy/evicted_samples"] == 1
             batch = rb.materialize_sampleable(5, partition_id, sampleable, 2)
-            assert len(batch.keys) == 1 + 2
+            assert len(batch.keys) == 3
             assert _uids_of(batch.keys) == {singleton.uid, mixed_two.uid}
-            assert singleton.uid not in rb.prompt_rollout_n[partition_id]
-            assert mixed_two.uid not in rb.prompt_rollout_n[partition_id]
+            assert not ({singleton.uid, mixed_two.uid} & rb.prompt_rollout_n[partition_id].keys())
         else:
-            # Under wait, stale_finished is kept, but stale_inflight blocks readiness until it completes.
             assert sampleable == {singleton.uid, mixed_two.uid, stale_finished.uid}
             assert ready is False
             assert "validation/off_policy/evicted_samples" not in metrics

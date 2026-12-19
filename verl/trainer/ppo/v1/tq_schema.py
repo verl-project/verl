@@ -22,8 +22,6 @@ Keys within a partition:
 TransferQueue checkpoints.
 """
 
-import operator
-
 PROMPT_PENDING = "pending"
 PROMPT_RUNNING = "running"
 PROMPT_FINISHED = "finished"
@@ -58,33 +56,17 @@ def parse_trajectory_key(key: str) -> tuple[str, int, int] | None:
     return parts[0], int(parts[1]), int(parts[2])
 
 
-def validate_rollout_n(value: object) -> int:
-    """Validate and normalize a per-prompt ``rollout_n`` value to a positive Python ``int``."""
-    dtype = getattr(value, "dtype", None)
-    if isinstance(value, bool) or (dtype is not None and "bool" in str(dtype)):
-        raise ValueError(f"rollout_n must be a positive integer, got {value!r}")
-    try:
-        rollout_n = operator.index(value)
-    except TypeError as error:
-        raise ValueError(f"rollout_n must be a positive integer, got {value!r}") from error
-    if rollout_n <= 0:
-        raise ValueError(f"rollout_n must be positive, got {rollout_n}")
-    return int(rollout_n)
-
-
 def prompt_tag(status: str, global_steps: int, rollout_n: int | None = None) -> dict:
     tag = {"is_prompt": True, "status": status, "global_steps": global_steps}
     if rollout_n is not None:
-        tag["rollout_n"] = validate_rollout_n(rollout_n)
+        tag["rollout_n"] = int(rollout_n)
     return tag
 
 
-def prompt_rollout_n(tag: dict, default: int) -> int:
+def prompt_rollout_n(tag: dict, default: int | None = None) -> int | None:
     """Return the persisted per-prompt ``rollout_n`` from a prompt tag, falling back to ``default``."""
     value = tag.get("rollout_n")
-    if value is None:
-        return validate_rollout_n(default)
-    return validate_rollout_n(value)
+    return default if value is None else int(value)
 
 
 def prompt_status_tag(status: str) -> dict:
