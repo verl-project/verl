@@ -52,7 +52,7 @@ Last updated: 2026-12-11
 
 本次集成不包含Kimi专用R3回放。路由ID、专家混合权重回放及其数据传输扩展已拆出，留待独立评审；训练使用FSDPTurbo原生DSA/MoE前向。原有Megatron、VeOmni的路由回放支持保持上游行为。
 
-本次模型适配仅支持`model_type=kimi_k31`，不包含K3模型分支。适配类、图像logit对齐、停止条件和流式加载函数统一使用K31命名；部分K3.1 checkpoint保留的外部processor类名`KimiK3Processor`仍可识别，但仅在模型类型为`kimi_k31`时启用适配。
+本次模型适配仅支持`model_type=kimi_k31`及原生`KimiK31Processor`，不包含K3模型分支或旧processor类名兼容。适配类、图像logit对齐、停止条件和流式加载函数统一使用K31命名。
 
 DP28是rollout完整副本内部的数据并行度，不是28份完整模型副本。训练与rollout的专家布局不同，仍需要权重布局转换。
 

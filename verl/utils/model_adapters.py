@@ -196,8 +196,6 @@ def kimi_k31_logits_to_input_indices(
 
 _PROCESSOR_ADAPTERS = {
     "KimiK31Processor": KimiK31Adapter,
-    # Some K3.1 checkpoints retain this remote-code class name.
-    "KimiK3Processor": KimiK31Adapter,
 }
 _VLLM_ADAPTERS = {
     "kimi_k31": KimiK31Adapter,
