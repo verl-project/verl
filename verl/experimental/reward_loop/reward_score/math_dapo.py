@@ -121,88 +121,67 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
-_ASSIGNMENT_NAME = r"(?:\\[A-Za-z]+|[^\W\d_])\w*(?:_\{[^{}]+\})?"
-_ASSIGNMENT_SEPARATOR = re.compile(rf"(?:[,;](?:\s*and\b)?|\band\b)\s*(?={_ASSIGNMENT_NAME}\s*=)")
+_IDENTIFIER = r"\\?[^\W\d_](?:_\{[^{}]+\}|\w)*"
+_ASSIGNMENT_TOKEN = re.compile(
+    r"[\[\](){}]|" rf"(?:^(?:[^\W\d_]+\s+)*|[,;](?:\s*and\b)?|\band\b)\s*({_IDENTIFIER})\s*="
+)
 
 
-def _unwrap_assignment_list(answer: str) -> str:
-    """Remove grouping only when the first pair encloses the whole answer."""
+def _parse_assignments(answer: str) -> list[tuple[str, str]]:
+    """Find top-level name=value pairs without splitting tuples or grouped numbers."""
+    if answer.count("=") < 2:
+        return []
+
+    # Remove presentation around assignments before looking for separators.
+    answer = re.sub(r"\\[ ,;:!]", " ", answer)
+    answer = re.sub(r"(?:[,;]\s*)?\\(?:text|mbox)\{\s*and\s*\}", ",", answer)
+    answer = re.sub(r"\\(?:text|mbox|textbf|overline)\{([^{}]+)\}(?=\s*=)", r"\1", answer)
+    answer = re.sub(rf"(?:[,;]\s*)?\\q?quad\b(?=\s*\$?{_IDENTIFIER}\s*=)", ",", answer)
+    answer = re.sub(r"\\boxed\{([^{}=]+=[^{}]+)\}", r"\1", answer)
+
+    # Drop surrounding prose only if all assignments are inside the math spans.
+    spans = re.fullmatch(r"[^$=]*\$([^$]+(?:\$\s*[,;]?\s*(?:and\s*)?\$[^$]+)*)\$[^$=]*", answer)
+    answer = spans[1] if spans else answer.strip().strip("$")
+    answer = re.sub(rf"\$\s*(?:and\s*)?\$(?=\s*{_IDENTIFIER}\s*=)", ",", answer).replace("$", "").strip()
     if answer.startswith(r"\boxed{") and last_boxed_only_string(answer) == answer:
         answer = remove_boxed(answer).strip()
-    if len(answer) < 2 or answer[0] + answer[-1] not in ("()", "[]", "{}"):
-        return answer
+    if len(answer) >= 2 and answer[0] + answer[-1] in ("()", "[]", "{}"):
+        answer = answer[1:-1].strip()
 
+    # Ignore nested equalities such as P(X=1,Y=2)=0.5.
+    headers = []
     depth = 0
-    for index, char in enumerate(answer):
-        if char == answer[0]:
+    for token in _ASSIGNMENT_TOKEN.finditer(answer):
+        if token[0] in "([{":
             depth += 1
-        elif char == answer[-1]:
+        elif token[0] in ")]}":
             depth -= 1
-            if depth == 0:
-                return answer[1:-1] if index == len(answer) - 1 else answer
-    return answer
+            if depth < 0:  # The outer pair did not enclose the whole answer.
+                return []
+        elif depth == 0:
+            headers.append(token)
+    if len(headers) < 2 or headers[0].start() != 0:
+        return []
+
+    ends = [header.start() for header in headers[1:]] + [len(answer)]
+    return [(header[1], answer[header.end() : end].strip()) for header, end in zip(headers, ends, strict=True)]
 
 
-def _independent_assignments(parts: list[str]) -> bool:
-    """Avoid reordering repeated names, equality chains or dependent assignments."""
-    names = set()
-    values = []
-    for part in parts:
-        name, _, value = part.partition("=")
-        if not re.fullmatch(_ASSIGNMENT_NAME, name) or name in names or not value or "=" in value:
+def _can_reorder(pairs: list[tuple[str, str]]) -> bool:
+    """Match whole identifiers: 2x references x, but exp(2) does not."""
+    names = {name for name, _ in pairs}
+    if len(names) != len(pairs):
+        return False
+    for _, value in pairs:
+        if not value or "=" in value:
             return False
-        names.add(name)
-        values.append(value)
-    # Match implicit products such as 2x, but not the "a" in \frac.
-    rhs = ",".join(values)
-    plain = re.sub(r"\\[A-Za-z]+", " ", rhs)
-    return not any(name in (rhs if name.startswith("\\") else plain) for name in names)
-
-
-def _multiple_assignments(answer: str) -> str | None:
-    """Keep assignment lists intact without treating a chained equality as a list."""
-    if answer.count("=") < 2:
-        return None
-
-    # Normalize a candidate only. Single answers still use the original scalar path.
-    answer = answer.replace(r"\ ", "").replace(r"\;", "").replace("mbox", "text")
-    answer = re.sub(r",\s*\\!", ",", answer)
-    answer = re.sub(r"(?:,\s*)?\\text\{\s*and\s*\}", ",", answer)
-    answer = re.sub(r"\\boxed\{([^{}=]+=[^{}]+)\}", r"\1", answer)
-    answer = re.sub(r"\\(?:text|textbf|overline)\{([^{}]+)\}(?=\s*=)", r"\1", answer)
-
-    # Strip prose only if every assignment lies inside the delimited list.
-    spans = re.fullmatch(r"[^$=]*\$([^$]+(?:\$\s*[,;]?\s*(?:and\s*)?\$[^$]+)*)\$[^$=]*", answer)
-    if spans:
-        answer = spans[1]
-    answer = re.sub(rf"\$\s*(?:and\s*)?\$(?=\s*{_ASSIGNMENT_NAME}\s*=)", ",", answer.strip().strip("$"))
-    answer = _unwrap_assignment_list(answer.replace("$", "").strip())
-
-    # Split only before another assignment at depth zero, never inside P(X=1,Y=2).
-    parts = []
-    depth = start = 0
-    last_equals = None
-    for index, char in enumerate(answer):
-        if char in "([{":
-            depth += 1
-        elif char in ")]}":
-            depth = max(0, depth - 1)
-        elif depth == 0 and char == "=":
-            last_equals = index
-        elif depth == 0 and last_equals is not None and index > last_equals + 1:
-            separator = _ASSIGNMENT_SEPARATOR.match(answer, index)
-            if separator:
-                parts.append(answer[start:index])
-                start = separator.end()
-                last_equals = None
-    if not parts:
-        return None
-
-    parts.append(answer[start:])
-    parts = ["".join(part.split()) for part in parts]
-    if _independent_assignments(parts):
-        parts.sort()
-    return ",".join(parts)
+        for token in re.finditer(_IDENTIFIER, value):
+            # Treat xy as a possible product of assigned symbols, but keep function names whole.
+            symbol = token[0]
+            bare = symbol.isalpha() and not value[token.end() :].lstrip().startswith("(")
+            if symbol in names or (bare and not names.isdisjoint(symbol)):
+                return False
+    return True
 
 
 def normalize_final_answer(final_answer: str) -> str:
@@ -214,17 +193,26 @@ def normalize_final_answer(final_answer: str) -> str:
     Returns:
         Normalized answer string
     """
-    assignments = _multiple_assignments(final_answer)
-    final_answer = assignments if assignments is not None else final_answer.split("=")[-1]
+    pairs = _parse_assignments(final_answer)
+    if not pairs:
+        return _normalize_value(final_answer.rsplit("=", 1)[-1])
+
+    if _can_reorder(pairs):
+        pairs.sort()
+    return ",".join(f"{name}={_normalize_value(value, assignment=True)}" for name, value in pairs)
+
+
+def _normalize_value(final_answer: str, *, assignment: bool = False) -> str:
+    """Apply Minerva substitutions only to the scalar or right-hand side."""
+    if assignment:
+        # Preserve variables like "a" in "a + 1" before removing English articles.
+        final_answer = "".join(final_answer.split())
     for before, after in SUBSTITUTIONS:
         final_answer = final_answer.replace(before, after)
     for expr in REMOVED_EXPRESSIONS:
         final_answer = final_answer.replace(expr, "")
 
-    if assignments is None:
-        final_answer = re.sub(r"(.*?)(\$)(.*?)(\$)(.*)", "$\\3$", final_answer)
-
-    # Normalize LaTeX math
+    final_answer = re.sub(r"(.*?)(\$)(.*?)(\$)(.*)", "$\\3$", final_answer)
     final_answer = re.sub(r"(\\text\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\textbf\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\overline\{)(.*?)(\})", "\\2", final_answer)
@@ -240,18 +228,11 @@ def normalize_final_answer(final_answer: str) -> str:
     final_answer = re.sub(r"(sqrt)([^{])", "sqrt{\\2}", final_answer)
     final_answer = final_answer.replace("$", "")
 
-    # Normalize numbers
-    if assignments is not None:
-        # Only collapse complete grouped numbers, not commas in tuples or lists.
-        final_answer = re.sub(
-            r"=[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?" rf"(?=$|,{_ASSIGNMENT_NAME}=)",
-            lambda match: match[0].replace(",", ""),
-            final_answer,
-        )
-    elif final_answer.replace(",", "").isdigit():
-        final_answer = final_answer.replace(",", "")
-
-    return final_answer.strip()
+    # Only collapse complete grouped numbers in assignments. Keep legacy scalar behavior.
+    digits = final_answer.replace(",", "")
+    if assignment:
+        return digits if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", final_answer) else final_answer
+    return digits if digits.isdigit() else final_answer.strip()
 
 
 def is_correct_minerva(
