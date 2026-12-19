@@ -1,6 +1,6 @@
 # V1 Async Trainer
 
-Last updated: 12/03/2026.
+Last updated: 12/15/2026.
 
 The V1 trainer provides two asynchronous PPO training modes under the standard `verl.trainer.main_ppo` entry point:
 
@@ -101,7 +101,16 @@ Monitor both forms of off-policy behavior:
 - `training/off_policy/trajectory_staleness/*`: gap between the newest version used by a trajectory and the current training version.
 - `training/off_policy/trajectory_staleness_worst/*`: gap between the oldest version used by a trajectory and the current training version.
 
+### Resumed request priority
 
+After a weight sync, every resumed request is re-sent together with prompts that have not started, and the engine queues them in arrival order. A resumed request can then wait for most of a generation phase, so a long response needs more phases, spans more model versions, and is more likely to pass `max_off_policy_threshold` and be evicted.
+
+Set `actor_rollout_ref.rollout.prioritize_resumed_requests=True` to schedule resumed requests before requests that have not started, oldest model version first:
+
+- SGLang: priority scheduling is turned on without preemption (`enable_priority_scheduling=True`, `disable_priority_preemption=True`). Set either one in `engine_kwargs.sglang` to override it.
+- vLLM: requires `actor_rollout_ref.rollout.scheduling_policy=priority`.
+
+A request that has not produced a token yet keeps its own priority.
 
 ### Prompt refilling and checkpoint recovery
 
