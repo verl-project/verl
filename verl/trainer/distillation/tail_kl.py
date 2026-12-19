@@ -63,8 +63,14 @@ def compute_tail_aware_logit_gradient(
 
     source_topk_probs = torch.gather(student_probs, dim=-1, index=teacher_topk_indices)
     topk_scale = teacher_topk_mass + torch.where(tail_is_active, teacher_tail, 0.0)
-    correction = (
-        (topk_scale - outside_scale).unsqueeze(-1) * source_topk_probs - teacher_topk_probs
-    ) * teacher_topk_mask.to(student_probs.dtype)
-    grad_input.scatter_add_(dim=-1, index=teacher_topk_indices, src=correction)
+    # Adding a correction to the outside gradient loses small updates in FP32
+    # when the student tail is tiny. Write the top-k term directly instead.
+    # topk_scale >= outside_scale, so amax selects the top-k term and ignores
+    # masked shard entries even when they share index zero with a real token.
+    topk_term = source_topk_probs * topk_scale.unsqueeze(-1)
+    topk_term.masked_fill_(~teacher_topk_mask, -torch.inf)
+    grad_input.scatter_reduce_(dim=-1, index=teacher_topk_indices, src=topk_term, reduce="amax")
+    grad_input.scatter_add_(
+        dim=-1, index=teacher_topk_indices, src=-teacher_topk_probs.masked_fill(~teacher_topk_mask, 0)
+    )
     return grad_input
