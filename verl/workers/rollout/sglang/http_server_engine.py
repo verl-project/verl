@@ -59,7 +59,6 @@ from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
-from sglang.srt.utils.auth import admin_auth_headers, bearer_auth_headers
 
 # Configure logger
 logger = logging.getLogger(__name__)
@@ -73,6 +72,14 @@ DEFAULT_MAX_CONNECTIONS = 2000
 DEFAULT_MAX_WAIT_TIME = 300.0
 # Cap on how much of a failed response body reaches the log.
 _ERROR_BODY_CHARS = 2000
+
+
+def bearer_auth_headers(key: Optional[str]) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def admin_auth_headers(admin_api_key: Optional[str] = None) -> dict[str, str]:
+    return bearer_auth_headers(admin_api_key or os.getenv("SGLANG_ADMIN_API_KEY"))
 
 
 def _read_response(response: requests.Response):

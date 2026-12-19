@@ -19,6 +19,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 
+from verl.utils.profiler import DistProfiler
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
 from verl.workers.engine_workers_tinker import TinkerTrainingWorker
@@ -47,6 +48,7 @@ def test_tinker_forward_backward_requests_model_output():
             use_fused_kernels=False,
         ),
         model_config={},
+        profiler=DistProfiler(rank=0),
     )
 
     result = TinkerTrainingWorker.forward_backward(worker, TensorDict({}, batch_size=[]))

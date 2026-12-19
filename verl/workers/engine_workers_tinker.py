@@ -153,6 +153,7 @@ class TinkerTrainingWorker(TrainingWorker):
                 zero_grad_on_exit=False,
             ),
             Timer(name="forward_backward", logger=None) as timer,
+            self.profiler.micro_batch_context(self.engine),
         ):
             output = self.engine.forward_backward_batch(data, loss_function=self.loss_fn, forward_only=False)
         delta_time = timer.last

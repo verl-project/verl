@@ -412,6 +412,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         with (
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
+            self.profiler.micro_batch_context(self.engine),
         ):
             if self.prepare_batch_fn is not None:
                 batch_info = self.prepare_batch_fn(
