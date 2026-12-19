@@ -243,6 +243,8 @@ def deserialize_single_tensor(arr: Any) -> torch.Tensor:
     assert isinstance(torch_dtype, torch.dtype)
 
     buffer = bytearray(data)
+    if len(buffer) == 0:
+        return torch.empty(shape, dtype=torch_dtype)
     # Create uint8 array
     arr = torch.frombuffer(buffer, dtype=torch.uint8)
     # Convert back to proper shape & type
