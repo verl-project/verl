@@ -227,6 +227,7 @@ class LinearCrossEntropy(torch.autograd.Function):
                 ctx.softcap,
                 ctx.bias_dtype,
                 ctx.has_bias and ctx.needs_input_grad[6],
+                compute_weight_grad=ctx.needs_input_grad[1],
             )
             d_hidden = d_hidden.view(ctx.original_hidden_shape)
 
