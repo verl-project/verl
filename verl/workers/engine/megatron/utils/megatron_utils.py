@@ -456,6 +456,21 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
     return cleared
 
 
+def _validated_model_chunks(models):
+    """Check every chunk before MCore can release gradients or move any weights."""
+    chunks = tuple(models)
+    for chunk in chunks:
+        if not isinstance(chunk, DDP):
+            continue
+        for buffer in (*chunk.buffers, *chunk.expert_parallel_buffers):
+            if buffer.param_data is None:
+                raise ValueError(
+                    "Megatron DDP parameter offload and snapshots require flat parameter buffers. "
+                    "Enable use_distributed_optimizer for Adam or use_layer_wise_distributed_optimizer for Muon."
+                )
+    return chunks
+
+
 @torch.no_grad()
 def offload_megatron_model_to_cpu(models):
     """
@@ -465,7 +480,7 @@ def offload_megatron_model_to_cpu(models):
     - fp32 main_parameter chunked in model and dp group
     - fp32 optimizer state chunked in model and dp group
     """
-    for model_chunk in models:
+    for model_chunk in _validated_model_chunks(models):
         if isinstance(model_chunk, DDP):
             for buffer in (*model_chunk.buffers, *model_chunk.expert_parallel_buffers):
                 # MXFP8 can alias parameter all-gather and gradient storage. MCore frees
@@ -473,7 +488,7 @@ def offload_megatron_model_to_cpu(models):
                 if getattr(buffer, "shared_buffer", None) is not None:
                     continue
                 # Avoid MCore's first-offload .cpu().pin_memory() temporary for large buffers.
-                if buffer.param_data is not None and buffer.param_data_cpu is None:
+                if buffer.param_data_cpu is None:
                     buffer.param_data_cpu = torch.empty_like(buffer.param_data, device="cpu", pin_memory=True)
                 buffer.offload_to_cpu()
 
@@ -541,10 +556,18 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
     get_torch_device().empty_cache()
 
 
+def _iter_optimizer_leaves(optimizer):
+    """LayerWise Muon can itself be a chain nested alongside a DistributedOptimizer."""
+    if isinstance(optimizer, ChainedOptimizer):
+        for child in optimizer.chained_optimizers:
+            yield from _iter_optimizer_leaves(child)
+    else:
+        yield optimizer
+
+
 def _move_megatron_optimizer(optimizers, *, to_cpu: bool):
     """Use MCore for independently owned master weights, preserving model views and hybrid placement."""
-    opts = optimizers.chained_optimizers if isinstance(optimizers, ChainedOptimizer) else [optimizers]
-    for opt in opts:
+    for opt in _iter_optimizer_leaves(optimizers):
         inner = opt.optimizer
         if inner is None:  # A pipeline stage may have no parameters.
             continue
@@ -557,7 +580,7 @@ def _move_megatron_optimizer(optimizers, *, to_cpu: bool):
         masters = {p for group in groups for p in group if p is not None}
         hybrid = hasattr(inner, "_move_new_state_to_right_device")
 
-        # MCore replaces every param_group tensor's .data and restores all tensors with .cuda().
+        # MCore replaces each optimizer parameter's storage and restores tensors to the active device.
         # Only move optimizer-owned copies this way. Tensor step counters may need to stay on CPU.
         if (
             get_device_name() != "cpu"
@@ -581,7 +604,7 @@ def _move_megatron_optimizer(optimizers, *, to_cpu: bool):
                 inner._move_new_state_to_right_device()
             continue
         for state in inner.state.values():
-            for key in ("exp_avg", "exp_avg_sq", "master_param"):
+            for key in ("exp_avg", "exp_avg_sq", "master_param", "momentum_buffer"):
                 if key in state:
                     state[key] = state[key].to(device, non_blocking=True)
 
@@ -1145,7 +1168,7 @@ def copy_megatron_model_to_cpu(models):
     """
     cpu_state = {}
 
-    for model_idx, model_chunk in enumerate(models):
+    for model_idx, model_chunk in enumerate(_validated_model_chunks(models)):
         if isinstance(model_chunk, DDP):
             # Handle DDP-wrapped models
             model_chunk_all_buffers = [model_chunk.buffers, model_chunk.expert_parallel_buffers]
@@ -1187,7 +1210,7 @@ def restore_megatron_model_from_cpu(models, cpu_state):
         models: List of model chunks to restore to
         cpu_state: CPU state dict returned from copy_megatron_model_to_cpu
     """
-    for model_idx, model_chunk in enumerate(models):
+    for model_idx, model_chunk in enumerate(_validated_model_chunks(models)):
         chunk_key = f"model_chunk_{model_idx}"
         if chunk_key not in cpu_state:
             continue
