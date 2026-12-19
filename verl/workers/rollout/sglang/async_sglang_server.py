@@ -620,39 +620,55 @@ class SGLangHttpServer:
             bootstrap_room=room,
         )
         decode_task = asyncio.ensure_future(decode_ref)
-        done, _ = await asyncio.wait({prefill_task, decode_task}, return_when=asyncio.FIRST_COMPLETED)
-        if decode_task in done:
-            if decode_task.cancelled() or decode_task.exception() is not None:
-                prefill_task.cancel()
-                await asyncio.gather(prefill_task, return_exceptions=True)
-                return decode_task.result()
-            decode_output = decode_task.result()
-            if decode_output.stop_reason in ("aborted", "abort"):
-                prefill_task.cancel()
-                await asyncio.gather(prefill_task, return_exceptions=True)
+        decode_cleaned_up = False
+
+        async def _cancel_decode() -> None:
+            nonlocal decode_cleaned_up
+            if decode_cleaned_up:
+                return
+            decode_cleaned_up = True
+            if hasattr(decode_peer, "abort_request"):
+                try:
+                    await decode_peer.abort_request.remote(decode_rid)
+                except Exception:
+                    logger.debug("failed to abort paired PD decode request %s", decode_rid, exc_info=True)
+            if isinstance(decode_ref, ray.ObjectRef):
+                try:
+                    ray.cancel(decode_ref)
+                except Exception:
+                    logger.debug("failed to cancel remote PD decode task %s", decode_rid, exc_info=True)
+            decode_task.cancel()
+            await asyncio.gather(decode_task, return_exceptions=True)
+
+        try:
+            done, _ = await asyncio.wait({prefill_task, decode_task}, return_when=asyncio.FIRST_COMPLETED)
+            if decode_task in done:
+                if decode_task.cancelled() or decode_task.exception() is not None:
+                    prefill_task.cancel()
+                    await asyncio.gather(prefill_task, return_exceptions=True)
+                    return decode_task.result()
+                decode_output = decode_task.result()
+                if decode_output.stop_reason in ("aborted", "abort"):
+                    prefill_task.cancel()
+                    await asyncio.gather(prefill_task, return_exceptions=True)
+                    return decode_output
+                await prefill_task
                 return decode_output
-            await prefill_task
-            return decode_output
-        if prefill_task.cancelled() or prefill_task.exception() is not None:
-            if hasattr(decode_peer, "abort_request"):
-                try:
-                    await decode_peer.abort_request.remote(decode_rid)
-                except Exception:
-                    logger.debug("failed to abort paired PD decode request %s", decode_rid, exc_info=True)
-            decode_task.cancel()
-            await asyncio.gather(decode_task, return_exceptions=True)
-            return prefill_task.result()
-        prefill_output = prefill_task.result()
-        if prefill_output.stop_reason in ("aborted", "abort"):
-            if hasattr(decode_peer, "abort_request"):
-                try:
-                    await decode_peer.abort_request.remote(decode_rid)
-                except Exception:
-                    logger.debug("failed to abort paired PD decode request %s", decode_rid, exc_info=True)
-            decode_task.cancel()
-            await asyncio.gather(decode_task, return_exceptions=True)
-            return prefill_output
-        return await decode_task
+            if prefill_task.cancelled() or prefill_task.exception() is not None:
+                await _cancel_decode()
+                return prefill_task.result()
+            prefill_output = prefill_task.result()
+            if prefill_output.stop_reason in ("aborted", "abort"):
+                await _cancel_decode()
+                return prefill_output
+            return await decode_task
+        except BaseException:
+            if not prefill_task.done():
+                prefill_task.cancel()
+                await asyncio.gather(prefill_task, return_exceptions=True)
+            if not decode_task.done() or decode_task.cancelled():
+                await _cancel_decode()
+            raise
 
     def _prepare_sampling_params(
         self, prompt_ids: list[int], sampling_params: dict[str, Any]
