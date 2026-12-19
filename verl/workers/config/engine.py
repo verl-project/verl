@@ -328,6 +328,8 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length: bool = False
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
+    # Load each rank's PLE rows directly into its vocabulary-parallel shard (FSDP-Turbo only).
+    ple_sharded_load: bool = False
     turbo_config: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):

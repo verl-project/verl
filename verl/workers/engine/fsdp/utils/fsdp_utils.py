@@ -477,7 +477,9 @@ def get_fsdp_full_state_dict(model: torch.nn.Module, offload_to_cpu: bool = True
         raise NotImplementedError(f"Unknown FSDP version {fsdp_version}")
 
 
-def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_mesh=None, cpu_offload=None):
+def fsdp2_load_full_state_dict(
+    model: torch.nn.Module, full_state: dict, device_mesh=None, cpu_offload=None, *, state_dict_loader=None
+):
     """
     Loads the full state dict (could be only on rank 0) into the sharded model. This is done by broadcasting the
     parameters from rank 0 to all other ranks. This function modifies the model in-place.
@@ -485,6 +487,7 @@ def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_
     Args:
         model (`torch.nn.Module`): The model to load the state dict into
         full_state (`dict`): The full state dict to load, can only be on rank 0
+        state_dict_loader: Optional callable(model, full_state, options=options).
     """
 
     from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
@@ -497,7 +500,10 @@ def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_
 
     cpu_offload = cpu_offload is not None
     options = StateDictOptions(full_state_dict=True, cpu_offload=cpu_offload, broadcast_from_rank0=True)
-    set_model_state_dict(model, full_state, options=options)
+    if state_dict_loader is None:
+        set_model_state_dict(model, full_state, options=options)
+    else:
+        state_dict_loader(model, full_state, options=options)
 
     # rotary_emb is not in state_dict, so we need to broadcast it manually
     # Sort by name to ensure deterministic order across ranks. FSDP2 can return

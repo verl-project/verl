@@ -278,11 +278,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         # compute mfu
         if global_token_num is not None and self.flops_counter is not None:
             estimated_flops, promised_flops = self.flops_counter.estimate_flops(
-                global_token_num, delta_time, images_seqlens=images_seqlens
+                global_token_num, delta_time, images_seqlens=images_seqlens, forward_only=forward_only
             )
             final_metrics["mfu"] = estimated_flops / promised_flops / torch.distributed.get_world_size()
-            if forward_only:
-                final_metrics["mfu"] /= 3.0
         # model outputs
         model_output = output.pop("model_output", {})
         # We only return final_metrics
@@ -549,12 +547,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         else:
             tool_config = None
 
-        # Router replay is supported on the megatron engine and on the veomni
-        # engine. Both expose `router_replay` on their per-strategy engine
-        # config (the field lives on the shared `EngineConfig` base).
+        # Per-strategy engine configs inherit router_replay from EngineConfig.
         actor_strategy = self.config.actor.strategy
         if actor_strategy == "megatron":
             rr_mode = self.config.actor.megatron.router_replay.mode
+        elif actor_strategy == "fsdp_turbo":
+            rr_mode = (self.config.actor.fsdp_config.get("router_replay") or {}).get("mode") or "disabled"
         elif actor_strategy == "veomni":
             rr_mode = self.config.actor.veomni.router_replay.mode
         else:
