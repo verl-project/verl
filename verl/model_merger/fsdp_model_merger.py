@@ -31,6 +31,9 @@ from tqdm import tqdm
 
 from .base_model_merger import BaseModelMerger
 
+# VeOmni names its one-dimensional FSDP mesh "dp_shard".
+_FSDP_MESH_DIM_NAMES = (("fsdp",), ("dp_shard",), ("ddp", "fsdp"))
+
 
 def merge_non_dtensor_shards(key: str, shards: list[torch.Tensor]) -> torch.Tensor:
     """Return the single copy of a plain (non-DTensor) checkpoint entry.
@@ -114,29 +117,35 @@ class FSDPModelMerger(BaseModelMerger):
     def _extract_device_mesh_info(
         self, state_dict: dict, world_size: int
     ) -> tuple[torch.Tensor | np.ndarray, tuple[str, ...]]:
-        """Use the mesh of a sharded DTensor, or read one copy of a replicated checkpoint."""
+        """Prefer the shard mesh, retaining a replica mesh when plain tensors need cross-rank checks."""
         if not state_dict:
             raise ValueError("Cannot infer the device mesh from an empty state dict")
 
-        # A replicated buffer can be a plain tensor or a DTensor on a smaller mesh.
+        replica_mesh = None
+        has_plain_tensor = False
         for weight in state_dict.values():
-            if isinstance(weight, DTensor) and any(p.is_shard() for p in weight.placements):
-                device_mesh = weight.device_mesh
-                return device_mesh.mesh, device_mesh.mesh_dim_names
+            if not isinstance(weight, DTensor):
+                has_plain_tensor = True
+                continue
 
+            mesh = weight.device_mesh
+            if any(p.is_shard() for p in weight.placements):
+                return mesh.mesh, mesh.mesh_dim_names
+
+            # A replica on a smaller mesh must not limit which ranks we check.
+            if mesh.mesh_dim_names in _FSDP_MESH_DIM_NAMES and all(p.is_replicate() for p in weight.placements):
+                if replica_mesh is None or mesh.shape[-1] > replica_mesh.shape[-1]:
+                    replica_mesh = mesh
+
+        if has_plain_tensor and replica_mesh is not None:
+            return replica_mesh.mesh, replica_mesh.mesh_dim_names
         return np.array([world_size], dtype=np.int64), ("fsdp",)
 
     def _calculate_shard_configuration(
         self, mesh: torch.Tensor | np.ndarray, mesh_dim_names: tuple[str, ...]
     ) -> tuple[int, tuple[int, ...]]:
         """Calculates the total number of shards and the shape of the device mesh."""
-        # VeOmni's FSDP2 engine names its single shard dimension "dp_shard"
-        # (DeviceMesh((dp_shard=32)), placements (Shard(0),)). Structurally it is
-        # the same 1-D full-shard layout the merger already handles as ("fsdp",),
-        # so accept it rather than refusing every veomni checkpoint on a name.
-        if mesh_dim_names == ("dp_shard",):
-            mesh_dim_names = ("fsdp",)
-        assert mesh_dim_names in (("fsdp",), ("ddp", "fsdp")), f"Unsupported mesh_dim_names {mesh_dim_names}"
+        assert mesh_dim_names in _FSDP_MESH_DIM_NAMES, f"Unsupported mesh_dim_names {mesh_dim_names}"
 
         if "tp" in mesh_dim_names:
             # TODO: "tp" is not supported yet due to the above assert
@@ -191,7 +200,7 @@ class FSDPModelMerger(BaseModelMerger):
                     # A fully replicated DTensor can have its own mesh, independent of the weights' DDP dimension.
                     if all(p.is_replicate() for p in placements):
                         placements = placements[:1]
-                    elif mesh_dim_names[0] in ("dp", "ddp"):
+                    elif mesh_dim_names[0] in ("dp", "ddp") and placements[0].is_replicate():
                         placements = placements[1:]
 
                     if key not in param_placements:
