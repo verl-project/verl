@@ -24,6 +24,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils.distributed.device import get_device_name, get_vendor
+from verl.utils.tensor.microbatch_packing import PackingSpec
 
 
 class BaseEngine:
@@ -238,6 +239,64 @@ class BaseEngine:
 
     def get_data_parallel_group(self):
         raise NotImplementedError
+
+    def get_microbatch_sync_group(self):
+        """Return the process group synchronized per micro-batch, or ``None`` if DP ranks run independently.
+
+        Defaults conservatively to the full data-parallel group so backends without an override
+        stay lockstep-safe. Backends with narrower per-micro-batch sync boundaries (e.g. HSDP
+        shard groups or Megatron EP groups) override this method.
+        """
+        return self.get_data_parallel_group()
+
+    def get_packing_specs(self) -> tuple[PackingSpec, PackingSpec]:
+        """Return (inference, update) contracts after initialize(). Backends opt in explicitly."""
+        return PackingSpec(), PackingSpec()
+
+    def _build_packing_specs(
+        self,
+        *,
+        sp_size,
+        pp_size=1,
+        num_batches_divided_by=1,
+        min_num_micro_batch=1,
+        sequence_length_alignment=1,
+        batch_length_alignment=1,
+        min_token_len=1,
+        supported=True,
+    ) -> tuple[PackingSpec, PackingSpec]:
+        """Mirror TrainingWorker's inference/update defaults. A cap is in *total* input tokens per cell."""
+        config = self.engine_config
+
+        def spec(forward_only):
+            per_gpu = config.infer_max_token_len_per_gpu if forward_only else config.max_token_len_per_gpu
+            can_pack = (
+                supported
+                and config.use_dynamic_bsz
+                and (forward_only or not config.forward_only)
+                and type(per_gpu) is int
+                and per_gpu > 0
+                and per_gpu * sp_size >= min_token_len
+            )
+            return PackingSpec(
+                max_token_len=per_gpu * sp_size if can_pack else None,
+                sp_size=sp_size,
+                pp_size=pp_size,
+                num_batches_divided_by=num_batches_divided_by,
+                min_num_micro_batch=min_num_micro_batch,
+                sequence_length_alignment=sequence_length_alignment,
+                batch_length_alignment=batch_length_alignment,
+            )
+
+        return spec(True), spec(False)
+
+    def get_model_hf_config(self):
+        """Return the loaded model's HF config (or ``model_config.hf_config``) if available."""
+        hf_cfg = getattr(getattr(self, "module", None), "config", None)
+        if hf_cfg is None:
+            model_cfg = getattr(self, "model_config", None)
+            hf_cfg = getattr(model_cfg, "hf_config", None) if model_cfg is not None else None
+        return hf_cfg
 
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         """

@@ -19,7 +19,9 @@ import os
 import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from pprint import pprint
 from typing import Any, Optional
@@ -37,7 +39,7 @@ from transfer_queue import KVBatchMeta
 from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
-from verl.protocol import DataProto, DataProtoFuture
+from verl.protocol import BatchData, DataProto, DataProtoFuture
 from verl.single_controller.ray import (
     RayClassWithInitArgs,
     RayResourcePool,
@@ -59,10 +61,11 @@ from verl.trainer.ppo.metric_utils import (
     get_metric_data_with_optional_routed_experts,
     process_validation_metrics,
 )
-from verl.trainer.ppo.padding_utils import upsample_batch_to_divisible_size
+from verl.trainer.ppo.padding_utils import SYNTHETIC_PADDING_SEQ_LEN, append_padding_samples
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
 from verl.trainer.ppo.trainer_utils import apply_kl_penalty, compute_spec_decode_metrics
 from verl.trainer.ppo.utils import (
+    MINI_BATCH_MODE_FIXED_TRAJECTORY,
     Role,
     create_rl_dataset,
     need_critic,
@@ -70,7 +73,10 @@ from verl.trainer.ppo.utils import (
     need_teacher_policy,
 )
 from verl.trainer.ppo.v1 import tq_schema
-from verl.trainer.ppo.v1.streaming_dataloader import DAPO_FILTERED_REWARD_COUNTS_KEY, resolve_gen_batch_size
+from verl.trainer.ppo.v1.streaming_dataloader import (
+    DAPO_FILTERED_REWARD_COUNTS_KEY,
+    resolve_gen_batch_size,
+)
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
 from verl.trainer.utils.debug.metrics import calculate_debug_metrics
 from verl.trainer.utils.skip import SkipManager
@@ -91,8 +97,21 @@ from verl.utils.misc.fs import find_latest_ckpt_path
 from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.microbatch_packing import (
+    LOCAL_PREPACKED_SIZES_KEY,
+    PREPACKED_GLOBAL_TOKEN_NUMS_KEY,
+    PREPACKED_SIZES_KEY,
+    PackingSpec,
+    log_microbatch_pack_metrics,
+    plan_microbatch_pack,
+)
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
-from verl.utils.tensor.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
+from verl.utils.tensor.seqlen_balancing import (
+    build_mini_batch_windows,
+    calculate_workload,
+    get_window_balanced_partitions,
+    log_seqlen_unbalance,
+)
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
@@ -108,6 +127,15 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | None:
+    """Use the same static inference constraint for critic initialization and dispatch."""
+    return (
+        config.get("forward_micro_batch_size_per_gpu")
+        or config.get("ppo_infer_micro_batch_size_per_gpu")
+        or config.get("ppo_micro_batch_size_per_gpu")
+    )
 
 
 class PPOTrainer(ABC):
@@ -145,6 +173,7 @@ class PPOTrainer(ABC):
         self._rollout_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator(
             model_config=self.config.actor_rollout_ref.model
         )
+        self._pack_warned_keys: set[str] = set()
         # track mini-batch index within a parameter_sync_step cycle for Decoupled PPO
         self.local_trigger_step = 0
 
@@ -248,8 +277,14 @@ class PPOTrainer(ABC):
         # 2. define critic class
         if self.use_critic:
             critic_cfg: CriticConfig = omega_conf_to_dataclass(self.config.critic)
-            critic_cfg.engine.infer_max_token_len_per_gpu = critic_cfg.ppo_infer_max_token_len_per_gpu
-            critic_cfg.engine.max_token_len_per_gpu = critic_cfg.ppo_infer_max_token_len_per_gpu
+            self._critic_hf_config = getattr(critic_cfg.model, "hf_config", None)
+            critic_cfg.engine.use_dynamic_bsz = critic_cfg.use_dynamic_bsz
+            critic_cfg.engine.micro_batch_size_per_gpu = critic_cfg.ppo_micro_batch_size_per_gpu
+            critic_cfg.engine.infer_micro_batch_size_per_gpu = _critic_infer_micro_batch_size(critic_cfg)
+            critic_cfg.engine.infer_max_token_len_per_gpu = self.config.critic.get(
+                "ppo_infer_max_token_len_per_gpu", critic_cfg.forward_max_token_len_per_gpu
+            )
+            critic_cfg.engine.max_token_len_per_gpu = critic_cfg.ppo_max_token_len_per_gpu
 
             # Wire the critic profiler config via the hydra path (real dataclass tool_config), so the
             # standalone critic TrainingWorker gets a working DistProfiler instead of a silent no-op.
@@ -675,7 +710,11 @@ class PPOTrainer(ABC):
         return KVBatchMeta(partition_id=combined_partition_id, keys=combined_keys, tags=combined_tags)
 
     def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
-        """Run a single local update: sample one mini-batch and perform the full PPO pipeline once."""
+        """Process one train batch through rollout post-processing and PPO updates.
+
+        The batch contains up to ``sample_batch_size`` materialized prompt/UID groups.
+        Optimizer mini-batches follow ``trainer.v1.mini_batch_mode``.
+        """
         # 1. sample batch from replay buffer
         with marked_timer("gen", timing_raw, color="red"):
             self.on_sample_begin()
@@ -693,33 +732,31 @@ class PPOTrainer(ABC):
             with marked_timer("reward", timing_raw, color="yellow"):
                 batch = self._compute_reward_colocate(batch, metrics=metrics)
 
-        # 3. balance batch across data parallel groups
-        batch = self._balance_batch(batch, metrics=metrics)
-
-        # 4. compute old_log_prob
+        # Keep the real trajectory order throughout the step. Each RPC plans its own view.
+        # 3. compute old_log_prob
         with marked_timer("old_log_prob", timing_raw, color="blue"):
             batch = self._compute_old_log_prob(batch, metrics=metrics)
 
-        # 5. [OPTIONAL] compute ref_log_prob
+        # 4. [OPTIONAL] compute ref_log_prob
         if self.use_reference_policy:
             with marked_timer("ref", timing_raw, color="olive"):
                 batch = self._compute_ref_log_prob(batch, metrics=metrics)
 
-        # 6. [OPTIONAL] compute critic values
+        # 5. [OPTIONAL] compute critic values
         if self.use_critic:
             with marked_timer("values", timing_raw, color="cyan"):
                 batch = self._compute_values(batch, metrics=metrics)
 
-        # 7. compute advantage and return
+        # 6. compute advantage and return
         with marked_timer("adv", timing_raw, color="brown"):
             batch = self._compute_advantage(batch, metrics=metrics)
 
-        # 8. [OPTIONAL] update critic
+        # 7. [OPTIONAL] update critic
         if self.use_critic:
             with marked_timer("update_critic", timing_raw, color="pink"):
                 batch = self._update_critic(batch, metrics=metrics)
 
-        # 9. update actor
+        # 8. update actor
         if self.config.trainer.critic_warmup <= self.global_steps:
             with marked_timer("update_actor", timing_raw, color="red"):
                 batch = self._update_actor(batch, metrics=metrics)
@@ -795,6 +832,7 @@ class PPOTrainer(ABC):
         self.tokenizer = model_config.tokenizer
         # Used for multimodal LLM, could be None
         self.processor = model_config.processor
+        self._actor_hf_config = getattr(model_config, "hf_config", None)
 
     def _set_total_training_steps(self, total_training_steps: int) -> None:
         """Set trainer and optimizer scheduling horizons from the resolved step budget."""
@@ -1612,50 +1650,308 @@ class PPOTrainer(ABC):
         positions = torch.arange(width, device=lengths.device).unsqueeze(0)
         return (positions < lengths.unsqueeze(1)).to(torch.int64)
 
-    def _get_required_batch_multiple(self, dp_size: int) -> int:
-        """Return the global batch multiple required by downstream train steps(e.g. critics, actors)."""
-        required_multiple = dp_size
+    def _get_mini_batch_mode(self) -> str:
+        """Return the configured PPO optimizer mini-batch split mode."""
+        return self.config.trainer.v1.get("mini_batch_mode", MINI_BATCH_MODE_FIXED_TRAJECTORY)
 
-        # If enabled with critic training, the batch should align with critic PPO mini-batches.
-        if self.use_critic:
-            critic_global_mini_batch_size = self.config.critic.ppo_mini_batch_size
-            critic_global_mini_batch_size *= self.config.actor_rollout_ref.rollout.n
-            required_multiple = math.lcm(required_multiple, critic_global_mini_batch_size)
+    def _optimizer_windows(self, batch: KVBatchMeta, model_config: DictConfig) -> tuple[list[list[int]], int | None]:
+        """Return real indices per update and the fixed trajectory target, if any."""
+        size = model_config.ppo_mini_batch_size
+        if size < 1:
+            raise ValueError(f"ppo_mini_batch_size must be positive, got {size}")
+        seed = None
+        if model_config.shuffle:
+            seed = [model_config.data_loader_seed, self.global_steps, self.local_trigger_step]
+        if self._get_mini_batch_mode() == MINI_BATCH_MODE_FIXED_TRAJECTORY:
+            size *= self.config.actor_rollout_ref.rollout.n
+            if model_config.shuffle and model_config.ppo_epochs > 1:
+                # This role's worker reshuffles its entire local shard on every epoch.
+                return [list(range(len(batch)))], size
+            return build_mini_batch_windows([[i] for i in range(len(batch))], size, seed), size
 
-        # If there is an actor update, the batch should align with actor PPO mini-batches too.
-        if self.config.trainer.critic_warmup <= self.global_steps:
-            actor_global_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
-            actor_global_mini_batch_size *= self.config.actor_rollout_ref.rollout.n
-            required_multiple = math.lcm(required_multiple, actor_global_mini_batch_size)
+        by_uid = defaultdict(list)
+        for i, key in enumerate(batch.keys):
+            parsed = tq_schema.parse_trajectory_key(key)
+            if parsed is None:
+                raise ValueError(f"Unexpected trajectory key format: {key}")
+            by_uid[parsed[0]].append(i)
+        return build_mini_batch_windows(list(by_uid.values()), size, seed), None
 
-        # Notice lcm(a, b, c) == lcm(lcm(a, b), c), so it is optimal.
-        return required_multiple
-
-    def _balance_batch(self, batch: KVBatchMeta, metrics, logging_prefix="global_seqlen", keep_minibatch=False):
-        """Reorder the data on single controller such that each dp rank gets similar total tokens."""
-        # get actor dp size
-        role, worker_group = "actor", self.actor_rollout_wg
-        if role not in worker_group._dispatch_info:
-            dispatch_infos = worker_group._query_dispatch_info(role)
-            worker_group._dispatch_info[role] = dispatch_infos
+    def _static_micro_batch_size(self, mesh_name: str, model_config: DictConfig | None) -> int | None:
+        """Mirror the executing worker's per-GPU row constraint; dynamic batching has none."""
+        if model_config is not None:
+            dynamic = model_config.use_dynamic_bsz
+            size = model_config.get("ppo_micro_batch_size_per_gpu")
+        elif mesh_name == "train":
+            dynamic = self.config.critic.use_dynamic_bsz
+            size = _critic_infer_micro_batch_size(self.config.critic)
         else:
-            dispatch_infos = worker_group._dispatch_info[role]
+            # A LoRA reference uses the actor inference mesh and its rollout log-prob settings.
+            roles = self.config.actor_rollout_ref
+            cfg = roles.rollout if mesh_name == "actor" else roles.ref
+            dynamic = cfg.log_prob_use_dynamic_bsz
+            size = cfg.get("log_prob_micro_batch_size_per_gpu")
+        if dynamic:
+            return None
+        if not size or size < 1:
+            raise ValueError(f"Static batching on {mesh_name} requires a positive micro-batch size per GPU")
+        return size
+
+    @staticmethod
+    def _get_dispatch_infos(worker_group, mesh_name: str):
+        """Return cached dispatch info entries for a worker mesh, querying once on demand."""
+        if mesh_name not in worker_group._dispatch_info:
+            worker_group._dispatch_info[mesh_name] = worker_group._query_dispatch_info(mesh_name)
+        return worker_group._dispatch_info[mesh_name]
+
+    @classmethod
+    def _get_worker_data_parallel_size(cls, worker_group, mesh_name: str) -> int:
+        """Return the data-parallel size registered for a worker mesh."""
+        dispatch_infos = cls._get_dispatch_infos(worker_group, mesh_name)
+        return max(info.dp_rank for info in dispatch_infos) + 1
+
+    def _warn_pack_once(self, key: str, message: str) -> None:
+        warned = self.__dict__.setdefault("_pack_warned_keys", set())
+        if key not in warned:
+            warned.add(key)
+            logger.warning(message)
+
+    @classmethod
+    def _get_worker_sync_domains(cls, worker_group, mesh_name: str) -> tuple[list[list[int]] | None, str | None]:
+        """Resolve disjoint equal-sized DP-rank lockstep sync domains for a worker mesh."""
+        dispatch_infos = cls._get_dispatch_infos(worker_group, mesh_name)
+        if not dispatch_infos:
+            return None, "empty"
         dp_size = max(info.dp_rank for info in dispatch_infos) + 1
+        if dp_size <= 1:
+            return None, "single_dp"
 
-        # Upsampling the batch with padding sequences
-        batch_multiple = self._get_required_batch_multiple(dp_size)
-        batch = upsample_batch_to_divisible_size(batch, batch_multiple, self.tokenizer.eos_token_id)
-        global_seqlen_lst = torch.tensor([tag["seq_len"] for tag in batch.tags], dtype=torch.int64)
-        workload_lst = calculate_workload(global_seqlen_lst)
+        if all(info.sync_group_id is None for info in dispatch_infos):
+            return [[d] for d in range(dp_size)], None
+        if any(info.sync_group_id is None for info in dispatch_infos):
+            return None, "non_nested"
 
-        # reorder based on index. The data will be automatically equally partitioned by dispatch function
-        global_partition_lst = get_seqlen_balanced_partitions(workload_lst, k_partitions=dp_size, equal_size=True)
-        batch.reorder([j for partition in global_partition_lst for j in partition])
-        global_balance_stats = log_seqlen_unbalance(
-            seqlen_list=global_seqlen_lst.tolist(), partitions=global_partition_lst, prefix=logging_prefix
+        group_to_dps: dict[int, set[int]] = defaultdict(set)
+        for info in dispatch_infos:
+            group_to_dps[info.sync_group_id].add(info.dp_rank)
+        unique_domains = sorted({tuple(sorted(dps)) for dps in group_to_dps.values()})
+        flat_dps = [d for dom in unique_domains for d in dom]
+        if len({len(dom) for dom in unique_domains}) != 1 or sorted(flat_dps) != list(range(dp_size)):
+            return None, "non_nested"
+        return [list(dom) for dom in unique_domains], None
+
+    def _get_role_hf_config(self, mesh_name: str):
+        """Return the controller-loaded HF config for a worker mesh (critic on ``train``, else actor/ref)."""
+        return (
+            getattr(self, "_critic_hf_config", None)
+            if mesh_name == "train"
+            else getattr(self, "_actor_hf_config", None)
         )
-        metrics.update(global_balance_stats)
-        return batch
+
+    @classmethod
+    def _get_packing_spec(cls, worker_group, mesh_name: str, *, forward_only: bool) -> PackingSpec | None:
+        attr = "fwd_packing_spec" if forward_only else "bwd_packing_spec"
+        specs = [getattr(info, attr, None) for info in cls._get_dispatch_infos(worker_group, mesh_name)]
+        if not specs or not isinstance(specs[0], PackingSpec) or not specs[0].can_pack:
+            return None
+        # Compare all physical workers so PP/VPP peers agree on row constraints and caps.
+        return specs[0] if all(s == specs[0] for s in specs[1:]) else None
+
+    def _prepack_windows(
+        self,
+        *,
+        window_indices: list[list[int]],
+        all_seqlens: list[int],
+        spec: PackingSpec,
+        worker_group,
+        mesh_name: str,
+        metrics: dict[str, Any],
+        logging_prefix: str,
+        is_update: bool,
+    ) -> tuple[list[list[int]], dict[str, Any]] | None:
+        """Plan all windows of one RPC atomically, before writing padding or dispatching any rank."""
+        sync_domains, skip_reason = self._get_worker_sync_domains(worker_group, mesh_name)
+        if sync_domains is None:
+            if skip_reason == "non_nested":
+                self._warn_pack_once(
+                    "non_nested_sync_topology",
+                    "Falling back to standard dynamic batching because per-micro-batch sync groups "
+                    "do not form an equal-sized disjoint partition of DP ranks.",
+                )
+            return None
+        dp_size = sum(len(dom) for dom in sync_domains)
+
+        dp_ordered_global_indices: list[list[int]] = [[] for _ in range(dp_size)]
+        dp_local_prepacked_mbs: list[list[list[int]]] = [[] for _ in range(dp_size)]
+        window_plans = []
+        update_global_token_nums = []
+
+        hf_config = self._get_role_hf_config(mesh_name)
+        for global_idxs in window_indices:
+            w_seqlens = [all_seqlens[i] for i in global_idxs]
+            try:
+                plan = plan_microbatch_pack(
+                    w_seqlens,
+                    sync_domains=sync_domains,
+                    max_token_len=spec.max_token_len,
+                    sequence_length_alignment=spec.sequence_length_alignment,
+                    batch_length_alignment=spec.batch_length_alignment,
+                    hf_config=hf_config,
+                    pp_size=spec.pp_size,
+                    num_batches_divided_by=spec.num_batches_divided_by,
+                    min_num_micro_batch=spec.min_num_micro_batch,
+                    balance_row_order=True,
+                )
+                spec.validate_cells(plan.cells, plan.num_rows, w_seqlens, dp_size)
+            except ValueError as exc:
+                self._warn_pack_once(f"microbatch_pack_fallback_{logging_prefix}", f"Skipping {logging_prefix}: {exc}")
+                return None
+
+            window_plans.append(plan)
+            dp_parts = plan.dp_partitions
+            mb_sizes = plan.micro_batch_sizes_per_dp
+            if is_update:
+                update_global_token_nums.append([w_seqlens[i] for part in dp_parts for i in part])
+            for d in range(dp_size):
+                dp_ordered_global_indices[d].extend(global_idxs[local_i] for local_i in dp_parts[d])
+                dp_local_prepacked_mbs[d].append(mb_sizes[d])
+
+        extra_info: dict[str, Any] = {BatchData.DP_CHUNK_SIZES_KEY: [len(part) for part in dp_ordered_global_indices]}
+        if is_update:
+            extra_info[PREPACKED_GLOBAL_TOKEN_NUMS_KEY] = update_global_token_nums
+            dp_rank_extra_info = [{LOCAL_PREPACKED_SIZES_KEY: sizes} for sizes in dp_local_prepacked_mbs]
+        else:
+            dp_rank_extra_info = [{PREPACKED_SIZES_KEY: sizes[0]} for sizes in dp_local_prepacked_mbs]
+        extra_info[BatchData.DP_RANK_EXTRA_INFO_KEY] = dp_rank_extra_info
+
+        agg: dict[str, list[float]] = defaultdict(list)
+        for plan in window_plans:
+            for k, v in log_microbatch_pack_metrics(plan, prefix=logging_prefix).items():
+                agg[k].append(v)
+        for k, vals in agg.items():
+            metrics[k] = sum(vals) if k.endswith("/plan_ms") else sum(vals) / len(vals)
+
+        return dp_ordered_global_indices, extra_info
+
+    @contextmanager
+    def _planned_batch(
+        self,
+        batch: KVBatchMeta,
+        *,
+        worker_group,
+        mesh_name: str,
+        metrics: dict[str, Any],
+        logging_prefix: str,
+        extra_info: dict[str, Any],
+        model_config: DictConfig | None = None,
+    ) -> Iterator[KVBatchMeta]:
+        """Plan one role's inference (whole batch) or update (one window per optimizer step).
+
+        Padding indices are virtual until all windows have been accepted. Only the RPC
+        view is DP-major; the caller retains the real keys for TQ readback and metrics.
+        """
+        if not len(batch) or any(tag.get("is_padding", False) for tag in batch.tags):
+            raise ValueError("Dispatch requires a non-empty batch of real trajectories")
+        is_update = model_config is not None
+        dp_size = self._get_worker_data_parallel_size(worker_group, mesh_name)
+        metadata = {**(batch.extra_info or {}), **extra_info}
+        group_size = metadata.get("force_group_size", 1)
+        if type(group_size) is not int or group_size < 1:
+            raise ValueError(f"Invalid force_group_size={group_size!r}")
+        worker_shuffle = False
+        if model_config is None:
+            windows, fixed_size = [list(range(len(batch)))], None
+        else:
+            windows, fixed_size = self._optimizer_windows(batch, model_config)
+            metadata["epochs"] = model_config.ppo_epochs
+            worker_shuffle = model_config.shuffle and model_config.ppo_epochs > 1
+            if worker_shuffle:
+                metadata.update(
+                    mini_batch_size=fixed_size, seed=model_config.data_loader_seed, dataloader_kwargs={"shuffle": True}
+                )
+        real_sizes = [len(window) for window in windows]
+        lengths = [tag["seq_len"] for tag in batch.tags]
+        if any(type(n) is not int or n < 0 for n in lengths):
+            raise ValueError(f"Invalid trajectory length for {logging_prefix}")
+
+        def pad_windows(multiple: int, minimum: int = 1) -> None:
+            for window in windows:
+                size = max(len(window), minimum)
+                count = size + (-size) % multiple - len(window)
+                window.extend(range(len(lengths), len(lengths) + count))
+                lengths.extend([SYNTHETIC_PADDING_SEQ_LEN] * count)
+
+        static_size = self._static_micro_batch_size(mesh_name, model_config)
+        if fixed_size is not None:
+            # Never add a whole optimizer window just to align with another role.
+            pad_windows(fixed_size)
+
+        packed = None
+        spec = None
+        if static_size is None and not worker_shuffle and group_size == 1:
+            spec = self._get_packing_spec(worker_group, mesh_name, forward_only=not is_update)
+        if spec is not None:
+            if fixed_size is None:
+                # Ragged execution needs non-empty cells, not equal trajectory counts.
+                rows = spec.min_num_micro_batch
+                rows += (-rows) % spec.num_batches_divided_by
+                pad_windows(1, minimum=dp_size * rows)
+            packed = self._prepack_windows(
+                window_indices=windows,
+                all_seqlens=lengths,
+                spec=spec,
+                worker_group=worker_group,
+                mesh_name=mesh_name,
+                metrics=metrics,
+                logging_prefix=logging_prefix,
+                is_update=is_update,
+            )
+        if packed is not None:
+            partitions, pack_info = packed
+            metadata.update(pack_info)
+        else:
+            multiple = dp_size * (static_size or 1) * group_size
+            if fixed_size is not None and fixed_size % multiple:
+                raise ValueError(
+                    f"{mesh_name} fixed_trajectory window size {fixed_size} must be divisible by {multiple} "
+                    "for equal-shard execution"
+                )
+            if group_size > 1 and (worker_shuffle or any(n % group_size for n in real_sizes)):
+                raise ValueError(f"Window boundaries or shuffle would split force_group_size={group_size} groups")
+            if fixed_size is None:
+                pad_windows(multiple)
+            workloads = calculate_workload(
+                torch.tensor(lengths, dtype=torch.int64), hf_config=self._get_role_hf_config(mesh_name)
+            )
+            partitions = get_window_balanced_partitions(workloads, windows, dp_size, group_size)
+
+        order = [i for part in partitions for i in part]
+        pad_count = len(lengths) - len(batch)
+        if worker_shuffle:
+            if pad_count:
+                metadata[tu.PADDING_MASK_KEY] = [i >= len(batch) for i in order]
+            else:
+                metadata["global_batch_size"] = fixed_size
+        elif is_update:
+            metadata["global_mini_batch_sizes"] = [len(w) for w in windows]
+            metadata["global_mini_batch_padding_counts"] = [
+                len(w) - n for w, n in zip(windows, real_sizes, strict=True)
+            ]
+        if mesh_name == "actor" and is_update:
+            metrics.update(log_seqlen_unbalance(lengths, partitions, prefix="global_seqlen"))
+
+        padded = append_padding_samples(batch, pad_count, self.tokenizer.eos_token_id) if pad_count else batch
+        try:
+            yield KVBatchMeta(
+                keys=[padded.keys[i] for i in order],
+                tags=[padded.tags[i] for i in order],
+                partition_id=batch.partition_id,
+                fields=batch.fields,
+                extra_info=metadata,
+            )
+        finally:
+            if pad_count:
+                tq.kv_clear(keys=padded.keys[len(batch) :], partition_id=batch.partition_id)
 
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the old log prob of the batch."""
@@ -1674,15 +1970,21 @@ class PPOTrainer(ABC):
             return batch
 
         # 1. compute log probs
-        batch.extra_info.update(
-            {
-                "calculate_entropy": True,
-                "compute_loss": False,
-                "temperature": self.config.actor_rollout_ref.rollout.temperature,
-            }
-        )
-        output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)
-        assert len(output) == len(batch)
+        extra_info = {
+            "calculate_entropy": True,
+            "compute_loss": False,
+            "temperature": self.config.actor_rollout_ref.rollout.temperature,
+        }
+        with self._planned_batch(
+            batch,
+            worker_group=self.actor_rollout_wg,
+            mesh_name="actor",
+            metrics=metrics,
+            logging_prefix="microbatch_pack/old_log_prob",
+            extra_info=extra_info,
+        ) as dispatch_batch:
+            output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(dispatch_batch)
+            assert len(output) == len(dispatch_batch)
 
         fields = ["entropy", "log_probs", "response_mask"]
         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
@@ -1728,12 +2030,19 @@ class PPOTrainer(ABC):
         }
         if self.ref_in_actor:
             metadata["no_lora_adapter"] = True
-        batch.extra_info.update(metadata)
-        if self.ref_in_actor:
-            output = self.actor_rollout_wg.compute_log_prob(batch)
-        else:
-            output = self.ref_policy_wg.compute_ref_log_prob(batch)
-        assert len(output) == len(batch)
+        ref_wg = self.actor_rollout_wg if self.ref_in_actor else self.ref_policy_wg
+        ref_mesh = "actor" if self.ref_in_actor else "ref"
+        with self._planned_batch(
+            batch,
+            worker_group=ref_wg,
+            mesh_name=ref_mesh,
+            metrics=metrics,
+            logging_prefix="microbatch_pack/ref_log_prob",
+            extra_info=metadata,
+        ) as dispatch_batch:
+            compute = ref_wg.compute_log_prob if self.ref_in_actor else ref_wg.compute_ref_log_prob
+            output = compute(dispatch_batch)
+            assert len(output) == len(dispatch_batch)
 
         # 2. write ref_log_prob and entropy back to TransferQueue
         data = tq.kv_batch_get(
@@ -1747,15 +2056,21 @@ class PPOTrainer(ABC):
     def _compute_values(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the values of the batch."""
         # 1. compute value
-        batch.extra_info.update(
-            {
-                "compute_loss": False,
-                "temperature": self.config.actor_rollout_ref.rollout.temperature,
-            }
-        )
-        output = self.critic_wg.infer_batch(batch)
-        # TODO: DataProtoFuture support KVBatchMeta
-        ray.get(output.futures)
+        extra_info = {
+            "compute_loss": False,
+            "temperature": self.config.actor_rollout_ref.rollout.temperature,
+        }
+        with self._planned_batch(
+            batch,
+            worker_group=self.critic_wg,
+            mesh_name="train",
+            metrics=metrics,
+            logging_prefix="microbatch_pack/values",
+            extra_info=extra_info,
+        ) as dispatch_batch:
+            output = self.critic_wg.infer_batch(dispatch_batch)
+            # Wait for TQ writeback before releasing this dispatch's padding keys.
+            ray.get(output.futures)
 
         # 2. write value back to TransferQueue
         data = tq.kv_batch_get(
@@ -1840,26 +2155,21 @@ class PPOTrainer(ABC):
             output["loss_mask"] = output["response_mask"]
         output = TensorDict(output, batch_size=len(batch))
 
-        batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
-
-        return batch
+        return tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
 
     def _update_critic(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Update the critic network."""
-        ppo_mini_batch_size = self.config.critic.ppo_mini_batch_size
-        ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
-        extra_info = {
-            "global_batch_size": ppo_mini_batch_size,
-            "mini_batch_size": ppo_mini_batch_size,
-            "epochs": self.config.critic.ppo_epochs,
-            "seed": self.config.critic.data_loader_seed,
-            "dataloader_kwargs": {"shuffle": self.config.critic.shuffle},
-            "temperature": self.config.actor_rollout_ref.rollout.temperature,
-        }
-        batch.extra_info.update(extra_info)
-
-        output: DataProtoFuture = self.critic_wg.train_mini_batch(batch)
-        output: TensorDict = output.get()
+        with self._planned_batch(
+            batch,
+            model_config=self.config.critic,
+            worker_group=self.critic_wg,
+            mesh_name="train",
+            metrics=metrics,
+            logging_prefix="microbatch_pack/update_critic",
+            extra_info={"temperature": self.config.actor_rollout_ref.rollout.temperature},
+        ) as dispatch_batch:
+            future: DataProtoFuture = self.critic_wg.train_mini_batch(dispatch_batch)
+            output: TensorDict = future.get()
         output = rename_dict(output["metrics"], "critic/")
         output["perf/mfu/critic"] = output.pop("critic/mfu")
         critic_metrics = reduce_metrics(output)
@@ -1869,8 +2179,6 @@ class PPOTrainer(ABC):
 
     def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Update the actor network."""
-        ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
-        ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
         calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
             self.config.actor_rollout_ref.actor.entropy_coeff != 0.0
         )
@@ -1895,16 +2203,18 @@ class PPOTrainer(ABC):
             "distillation_use_topk": distillation_use_topk,
             "distillation_only": distillation_only,
             "score_centering": score_centering,
-            "global_batch_size": ppo_mini_batch_size,
-            "mini_batch_size": ppo_mini_batch_size,
-            "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
-            "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
-            "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
-        batch.extra_info.update(extra_info)
-
-        output: TensorDict = self.actor_rollout_wg.update_actor(batch)
+        with self._planned_batch(
+            batch,
+            model_config=self.config.actor_rollout_ref.actor,
+            worker_group=self.actor_rollout_wg,
+            mesh_name="actor",
+            metrics=metrics,
+            logging_prefix="microbatch_pack/update_actor",
+            extra_info=extra_info,
+        ) as dispatch_batch:
+            output: TensorDict = self.actor_rollout_wg.update_actor(dispatch_batch)
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)

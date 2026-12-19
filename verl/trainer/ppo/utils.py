@@ -23,6 +23,10 @@ from verl.trainer.ppo.core_algos import AdvantageEstimator
 
 WorkerType = type[Worker]
 
+MINI_BATCH_MODE_FIXED_TRAJECTORY = "fixed_trajectory"
+MINI_BATCH_MODE_FIXED_SAMPLE = "fixed_sample"
+MINI_BATCH_MODES = (MINI_BATCH_MODE_FIXED_TRAJECTORY, MINI_BATCH_MODE_FIXED_SAMPLE)
+
 
 class Role(Enum):
     """
@@ -105,6 +109,27 @@ def need_critic(config: DictConfig) -> bool:
             stacklevel=2,
         )
         return False
+
+
+def validate_minibatching_config(config: DictConfig, use_critic: bool) -> None:
+    """Validate the PPO optimizer mini-batch mode and its shuffle constraints."""
+    v1_config = config.trainer.get("v1") or {}
+    mode = v1_config.get("mini_batch_mode", MINI_BATCH_MODE_FIXED_TRAJECTORY)
+    if mode not in MINI_BATCH_MODES:
+        raise ValueError(f"trainer.v1.mini_batch_mode must be one of {MINI_BATCH_MODES}, got {mode!r}")
+    if mode == MINI_BATCH_MODE_FIXED_TRAJECTORY:
+        return
+
+    models = [("actor", config.actor_rollout_ref.actor)]
+    if use_critic:
+        models.append(("critic", config.critic))
+    for name, model in models:
+        if model.shuffle and model.ppo_epochs > 1:
+            raise ValueError(
+                f"fixed_sample mini-batching does not support {name}.shuffle=true with "
+                f"{name}.ppo_epochs={model.ppo_epochs}. Multi-epoch row shuffling would split UID groups "
+                "and invalidate per-mini-batch DP balancing. Set shuffle=false or ppo_epochs=1."
+            )
 
 
 def create_rl_dataset(data_paths, data_config, tokenizer, processor, is_train=True, max_samples: int = -1):
