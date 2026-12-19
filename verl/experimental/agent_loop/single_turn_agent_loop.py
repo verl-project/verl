@@ -81,6 +81,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
         if metrics.get("num_preempted") is None:
             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
 
+        request_ids = prompt_ids
         merge_result, response_mask, response_logprobs = await self.ct_merge_assistant_token(
             prompt_ids,
             output.token_ids,
@@ -90,6 +91,10 @@ class SingleTurnAgentLoop(AgentLoopBase):
         )
         response_ids = merge_result.token_ids[-len(response_mask) :] if response_mask else []
         prompt_ids = merge_result.token_ids[: len(merge_result.token_ids) - len(response_mask)]
+
+        if output.routed_experts is not None and type(self.processor).__name__ == "Qwen4VLProcessor":
+            if prompt_ids != request_ids or response_ids != output.token_ids:
+                raise ValueError("Qwen4 R3 token positions changed during the single-turn merge")
 
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,

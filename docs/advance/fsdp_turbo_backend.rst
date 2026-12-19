@@ -295,6 +295,18 @@ test uses a fresh directory, saves at step 2 and resumes for step 3.
 
    bash tests/special_npu/run_qwen4_35b_fsdp_turbo.sh
 
+To replay rollout routes, install FSDP-Turbo with the native Qwen4 router
+(`#512 <https://gitcode.com/Ascend/FSDPTurbo/pull/512>`_ and
+`#610 <https://gitcode.com/Ascend/FSDPTurbo/pull/610>`_) and use a vLLM
+build that returns routed experts. Keep packed inputs and CP=SP=1.
+Only the actor replays routes. The reference model keeps native routing.
+The example uses separate default checkpoint directories for the two modes.
+
+.. code-block:: bash
+
+   ENABLE_R3=1 bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh a5
+   ENABLE_R3=1 bash tests/special_npu/run_qwen4_35b_fsdp_turbo.sh
+
 Source of truth
 ---------------
 

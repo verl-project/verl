@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from pprint import pprint
 from typing import Any, Callable, Optional
 
+import numpy as np
 import ray
 import torch
 import vllm.entrypoints.cli.serve
@@ -110,6 +111,20 @@ if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+
+def _validate_qwen4_routes(routes, text_config, prompt_ids, response_len: int) -> None:
+    """Check the expanded VLM input positions before the agent loop pads the final token."""
+    if prompt_ids is None or not isinstance(routes, np.ndarray) or routes.dtype.kind not in "iu":
+        raise ValueError("Qwen4 R3 needs expanded prompt IDs and integer routed_experts from vLLM")
+    expected = (len(prompt_ids) + response_len - 1, text_config.num_hidden_layers, text_config.num_experts_per_tok)
+    if routes.shape != expected or not routes.size:
+        raise ValueError(f"Qwen4 R3 expected {expected} routed_experts, received {routes.shape}")
+    if routes.min() < 0 or routes.max() >= text_config.num_experts:
+        raise ValueError("Qwen4 R3 expert IDs out of range")
+    ordered = np.sort(routes, axis=-1)
+    if np.any(ordered[..., 1:] == ordered[..., :-1]):
+        raise ValueError("Qwen4 R3 received duplicate or unrecorded experts in active token rows")
 
 
 def _build_mooncake_decode_kv_params(
@@ -578,7 +593,16 @@ class vLLMHttpServer:
             # releases either lack the feature or under-size the routed-experts host
             # buffer and crash with an IndexError. Fail fast with an actionable message
             # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
+            # Untagged vLLM source builds can report 0.1.dev despite supporting
+            # KV-group-aware routed experts via the auxiliary output connector.
+            fields = getattr(AsyncEngineArgs, "__dataclass_fields__", {})
+            qwen4_dev_build = (
+                _VLLM_VERSION.is_devrelease
+                and getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+                and "enable_return_routed_experts" in fields
+                and "aux_output_config" in fields
+            )
+            if _VLLM_VERSION < version.parse("0.22.0") and not qwen4_dev_build:
                 raise RuntimeError(
                     "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
                     f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
@@ -812,6 +836,7 @@ class vLLMHttpServer:
             warned_signatures=budget_warnings,
         )
         self._topk_budget_warnings = budget_warnings
+        actor_prompt_ids = prompt_ids
         prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
         multi_modal_data = {}
         if image_data is not None:
@@ -917,6 +942,16 @@ class vLLMHttpServer:
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
+            if (
+                getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+                and final_res.outputs[0].finish_reason != "abort"
+                and len(token_ids) > 0
+            ):
+                _validate_qwen4_routes(
+                    routed_experts, self.model_config.hf_config.text_config, final_res.prompt_token_ids, len(token_ids)
+                )
+                if list(final_res.prompt_token_ids) != list(actor_prompt_ids):
+                    raise ValueError("Qwen4 R3 prompt IDs changed during vLLM multimodal expansion")
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
