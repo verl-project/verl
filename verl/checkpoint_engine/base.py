@@ -25,6 +25,7 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
 from verl.utils.distributed.distributed import initialize_global_process_group_ray
+from verl.utils.distributed.nccl_suspend import SuspendResult, log_aggregate_summary
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
@@ -511,6 +512,8 @@ class CheckpointEngineManager:
             replicas stay in that actor and are looked up before every use, so
             weight updates reach the replicas the pool holds at that moment.
             Mutually exclusive with ``replicas``.
+        suspend_nccl_comms: If True, release idle training NCCL comms at phase
+            boundaries (requires HYBRID/COLOCATED rollout).
     """
 
     def __init__(
@@ -519,6 +522,7 @@ class CheckpointEngineManager:
         actor_wg: RayWorkerGroup,
         replicas: list[RolloutReplica] | None = None,
         rollout: RolloutPoolHandle | None = None,
+        suspend_nccl_comms: bool = False,
     ) -> None:
         if (replicas is None) == (rollout is None):
             raise ValueError("Pass either replicas or rollout.")
@@ -529,6 +533,7 @@ class CheckpointEngineManager:
         self.actor_wg = actor_wg
         self.replicas = replicas
         self._rollout = rollout
+        self.suspend_nccl_comms_enabled: bool = suspend_nccl_comms
         # set while a sync is writing rollout weights; a failed sync leaves it set, so generation stays
         # blocked until a later sync completes. It lives in this manager, so a replica resumed through
         # another handle (fully_async rollouter rebalance) bypasses it; move it onto the server actors
@@ -566,6 +571,50 @@ class CheckpointEngineManager:
             thread.join()
         if not loop.is_closed():
             loop.close()
+
+    def _validate_suspend_mode_compat(self) -> None:
+        """Raise if suspend_nccl_comms is requested but rollout is STANDALONE.
+
+        The feature only frees memory when trainer and rollout share GPUs
+        (HYBRID / COLOCATED). Called just-in-time from suspend/resume so
+        replicas added after __init__ (elastic scale-up) are also validated.
+        """
+        from verl.workers.rollout.replica import RolloutMode
+
+        if self._rollout_pool is not None:
+            if self._rollout_pool.name == RolloutMode.STANDALONE.value:
+                raise ValueError(
+                    "suspend_nccl_comms=True is not supported with STANDALONE rollout: "
+                    "nothing on trainer GPUs consumes the freed memory. "
+                    "Use HYBRID/COLOCATED rollout or set the flag to False."
+                )
+            return
+
+        if not self.replicas:
+            return
+
+        if self.replicas[0].rollout_mode is RolloutMode.STANDALONE:
+            raise ValueError(
+                "suspend_nccl_comms=True is not supported with STANDALONE rollout: "
+                "nothing on trainer GPUs consumes the freed memory. "
+                "Use HYBRID/COLOCATED rollout or set the flag to False."
+            )
+
+    def _suspend_training_nccl_comms(self) -> None:
+        """Fan out a suspend RPC to every training worker, aggregate to one INFO line."""
+        if not self.suspend_nccl_comms_enabled:
+            return
+        self._validate_suspend_mode_compat()
+        results = self.actor_wg.suspend_training_nccl_comms()
+        log_aggregate_summary("suspend", results, size_attr="freed_mb", size_verb="freed")
+
+    def _resume_training_nccl_comms(self) -> None:
+        """Reverse of ``_suspend_training_nccl_comms``."""
+        if not self.suspend_nccl_comms_enabled:
+            return
+        self._validate_suspend_mode_compat()
+        results = self.actor_wg.resume_training_nccl_comms()
+        log_aggregate_summary("resume", results, size_attr="reclaimed_mb", size_verb="reclaimed")
 
     def build_process_group(self, rollout: RayWorkerGroup):
         """Build process group for actor worker group and rollout replicas."""
@@ -648,11 +697,15 @@ class CheckpointEngineManager:
 
     @auto_await
     async def sleep_replicas(self):
-        """Sleep all rollout replicas: free weight and kv_cache device memory."""
+        """Sleep all rollout replicas: free weight and kv_cache device memory.
+
+        Also resumes training-side NCCL comms if ``suspend_nccl_comms`` is on.
+        """
         if self._rollout_pool is not None:
             await self._rollout_pool.sleep()
-            return
-        await asyncio.gather(*[r.sleep() for r in self.replicas])
+        else:
+            await asyncio.gather(*[r.sleep() for r in self.replicas])
+        self._resume_training_nccl_comms()
 
     @auto_await
     async def wake_up_replicas(self):
@@ -743,7 +796,20 @@ class CheckpointEngineManager:
         # No global_steps check here: the only caller without one wakes replicas back up on unchanged
         # weights, so the current salt still matches what the external KV store holds.
         if self.backend == "naive":
-            await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
+            if self.suspend_nccl_comms_enabled:
+                self._validate_suspend_mode_compat()
+            raw_results = await asyncio.gather(
+                *self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
+            )
+            if self.suspend_nccl_comms_enabled:
+                # ActorRolloutRefWorker suspends training NCCL comms inline right after
+                # CPU offload and before rollout.resume(tags=["kv_cache"]) to minimize
+                # peak memory; fall back to an explicit RPC if a custom worker did not.
+                suspend_results = [r for r in raw_results if isinstance(r, SuspendResult)]
+                if suspend_results:
+                    log_aggregate_summary("suspend", suspend_results, size_attr="freed_mb", size_verb="freed")
+                else:
+                    self._suspend_training_nccl_comms()
             return {}
 
         if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
@@ -800,6 +866,9 @@ class CheckpointEngineManager:
         await asyncio.gather(*[h.clear_kv_cache.remote() for h in server_handles])
         if global_steps is not None:
             await asyncio.gather(*[h.set_global_steps.remote(global_steps) for h in server_handles])
+
+        # Release idle training NCCL comms before rollout wakes KV cache so it gets the freed memory.
+        self._suspend_training_nccl_comms()
 
         if is_colocated:
             if wake_servers:
@@ -876,6 +945,9 @@ class CheckpointEngineManager:
             *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),
             *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
         )
+
+        # Release before rollout wakes so kv_cache restore has the memory.
+        self._suspend_training_nccl_comms()
 
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()
