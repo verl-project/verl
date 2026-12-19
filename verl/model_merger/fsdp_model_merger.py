@@ -111,28 +111,23 @@ class FSDPModelMerger(BaseModelMerger):
             weights_only=False,
         )
 
-    def _extract_device_mesh_info(self, state_dict: dict, world_size: int) -> tuple[np.ndarray, tuple[str, ...]]:
-        """
-        Retrieves sharding information (device_mesh, mesh_dim_names) from a DTensor in the state_dict.
-        If no DTensor is found, infers a simple FSDP mesh based on world_size.
-        """
-        pivot_key = sorted(list(state_dict.keys()))[0]
-        weight = state_dict[pivot_key]
+    def _extract_device_mesh_info(
+        self, state_dict: dict, world_size: int
+    ) -> tuple[torch.Tensor | np.ndarray, tuple[str, ...]]:
+        """Use the first DTensor's mesh, or load one copy of a fully replicated checkpoint."""
+        if not state_dict:
+            raise ValueError("Cannot infer the device mesh from an empty state dict")
 
-        if isinstance(weight, DTensor):
-            # get sharding info
-            device_mesh = weight.device_mesh
-            mesh = device_mesh.mesh
-            mesh_dim_names = device_mesh.mesh_dim_names
-        else:
-            # for non-DTensor
-            mesh = np.array([world_size], dtype=np.int64)
-            mesh_dim_names = ("fsdp",)
+        # Replicated buffers can precede sharded parameters in the same checkpoint.
+        for weight in state_dict.values():
+            if isinstance(weight, DTensor):
+                device_mesh = weight.device_mesh
+                return device_mesh.mesh, device_mesh.mesh_dim_names
 
-        return mesh, mesh_dim_names
+        return np.array([world_size], dtype=np.int64), ("fsdp",)
 
     def _calculate_shard_configuration(
-        self, mesh: np.ndarray, mesh_dim_names: tuple[str, ...]
+        self, mesh: torch.Tensor | np.ndarray, mesh_dim_names: tuple[str, ...]
     ) -> tuple[int, tuple[int, ...]]:
         """Calculates the total number of shards and the shape of the device mesh."""
         # VeOmni's FSDP2 engine names its single shard dimension "dp_shard"
