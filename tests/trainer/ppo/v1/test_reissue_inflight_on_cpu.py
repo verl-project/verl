@@ -33,6 +33,7 @@ round-trip that backs checkpoint consistency (matching ``save_checkpoint``/
 
 import uuid
 
+import numpy as np
 import pytest
 import torch
 import transfer_queue as tq
@@ -82,7 +83,7 @@ def _make_dataloader_stub(global_steps: int = 8):
     return stub
 
 
-def _submit_prompt(partition_id: str, uid: str, status: str, global_steps: int) -> None:
+def _submit_prompt(partition_id: str, uid: str, status: str, global_steps: int, rollout_n: int | None = None) -> None:
     """Mirror async prompt submission: store the per-row prompt data as fields
     plus the status tag under the ``{uid}`` key (a single-row batch).
 
@@ -97,6 +98,8 @@ def _submit_prompt(partition_id: str, uid: str, status: str, global_steps: int) 
         }
     )
     tag = {"is_prompt": True, "status": status, "global_steps": global_steps}
+    if rollout_n is not None:
+        tag["rollout_n"] = rollout_n
     tq.kv_batch_put(keys=[uid], partition_id=partition_id, tags=[tag], fields=batch)
 
 
@@ -143,19 +146,61 @@ def test_async_submission_persists_reissuable_prompt_fields(monkeypatch):
     assert stub.agent_loop_manager.batches == [batch]
 
 
-def test_async_submission_rejects_dynamic_rollout_n():
+@pytest.mark.parametrize(
+    "rollout_n_values",
+    [torch.tensor([1, 4]), torch.tensor([[1], [4]]), np.array([[1], [4]])],
+)
+def test_async_submission_persists_per_prompt_rollout_n_tag(monkeypatch, rollout_n_values):
     stub = _make_dataloader_stub(global_steps=4)
     batch = tu.get_tensordict(
         {
             "uid": [_uid(), _uid()],
             "raw_prompt": ["prompt-a", "prompt-b"],
             "index": torch.tensor([0, 1]),
-            "__rollout_n__": torch.tensor([1, 2]),
+            "__rollout_n__": rollout_n_values,
+        }
+    )
+    puts = []
+    monkeypatch.setattr(streaming_module.tq, "kv_batch_put", lambda **kwargs: puts.append(kwargs))
+
+    assert stub._submit_batch_to_rollout(batch, "train") == 2
+    assert len(puts) == 1
+    assert puts[0]["tags"] == [
+        {"is_prompt": True, "status": "pending", "global_steps": 4, "rollout_n": 1},
+        {"is_prompt": True, "status": "pending", "global_steps": 4, "rollout_n": 4},
+    ]
+    assert set(puts[0]["fields"].keys()) == {"uid", "raw_prompt", "index"}
+    dispatched_ns = list(stub.agent_loop_manager.batches[0]["__rollout_n__"])
+    assert dispatched_ns == [1, 4] and all(type(n) is int for n in dispatched_ns)
+
+
+@pytest.mark.parametrize(
+    "bad_values",
+    [
+        torch.tensor([0, 2]),
+        torch.tensor([-1, 2]),
+        torch.tensor([True, False]),
+        torch.tensor([1.5, 2.0]),
+        torch.tensor([[1, 2], [3, 4]]),
+        np.array([[1, 2], [3, 4]]),
+        ["bad", 2],
+        [None, 2],
+    ],
+)
+def test_async_submission_rejects_invalid_rollout_n(bad_values):
+    stub = _make_dataloader_stub(global_steps=4)
+    batch = tu.get_tensordict(
+        {
+            "uid": [_uid(), _uid()],
+            "raw_prompt": ["prompt-a", "prompt-b"],
+            "index": torch.tensor([0, 1]),
+            "__rollout_n__": bad_values,
         }
     )
 
-    with pytest.raises(ValueError, match="fixed train rollout_n"):
+    with pytest.raises(ValueError, match="rollout_n must be"):
         stub._submit_batch_to_rollout(batch, "train")
+    assert stub.agent_loop_manager.batches == []
 
 
 def test_next_train_batch_coalesces_gen_batches():
@@ -470,3 +515,82 @@ def test_session_renumbering_preserves_grpo_advantages():
         ).batch["advantages"]
 
     torch.testing.assert_close(advantages(original_keys), advantages(renamed_keys))
+
+
+def test_checkpoint_save_load_packs_heterogeneous_rollout_n_and_legacy_groups(tq_init, partition_id, tmp_path):
+    """End-to-end TQ checkpoint recovery with mixed per-prompt rollout_n tags and a legacy group."""
+
+    def _put_session(uid: str, sid: int, *, status: str, global_steps: int, segments: int = 1, marker: int = 7):
+        for seg in range(segments):
+            tq.kv_put(
+                key=f"{uid}_{sid}_{seg}",
+                partition_id=partition_id,
+                fields={"input_ids": torch.tensor([sid, seg, marker]), "session_id": sid},
+                tag={"global_steps": global_steps, "seq_len": 3},
+            )
+        tq.kv_put(
+            key=f"{uid}_{sid}",
+            partition_id=partition_id,
+            tag={"is_session": True, "status": status, "session_id": sid},
+        )
+
+    uid_six, uid_two_done, uid_one_empty, uid_legacy = _uid(), _uid(), _uid(), _uid()
+    _submit_prompt(partition_id, uid_six, "running", global_steps=4, rollout_n=6)
+    _submit_prompt(partition_id, uid_two_done, "running", global_steps=4, rollout_n=2)
+    _submit_prompt(partition_id, uid_one_empty, "pending", global_steps=2, rollout_n=1)
+    _submit_prompt(partition_id, uid_legacy, "running", global_steps=3, rollout_n=None)
+
+    for sid in range(4):
+        _put_session(uid_six, sid, status="finished" if sid in (0, 3) else "running", global_steps=4, segments=2)
+    for sid in range(2):
+        _put_session(uid_two_done, sid, status="finished", global_steps=4, marker=9)
+    _put_session(uid_legacy, 1, status="finished", global_steps=3, marker=5)
+
+    ckpt_dir = str(tmp_path / "heterogeneous_tq")
+    tq.save_checkpoint(ckpt_dir, metadata={"global_steps": 4})
+    _clear_partition(partition_id)
+    tq.load_checkpoint(ckpt_dir)
+
+    stub = _make_dataloader_stub(global_steps=6)
+    stub.default_rollout_n = 4
+    try:
+        # Repeat recovery before any reissued sessions complete: must stay idempotent.
+        for _ in range(2):
+            stub.agent_loop_manager.batches.clear()
+            assert stub._reissue_inflight_prompts(partition_id) == 3
+            batch = stub.agent_loop_manager.batches[0]
+            assert dict(zip(list(batch["uid"]), list(batch["__rollout_n__"]), strict=True)) == {
+                uid_six: 4,
+                uid_one_empty: 1,
+                uid_legacy: 3,
+            }
+
+            remaining = tq.kv_list(partition_id=partition_id)[partition_id]
+            assert remaining[uid_six] == {"is_prompt": True, "status": "pending", "global_steps": 4, "rollout_n": 6}
+            assert remaining[uid_two_done] == {
+                "is_prompt": True,
+                "status": "finished",
+                "global_steps": 4,
+                "rollout_n": 2,
+            }
+            assert remaining[uid_one_empty] == {
+                "is_prompt": True,
+                "status": "pending",
+                "global_steps": 6,
+                "rollout_n": 1,
+            }
+            assert remaining[uid_legacy] == {"is_prompt": True, "status": "pending", "global_steps": 3}
+
+            # uid_six: completed {0, 3} packed into tail {4, 5}, freeing prefix {0..3}.
+            for new_sid, old_sid in [(4, 0), (5, 3)]:
+                assert remaining[f"{uid_six}_{new_sid}"]["status"] == "finished"
+                assert remaining[f"{uid_six}_{new_sid}"]["session_id"] == new_sid
+                for seg in range(2):
+                    payload = tq.kv_batch_get(keys=[f"{uid_six}_{new_sid}_{seg}"], partition_id=partition_id)
+                    assert payload["input_ids"][0].tolist() == [old_sid, seg, 7]
+                    assert int(payload["session_id"][0]) == new_sid
+            assert not any(f"{uid_six}_{sid}" in remaining for sid in range(4))
+            assert remaining[f"{uid_legacy}_3"]["status"] == "finished"
+            assert f"{uid_legacy}_1" not in remaining
+    finally:
+        _clear_partition(partition_id)

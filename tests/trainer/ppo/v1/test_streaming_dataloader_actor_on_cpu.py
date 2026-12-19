@@ -93,28 +93,53 @@ def test_custom_sampler_rejects_classes_for_other_modes(monkeypatch, trainer_mod
         streaming_module.resolve_streaming_dataloader_cls(config)
 
 
+def _prompt_chunk(uid: str, rollout_n=None, *, index: int = 0):
+    from tensordict import TensorDict
+    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+    data = {
+        "uid": NonTensorStack(uid),
+        "raw_prompt": NonTensorStack(f"prompt-{uid}"),
+        "index": torch.tensor([index]),
+    }
+    td = TensorDict(data, batch_size=[1])
+    if rollout_n is not None:
+        if isinstance(rollout_n, NonTensorData | NonTensorStack | torch.Tensor):
+            td["__rollout_n__"] = rollout_n
+        else:
+            td["__rollout_n__"] = NonTensorStack(rollout_n)
+    return td
+
+
 def test_session_watermark_refills_complete_prompt_groups():
     actor = _async_stub()
+    actor.global_steps = 1
     actor.watermark_sessions = 5
     actor.default_rollout_n = 2
     actor.gen_batch_size = 1
     actor.max_outstanding_groups = None
     _stub_methods(actor, unfinished_session_count=lambda *_args: 1)
-    requested = []
-    actor._refill_exact = lambda count: requested.append(count) or count
+    chunks = iter([_prompt_chunk(f"p{i}", index=i) for i in range(4)])
+    actor._fetch_one_gen_batch = lambda: next(chunks)
+    submitted = []
+    actor._submit_batch_to_rollout = lambda batch, partition_id: submitted.append((partition_id, batch)) or len(batch)
 
     assert actor._refill_to_watermark() == 2
 
-    assert requested == [2]
+    assert len(submitted) == 1
+    assert submitted[0][0] == "train"
+    assert list(submitted[0][1]["uid"]) == ["p0", "p1"]
 
 
 @pytest.mark.parametrize(("max_outstanding_groups", "expected"), [(5, 1), (4, 0), (None, 3)])
 def test_outstanding_cap_limits_watermark_refill(max_outstanding_groups, expected):
     actor = _async_stub()
+    actor.global_steps = 1
     actor.watermark_sessions = 8
     actor.default_rollout_n = 2
     actor.max_outstanding_groups = max_outstanding_groups
     replay = _replay_state(running={"r0"}, finished={"f0", "f1", "f2"})
+    chunks = iter([_prompt_chunk(f"p{i}", index=i) for i in range(6)])
     _stub_methods(
         actor,
         pending_keys=replay.pending_keys,
@@ -122,13 +147,14 @@ def test_outstanding_cap_limits_watermark_refill(max_outstanding_groups, expecte
         finished_keys=replay.finished_keys,
         failure_keys=replay.failure_keys,
         unfinished_session_count=lambda *_args: 2,
+        _fetch_one_gen_batch=lambda: next(chunks),
     )
-    requested = []
-    actor._refill_exact = lambda count: requested.append(count) or count
+    submitted = []
+    actor._submit_batch_to_rollout = lambda batch, partition_id: submitted.append(len(batch)) or len(batch)
 
     assert actor.outstanding_group_count("train") == 4
     assert actor._refill_to_watermark() == expected
-    assert requested == ([expected] if expected else [])
+    assert submitted == ([expected] if expected else [])
 
 
 @pytest.mark.parametrize(
@@ -937,20 +963,145 @@ def test_load_checkpoint_clears_cached_replay_state(monkeypatch):
     assert actor._pending_metrics == {}
 
 
-def test_reissue_rejects_completed_sessions_exceeding_rollout_n(monkeypatch):
+@pytest.mark.parametrize(
+    ("prompt_rollout_n", "default_rollout_n", "match"),
+    [
+        (None, 2, "exceeding actor_rollout_ref.rollout.n=2"),
+        (2, 8, "exceeding prompt rollout_n=2"),
+    ],
+)
+def test_reissue_rejects_completed_sessions_exceeding_rollout_n(
+    monkeypatch, prompt_rollout_n, default_rollout_n, match
+):
     from verl.trainer.ppo.v1 import tq_schema
 
     actor = _async_stub()
-    actor.default_rollout_n = 2
+    actor.default_rollout_n = default_rollout_n
     actor.global_steps = 4
     actor.agent_loop_manager = SimpleNamespace(generate_sequences=lambda _b: None)
     items = {
-        "p0": tq_schema.prompt_tag("running", 1),
+        "p0": tq_schema.prompt_tag("running", 1, rollout_n=prompt_rollout_n),
         "p0_0": tq_schema.session_tag("finished", 0),
         "p0_1": tq_schema.session_tag("finished", 1),
         "p0_2": tq_schema.session_tag("finished", 2),
     }
     monkeypatch.setattr(streaming_module.tq, "kv_list", lambda *_a, **_k: {"train": items})
 
-    with pytest.raises(ValueError, match="exceeding actor_rollout_ref.rollout.n=2"):
+    with pytest.raises(ValueError, match=match):
         actor._reissue_inflight_prompts()
+
+
+def test_variable_rollout_n_soft_watermark_admission_and_oversized_prompt():
+    actor = _async_stub()
+    actor.global_steps = 1
+    actor.watermark_sessions = 6
+    actor.default_rollout_n = 2
+    actor.max_outstanding_groups = None
+    prompts = [
+        _prompt_chunk("p0", rollout_n=4, index=0),
+        _prompt_chunk("p1", rollout_n=2, index=1),
+        _prompt_chunk("p2", rollout_n=8, index=2),  # oversized (> watermark_sessions=6)
+        _prompt_chunk("p3", rollout_n=1, index=3),
+        _prompt_chunk("p4", rollout_n=3, index=4),
+    ]
+    fetched, unfinished, submitted = [], 0, []
+    chunks = iter(prompts)
+    actor._fetch_one_gen_batch = lambda: (fetched.append(1), next(chunks))[1]
+    actor.unfinished_session_count = lambda *_args: unfinished
+    actor._submit_batch_to_rollout = lambda batch, _pid: submitted.append(batch) or len(batch)
+
+    # Pass 1 (6 free slots): admits p0 (4) + p1 (2) == 6 without over-fetching p2.
+    assert actor._refill_to_watermark() == 2
+    assert list(submitted[-1]["uid"]) == ["p0", "p1"]
+    assert list(submitted[-1]["__rollout_n__"]) == [4, 2]
+    assert len(fetched) == 2
+
+    # Pass 2 (4 free slots): immediately admits oversized p2 (8 > 6) with no staging or deadlock.
+    unfinished = 2
+    assert actor._refill_to_watermark() == 1
+    assert list(submitted[-1]["uid"]) == ["p2"]
+    assert list(submitted[-1]["__rollout_n__"]) == [8]
+    assert len(fetched) == 3
+
+    # Pass 3 (in-flight above watermark -> 0 free slots): admits nothing without advancing the loader.
+    unfinished = 10
+    assert actor._refill_to_watermark() == 0
+    assert len(fetched) == 3
+
+    # Pass 4 & 5 (1 free slot each): admits p3 (1), then p4 (3, crossing watermark by 2 and stopping).
+    unfinished = 5
+    assert actor._refill_to_watermark() == 1
+    assert list(submitted[-1]["uid"]) == ["p3"]
+    assert actor._refill_to_watermark() == 1
+    assert list(submitted[-1]["uid"]) == ["p4"]
+    assert list(submitted[-1]["__rollout_n__"]) == [3]
+    assert len(fetched) == 5
+
+
+def test_variable_rollout_n_coalescing_and_outstanding_cap():
+    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+    actor = _async_stub()
+    actor.global_steps = 4
+    actor.watermark_sessions = 10
+    actor.default_rollout_n = 4
+    actor.max_outstanding_groups = None
+    chunks = iter(
+        [
+            _prompt_chunk("p0", rollout_n=torch.tensor([2]), index=0),
+            _prompt_chunk("p1", rollout_n=None, index=1),  # omitted -> default_rollout_n=4
+            _prompt_chunk("p2", rollout_n=NonTensorData(1), index=2),
+            _prompt_chunk("p3", rollout_n=NonTensorStack(3), index=3),
+        ]
+    )
+    submitted = []
+    actor._fetch_one_gen_batch = lambda: next(chunks)
+    actor.unfinished_session_count = lambda *_args: 0
+    actor._submit_batch_to_rollout = lambda batch, _pid: submitted.append(batch) or len(batch)
+
+    assert actor._refill_to_watermark() == 4
+    assert len(submitted) == 1
+    assert list(submitted[0]["uid"]) == ["p0", "p1", "p2", "p3"]
+    assert list(submitted[0]["__rollout_n__"]) == [2, 4, 1, 3]
+    assert int(submitted[0]["global_steps"]) == 4
+
+    # max_outstanding_groups still blocks admission even when idle with an oversized prompt next.
+    replay = _replay_state(finished={"f0", "f1"})
+    actor.watermark_sessions = 4
+    actor.max_outstanding_groups = 2
+    oversized = iter([_prompt_chunk("big", rollout_n=8, index=4)])
+    _stub_methods(
+        actor,
+        pending_keys=replay.pending_keys,
+        running_keys=replay.running_keys,
+        finished_keys=replay.finished_keys,
+        failure_keys=replay.failure_keys,
+        _fetch_one_gen_batch=lambda: next(oversized),
+    )
+    assert actor._refill_to_watermark() == 0
+    replay.finished_keys["train"].remove("f0")
+    assert actor._refill_to_watermark() == 1
+    assert list(submitted[-1]["uid"]) == ["big"]
+    assert list(submitted[-1]["__rollout_n__"]) == [8]
+
+
+def test_unfinished_session_count_uses_per_prompt_rollout_n_and_legacy_fallback():
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor.default_rollout_n = 4
+    actor.pending_keys["train"] = {"p8"}
+    actor.running_keys["train"] = {"p2", "plegacy"}
+    actor.finished_keys["train"] = {"pdone"}
+    actor.prompt_rollout_n["train"] = {"p8": 8, "p2": 2, "pdone": 6}
+    actor.finished_session_keys["train"] = {"p2_0", "plegacy_0", "plegacy_1", "pdone_0"}
+    actor.failure_session_keys["train"] = {"plegacy_2"}
+
+    # p8: 8 - 0 = 8; p2: 2 - 1 = 1; plegacy (default 4): 4 - 3 = 1; pdone (finished): 0 -> total 10.
+    assert actor.unfinished_session_count("train") == 10
+    assert actor.unfinished_session_count("train", 4) == 10
+
+    actor.finished_session_keys["train"].update({"p2_1", "p2_2"})
+    with pytest.raises(RuntimeError, match="rollout_n=2, completed=3"):
+        actor.unfinished_session_count("train", 4)
