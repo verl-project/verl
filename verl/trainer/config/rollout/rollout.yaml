@@ -565,6 +565,9 @@ remote:
   # HTTP(S) base URLs of standalone remote rollout replicas.
   endpoints: []
 
+  # Optional intra-rollout-cluster LAN HTTP(S) base URLs for replica-to-replica delta patch fan-out.
+  peer_endpoints: null
+
   # Optional Bearer token sent to remote rollout replicas.
   api_key: null
 

@@ -77,9 +77,15 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 504})
+_MAX_HTTP_UPLOAD_CHUNKS = 4096
+_MAX_UPLOAD_CHUNK_MBYTES = 256
 _MIN_TRAINER_SHM_FREE_BYTES = 8 << 30
 _STAGE_HEADROOM_BYTES = 512 << 20
 _T = TypeVar("_T")
+
+
+class _StripedUploadUnsupportedError(Exception):
+    """Raised when a remote rollout endpoint does not expose chunked upload routes (HTTP 404/405)."""
 
 
 def _dist_rank_world() -> tuple[int, int]:
@@ -189,6 +195,10 @@ class CrossClusterDeltaCheckpointEngine(CheckpointEngine):
         zstd_threads: int = -1,
         hash_threads: int = 8,
         gpu_accelerated_diff: bool = True,
+        upload_num_streams: int = 8,
+        upload_chunk_mbytes: int = 8,
+        peer_fanout: bool = True,
+        fanout_degree: int = 4,
         compressed_xor_dense_ratio: float = 0.04,
     ) -> None:
         if mode not in ("xor", "replace"):
@@ -199,6 +209,12 @@ class CrossClusterDeltaCheckpointEngine(CheckpointEngine):
             raise ValueError(f"block_bytes must be > 0, got {block_bytes}")
         if max_retained_versions < 1 or max_retained_mbytes < 1 or hash_threads < 1:
             raise ValueError("max_retained_versions, max_retained_mbytes, and hash_threads must be >= 1")
+        if upload_num_streams < 1 or fanout_degree < 1:
+            raise ValueError("upload_num_streams and fanout_degree must be >= 1")
+        if not (1 <= int(upload_chunk_mbytes) <= _MAX_UPLOAD_CHUNK_MBYTES):
+            raise ValueError(
+                f"upload_chunk_mbytes must be in [1, {_MAX_UPLOAD_CHUNK_MBYTES}], got {upload_chunk_mbytes}"
+            )
         if not (0.0 < float(compressed_xor_dense_ratio) <= 1.0):
             raise ValueError(f"compressed_xor_dense_ratio must be in (0.0, 1.0], got {compressed_xor_dense_ratio}")
 
@@ -226,6 +242,11 @@ class CrossClusterDeltaCheckpointEngine(CheckpointEngine):
         self.zstd_threads = int(zstd_threads)
         self.hash_threads = int(hash_threads)
         self.gpu_accelerated_diff = bool(gpu_accelerated_diff)
+        self.upload_num_streams = int(upload_num_streams)
+        self.upload_chunk_mbytes = int(upload_chunk_mbytes)
+        self.upload_chunk_bytes = int(upload_chunk_mbytes) * (1 << 20)
+        self.peer_fanout = bool(peer_fanout)
+        self.fanout_degree = int(fanout_degree)
         self.compressed_xor_dense_ratio = float(compressed_xor_dense_ratio)
 
         self._run_id: str = uuid.uuid4().hex
@@ -476,17 +497,110 @@ class CrossClusterDeltaCheckpointEngine(CheckpointEngine):
             f"Remote rollout {method} {url} unreachable after {max_retries} attempt(s): {last_err}"
         ) from last_err
 
+    async def _upload_file_striped_http(
+        self,
+        *,
+        base_url: str,
+        api_key: str | None,
+        timeout_s: float,
+        max_retries: int,
+        backoff_s: float,
+        version: int,
+        file_path: Path,
+        file_size: int,
+        sha256_hex: str,
+    ) -> None:
+        """Parallel multi-stream byte-range striped upload for high-BDP cross-cluster WAN links."""
+        min_chunk = (file_size + _MAX_HTTP_UPLOAD_CHUNKS - 1) // _MAX_HTTP_UPLOAD_CHUNKS
+        eff_chunk_bytes = max(self.upload_chunk_bytes, min_chunk)
+        if eff_chunk_bytes > (_MAX_UPLOAD_CHUNK_MBYTES << 20):
+            raise _StripedUploadUnsupportedError("Payload too large for bounded chunk size; use streaming PUT.")
+        num_chunks = (file_size + eff_chunk_bytes - 1) // eff_chunk_bytes
+        if num_chunks <= 1:
+            raise _StripedUploadUnsupportedError("Single chunk payload uses direct PUT.")
+
+        upload_id = uuid.uuid4().hex[:16]
+        sem = asyncio.Semaphore(min(self.upload_num_streams, num_chunks))
+
+        def _read_slice_and_hash(off: int, length: int) -> tuple[bytes, str]:
+            with open(file_path, "rb") as rf:
+                rf.seek(off)
+                buf = rf.read(length)
+            return buf, hashlib.sha256(buf).hexdigest()
+
+        def _check_chunk_supported(status: int, _text: str) -> None:
+            if status in (404, 405):
+                raise _StripedUploadUnsupportedError(f"Chunk upload endpoint returned HTTP {status}")
+
+        async def _put_one_chunk(chunk_idx: int) -> None:
+            off = chunk_idx * eff_chunk_bytes
+            length = min(eff_chunk_bytes, file_size - off)
+            async with sem:
+                chunk_data, chunk_sha = await asyncio.to_thread(_read_slice_and_hash, off, length)
+                await self._http_request_with_retry(
+                    "PUT",
+                    f"{base_url}/v1/verl/delta/patches/{int(version)}/chunks/{int(chunk_idx)}?upload_id={upload_id}",
+                    api_key=api_key,
+                    timeout_s=timeout_s,
+                    max_retries=max_retries,
+                    backoff_s=backoff_s,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(len(chunk_data)),
+                        "X-Chunk-SHA256": chunk_sha,
+                    },
+                    data_factory=lambda: chunk_data,
+                    on_status=_check_chunk_supported,
+                )
+
+        await _gather_with_cancel([_put_one_chunk(i) for i in range(num_chunks)])
+        await self._http_request_with_retry(
+            "POST",
+            f"{base_url}/v1/verl/delta/patches/{int(version)}/commit_chunks",
+            api_key=api_key,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+            backoff_s=backoff_s,
+            json_body={
+                "upload_id": upload_id,
+                "num_chunks": num_chunks,
+                "total_bytes": file_size,
+                "expected_sha256": sha256_hex,
+            },
+        )
+
     async def _upload_file_direct_or_rpc(self, handle: Any, version: int, file_path: Path, sha256_hex: str) -> None:
         if hasattr(handle, "get_upload_target"):
             target = await _await_remote(handle, "get_upload_target")
+            base_url = target["base_url"]
+            api_key = target.get("api_key")
+            timeout_s = float(target.get("control_timeout_s", 300.0))
+            max_retries = max(int(target.get("max_retries", 3)), 1)
+            backoff_s = float(target.get("retry_backoff_s", 0.5))
             file_size = file_path.stat().st_size
+            if self.upload_num_streams > 1 and file_size > self.upload_chunk_bytes:
+                try:
+                    await self._upload_file_striped_http(
+                        base_url=base_url,
+                        api_key=api_key,
+                        timeout_s=timeout_s,
+                        max_retries=max_retries,
+                        backoff_s=backoff_s,
+                        version=version,
+                        file_path=file_path,
+                        file_size=file_size,
+                        sha256_hex=sha256_hex,
+                    )
+                    return
+                except _StripedUploadUnsupportedError:
+                    pass
             await self._http_request_with_retry(
                 "PUT",
-                f"{target['base_url']}/v1/verl/delta/patches/{int(version)}",
-                api_key=target.get("api_key"),
-                timeout_s=float(target.get("control_timeout_s", 300.0)),
-                max_retries=max(int(target.get("max_retries", 3)), 1),
-                backoff_s=float(target.get("retry_backoff_s", 0.5)),
+                f"{base_url}/v1/verl/delta/patches/{int(version)}",
+                api_key=api_key,
+                timeout_s=timeout_s,
+                max_retries=max_retries,
+                backoff_s=backoff_s,
                 headers={
                     "Content-Type": "application/octet-stream",
                     "Content-Length": str(file_size),
@@ -771,26 +885,216 @@ class CrossClusterDeltaCheckpointEngine(CheckpointEngine):
         compression: Literal["zstd", "zlib", "none"],
         reloaded_w0_non_target_indices: set[int] | None = None,
     ) -> tuple[int, int, float, float]:
+        """Upload-once across WAN + intra-cluster k-ary tree peer fan-out + pipelined CPU staging."""
         if not replica_entries:
             return 0, 0, 0.0, 0.0
-        results = await _gather_with_cancel(
-            [
-                self._upload_and_stage_replica(
-                    idx,
-                    h,
-                    info,
-                    target_version,
-                    use_v2=use_v2,
-                    compression=compression,
-                    reloaded_w0_non_target_indices=reloaded_w0_non_target_indices,
+
+        resync_entries: list[tuple[int, Any, dict[str, Any]]] = []
+        inc_entries: list[tuple[int, Any, dict[str, Any]]] = []
+        available_by_rep: dict[int, set[int]] = {}
+        missing_by_rep: dict[int, list[int]] = {}
+        handle_map: dict[int, Any] = {}
+
+        for idx, h, info in replica_entries:
+            handle_map[idx] = h
+            can_inc, avail, missing = self._classify_replica_incremental(idx, info, target_version)
+            if can_inc:
+                inc_entries.append((idx, h, info))
+                available_by_rep[idx] = avail
+                missing_by_rep[idx] = missing
+            else:
+                resync_entries.append((idx, h, info))
+                if reloaded_w0_non_target_indices is not None:
+                    reloaded_w0_non_target_indices.add(idx)
+
+        resync_coros = [
+            self._upload_and_stage_replica(
+                idx,
+                h,
+                info,
+                target_version,
+                use_v2=use_v2,
+                compression=compression,
+                reloaded_w0_non_target_indices=reloaded_w0_non_target_indices,
+            )
+            for idx, h, info in resync_entries
+        ]
+
+        async def _run_incremental_fanout() -> tuple[int, int, float, float]:
+            if not inc_entries:
+                return 0, 0, 0.0, 0.0
+
+            peer_urls: dict[int, str] = {}
+            if self.peer_fanout and len(inc_entries) > 1:
+                probe_indices = [
+                    idx
+                    for idx, h, _ in inc_entries
+                    if hasattr(h, "get_upload_target") and hasattr(h, "delta_pull_patch")
+                ]
+                if len(probe_indices) > 1:
+                    targets = await asyncio.gather(
+                        *[_await_remote(handle_map[idx], "get_upload_target") for idx in probe_indices]
+                    )
+                    for idx, tgt in zip(probe_indices, targets, strict=True):
+                        if p_url := (tgt.get("peer_url") or tgt.get("base_url")):
+                            peer_urls[idx] = str(p_url)
+
+            t_up_start = time.perf_counter()
+            wan_bytes, peer_bytes = 0, 0
+            remaining_counts = {idx: len(missing_by_rep[idx]) for idx, _, _ in inc_entries}
+            upload_finish_times: dict[int, float] = {}
+            stage_tasks: dict[int, asyncio.Task[float]] = {}
+
+            async def _stage_one_rep(rep_idx: int) -> float:
+                t_s0 = time.perf_counter()
+                if use_v2:
+                    await _await_remote(handle_map[rep_idx], "delta_stage", target_version)
+                return time.perf_counter() - t_s0
+
+            def _mark_received(rep_idx: int, ver: int) -> None:
+                available_by_rep[rep_idx].add(ver)
+                remaining_counts[rep_idx] -= 1
+                if remaining_counts[rep_idx] == 0 and rep_idx not in stage_tasks:
+                    upload_finish_times[rep_idx] = time.perf_counter() - t_up_start
+                    stage_tasks[rep_idx] = asyncio.create_task(_stage_one_rep(rep_idx))
+
+            async def _direct_upload_many(indices: list[int], ver: int, entry: PatchHistoryEntry) -> int:
+                await _gather_with_cancel(
+                    [self._upload_file_direct_or_rpc(handle_map[idx], ver, entry.path, entry.sha256) for idx in indices]
                 )
-                for idx, h, info in replica_entries
-            ]
-        )
-        wan_bytes = sum(r[0] for r in results)
-        max_up_s = max((r[1] for r in results), default=0.0)
-        max_st_s = max((r[2] for r in results), default=0.0)
-        return wan_bytes, 0, max_up_s, max_st_s
+                for idx in indices:
+                    _mark_received(idx, ver)
+                return entry.nbytes * len(indices)
+
+            try:
+                for idx, _, _ in inc_entries:
+                    if remaining_counts[idx] == 0:
+                        upload_finish_times[idx] = 0.0
+                        stage_tasks[idx] = asyncio.create_task(_stage_one_rep(idx))
+
+                for v in sorted({v for vs in missing_by_rep.values() for v in vs}):
+                    entry = self._patch_history[v]
+                    needing_v = [idx for idx, _, _ in inc_entries if v in missing_by_rep[idx]]
+                    existing_donors = [
+                        idx for idx, _, _ in inc_entries if v in available_by_rep[idx] and idx in peer_urls
+                    ]
+                    can_fanout = (
+                        self.peer_fanout
+                        and len(peer_urls) >= 2
+                        and (len(needing_v) > 1 or bool(existing_donors))
+                        and any(idx in peer_urls for idx in [*existing_donors, *needing_v])
+                    )
+                    if not can_fanout:
+                        wan_bytes += await _direct_upload_many(needing_v, v, entry)
+                        continue
+
+                    ready_donors = list(existing_donors)
+                    pending_children = list(needing_v)
+                    if not ready_donors:
+                        lead_pos = next((i for i, r in enumerate(pending_children) if r in peer_urls), 0)
+                        lead_idx = pending_children.pop(lead_pos)
+                        wan_bytes += await _direct_upload_many([lead_idx], v, entry)
+                        if lead_idx in peer_urls:
+                            ready_donors.append(lead_idx)
+
+                    while pending_children:
+                        if not ready_donors:
+                            wan_bytes += await _direct_upload_many(pending_children, v, entry)
+                            pending_children.clear()
+                            break
+                        wave_cap = len(ready_donors) * self.fanout_degree
+                        wave, pending_children = pending_children[:wave_cap], pending_children[wave_cap:]
+
+                        async def _pull_or_fallback(
+                            donor_rep: int,
+                            child_rep: int,
+                            patch_ver: int = v,
+                            patch_entry: PatchHistoryEntry = entry,
+                        ) -> tuple[int, int, bool]:
+                            donor_url, child_url = peer_urls.get(donor_rep), peer_urls.get(child_rep)
+                            if (
+                                donor_url
+                                and donor_url != child_url
+                                and hasattr(handle_map[child_rep], "delta_pull_patch")
+                            ):
+                                try:
+                                    await _await_remote(
+                                        handle_map[child_rep],
+                                        "delta_pull_patch",
+                                        patch_ver,
+                                        donor_url,
+                                        patch_entry.sha256,
+                                    )
+                                    return donor_rep, child_rep, True
+                                except Exception as pull_exc:
+                                    logger.warning(
+                                        "Intra-cluster peer pull v=%d (%s -> replica %d) failed (%s); "
+                                        "falling back to direct trainer upload.",
+                                        patch_ver,
+                                        donor_url,
+                                        child_rep,
+                                        pull_exc,
+                                    )
+                            await self._upload_file_direct_or_rpc(
+                                handle_map[child_rep], patch_ver, patch_entry.path, patch_entry.sha256
+                            )
+                            return donor_rep, child_rep, False
+
+                        wave_results = await _gather_with_cancel(
+                            [
+                                _pull_or_fallback(ready_donors[pos % len(ready_donors)], child_idx)
+                                for pos, child_idx in enumerate(wave)
+                            ]
+                        )
+                        donor_attempts: dict[int, int] = {}
+                        donor_successes: dict[int, int] = {}
+                        for donor_idx, child_idx, used_peer in wave_results:
+                            donor_attempts[donor_idx] = donor_attempts.get(donor_idx, 0) + 1
+                            if used_peer:
+                                donor_successes[donor_idx] = donor_successes.get(donor_idx, 0) + 1
+                                peer_bytes += entry.nbytes
+                            else:
+                                wan_bytes += entry.nbytes
+                            _mark_received(child_idx, v)
+                            if child_idx in peer_urls:
+                                ready_donors.append(child_idx)
+                        dead_donors = {
+                            d_idx
+                            for d_idx, att in donor_attempts.items()
+                            if att > 0 and donor_successes.get(d_idx, 0) == 0
+                        }
+                        if dead_donors:
+                            ready_donors = [d_idx for d_idx in ready_donors if d_idx not in dead_donors]
+                            for d_idx in dead_donors:
+                                peer_urls.pop(d_idx, None)
+
+                stage_durations = await asyncio.gather(*stage_tasks.values()) if stage_tasks else []
+                return (
+                    wan_bytes,
+                    peer_bytes,
+                    max(upload_finish_times.values(), default=0.0),
+                    max(stage_durations, default=0.0),
+                )
+            finally:
+                pending_stage = [t for t in stage_tasks.values() if not t.done()]
+                if pending_stage:
+                    for t in pending_stage:
+                        t.cancel()
+                    await asyncio.gather(*pending_stage, return_exceptions=True)
+                for t in stage_tasks.values():
+                    if t.done() and not t.cancelled():
+                        with contextlib.suppress(BaseException):
+                            _ = t.exception()
+
+        if resync_coros:
+            all_res = await _gather_with_cancel([_run_incremental_fanout(), *resync_coros])
+            wan_b, peer_b, inc_up_s, inc_st_s = all_res[0]  # type: ignore[misc]
+            for r_bytes, r_up_s, r_st_s in all_res[1:]:  # type: ignore[misc]
+                wan_b += r_bytes
+                inc_up_s = max(inc_up_s, r_up_s)
+                inc_st_s = max(inc_st_s, r_st_s)
+            return wan_b, peer_b, inc_up_s, inc_st_s
+        return await _run_incremental_fanout()
 
     async def _resume_paused_clean_replicas(self, healths: list[dict[str, Any]]) -> None:
         tasks = [

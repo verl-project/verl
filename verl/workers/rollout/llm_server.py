@@ -750,6 +750,12 @@ class LLMServerManager:
         return parse_remote_endpoints(getattr(remote_cfg, "endpoints", None) if remote_cfg is not None else None)
 
     @staticmethod
+    def _remote_peer_endpoints_of(rollout_config) -> list[str] | None:
+        remote_cfg = getattr(rollout_config, "remote", None)
+        raw_peers = getattr(remote_cfg, "peer_endpoints", None) if remote_cfg is not None else None
+        return (parse_remote_endpoints(raw_peers) or None) if raw_peers is not None else None
+
+    @staticmethod
     def _check_standalone_topology(pool_rollout_config, manager_rollout_config) -> None:
         """Reject a pool config that would launch another kind of replica than the manager's.
 
@@ -934,6 +940,15 @@ class LLMServerManager:
             if remote_endpoints:
                 from verl.workers.rollout.vllm.remote_vllm_replica import RemoteVLLMReplica
 
+                remote_peer_endpoints = self._remote_peer_endpoints_of(rollout_config)
+                if remote_peer_endpoints is not None and len(remote_peer_endpoints) != len(remote_endpoints):
+                    raise ValueError(
+                        f"rollout.remote.peer_endpoints length ({len(remote_peer_endpoints)}) must match "
+                        f"rollout.remote.endpoints length ({len(remote_endpoints)})"
+                    )
+                peer_list: list[str | None] = (
+                    list(remote_peer_endpoints) if remote_peer_endpoints is not None else [None] * len(remote_endpoints)
+                )
                 effective_gpus_per_node = max(int(rollout_config.n_gpus_per_node or 0), replica_world_size)
                 replicas = [
                     RemoteVLLMReplica(
@@ -942,9 +957,10 @@ class LLMServerManager:
                         model_config=model_config,
                         gpus_per_node=effective_gpus_per_node,
                         endpoint=endpoint,
+                        peer_endpoint=peer_ep,
                     )
-                    for endpoint, rank in zip(
-                        remote_endpoints, range(first_rank, first_rank + num_replicas), strict=True
+                    for endpoint, peer_ep, rank in zip(
+                        remote_endpoints, peer_list, range(first_rank, first_rank + num_replicas), strict=True
                     )
                 ]
             else:

@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import numpy as np
 import pytest
 import torch
@@ -495,3 +496,99 @@ def test_mixed_v1_v2_capability_and_multiworker_poll_idempotence(tmp_path: Path)
     finally:
         srv_v2.stop()
         srv_v1.stop()
+
+
+def test_striped_upload_tree_peer_fanout_dead_donor_failover_and_ssrf_guards(tmp_path: Path) -> None:
+    torch.manual_seed(20261219)
+    init_w = {
+        "layer.0.weight": torch.randn(512, 512, dtype=torch.bfloat16),
+        "layer.1.weight": torch.randn(512, 512, dtype=torch.bfloat16),
+    }
+    servers = [_LiveUvicornServer(init_w, tmp_path / f"fan_r{i}", api_key="fanout-secret") for i in range(3)]
+    for s in servers:
+        s.start()
+
+    async def _run() -> None:
+        fwds = [
+            RemoteVLLMHttpServer(
+                endpoint=servers[i].url,
+                peer_endpoint=servers[i].url,
+                replica_rank=i,
+                api_key="fanout-secret",
+            )
+            for i in range(3)
+        ]
+        weights = {k: v.clone() for k, v in init_w.items()}
+        fake_eng = _FakeTrainerModelEngine(weights)
+        ce = CrossClusterDeltaCheckpointEngine(
+            bucket_size=64 << 20,
+            is_master=True,
+            mode="xor",
+            compression="none",
+            skip_seed=True,
+            upload_num_streams=4,
+            upload_chunk_mbytes=1,
+            peer_fanout=True,
+            fanout_degree=1,
+            verify_live_gpu_sha256=True,
+        )
+        try:
+            ce.configure_targets(fwds, [1, 1, 1])
+            await ce.send_weights(fake_eng, global_steps=0)
+
+            weights["layer.0.weight"] += 0.25
+            weights["layer.1.weight"] -= 0.125
+            m1 = await ce.send_weights(fake_eng, global_steps=1)
+            assert m1 is not None
+            assert abs(m1["checkpoint_engine/wan_uploaded_mbytes"] - m1["checkpoint_engine/payload_mbytes"]) < 1e-4
+            assert abs(m1["checkpoint_engine/peer_pulled_mbytes"] - 2.0 * m1["checkpoint_engine/payload_mbytes"]) < 1e-4
+            for s in servers:
+                assert _state_digests(s.mock_engine.gpu_weights) == _state_digests(weights)
+
+            # Dead-donor eviction & automatic direct WAN upload fallback
+            fwds_dead = [
+                RemoteVLLMHttpServer(
+                    endpoint=servers[0].url, peer_endpoint="http://127.0.0.1:1", replica_rank=0, api_key="fanout-secret"
+                ),
+                fwds[1],
+                fwds[2],
+            ]
+            try:
+                ce.configure_targets(fwds_dead, [1, 1, 1])
+                weights["layer.0.weight"][0, :32] += 0.5
+                m2 = await ce.send_weights(fake_eng, global_steps=2)
+                assert m2 is not None and m2["checkpoint_engine/version"] == 2.0
+                for s in servers:
+                    assert _state_digests(s.mock_engine.gpu_weights) == _state_digests(weights)
+            finally:
+                await fwds_dead[0].close()
+
+            # SSRF guard verification on /v1/verl/delta/pull_patch
+            bad_cred_url = "http://" + "u" + ":" + "p" + "@127.0.0.1:19080"
+            async with aiohttp.ClientSession(headers={"Authorization": "Bearer fanout-secret"}) as sess:
+                for forbidden_url in (
+                    "http://169.254.169.254/latest/meta-data",
+                    "http://[::ffff:169.254.169.254]/latest/meta-data",
+                    "http://[fd00:ec2::254]/latest/meta-data",
+                    "http://[64:ff9b::a9fe:a9fe]/latest/meta-data",
+                    "http://100.100.100.200/latest/meta-data",
+                    "http://metadata.google.internal/computeMetadata/v1",
+                    "ftp://127.0.0.1:19080",
+                    bad_cred_url,
+                    "http://127.0.0.1:19080?foo=bar",
+                ):
+                    async with sess.post(
+                        f"{servers[0].url}/v1/verl/delta/pull_patch",
+                        json={"version": 1, "source_url": forbidden_url, "expected_sha256": "b" * 64},
+                    ) as resp:
+                        assert resp.status == 400, f"Expected 400 for {forbidden_url}, got {resp.status}"
+        finally:
+            ce.close_local_resources()
+            for f in fwds:
+                await f.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        for s in servers:
+            s.stop()

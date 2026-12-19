@@ -464,6 +464,7 @@ actor_rollout_ref:
     remote:
       _target_: verl.workers.config.RemoteRolloutConfig
       endpoints: []
+      peer_endpoints: null
       api_key: null
       request_timeout_s: 600.0
       control_timeout_s: 300.0

@@ -80,10 +80,24 @@ def test_remote_rollout_config_validation_and_ndarray_envelope(tmp_path: Path) -
         prompt_length=64,
         response_length=64,
         tensor_model_parallel_size=2,
-        remote={"endpoints": ["http://127.0.0.1:19080", "http://127.0.0.1:19081"]},
+        remote={
+            "endpoints": ["http://127.0.0.1:19080", "http://127.0.0.1:19081"],
+            "peer_endpoints": ["http://10.0.1.10:19080", "http://10.0.1.11:19081"],
+        },
     )
     rep = RemoteVLLMReplica(replica_rank=1, config=rcfg, model_config=_local_hf_model_config(tmp_path), gpus_per_node=0)
     assert rep.endpoint == "http://127.0.0.1:19081"
+    assert rep.peer_endpoint == "http://10.0.1.11:19081"
+    rep_offset = RemoteVLLMReplica(
+        replica_rank=5,
+        config=rcfg,
+        model_config=_local_hf_model_config(tmp_path),
+        gpus_per_node=0,
+        endpoint="http://127.0.0.1:19081",
+    )
+    assert rep_offset.peer_endpoint == "http://10.0.1.11:19081"
+    with pytest.raises(ValueError, match="must match"):
+        RemoteRolloutConfig(endpoints=["127.0.0.1:19080", "127.0.0.1:19081"], peer_endpoints=["10.0.1.10:19080"])
     assert rep.rollout_worker_use_gpu() is False
     assert rep.get_metrics_server_endpoints() == []
 

@@ -35,25 +35,33 @@ import concurrent.futures
 import contextlib
 import hashlib
 import hmac
+import http.client
 import inspect
+import ipaddress
 import json
 import logging
 import math
 import os
+import re
 import shutil
+import socket
+import ssl
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import zlib
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 try:
     import zstandard as _zstd_probe  # type: ignore[import-not-found]
@@ -184,11 +192,97 @@ logger = logging.getLogger("verl.remote_rollout_service")
 
 _GATE_BARRIER_TIMEOUT_S = 60.0
 _UPLOAD_CHUNK_BYTES = 4 << 20
+_MAX_UPLOAD_CHUNKS = 4096
+_MAX_SINGLE_CHUNK_BYTES = 512 << 20
 _MIN_SHM_FREE_BYTES = 4 << 30
+_PEER_CONNECT_TIMEOUT_S = 5.0
+_PEER_PULL_TIMEOUT_S = 180.0
 _MAX_VERSION_NUMBER = 1_000_000_000
 _MAX_VERSION_JUMP = 1024
 _HEX_CHARS = frozenset("0123456789abcdef")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_FORBIDDEN_PEER_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.google.internal.",
+        "metadata",
+        "metadata.",
+        "instance-data",
+        "instance-data.",
+    }
+)
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_AWS_IPV6_IMDS_NET = ipaddress.ip_network("fd00:ec2::/32")
+_IPV4_CLOUD_METADATA_ADDR = ipaddress.IPv4Address("100.100.100.200")
+
+
+def _is_forbidden_ipv4(v4: ipaddress.IPv4Address) -> bool:
+    return bool(v4.is_link_local or v4.is_multicast or v4.is_unspecified or v4 == _IPV4_CLOUD_METADATA_ADDR)
+
+
+def _is_forbidden_peer_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv4Address):
+        return _is_forbidden_ipv4(addr)
+    if addr.ipv4_mapped is not None:
+        return _is_forbidden_ipv4(addr.ipv4_mapped)
+    if addr.sixtofour is not None:
+        return _is_forbidden_ipv4(addr.sixtofour)
+    if addr.teredo is not None:
+        server_v4, client_v4 = addr.teredo
+        return _is_forbidden_ipv4(server_v4) or _is_forbidden_ipv4(client_v4)
+    if addr in _NAT64_WELL_KNOWN_NET or addr in _NAT64_LOCAL_NET:
+        return _is_forbidden_ipv4(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    if addr != ipaddress.IPv6Address("::1") and (int(addr) >> 32) == 0:
+        return _is_forbidden_ipv4(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    if addr in _AWS_IPV6_IMDS_NET:
+        return True
+    return bool(addr.is_link_local or addr.is_multicast or addr.is_unspecified)
+
+
+def _validate_peer_source_and_resolve(source_url: str, version: int) -> tuple[str, str, int, str, list[str]]:
+    raw = (source_url or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="source_url must not be empty.")
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise HTTPException(status_code=400, detail=f"Invalid peer source_url scheme or host: {source_url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise HTTPException(status_code=400, detail="Credentials in peer source_url are disallowed.")
+    if parsed.query or parsed.fragment:
+        raise HTTPException(status_code=400, detail="Query parameters and fragments in peer source_url are disallowed.")
+    hostname = parsed.hostname.strip()
+    if hostname.lower() in _FORBIDDEN_PEER_HOSTS:
+        raise HTTPException(status_code=400, detail=f"Disallowed metadata hostname in source_url: {hostname!r}")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid port in source_url: {exc}") from exc
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to resolve peer host {hostname!r}: {exc}") from exc
+    if not infos:
+        raise HTTPException(status_code=502, detail=f"No address records returned for peer host {hostname!r}")
+
+    resolved_ips: list[str] = []
+    for _family, _socktype, _proto, _canon, sockaddr in infos:
+        ip_str = str(sockaddr[0])
+        if _is_forbidden_peer_ip(ip_str):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Disallowed link-local/multicast/unspecified peer address {ip_str!r} for {hostname!r}",
+            )
+        if ip_str not in resolved_ips:
+            resolved_ips.append(ip_str)
+    canonical_path = f"{parsed.path.rstrip('/')}/v1/verl/delta/patches/{int(version)}"
+    host_header = f"[{hostname}]:{port}" if ":" in hostname else f"{hostname}:{port}"
+    return parsed.scheme, hostname, port, canonical_path, [host_header, *resolved_ips]
 
 
 def _cpu_uint8_sha256(flat_u8: torch.Tensor) -> str:
@@ -591,6 +685,19 @@ class DeltaCommitModel(BaseModel):
     clear_kv_cache: bool = True
 
 
+class DeltaPullPatchModel(BaseModel):
+    version: int = Field(ge=1, le=_MAX_VERSION_NUMBER)
+    source_url: str
+    expected_sha256: str
+
+
+class DeltaCommitChunksModel(BaseModel):
+    upload_id: str
+    num_chunks: int = Field(ge=1, le=_MAX_UPLOAD_CHUNKS)
+    total_bytes: int = Field(ge=1)
+    expected_sha256: str
+
+
 class ParameterShaRequestModel(BaseModel):
     names: list[str] | None = None
 
@@ -627,10 +734,17 @@ def _purge_patch_files(
                 continue
         with contextlib.suppress(OSError):
             p.unlink()
+    if max_version is not None:
+        for part_p in patch_dir.glob(".chunk_*.part"):
+            pieces = part_p.name.split("_", 3)
+            if len(pieces) >= 2 and pieces[1].isdigit() and int(pieces[1]) <= max_version:
+                with contextlib.suppress(OSError):
+                    part_p.unlink()
     if purge_tmp_uploads:
-        for tmp_p in patch_dir.glob(".*.tmp"):
-            with contextlib.suppress(OSError):
-                tmp_p.unlink()
+        for pattern in (".*.tmp", ".chunk_*.part"):
+            for tmp_p in patch_dir.glob(pattern):
+                with contextlib.suppress(OSError):
+                    tmp_p.unlink()
     if purge_sdz1_cache:
         dir_hash = hashlib.sha256(str(patch_dir.resolve()).encode()).hexdigest()[:16]
         uid = os.getuid() if hasattr(os, "getuid") else 0
@@ -674,6 +788,7 @@ class RemoteRolloutBackendState:
         owns_patch_dir: bool = False,
         owned_sdz1_cache_dir: str | Path | None = None,
         max_upload_bytes: int = 64 << 30,
+        peer_api_key: str | None = None,
     ) -> None:
         self.engine = engine
         self.patch_dir = Path(patch_dir)
@@ -681,6 +796,7 @@ class RemoteRolloutBackendState:
         self.owns_patch_dir = bool(owns_patch_dir)
         self.owned_sdz1_cache_dir = Path(owned_sdz1_cache_dir) if owned_sdz1_cache_dir is not None else None
         self.max_upload_bytes = int(max_upload_bytes)
+        self.peer_api_key = peer_api_key.strip() if peer_api_key and peer_api_key.strip() else None
         self.model_path = model_path
         self.max_model_len = int(max_model_len)
         self.dtype = str(dtype)
@@ -1483,6 +1599,325 @@ class RemoteRolloutBackendState:
             tmp_path.unlink(missing_ok=True)
             raise
 
+    async def delta_download_patch(self, version: int) -> StreamingResponse:
+        """Lock-free streaming download of an immutable published patch file for intra-cluster peer fan-out."""
+        ver = self._validate_version(version)
+        dst = _patch_path(self.patch_dir, ver)
+        try:
+            f = await asyncio.to_thread(open, dst, "rb")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"Patch version {ver} not found.") from exc
+        try:
+            headers: dict[str, str] = {"Content-Length": str(os.fstat(f.fileno()).st_size)}
+            if known_sha := self._patch_digests.get(ver):
+                headers["X-Payload-SHA256"] = known_sha
+            close_lock = threading.Lock()
+
+            def _close_idempotent() -> None:
+                with close_lock:
+                    if not f.closed:
+                        f.close()
+
+            async def _stream_file() -> AsyncIterator[bytes]:
+                try:
+                    while blk := await asyncio.to_thread(f.read, _UPLOAD_CHUNK_BYTES):
+                        yield blk
+                finally:
+                    await asyncio.to_thread(_close_idempotent)
+
+            return StreamingResponse(
+                _stream_file(),
+                media_type="application/octet-stream",
+                headers=headers,
+                background=BackgroundTask(_close_idempotent),
+            )
+        except BaseException:
+            await asyncio.to_thread(f.close)
+            raise
+
+    async def delta_upload_patch_chunk(
+        self,
+        version: int,
+        chunk_idx: int,
+        upload_id: str,
+        request: Request,
+        expected_chunk_sha256: str | None,
+    ) -> dict[str, Any]:
+        """Receive and verify one byte-range chunk of a parallel multi-stream striped upload."""
+        ver = self._validate_version(version)
+        if chunk_idx < 0 or chunk_idx >= _MAX_UPLOAD_CHUNKS:
+            raise HTTPException(status_code=400, detail=f"chunk_idx must be in [0, {_MAX_UPLOAD_CHUNKS - 1}]")
+        clean_uid = (upload_id or "").strip()
+        if not _UPLOAD_ID_RE.fullmatch(clean_uid):
+            raise HTTPException(status_code=400, detail="Invalid upload_id (expected 1..64 [A-Za-z0-9_-] chars).")
+        norm_sha = self._validate_sha256(expected_chunk_sha256, "X-Chunk-SHA256")
+        if self.delta_initialized:
+            cur_ver = self.base_version if self.host_copy_version is None else self.host_copy_version
+            if ver - cur_ver > _MAX_VERSION_JUMP:
+                raise HTTPException(
+                    status_code=409, detail=f"Patch version {ver} exceeds max version jump {_MAX_VERSION_JUMP}."
+                )
+
+        start_epoch = self._reset_epoch
+        part_dst = self.patch_dir / f".chunk_{ver:012d}_{clean_uid}_{chunk_idx:04d}.part"
+        tmp_path, chunk_bytes, actual_sha = await self._stream_request_to_verified_tmp(
+            request,
+            prefix=f".chunktmp_{ver:012d}_{clean_uid}_{chunk_idx:04d}_",
+            norm_sha=norm_sha,
+            max_bytes=min(self.max_upload_bytes, _MAX_SINGLE_CHUNK_BYTES),
+            label=f"Chunk {chunk_idx} of version {ver}",
+        )
+        try:
+            async with self._delta_lock:
+                if self._reset_epoch != start_epoch:
+                    raise HTTPException(
+                        status_code=409, detail=f"Delta engine was reset during chunk upload of v={ver}."
+                    )
+                if self.delta_initialized and ver <= self.weight_version:
+                    tmp_path.unlink(missing_ok=True)
+                    return {
+                        "status": "already_committed",
+                        "version": ver,
+                        "upload_id": clean_uid,
+                        "chunk_idx": chunk_idx,
+                        "bytes": chunk_bytes,
+                        "sha256": actual_sha,
+                    }
+                await asyncio.to_thread(os.replace, tmp_path, part_dst)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return {
+            "status": "chunk_uploaded",
+            "version": ver,
+            "upload_id": clean_uid,
+            "chunk_idx": chunk_idx,
+            "bytes": chunk_bytes,
+            "sha256": actual_sha,
+        }
+
+    async def delta_commit_patch_chunks(self, version: int, req: DeltaCommitChunksModel) -> dict[str, Any]:
+        """Atomically assemble verified upload chunks, check full SHA-256, and publish ``patch-{version}``."""
+        ver = self._validate_version(version)
+        clean_uid = (req.upload_id or "").strip()
+        if not _UPLOAD_ID_RE.fullmatch(clean_uid):
+            raise HTTPException(status_code=400, detail="Invalid upload_id (expected 1..64 [A-Za-z0-9_-] chars).")
+        norm_sha = self._validate_sha256(req.expected_sha256, "expected_sha256")
+        if req.total_bytes > self.max_upload_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"total_bytes {req.total_bytes} exceeds max_upload_bytes ({self.max_upload_bytes}).",
+            )
+
+        start_epoch = self._reset_epoch
+        dst = _patch_path(self.patch_dir, ver)
+        part_paths = [
+            self.patch_dir / f".chunk_{ver:012d}_{clean_uid}_{i:04d}.part" for i in range(int(req.num_chunks))
+        ]
+
+        def _cleanup_parts() -> None:
+            for pp in part_paths:
+                pp.unlink(missing_ok=True)
+
+        async with self._delta_lock:
+            if existing := await self._check_existing_patch_locked(ver, dst, norm_sha, allow_committed_shortcut=True):
+                await asyncio.to_thread(_cleanup_parts)
+                return existing
+            if missing_idx := [i for i, pp in enumerate(part_paths) if not pp.exists()]:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "missing_chunks",
+                        "version": ver,
+                        "upload_id": clean_uid,
+                        "missing_chunk_indices": missing_idx[:32],
+                    },
+                )
+
+        def _assemble() -> tuple[Path, int, str]:
+            fd_a, tmp_a_name = tempfile.mkstemp(
+                prefix=f".assemble_{ver:012d}_{clean_uid}_", suffix=".tmp", dir=str(self.patch_dir)
+            )
+            os.close(fd_a)
+            tmp_a = Path(tmp_a_name)
+            h = hashlib.sha256()
+            written = 0
+            try:
+                with open(tmp_a, "wb") as out_f:
+                    for pp in part_paths:
+                        with open(pp, "rb") as in_f:
+                            while blk := in_f.read(_UPLOAD_CHUNK_BYTES):
+                                written += len(blk)
+                                if written > self.max_upload_bytes:
+                                    raise ValueError(
+                                        f"Assembled size exceeded max_upload_bytes ({self.max_upload_bytes})"
+                                    )
+                                out_f.write(blk)
+                                h.update(blk)
+                return tmp_a, written, h.hexdigest()
+            except BaseException:
+                tmp_a.unlink(missing_ok=True)
+                raise
+
+        assembled_tmp: Path | None = None
+        try:
+            try:
+                assembled_tmp, actual_bytes, actual_sha = await asyncio.to_thread(_assemble)
+            except FileNotFoundError as exc:
+                raise HTTPException(
+                    status_code=409, detail=f"Chunk disappeared during commit of v={ver}: {exc}"
+                ) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=413, detail=str(exc)) from exc
+
+            if actual_bytes != int(req.total_bytes):
+                raise HTTPException(
+                    status_code=422, detail=f"Assembled byte length {actual_bytes} != expected {req.total_bytes}."
+                )
+            if not hmac.compare_digest(actual_sha.encode("ascii"), norm_sha.encode("ascii")):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Assembled payload SHA-256 mismatch: got={actual_sha[:16]} expected={norm_sha[:16]}",
+                )
+            async with self._delta_lock:
+                return await self._publish_verified_tmp_locked(
+                    version=ver,
+                    dst=dst,
+                    tmp_path=assembled_tmp,
+                    actual_sha=actual_sha,
+                    total_bytes=actual_bytes,
+                    start_epoch=start_epoch,
+                    op_name="commit_chunks",
+                )
+        except BaseException:
+            if assembled_tmp is not None:
+                assembled_tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            await asyncio.shield(asyncio.to_thread(_cleanup_parts))
+
+    async def delta_pull_patch(self, req: DeltaPullPatchModel) -> dict[str, Any]:
+        """Pull a verified patch directly from a sibling replica over the rollout cluster's internal LAN."""
+        ver = self._validate_version(int(req.version))
+        norm_sha = self._validate_sha256(req.expected_sha256, "expected_sha256")
+        scheme, hostname, port, canonical_path, addr_info = _validate_peer_source_and_resolve(req.source_url, ver)
+        host_header, resolved_ips = addr_info[0], addr_info[1:]
+        start_epoch = self._reset_epoch
+        dst = _patch_path(self.patch_dir, ver)
+
+        async with self._delta_lock:
+            if existing := await self._check_existing_patch_locked(ver, dst, norm_sha, allow_committed_shortcut=True):
+                return existing
+
+        def _pull_to_tmp() -> tuple[Path, int, str]:
+            fd_p, tmp_p_name = tempfile.mkstemp(prefix=f".pull_{ver:012d}_", suffix=".tmp", dir=str(self.patch_dir))
+            os.close(fd_p)
+            tmp_p = Path(tmp_p_name)
+            headers: dict[str, str] = {"Host": host_header}
+            if self.peer_api_key:
+                headers["Authorization"] = f"Bearer {self.peer_api_key}"
+            conn: http.client.HTTPConnection | None = None
+            try:
+                last_sock_err: OSError | None = None
+                raw_sock: socket.socket | None = None
+                connected_ip = ""
+                for ip_target in resolved_ips:
+                    cand = socket.socket(socket.AF_INET6 if ":" in ip_target else socket.AF_INET, socket.SOCK_STREAM)
+                    cand.settimeout(_PEER_CONNECT_TIMEOUT_S)
+                    try:
+                        cand.connect((ip_target, port))
+                        raw_sock, connected_ip = cand, ip_target
+                        break
+                    except OSError as se:
+                        cand.close()
+                        last_sock_err = se
+                if raw_sock is None:
+                    raise ConnectionError(f"Could not connect to peer {hostname}:{port}: {last_sock_err}")
+                peer_ip = str(raw_sock.getpeername()[0])
+                if _is_forbidden_peer_ip(peer_ip):
+                    raw_sock.close()
+                    raise PermissionError(f"Disallowed peer socket address {peer_ip!r}")
+
+                if scheme == "https":
+                    tls_ctx = ssl.create_default_context()
+                    try:
+                        wrapped = tls_ctx.wrap_socket(raw_sock, server_hostname=hostname)
+                    except BaseException:
+                        raw_sock.close()
+                        raise
+                    wrapped.settimeout(_PEER_PULL_TIMEOUT_S)
+                    conn = http.client.HTTPSConnection(hostname, port, timeout=_PEER_PULL_TIMEOUT_S, context=tls_ctx)
+                    conn.sock = wrapped
+                else:
+                    raw_sock.settimeout(_PEER_PULL_TIMEOUT_S)
+                    conn = http.client.HTTPConnection(connected_ip, port, timeout=_PEER_PULL_TIMEOUT_S)
+                    conn.sock = raw_sock
+
+                conn.request("GET", canonical_path, headers=headers)
+                resp = conn.getresponse()
+                if 300 <= resp.status < 400:
+                    raise PermissionError(f"Redirects disallowed in peer patch pull (HTTP {resp.status})")
+                if resp.status != 200:
+                    raise RuntimeError(
+                        f"Peer GET {canonical_path} returned HTTP {resp.status}: "
+                        f"{resp.read(512).decode('utf-8', errors='replace')}"
+                    )
+                cl_hdr = resp.getheader("Content-Length")
+                if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > self.max_upload_bytes:
+                    raise OverflowError(
+                        f"Peer Content-Length {cl_hdr} exceeds max_upload_bytes ({self.max_upload_bytes})"
+                    )
+
+                h = hashlib.sha256()
+                pulled = 0
+                with open(tmp_p, "wb") as out_f:
+                    while blk := resp.read(_UPLOAD_CHUNK_BYTES):
+                        pulled += len(blk)
+                        if pulled > self.max_upload_bytes:
+                            raise OverflowError(f"Peer stream exceeded max_upload_bytes ({self.max_upload_bytes})")
+                        out_f.write(blk)
+                        h.update(blk)
+                return tmp_p, pulled, h.hexdigest()
+            except BaseException:
+                tmp_p.unlink(missing_ok=True)
+                raise
+            finally:
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+
+        tmp_pulled: Path | None = None
+        try:
+            try:
+                tmp_pulled, total_bytes, actual_sha = await asyncio.to_thread(_pull_to_tmp)
+            except PermissionError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except OverflowError as exc:
+                raise HTTPException(status_code=413, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Peer patch pull for v={ver} failed: {exc}") from exc
+
+            if not hmac.compare_digest(actual_sha.encode("ascii"), norm_sha.encode("ascii")):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Pulled peer payload SHA-256 mismatch: got={actual_sha[:16]} expected={norm_sha[:16]}",
+                )
+            async with self._delta_lock:
+                return await self._publish_verified_tmp_locked(
+                    version=ver,
+                    dst=dst,
+                    tmp_path=tmp_pulled,
+                    actual_sha=actual_sha,
+                    total_bytes=total_bytes,
+                    start_epoch=start_epoch,
+                    op_name="peer pull",
+                    status_label="pulled",
+                )
+        except BaseException:
+            if tmp_pulled is not None:
+                tmp_pulled.unlink(missing_ok=True)
+            raise
+
     def _missing_versions_up_to(self, target_version: int) -> list[int]:
         cur = self.base_version if self.host_copy_version is None else self.host_copy_version
         if target_version - cur > _MAX_VERSION_JUMP:
@@ -1639,6 +2074,8 @@ def create_remote_rollout_app(
     app = FastAPI(title="verl Cross-Cluster Rollout & Delta Sync Service")
     app.state.backend = backend
     clean_key = api_key.strip() if api_key else None
+    if clean_key and backend.peer_api_key is None:
+        backend.peer_api_key = clean_key
     expected_auth_bytes = f"Bearer {clean_key}".encode() if clean_key else None
 
     async def _verify_auth(authorization: str | None = Header(default=None)) -> None:
@@ -1712,6 +2149,10 @@ def create_remote_rollout_app(
     async def delta_reset_ep() -> dict[str, Any]:
         return await backend.delta_reset()
 
+    @app.get("/v1/verl/delta/patches/{version}", dependencies=auth_dep)
+    async def delta_download_ep(version: int) -> StreamingResponse:
+        return await backend.delta_download_patch(version)
+
     @app.put("/v1/verl/delta/patches/{version}", dependencies=auth_dep)
     async def delta_upload_ep(
         version: int,
@@ -1719,6 +2160,24 @@ def create_remote_rollout_app(
         x_payload_sha256: str | None = Header(default=None),
     ) -> dict[str, Any]:
         return await backend.delta_upload_patch(version, request, x_payload_sha256)
+
+    @app.put("/v1/verl/delta/patches/{version}/chunks/{chunk_idx}", dependencies=auth_dep)
+    async def delta_upload_chunk_ep(
+        version: int,
+        chunk_idx: int,
+        request: Request,
+        upload_id: str = Query(...),
+        x_chunk_sha256: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        return await backend.delta_upload_patch_chunk(version, chunk_idx, upload_id, request, x_chunk_sha256)
+
+    @app.post("/v1/verl/delta/patches/{version}/commit_chunks", dependencies=auth_dep)
+    async def delta_commit_chunks_ep(version: int, req: DeltaCommitChunksModel) -> dict[str, Any]:
+        return await backend.delta_commit_patch_chunks(version, req)
+
+    @app.post("/v1/verl/delta/pull_patch", dependencies=auth_dep)
+    async def delta_pull_ep(req: DeltaPullPatchModel) -> dict[str, Any]:
+        return await backend.delta_pull_patch(req)
 
     @app.post("/v1/verl/delta/stage", dependencies=auth_dep)
     async def delta_stage_ep(req: DeltaStageModel) -> dict[str, Any]:
@@ -1818,6 +2277,7 @@ def _build_vllm_backend_from_cli(args: argparse.Namespace) -> RemoteRolloutBacke
         owns_patch_dir=owns_patch_dir,
         owned_sdz1_cache_dir=cache_dir if owns_shm_cache else None,
         max_upload_bytes=int(float(args.max_upload_gb) * (1 << 30)),
+        peer_api_key=args.api_key,
     )
 
 

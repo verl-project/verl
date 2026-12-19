@@ -163,6 +163,7 @@ class RemoteRolloutConfig(BaseConfig):
     """Configuration for standalone rollout replicas running on an external cluster."""
 
     endpoints: list[str] = field(default_factory=list)
+    peer_endpoints: Optional[list[str]] = None
     api_key: Optional[str] = None
     request_timeout_s: float = 600.0
     control_timeout_s: float = 300.0
@@ -174,6 +175,19 @@ class RemoteRolloutConfig(BaseConfig):
         if len(set(norm_list)) != len(norm_list):
             raise ValueError(f"rollout.remote.endpoints must not contain duplicates; got {norm_list!r}")
         object.__setattr__(self, "endpoints", norm_list)
+        if self.peer_endpoints is not None:
+            norm_peers = parse_remote_endpoints(self.peer_endpoints, normalize=True)
+            if norm_peers:
+                if norm_list and len(norm_peers) != len(norm_list):
+                    raise ValueError(
+                        f"rollout.remote.peer_endpoints length ({len(norm_peers)}) must match "
+                        f"rollout.remote.endpoints length ({len(norm_list)})"
+                    )
+                if len(set(norm_peers)) != len(norm_peers):
+                    raise ValueError(f"rollout.remote.peer_endpoints must not contain duplicates; got {norm_peers!r}")
+                object.__setattr__(self, "peer_endpoints", norm_peers)
+            else:
+                object.__setattr__(self, "peer_endpoints", None)
         if self.api_key is not None:
             object.__setattr__(self, "api_key", str(self.api_key).strip() or None)
         if self.request_timeout_s <= 0 or self.control_timeout_s <= 0 or self.health_check_timeout_s <= 0:

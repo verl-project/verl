@@ -148,6 +148,7 @@ class RemoteVLLMHttpServer:
         *,
         endpoint: str,
         replica_rank: int,
+        peer_endpoint: str | None = None,
         api_key: str | None = None,
         request_timeout_s: float = 600.0,
         control_timeout_s: float = 300.0,
@@ -156,6 +157,7 @@ class RemoteVLLMHttpServer:
         rollout_config: RolloutConfig | None = None,
     ) -> None:
         self.base_url, self.host_port = normalize_remote_endpoint_url(endpoint)
+        self.peer_url = normalize_remote_endpoint_url(peer_endpoint)[0] if peer_endpoint is not None else self.base_url
         self.replica_rank = int(replica_rank)
         raw_key = api_key if api_key is not None else os.environ.get("VERL_REMOTE_ROLLOUT_API_KEY")
         self.api_key = raw_key.strip() if raw_key and raw_key.strip() else None
@@ -204,6 +206,7 @@ class RemoteVLLMHttpServer:
         """Return direct HTTP upload coordinates so trainer Rank 0 bypasses Ray Plasma ``/dev/shm``."""
         return {
             "base_url": self.base_url,
+            "peer_url": self.peer_url,
             "api_key": self.api_key,
             "control_timeout_s": self.control_timeout_s,
             "max_retries": self.max_retries,
@@ -507,6 +510,18 @@ class RemoteVLLMHttpServer:
             "POST", "/v1/verl/delta/stage", json_body={"version": int(version)}, idempotent=False
         )
 
+    async def delta_pull_patch(self, version: int, source_url: str, expected_sha256: str) -> dict[str, Any]:
+        return await self._request_json(
+            "POST",
+            "/v1/verl/delta/pull_patch",
+            json_body={
+                "version": int(version),
+                "source_url": str(source_url),
+                "expected_sha256": str(expected_sha256),
+            },
+            idempotent=False,
+        )
+
     async def delta_commit(
         self,
         version: int,
@@ -544,6 +559,7 @@ class RemoteVLLMReplica(RolloutReplica):
         name_suffix: str = "",
         *,
         endpoint: str | None = None,
+        peer_endpoint: str | None = None,
     ) -> None:
         replica_ws = (
             int(config.tensor_model_parallel_size)
@@ -561,6 +577,7 @@ class RemoteVLLMReplica(RolloutReplica):
             name_suffix=name_suffix,
         )
         remote_cfg = self.config.remote
+        ep_index: int | None = None
         if endpoint is None:
             if replica_rank >= len(remote_cfg.endpoints):
                 raise ValueError(
@@ -568,7 +585,24 @@ class RemoteVLLMReplica(RolloutReplica):
                     f"(len={len(remote_cfg.endpoints)})"
                 )
             endpoint = remote_cfg.endpoints[replica_rank]
+            ep_index = replica_rank
+        elif remote_cfg.endpoints:
+            norm_given = normalize_remote_endpoint_url(endpoint)[0]
+            ep_index = next(
+                (i for i, c in enumerate(remote_cfg.endpoints) if normalize_remote_endpoint_url(c)[0] == norm_given),
+                None,
+            )
+        if peer_endpoint is None and getattr(remote_cfg, "peer_endpoints", None) is not None:
+            peer_eps = remote_cfg.peer_endpoints
+            assert peer_eps is not None
+            lookup_idx = ep_index if ep_index is not None else replica_rank
+            if lookup_idx >= len(peer_eps):
+                raise ValueError(
+                    f"replica index {lookup_idx} out of range for rollout.remote.peer_endpoints (len={len(peer_eps)})"
+                )
+            peer_endpoint = peer_eps[lookup_idx]
         self.endpoint = endpoint
+        self.peer_endpoint = peer_endpoint
         self._remote_world_size = self.world_size
         self.server_class = ray.remote(RemoteVLLMHttpServer)
 
@@ -597,6 +631,7 @@ class RemoteVLLMReplica(RolloutReplica):
         ).remote(
             endpoint=self.endpoint,
             replica_rank=self.replica_rank,
+            peer_endpoint=self.peer_endpoint,
             api_key=remote_cfg.api_key,
             request_timeout_s=remote_cfg.request_timeout_s,
             control_timeout_s=remote_cfg.control_timeout_s,
