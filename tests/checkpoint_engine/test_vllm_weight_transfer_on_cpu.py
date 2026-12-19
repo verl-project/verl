@@ -288,28 +288,29 @@ def test_engine_weight_source_local_shard_spec_3tuple(monkeypatch):
 
 
 @pytest.mark.parametrize("backend,ascend", [("ipc", "npu_ipc"), ("nccl", "hccl")])
-def test_vllm_backend_selection(monkeypatch, backend, ascend):
+@pytest.mark.parametrize("device", ["cuda", "npu", "xpu"])
+def test_vllm_backend_selection(monkeypatch, backend, ascend, device):
     key = f"vllm_{backend}"
-    for device, expected, other in (("npu", ascend, backend), ("cuda", backend, ascend)):
-        # Ray control processes can resolve configuration without an assigned device.
-        _set_platform(monkeypatch, device, available=False)
-        assert resolve_vllm_weight_transfer_backend(key) == expected
-        with pytest.raises(RuntimeError, match=f"visible {device} device"):
-            CheckpointEngineRegistry.new(key, bucket_size=1024)
-        with pytest.raises(ValueError, match="requires vLLM weight_transfer_config"):
-            resolve_vllm_weight_transfer_backend(key, {"weight_transfer_config": {"backend": other}})
+    expected, other = (ascend, backend) if device == "npu" else (backend, ascend)
+    # Ray control processes can resolve configuration without an assigned device.
+    _set_platform(monkeypatch, device, available=False)
+    assert resolve_vllm_weight_transfer_backend(key) == expected
+    with pytest.raises(RuntimeError, match=f"visible {device} device"):
+        CheckpointEngineRegistry.new(key, bucket_size=1024)
+    with pytest.raises(ValueError, match="requires vLLM weight_transfer_config"):
+        resolve_vllm_weight_transfer_backend(key, {"weight_transfer_config": {"backend": other}})
 
-        _set_platform(monkeypatch, device)
-        assert CheckpointEngineRegistry.new(key, bucket_size=1024).vllm_backend == expected
-        assert CheckpointEngineRegistry.get(key).vllm_backend == VLLM_NATIVE_BACKENDS[key] == backend
+    _set_platform(monkeypatch, device)
+    assert CheckpointEngineRegistry.new(key, bucket_size=1024).vllm_backend == expected
+    assert CheckpointEngineRegistry.get(key).vllm_backend == VLLM_NATIVE_BACKENDS[key] == backend
 
-    _set_platform(monkeypatch, "cpu")
+
+def test_non_dense_backends_skip_device_detection(monkeypatch):
+    get_platform = Mock()
+    monkeypatch.setattr(vllm_weight_transfer, "get_platform", get_platform)
     assert resolve_vllm_weight_transfer_backend("naive") is None
     assert resolve_vllm_weight_transfer_backend("vllm_sparse_nccl") == "sparse_nccl"
-    with pytest.raises(ValueError, match="CUDA or NPU"):
-        CheckpointEngineRegistry.new(key, bucket_size=1024)
-    with pytest.raises(ValueError, match="CUDA or NPU"):
-        resolve_vllm_weight_transfer_backend(key)
+    get_platform.assert_not_called()
 
 
 @pytest.mark.parametrize("device,backend", [("cuda", "ipc"), ("npu", "npu_ipc")])

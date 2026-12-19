@@ -100,8 +100,6 @@ def _worker_backend(backend: str, *, require_device: bool = False) -> str:
         return backend
     platform = get_platform()
     device = platform.device_name
-    if device not in ("cuda", "npu"):
-        raise ValueError(f"vllm_{backend} requires a CUDA or NPU worker, got {device!r}")
     # A Ray control process can resolve the rollout config without owning a
     # device. A checkpoint worker must have one even if detection fell back to CUDA.
     if require_device and not platform.is_available():
@@ -297,6 +295,33 @@ def _broadcast_rendezvous_endpoint(rank: int) -> tuple[str, int]:
     return endpoint[0]
 
 
+def _get_dense_trainer_init_info_cls(backend: str) -> type:
+    """Load only the selected vLLM transport and its optional platform dependencies."""
+    if backend in _NPU_BACKENDS.values():
+        from vllm.plugins import load_general_plugins
+
+        # Standalone trainers have no vLLM engine to register the Ascend factories.
+        load_general_plugins()
+
+    if backend == "npu_ipc":
+        from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
+
+        return NPUIPCTrainerInitInfo
+    if backend == "hccl":
+        from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
+
+        return HCCLTrainerInitInfo
+    if backend == "ipc":
+        from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+
+        return IPCTrainerInitInfo
+    if backend == "nccl":
+        from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
+
+        return NCCLTrainerInitInfo
+    raise ValueError(f"Unsupported dense weight transfer backend: {backend!r}")
+
+
 def _build_trainer_init_info(
     backend: str,
     *,
@@ -307,29 +332,14 @@ def _build_trainer_init_info(
     trainer_kwargs: dict[str, Any],
 ) -> Any:
     kw = dict(trainer_kwargs)
-    if backend in _NPU_BACKENDS.values():
-        from vllm.plugins import load_general_plugins
-
-        # A standalone trainer does not construct a vLLM engine. Register
-        # vLLM-Ascend's trainer and worker factories in this process too.
-        load_general_plugins()
-
     if backend in ("ipc", "npu_ipc"):
-        if backend == "npu_ipc":
-            from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo as IPCInitInfo
-        else:
-            from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo as IPCInitInfo
-
-        return IPCInitInfo(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
+        init_cls = _get_dense_trainer_init_info_cls(backend)
+        return init_cls(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
     if backend in ("nccl", "hccl"):
-        if backend == "hccl":
-            from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo as BroadcastInitInfo
-        else:
-            from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo as BroadcastInitInfo
-
+        init_cls = _get_dense_trainer_init_info_cls(backend)
         addr, port = _broadcast_rendezvous_endpoint(rank)
         defaults = {"packed": True, "packed_buffer_size_bytes": bucket_size, "packed_num_buffers": 2}
-        return BroadcastInitInfo(
+        return init_cls(
             master_address=addr, master_port=port, world_size=1 + client.total_workers, rank=rank, **{**defaults, **kw}
         )
     if backend == "sparse_nccl":
