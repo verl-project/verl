@@ -16,6 +16,23 @@
 import re
 from typing import Optional
 
+_CLOSING = {"(": ")", "[": "]", "{": "}"}
+
+
+def _matching_close(text: str, start: int) -> int | None:
+    """Return the index of the matching delimiter, or None for an incomplete group."""
+    opening = text[start]
+    closing = _CLOSING[opening]
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == opening:
+            depth += 1
+        elif text[i] == closing:
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
 
 def last_boxed_only_string(string: str) -> Optional[str]:
     """Extract the last LaTeX boxed expression from a string.
@@ -30,21 +47,8 @@ def last_boxed_only_string(string: str) -> Optional[str]:
     if idx < 0:
         return None
 
-    i = idx
-    right_brace_idx = None
-    num_left_braces_open = 0
-
-    while i < len(string):
-        if string[i] == "{":
-            num_left_braces_open += 1
-        if string[i] == "}":
-            num_left_braces_open -= 1
-            if num_left_braces_open == 0:
-                right_brace_idx = i
-                break
-        i += 1
-
-    return string[idx : right_brace_idx + 1] if right_brace_idx is not None else None
+    end = _matching_close(string, idx + len(r"\boxed"))
+    return string[idx : end + 1] if end is not None else None
 
 
 def remove_boxed(s: str) -> str:
@@ -121,6 +125,85 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
+_IDENTIFIER = r"\\?[^\W\d_](?:_\{[^{}]+\}|\w)*"
+# A coefficient ends a TeX command, even without whitespace in \sin2x.
+_DEPENDENCY_TOKEN = re.compile(rf"\\[A-Za-z]+(?=\d)|{_IDENTIFIER}")
+_ASSIGNMENT_TOKEN = re.compile(
+    r"[\[\](){}]|" rf"(?:^(?:[^\W\d_]+\s+)*|[,;](?:\s*and\b)?|\band\b)\s*({_IDENTIFIER})\s*="
+)
+
+
+def _parse_assignments(answer: str) -> list[tuple[str, str]]:
+    """Find top-level name=value pairs without splitting tuples or grouped numbers."""
+    if answer.count("=") < 2:
+        return []
+
+    # Remove presentation around assignments before looking for separators.
+    while box := last_boxed_only_string(answer):
+        answer = answer.replace(box, remove_boxed(box))
+    answer = re.sub(r"(?:[,;]\s*)?\\(?:text|mbox)\{\s*and\s*\}", ",", answer)
+    answer = re.sub(r"\\(?:text|mbox|textbf|overline)\{([^{}]+)\}(?=\s*=)", r"\1", answer)
+    answer = re.sub(rf"(?:[,;]\s*)?(?:\\(?:q?quad\b|[ ,;:!]))+(?=\s*\$?{_IDENTIFIER}\s*=)", ",", answer)
+    answer = re.sub(r"\\[ ,;:!]", " ", answer)
+    answer = re.sub(r"\\(?:left|right)\s*\\?([()\[\]{}])", r"\1", answer)
+
+    # Drop surrounding prose only if all assignments are inside the math spans.
+    spans = re.fullmatch(r"[^$=]*\$([^$]+(?:\$\s*[,;]?\s*(?:and\s*)?\$[^$]+)*)\$[^$=]*", answer)
+    answer = spans[1] if spans else answer.strip().strip("$")
+    answer = re.sub(rf"\$\s*(?:and\s*)?\$(?=\s*{_IDENTIFIER}\s*=)", ",", answer).replace("$", "").strip()
+    while answer and answer[0] in _CLOSING and _matching_close(answer, 0) == len(answer) - 1:
+        answer = answer[1:-1].strip()
+
+    # Ignore nested equalities such as P(X=1,Y=2)=0.5.
+    headers = []
+    depth = 0
+    for token in _ASSIGNMENT_TOKEN.finditer(answer):
+        if token[0] in _CLOSING:
+            depth += 1
+        elif token[0] in _CLOSING.values():
+            depth -= 1
+            if depth < 0:
+                return []
+        elif depth == 0:
+            headers.append(token)
+    if len(headers) < 2 or headers[0].start() != 0:
+        return []
+
+    ends = [header.start() for header in headers[1:]] + [len(answer)]
+    return [(header[1], answer[header.end() : end].strip()) for header, end in zip(headers, ends, strict=True)]
+
+
+def _expand_shorthand(value: str) -> str:
+    # Minerva accepts \fracab and \sqrta as shorthand for \frac{a}{b} and \sqrt{a}.
+    value = re.sub(r"frac([^{])(.)", r"frac{\1}{\2}", value)
+    return re.sub(r"sqrt([^{])", r"sqrt{\1}", value)
+
+
+def _symbol_key(name: str) -> str:
+    """Treat x_1 and x_{1} as the same symbol only when checking dependencies."""
+    return re.sub(r"_\{(\w)\}", r"_\1", name)
+
+
+def _can_reorder(pairs: list[tuple[str, str]]) -> bool:
+    """Check dependencies before whitespace removal joins TeX commands to their arguments."""
+    names = {_symbol_key(name) for name, _ in pairs}
+    if len(names) != len(pairs):
+        return False
+    for _, value in pairs:
+        if not value or "=" in value:
+            return False
+        value = _expand_shorthand(value)
+        for token in _DEPENDENCY_TOKEN.finditer(value):
+            symbol = _symbol_key(token[0])
+            if symbol in REMOVED_EXPRESSIONS:
+                continue
+            # Treat xy as a possible product, but keep function names like exp(2) whole.
+            bare = symbol.isalpha() and not value[token.end() :].lstrip().startswith("(")
+            if symbol in names or (bare and not names.isdisjoint(symbol)):
+                return False
+    return True
+
+
 def normalize_final_answer(final_answer: str) -> str:
     """Normalize a final answer to a quantitative reasoning question.
 
@@ -130,36 +213,43 @@ def normalize_final_answer(final_answer: str) -> str:
     Returns:
         Normalized answer string
     """
-    final_answer = final_answer.split("=")[-1]
+    return _normalize_assignments(final_answer) or _normalize_value(final_answer.rsplit("=", 1)[-1])
 
-    # Apply substitutions and removals
+
+def _normalize_assignments(answer: str) -> str | None:
+    """Return a shared vote key for labeled and boxed assignment lists."""
+    pairs = _parse_assignments(answer)
+    if not pairs:
+        return None
+
+    if _can_reorder(pairs):
+        pairs.sort()
+    return ",".join(f"{name}={_normalize_value(value, assignment=True)}" for name, value in pairs)
+
+
+def _normalize_value(final_answer: str, *, assignment: bool = False) -> str:
+    """Apply Minerva substitutions only to the scalar or right-hand side."""
+    if assignment:
+        # Preserve variables like "a" in "a + 1" before removing English articles.
+        final_answer = "".join(final_answer.split())
     for before, after in SUBSTITUTIONS:
         final_answer = final_answer.replace(before, after)
     for expr in REMOVED_EXPRESSIONS:
         final_answer = final_answer.replace(expr, "")
 
-    # Extract and normalize LaTeX math
     final_answer = re.sub(r"(.*?)(\$)(.*?)(\$)(.*)", "$\\3$", final_answer)
     final_answer = re.sub(r"(\\text\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\textbf\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\overline\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\boxed\{)(.*)(\})", "\\2", final_answer)
 
-    # Normalize shorthand TeX:
-    #  \fracab -> \frac{a}{b}
-    #  \frac{abc}{bef} -> \frac{abc}{bef}
-    #  \fracabc -> \frac{a}{b}c
-    #  \sqrta -> \sqrt{a}
-    #  \sqrtab -> sqrt{a}b
-    final_answer = re.sub(r"(frac)([^{])(.)", "frac{\\2}{\\3}", final_answer)
-    final_answer = re.sub(r"(sqrt)([^{])", "sqrt{\\2}", final_answer)
-    final_answer = final_answer.replace("$", "")
+    final_answer = _expand_shorthand(final_answer).replace("$", "")
 
-    # Normalize numbers
-    if final_answer.replace(",", "").isdigit():
-        final_answer = final_answer.replace(",", "")
-
-    return final_answer.strip()
+    # Only collapse complete grouped numbers in assignments. Keep legacy scalar behavior.
+    digits = final_answer.replace(",", "")
+    if assignment:
+        return digits if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", final_answer) else final_answer
+    return digits if digits.isdigit() else final_answer.strip()
 
 
 def is_correct_minerva(
@@ -181,16 +271,13 @@ def is_correct_minerva(
     """
     # A bold Markdown label (**Answer:** 16) must not add its closing ** to the answer.
     match = re.findall(answer_pattern, solution_str)
-    extracted_answer = match[-1] if match else "[INVALID]"
-    pred = normalize_final_answer(extracted_answer)
+    if not match:
+        return False, "[INVALID]"
 
-    # Process ground truth
+    pred = normalize_final_answer(match[-1])
     if gt_need_extract:
-        gt = normalize_final_answer(remove_boxed(last_boxed_only_string(gt)))
-    else:
-        gt = normalize_final_answer(gt)
-
-    return (pred == gt), pred
+        gt = remove_boxed(last_boxed_only_string(gt))
+    return pred == normalize_final_answer(gt), pred
 
 
 def is_correct_strict_box(
@@ -244,9 +331,11 @@ def verify(
         return correct, pred
 
     box_correct, box_pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
-    if box_pred is not None:
-        return box_correct == 1, box_pred
-    return correct, pred
+    if box_pred is None:
+        return correct, pred
+    if normalized := _normalize_assignments(box_pred):
+        return normalized == normalize_final_answer(answer), normalized
+    return box_correct == 1, box_pred
 
 
 def compute_score(
