@@ -1,15 +1,23 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""RL routing replay around FSDPTurbo's native Kimi K3.1 DSA model."""
+"""RL training adapter for FSDPTurbo's native Kimi K3.1 DSA model."""
 
 from importlib.util import find_spec
 
 from .configuration_kimi_k31 import KimiK31Config, KimiLinearConfig
-from .kimi_k31_r3 import KimiK31ReplayForCausalLM, KimiK31ReplayForConditionalGeneration
+
+if find_spec("fsdp_turbo.models.kimi.kimi_k31") is not None:
+    from fsdp_turbo.models.kimi.kimi_k31.dsa import (
+        KimiK31ForConditionalGeneration as NativeKimiK31ForConditionalGeneration,
+    )
+else:
+    from fsdp_turbo.models.kimi.kimi_k31_pro.dsa import (
+        KimiK31ProForConditionalGeneration as NativeKimiK31ForConditionalGeneration,
+    )
 
 
-class KimiK31ForConditionalGeneration(KimiK31ReplayForConditionalGeneration):
-    """Construct native DSA and retain explicit RL route replay and indexer freezing."""
+class KimiK31ForConditionalGeneration(NativeKimiK31ForConditionalGeneration):
+    """Construct native DSA and freeze its discrete auxiliary indexer."""
 
     def __init__(self, config):
         # Checkpoint remote-code schemas predate the native model rename and
@@ -43,5 +51,3 @@ class KimiK31ForConditionalGeneration(KimiK31ReplayForConditionalGeneration):
                 # Keep the existing RL policy: no auxiliary indexer loss is
                 # added to PPO/GRPO, and indexer weights stay fixed.
                 layer.self_attn.indexer.requires_grad_(False)
-        self.language_model = KimiK31ReplayForCausalLM(self.language_model)
-        self.post_init()

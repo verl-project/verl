@@ -59,7 +59,6 @@ from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.qat import dispatch_rollout_weight_quantizer
 from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
-from verl.workers.rollout.r3_utils import is_kimi_full_r3_config
 from verl.workers.utils.losses import ppo_loss
 
 logger = logging.getLogger(__file__)
@@ -120,17 +119,6 @@ def _with_routing_replay_flag(enabled: bool):
         def wrapper(self, data: TensorDict, *args, **kwargs):
             if self.enable_routing_replay:
                 tu.assign_non_tensor_data(data, "enable_routing_replay", enabled)
-                if enabled:
-                    routed_experts = data.get("routed_experts", None)
-                    routed_expert_weights = data.get("routed_expert_weights", None)
-                    if routed_experts is None:
-                        raise RuntimeError(
-                            "routing replay is active but the actor batch does not contain routed_experts"
-                        )
-                    if getattr(self, "_kimi_full_r3_requested", False) and routed_expert_weights is None:
-                        raise RuntimeError(
-                            "Kimi full R3 actor dispatch requires both routed_experts and routed_expert_weights"
-                        )
             return func(self, data, *args, **kwargs)
 
         return wrapper
@@ -210,7 +198,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
             optimizer_config=self.optimizer_config,
             checkpoint_config=self.checkpoint_config,
         )
-
 
         # build dispatch info
         self._register_dispatch_collect_info(
@@ -581,30 +568,18 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # engine. Both expose `router_replay` on their per-strategy engine
         # config (the field lives on the shared `EngineConfig` base).
         actor_strategy = self.config.actor.strategy
-        actor_strategy_name = str(getattr(actor_strategy, "value", actor_strategy)).lower()
-        self._rollout_r3_requested = bool(
-            self._is_actor and self.config.rollout.get("enable_rollout_routing_replay", False)
-        )
-        if actor_strategy_name == "megatron":
+        if actor_strategy in {"fsdp", "fsdp2", "fsdp_turbo"} and self.config.rollout.get(
+            "enable_rollout_routing_replay", False
+        ):
+            raise NotImplementedError("FSDP rollout routing replay is deferred; disable enable_rollout_routing_replay")
+        if actor_strategy == "megatron":
             rr_mode = self.config.actor.megatron.router_replay.mode
-        elif actor_strategy_name == "veomni":
+        elif actor_strategy == "veomni":
             rr_mode = self.config.actor.veomni.router_replay.mode
-        elif actor_strategy_name in ("fsdp", "fsdp2", "fsdp_turbo"):
-            # R3 records expert ids in the rollout engine and replays them in
-            # actor forwards.  FSDP has no strategy-local router_replay block,
-            # so the rollout switch is its source of truth.  The existing
-            # decorators below still set the flag to False for reference
-            # forwards and True only for actor infer/update calls.
-            rr_mode = "R3" if self._rollout_r3_requested else "disabled"
         else:
             rr_mode = "disabled"
         self.enable_routing_replay = rr_mode != "disabled"
-        if self._rollout_r3_requested and not self.enable_routing_replay:
-            raise RuntimeError(
-                "rollout routing replay was requested but actor replay "
-                f"resolved disabled: role={self.role!r}, "
-                f"strategy={actor_strategy_name!r}, rr_mode={rr_mode!r}"
-            )
+
         # Keep the raw (un-dataclassed) role profiler config so the inner actor
         # TrainingWorker can build a matching DistProfiler in init_model. Its stages then
         # annotate themselves in the (process-global) torch profiler even though start/stop
@@ -640,17 +615,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def init_model(self):
         model_config: HFModelConfig = omega_conf_to_dataclass(self.config.model)
         liger_capacity = _plan_liger_flsce_capacity(self.config, self.role)
-        self._kimi_full_r3_requested = bool(
-            self._rollout_r3_requested and is_kimi_full_r3_config(model_config.hf_config)
-        )
-        if self._kimi_full_r3_requested:
-            rollout_name = str(self.config.rollout.get("name", "")).lower()
-            if rollout_name != "vllm":
-                raise RuntimeError(
-                    "Kimi full R3 requires the vLLM rollout backend because "
-                    "the SGLang/generic backend does not capture executed "
-                    f"router weights; got rollout.name={rollout_name!r}"
-                )
+
         # 1. build reference model
         if "ref" in self.role:
             # TODO: align ref config with actor config

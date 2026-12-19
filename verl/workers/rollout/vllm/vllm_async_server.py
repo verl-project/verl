@@ -57,11 +57,6 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.r3_utils import (
-    decode_kimi_full_r3_payload,
-    get_kimi_full_r3_topk,
-    is_kimi_full_r3_config,
-)
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -593,12 +588,6 @@ class vLLMHttpServer:
                     f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
                     "'vllm>=0.22.0'`) or disable enable_rollout_routing_replay."
                 )
-            # Kimi extends the legacy ID-only vLLM schema with the exact
-            # weights that actually entered FusedMoE.  Other model families
-            # retain vLLM's original ID-only replay contract.
-            self._kimi_full_r3_topk = None
-            if is_kimi_full_r3_config(self.model_config.hf_config):
-                self._kimi_full_r3_topk = get_kimi_full_r3_topk(self.model_config.hf_config)
             args.update({"enable_return_routed_experts": True})
 
         if self._disaggregation_role != "null":
@@ -888,7 +877,6 @@ class vLLMHttpServer:
                 token_ids=[],
                 log_probs=None,
                 routed_experts=None,
-                routed_expert_weights=None,
                 stop_reason="aborted",
                 extra_fields=extra_fields,
             )
@@ -934,22 +922,8 @@ class vLLMHttpServer:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
 
         routed_experts = None
-        routed_expert_weights = None
         if self.config.enable_rollout_routing_replay:
-            routing_payload = final_res.outputs[0].routed_experts
-            expected_topk = getattr(self, "_kimi_full_r3_topk", None)
-            if routing_payload is None and token_ids:
-                raise RuntimeError(
-                    "routing replay was requested but vLLM returned no routing "
-                    f"payload for {len(token_ids)} generated tokens"
-                )
-            if routing_payload is not None and expected_topk is not None:
-                routed_experts, routed_expert_weights = decode_kimi_full_r3_payload(
-                    routing_payload,
-                    expected_topk=expected_topk,
-                )
-            elif routing_payload is not None:
-                routed_experts = routing_payload
+            routed_experts = final_res.outputs[0].routed_experts
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
@@ -987,7 +961,6 @@ class vLLMHttpServer:
             token_ids=token_ids,
             log_probs=log_probs,
             routed_experts=routed_experts,
-            routed_expert_weights=routed_expert_weights,
             stop_reason=stop_reason,
             num_preempted=num_preempted,
             extra_fields=extra_fields,

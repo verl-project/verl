@@ -50,6 +50,8 @@ Last updated: 2026-12-11
 | NPU allocator | `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False` |
 | 本版profiling / checkpoint保存 | 关闭：`global_profiler.tool=null`、各role profiler关闭、`save_freq=-1` |
 
+本次集成不包含Kimi专用R3回放。路由ID、专家混合权重回放及其数据传输扩展已拆出，留待独立评审；训练使用FSDPTurbo原生DSA/MoE前向。原有Megatron、VeOmni的路由回放支持保持上游行为。
+
 DP28是rollout完整副本内部的数据并行度，不是28份完整模型副本。训练与rollout的专家布局不同，仍需要权重布局转换。
 
 ### CPU offload以最终参数为准

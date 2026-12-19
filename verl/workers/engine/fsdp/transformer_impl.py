@@ -24,7 +24,7 @@ from typing import Any, Callable, ContextManager, Optional
 import torch
 import torch.distributed
 from peft import LoraConfig, TaskType, get_peft_model
-from tensordict import NonTensorStack, TensorDict
+from tensordict import TensorDict
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.api import FullStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.tensor import DTensor
@@ -33,7 +33,6 @@ import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
-from verl.utils.kimi_r3 import KIMI_FULL_MODEL_ROUTE_SEMANTICS
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.model_adapters import kimi_k31_logits_to_input_indices
 from verl.utils.profiler import log_gpu_memory_usage
@@ -115,51 +114,6 @@ def _slice_topk_labels_for_ulysses(topk_labels: torch.Tensor, pad_size: int) -> 
     if pad_size:
         topk_labels = torch.nn.functional.pad(topk_labels, (0, 0, 0, pad_size), value=0)
     return slice_input_tensor(topk_labels, dim=1, padding=False)
-
-
-def _resolve_uniform_route_transport_semantics(value):
-    """Collapse TransferQueue's per-sample metadata to one batch contract."""
-    value = tu.unwrap_non_tensor_data(value)
-    if isinstance(value, NonTensorStack):
-        value = value.tolist()
-    if isinstance(value, list | tuple):
-        values = [tu.unwrap_non_tensor_data(item) for item in value]
-        if not values:
-            return None
-        first = values[0]
-        if any(item != first for item in values[1:]):
-            raise RuntimeError(
-                f"FSDP Kimi R3 cannot mix routed-experts transport semantics within one microbatch, got {values!r}"
-            )
-        return first
-    return value
-
-
-def _build_kimi_full_model_route_mask(
-    padded_routes: torch.Tensor,
-    route_lengths: torch.Tensor,
-    model_attention_mask: torch.Tensor,
-) -> torch.Tensor:
-    """Build the jagged source mask for vLLM's complete causal model rows.
-
-    The exact image-expanded alignment is intentionally deferred to the Kimi
-    multimodal merge, where FSDP's final model-row attention mask is known.
-    Here we validate the batch/ragged contract. Exact row-count validation is
-    deferred to the multimodal merge, after image expansion is known.
-    """
-    if padded_routes.dim() != 4:
-        raise ValueError(f"padded_routes must be [batch, route_rows, layers, topk], got {tuple(padded_routes.shape)}")
-    if model_attention_mask.dim() != 2:
-        raise ValueError(f"Kimi full-model R3 requires a 2-D attention mask, got {tuple(model_attention_mask.shape)}")
-    batch_size = padded_routes.shape[0]
-    if model_attention_mask.shape[0] != batch_size or route_lengths.numel() != batch_size:
-        raise ValueError(
-            "Kimi full-model R3 batch mismatch: "
-            f"routes={batch_size}, attention={model_attention_mask.shape[0]}, "
-            f"route_lengths={route_lengths.numel()}"
-        )
-    route_lengths = route_lengths.to(device=padded_routes.device, dtype=torch.long)
-    return torch.arange(padded_routes.shape[1], device=padded_routes.device).unsqueeze(0) < route_lengths.unsqueeze(1)
 
 
 def _is_kimi_packed_expert_param(name: str, param: torch.Tensor) -> bool:
@@ -1631,36 +1585,6 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         input_ids = micro_batch["input_ids"]
         position_ids = micro_batch["position_ids"]
-        enable_routing_replay = tu.get_non_tensor_data(data=micro_batch, key="enable_routing_replay", default=False)
-        routed_experts = micro_batch.get("routed_experts", None) if enable_routing_replay else None
-        routed_expert_weights = micro_batch.get("routed_expert_weights", None) if enable_routing_replay else None
-        if enable_routing_replay and (routed_experts is None or routed_expert_weights is None):
-            raise RuntimeError(
-                "FSDP full R3 replay is enabled for this actor forward, but "
-                "the batch does not contain both routed_experts and "
-                "routed_expert_weights"
-            )
-        if routed_experts is not None and use_remove_padding:
-            raise NotImplementedError(
-                "Kimi K3.1 FSDP R3 replay currently requires model.use_remove_padding=False so "
-                "multimodal model-row routes stay independently aligned"
-            )
-        if routed_experts is not None:
-            if routed_experts.is_nested != routed_expert_weights.is_nested:
-                raise RuntimeError("FSDP full R3 IDs and weights use different dense/jagged layouts")
-            route_semantics = _resolve_uniform_route_transport_semantics(
-                tu.get_non_tensor_data(
-                    data=micro_batch,
-                    key="routed_experts_transport_semantics",
-                    default=None,
-                )
-            )
-            if route_semantics != KIMI_FULL_MODEL_ROUTE_SEMANTICS:
-                raise RuntimeError(
-                    "FSDP Kimi R3 requires explicit natural-rollout full-model "
-                    "transport semantics, got "
-                    f"{route_semantics!r}"
-                )
         multi_modal_inputs = _move_multimodal_inputs_to_device(
             extract_multi_modal_inputs(micro_batch.get("multi_modal_inputs", [])),
             input_ids.device,
@@ -1804,85 +1728,6 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     "attention_mask": attention_mask,
                     "position_ids": position_ids,
                 }
-
-                if routed_experts is not None:
-                    if routed_experts.is_nested:
-                        route_lengths = routed_experts.offsets().diff()
-                        route_values = routed_experts.values()
-                        weight_values = routed_expert_weights.values()
-                        if not torch.equal(
-                            routed_experts.offsets(),
-                            routed_expert_weights.offsets(),
-                        ):
-                            raise ValueError("nested full R3 IDs and weights have different offsets")
-                        if route_values.dim() != 3:
-                            raise ValueError(
-                                "nested routed_experts values must be [total_rows, layers, topk], "
-                                f"got {tuple(route_values.shape)}"
-                            )
-                        if weight_values.shape != route_values.shape:
-                            raise ValueError(
-                                "nested full R3 IDs/weights are misaligned: "
-                                f"ids={tuple(route_values.shape)}, "
-                                f"weights={tuple(weight_values.shape)}"
-                            )
-                        if not weight_values.is_floating_point():
-                            raise TypeError(f"nested full R3 weights must be floating point, got {weight_values.dtype}")
-                        max_route_len = int(route_lengths.max().item())
-                        routed_experts_padded = torch.nested.to_padded_tensor(
-                            routed_experts,
-                            padding=0,
-                            output_size=(
-                                batch_size,
-                                max_route_len,
-                                route_values.shape[-2],
-                                route_values.shape[-1],
-                            ),
-                        )
-                        routed_expert_weights_padded = torch.nested.to_padded_tensor(
-                            routed_expert_weights,
-                            padding=0.0,
-                            output_size=(
-                                batch_size,
-                                max_route_len,
-                                weight_values.shape[-2],
-                                weight_values.shape[-1],
-                            ),
-                        )
-                    else:
-                        if routed_experts.dim() != 4:
-                            raise ValueError(
-                                "routed_experts must be [batch, model_rows, layers, topk], "
-                                f"got {tuple(routed_experts.shape)}"
-                            )
-                        if routed_expert_weights.shape != routed_experts.shape:
-                            raise ValueError(
-                                "dense full R3 IDs/weights are misaligned: "
-                                f"ids={tuple(routed_experts.shape)}, "
-                                f"weights={tuple(routed_expert_weights.shape)}"
-                            )
-                        if not routed_expert_weights.is_floating_point():
-                            raise TypeError(
-                                f"dense full R3 weights must be floating point, got {routed_expert_weights.dtype}"
-                            )
-                        routed_experts_padded = routed_experts
-                        routed_expert_weights_padded = routed_expert_weights
-                        route_lengths = torch.full(
-                            (batch_size,),
-                            routed_experts.shape[1],
-                            dtype=torch.long,
-                            device=routed_experts.device,
-                        )
-
-                    replay_mask = _build_kimi_full_model_route_mask(
-                        routed_experts_padded,
-                        route_lengths,
-                        attention_mask,
-                    )
-                    model_inputs["routed_experts"] = routed_experts_padded.to(torch.long)
-                    model_inputs["routed_expert_weights"] = routed_expert_weights_padded.to(torch.float32)
-                    model_inputs["router_replay_mask"] = replay_mask
-                    model_inputs["r3_full_model_rows"] = True
 
             else:
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
