@@ -146,6 +146,7 @@ def test_assignment_normalization(answer, ground_truth, expected_score):
         ("y=3, x=1", "x=1, y=3"),
         ("x=1,m=3 cm", "m=3,x=1"),
         ("x=1,y=exp(2)", "y=exp(2),x=1"),
+        (r"x=1,y=\sin t", r"y=\sin t,x=1"),
         ("a=1,b=tan(2)", "b=tan(2),a=1"),
         (r"a=3, b=\frac{1}{2}", r"b=\frac{1}{2} and a=3"),
         ("z=5; y=3 and x=1", "x=1, y=3, z=5"),
@@ -165,6 +166,10 @@ def test_independent_assignments_ignore_order(answer, ground_truth):
         ("x=1; x=2", "x=2; x=1"),
         ("x=1 and y=2x", "y=2x and x=1"),
         ("x=1,y=exp(x)", "y=exp(x),x=1"),
+        (r"x=1,y=\sin x", r"y=\sin x,x=1"),
+        (r"x=1,y=\sin 2x", r"y=\sin 2x,x=1"),
+        (r"x=1,y=\cos x", r"y=\cos x,x=1"),
+        (r"x=1,y=\log x", r"y=\log x,x=1"),
         (r"x=1,y=\sqrtx", r"y=\sqrtx,x=1"),
         (r"x=1,y=\fracx2", r"y=\fracx2,x=1"),
         ("x=1,y=xy", "y=xy,x=1"),
@@ -180,3 +185,18 @@ def test_independent_assignments_ignore_order(answer, ground_truth):
 )
 def test_preserve_order_and_separators_outside_independent_assignments(answer, ground_truth):
     assert compute_score(f"Answer: {answer}", ground_truth)["score"] == -1.0
+
+
+@pytest.mark.parametrize("answer, expected_score", [("x=1,y=3", 1.0), ("y=3, x=2", -1.0)])
+def test_boxed_and_labeled_assignments_share_vote_and_score(answer, expected_score):
+    gt = "y=3, x=1"
+    labeled = compute_score(f"Answer: {answer}", gt)
+    boxed = compute_score(rf"\boxed{{{answer}}}", gt)
+    assert boxed == labeled
+    assert boxed["score"] == expected_score
+
+
+def test_boxed_assignment_fallback_preserves_strict_and_scalar_comparison():
+    strict = compute_score(r"\boxed{y=3,x=1}", "x=1,y=3", strict_box_verify=True)
+    assert strict == {"score": -1.0, "acc": False, "pred": "y=3,x=1"}
+    assert compute_score(r"\boxed{x=3}", "3")["score"] == -1.0

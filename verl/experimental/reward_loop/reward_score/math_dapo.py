@@ -125,7 +125,10 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
-_IDENTIFIER = r"\\?[^\W\d_](?:_\{[^{}]+\}|\w)*"
+_NAME = r"[^\W\d_](?:_\{[^{}]+\}|\w)*"
+_IDENTIFIER = rf"\\?{_NAME}"
+# Leave \frac and \sqrt to the existing shorthand expansion.
+_TEX_ARGUMENT = re.compile(rf"(\\(?!frac\b|sqrt\b)[A-Za-z]+)\s+(\d*{_NAME})")
 _ASSIGNMENT_TOKEN = re.compile(
     r"[\[\](){}]|" rf"(?:^(?:[^\W\d_]+\s+)*|[,;](?:\s*and\b)?|\band\b)\s*({_IDENTIFIER})\s*="
 )
@@ -196,9 +199,14 @@ def normalize_final_answer(final_answer: str) -> str:
     Returns:
         Normalized answer string
     """
-    pairs = _parse_assignments(final_answer)
+    return _normalize_assignments(final_answer) or _normalize_value(final_answer.rsplit("=", 1)[-1])
+
+
+def _normalize_assignments(answer: str) -> str | None:
+    """Return a shared vote key for labeled and boxed assignment lists."""
+    pairs = _parse_assignments(answer)
     if not pairs:
-        return _normalize_value(final_answer.rsplit("=", 1)[-1])
+        return None
 
     pairs = [(name, _normalize_value(value, assignment=True)) for name, value in pairs]
     if _can_reorder(pairs):
@@ -209,6 +217,8 @@ def normalize_final_answer(final_answer: str) -> str:
 def _normalize_value(final_answer: str, *, assignment: bool = False) -> str:
     """Apply Minerva substitutions only to the scalar or right-hand side."""
     if assignment:
+        # Keep \sin x distinct from \sinx so _can_reorder sees the dependency on x.
+        final_answer = _TEX_ARGUMENT.sub(r"\1{\2}", final_answer)
         # Preserve variables like "a" in "a + 1" before removing English articles.
         final_answer = "".join(final_answer.split())
     for before, after in SUBSTITUTIONS:
@@ -258,16 +268,13 @@ def is_correct_minerva(
     """
     # A bold Markdown label (**Answer:** 16) must not add its closing ** to the answer.
     match = re.findall(answer_pattern, solution_str)
-    extracted_answer = match[-1] if match else "[INVALID]"
-    pred = normalize_final_answer(extracted_answer)
+    if not match:
+        return False, "[INVALID]"
 
-    # Process ground truth
+    pred = normalize_final_answer(match[-1])
     if gt_need_extract:
-        gt = normalize_final_answer(remove_boxed(last_boxed_only_string(gt)))
-    else:
-        gt = normalize_final_answer(gt)
-
-    return (pred == gt), pred
+        gt = remove_boxed(last_boxed_only_string(gt))
+    return pred == normalize_final_answer(gt), pred
 
 
 def is_correct_strict_box(
@@ -321,9 +328,11 @@ def verify(
         return correct, pred
 
     box_correct, box_pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
-    if box_pred is not None:
-        return box_correct == 1, box_pred
-    return correct, pred
+    if box_pred is None:
+        return correct, pred
+    if normalized := _normalize_assignments(box_pred):
+        return normalized == normalize_final_answer(answer), normalized
+    return box_correct == 1, box_pred
 
 
 def compute_score(
