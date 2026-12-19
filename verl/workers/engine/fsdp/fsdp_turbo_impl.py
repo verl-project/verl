@@ -95,9 +95,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
     def _init_language_model(self, model_cls, torch_dtype):
         config = self.model_config.hf_config
-        if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
+        if getattr(self.engine_config, "ple_sharded_load", False):
             if config.model_type != "qwen4_moe" or self._is_lora:
-                raise ValueError("qwen4_ple_sharded_load requires a non-LoRA qwen4_moe model")
+                raise ValueError("ple_sharded_load requires a non-LoRA qwen4_moe model")
             from .qwen4_ple import init_ple_model
 
             return init_ple_model(model_cls, config, self.model_config.local_path, torch_dtype)
@@ -178,7 +178,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
+        if getattr(self.engine_config, "ple_sharded_load", False):
             from functools import partial
 
             from .qwen4_ple import load_state_dict_with_sharded_ple, materialize_ple_shards, restore_ple_device
