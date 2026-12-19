@@ -14,6 +14,7 @@
 
 import asyncio
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -212,6 +213,44 @@ class TestAsyncTokenBucket:
 
         # Should wait for: (50 - 10) / 10 = 4 seconds
         assert 3.5 < elapsed < 5.0, f"Expected ~4s wait for large acquire, got {elapsed:.3f}s"
+
+    @pytest.mark.asyncio
+    async def test_cancel_oversized_acquire(self):
+        """An unadmitted request must not delay the next caller."""
+        bucket = AsyncTokenBucket(rate_limit=1.0, max_tokens=5.0)
+        task = asyncio.create_task(bucket.acquire(10.0))
+        await asyncio.sleep(0)  # Let acquire reserve tokens and enter its wait.
+        assert bucket.tokens == -5.0
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert bucket.tokens == 5.0
+        await asyncio.wait_for(bucket.acquire(5.0), timeout=1.0)
+
+    @pytest.mark.asyncio
+    async def test_cancel_preserves_other_reservations(self):
+        """Refund only the cancelled request, even after a concurrent refill."""
+        bucket = AsyncTokenBucket(rate_limit=1.0, max_tokens=5.0)
+        with patch("verl.experimental.reward_loop.reward_manager.limited.get_event_loop") as get_loop:
+            get_loop.return_value.time.return_value = 0.0
+            first = asyncio.create_task(bucket.acquire(10.0))
+            await asyncio.sleep(0)
+            get_loop.return_value.time.return_value = 1.0
+            second = asyncio.create_task(bucket.acquire(8.0))
+            await asyncio.sleep(0)
+
+            try:
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                assert bucket.tokens == -2.0  # 5 initial + 1 refilled - 8 still reserved
+            finally:
+                second.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await second
+            assert bucket.tokens == bucket.max_tokens
 
     @pytest.mark.asyncio
     async def test_thread_safety_with_lock(self):

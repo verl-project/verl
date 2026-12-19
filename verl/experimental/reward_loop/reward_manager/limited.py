@@ -105,8 +105,8 @@ class AsyncTokenBucket:
             None: Returns when tokens have been successfully acquired.
 
         Raises:
-            No exceptions are raised. This method will wait indefinitely until
-            tokens become available.
+            asyncio.CancelledError: If cancelled while waiting, any tokens
+                reserved by this request are refunded before cancellation propagates.
 
         Example:
             >>> bucket = AsyncTokenBucket(rate_limit=10.0)
@@ -140,7 +140,13 @@ class AsyncTokenBucket:
                 self.last_update = now
 
             if wait_time > 0:
-                await asyncio.sleep(wait_time)
+                try:
+                    await asyncio.sleep(wait_time)
+                except asyncio.CancelledError:
+                    async with self.lock:
+                        # Other requests may have refilled or debited the bucket while we waited.
+                        self.tokens = min(self.max_tokens, self.tokens + num_tokens)
+                    raise
             return
 
         # Standard case: request <= max_tokens
