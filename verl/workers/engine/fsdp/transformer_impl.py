@@ -936,6 +936,30 @@ class FSDPEngine(BaseEngine):
                 f"{name}: the FSDP engine only handles DTensor identity params; "
                 "converter specs belong to the engine that declared them"
             )
+        # Transformers 5 packs Qwen-style MoE experts into one 3-D parameter, and the FULL export
+        # expands it to the per-expert HF keys the rollout loaders want (``unfuse_moe_params``).
+        # The shard export this delta path builds on does not, so an identity entry would ship
+        # ``mlp.experts.gate_up_proj`` -- a name the rollout never received in the seed, which
+        # surfaces as a KeyError deep inside the receiver's weight loader. Until the expansion is
+        # mirrored here (``ShardSpec.to_hf_chunk`` + ``hf_slots`` exist for exactly this geometry),
+        # refuse the sync with a name the caller can act on.
+        #
+        # GPT-OSS is the one exception: ``unfuse_moe_params`` yields its packed experts unchanged
+        # (vLLM's GPT-OSS loader wants the 3-D tensor), so the full export keeps the packed name
+        # too and the two sides already agree. Mirror that model_type carve-out here, otherwise
+        # this guard would reject a delta configuration that works today.
+        if (
+            self.model_config.hf_config.model_type != "gpt_oss"
+            and name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))
+            and len(spec.full_shape) == 3
+        ):
+            raise NotImplementedError(
+                f"{name}: delta weight sync does not support Transformers 5 packed MoE experts yet. "
+                "The full export unfuses them into per-expert HF keys while the shard export keeps "
+                "the packed name, so trainer and rollout disagree on tensor names. Use "
+                "checkpoint_engine.backend='nccl' for full weight sync (this uses HCCL on Ascend), "
+                "or use a checkpoint whose experts are already split."
+            )
         return _hf_entry_identity(name, spec, place, lidx, lval)
 
     def get_per_tensor_param_delta_shard(self, **kwargs):
