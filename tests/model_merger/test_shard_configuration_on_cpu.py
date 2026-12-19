@@ -80,8 +80,9 @@ def _write_mixed_checkpoints(rank, root):
             fully_shard(model, mesh=mesh)
             state = model.state_dict()
             save(f"{layout}_plain", state)
-            # The replica precedes the weight in insertion order but sorts after it by name.
-            save(f"{layout}_dtensor", {"z_scale": replica, "1.weight": state["1.weight"]})
+            # Isolate insertion order from key order by putting the replica first in only one of them.
+            save(f"{layout}_inserted_first", {"z_scale": replica, "1.weight": state["1.weight"]})
+            save(f"{layout}_sorted_first", {"1.weight": state["1.weight"], "0.scale": replica})
             if layout == "fsdp":
                 small = DTensor.from_local(torch.ones(2), local_mesh, [Shard(0)])
                 save("small_first", {"small": small, "1.weight": state["1.weight"]})
@@ -107,7 +108,10 @@ def _merger_for(path):
 
 
 @pytest.mark.parametrize("layout", _MESHES)
-@pytest.mark.parametrize(("kind", "buffer_key"), [("plain", "0.running_var"), ("dtensor", "z_scale")])
+@pytest.mark.parametrize(
+    ("kind", "buffer_key"),
+    [("plain", "0.running_var"), ("inserted_first", "z_scale"), ("sorted_first", "0.scale")],
+)
 def test_merges_all_shards_with_leading_replicas(mixed_checkpoints, layout, kind, buffer_key, monkeypatch):
     merger = _merger_for(mixed_checkpoints / f"{layout}_{kind}")
     merged = {}
