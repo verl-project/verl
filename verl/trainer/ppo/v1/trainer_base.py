@@ -94,6 +94,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
 from verl.utils.tensor.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
+from verl.workers.config.rollout import parse_remote_endpoints
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
@@ -117,6 +118,8 @@ class PPOTrainer(ABC):
         config: DictConfig from yaml config file.
     """
 
+    _supports_remote_rollout = False
+
     def __init__(self, config: DictConfig):
         self.config = config
         self.checkpoint_callback = build_checkpoint_callback(config)
@@ -126,7 +129,21 @@ class PPOTrainer(ABC):
         if self.config.algorithm.use_kl_in_reward:
             self.kl_ctrl_in_reward = core_algos.get_kl_controller(self.config.algorithm.kl_ctrl)
 
-        self.trainer_mode = self.config.trainer.v1.trainer_mode
+        self.trainer_mode = OmegaConf.select(self.config, "trainer.v1.trainer_mode", default="sync")
+        if not getattr(self, "_supports_remote_rollout", False):
+            has_remote = bool(
+                parse_remote_endpoints(
+                    OmegaConf.select(self.config, "actor_rollout_ref.rollout.remote.endpoints", default=None)
+                )
+            )
+            ce_backend = OmegaConf.select(
+                self.config, "actor_rollout_ref.rollout.checkpoint_engine.backend", default=None
+            )
+            if has_remote or ce_backend == "vllm_remote_delta":
+                raise ValueError(
+                    "Cross-cluster remote rollout (actor_rollout_ref.rollout.remote.endpoints / "
+                    "checkpoint_engine.backend='vllm_remote_delta') requires trainer.v1.trainer_mode='separate_async'."
+                )
         self.parameter_sync_step = self.config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         custom_sampler = self.config.trainer.v1.sampler.get("custom_sampler", None)
         has_custom_sampler = bool(
@@ -486,11 +503,16 @@ class PPOTrainer(ABC):
         # initialize SkipManager for V1 rollout skip support
         SkipManager.init(self.config)
 
+        tracking_cfg = OmegaConf.to_container(self.config, resolve=True)
+        if isinstance(tracking_cfg, dict):
+            remote_log_cfg = ((tracking_cfg.get("actor_rollout_ref") or {}).get("rollout") or {}).get("remote")
+            if isinstance(remote_log_cfg, dict) and remote_log_cfg.get("api_key"):
+                remote_log_cfg["api_key"] = "***REDACTED***"
         self.logger = Tracking(
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
             default_backend=self.config.trainer.logger,
-            config=OmegaConf.to_container(self.config, resolve=True),
+            config=tracking_cfg,
         )
         self.validation_generations_logger = ValidationGenerationsLogger(
             project_name=self.config.trainer.project_name,
