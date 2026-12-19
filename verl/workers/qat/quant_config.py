@@ -27,6 +27,7 @@ __all__ = [
     "MOE_TARGET",
     "SUPPORTED_SCHEMES",
     "build_compressed_tensors_config",
+    "has_w4a4_mxfp4_experts",
     "is_all_mxfp8_config",
     "is_nvfp4_per_token_config",
     "is_nvfp4_per_token_scheme",
@@ -63,6 +64,9 @@ MOE_ACTIVATIONS: dict[str, str] = {
     "nvfp4_per_token": "NVFP4",
     # MXFP4 expert weights with BF16 expert inputs (W4A16)
     "bf16": "MXFP4",
+    # MXFP4 expert weights with dynamically quantized MXFP4 expert inputs (W4A4): compressed-tensors' own MXFP4
+    # preset, which routed-expert MXFP4 training (override_transformer_config.fp4_recipe=mxfp4) runs as well
+    "mxfp4": "MXFP4",
 }
 
 # Required activation overrides: NVFP4 has no static activation scales.
@@ -71,7 +75,7 @@ _REQUIRED_MOE_ACTIVATIONS: dict[str, str] = {"NVFP4": "nvfp4_per_token"}
 # Optional activation overrides and their matching QAT modes.
 _OPTIONAL_ACTIVATION_QAT_MODES: dict[tuple[str, str], str] = {("MXFP4", "bf16"): "mxfp4_w4a16"}
 
-_MXFP4_VARIANTS = {("MXFP4", None), ("MXFP4", "bf16")}
+_MXFP4_VARIANTS = {("MXFP4", None), ("MXFP4", "bf16"), ("MXFP4", "mxfp4")}
 
 # Layers that stay in high precision regardless of model. Patterns must start
 # with "re:": vLLM rewrites plain dotted names through the model's
@@ -133,6 +137,8 @@ def _scheme_for_preset(preset: str, targets: list[str], moe_activation: Optional
         return scheme.model_copy(update={"input_activations": inputs})
     if moe_activation == "bf16":
         return scheme.model_copy(update={"input_activations": None})
+    if moe_activation == "mxfp4":
+        return scheme
     if preset == "MXFP4":
         mxfp8 = preset_name_to_scheme("MXFP8", targets)
         scheme = scheme.model_copy(update={"input_activations": mxfp8.input_activations})
@@ -180,6 +186,11 @@ def _check_required_activations(ct_config: Mapping[str, Any], source: str) -> No
         required = _REQUIRED_MOE_ACTIVATIONS.get(preset)
         if required is not None and activation != required:
             raise ValueError(f"{source}: {preset} is supported only with moe_activation={required}")
+
+
+def has_w4a4_mxfp4_experts(ct_config: Mapping[str, Any]) -> bool:
+    """Whether a compressed-tensors group quantizes both the weights and the inputs to MXFP4."""
+    return any(_preset_of(scheme) == ("MXFP4", "mxfp4") for scheme in _group_schemes(ct_config))
 
 
 def is_all_mxfp8_config(ct_config: Mapping[str, Any]) -> bool:

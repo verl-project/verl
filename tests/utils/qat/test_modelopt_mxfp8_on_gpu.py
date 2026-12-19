@@ -607,11 +607,12 @@ def test_mxfp4_w4a16_checkpoint_rolls_out_but_needs_an_override_for_qat():
 
 
 @pytest.mark.parametrize("linear", [None, "MXFP8"])
-def test_sglang_refuses_mxfp4_w4a16(linear):
+@pytest.mark.parametrize("moe_activation", ["bf16", "mxfp4"])
+def test_sglang_refuses_mxfp4_w4a16_and_w4a4(linear, moe_activation):
     from verl.workers.rollout.sglang.utils.quant_utils import prepare_sglang_quantization, uses_sglang_refit_loader
 
     config = build_compressed_tensors_config(
-        linear=linear, moe="MXFP4", moe_activation="bf16", ignore=[], config_file=None
+        linear=linear, moe="MXFP4", moe_activation=moe_activation, ignore=[], config_file=None
     )
     with pytest.raises(ValueError, match="supported only with the vLLM rollout"):
         prepare_sglang_quantization(config, [], {})

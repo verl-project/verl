@@ -19,6 +19,7 @@ from copy import deepcopy
 from typing import Any, Literal
 
 from verl.workers.qat.quant_config import (
+    has_w4a4_mxfp4_experts,
     is_all_mxfp8_config,
     qat_modes_for_config,
 )
@@ -102,6 +103,8 @@ def _sglang_refit_kind(quantization_config: Mapping[str, Any]) -> _SGLangRefitKi
         raise ValueError("SGLang does not support MXFP8 dense linear layers with MXFP4 routed experts.")
     if "mxfp4_w4a16" in modes:
         raise ValueError("MXFP4 routed experts with BF16 inputs (W4A16) are supported only with the vLLM rollout.")
+    if has_w4a4_mxfp4_experts(quantization_config):
+        raise ValueError("MXFP4 routed experts with MXFP4 inputs (W4A4) are supported only with the vLLM rollout.")
     if any("mxfp4" in mode for mode in modes):
         return "mxfp4"
     return None
