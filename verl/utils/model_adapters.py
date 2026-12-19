@@ -194,6 +194,31 @@ def kimi_k31_logits_to_input_indices(
     return indices
 
 
+def kimi_k31_compute_token_lengths(input_ids, multi_modal_inputs, config, attention_mask=None):
+    """Count decoder positions after image expansion, without changing PPO tokens."""
+    if getattr(config, "model_type", None) != "kimi_k31":
+        raise ValueError("Visual compute lengths require a Kimi K3.1 configuration")
+    if input_ids.is_nested:
+        offsets = input_ids.offsets()
+        raw_lengths = offsets.diff()
+        flat_ids = input_ids.values().unsqueeze(0)
+        indices = kimi_k31_logits_to_input_indices(
+            flat_ids, multi_modal_inputs, config, padding_mask=torch.ones_like(flat_ids, dtype=torch.bool)
+        )
+        if indices is None:
+            return raw_lengths
+        expanded_offsets = torch.nn.functional.pad(indices[0] + 1, (1, 0))
+        return expanded_offsets[offsets.long()].diff()
+    if input_ids.ndim != 2:
+        raise ValueError("Compute lengths expect a dense 2-D or jagged token batch")
+    if attention_mask is None:
+        attention_mask = torch.ones_like(input_ids, dtype=torch.bool)
+    indices = kimi_k31_logits_to_input_indices(input_ids, multi_modal_inputs, config, padding_mask=attention_mask)
+    if indices is None:
+        return attention_mask.long().sum(-1)
+    return (indices + 1).masked_fill(~attention_mask.bool(), 0).amax(-1)
+
+
 _PROCESSOR_ADAPTERS = {
     "KimiK31Processor": KimiK31Adapter,
 }

@@ -1,6 +1,6 @@
 # Kimi K3.1：28机CPU offload GRPO训练
 
-Last updated: 2026-12-11
+Last updated: 2026-12-19
 
 本说明以实际完成15步的`kimi28-real-20261129/train-r17`为基准：28机、每机8张Ascend NPU，共224卡，加载93层、896专家、top-k=16的完整BF16权重，actor和reference均开启FSDPTurbo CPU offload。
 
@@ -46,7 +46,7 @@ Last updated: 2026-12-11
 | 重计算 | FSDPTurbo重计算开启，`flatten_inputs=True`、`swap_inputs=False` |
 | 输入与batch | packed输入、动态batch；`KIMI_TRAIN_TEXT_ONLY=1` |
 | rollout图模式 | `enforce_eager=False`、`FULL_DECODE_ONLY`，capture sizes为`[4,8,16,28]` |
-| rollout sleep / 权重同步 | level 2，1024 MiB bucket，关闭CPU整批导出暂存和layerwise CPU reload |
+| rollout sleep / 权重同步 | level 2，1024 MiB bucket，直接导出和传输分片权重 |
 | NPU allocator | `PYTORCH_NPU_ALLOC_CONF=expandable_segments:False` |
 | 本版profiling / checkpoint保存 | 关闭：`global_profiler.tool=null`、各role profiler关闭、`save_freq=-1` |
 
@@ -74,23 +74,25 @@ ref.fsdp_config.turbo_config.distributed.fsdp_plan.cpu_offload=True
 
 ## 运行环境
 
+验证环境的镜像构建入口见[docker/ascend/kimi_k31/README.md](../../../../docker/ascend/kimi_k31/README.md)及[Dockerfile.kimi_k31](../../../../docker/ascend/Dockerfile.kimi_k31)。它使用带校验和的运行时快照；模型和数据不打入镜像。
+
 入口连接已经准备好的28机Ray集群。每个节点需要声明`NPU:8`、设备空闲，并能访问相同的模型、数据、依赖和任务输出目录。脚本不创建容器、不选择节点，也不启动或停止Ray。
 
-需要准备与历史运行兼容的CANN 9.2、PyTorch/torch-npu、vLLM 0.30、包含K3.1支持的vLLM-Ascend，以及提供K3.1、`custom_ep_forward_eager`和AdamWSwap接口的FSDPTurbo。训练依赖AscendC的DSA/SFA、KDA、causal convolution、attention residual和SiTU算子。
+需要准备与历史运行兼容的CANN 9.2、PyTorch/torch-npu、vLLM 0.30、包含K3.1支持的vLLM-Ascend，以及FSDPTurbo main `1b62e3cd451fc6a8a4e5a99e9f41cb2c11572407`的原生`KimiK31ProForConditionalGeneration`、`custom_ep_forward_eager`和AdamWSwap接口。训练engine直接构造原生模型，不再维护独立的Kimi模型类或旧版命名兼容分支。训练依赖AscendC的DSA/SFA、KDA、causal convolution、attention residual和SiTU算子。最新Turbo的KDA接口需配套`flash-linear-attention-npu-a5==26.11.0`；历史26.9开发包不满足反向接口。当前main还需本次验证发现的DSA融合调用key dtype修复，该依赖补丁单独保留在FSDPTurbo工作区，不在verl中复制算子实现。
 
 | 内容 | 默认路径或配置方式 |
 | --- | --- |
 | 资源根目录 | `KIMI_BACKEND_ROOT=/mnt/share/g00815994/kimi-k31` |
 | verl代码 | 从入口位置自动定位仓库根目录；可用`VERL_REPO_ROOT`覆盖 |
 | CANN环境脚本 | `/home/cann/920_b111/ascend-toolkit/set_env.sh`；可用`CANN_ENV_SCRIPT`覆盖 |
-| FSDPTurbo | `$ROOT/runtime-multinode/fsdpturbo-k31-mc2-20261117`；可用`FSDP_TURBO_ROOT`覆盖 |
+| FSDPTurbo | `$ROOT/FSDPTurbo`；可用`FSDP_TURBO_ROOT`覆盖 |
 | vLLM / vLLM-Ascend | `$ROOT/runtime-verify3/vllm`、`$ROOT/runtime-verify3/vllm-ascend` |
 | native-96训练算子根目录 | `/mnt/share/z00951140/ws/training-turbo-kimi/runtime` |
 | 历史容器driver库视图 | `/tmp/kimi28-host-driver`；可用`KIMI_R17_DRIVER_ROOT`覆盖，需在所有节点准备 |
 | 完整BF16 checkpoint | `$ROOT/runtime-multinode/results/k31-128p-dapo-midnight-20261119/model-bf16` |
 | 训练 / 验证数据 | 同一目录下的`dapo-train.parquet`、`dapo-val.parquet` |
 
-FSDPTurbo历史目录名中的`mc2`只是目录名称，本入口实际选择eager dispatcher；此前移除的MC2/UDMA实验与扩展加载不会重新加入。
+本入口选择eager dispatcher；不包含MC2/UDMA实验与扩展加载。
 
 r17运行时还使用了NPU P2P token交换、packed专家权重导出、原生EP权重过滤检查，以及共享FileStore和进程组启动rendezvous。入口会在每个新输出目录下生成`r17-runtime/python-site`并将这些必要兼容模块传给worker；profiling与显存快照观察代码不启用。通信store放在当前输出目录下，不复用历史r17的store文件。
 
@@ -153,3 +155,7 @@ Host内存预算沿用r17的5S公式：`S=完整BF16权重字节数/28/2^30`，�
 任务目录中的`plan.json`记录配置计划，`command.txt`和`argv.bin`记录最终命令，`node-preflight.json`记录逐节点检查，`train.log`记录driver日志，`r17-runtime/`保存本次任务的通信store和兼容模块。
 
 历史r17完成15步的事实与本次代码适配分开记录：当前checkout沿用其训练配置并按要求关闭profiling和保存，但尚未在重构/rebase后的代码上完整重跑28机。参数核对和静态检查不能替代这项运行验收。
+
+模型内部展开图片后，动态分批、DP负载均衡、packed padding和prompt预算按实际decoder位置计数；PPO的response mask、标签及loss分母仍使用原始token。视觉SP路径仍保留显式限制。
+
+开启checkpoint时使用verl标准FSDP checkpoint manager。训练engine保留packed专家分片格式；本入口AdamWSwap通过自身的`state_dict()`/`load_state_dict()`保存CPU上的有效moment，避免序列化已释放存储的设备占位tensor。该入口的optimizer checkpoint仅支持本地CPU swap状态，不支持远程optimizer backend。

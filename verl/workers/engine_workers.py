@@ -1,5 +1,3 @@
-import asyncio
-
 # Copyright 2024 Bytedance Ltd. and/or its affiliates
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +11,7 @@ import asyncio
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import functools
 import logging
 import os
@@ -518,18 +517,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def __init__(
         self, config: DictConfig, role: str, distillation_config: Optional[DistillationConfig] = None, **kwargs
     ):
-        if get_device_name() == "npu" and role in {"actor", "ref", "actor_rollout", "actor_rollout_ref"}:
-            # The training SFA contract differs from vLLM's custom inference SFA.
-            # Keep this process on toolkit training kernels. A PID-scoped marker
-            # does not disable vendor setup in separately spawned rollout workers.
-            os.environ["VERL_NPU_TRAINING_PROCESS_PID"] = str(os.getpid())
-            for key in ("ASCEND_CUSTOM_OPP_PATH", "LD_LIBRARY_PATH"):
-                os.environ[key] = ":".join(
-                    item
-                    for item in os.environ.get(key, "").split(":")
-                    if item and "/vllm_ascend/_cann_ops_custom/" not in item
-                )
-            print(f"[KimiTrainingVendorIsolation] pid={os.getpid()} toolkit training kernels selected", flush=True)
         Worker.__init__(self)
         self.config = config
         self.distillation_config = distillation_config
@@ -568,10 +555,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # engine. Both expose `router_replay` on their per-strategy engine
         # config (the field lives on the shared `EngineConfig` base).
         actor_strategy = self.config.actor.strategy
-        if actor_strategy in {"fsdp", "fsdp2", "fsdp_turbo"} and self.config.rollout.get(
-            "enable_rollout_routing_replay", False
-        ):
-            raise NotImplementedError("FSDP rollout routing replay is deferred; disable enable_rollout_routing_replay")
         if actor_strategy == "megatron":
             rr_mode = self.config.actor.megatron.router_replay.mode
         elif actor_strategy == "veomni":
@@ -614,6 +597,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
         model_config: HFModelConfig = omega_conf_to_dataclass(self.config.model)
+        self._is_kimi_k31 = model_config.hf_config.model_type == "kimi_k31"
+        if self._is_kimi_k31 and self.config.rollout.get("enable_rollout_routing_replay", False):
+            raise NotImplementedError("Kimi routing replay is deferred; disable enable_rollout_routing_replay")
+        if get_device_name() == "npu" and model_config.hf_config.model_type == "kimi_k31":
+            # The training SFA contract differs from vLLM's custom inference SFA.
+            # Keep this process on toolkit training kernels. A PID-scoped marker
+            # does not disable vendor setup in separately spawned rollout workers.
+            os.environ["VERL_NPU_TRAINING_PROCESS_PID"] = str(os.getpid())
+            for key in ("ASCEND_CUSTOM_OPP_PATH", "LD_LIBRARY_PATH"):
+                os.environ[key] = ":".join(
+                    item
+                    for item in os.environ.get(key, "").split(":")
+                    if item and "/vllm_ascend/_cann_ops_custom/" not in item
+                )
+            print(f"[KimiTrainingVendorIsolation] pid={os.getpid()} toolkit training kernels selected", flush=True)
         liger_capacity = _plan_liger_flsce_capacity(self.config, self.role)
 
         # 1. build reference model
@@ -744,7 +742,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
         # Free policy-managed FSDP shards before colocated rollout starts.
-        if "rollout" in self.role:
+        if "rollout" in self.role and self._is_kimi_k31:
             for role in ("ref", "actor"):
                 worker = getattr(self, role, None)
                 if worker is not None and getattr(worker.engine, "_uses_fsdp2_cpu_offload_policy", False):
@@ -752,7 +750,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             aggressive_empty_cache(force_sync=True)
 
         # 3. build rollout engine
-        if "rollout" in self.role and os.environ.get("VERL_KIMI_MOCK_ROLLOUT") != "1":
+        if "rollout" in self.role:
             rollout_config: RolloutConfig = omega_conf_to_dataclass(self.config.rollout)
 
             # TODO: move rollout_device_mesh into ServerAdapter
@@ -791,7 +789,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             )
 
         # 4. build checkpoint engine
-        if "actor" in self.role and os.environ.get("VERL_KIMI_MOCK_ROLLOUT") != "1":
+        if "actor" in self.role:
             checkpoint_engine_config = omega_conf_to_dataclass(self.config.rollout.checkpoint_engine)
             backend = checkpoint_engine_config.backend
             bucket_size = checkpoint_engine_config.update_weights_bucket_megabytes << 20
@@ -831,7 +829,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # ordinary buffers; restore only those buffers so the next FSDP forward
         # does not mix CPU RoPE state with NPU activations.
         output = output.cpu() if output is not None else None
-        if getattr(self.ref.engine, "_uses_fsdp2_cpu_offload_policy", False):
+        if self._is_kimi_k31 and getattr(self.ref.engine, "_uses_fsdp2_cpu_offload_policy", False):
             self.ref.engine.to(device="cpu", model=True, optimizer=False, grad=False)
             _restore_module_buffers_to_device(self.ref.engine.module)
             if os.environ.get("VERL_REF_TO_ACTOR_EMPTY_CACHE", "0") == "1":
@@ -910,6 +908,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             "data_parallel_size": getattr(self.config.rollout, "data_parallel_size", None) or 1,
             "pipeline_model_parallel_size": getattr(self.config.rollout, "pipeline_model_parallel_size", None) or 1,
         }
+        export_kwargs = {"rollout_layout": rollout_layout} if self._is_kimi_k31 else {}
 
         # 0. send_weights for disaggregated or vLLM-native checkpoint engines
         if effective_mode != "naive":
@@ -929,7 +928,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     # engines owning the sync state machine or vLLM WeightSource drive the training engine directly.
                     metrics = await self.checkpoint_engine.send_weights(self.actor.engine, global_steps=global_steps)
                 else:
-                    per_tensor_param, _ = self.actor.engine.get_per_tensor_param(rollout_layout=rollout_layout)
+                    per_tensor_param, _ = self.actor.engine.get_per_tensor_param(**export_kwargs)
                     metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
                 if self.actor.engine.is_param_offload_enabled:
                     self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
@@ -946,36 +945,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         set_expandable_segments(False)
         aggressive_empty_cache(force_sync=True)
         log_gpu_memory_usage("Before resume weights", logger=logger)
-        logger.warning(
-            "KIMI_BEFORE_ROLLOUT_WAKE step=%s allocated_gib=%.3f reserved_gib=%.3f free_total=%s",
-            global_steps,
-            get_torch_device().memory_allocated() / 2**30,
-            get_torch_device().memory_reserved() / 2**30,
-            get_torch_device().mem_get_info(),
-        )
-
-        # Finish export while rollout weights are still asleep. Owning CPU
-        # copies prevents producer all-gathers from overlapping rollout reload.
-        staged_export = None
-        if os.environ.get("VERL_ROLLOUT_EXPORT_CPU_STAGE", "0") == "1":
-            export_weights, export_peft = self.actor.engine.get_per_tensor_param(
-                layered_summon=self.layered_summon,
-                base_sync_done=True,
-                rollout_layout=rollout_layout,
-            )
-            cpu_weights = [(name, weight.detach().to(device="cpu", copy=True)) for name, weight in export_weights]
-            del export_weights
-            aggressive_empty_cache(force_sync=True)
-            staged_export = (iter(cpu_weights), export_peft)
-            logger.warning(
-                "CPU_WEIGHT_EXPORT_READY step=%s tensors=%s bytes=%s allocated=%s reserved=%s",
-                global_steps,
-                len(cpu_weights),
-                sum(weight.nbytes for _, weight in cpu_weights),
-                get_torch_device().memory_allocated(),
-                get_torch_device().memory_reserved(),
-            )
-
         # 1. resume rollout memory (weights were released during sleep)
         # sleep_level=1 (adapter mode) in SGLang never released weights, so do not resume them.
         # vLLM is different: its level-1 sleep goes through CuMemAllocator.sleep(offload_tags=("weights",))
@@ -990,14 +959,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         # 2. determine if we need a base weight sync (adapter path only)
-        if staged_export is not None:
-            per_tensor_param, peft_config = staged_export
-        else:
-            per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-                layered_summon=self.layered_summon,
-                base_sync_done=True,
-                rollout_layout=rollout_layout,
-            )
+        per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+            layered_summon=self.layered_summon,
+            base_sync_done=True,
+            **export_kwargs,
+        )
 
         do_lora_base_sync = (
             not self.peft_merge and peft_config is not None and (self.lora_resync_base or not self.base_sync_done)
@@ -1009,7 +975,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             per_tensor_param_base, _base_peft_config = self.actor.engine.get_per_tensor_param(
                 layered_summon=self.layered_summon,
                 base_sync_done=False,
-                rollout_layout=rollout_layout,
+                **export_kwargs,
             )
             await self.rollout.update_weights(
                 per_tensor_param_base, peft_config=_base_peft_config, base_sync_done=False, global_steps=global_steps

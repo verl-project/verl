@@ -143,28 +143,6 @@ def _build_mooncake_decode_kv_params(
     return params
 
 
-def _disable_expandable_segments_for_vllm() -> None:
-    """Keep vLLM's CaMem memory pool compatible with torch-npu.
-
-    The colocated FSDP actor benefits from expandable segments, but vLLM's
-    CaMemAllocator explicitly rejects that allocator option.  vLLM servers run
-    in separate Ray actors, so remove only that option in the server process
-    before EngineCore and its TP workers inherit the environment.
-    """
-    env_name = "PYTORCH_NPU_ALLOC_CONF"
-    conf = os.environ.get(env_name, "")
-    options = [option.strip() for option in conf.split(",") if option.strip()]
-    retained = [option for option in options if option.replace(" ", "").lower() != "expandable_segments:true"]
-    if len(retained) == len(options):
-        return
-
-    if retained:
-        os.environ[env_name] = ",".join(retained)
-    else:
-        os.environ.pop(env_name, None)
-    logger.info("Disabled expandable_segments in %s for the vLLM CaMem memory pool", env_name)
-
-
 class vLLMHttpServer:
     """vLLM http server in single node, this is equivalent to launch server with command line:
     ```
@@ -515,10 +493,6 @@ class vLLMHttpServer:
             dp_args = {
                 "data_parallel_size": self.config.data_parallel_size,
                 "data_parallel_size_local": data_parallel_size_local,
-                # Let vLLM infer DP rank from node_rank for multi-node internal LB.
-                # Supplying start_rank makes vLLM 0.30 infer hybrid/external LB,
-                # which is incompatible with the remote headless engines below.
-                "data_parallel_start_rank": (None if self.nnodes > 1 else self.node_rank * data_parallel_size_local),
                 "data_parallel_address": self._master_address,
                 "data_parallel_rpc_port": self._dp_rpc_port,
             }
@@ -613,10 +587,6 @@ class vLLMHttpServer:
         server_args.model = server_args.model_tag
         if server_args.subparser in cmds:
             cmds[server_args.subparser].validate(server_args)
-
-        # The K3.1 colocated actor may use a different allocator configuration.
-        if self._vllm_adapter is not None and is_torch_npu_available():
-            _disable_expandable_segments_for_vllm()
 
         # 3. launch server
         if self.node_rank == 0:
@@ -744,6 +714,11 @@ class vLLMHttpServer:
         # (see vllm.sampling_params.SamplingParams._verify_args), so we require at
         # least one token of headroom to be able to generate at all.
         max_possible_tokens = self.config.max_model_len - len(prompt_ids)
+        kimi_visual_prompt = self._vllm_adapter is not None and bool(image_data)
+        if kimi_visual_prompt:
+            # vLLM's own multimodal processor determines the actual decoder
+            # positions. Final admission happens after that processing below.
+            max_possible_tokens = self.config.max_model_len
         if max_possible_tokens < 1:
             raise ValueError(
                 f"Prompt length ({len(prompt_ids)}) leaves no room to generate within the "
@@ -761,8 +736,13 @@ class vLLMHttpServer:
             # Default to a calculation that considers configured lengths
             # Cap max_tokens by response_length to ensure tensor alignment,
             # and by remaining budget to prevent OOM in multi-turn rollouts.
-            max_tokens = min(
-                self.config.response_length, self.config.prompt_length + self.config.response_length - len(prompt_ids)
+            max_tokens = (
+                self.config.response_length
+                if kimi_visual_prompt
+                else min(
+                    self.config.response_length,
+                    self.config.prompt_length + self.config.response_length - len(prompt_ids),
+                )
             )
 
         # Clamp max_tokens to the valid range [1, max_possible_tokens]. The lower bound
@@ -1092,11 +1072,7 @@ class vLLMHttpServer:
             if os.environ.get("VERL_VLLM_SLEEP_LEVEL") == "2":
                 wake_tags = tags or wake_tags
             await self.engine.wake_up(tags=wake_tags)
-            # reset_connector=True drops any attached external KV store
-            # (e.g. MooncakeStoreConnector) whose entries were computed
-            # against the previous weights. No-op success when no connector
-            # is configured (vLLM scheduler treats it as such).
-            await self.engine.reset_prefix_cache(reset_connector=True)
+            await self._reset_prefix_cache()
         elif self.rollout_mode == RolloutMode.STANDALONE:
             logger.info("skip wake_up in standalone mode")
 
@@ -1144,14 +1120,8 @@ class vLLMHttpServer:
         if self.node_rank == 0:
             await self._reset_prefix_cache()
 
-        # reset_connector=True drops any attached external KV store
-        # (e.g. MooncakeStoreConnector) whose entries were computed
-        # against the previous model weights. With no connector it
-        # is a no-op success, so we can pass it unconditionally.
-        await self.engine.reset_prefix_cache(reset_connector=True)
-
-        await self.engine.reset_mm_cache()
-        await self.engine.reset_encoder_cache()
+            await self.engine.reset_mm_cache()
+            await self.engine.reset_encoder_cache()
 
     @RLInsightLogger.trace_state_decorator(
         "release_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1266,7 +1236,6 @@ class vLLMHttpServer:
     async def start_profile(self, **kwargs):
         if self.node_rank != 0:
             return
-        kwargs.pop("profile_step", None)
         if self._should_profile():
             await self.engine.start_profile(**kwargs)
 
@@ -1476,6 +1445,34 @@ class vLLMHttpServer:
         queue = None
         admitted = False
         try:
+            if (
+                self._vllm_adapter is not None
+                and isinstance(prompt, dict)
+                and prompt.get("multi_modal_data", {}).get("image")
+            ):
+                # Process once, then pass the prepared request to AsyncLLM.
+                # This uses vLLM's exact visual layout rather than estimating
+                # its decoder length from the training processor's grid.
+                prompt = await self.engine.input_processor.process_inputs_async(
+                    request_id,
+                    prompt,
+                    sampling_params,
+                    supported_tasks=await self.engine.get_supported_tasks(),
+                    lora_request=lora_request,
+                    priority=priority,
+                    data_parallel_rank=data_parallel_rank,
+                )
+                prompt_length = len(prompt.prompt_token_ids)
+                remaining = (
+                    min(
+                        self.config.max_model_len,
+                        self.config.prompt_length + self.config.response_length,
+                    )
+                    - prompt_length
+                )
+                if remaining < 1:
+                    raise ValueError(f"Expanded Kimi image prompt ({prompt_length} tokens) leaves no generation budget")
+                prompt.params.max_tokens = min(prompt.params.max_tokens, remaining, self.config.response_length)
             queue = await self.engine.add_request(
                 request_id,
                 prompt,

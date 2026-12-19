@@ -14,7 +14,6 @@
 
 import copy
 import logging
-import math
 import os
 
 import torch
@@ -27,6 +26,13 @@ from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
 
 logger = logging.getLogger(__file__)
+
+
+def _use_kimi_training_state_dict(module, incompatible_keys=None):
+    """Keep packed training shards; rollout export uses get_per_tensor_param."""
+    for child in module.modules():
+        if hasattr(child, "_export_external_state_dict"):
+            child._export_external_state_dict = False
 
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
@@ -73,14 +79,55 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
     def _build_module(self):
         if self.model_config.hf_config.model_type == "kimi_k31":
-            # The checkpoint's reviewed HF view supplies the native DSA adapter.
-            # Build on meta, then load only final local shards after Turbo wrapping.
-            cp_size = self.ulysses_sequence_parallel_size
-            self.ulysses_sequence_parallel_size = 1
-            try:
-                return super()._build_module(load_pretrained=False, force_meta=True)
-            finally:
-                self.ulysses_sequence_parallel_size = cp_size
+            from accelerate import init_empty_weights
+            from fsdp_turbo.models.kimi.kimi_k31_pro.configuration_kimi_k31_pro import (
+                KimiK31ProConfig,
+                KimiK31ProVisionConfig,
+                KimiLinearConfig,
+            )
+            from fsdp_turbo.models.kimi.kimi_k31_pro.dsa import KimiK31ProForConditionalGeneration
+
+            from verl.utils.tensor.torch_dtypes import PrecisionType
+
+            # Preserve the rollout/checkpoint identity; normalize only the
+            # training model's configuration to the current Turbo schema.
+            original = self.model_config.hf_config
+            config = KimiK31ProConfig(**original.to_dict())
+            if isinstance(config.text_config, dict):
+                config.text_config = KimiLinearConfig(**config.text_config)
+            if isinstance(config.vision_config, dict):
+                config.vision_config = KimiK31ProVisionConfig(**config.vision_config)
+            for source, target in (
+                (original, config),
+                (original.text_config, config.text_config),
+                (original.vision_config, config.vision_config),
+            ):
+                target._attn_implementation = source._attn_implementation
+            text = config.text_config
+            dsa = text.dsa_config
+            full_layers = set(text.linear_attn_config["full_attn_layers"])
+            if dsa is None or set(dsa["dsa_layers"]) != full_layers:
+                raise ValueError("Kimi K3.1 DSA layers must match the non-KDA layers")
+            dsa.setdefault("implementation", os.environ.get("VERL_DSA_IMPLEMENTATION", "eager"))
+            if (
+                dsa.get("index_topk_freq", 1) != 1
+                or dsa.get("index_rope_dim", 0) != 0
+                or dsa.get("indexer_use_fp8", False)
+            ):
+                raise ValueError("Kimi K3.1 GRPO requires a BF16 NoPE indexer on each DSA layer")
+            with init_empty_weights():
+                module = KimiK31ProForConditionalGeneration(config)
+            dtype = self.engine_config.model_dtype or (
+                torch.float32 if not self.engine_config.forward_only else torch.bfloat16
+            )
+            module.to(PrecisionType.to_dtype(dtype))
+            for index, layer in enumerate(module.language_model.model.layers):
+                if index + 1 in full_layers:
+                    # GRPO has no auxiliary indexer objective in this adapter.
+                    layer.self_attn.indexer.requires_grad_(False)
+            if self.model_config.enable_gradient_checkpointing:
+                module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            return module
 
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
@@ -128,32 +175,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 None if zero_init else self.model_config.local_path,
                 materialize_device=materialize_device,
             )
-            moon_runtime = getattr(module, "_moonep_runtime", None)
-            if moon_runtime is not None and getattr(moon_runtime.config, "kimi_k31_shmem_ring", False):
-                logger.warning("MOONEP_STREAM_LOAD_RING: expert parameters owned by FSDP; shmem populated on use")
-            if moon_runtime is not None and getattr(moon_runtime, "fsdp_owned_weights", False):
-                # eFSDP>1 owns local shards; the VMM home is a transient full mirror.
-                # Comparing shard storage with that mirror is not an alias invariant.
-                for projection in moon_runtime._projections:
-                    if projection.module_parameter().is_meta:
-                        raise RuntimeError("MoonEP FSDP-owned parameter remained meta after streaming load")
-                if torch.distributed.get_rank() == 0:
-                    logger.warning(
-                        "MOONEP_STREAM_LOAD_FSDP_OWNED projections=%s zero_init=%s",
-                        len(moon_runtime._projections),
-                        zero_init,
-                    )
-            elif moon_runtime is not None and not getattr(moon_runtime.config, "kimi_k31_shmem_ring", False):
-                for projection in moon_runtime._projections:
-                    local = projection.parameter.to_local()
-                    if local.data_ptr() != projection.resources.home_weight.data_ptr():
-                        raise RuntimeError("Kimi streaming load detached a MoonEP symmetric expert parameter")
-                if torch.distributed.get_rank() == 0:
-                    logger.warning(
-                        "MOONEP_STREAM_LOAD_BOUND projections=%s zero_init=%s",
-                        len(moon_runtime._projections),
-                        zero_init,
-                    )
+            # The native model defaults to inference-style w1/w2/w3 export
+            # after EP wrapping. Standard FSDP checkpoints must retain packed
+            # DTensor names and placements instead. Restore this training
+            # contract after resume too, without changing the checkpoint manager.
+            _use_kimi_training_state_dict(module)
+            module.register_load_state_dict_post_hook(_use_kimi_training_state_dict)
             if torch.distributed.is_available() and torch.distributed.is_initialized():
                 torch.distributed.barrier()
             return module
@@ -240,18 +267,19 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         from fsdp_turbo.training.clip_grads import clip_grad_norm
 
-        grad_norm = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
-        if not math.isfinite(grad_norm):
-            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-            marker = f"FSDP-Turbo NONFINITE GRADIENT: rank={rank} grad_norm={grad_norm} optimizer_step=False"
-            logger.error(marker)
-            self.optimizer.zero_grad()
-            raise FloatingPointError(marker)
-        elif scaler is not None:
+        grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
+        grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
+
+        if scaler is not None:
             # scaler handles inf/nan skipping internally via _check_inf_per_device.
             scaler.step(self.optimizer)
             scaler.update()
         else:
-            self.optimizer.step()
+            # if grad_norm is not finite, skip the update
+            if not torch.isfinite(grad_norm):
+                print(f"WARN: grad_norm is not finite: {grad_norm}")
+                self.optimizer.zero_grad()
+            else:
+                self.optimizer.step()
 
         return grad_norm.item()

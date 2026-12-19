@@ -161,7 +161,7 @@ source "${CANN_ENV_SCRIPT:-/home/cann/920_b111/ascend-toolkit/set_env.sh}"
 export ASCEND_TOOLKIT_LATEST_HOME=/home/cann/920_b111/cann-9.2.0
 export KIMI_BACKEND_ROOT="$ROOT"
 # Source from Kimi K3.1 launchers for both single-node and multi-node runs.
-kimi_fsdp_turbo_path="${FSDP_TURBO_ROOT:-$ROOT/runtime-multinode/fsdpturbo-k31-mc2-20261117}"
+kimi_fsdp_turbo_path="${FSDP_TURBO_ROOT:-$ROOT/FSDPTurbo}"
 
 export FSDP_TURBO_ROOT="$kimi_fsdp_turbo_path"
 export PYTHONPATH=$KIMI_BACKEND_ROOT/runtime-multinode/python-site:${VERL_REPO_ROOT}:$KIMI_BACKEND_ROOT/runtime-verify3/vllm:$KIMI_BACKEND_ROOT/runtime-verify3/vllm-ascend:$FSDP_TURBO_ROOT:/home/cann/920_b111/cann-9.2.0/python/site-packages
@@ -175,7 +175,6 @@ export HYDRA_FULL_ERROR=1
 ulimit -n 65536
 ulimit -l unlimited
 
-export VERL_VLLM_LAYERWISE_RELOAD_CPU=0
 
 export VERL_METRICS_GATHER_ON_NPU=1
 
@@ -183,11 +182,10 @@ export PYTHONPATH="/mnt/share/g00815994/kimi-k31/runtime-multinode/triton-ascend
 
 # Padding/buffer accounting is fixed; use direct device weight transfer.
 # CPU staging remains available as an explicit troubleshooting fallback.
-export VERL_ROLLOUT_EXPORT_CPU_STAGE=0
 
 
 verl_path="$VERL_REPO_ROOT"
-fsdp_turbo_path="${FSDP_TURBO_ROOT:-$ROOT/runtime-multinode/fsdpturbo-k31-mc2-20261117}"
+fsdp_turbo_path="${FSDP_TURBO_ROOT:-$ROOT/FSDPTurbo}"
 vllm_path="$ROOT/runtime-verify3/vllm"
 vllm_ascend_path="$ROOT/runtime-verify3/vllm-ascend"
 runtime_site="$ROOT/runtime-multinode/python-site"
@@ -273,8 +271,6 @@ export KIMI_TRAIN_PIN_MEMORY=False
 export KIMI_OPTIMIZER_PIN_MEMORY=0
 export VERL_VLLM_SLEEP_LEVEL=2
 export VERL_WEIGHT_SYNC_BUCKET_MB=1024
-export VERL_ROLLOUT_EXPORT_CPU_STAGE=0
-export VERL_VLLM_LAYERWISE_RELOAD_CPU=0
 export VERL_TOTAL_TRAINING_STEPS="$STEPS"
 export VERL_TOTAL_EPOCHS=100
 export VERL_SAVE_FREQ="$SAVE_FREQ"
@@ -596,7 +592,7 @@ CMD=(
 )
 # BEGIN KIMI_NATIVE96_TRAINING_VENDORS
 # Match the successful two-node native-96 baseline, before NPU initialization.
-_kimi_native96_root=/mnt/share/z00951140/ws/training-turbo-kimi/runtime
+_kimi_native96_root="${KIMI_TRAINING_OP_ROOT:-/mnt/share/z00951140/ws/training-turbo-kimi/runtime}"
 for _kimi_native96_vendor in \
     "$_kimi_native96_root/sfa-sfag/vendors/k31sfa_transformer" \
     "$_kimi_native96_root/sfa-sfag/vendors/k31sfag_transformer" \
@@ -629,6 +625,10 @@ cat > "$KIMI_R17_SITE/sitecustomize.py" <<'KIMI_R17_EMBED_0'
 """Task-local r17 communication and packed-weight export compatibility."""
 import importlib.abc, importlib.machinery, sys, os
 BASE = os.environ['KIMI_R17_RUN_ROOT']
+# The historical optional Mooncake binding is unsafe in this task's image.
+if os.getenv('VERL_TRANSFER_QUEUE_ENABLE_MOONCAKE', '0').lower() not in {'1', 'true', 'yes'}:
+    sys.modules.setdefault('mooncake.store', None)
+    sys.modules.setdefault('mooncake.engine', None)
 
 class ObserverLoader(importlib.abc.Loader):
 
@@ -905,10 +905,74 @@ def _zero_cpu_state_like(tensor):
     return result
 
 class AdamWSwap(_BaseAdamWSwap):
+    def state_dict(self):
+        # Keep the checkpoint manager generic: this optimizer owns the live
+        # host moments, while torch.optim.state contains released device shells.
+        if self._backend is not None:
+            raise NotImplementedError("This launcher checkpoints local CPU swap states only")
+        for stream in (self.swap_to_host_stream, self.swap_to_device_stream):
+            if stream is not None:
+                stream.synchronize()
+        result = super().state_dict()
+        for group, saved_group in zip(self.param_groups, result['param_groups'], strict=True):
+            for param, index in zip(group['params'], saved_group['params'], strict=True):
+                host = self.param_to_cpu_states_map.get(param)
+                if host is None:
+                    continue
+                saved = dict(result['state'].get(index, {}))
+                for key in self.state_keys:
+                    value = host.get(key)
+                    if value is None:
+                        value = self.param_to_device_states_map[param].get(key)
+                    saved[key] = None if value is None else value.detach().cpu().clone()
+                result['state'][index] = saved
+            if isinstance(saved_group.get('step'), torch.Tensor):
+                saved_group['step'] = saved_group['step'].detach().cpu().clone()
+        result['k31_host_state_format'] = 1
+        return result
+
+    def load_state_dict(self, saved):
+        if saved.get('k31_host_state_format') != 1:
+            raise ValueError("Expected this launcher's CPU moment checkpoint format")
+        if len(saved['param_groups']) != len(self.param_groups):
+            raise ValueError("Optimizer parameter group count changed")
+        copies = []
+        extra_states = []
+        for group, loaded_group in zip(self.param_groups, saved['param_groups'], strict=True):
+            if len(group['params']) != len(loaded_group['params']):
+                raise ValueError("Optimizer parameter count changed")
+            for param, index in zip(group['params'], loaded_group['params'], strict=True):
+                host = self.param_to_cpu_states_map.get(param)
+                if host is None:
+                    continue
+                source = saved['state'][index]
+                extra_states.append((param, {key: value for key, value in source.items() if key not in self.state_keys}))
+                for key in self.state_keys:
+                    target = host.get(key)
+                    if target is None:
+                        target = self.param_to_device_states_map[param].get(key)
+                    value = source[key]
+                    if value is None and target is None:
+                        continue
+                    if value is None or target is None or value.shape != target.shape or value.dtype != target.dtype:
+                        raise ValueError("Optimizer moment shape, dtype or optional state changed")
+                    copies.append((target, value))
+        for stream in (self.swap_to_host_stream, self.swap_to_device_stream):
+            if stream is not None:
+                stream.synchronize()
+        for target, value in copies:
+            target.copy_(value)
+        for param, extra in extra_states:
+            self.state[param].update(extra)
+        for group, loaded_group in zip(self.param_groups, saved['param_groups'], strict=True):
+            group.update({key: value for key, value in loaded_group.items() if key != 'params'})
+
     def opt_states_initialization(self):
         pin_host_state = os.environ.get("KIMI_OPTIMIZER_PIN_MEMORY", "1") != "0"
         for group in self.param_groups:
             for param in group["params"]:
+                if not self._owns_param(param):
+                    continue
                 device_state_dtensor = self.state[param]
                 device_state_tensor = {}
                 cpu_state = {}

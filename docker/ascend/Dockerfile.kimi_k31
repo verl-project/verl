@@ -1,0 +1,39 @@
+# Kimi K3.1 on Ascend 950DT: reproduce the validated runtime snapshot.
+# Build context and base-image provenance: kimi_k31/README.md.
+ARG BASE_IMAGE=codex-kimi-k31:tnd-20261219
+FROM ${BASE_IMAGE} AS unpack_runtime
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY runtime.tar.gz runtime.sha256 /tmp/kimi-build/
+RUN cd /tmp/kimi-build && \
+    sha256sum --check runtime.sha256 && \
+    tar -xzf runtime.tar.gz -C /
+
+FROM ${BASE_IMAGE} AS unpack_verl
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY verl.tar.gz verl.sha256 /tmp/kimi-build/
+RUN cd /tmp/kimi-build && \
+    sha256sum --check verl.sha256 && \
+    mkdir -p /opt/verl && \
+    tar -xzf verl.tar.gz -C /opt/verl
+
+FROM ${BASE_IMAGE}
+COPY --from=unpack_runtime /home/cann/920_b111/cann /home/cann/920_b111
+RUN rm -rf /home/cann/920_b111/cann-9.2.0/opp/vendors/cust && \
+    mkdir -p /home/cann/920_b111/cann-9.2.0/opp/vendors/cust
+COPY --from=unpack_runtime /opt/kimi-runtime /opt/kimi-runtime
+COPY --from=unpack_verl /opt/verl /opt/verl
+COPY --from=unpack_verl /opt/verl/docker/ascend/kimi_k31/entrypoint.sh /opt/kimi-runtime/entrypoint.sh
+
+ENV KIMI_BACKEND_ROOT=/opt/kimi-runtime \
+    VERL_REPO_ROOT=/opt/verl \
+    FSDP_TURBO_ROOT=/opt/kimi-runtime/FSDPTurbo \
+    VLLM_ASCEND_PATH=/opt/kimi-runtime/runtime-verify3/vllm-ascend \
+    KIMI_TRAINING_OP_ROOT=/opt/kimi-runtime/training-ops \
+    KIMI_R17_DRIVER_ROOT=/usr/local/Ascend/driver \
+    PYTHONUNBUFFERED=1 \
+    PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+
+WORKDIR /opt/verl
+ENTRYPOINT ["/bin/bash", "/opt/kimi-runtime/entrypoint.sh"]
+CMD ["/bin/bash"]

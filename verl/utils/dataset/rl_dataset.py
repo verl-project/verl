@@ -33,6 +33,7 @@ from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer, ProcessorMixin
 
 from verl.utils.misc.import_utils import load_extern_object
+from verl.utils.model_adapters import kimi_k31_compute_token_lengths
 from verl.utils.tokenizer import build_multimodal_processor_inputs, normalize_token_ids
 
 logger = logging.getLogger(__name__)
@@ -228,16 +229,22 @@ class RLHFDataset(Dataset):
                             )
                         else:
                             # multi-modal prompt
-                            return len(
-                                build_multimodal_processor_inputs(
-                                    processor,
-                                    text=[raw_prompt],
-                                    images=images,
-                                    videos=videos,
-                                    audio=audios,
-                                    mm_processor_kwargs=self.mm_processor_kwargs,
-                                )["input_ids"][0]
+                            features = build_multimodal_processor_inputs(
+                                processor,
+                                text=[raw_prompt],
+                                images=images,
+                                videos=videos,
+                                audio=audios,
+                                mm_processor_kwargs=self.mm_processor_kwargs,
                             )
+                            config = getattr(processor, "config", None)
+                            if getattr(config, "model_type", None) == "kimi_k31":
+                                return int(
+                                    kimi_k31_compute_token_lengths(
+                                        torch.as_tensor(features["input_ids"]), features, config
+                                    ).item()
+                                )
+                            return len(features["input_ids"][0])
                     except Exception:
                         print("Error processing one of the samples, skipping...")
                         traceback.print_exc()

@@ -34,7 +34,7 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.misc.py_functional import convert_to_regular_types
-from verl.utils.model_adapters import kimi_k31_logits_to_input_indices
+from verl.utils.model_adapters import kimi_k31_compute_token_lengths, kimi_k31_logits_to_input_indices
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
@@ -842,6 +842,14 @@ class FSDPEngine(BaseEngine):
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
+        if self.model_config.hf_config.model_type == "kimi_k31":
+            tu.assign_non_tensor(data, compute_padding_multiple=self.pad_to_length_bucket if self.pad_to_length else 1)
+            data["compute_seq_lengths"] = kimi_k31_compute_token_lengths(
+                data["input_ids"],
+                extract_multi_modal_inputs(data.get("multi_modal_inputs", [])),
+                self.model_config.hf_config,
+                data.get("attention_mask"),
+            )
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
         )
@@ -1619,7 +1627,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
             # see the true global sequence) and before the SP split, so the pad stays a suffix of
             # the *global* packed sequence -- that is what prepare_model_outputs strips back off
             # after the all-gather.
-            static_pad_size = self._get_packed_pad_size(input_ids_rmpad.size(-1))
+            expanded_length = int(
+                kimi_k31_compute_token_lengths(input_ids, multi_modal_inputs, self.model_config.hf_config).sum().item()
+            )
+            static_pad_size = self._get_packed_pad_size(expanded_length)
             if static_pad_size:
                 input_ids_rmpad, position_ids_rmpad = pad_packed_inputs(
                     input_ids_rmpad, position_ids_rmpad, static_pad_size
@@ -1684,7 +1695,6 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         ]
                     )
                 model_inputs["cu_seqlens"] = model_cu_seqlens
-                model_inputs["cu_seqlens_cpu"] = model_cu_seqlens.cpu()
 
         else:
             if pad_mode == DatasetPadMode.NO_PADDING:

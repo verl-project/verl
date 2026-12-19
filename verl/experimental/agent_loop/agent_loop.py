@@ -56,7 +56,7 @@ from verl.utils.logger.rollout_trace import (
 )
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.import_utils import resolve_config_path
-from verl.utils.model_adapters import ProcessorAdapter
+from verl.utils.model_adapters import ProcessorAdapter, kimi_k31_compute_token_lengths
 from verl.utils.profiler import simple_timer
 from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
@@ -368,6 +368,8 @@ class AgentLoopBase(ABC):
         it is a builder-lifetime constant captured at construction and applied by
         the builder itself during rendering.
         """
+        if mm_inputs_out is None:
+            mm_inputs_out = {}
         prompt_ids = await self.loop.run_in_executor(
             None,
             lambda: self.continuous_token_builder.build_initial_tokens(
@@ -386,9 +388,15 @@ class AgentLoopBase(ABC):
         # Multimodal prompts cannot be sliced here because placeholder tokens must remain
         # aligned 1:1 with ``multi_modal_inputs`` features, so we fail loudly instead.
         prompt_length = self.rollout_config.prompt_length
-        if (images or videos or audios) and len(prompt_ids) > prompt_length:
+        compute_prompt_length = len(prompt_ids)
+        processor_config = getattr(self.processor, "config", None)
+        if images and getattr(processor_config, "model_type", None) == "kimi_k31":
+            compute_prompt_length = int(
+                kimi_k31_compute_token_lengths(torch.tensor([prompt_ids]), mm_inputs_out, processor_config).item()
+            )
+        if (images or videos or audios) and compute_prompt_length > prompt_length:
             raise ValueError(
-                f"Multimodal prompt produced {len(prompt_ids)} tokens, exceeding "
+                f"Multimodal prompt produced {compute_prompt_length} decoder positions, exceeding "
                 f"rollout.prompt_length={prompt_length}. Truncating multimodal token "
                 f"sequences corrupts vision/audio feature alignment, so this is treated "
                 f"as a configuration error. Reduce the multimodal input size "

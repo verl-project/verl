@@ -381,6 +381,21 @@ def rearrange_micro_batches(
         max_seq_len = batch["attention_mask"].shape[-1]
         seq_len_effective: torch.Tensor = batch["attention_mask"].sum(dim=1)
 
+    # Model-side image expansion changes compute cost, but not token labels or
+    # the offsets used to restore PPO outputs.
+    compute_lengths = batch.get("compute_seq_lengths")
+    if compute_lengths is not None:
+        if compute_lengths.shape != seq_len_effective.shape or bool((compute_lengths < seq_len_effective).any()):
+            raise ValueError("compute_seq_lengths must match the batch and include all raw tokens")
+        seq_len_effective = compute_lengths
+        max_seq_len = seq_len_effective.max()
+        padding_multiple = tu.get_non_tensor_data(batch, "compute_padding_multiple", default=1)
+        if padding_multiple < 1:
+            raise ValueError("compute_padding_multiple must be positive")
+        # A packed micro-batch is rounded up to this bucket after vision merge.
+        # Partition against the largest aligned length within the hard budget.
+        max_token_len = (max_token_len // padding_multiple) * padding_multiple
+
     assert max_token_len >= max_seq_len, (
         f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
     )
