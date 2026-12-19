@@ -17,7 +17,7 @@ import types
 import pytest
 import torch
 
-from verl.utils.model import extract_multi_modal_inputs
+from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tokenizer import build_multimodal_processor_inputs
 
 

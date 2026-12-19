@@ -26,7 +26,7 @@ from verl.checkpoint_engine.delta_sync.sparse_gather import (
     gather_slot_entries_to_rank0,
     shard_delta_indices,
 )
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 from verl.workers.engine.spec import ShardSpec, derive_dtensor_placement, translate_flat_indices
 
 
