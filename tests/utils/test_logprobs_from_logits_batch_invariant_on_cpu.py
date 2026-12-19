@@ -14,6 +14,7 @@
 
 import torch
 
+from verl.utils.tensor import torch_functional
 from verl.utils.tensor.torch_functional import logprobs_from_logits, logprobs_from_logits_v2
 
 # more rows than one log_softmax chunk
@@ -90,3 +91,52 @@ def test_greedy_temperature_reports_unscaled_log_probs_like_the_vllm_sampler():
     temperature = torch.tensor([0.0, 1e-6, 0.0, 1.0, 0.0, 0.0])
     out = logprobs_from_logits(logits, labels, batch_invariant=True, temperature=temperature)
     assert torch.equal(out, _reference(logits, labels))
+
+
+def _v2_rowwise_reference(logits, labels):
+    # The pre-#9374 implementation: one iteration per leading-dimension slice.
+    if logits.dtype in [torch.float32, torch.float64]:
+        logits_labels = torch.gather(logits, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
+        logsumexp_values = torch.stack([torch.logsumexp(logit, dim=-1) for logit in logits])
+        return logits_labels - logsumexp_values
+    return torch.stack(
+        [
+            torch.log_softmax(row_logits, dim=-1).gather(dim=-1, index=row_labels.unsqueeze(-1)).squeeze(-1)
+            for row_logits, row_labels in zip(logits, labels, strict=True)
+        ]
+    )
+
+
+def test_v2_chunked_rows_match_rowwise_reference(monkeypatch):
+    # 64 elements per chunk over a 32-wide vocab forces 2-row chunks, so the
+    # 2-D remove-padding shape and the 3-D shape both cross chunk boundaries.
+    monkeypatch.setattr(torch_functional, "_LOGPROBS_V2_CHUNK_ELEMENTS", 64)
+    torch.manual_seed(0)
+    for dtype in [torch.bfloat16, torch.float32]:
+        for shape in [(37, 32), (3, 5, 32)]:
+            logits = torch.randn(shape, dtype=dtype) * 4
+            labels = torch.randint(0, 32, shape[:-1])
+            out = logprobs_from_logits_v2(logits, labels)
+            assert out.shape == labels.shape
+            assert out.dtype == dtype
+            assert torch.equal(out, _v2_rowwise_reference(logits, labels))
+
+
+def test_v2_chunked_backward_matches_rowwise_reference(monkeypatch):
+    monkeypatch.setattr(torch_functional, "_LOGPROBS_V2_CHUNK_ELEMENTS", 64)
+    torch.manual_seed(0)
+    logits = (torch.randn(37, 32, dtype=torch.bfloat16) * 4).requires_grad_()
+    labels = torch.randint(0, 32, (37,))
+    ref_logits = logits.detach().clone().requires_grad_()
+    grad_out = torch.randn(37, dtype=torch.bfloat16)
+    logprobs_from_logits_v2(logits, labels).backward(grad_out)
+    _v2_rowwise_reference(ref_logits, labels).backward(grad_out)
+    assert torch.equal(logits.grad, ref_logits.grad)
+
+
+def test_v2_empty_rows():
+    logits = torch.empty(0, 32, dtype=torch.bfloat16)
+    labels = torch.empty(0, dtype=torch.long)
+    out = logprobs_from_logits_v2(logits, labels)
+    assert out.shape == (0,)
+    assert out.dtype == torch.bfloat16
