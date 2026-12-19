@@ -1097,10 +1097,12 @@ class EngineEvalModeCtx(BaseEngineCtx):
         set_ulysses_sequence_parallel_group(self.prev_sp_group)
 
         # https://pytorch.org/docs/stable/notes/fsdp.html#fsdp-notes
-        # unshard the root FSDP module
-        if self.engine.engine_config.fsdp_size > 1:
+        # Reshard the root using the resolved mesh: fsdp_size=-1 selects all ranks.
+        if self.engine.device_mesh["fsdp"].size() > 1:
             if fsdp_version(self.engine.module) == 1:
-                self.engine.module._handle.reshard(True)
+                # The context may exit before the first forward has triggered lazy initialization.
+                if self.engine.module._is_root is not None and self.engine.module._handle is not None:
+                    self.engine.module._handle.reshard(True)
             elif fsdp_version(self.engine.module) == 2:
                 self.engine.module.reshard()
 
