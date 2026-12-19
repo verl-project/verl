@@ -13,21 +13,23 @@
 # limitations under the License.
 import importlib.machinery
 import importlib.util
+import logging
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from omegaconf import MISSING
-from transformers import AutoConfig
 
 from verl.base_config import BaseConfig
 from verl.plugin.platform import get_platform
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.misc.fs import copy_to_local
 from verl.utils.misc.import_utils import import_external_libs
-from verl.utils.tensor.model import get_generation_config, update_model_config
+from verl.utils.tensor.model import get_auto_config_with_vllm_fallback, get_generation_config, update_model_config
 
 __all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "resolve_fused_kernel_backend"]
+
+logger = logging.getLogger(__name__)
 
 _AUTO_FUSED_KERNEL_BACKEND = "auto"
 _ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
@@ -280,22 +282,29 @@ class HFModelConfig(BaseConfig):
 
         # construct hf_config
         attn_implementation = self.override_config.get("attn_implementation", "flash_attention_2")
-        try:
-            self.hf_config = AutoConfig.from_pretrained(
-                self.local_hf_config_path,
-                trust_remote_code=self.trust_remote_code,
-                attn_implementation=attn_implementation,
-            )
-        except ValueError as error:
-            lookup_error = error.__cause__ or error.__context__
-            if not isinstance(lookup_error, KeyError) or lookup_error.args != ("deepseek_v4",):
-                raise
-            from vllm.transformers_utils.config import get_config
+        self.hf_config = get_auto_config_with_vllm_fallback(
+            self.local_hf_config_path,
+            trust_remote_code=self.trust_remote_code,
+            attn_implementation=attn_implementation,
+        )
 
-            self.hf_config = get_config(
-                self.local_hf_config_path,
-                trust_remote_code=self.trust_remote_code,
-                attn_implementation=attn_implementation,
+        # DeepSeek-V4.1 vision checkpoints ship image preprocessing as plain
+        # functions instead of a HuggingFace ProcessorMixin, so hf_processor()
+        # above returns None and RLHFDataset cannot place image spans. Build the
+        # reference-backed processor here; it renders the V4 template and expands
+        # <｜deepseek_image｜> exactly like vLLM does.
+        if (
+            self.processor is None
+            and getattr(self.hf_config, "model_type", None) == "deepseek_v41"
+            and getattr(self.hf_config, "vision_n_layers", 0) > 0
+        ):
+            from verl.utils.tokenizer.deepseek_v41_vl import build_deepseek_v41_vl_processor
+
+            self.processor = build_deepseek_v41_vl_processor(self.tokenizer, self.local_hf_config_path)
+            logger.info(
+                "Built DeepSeek-V4.1 VL processor (vision_n_layers=%d, image_token_id=%d)",
+                self.hf_config.vision_n_layers,
+                self.processor.image_token_id,
             )
 
         override_config_kwargs = {}
