@@ -1186,6 +1186,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         hdfs_path: str = None,
         global_step: int = 0,
         max_ckpt_to_keep=None,
+        blocking: bool = False,
         snapshot_cpu_tensors: bool = False,
     ):
         """Save a Megatron checkpoint under ``local_path`` (layout schema v2).
@@ -1319,7 +1320,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             ),
             snapshot_cpu_tensors=snapshot_cpu_tensors,
         )
-        if self.checkpoint_config.async_save and snapshot_cpu_tensors and not cpu_snapshot_safe:
+        if self.checkpoint_config.async_save and (blocking or (snapshot_cpu_tensors and not cpu_snapshot_safe)):
             from megatron.core.dist_checkpointing.strategies.base import async_calls
 
             async_calls.maybe_finalize_async_calls(blocking=True)

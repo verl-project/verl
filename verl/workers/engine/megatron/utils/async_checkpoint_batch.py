@@ -88,6 +88,16 @@ def _cpu_snapshot_mask(request):
     return tuple(masks)
 
 
+def _has_unsnapshotted_native_cpu_tensors(request) -> bool:
+    """Return True when a native MCore preload would expose live CPU tensors without cloning."""
+    if request.async_fn is None:
+        return False
+    _, preload = _native_mcore_functions()
+    if preload is None or not isinstance(request.preload_fn, partial) or request.preload_fn.func is not preload:
+        return False
+    return any(tensor.device.type == "cpu" for bucket in request.async_fn_args[1] for _, tensor in bucket[2][1])
+
+
 def _write_batch(writes, staged, _unused):
     if len(writes) != len(staged):
         raise RuntimeError("Checkpoint batch staging count does not match the write count")
@@ -171,6 +181,9 @@ def coalesce_async_requests(requests, max_staging_bytes, agree, *, snapshot_cpu_
                 local_ok = False
                 break
             cpu_masks.append(mask)
+        elif _has_unsnapshotted_native_cpu_tensors(request):
+            local_ok = False
+            break
     estimated_bytes = sum(estimates)
     local_ok = local_ok and estimated_bytes <= max_staging_bytes
     if not agree(local_ok):

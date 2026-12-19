@@ -818,6 +818,7 @@ class MegatronEngine(BaseEngine):
         else:
             optimizer_overrides = getattr(optimizer_config, "override_optimizer_config", None) or {}
         snapshot_cpu_tensors = False
+        blocking = False
         if (
             self.checkpoint_config is not None
             and self.checkpoint_config.async_save
@@ -828,13 +829,30 @@ class MegatronEngine(BaseEngine):
             snapshot_cpu_tensors = getattr(self.checkpoint_config, "async_save_cpu_offload_snapshot", False)
             if type(snapshot_cpu_tensors) is not bool:
                 raise ValueError("async_save_cpu_offload_snapshot must be a boolean")
-        snapshot_kwargs = {"snapshot_cpu_tensors": True} if snapshot_cpu_tensors else {}
+            batch_limit_mib = getattr(self.checkpoint_config, "async_save_coalesce_max_staging_mib", 0)
+            if (
+                not snapshot_cpu_tensors
+                and isinstance(batch_limit_mib, int)
+                and not isinstance(batch_limit_mib, bool)
+                and batch_limit_mib > 0
+            ):
+                blocking = True
+                logger.warning(
+                    "Coalesced async_save with CPU optimizer offload requires "
+                    "async_save_cpu_offload_snapshot=True to overlap safely; "
+                    "draining checkpoint writes before returning."
+                )
+        save_kwargs = {}
+        if blocking:
+            save_kwargs["blocking"] = True
+        if snapshot_cpu_tensors:
+            save_kwargs["snapshot_cpu_tensors"] = True
         self.checkpoint_mananager.save_checkpoint(
             local_path=local_path,
             hdfs_path=hdfs_path,
             global_step=global_step,
             max_ckpt_to_keep=max_ckpt_to_keep,
-            **snapshot_kwargs,
+            **save_kwargs,
         )
         torch.distributed.barrier()
         if self._is_offload_param:

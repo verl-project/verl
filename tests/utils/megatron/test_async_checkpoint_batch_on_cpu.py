@@ -110,6 +110,78 @@ def test_cpu_snapshot_falls_back_if_budget_or_any_rank_rejects(monkeypatch, limi
     assert result is requests and size is None
 
 
+def test_native_cpu_tensors_never_coalesce_without_cpu_snapshot(monkeypatch):
+    monkeypatch.setattr(module, "_native_mcore_functions", lambda: (_native_writer, _native_preload))
+    requests = [_native_request(torch.ones(1)), _native_request(torch.ones(1))]
+    decisions = []
+    result, size = coalesce_async_requests(
+        requests, 1024, lambda eligible: decisions.append(eligible) or eligible, snapshot_cpu_tensors=False
+    )
+    assert result is requests and size is None and decisions == [False]
+
+
+def test_engine_save_drains_synchronously_when_cpu_offload_lacks_snapshot():
+    path = SOURCE.parents[1] / "transformer_impl.py"
+    tree = ast.parse(path.read_text())
+    engine_cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MegatronEngine")
+    method = next(
+        node for node in engine_cls.body if isinstance(node, ast.FunctionDef) and node.name == "save_checkpoint"
+    )
+    module_ast = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
+
+    warnings = []
+    calls = []
+    namespace = {
+        "get_megatron_module_device": lambda _mod: "cuda",
+        "load_megatron_model_to_gpu": lambda *_a, **_kw: None,
+        "offload_megatron_model_to_cpu": lambda *_a, **_kw: None,
+        "logger": SimpleNamespace(warning=warnings.append),
+        "torch": SimpleNamespace(distributed=SimpleNamespace(barrier=lambda: None)),
+    }
+    exec(compile(module_ast, str(path), "exec"), namespace)
+
+    engine_stub = SimpleNamespace(
+        module=object(),
+        _is_offload_param=False,
+        _is_offload_optimizer=True,
+        optimizer_config={},
+        checkpoint_config=SimpleNamespace(
+            async_save=True,
+            async_save_coalesce_max_staging_mib=1024,
+            async_save_cpu_offload_snapshot=False,
+        ),
+        checkpoint_mananager=SimpleNamespace(save_checkpoint=lambda **kw: calls.append(kw)),
+    )
+    namespace["save_checkpoint"](engine_stub, local_path="/tmp/ckpt", global_step=3)
+    assert calls == [
+        {"local_path": "/tmp/ckpt", "hdfs_path": None, "global_step": 3, "max_ckpt_to_keep": None, "blocking": True}
+    ]
+    assert len(warnings) == 1
+
+    calls.clear()
+    warnings.clear()
+    engine_stub.checkpoint_config.async_save_coalesce_max_staging_mib = 0
+    namespace["save_checkpoint"](engine_stub, local_path="/tmp/ckpt", global_step=5)
+    assert calls == [{"local_path": "/tmp/ckpt", "hdfs_path": None, "global_step": 5, "max_ckpt_to_keep": None}]
+    assert warnings == []
+
+    calls.clear()
+    warnings.clear()
+    engine_stub.checkpoint_config.async_save_coalesce_max_staging_mib = 1024
+    engine_stub.checkpoint_config.async_save_cpu_offload_snapshot = True
+    namespace["save_checkpoint"](engine_stub, local_path="/tmp/ckpt", global_step=4)
+    assert calls == [
+        {
+            "local_path": "/tmp/ckpt",
+            "hdfs_path": None,
+            "global_step": 4,
+            "max_ckpt_to_keep": None,
+            "snapshot_cpu_tensors": True,
+        }
+    ]
+    assert warnings == []
+
+
 def test_batch_stages_every_state_before_any_write_and_preserves_callbacks():
     events = []
     model = torch.tensor([1.0, 2.0])
