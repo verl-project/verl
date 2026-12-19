@@ -461,6 +461,14 @@ actor_rollout_ref:
       transfer_backend: nixl
       bootstrap_port: null
       ib_device: null
+    remote:
+      _target_: verl.workers.config.RemoteRolloutConfig
+      endpoints: []
+      api_key: null
+      request_timeout_s: 600.0
+      control_timeout_s: 300.0
+      health_check_timeout_s: 120.0
+      max_retries: 3
   model:
     _target_: verl.workers.config.HFModelConfig
     path: ~/models/deepseek-llm-7b-chat
