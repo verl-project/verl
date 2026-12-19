@@ -142,7 +142,8 @@ def test_update_actor_passes_score_centering_flag(score_centering):
     assert batch.extra_info["score_centering"] is score_centering
 
 
-def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):
+@pytest.fixture
+def fit_trainer(monkeypatch):
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.trainer_mode = "sync"
     trainer.config = OmegaConf.create(
@@ -185,7 +186,7 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
     trainer._compute_metrics = lambda *_args, **_kwargs: None
     trainer._shutdown_dump_executor = lambda: events.append(("shutdown",))
 
-    logger = SimpleNamespace(log=lambda **_kwargs: None)
+    logger = SimpleNamespace(log=lambda *, data, step: events.append(("log", step, data)))
     monkeypatch.setattr(trainer_module, "Tracking", lambda **_kwargs: logger)
     monkeypatch.setattr(trainer_module, "ValidationGenerationsLogger", lambda **_kwargs: SimpleNamespace())
     monkeypatch.setattr(
@@ -201,6 +202,37 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
     )
     monkeypatch.setattr(trainer_module, "pprint", lambda *_args, **_kwargs: None)
 
+    return trainer, events
+
+
+@pytest.mark.parametrize("val_only", [False, True])
+@pytest.mark.parametrize("val_before_train", [False, True])
+def test_fit_initial_validation(fit_trainer, val_only, val_before_train):
+    trainer, events = fit_trainer
+    trainer.config.trainer.val_only = val_only
+    trainer.config.trainer.val_before_train = val_before_train
+    val_metrics = {"val/acc": 1.0}
+    trainer.on_validate_begin = lambda: events.append(("validate_begin",))
+    trainer._validate = lambda: events.append(("validate",)) or val_metrics
+    trainer.on_validate_end = lambda: events.append(("validate_end",))
+    trainer.close_dataloaders = lambda: events.append(("close",))
+
+    trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
+
+    validation = [("validate_begin",), ("validate",), ("validate_end",), ("log", 0, val_metrics)]
+    if val_only:
+        assert events == [*validation, ("shutdown",), ("close",)]
+        assert trainer.global_steps == 0
+    else:
+        assert events.count(("validate",)) == int(val_before_train)
+        if val_before_train:
+            assert events[: len(validation)] == validation
+        assert ("step",) in events
+        assert ("save",) in events
+
+
+def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(fit_trainer):
+    trainer, events = fit_trainer
     trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
 
     assert events.index(("load", "/resume/global_step_0", 1)) < events.index(("step",))

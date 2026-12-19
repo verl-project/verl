@@ -501,15 +501,15 @@ class PPOTrainer(ABC):
             experiment_name=self.config.trainer.experiment_name,
         )
 
-        # perform validation before training
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             self.on_validate_begin()
             val_metrics = self._validate()
             self.on_validate_end()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             self.logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 self._shutdown_dump_executor()
                 return
 
