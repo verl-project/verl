@@ -564,6 +564,9 @@ class MiniMaxToolParser(ToolParser):
 class KimiToolParser(ToolParser):
     """Tool parser for Kimi K2-family special-token function calls."""
 
+    _canonical_tool_call_id_regex = regex.compile(r"functions\.(.+):\d+")
+    _trailing_index_regex = regex.compile(r"[-:.]\d+$")
+
     def __init__(self, tokenizer) -> None:
         super().__init__(tokenizer)
         self.tool_calls_section_start_token = "<|tool_calls_section_begin|>"
@@ -604,10 +607,30 @@ class KimiToolParser(ToolParser):
         if raw_name in tool_names:
             return raw_name
 
-        compact_raw_name = raw_name.lower().replace("-", "_")
-        substring_matches = [name for name in tool_names if name.lower() in compact_raw_name]
-        if len(substring_matches) == 1:
-            return substring_matches[0]
+        # Kimi emits tool call ids as ``functions.<name>:<index>``. Read the name from that form
+        # first, so a tool whose name contains another tool's name is not confused with it.
+        canonical_match = KimiToolParser._canonical_tool_call_id_regex.fullmatch(raw_name)
+        if canonical_match and canonical_match.group(1) in tool_names:
+            return canonical_match.group(1)
+
+        # Match with the trailing call index dropped first, so the index in ``call-search-0`` is not
+        # read as part of a tool named ``search_0``. An index follows ``-``, ``:`` or ``.``; a number
+        # after ``_`` belongs to the name. Use the whole id only when that finds nothing.
+        lowered_raw_name = raw_name.lower()
+        without_index = KimiToolParser._trailing_index_regex.sub("", lowered_raw_name)
+        for candidate in (without_index.replace("-", "_"), lowered_raw_name.replace("-", "_")):
+            substring_matches = [name for name in tool_names if name.lower() in candidate]
+            if not substring_matches:
+                continue
+            # With nested names (``search`` inside ``web_search``) the id names the longest one.
+            # Names that differ only by case are not nested, so they stay ambiguous.
+            longest = max(substring_matches, key=len)
+            if all(
+                name is longest or (name.lower() != longest.lower() and name.lower() in longest.lower())
+                for name in substring_matches
+            ):
+                return longest
+            break
 
         argument_keys = set(arguments)
         schema_matches = []
