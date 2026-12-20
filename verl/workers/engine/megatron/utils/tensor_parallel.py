@@ -106,13 +106,27 @@ def get_tensor_parallel_partition_stride(param):
     return param.partition_stride
 
 
+def _shifted_logits(p, x, peak, mean=None):
+    shifted = x - peak
+    if mean is not None:
+        shifted.sub_(mean)
+    # A finite FP16 mask can overflow to -inf after shifting. Avoid 0 * -inf.
+    return shifted.masked_fill_(p == 0, 0)
+
+
+@torch.compile(dynamic=True)
+def _mul_reduce(p, x, peak):
+    return _shifted_logits(p, x, peak).mul_(p).sum(dim=-1, keepdim=True)
+
+
+@torch.compile(dynamic=True)
+def _mul_shifted_(p, x, peak, mean):
+    p.mul_(_shifted_logits(p, x, peak, mean))
+
+
 class _VocabParallelEntropy(torch.autograd.Function):
     @staticmethod
     def forward(ctx, vocab_parallel_logits: torch.Tensor, inplace_backward: bool = True) -> torch.Tensor:
-        @torch.compile(dynamic=True)
-        def mul_reduce(a, b):
-            return (a * b).sum(dim=-1, keepdim=True)
-
         logits_max = vocab_parallel_logits.max(dim=-1, keepdim=True).values
         dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=mpu.get_tensor_model_parallel_group())
         normalized_vocab_parallel_logits = vocab_parallel_logits - logits_max
@@ -120,24 +134,22 @@ class _VocabParallelEntropy(torch.autograd.Function):
         normalized_sum_exp_logits = normalized_exp_logits.sum(dim=-1, keepdim=True)
         dist.all_reduce(normalized_sum_exp_logits, group=mpu.get_tensor_model_parallel_group())
         softmax_logits = normalized_exp_logits.div_(normalized_sum_exp_logits)
-        sum_softmax_times_logits = mul_reduce(softmax_logits, vocab_parallel_logits)
+        sum_softmax_times_logits = _mul_reduce(softmax_logits, vocab_parallel_logits, logits_max)
         dist.all_reduce(sum_softmax_times_logits, group=mpu.get_tensor_model_parallel_group())
-        entropy = logits_max + normalized_sum_exp_logits.log() - sum_softmax_times_logits
-        ctx.save_for_backward(vocab_parallel_logits, softmax_logits, sum_softmax_times_logits)
+        entropy = normalized_sum_exp_logits.log() - sum_softmax_times_logits
+        ctx.save_for_backward(vocab_parallel_logits, softmax_logits, sum_softmax_times_logits, logits_max)
         ctx.inplace_backward = inplace_backward
         return entropy.squeeze(dim=-1)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
-        vocab_parallel_logits, softmax_logits, sum_softmax_times_logits = ctx.saved_tensors
-        # reuse softmax_logits as grad
+        vocab_parallel_logits, softmax_logits, sum_softmax_times_logits, logits_max = ctx.saved_tensors
+        # Reuse softmax_logits as grad without modifying the input logits.
         if ctx.inplace_backward:
-            vocab_parallel_logits.sub_(sum_softmax_times_logits)
-            softmax_logits.mul_(vocab_parallel_logits)
-            # recover vocab_parallel_logits
-            vocab_parallel_logits.add_(sum_softmax_times_logits)
+            _mul_shifted_(softmax_logits, vocab_parallel_logits, logits_max, sum_softmax_times_logits)
         else:
-            softmax_logits.mul_(vocab_parallel_logits - sum_softmax_times_logits)
+            shifted = _shifted_logits(softmax_logits, vocab_parallel_logits, logits_max, sum_softmax_times_logits)
+            softmax_logits.mul_(shifted)
         softmax_logits.mul_(grad_output.unsqueeze(dim=-1))
         softmax_logits.mul_(-1)
         return softmax_logits, None
@@ -168,7 +180,7 @@ def vocab_parallel_entropy_with_chunking(vocab_parallel_logits: torch.Tensor, ch
 
     for i in range(0, vocab_parallel_logits.shape[1], chunk_size):
         logits_chunk = vocab_parallel_logits[:, i : i + chunk_size, :]
-        # Chunks are views of one tensor: an in-place backward on one invalidates the others.
+        # Use eager backward here since the temporary is limited to one chunk.
         entropy_chunk = _VocabParallelEntropy.apply(logits_chunk, False)
         entropy[:, i : i + chunk_size] = entropy_chunk
 
