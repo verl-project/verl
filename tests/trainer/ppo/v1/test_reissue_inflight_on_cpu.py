@@ -32,6 +32,7 @@ round-trip that backs checkpoint consistency (matching ``save_checkpoint``/
 """
 
 import uuid
+from collections import defaultdict
 
 import numpy as np
 import pytest
@@ -80,6 +81,16 @@ def _make_dataloader_stub(global_steps: int = 8):
     stub.default_rollout_n = 1
     stub._default_rollout_n = lambda _partition_id: 1
     stub.agent_loop_manager = FakeAgentLoopManager()
+    stub.partitions = defaultdict(dict)
+    stub.pending_keys = defaultdict(set)
+    stub.running_keys = defaultdict(set)
+    stub.finished_keys = defaultdict(set)
+    stub.failure_keys = defaultdict(set)
+    stub.running_session_keys = defaultdict(set)
+    stub.finished_session_keys = defaultdict(set)
+    stub.failure_session_keys = defaultdict(set)
+    stub.prompt_global_steps = defaultdict(dict)
+    stub.prompt_rollout_n = defaultdict(dict)
     return stub
 
 
@@ -534,17 +545,25 @@ def test_checkpoint_save_load_packs_heterogeneous_rollout_n_and_legacy_groups(tq
             tag={"is_session": True, "status": status, "session_id": sid},
         )
 
-    uid_six, uid_two_done, uid_one_empty, uid_legacy = _uid(), _uid(), _uid(), _uid()
+    uid_six, uid_two_done, uid_one_empty, uid_legacy, uid_failed_only = (
+        _uid(),
+        _uid(),
+        _uid(),
+        _uid(),
+        _uid(),
+    )
     _submit_prompt(partition_id, uid_six, "running", global_steps=4, rollout_n=6)
     _submit_prompt(partition_id, uid_two_done, "running", global_steps=4, rollout_n=2)
     _submit_prompt(partition_id, uid_one_empty, "pending", global_steps=2, rollout_n=1)
     _submit_prompt(partition_id, uid_legacy, "running", global_steps=3, rollout_n=None)
+    _submit_prompt(partition_id, uid_failed_only, "running", global_steps=3, rollout_n=3)
 
     for sid in range(4):
         _put_session(uid_six, sid, status="finished" if sid in (0, 3) else "running", global_steps=4, segments=2)
     for sid in range(2):
         _put_session(uid_two_done, sid, status="finished", global_steps=4, marker=9)
     _put_session(uid_legacy, 1, status="finished", global_steps=3, marker=5)
+    _put_session(uid_failed_only, 0, status="failure", global_steps=3, marker=11)
 
     ckpt_dir = str(tmp_path / "heterogeneous_tq")
     tq.save_checkpoint(ckpt_dir, metadata={"global_steps": 4})
@@ -554,16 +573,27 @@ def test_checkpoint_save_load_packs_heterogeneous_rollout_n_and_legacy_groups(tq
     stub = _make_dataloader_stub(global_steps=6)
     stub.default_rollout_n = 4
     try:
+        # Before recovery, uid_failed_only's failed session releases 1 watermark slot:
+        # (6 - 2) + (2 - 2) + (1 - 0) + (4 - 1) + (3 - 1) == 10.
+        stub._sync_metadata_from_transfer_queue()
+        assert stub.unfinished_session_count(partition_id) == 10
+
         # Repeat recovery before any reissued sessions complete: must stay idempotent.
         for _ in range(2):
             stub.agent_loop_manager.batches.clear()
-            assert stub._reissue_inflight_prompts(partition_id) == 3
+            assert stub._reissue_inflight_prompts(partition_id) == 4
             batch = stub.agent_loop_manager.batches[0]
             assert dict(zip(list(batch["uid"]), list(batch["__rollout_n__"]), strict=True)) == {
                 uid_six: 4,
                 uid_one_empty: 1,
                 uid_legacy: 3,
+                uid_failed_only: 3,
             }
+
+            # Recovery discards the failed session and re-requests all 3 slots for uid_failed_only:
+            # (6 - 2) + (1 - 0) + (4 - 1) + (3 - 0) == 11.
+            stub._sync_metadata_from_transfer_queue()
+            assert stub.unfinished_session_count(partition_id) == 11
 
             remaining = tq.kv_list(partition_id=partition_id)[partition_id]
             assert remaining[uid_six] == {"is_prompt": True, "status": "pending", "global_steps": 4, "rollout_n": 6}
@@ -580,6 +610,12 @@ def test_checkpoint_save_load_packs_heterogeneous_rollout_n_and_legacy_groups(tq
                 "rollout_n": 1,
             }
             assert remaining[uid_legacy] == {"is_prompt": True, "status": "pending", "global_steps": 3}
+            assert remaining[uid_failed_only] == {
+                "is_prompt": True,
+                "status": "pending",
+                "global_steps": 6,
+                "rollout_n": 3,
+            }
 
             # uid_six: completed {0, 3} packed into tail {4, 5}, freeing prefix {0..3}.
             for new_sid, old_sid in [(4, 0), (5, 3)]:
@@ -592,5 +628,7 @@ def test_checkpoint_save_load_packs_heterogeneous_rollout_n_and_legacy_groups(tq
             assert not any(f"{uid_six}_{sid}" in remaining for sid in range(4))
             assert remaining[f"{uid_legacy}_3"]["status"] == "finished"
             assert f"{uid_legacy}_1" not in remaining
+            assert f"{uid_failed_only}_0" not in remaining
+            assert f"{uid_failed_only}_0_0" not in remaining
     finally:
         _clear_partition(partition_id)
