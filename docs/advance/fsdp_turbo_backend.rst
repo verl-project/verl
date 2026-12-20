@@ -264,6 +264,45 @@ Both enable the dense-model fused kernels (``model_name_or_path=qwen3_5``,
 1 training step (``FSDP_SIZE=8``); the nightly script runs for 5
 (``FSDP_SIZE=4``).
 
+Qwen4 MoE with frozen n-gram tables on Ascend
+---------------------------------------------
+
+The Qwen4-35B-A3B GRPO example uses the Qwen4 MoE implementation in FSDP-Turbo,
+Transformers 5.26.0 and a Qwen4-capable vLLM and vLLM-Ascend installation.
+It sets ``fsdp_config.freeze_ple_embeddings=true`` for the actor and reference
+model. Only the BF16 lookup tables are frozen. The projections, gates and
+convolutions stay trainable. Use this mode without LoRA or vocabulary parallelism.
+
+The example enables Rollout Routing Replay (R3) for the actor by default.
+It requires FSDP-Turbo replay support in verl, a Qwen4 MoE router that calls
+``resolve_router_replay`` in FSDP-Turbo, and a vLLM build that returns routed
+expert IDs. The reference model retains its native routing.
+
+All workers must see the same immutable, indexed safetensors checkpoint under
+``MODEL_PATH``. Each host maps one copy of each table per model across its local
+ranks. Reserve about 38.15 GiB of free space for the 35B table in ``/dev/shm``
+or set ``VERL_NGRAM_DIR`` to a writable, node-local directory shared by the
+workers. Hostnames must distinguish nodes. Mappings remain valid after the
+temporary files are unlinked.
+
+The rollout worker loads frozen rows from the original checkpoint on first
+weight sync and restores them after sleep if needed. Training checkpoints
+omit the tables and require the same original model on resume. Standalone
+``hf_model`` exports include the BF16 shards. Use a fresh ``CHECKPOINT_DIR``
+when switching from a trainable embedding run.
+
+Set ``TRAIN_FILE`` and ``TEST_FILE`` for your dataset. Inspect overrides with
+``--dry-run`` before launching. Select ``a5`` (8 devices) or ``a3`` (16 devices).
+The A5 system test saves at step 2 and resumes in a fresh process for step 3.
+At each step it checks that the mean absolute difference between rollout and
+old-policy log probabilities is below 0.01 and that the actor's update forward
+matches its old-policy forward on all valid response tokens.
+
+.. code-block:: bash
+
+   bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh a5 --dry-run
+   bash tests/special_npu/run_qwen4_35b_fsdp_turbo.sh
+
 Source of truth
 ---------------
 

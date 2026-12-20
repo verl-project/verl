@@ -22,8 +22,20 @@ from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
 
 
+class _Float32LMHead(torch.nn.Linear):
+    """Project the same BF16 parameters as vLLM without rounding the logits to BF16."""
+
+    def forward(self, hidden_states, loss_function=None, labels=None):
+        if loss_function is not None:
+            return loss_function(hidden_states, self.weight, self.bias, labels)
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            return torch.nn.functional.linear(hidden_states.float(), self.weight.float())
+
+
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+    _fp32_head = False
+
     def _init_device_mesh(self):
         super()._init_device_mesh()
         self._init_turbo_config()
@@ -75,6 +87,24 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_cp_enabled():
             self._process_cp_config()
 
+    def _init_language_model(self, model_cls, torch_dtype):
+        if not getattr(self.engine_config, "freeze_ple_embeddings", False):
+            return super()._init_language_model(model_cls, torch_dtype)
+
+        from fsdp_turbo.utils.dtype import get_dtype
+
+        from .frozen_ngram import init_frozen_ngram_model
+
+        config = self.model_config.hf_config
+        if config.model_type != "qwen4_moe" or self._is_lora:
+            raise ValueError("freeze_ple_embeddings requires a non-LoRA qwen4_moe model")
+        distributed = self.fsdp_turbo_config.distributed
+        if distributed.vocab_parallel_size != 1 or distributed.vp_plan is not None:
+            raise ValueError("Frozen CPU n-gram lookup is incompatible with vocabulary parallelism")
+        param_dtype = distributed.fsdp_plan.param_dtype
+        output_dtype = get_dtype(param_dtype) if param_dtype else torch_dtype
+        return init_frozen_ngram_model(model_cls, config, self.model_config.local_path, torch_dtype, output_dtype)
+
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
@@ -101,6 +131,25 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
+        config = getattr(module, "config", None)
+        is_qwen4 = getattr(config, "model_type", None) == "qwen4_moe"
+        self._fp32_head = is_qwen4 and getattr(config, "head_dtype", None) == "float32"
+        if self._fp32_head:
+            if self.model_config.use_fused_kernels:
+                raise ValueError("Qwen4 FP32 projection requires model.use_fused_kernels=False")
+            head = module.lm_head
+            if (
+                not isinstance(head, torch.nn.Linear)
+                or type(head).__name__ not in ("Linear", "Qwen4MoeLMHead")
+                or head.bias is not None
+            ):
+                raise ValueError("The Qwen4 FP32 head requires an unquantized, bias-free Linear")
+            # Keep the parameter object, its state-dict key and optimizer state.
+            module.lm_head = _Float32LMHead(head.in_features, head.out_features, bias=False, device="meta")
+            module.lm_head.weight = head.weight
+            # FSDP wraps both the head and the root; preserve native output dtypes.
+            self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
+
         full_state = module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
@@ -114,7 +163,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if getattr(self.engine_config, "freeze_ple_embeddings", False):
+            from .frozen_ngram import materialize_frozen_tables
 
+            materialize_frozen_tables(module, self.model_config.local_path)
         return module
 
     def prepare_model_inputs(self, micro_batch):
@@ -171,6 +223,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         model_inputs["routed_experts"] = targets.unsqueeze(0)
         return model_inputs, output_args
 
+    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
+        if self._fp32_head and output.logits.dtype != torch.float32:
+            raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
+        return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
+
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         weights, peft_config = super()._get_per_tensor_param(
             layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
@@ -186,6 +243,13 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
             if callable(export_weights):
                 weights = export_weights(weights)
+        elif getattr(getattr(self, "engine_config", None), "freeze_ple_embeddings", False):
+            from itertools import chain
+
+            from .frozen_ngram import iter_frozen_weights
+
+            # Only standalone HF exports need the frozen rows omitted from rollout sync.
+            weights = chain(weights, iter_frozen_weights(self.module))
         return weights, peft_config
 
     def _is_cp_enabled(self):

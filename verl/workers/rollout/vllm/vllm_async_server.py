@@ -25,6 +25,7 @@ from pprint import pprint
 from typing import Any, Callable, Optional
 
 import ray
+import torch
 import vllm.entrypoints.cli.serve
 from packaging import version
 from ray.actor import ActorHandle
@@ -567,7 +568,16 @@ class vLLMHttpServer:
             # releases either lack the feature or under-size the routed-experts host
             # buffer and crash with an IndexError. Fail fast with an actionable message
             # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
+            # Untagged vLLM source builds can report 0.1.dev despite supporting
+            # KV-group-aware routed experts via the auxiliary output connector.
+            fields = getattr(AsyncEngineArgs, "__dataclass_fields__", {})
+            qwen4_dev_build = (
+                _VLLM_VERSION.is_devrelease
+                and getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+                and "enable_return_routed_experts" in fields
+                and "aux_output_config" in fields
+            )
+            if _VLLM_VERSION < version.parse("0.22.0") and not qwen4_dev_build:
                 raise RuntimeError(
                     "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
                     f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
@@ -609,6 +619,13 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        hf_config = self.model_config.hf_config
+        if (
+            getattr(hf_config, "model_type", None) == "qwen4_moe"
+            and getattr(hf_config, "head_dtype", None) == "float32"
+            and getattr(vllm_config.model_config, "head_dtype", None) != torch.float32
+        ):
+            raise RuntimeError("Qwen4 FP32 head requires rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32")
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
