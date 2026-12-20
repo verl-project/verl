@@ -2,8 +2,8 @@
 # Intel GPU (XPU) image for verl: vLLM rollout + FSDP/FSDP2 training.
 #
 # Build (from the verl repo root):
-#   docker build -f docker/xpu/Dockerfile.stable.vllm -t verl:xpu-vllm034 .
-# Pick the Intel driver release with --build-arg OMIX_VERSION: 0.4.1 (default, what vLLM v0.34.0 ships) or 0.5.0 (newer,
+#   docker build -f docker/xpu/Dockerfile.stable.vllm -t verl:xpu-vllm035 .
+# Pick the Intel driver release with --build-arg OMIX_VERSION: 0.4.1 (default, what vLLM v0.35.0 ships) or 0.5.0 (newer,
 # see the known issue above `ARG OMIX_VERSION`).
 # Behind a proxy, pass it as build args (--build-arg http_proxy=... --build-arg https_proxy=...): the Intel apt repo
 # (repositories.intel.com) is fetched during the build.
@@ -20,7 +20,7 @@ ARG UBUNTU_IMAGE=ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5
 
 # ---------------------------------------------------------------------------------------------------------------------
 # drivers: fetch the signing key of Intel's GPU apt repository. Kept in its own stage so curl and gpg are not in the image.
-# The user-mode driver (compute-runtime, IGC, Level Zero) comes from the OMIX release repo, the same source vLLM v0.34.0's
+# The user-mode driver (compute-runtime, IGC, Level Zero) comes from the OMIX release repo, the same source vLLM v0.35.0's
 # docker/Dockerfile.xpu uses. Intel no longer publishes the newer .debs as GitHub release assets (compute-runtime 26.31 /
 # 26.35 and IGC 2.40.16 / 2.41.16 have none), so the old curl-the-.debs scheme cannot follow vLLM past v0.32.
 # compute-runtime >= 26.18 is required: 26.09 reports free=0 from getMemoryInfo, which breaks vLLM's memory check.
@@ -50,7 +50,7 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
 # packages below are the ones the old .deb list had, plus the Sysman / NUMA-discovery libraries (pyzes: PCI address ->
 # NUMA node -> CPU list) that used to come from the kobuk-team PPA; OMIX ships libigsc1 and intel-metrics-library itself.
 # The first apt-get installs ca-certificates from Ubuntu's archive, which the https repo needs.
-# Default 0.4.1, as in vLLM v0.34.0's docker/Dockerfile.xpu. OMIX 0.5.0 also works (the image was run on 2x Arc Pro B60 with it),
+# Default 0.4.1, as in vLLM v0.35.0's docker/Dockerfile.xpu. OMIX 0.5.0 also works (the image was run on 2x Arc Pro B60 with it),
 # but Intel lists a known issue for it: when several GPUs copy large buffers to host memory at the same time, some copies
 # may fail with OUT_OF_DEVICE_MEMORY or DEVICE_LOST (seen on 8x Arc Pro B70; fix expected in the next OMIX release).
 # Move the default forward once that release is out.
@@ -72,7 +72,7 @@ RUN --mount=type=bind,from=drivers,source=/keys,target=/keys \
 # builder: git, uv and the whole install. Nothing from here ships except what `runtime` copies out.
 FROM runtime-base AS builder
 ARG PYTHON_VERSION=3.12
-ARG VLLM_VERSION=0.34.0
+ARG VLLM_VERSION=0.35.0
 ARG VLLM_XPU_KERNELS_INDEX=https://vllm-project.github.io/vllm-xpu-kernels/whl
 # uv >= 0.13.4 carries the fixed CA bundle (emSign incident); the installer is fetched for this exact version.
 ARG UV_VERSION=0.13.4
@@ -104,12 +104,12 @@ RUN git clone "${VERL_GIT_REPO}" /opt/verl && git -C /opt/verl checkout "${VERL_
 #   exactly by the vllm wheel) is only on its own index, as in vLLM's requirements/xpu.txt; without it the resolve fails.
 # - verl's requirements.txt + the XPU overlay. --no-config: from /opt/verl, uv would read verl's pyproject
 #   [tool.uv].override-dependencies (transformers==5.16.1, kernels<0.15 for the CUDA stack) and beat the XPU pins.
-#   transformers is NOT pinned here: it comes from the overlap of verl's own requirements.txt window (<5.19) and vLLM
-#   0.34's (>=5.16.1,<5.23), i.e. 5.18.x, and the transformers[kernels] extra brings the matching kernels release. If the
+#   transformers is NOT pinned here: it comes from the overlap of verl's own requirements.txt window (<5.25 on main) and vLLM
+#   0.35's (>=5.16.1,<5.26), i.e. 5.24.x, and the transformers[kernels] extra brings the matching kernels release. If the
 #   two windows stop overlapping, the build can fail. This needs a verl checkout whose requirements.txt allows
 #   transformers >= 5.16.1 (verl main since PR #8390); an older VERL_REF would downgrade transformers below vLLM's
 #   floor, which the check at the end of this stage rejects.
-# - XPU pins (inline): torch 2.15.0+xpu is the version vLLM 0.34.0's XPU wheel requires; torch 2.15 itself pins
+# - XPU pins (inline): torch 2.15.0+xpu is the version vLLM 0.35.0's XPU wheel requires; torch 2.15 itself pins
 #   pyzes==0.1.3 (>= 0.1.2 is needed for the device-memory query), so no pyzes override is required any more;
 #   triton-xpu follows torch's own pin; dpctl for device probing.
 #   pip>=26.2.2 and certifi>=2026.10.19 are the first releases with the corrected CA bundle (pip loads its vendored certifi
