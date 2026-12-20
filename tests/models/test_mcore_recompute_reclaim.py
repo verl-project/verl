@@ -30,7 +30,7 @@ if os.environ.get("VERL_REQUIRE_MCORE_TESTS"):
 else:
     mcore_random = pytest.importorskip("megatron.core.tensor_parallel.random")
 
-from verl.models.mcore.patch import apply_patch_megatron_recomputation_backward  # noqa: E402
+from verl.workers.engine.megatron.patch.mcore_patch import apply_patch_megatron_recomputation_backward  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() and not os.environ.get("VERL_REQUIRE_MCORE_TESTS"),

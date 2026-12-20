@@ -76,7 +76,7 @@ class RMDataset(Dataset):
 
     def _download(self):
         def _download_files():
-            from verl.utils.fs import copy, is_non_local
+            from verl.utils.misc.fs import copy, is_non_local
 
             os.makedirs(self.cache_dir, exist_ok=True)
             assert os.path.exists(self.cache_dir)
