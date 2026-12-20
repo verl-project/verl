@@ -60,6 +60,30 @@ def _get_backend_kernels(device_type: str):
     raise ValueError(f"Unsupported device type: {device_type}")
 
 
+_GENERIC_ROWS = 64
+_GENERIC_COLS = 128
+
+
+def _index_queries_by_tile(labels: torch.Tensor, vocab_start: int, vocab_size: int) -> torch.Tensor:
+    """Index local queries once per row block for both generic CUDA passes.
+
+    Each block starts with offsets for its vocabulary tiles. The remaining entries
+    encode (original query position, column in tile). Searching shard boundaries
+    excludes other ranks and padding without dropping duplicate queries.
+    """
+    rows, topk = labels.shape
+    padding = -rows % _GENERIC_ROWS
+    if padding:
+        labels = torch.nn.functional.pad(labels, (0, 0, 0, padding), value=vocab_start + vocab_size)
+    ids, positions = labels.view(-1, _GENERIC_ROWS * topk).sort(dim=1)
+    edges = torch.arange(0, vocab_size + _GENERIC_COLS, _GENERIC_COLS, device=labels.device)
+    edges.clamp_max_(vocab_size).add_(vocab_start)
+    offsets = torch.searchsorted(ids, edges.expand(ids.size(0), -1).contiguous())
+    columns = ids.sub_(vocab_start).remainder_(_GENERIC_COLS)
+    entries = positions.mul_(_GENERIC_COLS).add_(columns)
+    return torch.cat((offsets.add_(edges.numel()), entries), dim=1)
+
+
 class LinearCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -198,13 +222,15 @@ class LinearCrossEntropy(torch.autograd.Function):
                 HAS_SOFTCAP=has_softcap,
             )
         else:
+            if hidden.device.type == "cuda" and topk > 8:
+                labels = _index_queries_by_tile(labels, vocab_start, local_vocab_size)
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop(
                 local_vocab_size,
                 hidden_size,
                 topk,
                 dtype=hidden.dtype,
-                BLOCK_M=64,
-                BLOCK_N=128 if hidden.device.type == "cuda" else 256,
+                BLOCK_M=_GENERIC_ROWS,
+                BLOCK_N=_GENERIC_COLS if hidden.device.type == "cuda" else 256,
                 BLOCK_K=64,
                 VOCAB_PER_CTA=vocab_per_cta,
                 num_threads=128,
@@ -306,6 +332,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         ctx.softcap = softcap
         ctx.original_hidden_shape = original_hidden_shape
         ctx.original_labels_shape = original_labels_shape
+        ctx.topk = topk
         return logprobs.reshape(original_labels_shape), entropy.reshape(original_hidden_shape[:-1])
 
     @staticmethod
@@ -337,7 +364,7 @@ class LinearCrossEntropy(torch.autograd.Function):
 
         num_tokens, hidden_size = hidden.shape
         local_vocab_size = weight.shape[0]
-        topk = labels.shape[1]
+        topk = ctx.topk
         tp_rank = 0 if dist_process_group is None else torch.distributed.get_rank(dist_process_group)
         vocab_start = tp_rank * local_vocab_size
 
@@ -372,7 +399,7 @@ class LinearCrossEntropy(torch.autograd.Function):
             block_m, block_n, block_k = 128, 256, 64
             num_threads, num_stages, min_blocks_per_sm = 256, 2, 1
         else:
-            block_m, block_n, block_k = 64, 128, 64
+            block_m, block_n, block_k = _GENERIC_ROWS, _GENERIC_COLS, 64
             num_threads, num_stages = 128, 3
             min_blocks_per_sm = 1 if (hidden.device.type == "cuda" and topk > 8) else 2
 
@@ -404,11 +431,11 @@ class LinearCrossEntropy(torch.autograd.Function):
         )
 
         use_fast_cuda_bwd = arch_tier in ("sm100", "sm90")
+        grad_logprobs_sum = max_logits
+        if has_logprobs_grad and (use_fast_cuda_bwd or (hidden.device.type == "cuda" and topk > 8)):
+            # Every shard needs the softmax correction from all queries, including nonlocal ones.
+            grad_logprobs_sum = grad_logprobs[:, 0].contiguous() if topk == 1 else grad_logprobs.sum(dim=-1)
         if use_fast_cuda_bwd:
-            if has_logprobs_grad:
-                grad_logprobs_sum = grad_logprobs[:, 0].contiguous() if topk == 1 else grad_logprobs.sum(dim=-1)
-            else:
-                grad_logprobs_sum = max_logits
             bwd_fn = (
                 backend_kernels.linear_cross_entropy_bwd_dlogits_sm100
                 if arch_tier == "sm100"
@@ -447,7 +474,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         inv_temperature = 1.0 / temperature
         dlogits_valid = dlogits
         for vocab_offset in range(0, local_vocab_size, vocab_chunk):
-            if use_fast_cuda_bwd:
+            if hidden.device.type == "cuda":
                 dlogits_kernel(
                     hidden,
                     weight,
