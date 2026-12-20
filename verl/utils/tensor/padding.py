@@ -24,6 +24,9 @@ from verl.utils.tensor import tensordict_utils as tu
 
 
 # Copied from https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/bert_padding.py
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 class IndexFirstAxis(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, indices):
@@ -225,6 +228,8 @@ def left_right_2_no_padding(data: TensorDict) -> TensorDict:
     position_ids = data["position_ids"]  # (bs, seq_len) or # (bs, 4, seq_len)
 
     max_seq_len, max_response_len = input_ids.shape[1], response_mask.shape[1]
+    if _QWEN4_RL_ALIGNMENT:
+        data["q4_prompt_tokens"] = attention_mask[:, :max_seq_len-max_response_len].sum(dim=1)
     tu.assign_non_tensor_data(data, "max_seq_len", max_seq_len)
     tu.assign_non_tensor_data(data, "max_response_len", max_response_len)
 

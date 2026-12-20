@@ -61,6 +61,9 @@ from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
 from verl.workers.utils.losses import get_ppo_batch_prepare_fn, ppo_loss
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -651,82 +654,161 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.set_dispatch_collect(mesh_name="ref", **self.ref.get_dispatch_collect())
 
         # 2. build actor model
-        if "actor" in self.role:
-            actor_config: ActorConfig = omega_conf_to_dataclass(self.config.actor)
-            actor_config.model_config = model_config
-            distillation_config: Optional[DistillationConfig] = (
-                omega_conf_to_dataclass(self.distillation_config) if self.distillation_enabled else None
-            )
-
-            # Build the inner actor profiler config via the hydra path (same as SFT), so
-            # its tool_config entries are real dataclass instances the torch profiler can
-            # read. This gives the inner TrainingWorker a DistProfiler that shares the
-            # process-global torch profiler, so its stages annotate the same trace.
-            actor_profiler_config = (
-                omega_conf_to_dataclass(self._omega_profiler_config) if self._omega_profiler_config else None
-            )
-
-            actor_training_config = TrainingWorkerConfig(
-                model_type=actor_config.model_config.get("model_type", "language_model"),
-                model_config=actor_config.model_config,
-                engine_config=actor_config.engine,
-                optimizer_config=actor_config.optim,
-                checkpoint_config=actor_config.checkpoint,
-                profiler_config=actor_profiler_config,
-            )
-
-            assert self.config.actor.use_dynamic_bsz == self.config.rollout.log_prob_use_dynamic_bsz
-
-            # assign engine configs
-            actor_training_config.engine_config.use_dynamic_bsz = self.config.actor.use_dynamic_bsz
-            actor_training_config.engine_config.infer_max_token_len_per_gpu = (
-                self.config.rollout.log_prob_max_token_len_per_gpu
-            )
-            actor_training_config.engine_config.infer_micro_batch_size_per_gpu = (
-                self.config.rollout.log_prob_micro_batch_size_per_gpu
-            )
-            actor_training_config.engine_config.max_token_len_per_gpu = self.config.actor.ppo_max_token_len_per_gpu
-            actor_training_config.engine_config.micro_batch_size_per_gpu = (
-                self.config.actor.ppo_micro_batch_size_per_gpu
-            )
-            if getattr(actor_training_config.engine_config, "use_remove_padding", True) is False:
-                raise ValueError("Actor worker only supports `use_remove_padding=True`.")
-            actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", True)
-            if isinstance(actor_training_config.engine_config, McoreEngineConfig):
-                actor_training_config.engine_config._liger_flsce_capacity = liger_capacity
-
-            if self.config.actor.use_dynamic_bsz:
-                assert self.config.rollout.log_prob_max_token_len_per_gpu is not None
-                assert self.config.actor.ppo_max_token_len_per_gpu is not None
-            else:
-                assert self.config.rollout.log_prob_micro_batch_size_per_gpu is not None
-                assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
-            if self.distillation_enabled:
-                self.loss_fn = partial(
-                    distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
+        if _QWEN4_RL_ALIGNMENT:
+            if "actor" in self.role:
+                actor_config: ActorConfig = omega_conf_to_dataclass(self.config.actor)
+                actor_config.model_config = model_config
+                distillation_config: Optional[DistillationConfig] = (
+                    omega_conf_to_dataclass(self.distillation_config) if self.distillation_enabled else None
                 )
-            elif (actor_config.policy_loss.get("rollout_correction", None) or {}).get("score_centering", False):
-                self.loss_fn = partial(score_centering_ppo_loss, config=actor_config)
-            else:
-                self.loss_fn = partial(ppo_loss, config=actor_config)
-            self.actor = self.actor_worker_cls(config=actor_training_config)
-            self.actor.reset()
-            prepare_batch_fn = get_ppo_batch_prepare_fn(actor_config)
-            if prepare_batch_fn is None:
-                self.actor.set_loss_fn(self.loss_fn)
-            else:
-                self.actor.set_loss_fn(self.loss_fn, prepare_batch_fn=prepare_batch_fn)
-            vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
-            # vLLM accepts hyphenated option names as well.
-            vllm_engine_kwargs = {str(key).replace("-", "_"): value for key, value in vllm_engine_kwargs.items()}
-            self.actor.engine.rollout_name = self.config.rollout.name
-            self.actor.engine.vllm_enable_moe_shared_loras = bool(
-                vllm_engine_kwargs.get("enable_moe_shared_loras", False)
-            )
-            self.actor.engine.vllm_enable_mixed_moe_lora_format = bool(
-                vllm_engine_kwargs.get("enable_mixed_moe_lora_format", False)
-            )
-            self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
+
+                # Build the inner actor profiler config via the hydra path (same as SFT), so
+                # its tool_config entries are real dataclass instances the torch profiler can
+                # read. This gives the inner TrainingWorker a DistProfiler that shares the
+                # process-global torch profiler, so its stages annotate the same trace.
+                actor_profiler_config = (
+                    omega_conf_to_dataclass(self._omega_profiler_config) if self._omega_profiler_config else None
+                )
+
+                actor_training_config = TrainingWorkerConfig(
+                    model_type=actor_config.model_config.get("model_type", "language_model"),
+                    model_config=actor_config.model_config,
+                    engine_config=actor_config.engine,
+                    optimizer_config=actor_config.optim,
+                    checkpoint_config=actor_config.checkpoint,
+                    profiler_config=actor_profiler_config,
+                )
+
+                assert self.config.actor.use_dynamic_bsz == self.config.rollout.log_prob_use_dynamic_bsz
+
+                # assign engine configs
+                actor_training_config.engine_config.use_dynamic_bsz = self.config.actor.use_dynamic_bsz
+                actor_training_config.engine_config.infer_max_token_len_per_gpu = (
+                    self.config.rollout.log_prob_max_token_len_per_gpu
+                )
+                actor_training_config.engine_config.infer_micro_batch_size_per_gpu = (
+                    self.config.rollout.log_prob_micro_batch_size_per_gpu
+                )
+                actor_training_config.engine_config.max_token_len_per_gpu = self.config.actor.ppo_max_token_len_per_gpu
+                actor_training_config.engine_config.micro_batch_size_per_gpu = (
+                    self.config.actor.ppo_micro_batch_size_per_gpu
+                )
+                if getattr(actor_training_config.engine_config, "use_remove_padding", True) is False:
+                    raise ValueError("Actor worker only supports `use_remove_padding=True`.")
+                actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", True)
+                if isinstance(actor_training_config.engine_config, McoreEngineConfig):
+                    actor_training_config.engine_config._liger_flsce_capacity = liger_capacity
+
+                if self.config.actor.use_dynamic_bsz:
+                    assert self.config.rollout.log_prob_max_token_len_per_gpu is not None
+                    assert self.config.actor.ppo_max_token_len_per_gpu is not None
+                else:
+                    assert self.config.rollout.log_prob_micro_batch_size_per_gpu is not None
+                    assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
+                if self.distillation_enabled:
+                    self.loss_fn = partial(
+                        distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
+                    )
+                elif (actor_config.policy_loss.get("rollout_correction", None) or {}).get("score_centering", False):
+                    self.loss_fn = partial(score_centering_ppo_loss, config=actor_config)
+                else:
+                    self.loss_fn = partial(ppo_loss, config=actor_config)
+                self.actor = self.actor_worker_cls(config=actor_training_config)
+                aggressive_empty_cache(force_sync=True)
+                self.actor.reset()
+                prepare_batch_fn = get_ppo_batch_prepare_fn(actor_config)
+                if prepare_batch_fn is None:
+                    self.actor.set_loss_fn(self.loss_fn)
+                else:
+                    self.actor.set_loss_fn(self.loss_fn, prepare_batch_fn=prepare_batch_fn)
+                vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
+                # vLLM accepts hyphenated option names as well.
+                vllm_engine_kwargs = {str(key).replace("-", "_"): value for key, value in vllm_engine_kwargs.items()}
+                self.actor.engine.rollout_name = self.config.rollout.name
+                self.actor.engine.vllm_enable_moe_shared_loras = bool(
+                    vllm_engine_kwargs.get("enable_moe_shared_loras", False)
+                )
+                self.actor.engine.vllm_enable_mixed_moe_lora_format = bool(
+                    vllm_engine_kwargs.get("enable_mixed_moe_lora_format", False)
+                )
+                self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
+        else:
+            if "actor" in self.role:
+                actor_config: ActorConfig = omega_conf_to_dataclass(self.config.actor)
+                actor_config.model_config = model_config
+                distillation_config: Optional[DistillationConfig] = (
+                    omega_conf_to_dataclass(self.distillation_config) if self.distillation_enabled else None
+                )
+
+                # Build the inner actor profiler config via the hydra path (same as SFT), so
+                # its tool_config entries are real dataclass instances the torch profiler can
+                # read. This gives the inner TrainingWorker a DistProfiler that shares the
+                # process-global torch profiler, so its stages annotate the same trace.
+                actor_profiler_config = (
+                    omega_conf_to_dataclass(self._omega_profiler_config) if self._omega_profiler_config else None
+                )
+
+                actor_training_config = TrainingWorkerConfig(
+                    model_type=actor_config.model_config.get("model_type", "language_model"),
+                    model_config=actor_config.model_config,
+                    engine_config=actor_config.engine,
+                    optimizer_config=actor_config.optim,
+                    checkpoint_config=actor_config.checkpoint,
+                    profiler_config=actor_profiler_config,
+                )
+
+                assert self.config.actor.use_dynamic_bsz == self.config.rollout.log_prob_use_dynamic_bsz
+
+                # assign engine configs
+                actor_training_config.engine_config.use_dynamic_bsz = self.config.actor.use_dynamic_bsz
+                actor_training_config.engine_config.infer_max_token_len_per_gpu = (
+                    self.config.rollout.log_prob_max_token_len_per_gpu
+                )
+                actor_training_config.engine_config.infer_micro_batch_size_per_gpu = (
+                    self.config.rollout.log_prob_micro_batch_size_per_gpu
+                )
+                actor_training_config.engine_config.max_token_len_per_gpu = self.config.actor.ppo_max_token_len_per_gpu
+                actor_training_config.engine_config.micro_batch_size_per_gpu = (
+                    self.config.actor.ppo_micro_batch_size_per_gpu
+                )
+                if getattr(actor_training_config.engine_config, "use_remove_padding", True) is False:
+                    raise ValueError("Actor worker only supports `use_remove_padding=True`.")
+                actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", True)
+                if isinstance(actor_training_config.engine_config, McoreEngineConfig):
+                    actor_training_config.engine_config._liger_flsce_capacity = liger_capacity
+
+                if self.config.actor.use_dynamic_bsz:
+                    assert self.config.rollout.log_prob_max_token_len_per_gpu is not None
+                    assert self.config.actor.ppo_max_token_len_per_gpu is not None
+                else:
+                    assert self.config.rollout.log_prob_micro_batch_size_per_gpu is not None
+                    assert self.config.actor.ppo_micro_batch_size_per_gpu is not None
+                if self.distillation_enabled:
+                    self.loss_fn = partial(
+                        distillation_ppo_loss, config=actor_config, distillation_config=distillation_config
+                    )
+                elif (actor_config.policy_loss.get("rollout_correction", None) or {}).get("score_centering", False):
+                    self.loss_fn = partial(score_centering_ppo_loss, config=actor_config)
+                else:
+                    self.loss_fn = partial(ppo_loss, config=actor_config)
+                self.actor = self.actor_worker_cls(config=actor_training_config)
+                self.actor.reset()
+                prepare_batch_fn = get_ppo_batch_prepare_fn(actor_config)
+                if prepare_batch_fn is None:
+                    self.actor.set_loss_fn(self.loss_fn)
+                else:
+                    self.actor.set_loss_fn(self.loss_fn, prepare_batch_fn=prepare_batch_fn)
+                vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
+                # vLLM accepts hyphenated option names as well.
+                vllm_engine_kwargs = {str(key).replace("-", "_"): value for key, value in vllm_engine_kwargs.items()}
+                self.actor.engine.rollout_name = self.config.rollout.name
+                self.actor.engine.vllm_enable_moe_shared_loras = bool(
+                    vllm_engine_kwargs.get("enable_moe_shared_loras", False)
+                )
+                self.actor.engine.vllm_enable_mixed_moe_lora_format = bool(
+                    vllm_engine_kwargs.get("enable_mixed_moe_lora_format", False)
+                )
+                self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
         # 3. build rollout engine
         if "rollout" in self.role:
@@ -799,6 +881,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     @_with_routing_replay_flag(enabled=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
+        if _QWEN4_RL_ALIGNMENT:
+            from verl.utils.logger.rollout_trace import qwen4_record_actor_rows
+            qwen4_record_actor_rows(data)
         output = self.actor.infer_batch(data)
 
         return output.cpu() if output is not None else None
