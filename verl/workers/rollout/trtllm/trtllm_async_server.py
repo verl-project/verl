@@ -442,6 +442,8 @@ class TRTLLMHttpServer:
 
     async def resume_kv_cache(self):
         """Restore kv_cache GPU memory after a weight sync. Counterpart to release_kv_cache()."""
+        if not self.config.free_cache_engine:
+            return
         await self.llm.resume(tags=["kv_cache"])
 
     async def wake_up(self):
@@ -474,6 +476,11 @@ class TRTLLMHttpServer:
             "report_device_id",
             unique_reply_rank=0,
         )
+
+    async def supports_partial_loading(self) -> bool:
+        """Return whether every TRT-LLM worker supports partial weight loading."""
+        results = await self.llm.collective_rpc("supports_partial_loading")
+        return bool(results) and all(results)
 
     async def start_profile(self, **kwargs):
         if self.profiler_controller.check_enable() and self.profiler_controller.check_this_rank():
