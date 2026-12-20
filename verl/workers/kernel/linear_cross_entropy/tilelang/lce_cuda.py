@@ -415,16 +415,15 @@ def linear_cross_entropy_fwd_mainloop(
     num_splits = (N + VOCAB_PER_CTA - 1) // VOCAB_PER_CTA
     num_vocab_tiles = VOCAB_PER_CTA // BLOCK_N
     use_small_k = topk <= 8
-    num_warps = num_threads // 32
-    row_iters = (BLOCK_M + num_warps - 1) // num_warps
-    k_warp_iters = (topk + 31) // 32
+    num_edges = (N + BLOCK_N - 1) // BLOCK_N + 1
+    label_shape = [M, topk] if use_small_k else [T.ceildiv(M, BLOCK_M), num_edges + BLOCK_M * topk]
     bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_fwd_mainloop_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
-        labels: T.Tensor([M, topk], T.int64),
+        labels: T.Tensor(label_shape, T.int64),
         bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
         inv_softcap: T.float32,
@@ -527,19 +526,20 @@ def linear_cross_entropy_fwd_mainloop(
                             for idx in T.unroll(topk):
                                 if (row < M) & (vocab_offset + j < N) & (col_in_split == label_col_s[i, idx]):
                                     target_logits[row, idx] = logits[i, j]
-                else:
-                    T.copy(logits, logits_s)
-                    tile_global_vocab = vocab_start + vocab_offset
-                    for ri in T.Serial(row_iters):
-                        for kt in T.Serial(k_warp_iters):
-                            for w, lane in T.Parallel(num_warps, 32):
-                                i = ri * num_warps + w
-                                row = bx * BLOCK_M + i
-                                idx = kt * 32 + lane
-                                if (i < BLOCK_M) & (row < M) & (idx < topk):
-                                    col = labels[row, idx] - tile_global_vocab
-                                    if (col >= 0) & (col < BLOCK_N) & (vocab_offset + col < N):
-                                        target_logits[row, idx] = logits_s[i, col]
+                elif vocab_offset < N:
+                    tile = vocab_offset // BLOCK_N
+                    begin = T.cast(labels[bx, tile], T.int32)
+                    end = T.cast(labels[bx, tile + 1], T.int32)
+                    if begin < end:
+                        T.copy(logits, logits_s)
+                        for step in T.Serial(T.ceildiv(end - begin, num_threads)):
+                            for lane in T.Parallel(num_threads):
+                                pos = begin + step * num_threads + lane
+                                if pos < end:
+                                    entry = labels[bx, pos]
+                                    query = entry // BLOCK_N
+                                    i = query // topk
+                                    target_logits[bx * BLOCK_M + i, query % topk] = logits_s[i, entry % BLOCK_N]
 
                 T.reduce_max(logits, tile_max, dim=-1)
                 for i in T.Parallel(BLOCK_M):
@@ -1289,21 +1289,22 @@ def linear_cross_entropy_bwd_dlogits(
     """Recompute one vocabulary chunk and produce its dlogits (generic CUDA fallback)."""
     assert VOCAB_CHUNK % BLOCK_N == 0
     M = T.dynamic("M")
-    lanes_per_row = max(1, num_threads // BLOCK_M)
-    topk_iters = (topk + lanes_per_row - 1) // lanes_per_row
     use_small_k = topk <= 8
+    num_edges = (N + BLOCK_N - 1) // BLOCK_N + 1
+    label_shape = [M, topk] if use_small_k else [T.ceildiv(M, BLOCK_M), num_edges + BLOCK_M * topk]
     bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_bwd_dlogits_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
-        labels: T.Tensor([M, topk], T.int64),
+        labels: T.Tensor(label_shape, T.int64),
         bias: T.Tensor([bias_size], T.float32),
         max_logits: T.Tensor([M], T.float32),
         sum_exp: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
         grad_logprobs: T.Tensor([M, topk], T.float32),
+        grad_logprobs_sum: T.Tensor([M], T.float32),
         grad_entropy: T.Tensor([M], T.float32),
         inv_temperature: T.float32,
         inv_softcap: T.float32,
@@ -1359,7 +1360,10 @@ def linear_cross_entropy_bwd_dlogits(
                 row = bx * BLOCK_M + i
                 max_s[i] = T.if_then_else(row < M, max_logits[row], 0.0)
                 inv_sum_s[i] = T.if_then_else(row < M, 1.0 / sum_exp[row], 0.0)
-                grad_lp_sum_s[i] = 0.0
+                if HAS_LOGPROBS_GRAD and not use_small_k:
+                    grad_lp_sum_s[i] = T.if_then_else(row < M, grad_logprobs_sum[row], 0.0)
+                else:
+                    grad_lp_sum_s[i] = 0.0
                 if HAS_ENTROPY_GRAD:
                     mean_s[i] = T.if_then_else(row < M, mean_logits[row], 0.0)
                     grad_ent_s[i] = T.if_then_else(row < M, grad_entropy[row], 0.0)
@@ -1381,13 +1385,6 @@ def linear_cross_entropy_bwd_dlogits(
                     for idx in T.unroll(topk):
                         acc += grad_lp_s[i, idx]
                     grad_lp_sum_s[i] = acc
-            elif HAS_LOGPROBS_GRAD:
-                for kt in T.Serial(topk_iters):
-                    for i, lane in T.Parallel(BLOCK_M, lanes_per_row):
-                        row = bx * BLOCK_M + i
-                        idx = kt * lanes_per_row + lane
-                        if (row < M) & (idx < topk):
-                            T.atomic_add(grad_lp_sum_s[i], grad_logprobs[row, idx])
 
             if use_small_k or not HAS_LOGPROBS_GRAD:
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
@@ -1435,14 +1432,19 @@ def linear_cross_entropy_bwd_dlogits(
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
                     dlogits_fp32_s[i, j] = T.if_then_else(is_valid, grad, 0.0)
 
-                for kt in T.Serial(topk_iters):
-                    for i, lane in T.Parallel(BLOCK_M, lanes_per_row):
-                        row = bx * BLOCK_M + i
-                        idx = kt * lanes_per_row + lane
-                        if (row < M) & (idx < topk):
-                            col = labels[row, idx] - tile_global_vocab
-                            if (col >= 0) & (col < BLOCK_N) & (local_vocab_offset + col < N):
-                                T.atomic_add(dlogits_fp32_s[i, col], grad_logprobs[row, idx])
+                if local_vocab_offset < N:
+                    tile = local_vocab_offset // BLOCK_N
+                    begin = T.cast(labels[bx, tile], T.int32)
+                    end = T.cast(labels[bx, tile + 1], T.int32)
+                    for step in T.Serial(T.ceildiv(end - begin, num_threads)):
+                        for lane in T.Parallel(num_threads):
+                            pos = begin + step * num_threads + lane
+                            if pos < end:
+                                entry = labels[bx, pos]
+                                query = entry // BLOCK_N
+                                i = query // topk
+                                grad = grad_logprobs[bx * BLOCK_M + i, query % topk]
+                                T.atomic_add(dlogits_fp32_s[i, entry % BLOCK_N], grad)
 
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
                     row = bx * BLOCK_M + i
