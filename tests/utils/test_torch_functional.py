@@ -24,6 +24,8 @@ from verl.utils.tensor.torch_functional import (
     calculate_sum_pi_squared_from_logits,
     distributed_masked_mean,
     distributed_mean_max_min_std,
+    entropy_from_logits,
+    entropy_from_logits_with_chunking,
     expand_as_nested,
     masked_mean,
 )
@@ -178,3 +180,75 @@ def test_expand_as_nested():
 
     with pytest.raises(AssertionError):
         expand_as_nested(tensor, nested_tensor.unsqueeze(-1))
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4, 16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_chunked_entropy_gradients(chunk_size, dtype):
+    generator = torch.Generator().manual_seed(12)
+    logits = torch.randn(11, 67, generator=generator).to(dtype)[:, ::2].requires_grad_()
+    weights = torch.randn(11, generator=generator)
+    expected = entropy_from_logits(logits.float())
+    actual = entropy_from_logits_with_chunking(logits, chunk_size)
+    torch.testing.assert_close(actual, expected)
+    ref_grad = torch.autograd.grad(expected, logits, weights)[0]
+    grad = torch.autograd.grad(actual, logits, weights)[0]
+    torch.testing.assert_close(grad, ref_grad, atol=1e-6, rtol=1e-2 if dtype == torch.bfloat16 else 1e-5)
+
+
+def test_chunked_entropy_does_not_save_vocabulary_copies():
+    logits = torch.randn(19, 257, dtype=torch.bfloat16, requires_grad=True)
+    saved = []
+
+    def pack(tensor):
+        if tensor.ndim == 2 and tensor.shape[-1] == logits.shape[-1]:
+            saved.append(tensor.untyped_storage().data_ptr())
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        entropy = entropy_from_logits_with_chunking(logits, chunk_size=3)
+        entropy.sum().backward()
+    assert saved == [logits.untyped_storage().data_ptr()]
+
+
+@pytest.mark.parametrize("chunk_size", [0, -1])
+def test_chunked_entropy_invalid_chunk_size(chunk_size):
+    with pytest.raises(ValueError, match="chunk_size must be positive"):
+        entropy_from_logits_with_chunking(torch.ones(2, 3), chunk_size)
+
+
+def test_chunked_entropy_empty_batch():
+    logits = torch.empty(0, 5, requires_grad=True)
+    entropy = entropy_from_logits_with_chunking(logits)
+    entropy.sum().backward()
+    assert entropy.shape == (0,)
+    assert logits.grad.shape == logits.shape
+
+
+def test_chunked_entropy_double_backward():
+    generator = torch.Generator().manual_seed(42)
+    logits = torch.randn(7, 19, generator=generator, requires_grad=True)
+    weights = torch.randn(7, generator=generator)
+    direction = torch.randn(logits.shape, generator=generator)
+
+    def hessian_vector_product(entropy):
+        grad = torch.autograd.grad(entropy, logits, weights, create_graph=True)[0]
+        return torch.autograd.grad(grad, logits, direction)[0]
+
+    expected = hessian_vector_product(entropy_from_logits(logits))
+    actual = hessian_vector_product(entropy_from_logits_with_chunking(logits, chunk_size=3))
+    torch.testing.assert_close(actual, expected)
+
+
+def test_chunked_entropy_with_double_default_dtype():
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        logits = torch.randn(7, 17, dtype=torch.float32, requires_grad=True)
+        entropy = entropy_from_logits_with_chunking(logits, chunk_size=3)
+        assert entropy.dtype == torch.float64
+        grad = torch.autograd.grad(entropy.sum(), logits)[0]
+        reference = torch.autograd.grad(entropy_from_logits(logits).sum(), logits)[0]
+        torch.testing.assert_close(grad, reference)
+    finally:
+        torch.set_default_dtype(previous_dtype)

@@ -277,6 +277,44 @@ def entropy_from_logits(logits: torch.Tensor) -> torch.Tensor:
     return entropy
 
 
+class _ChunkedEntropy(torch.autograd.Function):
+    """Save the logits and one log-partition per row for backward."""
+
+    @staticmethod
+    def forward(ctx, logits, chunk_size):
+        ctx.chunk_size = chunk_size
+        entropy = torch.empty(logits.shape[0], device=logits.device)
+        log_z = torch.empty(logits.shape[0], device=logits.device, dtype=torch.float32)
+        for i in range(0, logits.shape[0], chunk_size):
+            rows = slice(i, i + chunk_size)
+            x = logits[rows].float()
+            p = torch.softmax(x, dim=-1)
+            log_z[rows] = torch.logsumexp(x, dim=-1)
+            entropy[rows] = log_z[rows] - (p * x).sum(dim=-1)
+        ctx.save_for_backward(logits, log_z)
+        return entropy
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logits, log_z = ctx.saved_tensors
+        chunks = (t.split(ctx.chunk_size) for t in (logits, log_z, grad_output))
+        grads = [_entropy_chunk_grad(x, z, w) for x, z, w in zip(*chunks, strict=True)]
+        return (grads[0] if len(grads) == 1 else torch.cat(grads)), None
+
+
+def _entropy_chunk_grad(logits: torch.Tensor, log_z: torch.Tensor, grad_output: torch.Tensor) -> torch.Tensor:
+    x = logits.float()
+    p = torch.softmax(x, dim=-1)
+    if torch.is_grad_enabled():
+        # Saved normalizers are detached from the graph needed for double backward.
+        log_z = torch.logsumexp(x, dim=-1)
+    g = grad_output[:, None].float()
+    # Match the original reduction order before rounding the gradient back to the input dtype.
+    direct = -g * p + g * (x - log_z[:, None]).exp()
+    through_softmax = torch.ops.aten._softmax_backward_data(-g * x, p, -1, x.dtype)
+    return (direct + through_softmax).to(logits.dtype)
+
+
 def entropy_from_logits_with_chunking(logits: torch.Tensor, chunk_size: int = 2048) -> torch.Tensor:
     """Memory-efficient entropy calculation using chunked processing.
 
@@ -291,8 +329,15 @@ def entropy_from_logits_with_chunking(logits: torch.Tensor, chunk_size: int = 20
         torch.Tensor: Entropy values with shape (batch_size,).
 
     Note:
-        Converts chunks to float32 for numerical stability during computation.
+        Eager backward recomputes float32 probabilities one chunk at a time.
+        Compiled execution retains the original autograd graph.
     """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    # Inductor can round BF16 gradients differently when the backward graph is rewritten.
+    if not torch.compiler.is_compiling() or logits.shape[0] == 0:
+        return _ChunkedEntropy.apply(logits, chunk_size)
+
     entropy = torch.zeros(logits.shape[0], device=logits.device)
     for i in range(0, logits.shape[0], chunk_size):
         logits_chunk = logits[i : i + chunk_size].float()
