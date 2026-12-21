@@ -20,12 +20,10 @@ import torch
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 
-from verl.protocol import BatchData
-from verl.single_controller.base.worker import DispatchInfo
 from verl.trainer.ppo.padding_utils import construct_minimal_padding_template
 from verl.trainer.ppo.utils import validate_minibatching_config
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
-from verl.utils.tensor.microbatch_packing import LOCAL_PREPACKED_SIZES_KEY, PackingSpec
+from verl.utils.tensor.batch_plan import DISPATCH_PLAN_KEY, BatchPlanSpec
 from verl.utils.tensor.seqlen_balancing import build_mini_batch_windows, get_window_balanced_partitions
 from verl.utils.tensor.tensordict_utils import PADDING_MASK_KEY
 
@@ -97,11 +95,8 @@ def _minibatching_config(*, mode="fixed_sample", dynamic=True, shuffle=False, ep
     )
 
 
-def _dispatch_infos(dp_size: int, spec=None) -> list[DispatchInfo]:
-    return [
-        DispatchInfo(dp_rank=rank, is_mp_src=True, fwd_packing_spec=spec, bwd_packing_spec=spec)
-        for rank in range(dp_size)
-    ]
+def _dispatch_infos(dp_size: int, spec=None):
+    return [SimpleNamespace(dp_rank=rank, is_mp_src=True, batch_plan_spec=spec) for rank in range(dp_size)]
 
 
 def _trainer(config, *, use_critic=True):
@@ -115,6 +110,12 @@ def _trainer(config, *, use_critic=True):
     trainer.actor_rollout_wg = SimpleNamespace(_dispatch_info={"actor": _dispatch_infos(2)})
     trainer.ref_policy_wg = SimpleNamespace(_dispatch_info={"ref": _dispatch_infos(4)})
     trainer.critic_wg = SimpleNamespace(_dispatch_info={"train": _dispatch_infos(2)})
+    for group in (trainer.actor_rollout_wg, trainer.ref_policy_wg, trainer.critic_wg):
+        group.get_batch_plan_spec = lambda role=None, forward_only=False, group=group: [
+            {"dp_rank": info.dp_rank, "spec": info.batch_plan_spec, "reason": "test legacy fallback"}
+            for infos in group._dispatch_info.values()
+            for info in infos
+        ]
     return trainer
 
 
@@ -128,6 +129,16 @@ def _batch(keys):
 
 
 def _global_minibatches(batch, global_sizes, dp_size=2):
+    if DISPATCH_PLAN_KEY in batch.extra_info:
+        plans = batch.extra_info[DISPATCH_PLAN_KEY]
+        return [
+            [
+                batch.keys[plan["sample_indices"][index]]
+                for plan in plans
+                for index in plan["mini_batches"][step]["indices"]
+            ]
+            for step in range(len(global_sizes))
+        ]
     local_batch_size = len(batch) // dp_size
     shards = [batch.keys[rank * local_batch_size : (rank + 1) * local_batch_size] for rank in range(dp_size)]
     offsets = [0]
@@ -194,15 +205,15 @@ def test_invalid_mini_batch_mode_is_rejected():
         validate_minibatching_config(config, use_critic=False)
 
 
-@pytest.mark.parametrize("prepack", [False, True])
+@pytest.mark.parametrize("planned", [False, True])
 @pytest.mark.parametrize(("n", "actor_size", "critic_size", "critic_dp"), [(14, 4, 6, 3), (6, 2, 4, 2)])
-def test_fixed_trajectory_pads_only_the_role_tail(n, actor_size, critic_size, critic_dp, prepack, stub_padding):
+def test_fixed_trajectory_pads_only_the_role_tail(n, actor_size, critic_size, critic_dp, planned, stub_padding):
     config = _minibatching_config(mode="fixed_trajectory")
     config.actor_rollout_ref.rollout.n = 1
     config.actor_rollout_ref.actor.ppo_mini_batch_size = actor_size
     config.critic.ppo_mini_batch_size = critic_size
     trainer = _trainer(config)
-    spec = PackingSpec(max_token_len=1024) if prepack else None
+    spec = BatchPlanSpec(max_token_len=1024) if planned else None
     trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, spec)
     trainer.critic_wg._dispatch_info["train"] = _dispatch_infos(critic_dp, spec)
     keys = [f"row{i}" for i in range(n)]
@@ -212,7 +223,7 @@ def test_fixed_trajectory_pads_only_the_role_tail(n, actor_size, critic_size, cr
             count = (n + size - 1) // size
             assert view.extra_info["global_mini_batch_sizes"] == [size] * count
             assert view.extra_info["global_mini_batch_padding_counts"] == [0] * (count - 1) + [(-n) % size]
-            assert (BatchData.DP_CHUNK_SIZES_KEY in view.extra_info) == prepack
+            assert (DISPATCH_PLAN_KEY in view.extra_info) == planned
             assert sorted(k for k in view.keys if not k.startswith("pad")) == sorted(keys)
             assert len(view) == count * size
     assert batch.keys == keys and batch.extra_info == {}
@@ -220,10 +231,10 @@ def test_fixed_trajectory_pads_only_the_role_tail(n, actor_size, critic_size, cr
 
 
 @pytest.mark.parametrize("n", [13, 16])
-def test_fixed_trajectory_multi_epoch_shuffle_uses_whole_batch_fallback(stub_padding, n):
+def test_fixed_trajectory_multi_epoch_shuffle_is_planned_by_driver(stub_padding, n):
     config = _minibatching_config(mode="fixed_trajectory", dynamic=True, shuffle=True, epochs=2)
     trainer = _trainer(config)
-    spec = PackingSpec(max_token_len=1024)
+    spec = BatchPlanSpec(max_token_len=1024)
     trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, spec)
     trainer.critic_wg._dispatch_info["train"] = _dispatch_infos(2, spec)
     batch = _batch([f"row{i}" for i in range(n)])
@@ -238,9 +249,21 @@ def test_fixed_trajectory_multi_epoch_shuffle_uses_whole_batch_fallback(stub_pad
             expected["global_batch_size"] = 8
         else:
             expected[PADDING_MASK_KEY] = [bool(tag.get("is_padding", False)) for tag in view.tags]
-        assert view.extra_info == expected
+        assert DISPATCH_PLAN_KEY in view.extra_info
+        assert {k: v for k, v in view.extra_info.items() if k != DISPATCH_PLAN_KEY} == expected
+        plans = view.extra_info[DISPATCH_PLAN_KEY]
+        assert len(plans[0]["mini_batches"]) == (n + 7) // 8 * 2
+        for step in range(len(plans[0]["mini_batches"])):
+            minis = [p["mini_batches"][step] for p in plans]
+            assert len({m["global_batch_size"] for m in minis}) == 1
+            real = sum(
+                not view.tags[p["sample_indices"][i]].get("is_padding", False)
+                for p, m in zip(plans, minis, strict=True)
+                for i in m["indices"]
+            )
+            assert minis[0]["global_batch_size"] == real
     with _plan(trainer, batch, "train") as view:
-        assert BatchData.DP_CHUNK_SIZES_KEY in view.extra_info
+        assert DISPATCH_PLAN_KEY in view.extra_info
         assert view.extra_info["global_mini_batch_sizes"] == [4] * 4
         assert PADDING_MASK_KEY not in view.extra_info
 
@@ -276,32 +299,36 @@ def test_fixed_sample_preserves_multi_output_uid_minibatches(stub_padding):
             ] == expected
 
 
-def test_prepacked_fixed_sample_needs_no_dp_multiple(stub_padding):
+def test_planned_fixed_sample_uses_equal_dp_shards_and_real_denominators(stub_padding):
     trainer = _trainer(_minibatching_config())
-    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, PackingSpec(max_token_len=1024))
+    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, BatchPlanSpec(max_token_len=1024))
     batch = _batch(["a_0_0", "b_0_0", "b_1_0", "c_0_0", "d_0_0", "e_0_0"])
     with _plan(trainer, batch) as view:
-        assert view.extra_info["global_mini_batch_sizes"] == [5, 2]
-        assert view.extra_info["global_mini_batch_padding_counts"] == [0, 1]
-        ranks = view.extra_info[BatchData.DP_RANK_EXTRA_INFO_KEY]
-        assert [sum(sum(r[LOCAL_PREPACKED_SIZES_KEY][i]) for r in ranks) for i in range(2)] == [5, 2]
+        assert view.extra_info["global_mini_batch_sizes"] == [6, 2]
+        assert view.extra_info["global_mini_batch_padding_counts"] == [1, 1]
+        plans = view.extra_info[DISPATCH_PLAN_KEY]
+        assert [[len(m["indices"]) for m in p["mini_batches"]] for p in plans] == [[3, 1], [3, 1]]
+        assert [[m["global_batch_size"] for m in p["mini_batches"]] for p in plans] == [[5, 1], [5, 1]]
+        windows = _global_minibatches(view, [6, 2])
+        assert {k.split("_")[0] for k in windows[0] if not k.startswith("pad")} == {"a", "b", "c", "d"}
+        assert {k.split("_")[0] for k in windows[1] if not k.startswith("pad")} == {"e"}
 
 
-@pytest.mark.parametrize("prepack", [False, True])
+@pytest.mark.parametrize("planned", [False, True])
 @pytest.mark.parametrize("mesh", ["actor", "train"])
-def test_update_layout_is_independent_of_loss(mesh, prepack):
+def test_update_layout_is_independent_of_loss(mesh, planned):
     config = _minibatching_config(mode="fixed_trajectory")
     trainer = _trainer(config)
     group = trainer.actor_rollout_wg if mesh == "actor" else trainer.critic_wg
-    group._dispatch_info[mesh] = _dispatch_infos(2, PackingSpec(max_token_len=10) if prepack else None)
+    group._dispatch_info[mesh] = _dispatch_infos(2, BatchPlanSpec(max_token_len=10) if planned else None)
     config.actor_rollout_ref.actor.ppo_mini_batch_size = 2
     batch = _batch(["a", "b", "c", "d"])
     batch.tags = [{"seq_len": n} for n in [9, 3, 3, 3]]
     with _plan(trainer, batch, mesh) as baseline:
-        if prepack:
-            assert sorted(baseline.extra_info[BatchData.DP_CHUNK_SIZES_KEY]) == [1, 3]
+        if planned:
+            assert [len(p["mini_batches"][0]["indices"]) for p in baseline.extra_info[DISPATCH_PLAN_KEY]] == [2, 2]
         else:
-            assert BatchData.DP_CHUNK_SIZES_KEY not in baseline.extra_info
+            assert DISPATCH_PLAN_KEY not in baseline.extra_info
 
     config.actor_rollout_ref.actor.policy_loss = {"loss_mode": "geo_mean"}
     config.critic.loss_agg_mode = "seq-mean-token-sum-norm"

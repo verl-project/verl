@@ -18,7 +18,7 @@ the class for Worker
 import os
 import socket
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import ray
 
@@ -27,7 +27,6 @@ from verl.utils.distributed.device import (
     get_torch_device,
     get_visible_devices_keyword,
 )
-from verl.utils.tensor.microbatch_packing import PackingSpec
 
 from .decorator import Dispatch, Execute, register
 
@@ -36,9 +35,6 @@ from .decorator import Dispatch, Execute, register
 class DispatchInfo:
     dp_rank: int
     is_mp_src: bool
-    sync_group_id: int | None = None
-    fwd_packing_spec: PackingSpec | None = None
-    bwd_packing_spec: PackingSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -82,16 +78,7 @@ class Worker(WorkerHelper):
 
     fused_worker_attr_name = "fused_worker_dict"
 
-    def _register_dispatch_collect_info(
-        self,
-        mesh_name: str,
-        dp_rank: int,
-        is_collect: bool,
-        is_mp_src: bool = True,
-        sync_group_id: int | None = None,
-        fwd_packing_spec: PackingSpec | None = None,
-        bwd_packing_spec: PackingSpec | None = None,
-    ):
+    def _register_dispatch_collect_info(self, mesh_name: str, dp_rank: int, is_collect: bool, is_mp_src: bool = True):
         """Register the dp_rank for a given mesh name. This function is meant to be called by the worker
 
         Args:
@@ -103,37 +90,11 @@ class Worker(WorkerHelper):
                 Whether the dp_rank is used for collect.
             is_mp_src (bool):
                 Whether this rank is the source rank for worker-side model-parallel dispatch.
-            sync_group_id (int | None):
-                Canonical identifier of this worker's per-micro-batch sync group, or ``None`` if independent.
-            fwd_packing_spec, bwd_packing_spec (PackingSpec | None):
-                Inference and update contracts, if already available at registration.
         """
         if mesh_name in self.__dispatch_info or mesh_name in self.__collect_info:
             raise ValueError(f"mesh_name {mesh_name} has been registered")
-        self.__dispatch_info[mesh_name] = DispatchInfo(
-            dp_rank=dp_rank,
-            is_mp_src=is_mp_src,
-            sync_group_id=sync_group_id,
-            fwd_packing_spec=fwd_packing_spec,
-            bwd_packing_spec=bwd_packing_spec,
-        )
+        self.__dispatch_info[mesh_name] = DispatchInfo(dp_rank=dp_rank, is_mp_src=is_mp_src)
         self.__collect_info[mesh_name] = CollectInfo(is_collect=is_collect)
-
-    def _publish_packing_specs(
-        self,
-        mesh_name: str,
-        fwd: PackingSpec,
-        bwd: PackingSpec,
-        *,
-        sync_group_id: int | None = None,
-    ):
-        """Publish post-initialization packing contracts and sync group without re-registering."""
-        self.__dispatch_info[mesh_name] = replace(
-            self.__dispatch_info[mesh_name],
-            sync_group_id=sync_group_id,
-            fwd_packing_spec=fwd,
-            bwd_packing_spec=bwd,
-        )
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def _query_dispatch_info(self, mesh_name: str):

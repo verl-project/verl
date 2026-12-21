@@ -16,7 +16,6 @@ import inspect
 import logging
 import os
 from functools import partial
-from math import lcm
 from typing import Any, Callable, ContextManager, Iterator
 
 import torch
@@ -790,59 +789,6 @@ class MegatronEngine(BaseEngine):
     def get_model_parallel_group(self):
         return mpu.get_model_parallel_group()
 
-    def _vpp_num_batches_divided_by(self) -> int:
-        pp_size = mpu.get_pipeline_model_parallel_world_size()
-        vp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
-        if vp_size is not None and vp_size > 1:
-            group = getattr(self.tf_config, "microbatch_group_size_per_vp_stage", None)
-            return lcm(pp_size, group) if type(group) is int and group > 0 else pp_size
-        return 1
-
-    def get_microbatch_sync_group(self):
-        if getattr(self.engine_config, "use_megatron_fsdp", False):
-            return self.get_data_parallel_group()
-        return mpu.get_expert_model_parallel_group() if mpu.get_expert_model_parallel_world_size() > 1 else None
-
-    def _thd_padding_constraints(self, use_dynamic_bsz: bool) -> tuple[int, int, int]:
-        """Return per-sequence alignment, packed alignment and minimum tokens for static CP."""
-        config = self.engine_config
-        if not use_dynamic_bsz or not getattr(config, "use_remove_padding", False):
-            return 1, 1, 0
-
-        cp_layout = self._get_context_parallel_layout(unwrap_model(self.module[0]))
-        cp_size = mpu.get_context_parallel_world_size()
-        sequence_alignment, batch_alignment = get_thd_padding_alignment(
-            mpu.get_tensor_model_parallel_world_size(),
-            cp_size,
-            get_thd_quant_align_size(self.tf_config),
-            config.pad_to_length_bucket if config.pad_to_length else None,
-            cp_layout,
-        )
-        min_rows = 0
-        if cp_layout == "contiguous" and config.use_fused_kernels:
-            min_rows = self.tf_config.csa_window_size * cp_size
-            if config.pad_to_length:
-                min_rows = roundup_divisible(min_rows, batch_alignment)
-        return sequence_alignment, batch_alignment, min_rows
-
-    def get_packing_specs(self):
-        pp_size = mpu.get_pipeline_model_parallel_world_size()
-        dynamic_cp = self.engine_config.dynamic_context_parallel or getattr(
-            self.tf_config, "dynamic_context_parallel", False
-        )
-        sequence_alignment, batch_alignment, min_rows = self._thd_padding_constraints(
-            self.engine_config.use_dynamic_bsz and not dynamic_cp
-        )
-        return self._build_packing_specs(
-            sp_size=self.engine_config.context_parallel_size,
-            pp_size=pp_size,
-            num_batches_divided_by=self._vpp_num_batches_divided_by(),
-            sequence_length_alignment=sequence_alignment,
-            batch_length_alignment=batch_alignment,
-            min_token_len=min_rows,
-            supported=not dynamic_cp,
-        )
-
     def get_context_parallel_group(self):
         return mpu.get_context_parallel_group()
 
@@ -947,8 +893,11 @@ class MegatronEngine(BaseEngine):
                 )
             tu.assign_non_tensor(data, routed_num_tokens=routed_num_tokens.item())
 
-        vpp_divisor = self._vpp_num_batches_divided_by()
-        num_batches_divided_by = vpp_divisor if vpp_divisor > 1 else None
+        vpp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
+        if vpp_size is not None and vpp_size > 1:
+            num_batches_divided_by = self.tf_config.microbatch_group_size_per_vp_stage
+        else:
+            num_batches_divided_by = None
 
         dcp_group = None
         if self.engine_config.dynamic_context_parallel:
@@ -977,13 +926,24 @@ class MegatronEngine(BaseEngine):
             )
             indices = None
         else:
-            sequence_alignment, batch_alignment, min_rows = self._thd_padding_constraints(
-                tu.get_non_tensor_data(data, "use_dynamic_bsz", default=True)
-            )
-            if min_rows:
-                per_gpu = tu.get_non_tensor_data(data, "max_token_len_per_gpu", default=0)
-                if min_rows > per_gpu * self.engine_config.context_parallel_size:
-                    raise ValueError("max_token_len_per_gpu cannot accommodate the minimum THD rows")
+            sequence_alignment, batch_alignment = 1, 1
+            if self.engine_config.use_remove_padding and tu.get_non_tensor_data(data, "use_dynamic_bsz", default=True):
+                cp_layout = self._get_context_parallel_layout(unwrap_model(self.module[0]))
+                cp_size = mpu.get_context_parallel_world_size()
+                sequence_alignment, batch_alignment = get_thd_padding_alignment(
+                    mpu.get_tensor_model_parallel_world_size(),
+                    cp_size,
+                    get_thd_quant_align_size(self.tf_config),
+                    self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None,
+                    cp_layout,
+                )
+                if cp_layout == "contiguous" and self.engine_config.use_fused_kernels:
+                    token_budget = tu.get_non_tensor_data(data, "max_token_len_per_gpu", default=None) * cp_size
+                    padded_min_rows = self.tf_config.csa_window_size * cp_size
+                    if self.engine_config.pad_to_length:
+                        padded_min_rows = roundup_divisible(padded_min_rows, batch_alignment)
+                    if padded_min_rows > token_budget:
+                        raise ValueError("max_token_len_per_gpu cannot accommodate the minimum THD rows")
             micro_batches, indices = prepare_micro_batches(
                 data=data,
                 dp_group=self.get_data_parallel_group(),
@@ -992,7 +952,6 @@ class MegatronEngine(BaseEngine):
                 min_num_micro_batch=None,
                 sequence_length_alignment=sequence_alignment,
                 batch_length_alignment=batch_alignment,
-                hf_config=self.get_model_hf_config(),
             )
 
         if num_batches_divided_by is not None:

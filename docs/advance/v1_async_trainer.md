@@ -46,29 +46,33 @@ plans its own optimizer windows, so actor and critic may use different DP sizes,
 budgets, mini-batch sizes and shuffle settings. Synthetic rows are temporary to that
 dispatch and excluded from sequence-level loss normalization.
 
-Both modes balance preserved optimizer mini-batches across data-parallel ranks.
-`fixed_sample` supports trainer-side UID shuffle only for one PPO epoch; combining
-`shuffle=true` with `ppo_epochs > 1` is rejected. `fixed_trajectory` supports multiple
-shuffled epochs by falling back to whole-batch DP balancing for that role's update only
-and letting its workers reshuffle trajectories independently for every epoch.
+Both modes establish optimizer mini-batch membership before applying equal-size
+Karmarkar–Karp (KK) balancing across data-parallel ranks. `fixed_sample` supports
+trainer-side UID shuffle for one PPO epoch; `shuffle=true` with `ppo_epochs > 1`
+is rejected. For multiple shuffled `fixed_trajectory` epochs, the driver reproduces
+the original rank-seeded DataLoader order and balances each resulting global
+optimizer mini-batch. Its sample membership and optimizer update count are preserved.
 
-For dynamic-batch workloads (`use_dynamic_bsz=true`), the V1 controller enables
-controller-side micro-batch row compaction (`plan_microbatch_pack`) by default across
-all inference and update calls (`old_log_prob`, `ref_log_prob`, `values`, `update_critic`,
-and `update_actor`) whenever workers advertise a compatible `PackingSpec`: it searches
-for a compact capacity-feasible micro-batch layout across DP ranks (respecting
-PP/VPP row divisors and lockstep synchronization domains), balances row workload peaks
-across domains, and dispatches ragged-DP prepacked plans to workers with zero extra
-configuration. Ragged inference and `fixed_sample` windows do not require DP divisibility.
-For static batching, worker-side shuffle, forced sample groups, or incompatible packing
-contracts, the controller balances equal-sized DP shards and workers split micro-batches locally.
-In that case `fixed_trajectory` must fit the role's DP and static micro-batch multiples;
-inference and `fixed_sample` windows are padded independently as needed.
+The driver plans mini-batches and micro-batches for inference and update calls
+(`old_log_prob`, `ref_log_prob`, `values`, `update_critic`, and `update_actor`).
+Workers publish their existing batching constraints through a worker adapter.
+Dynamic micro-batches use the existing KK algorithm with a common DP count, token
+limits, sequence alignment, and PP/VPP divisibility. Static micro-batches retain
+contiguous fixed-size chunks. Workers consume the execution plan through shared
+tensor utilities; engine implementations and APIs are unchanged.
 
-Packing does not depend on the loss function. Changing micro-batch membership can
-change gradients for losses that use local means, token selection, or importance-weight
-normalization. For `seq-mean-token-sum-norm`, set a fixed `loss_scale_factor` if the
-normalization should not depend on the longest response in each micro-batch.
+Inference and `fixed_sample` windows receive independent zero-loss padding to fit
+the executing role's DP and micro-batch constraints. `fixed_trajectory` pads only
+its final window and requires its configured window size to fit those constraints.
+Plans carry real global trajectory counts for loss normalization and token counts
+for metrics. Unsupported schedulers (including Megatron DCP and low-precision
+recipe-specific packing) retain their original worker splitter.
+
+KK balancing is independent of the loss function. As with existing dynamic
+batching, losses using local means, token selection, or importance-weight
+normalization can depend on micro-batch membership. For
+`seq-mean-token-sum-norm`, use a fixed `loss_scale_factor` when the denominator
+must not depend on each micro-batch's longest response.
 
 The built-in sync sampler can keep failed prompt groups that produced no trajectories by setting
 `trainer.v1.sampler.sync_refill_failed_groups=false`. Under `fixed_sample`, only

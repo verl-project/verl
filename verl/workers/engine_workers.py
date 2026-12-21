@@ -57,7 +57,6 @@ from verl.workers.config import (
 )
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fused_lm_head import resolve_and_validate_fused_backend
-from verl.workers.engine.prepacked import is_prepacked_update, prepare_prepacked_update
 from verl.workers.qat import dispatch_rollout_weight_quantizer
 from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
@@ -226,14 +225,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
         we initialize it. Otherwise, reload ckpt and reset states
         """
         self.engine.initialize()
-        specs = self.engine.get_packing_specs()
-        sync_group = self.engine.get_microbatch_sync_group()
-        sync_group_id = (
-            min(torch.distributed.get_process_group_ranks(sync_group))
-            if sync_group is not None and torch.distributed.is_initialized()
-            else None
-        )
-        self._publish_packing_specs("train", *specs, sync_group_id=sync_group_id)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def get_batch_plan_spec(self, role=None, forward_only=False):
+        """Expose initialized role-local batching constraints without extending the engine."""
+        from verl.workers.utils.batch_plan import get_batch_plan_spec
+
+        spec, reason = get_batch_plan_spec(self.engine, self.engine_config, forward_only=forward_only)
+        return {"dp_rank": self.engine.get_data_parallel_rank(), "spec": spec, "reason": reason}
 
     def _postprocess_output(self, output, *, global_token_num, delta_time, forward_only, images_seqlens):
         """
@@ -298,8 +297,23 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     def _make_mini_batches(self, data: TensorDict) -> tuple[Iterator[TensorDict], int]:
         """Build the mini-batch iterator and total optimizer update count for one local shard."""
-        if is_prepacked_update(data):
-            return prepare_prepacked_update(self, data)
+        from verl.utils.tensor.batch_plan import MINI_PLAN_KEY, iterate_batch_plan
+
+        execution_plan = tu.pop(data, key=MINI_PLAN_KEY, default=None)
+        if execution_plan is not None:
+            for key in (
+                "mini_batch_size",
+                "global_mini_batch_sizes",
+                "global_mini_batch_padding_counts",
+                tu.PADDING_MASK_KEY,
+                "epochs",
+                "seed",
+                "dataloader_kwargs",
+            ):
+                tu.pop(data, key=key, default=None)
+            if not execution_plan["mini_batches"]:
+                raise ValueError("Driver plan must contain optimizer mini-batches")
+            return iterate_batch_plan(data, execution_plan), len(execution_plan["mini_batches"])
 
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
         global_sizes = tu.pop(data, key="global_mini_batch_sizes", default=None)
@@ -385,8 +399,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         layouts derive boundaries from ``mini_batch_size`` and may shuffle rows.
         """
         mini_batches, num_optimizer_updates = self._make_mini_batches(data)
-        read_offload = tu.get if is_prepacked_update(data) else tu.pop
-        disable_auto_offload = read_offload(data, key="disable_auto_offload", default=False)
+        disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
 
         with (
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
@@ -631,6 +644,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def set_loss_fn(self, loss_fn):
         self.actor.set_loss_fn(loss_fn=loss_fn)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def get_batch_plan_spec(self, role="actor", forward_only=False):
+        """Query the actual actor/reference mesh independently of rollout parallelism."""
+        return getattr(self, role).get_batch_plan_spec(forward_only=forward_only)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):

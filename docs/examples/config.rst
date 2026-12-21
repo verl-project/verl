@@ -364,10 +364,9 @@ sample groups intact for variable-output rollouts.
 - ``actor_rollout_ref.actor.shuffle``: Whether to shuffle training data.
   ``fixed_sample`` shuffles UID groups once on the trainer and rejects
   ``shuffle=true`` with ``ppo_epochs > 1`` because trajectory reshuffling would split
-  UID groups. ``fixed_trajectory`` balances each trajectory mini-batch when
-  boundaries can be preserved; with ``shuffle=true`` and multiple epochs it
-  falls back to whole-batch DP balancing for this role's update only and
-  reshuffles trajectories independently within each DP rank every epoch.
+  UID groups. For ``fixed_trajectory`` with multiple shuffled epochs, the driver
+  reproduces the original rank-seeded DataLoader order, then KK-balances each
+  global optimizer mini-batch and plans its micro-batches before dispatch.
 
 - ``actor_rollout_ref.actor.optim``: Actor's optimizer parameters
 

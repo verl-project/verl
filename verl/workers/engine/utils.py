@@ -19,7 +19,6 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
-from verl.workers.engine import prepacked
 
 
 def pad_packed_inputs(
@@ -57,18 +56,10 @@ def prepare_micro_batches(
     use_dynamic_bsz_balance=True,
     sequence_length_alignment=1,
     batch_length_alignment=1,
-    hf_config=None,
 ):
-    """Prepare micro-batches, preserving contiguous cells when the controller supplied a plan."""
-    if prepacked.SIZES in data.keys():
-        return prepacked.prepare_prepacked(
-            data,
-            divisor=num_batches_divided_by,
-            min_rows=min_num_micro_batch,
-            sequence_length_alignment=sequence_length_alignment,
-            batch_length_alignment=batch_length_alignment,
-        )
-
+    """
+    Prepare micro batches from data.
+    """
     use_dynamic_bsz = tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)
     sp_size = tu.get_non_tensor_data(data=data, key="sp_size", default=1)
 
@@ -89,7 +80,6 @@ def prepare_micro_batches(
             force_group_size=force_group_size,
             sequence_length_alignment=sequence_length_alignment,
             batch_length_alignment=batch_length_alignment,
-            hf_config=hf_config,
         )
     else:
         total_data_size = len(data)
@@ -136,6 +126,7 @@ def postprocess_batch_func(output_lst, indices, data: TensorDict):
     each losses_reduced contains 1. model_output, 2. loss, 3. metrics.
     """
 
+    use_dynamic_bsz = tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)
     pad_mode = tu.get_non_tensor_data(data=data, key="pad_mode", default=DatasetPadMode.NO_PADDING)
     assert pad_mode == DatasetPadMode.NO_PADDING, "postprocess_batch_func only support NO_PADDING pad_mode"
 
@@ -168,8 +159,8 @@ def postprocess_batch_func(output_lst, indices, data: TensorDict):
         else:
             raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
-        # reverse with dynamic bsz or prepacked micro-batch reordering
-        if indices is not None:
+        # reverse with dynamic bsz
+        if use_dynamic_bsz:
             model_output[key] = restore_dynamic_batch(model_output[key], indices)
 
     # loss

@@ -31,7 +31,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.microbatch_packing import LOCAL_PREPACKED_SIZES_KEY, PREPACKED_GLOBAL_TOKEN_NUMS_KEY, PackingSpec
+from verl.utils.tensor.batch_plan import MINI_PLAN_KEY
 from verl.workers.engine_workers import TrainingWorker
 
 
@@ -114,22 +114,33 @@ def _run_updates(worker, data, count):
     return batches
 
 
-@pytest.mark.parametrize("prepacked", [False, True])
-def test_controller_layout_excludes_padding_from_loss_normalization(prepacked):
+@pytest.mark.parametrize("planned", [False, True])
+def test_controller_layout_excludes_padding_from_loss_normalization(planned):
     worker = _worker(_engine(get_data_parallel_size=lambda: 2))
     data = TensorDict({"row": torch.arange(5)}, batch_size=[5])
     tu.assign_non_tensor(data, epochs=2)
     tu.assign_non_tensor_data(data, "global_mini_batch_sizes", [4, 6])
     tu.assign_non_tensor_data(data, "global_mini_batch_padding_counts", [1, 1])
-    if prepacked:
-        worker.engine_config.use_dynamic_bsz = True
-        worker._query_dispatch_info = lambda mesh: SimpleNamespace(bwd_packing_spec=PackingSpec(max_token_len=128))
-        data["input_ids"] = data["attention_mask"] = torch.ones(5, 1, dtype=torch.long)
-        tu.assign_non_tensor_data(data, LOCAL_PREPACKED_SIZES_KEY, [[1], [2, 2]])
-        tu.assign_non_tensor_data(data, PREPACKED_GLOBAL_TOKEN_NUMS_KEY, [[1] * 4, [1] * 6])
+    if planned:
+        tu.assign_non_tensor_data(
+            data,
+            MINI_PLAN_KEY,
+            {
+                "mini_batches": [
+                    {
+                        "indices": indices,
+                        "micro_plan": {"spec": {}, "indices": [list(range(len(indices)))]},
+                        "global_batch_size": size,
+                        "global_token_num": [1] * total,
+                    }
+                    for _ in range(2)
+                    for indices, size, total in (([0, 1], 3, 4), ([2, 3, 4], 5, 6))
+                ]
+            },
+        )
 
     batches = _run_updates(worker, data, count=4)
-    expected = [[0], [1, 2, 3, 4]] if prepacked else [[0, 1], [2, 3, 4]]
+    expected = [[0, 1], [2, 3, 4]]
     assert [batch["row"].tolist() for batch in batches] == expected * 2
     assert [tu.get(batch, "global_batch_size") for batch in batches] == [3, 5] * 2
 

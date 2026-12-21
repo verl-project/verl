@@ -14,7 +14,6 @@
 
 import copy
 import heapq
-import math
 from collections.abc import Sequence
 from itertools import chain
 
@@ -26,87 +25,27 @@ from verl.protocol import DataProto
 from verl.utils.distributed.device import get_device_name
 from verl.utils.tensor import tensordict_utils as tu
 
-DEFAULT_WORKLOAD_LINEAR_COEFF = 24576  # 6 * 4096 (classical 7B dense Transformer default)
 
+def calculate_workload(seqlen_list: torch.Tensor) -> torch.Tensor:
+    """Calculate approximate computational workload for transformer attention.
 
-def _hf_pos_int(hf_cfg, attr: str) -> int | None:
-    if hf_cfg is None:
-        return None
-    val = getattr(hf_cfg, attr, None)
-    if val is None:
-        text_cfg = getattr(hf_cfg, "text_config", None)
-        val = getattr(text_cfg, attr, None) if text_cfg is not None else None
-    return val if type(val) is int and val > 0 else None
+    Estimates FLOPs for dense transformer blocks based on sequence length using
+    the formula: FLOPs ≈ 12 * hidden_size² * seqlen + 2 * hidden_size * seqlen²
 
+    The constants are calibrated for a 7B model (hidden_size=4096), yielding:
+    workload ∝ 24576 * seqlen + seqlen²
 
-def _resolve_flops_estimator(hf_cfg):
-    """Return ``(estimate_fn, cfg)`` from ``FlopsCounter`` if ``hf_cfg`` (or ``text_config``) is registered."""
-    if hf_cfg is None:
-        return None, None
-    from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
+    Args:
+        seqlen_list: Sequence lengths as a tensor.
 
-    for cfg in (hf_cfg, getattr(hf_cfg, "text_config", None)):
-        if cfg is None:
-            continue
-        model_type = getattr(cfg, "model_type", None)
-        fn = ESTIMATE_FUNC.get(model_type) if isinstance(model_type, str) else None
-        if fn is not None:
-            return fn, cfg
-    return None, None
+    Returns:
+        torch.Tensor: Estimated workload values proportional to actual FLOPs.
 
-
-def _fallback_linear_coeff(hf_cfg) -> int:
-    """Pure theoretical fallback linear coefficient ``6 * hidden_size / full_attention_ratio``."""
-    hidden_size = _hf_pos_int(hf_cfg, "hidden_size")
-    if hidden_size is None:
-        return DEFAULT_WORKLOAD_LINEAR_COEFF
-
-    num_layers = _hf_pos_int(hf_cfg, "num_hidden_layers") or 1
-    text_cfg = getattr(hf_cfg, "text_config", None)
-    layer_types = getattr(hf_cfg, "layer_types", None)
-    if layer_types is None and text_cfg is not None:
-        layer_types = getattr(text_cfg, "layer_types", None)
-
-    full_ratio = 1.0
-    if isinstance(layer_types, list | tuple) and len(layer_types) == num_layers:
-        if any(lt in ("linear_attention", "sliding_attention") for lt in layer_types):
-            full_cnt = sum(1 for lt in layer_types if lt == "full_attention")
-            full_ratio = max(1e-3, float(full_cnt) / float(num_layers))
-    elif (
-        _hf_pos_int(hf_cfg, "linear_num_key_heads") is not None
-        and _hf_pos_int(hf_cfg, "linear_num_value_heads") is not None
-    ):
-        full_interval = _hf_pos_int(hf_cfg, "full_attention_interval")
-        if full_interval is not None and full_interval > 1:
-            full_ratio = max(1e-3, float(num_layers // full_interval) / float(num_layers))
-
-    return int(round((6.0 * float(hidden_size)) / full_ratio))
-
-
-def calculate_workload(seqlen_list: torch.Tensor, hf_config=None) -> torch.Tensor:
-    """Calculate per-sample computational workload for DP and micro-batch balancing.
-
-    When ``hf_config`` matches a model registered in ``verl.utils.profiler.flops_counter.ESTIMATE_FUNC``,
-    evaluates exact per-sample analytical FLOPs directly (supporting Dense, MoE, MLA, hybrid linear
-    attention, sliding-window attention, and future sparse attention models with zero hardware constants).
-    Otherwise falls back to ``(6 * hidden_size / full_attention_ratio) * seqlen + seqlen²`` (defaulting
-    to ``24576 * seqlen + seqlen²`` when ``hf_config`` is omitted).
+    Note:
+        The returned values are relative workloads, not actual FLOP counts.
+        Useful for balancing computation across data parallel ranks.
     """
-    fn, cfg = _resolve_flops_estimator(hf_config)
-    if fn is not None:
-        raw_lens = seqlen_list.detach().cpu().tolist()
-        cache: dict[int, float] = {}
-        try:
-            for t in set(raw_lens):
-                ti = int(t)
-                cache[t] = 0.0 if ti <= 0 else float(fn(cfg, ti, [ti], 1.0))
-        except Exception:
-            cache = {}
-        if cache and all(math.isfinite(v) and v >= 0.0 for v in cache.values()) and max(cache.values()) > 0.0:
-            return torch.tensor([cache[t] for t in raw_lens], dtype=torch.float64, device=seqlen_list.device)
-
-    coeff = _fallback_linear_coeff(hf_config)
-    return coeff * seqlen_list + seqlen_list**2
+    return 24576 * seqlen_list + seqlen_list**2
 
 
 def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) -> list[list[int]]:
@@ -332,17 +271,15 @@ def log_seqlen_unbalance(seqlen_list: list[int], partitions: list[list[int]], pr
     """
     # Get the number of partitions
     k_partition = len(partitions)
-    batch_size, remainder = divmod(len(seqlen_list), k_partition)
+    # assert len(seqlen_list) % k_partition == 0
+    batch_size = len(seqlen_list) // k_partition
     min_sum_seqlen = None
     max_sum_seqlen = None
     total_sum_seqlen = 0
 
     # Iterate over each batch of sequence lengths
-    offset = 0
-    for rank in range(k_partition):
-        end = offset + batch_size + int(rank < remainder)
-        cur_sum_seqlen = sum(seqlen_list[offset:end])
-        offset = end
+    for offset in range(0, len(seqlen_list), batch_size):
+        cur_sum_seqlen = sum(seqlen_list[offset : offset + batch_size])
         if min_sum_seqlen is None or cur_sum_seqlen < min_sum_seqlen:
             min_sum_seqlen = cur_sum_seqlen
         if max_sum_seqlen is None or cur_sum_seqlen > max_sum_seqlen:
@@ -410,21 +347,6 @@ def roundup_divisible(a: int, b: int) -> int:
     return ((a + b - 1) // b) * b
 
 
-def align_token_budget(lengths, max_token_len: int, sequence_length_alignment: int, batch_length_alignment: int):
-    """Budget the per-sequence padding and leave enough space for final batch rounding."""
-    if sequence_length_alignment <= 0 or batch_length_alignment <= 0:
-        raise ValueError("Token alignments must be positive")
-    if sequence_length_alignment != 1:
-        if isinstance(lengths, torch.Tensor):
-            lengths = roundup_divisible(lengths, sequence_length_alignment)
-        else:
-            lengths = [roundup_divisible(n, sequence_length_alignment) for n in lengths]
-    cap = max_token_len // batch_length_alignment * batch_length_alignment
-    if cap == 0:
-        raise ValueError("max_token_len must accommodate at least one batch_length_alignment")
-    return lengths, cap
-
-
 def rearrange_micro_batches(
     batch,
     max_token_len,
@@ -436,7 +358,6 @@ def rearrange_micro_batches(
     force_group_size=1,
     sequence_length_alignment=1,
     batch_length_alignment=1,
-    hf_config=None,
 ):
     """
     Split a batch into micro-batches by total token count, with optional DP sync and padding.
@@ -447,7 +368,7 @@ def rearrange_micro_batches(
         dp_group (optional): torch.distributed group for data-parallel sync.
         num_batches_divided_by (optional): virtual pipeline parallel size, for megatron.
         same_micro_num_in_dp (bool): if True and dp_group set, pad all ranks to the same count.
-        min_num_micro_batch (int, optional): force at least this many splits (ones that have >0 elements).
+        min_num_micro_batch (int, optional): force at least this many splits (pads empty ones).
         use_dynamic_bsz_balance (bool, optional): balance the computational workload between micro-batches
         force_group_size (int, optional): force consecutive samples to be in the same micro-batch (for RM training).
         sequence_length_alignment (int): Round each sample's token cost up to this multiple.
@@ -457,6 +378,23 @@ def rearrange_micro_batches(
         List[TensorDict]: the micro-batches.
         List[List[int]]: index lists mapping each micro-batch back to original positions.
     """
+    from verl.utils.tensor.batch_plan import BatchPlanSpec, consume_micro_batch_plan
+
+    planned_indices = consume_micro_batch_plan(
+        batch,
+        BatchPlanSpec(
+            max_token_len=max_token_len,
+            num_batches_divided_by=num_batches_divided_by,
+            sequence_length_alignment=sequence_length_alignment,
+            batch_length_alignment=batch_length_alignment,
+            force_group_size=force_group_size,
+        ),
+    )
+    if planned_indices is not None:
+        if not same_micro_num_in_dp or min_num_micro_batch is not None or not use_dynamic_bsz_balance:
+            raise ValueError("Driver plans require the standard synchronized KK splitter options")
+        return [tu.index_select_tensor_dict(batch, indices) for indices in planned_indices], planned_indices
+
     # this is per local micro_bsz
     input_ids = batch["input_ids"]
     if input_ids.is_nested:
@@ -469,10 +407,14 @@ def rearrange_micro_batches(
     assert max_token_len >= max_seq_len, (
         f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
     )
-
-    token_lens, max_token_len = align_token_budget(
-        seq_len_effective, max_token_len, sequence_length_alignment, batch_length_alignment
-    )
+    if sequence_length_alignment <= 0 or batch_length_alignment <= 0:
+        raise ValueError("Token alignments must be positive")
+    if sequence_length_alignment != 1:
+        seq_len_effective = roundup_divisible(seq_len_effective, sequence_length_alignment)
+    # Rounding a packed batch up must not take it past the configured capacity.
+    max_token_len = max_token_len // batch_length_alignment * batch_length_alignment
+    if max_token_len == 0:
+        raise ValueError("max_token_len must accommodate at least one batch_length_alignment")
 
     # Validate force_group_size
     batch_size = len(seq_len_effective)
@@ -480,42 +422,43 @@ def rearrange_micro_batches(
         f"Batch size {batch_size} must be divisible by force_group_size {force_group_size}"
     )
 
-    total_seqlen = token_lens.sum().item()
+    total_seqlen = seq_len_effective.sum().item()
     # NOTE: num_microbatches <= batch_size, so take the min of this two.
     # When force_group_size > 1, we work with groups instead of individual samples
     num_groups = batch_size // force_group_size
     num_micro_batches = min(num_groups, ceildiv(total_seqlen, max_token_len))
     if min_num_micro_batch is not None:
-        # used to support balanced microbatch transform
+        # used to support pp
         num_micro_batches = max(min_num_micro_batch, num_micro_batches)
     sync_micro_batch_count = dist.is_initialized() and same_micro_num_in_dp and dp_group is not None
-    dp_comm_device = "cpu" if sync_micro_batch_count and dist.get_backend(dp_group) == "gloo" else get_device_name()
     if sync_micro_batch_count:
-        num_micro_batches = torch.tensor([num_micro_batches], device=dp_comm_device)
+        num_micro_batches = torch.tensor([num_micro_batches], device=get_device_name())
         dist.all_reduce(num_micro_batches, op=dist.ReduceOp.MAX, group=dp_group)
         num_micro_batches = num_micro_batches.cpu().item()
     if num_batches_divided_by is not None:
         num_micro_batches = roundup_divisible(num_micro_batches, num_batches_divided_by)
 
-    # Score real lengths; only the capacity check needs the aligned token counts.
-    workloads_per_sample = calculate_workload(seq_len_effective.long(), hf_config=hf_config)
+    # upcast to int64 to avoid potential overflow im `calculate_workload` computation.
+    seq_len_effective = seq_len_effective.long()
 
     # When force_group_size > 1, aggregate workloads by groups
     if force_group_size > 1:
         # Calculate workload for each group (sum of workloads of samples in the group)
+        workloads_per_sample = calculate_workload(seq_len_effective)
         workloads_per_sample_grouped = workloads_per_sample.view(num_groups, force_group_size)
         group_workloads = workloads_per_sample_grouped.sum(dim=1).cpu().tolist()
-        group_token_lens = token_lens.view(num_groups, force_group_size).sum(dim=1).cpu().tolist()
+        group_token_lens = seq_len_effective.view(num_groups, force_group_size).sum(dim=1).cpu().tolist()
         workloads = group_workloads
     else:
-        workloads = workloads_per_sample.cpu().tolist()
-        group_token_lens = token_lens.cpu().tolist()
+        # note that seq_len_effective is a GPU tensor. We need to make it a list to avoid D2H!
+        workloads = calculate_workload(seq_len_effective).cpu().tolist()
+        group_token_lens = seq_len_effective.cpu().tolist()
 
     max_group_token_len = max(group_token_lens)
     min_num_groups = num_groups
     if sync_micro_batch_count:
         # Fatal constraints must be agreed on before any rank raises; otherwise peers can hang in the next collective.
-        constraints = torch.tensor([max_group_token_len, -num_groups], dtype=torch.long, device=dp_comm_device)
+        constraints = torch.tensor([max_group_token_len, -num_groups], dtype=torch.long, device=get_device_name())
         dist.all_reduce(constraints, op=dist.ReduceOp.MAX, group=dp_group)
         max_group_token_len = int(constraints[0].item())
         min_num_groups = -int(constraints[1].item())
@@ -542,7 +485,7 @@ def rearrange_micro_batches(
             sum(group_token_lens[idx] for idx in partition) <= max_token_len for partition in micro_bsz_group_idx
         )
         if sync_micro_batch_count:
-            within_limit_tensor = torch.tensor([int(within_limit)], device=dp_comm_device)
+            within_limit_tensor = torch.tensor([int(within_limit)], device=get_device_name())
             dist.all_reduce(within_limit_tensor, op=dist.ReduceOp.MIN, group=dp_group)
             within_limit = bool(within_limit_tensor.item())
         if within_limit:
