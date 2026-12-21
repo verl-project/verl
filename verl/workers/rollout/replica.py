@@ -23,7 +23,7 @@ import ray
 from omegaconf import DictConfig
 from pydantic import BaseModel
 from ray.actor import ActorHandle
-from ray.util.placement_group import remove_placement_group
+from ray.util.placement_group import PlacementGroup, remove_placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
@@ -93,6 +93,18 @@ class RolloutMode(Enum):
     # Standalone rollout server with separate GPU resource, disaggregated architecture.
     # Usage scenarios: off-policy training.
     STANDALONE = "standalone"
+
+
+def remove_standalone_placement_groups(pgs: list[PlacementGroup]) -> list[PlacementGroup]:
+    """Request removal of each owned group and return only the requests that failed."""
+    pending = []
+    for pg in pgs:
+        try:
+            remove_placement_group(pg)
+        except Exception:
+            logger.exception("Failed to remove standalone placement group %s", pg)
+            pending.append(pg)
+    return pending
 
 
 class RolloutReplica(ABC):
@@ -314,24 +326,20 @@ class RolloutReplica(ABC):
         )
         self.workers = worker_group.workers
 
-    def release_standalone_resources(self) -> None:
+    def release_standalone_resources(self) -> list[PlacementGroup] | None:
         """Release the placement groups that :meth:`prepare_standalone` created for this replica.
 
         Called before worker creation or after failed actors were destroyed.
-        Keep only failed removals for a retry without masking the startup error.
+        Keep failed removals for a direct retry and return them so a manager
+        can retry even after it discards this replica.
         Caller-supplied pools stay under the caller's control.
         """
         if not self._owns_standalone_resource_pool or self.resource_pool is None:
-            return
-        pending = []
-        for pg in self.resource_pool.pgs or []:
-            try:
-                remove_placement_group(pg)
-            except Exception:
-                logger.exception("Failed to remove standalone placement group %s", pg)
-                pending.append(pg)
+            return None
+        pending = remove_standalone_placement_groups(self.resource_pool.pgs or [])
         self.resource_pool.pgs = pending or None
         self._standalone_cleanup_pending = bool(pending)
+        return self.resource_pool.pgs
 
     async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
         """Init standalone rollout server.

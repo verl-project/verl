@@ -28,6 +28,7 @@ from uuid import uuid4
 import numpy as np
 import ray
 from omegaconf import DictConfig
+from ray.util.placement_group import PlacementGroup
 
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
@@ -41,6 +42,7 @@ from verl.workers.rollout.replica import (
     TokenOutput,
     collect_rollout_pool_targets,
     get_rollout_replica_class,
+    remove_standalone_placement_groups,
 )
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config  # noqa: F401
 
@@ -442,6 +444,7 @@ class LLMServerManager:
 
     STANDALONE_POOL = "standalone"
     HYBRID_POOL = "hybrid"
+    _pending_standalone_pgs: list[PlacementGroup] | None = None
 
     def __init__(
         self,
@@ -723,7 +726,11 @@ class LLMServerManager:
             if include_workers:
                 actors.extend(getattr(replica, "workers", None) or [])
             for actor in actors:
-                ray.kill(actor)
+                try:
+                    ray.kill(actor)
+                except Exception:
+                    # Continue unwinding the pool and preserve the original launch error.
+                    logger.exception("Failed to kill an actor of rollout replica %s", replica.replica_rank)
 
     @staticmethod
     async def _launch_all(coroutines: list) -> None:
@@ -888,12 +895,19 @@ class LLMServerManager:
                 the rollout backend or the PD setting (the manager launches one
                 kind of replica), or the pool's config asks for metrics while
                 its statistics are off.
+            RuntimeError: A previous standalone launch still has placement groups
+                whose removal could not be requested.
             Exception: Whatever the load balancer raises when it rejects the
                 servers of the pool. The replicas launched for it are destroyed
                 and their placement groups released.
         """
         async with self._pool_lock:
             self._check_pool_absent(self.STANDALONE_POOL)
+            # Each attempt creates fresh replicas. Retry failed removals before reserving new resources.
+            if self._pending_standalone_pgs:
+                self._pending_standalone_pgs = remove_standalone_placement_groups(self._pending_standalone_pgs)
+                if self._pending_standalone_pgs:
+                    raise RuntimeError("Could not release the previous standalone placement groups")
             rollout_config = self.rollout_config if config is None else config.actor_rollout_ref.rollout
             model_config = self.model_config if config is None else config.actor_rollout_ref.model
             self._check_metrics_config(rollout_config)
@@ -934,8 +948,9 @@ class LLMServerManager:
                 self._commit_pool(self.STANDALONE_POOL, replicas, rollout_config)
         except BaseException:
             self._kill_launched_actors(replicas, include_workers=True)
+            self._pending_standalone_pgs = []
             for replica in replicas:
-                replica.release_standalone_resources()
+                self._pending_standalone_pgs.extend(replica.release_standalone_resources() or ())
             raise
         finally:
             self._reserved_ranks.pop(self.STANDALONE_POOL, None)
