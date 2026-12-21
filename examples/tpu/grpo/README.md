@@ -8,6 +8,7 @@ By default, this guide walks through the minimal **2-chip setup** (2 TPU `v6e-1`
 |---|---|
 | [`run_qwen3_torchtitan.sh`](run_qwen3_torchtitan.sh) | Dense Qwen3 GRPO (`MODEL_SIZE=0.6B \| 1.7B \| 4B \| 8B \| 14B \| 32B`; defaults to the 5-step `0.6B` smoke test on 2 `v6e-1` slices) |
 | [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) | Qwen3.5 GRPO on TPU v7x (default `Qwen3.5-35B-A3B` MoE; also `Qwen3.5-0.8B`) |
+| [`run_qwen3_5_35b_a3b_torchtitan.sh`](run_qwen3_5_35b_a3b_torchtitan.sh) | Qwen3.5-35B-A3B 4K GSM8K GRPO on 24 TPU v7x chips (`8T + 16R`, `TpuGraphTrainer` + FP8 MoE rollout) |
 | [`ray-tpu-v6e-2slice.yaml`](ray-tpu-v6e-2slice.yaml) | KubeRay `RayCluster`: 1 CPU head pod and 2 TPU `v6e-1` slices (configurable for `v6e-4` / `v6e-8` / `v6e-16` / `v6e-32`) |
 | [`Dockerfile`](Dockerfile) | Image of the Ray pods |
 | [`run_qwen3_30b_a3b_torchtitan.sh`](run_qwen3_30b_a3b_torchtitan.sh) | Qwen3-30B-A3B (MoE) GRPO on TPU (default v7x `2x2x1` + `2x2x1`) |
@@ -186,6 +187,30 @@ ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
   bash examples/tpu/grpo/run_qwen3_5_torchtitan.sh \
   +actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.kda_document_budget=33
 ```
+
+### Qwen3.5-35B-A3B 4K GSM8K (`TpuGraphTrainer` + FP8 MoE rollout)
+
+[`run_qwen3_5_35b_a3b_torchtitan.sh`](run_qwen3_5_35b_a3b_torchtitan.sh) runs 4K-response GSM8K GRPO on 24 TPU v7x chips (`8T + 16R`: one `2x2x2` trainer slice and four `2x2x1` rollout slices) with `TpuGraphTrainer`, FP8 MoE rollout (`fused_moe_decode`), and vLLM `async_scheduling` (set `ROLLOUT_FP8_MOE=False` for BF16 rollout). It requires `verl-hardware-plugin >= 6ed3a4e699` and an image built with vLLM `0.34.0`:
+
+```bash
+docker buildx build -t <IMAGE> --push \
+  --build-arg TORCHTITAN_COMMIT=cd319b1491 \
+  --build-arg VLLM_TORCHTPU_COMMIT=4b8c3cb32a \
+  --build-arg VLLM_VERSION=0.34.0 \
+  --build-arg LIBTPU_VERSION=0.0.51 \
+  --build-arg TOKAMAX_VERSION=0.0.19.dev20261205 \
+  --build-arg TPU_SYNC_VERSION=0.1.1 \
+  examples/tpu/grpo
+
+ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
+  bash examples/tpu/grpo/run_qwen3_5_35b_a3b_torchtitan.sh
+```
+
+Measured (3 seeds, 30 steps, 1,319-question greedy GSM8K eval; steady-state steps 11–30):
+
+| Hardware | Batch | Step time | Throughput | GSM8K `val@0` -> `val@30` |
+|---|---|---|---|---|
+| v7x `8T + 16R` (24 chips) | `128 x 16 @ 4K` | `20.87 ± 0.44 s` | `51.3k tok/s` (`2,136 / chip`) | `92.04%` -> `96.79% ± 0.39%` |
 
 ### Qwen3.5-397B-A17B (expert parallelism) & optimized 64K Qwen3.5
 

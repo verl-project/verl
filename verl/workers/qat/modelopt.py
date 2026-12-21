@@ -47,7 +47,7 @@ class _Fp8FakeQuant(torch.autograd.Function):
         block_cols: int,
         scale_fmt: str | None,
     ) -> torch.Tensor:
-        from verl.workers.qat.fp8 import fp8_quant
+        from verl.workers.qat.kernel.fp8 import fp8_quant
 
         rows, cols = x.shape[-2:]
         pad_rows, pad_cols = -rows % block_rows, -cols % block_cols
@@ -74,7 +74,7 @@ class _Mxfp4FakeQuant(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor) -> torch.Tensor:
-        from verl.workers.qat.fp4 import fp4_quant
+        from verl.workers.qat.kernel.fp4 import fp4_quant
 
         return fp4_quant(x.detach(), dequant=True)
 
@@ -92,7 +92,7 @@ class _GroupedFp8FakeQuant(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, block_rows: int, block_cols: int, scale_fmt: str | None, *weights: torch.Tensor):
-        from verl.workers.qat.fp8 import fp8_grouped_fake_quant
+        from verl.workers.qat.kernel.fp8 import fp8_grouped_fake_quant
 
         return fp8_grouped_fake_quant(weights, (block_rows, block_cols), scale_fmt=scale_fmt)
 
@@ -106,7 +106,7 @@ class _GroupedMxfp4FakeQuant(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, *weights: torch.Tensor):
-        from verl.workers.qat.fp4 import fp4_grouped_fake_quant
+        from verl.workers.qat.kernel.fp4 import fp4_grouped_fake_quant
 
         return fp4_grouped_fake_quant(weights)
 
@@ -120,7 +120,7 @@ class _Nvfp4FakeQuant(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, per_token: bool) -> torch.Tensor:
-        from verl.workers.qat.nvfp4 import fake_quantize_nvfp4, fake_quantize_nvfp4_per_token, nvfp4_global_scale
+        from verl.workers.qat.kernel.nvfp4 import fake_quantize_nvfp4, fake_quantize_nvfp4_per_token, nvfp4_global_scale
 
         shape = x.shape
         x2d = x.reshape(-1, shape[-1])
