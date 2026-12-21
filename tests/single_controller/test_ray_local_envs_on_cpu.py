@@ -353,14 +353,16 @@ def test_constructor_failure_after_endpoint(use_subresource_pool, world_size):
 
         @ray.remote
         class FailingWorker(Worker):
-            """Fail rank zero after peers confirm that the driver received its endpoint."""
+            """Fail rank zero only after the driver has received its endpoint."""
 
             def __init__(self):
                 """Publish the endpoint before coordinating a deterministic constructor failure."""
                 super().__init__()
                 if self.rank == 0:
+                    signals = ["endpoint-received"]
                     if self.world_size > 1:
-                        self.master_tcp_store.wait(["peer-started"], timedelta(seconds=30))
+                        signals.append("peer-started")
+                    self.master_tcp_store.wait(signals, timedelta(seconds=30))
                     raise RuntimeError("rank zero failed after publishing its endpoint")
 
                 addr, port = self.get_master_addr_port()
@@ -374,6 +376,15 @@ def test_constructor_failure_after_endpoint(use_subresource_pool, world_size):
                 # Group creation must report rank zero's error before this wait times out.
                 store.wait(["never-published"])
 
+        class ConfirmingGroup(RayWorkerGroup):
+            """Acknowledge discovery from the driver, even when there is no peer."""
+
+            def _create_master_store_worker(self, worker_kwargs, env_vars):
+                addr, port = super()._create_master_store_worker(worker_kwargs, env_vars)
+                store = dist.TCPStore(host_name=addr, port=int(port), is_master=False, timeout=timedelta(seconds=30))
+                store.set("endpoint-received", "1")
+                return addr, port
+
         @ray.remote(num_cpus=0)
         def create_group():
             """Exercise startup failure through either resource-pool initialization path."""
@@ -382,7 +393,7 @@ def test_constructor_failure_after_endpoint(use_subresource_pool, world_size):
             )
             if use_subresource_pool:
                 resource_pool = split_resource_pool(resource_pool, [1, world_size])[1]
-            RayWorkerGroup(resource_pool=resource_pool, ray_cls_with_init=RayClassWithInitArgs(FailingWorker))
+            ConfirmingGroup(resource_pool=resource_pool, ray_cls_with_init=RayClassWithInitArgs(FailingWorker))
 
         with pytest.raises(ray.exceptions.RayTaskError, match="rank zero failed after publishing its endpoint"):
             ray.get(create_group.remote(), timeout=60)
