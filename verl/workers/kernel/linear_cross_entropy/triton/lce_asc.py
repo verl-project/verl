@@ -267,6 +267,8 @@ def efficient_entropy_kernel_general_mainloop(
         )
 
         tile_valid_n = tl.minimum(BLOCK_SIZE_N, vocab_size - tile_n_start)
+        # TODO(ascend): Skip tl.gather + tl.atomic_add on tiles with no local hits
+        # (or adopt tile-indexed queries) when topk is wide (e.g. score centering).
         for q_start in range(0, topk, BLOCK_SIZE_Q):
             offs_q = q_start + offs_q_base
             mask_q = mask_m[:, None] & (offs_q[None, :] < topk)
@@ -856,6 +858,7 @@ def _compute_tile_d_logits(
     d_logits = (-g_sum[:, None] - d_entropy[:, None] * (logits - entropy_b[:, None])) * probs
 
     vocab_end = vocab_start + vocab_size.to(tl.int64)
+    # TODO(ascend): Skip unmatched logit updates for wide topk in mainloop_MN (cf. CUDA #9337).
     for q in range(0, topk):
         lbl_q = tl.load(
             labels_ptr + offs_m_i64 * stride_labels_m + q * stride_labels_k,
@@ -1015,6 +1018,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
         # Gather target softcap scales after storing d_logits so logits/probs/d_logits are dead in UB.
         if HAS_SOFTCAP:
+            # TODO(ascend): Skip tl.gather + tl.atomic_add when no label hits this tile.
             tile_valid_n = tl.minimum(BLOCK_SIZE_N, vocab_right_bound - tile_n_start)
             for q_start in range(0, topk, BLOCK_SIZE_Q):
                 offs_q = q_start + offs_q_base
@@ -1457,6 +1461,9 @@ def efficient_entropy_backward(
             if d_bias is not None:
                 d_bias[weight_slice] = _d_logits_fp32_valid.sum(dim=0).to(d_bias.dtype)
 
+            # TODO(ascend): Reuse a packed flat workspace view of width valid_vocab for tail splits
+            # instead of allocating a second `.contiguous()` buffer, and release workspace before
+            # casting d_hidden_accum (cf. CUDA #9207).
             if hidden.dtype != torch.float32:
                 if valid_vocab == vocab_per_split:
                     _d_logits.copy_(_d_logits_fp32)

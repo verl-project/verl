@@ -265,11 +265,6 @@ def efficient_entropy_kernel_general_mainloop(
     # load labels for this block
     if TOPK == 1:
         labels = tl.load(labels_ptr + offs_am, mask=offs_am < num_tokens)
-    else:
-        queries = tl.arange(0, QUERY_BLOCK_SIZE)
-        query_offsets = offs_am[:, None].to(tl.int64) * TOPK + queries[None, :]
-        query_mask = (offs_am[:, None] < num_tokens) & (queries[None, :] < TOPK)
-        local_ids = tl.load(labels_ptr + query_offsets, mask=query_mask, other=-1) - rank * vocab_size
 
     # traverse over N dimension
     # _max = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
@@ -346,11 +341,20 @@ def efficient_entropy_kernel_general_mainloop(
         if TOPK == 1:
             label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
             _logprobs += tl.sum(logits * label_mask, axis=1)
-        else:
-            indices = local_ids - start_offs_bn
-            selected = tl.gather(logits, (indices & (BLOCK_SIZE_N - 1)).to(tl.int32), axis=1)
-            owned = (indices >= 0) & (indices < BLOCK_SIZE_N) & (local_ids < vocab_bound)
-            tl.store(global_logprobs_ptr + query_offsets, selected, mask=query_mask & owned)
+        elif start_offs_bn < vocab_bound:
+            tile_end = tl.minimum(start_offs_bn + BLOCK_SIZE_N, vocab_bound)
+            row_base = offs_am.to(tl.int64) * TOPK
+            row_valid = offs_am < num_tokens
+            for q_start in range(0, TOPK, QUERY_BLOCK_SIZE):
+                cols = q_start + tl.arange(0, QUERY_BLOCK_SIZE)
+                query_mask = row_valid[:, None] & (cols[None, :] < TOPK)
+                query_offsets = row_base[:, None] + cols[None, :]
+                local_ids = tl.load(labels_ptr + query_offsets, mask=query_mask, other=-1) - rank * vocab_size
+                owned = query_mask & (local_ids >= start_offs_bn) & (local_ids < tile_end)
+                if tl.max(owned.to(tl.int32)) != 0:
+                    indices = ((local_ids - start_offs_bn) & (BLOCK_SIZE_N - 1)).to(tl.int32)
+                    selected = tl.gather(logits, indices, axis=1)
+                    tl.store(global_logprobs_ptr + query_offsets, selected, mask=owned)
 
     # store maximum
     offs_max_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
@@ -704,9 +708,9 @@ def efficient_entropy_forward(
         def mainloop_grid(meta):
             return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * num_splits,)
 
-        # TODO: Remove QUERY_BLOCK_SIZE after https://github.com/sgl-project/sglang/pull/52061
-        # is released and adopted by verl.
-        query_block_size = triton.next_power_of_2(topk)
+        # Cap per-tile query block width so large multi-label queries (e.g. topk=129)
+        # do not hold wide [BLOCK_SIZE_M, next_pow2(topk)] tensors live across the GEMM loop.
+        query_block_size = min(triton.next_power_of_2(topk), 32)
         efficient_entropy_kernel_general_mainloop[mainloop_grid](
             _rank,
             hidden,

@@ -187,6 +187,9 @@ def linear_cross_entropy_fwd_mainloop_sm100(
                                 if (row < M) & (vocab_offset + j < N) & (col_in_split == label_col_s[i, idx]):
                                     target_logits[row, idx] = buf[i, j]
                 else:
+                    # TODO(sm100): Replace full per-tile label scan with tile-indexed queries
+                    # (_index_queries_by_tile with BLOCK_M=128, BLOCK_N=256) and skip T.copy(buf, logits_s)
+                    # when begin == end.
                     T.copy(buf, logits_s)
                     tile_global_vocab = vocab_start + vocab_offset
                     for ri in T.Serial(row_iters):
@@ -348,6 +351,9 @@ def linear_cross_entropy_fwd_mainloop_sm90(
                             if (row < M) & (vocab_offset + j < N) & (j == label_col_s[i, idx]):
                                 target_logits[row, idx] = logits[i, j]
             else:
+                # TODO(sm90): Replace full per-tile label scan with tile-indexed queries
+                # (_index_queries_by_tile with BLOCK_M=128, BLOCK_N=128) and skip T.copy(logits, logits_s)
+                # when begin == end.
                 T.copy(logits, logits_s)
                 for ri in T.Serial(row_iters):
                     for kt in T.Serial(k_warp_iters):
@@ -1071,6 +1077,9 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
                     dlogits_fp32_s[i, j] = T.if_then_else(is_valid, grad, 0.0)
 
+                # TODO(sm100): Replace full per-tile label scan with tile-indexed queries
+                # (BLOCK_M=128, BLOCK_N=256); also check whether aliasing dlogits_fp32_s after
+                # max_s/inv_sum_s/mean_s/grad_*_s (via buf -> T.copy when not HAS_SOFTCAP) improves occupancy.
                 for kt in T.Serial(topk_iters):
                     for i, lane in T.Parallel(BLOCK_M, lanes_per_row):
                         row = bx * BLOCK_M + i
@@ -1243,6 +1252,9 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
                     dlogits_fp32_s[i, j] = T.if_then_else(is_valid, grad, 0.0)
 
+                # TODO(sm90): Replace full per-tile label scan with tile-indexed queries
+                # (BLOCK_M=128, BLOCK_N=128); also check whether aliasing dlogits_fp32_s after
+                # max_s/inv_sum_s/mean_s/grad_*_s (via buf -> T.copy when not HAS_SOFTCAP) improves occupancy.
                 for kt in T.Serial(topk_iters):
                     for i, lane in T.Parallel(BLOCK_M, lanes_per_row):
                         row = bx * BLOCK_M + i
@@ -1427,33 +1439,40 @@ def linear_cross_entropy_bwd_dlogits(
                     else:
                         logit = raw_logit * inv_temperature
                     prob = T.if_then_else(is_valid, T.exp(logit - max_s[i]) * inv_sum_s[i], 0.0)
-                    grad = -grad_lp_sum_s[i] * prob
+                    grad = T.alloc_var(T.float32, init=-grad_lp_sum_s[i] * prob)
                     if HAS_ENTROPY_GRAD:
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
-                    dlogits_fp32_s[i, j] = T.if_then_else(is_valid, grad, 0.0)
+                    if HAS_SOFTCAP:
+                        dlogits_fp32_s[i, j] = T.if_then_else(is_valid, grad, 0.0)
+                    else:
+                        # Write to buf first so max_s/inv_sum_s/mean_s/grad_*_s die before
+                        # dlogits_fp32_s becomes live, letting dlogits_fp32_s alias them at
+                        # offset 0 (32 KB total smem -> 3 CTAs/SM on SM120 instead of 2).
+                        buf[i, j] = T.if_then_else(is_valid, grad, 0.0)
+
+                if not HAS_SOFTCAP:
+                    T.copy(buf, dlogits_fp32_s)
 
                 if local_vocab_offset < N:
                     tile = local_vocab_offset // BLOCK_N
                     begin = T.cast(labels[bx, tile], T.int32)
                     end = T.cast(labels[bx, tile + 1], T.int32)
-                    for step in T.Serial(T.ceildiv(end - begin, num_threads)):
-                        for lane in T.Parallel(num_threads):
-                            pos = begin + step * num_threads + lane
-                            if pos < end:
-                                entry = labels[bx, pos]
-                                query = entry // BLOCK_N
-                                i = query // topk
-                                grad = grad_logprobs[bx * BLOCK_M + i, query % topk]
-                                T.atomic_add(dlogits_fp32_s[i, entry % BLOCK_N], grad)
+                    if begin < end:
+                        for step in T.Serial(T.ceildiv(end - begin, num_threads)):
+                            for lane in T.Parallel(num_threads):
+                                pos = begin + step * num_threads + lane
+                                if pos < end:
+                                    entry = labels[bx, pos]
+                                    query = entry // BLOCK_N
+                                    i = query // topk
+                                    g = grad_logprobs[bx * BLOCK_M + i, query % topk]
+                                    T.atomic_add(dlogits_fp32_s[i, entry % BLOCK_N], g)
 
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
-                    row = bx * BLOCK_M + i
-                    local_vocab_id = local_vocab_offset + j
-                    chunk_vocab_id = by * BLOCK_N + j
-                    is_valid = (row < M) & (local_vocab_id < N)
+                    is_valid = (bx * BLOCK_M + i < M) & (local_vocab_offset + j < N)
                     dlogit_scale = buf[i, j] * inv_temperature if HAS_SOFTCAP else inv_temperature
-                    if row < M:
-                        dlogits[row, chunk_vocab_id] = T.if_then_else(
+                    if bx * BLOCK_M + i < M:
+                        dlogits[bx * BLOCK_M + i, by * BLOCK_N + j] = T.if_then_else(
                             is_valid,
                             T.cast(dlogits_fp32_s[i, j] * dlogit_scale, dtype),
                             0,

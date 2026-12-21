@@ -189,6 +189,10 @@ class LinearCrossEntropy(torch.autograd.Function):
             # Keep a single vocab tile per CTA so the epilogue logit staging buffer aliases
             # the 5-stage TMA pipeline shared memory instead of shrinking num_stages.
             vocab_per_cta = 256
+        elif arch_tier == "generic" and hidden.device.type == "cuda" and topk > 8:
+            # Keep a single vocab tile per CTA so logits_s aliases the GEMM shared-memory
+            # buffers instead of adding 32 KB per CTA and lowering occupancy.
+            vocab_per_cta = _GENERIC_COLS
         elif hidden.device.type == "cuda":
             vocab_per_cta = 1024 if local_vocab_size > 262144 else 512
         else:
@@ -202,6 +206,8 @@ class LinearCrossEntropy(torch.autograd.Function):
         target_logits = torch.zeros((num_tokens, topk), dtype=torch.float32, device=hidden.device)
 
         if arch_tier == "sm100":
+            # TODO(sm100): Reuse _index_queries_by_tile with (BLOCK_M=128, BLOCK_N=256) for topk > 8
+            # in SM100 fwd/bwd kernels and skip shared-memory staging on tiles with begin == end.
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop_sm100(
                 local_vocab_size,
                 hidden_size,
@@ -212,6 +218,8 @@ class LinearCrossEntropy(torch.autograd.Function):
                 HAS_SOFTCAP=has_softcap,
             )
         elif arch_tier == "sm90":
+            # TODO(sm90): Reuse _index_queries_by_tile with (BLOCK_M=128, BLOCK_N=128) for topk > 8
+            # in SM90 fwd/bwd kernels and skip shared-memory staging on tiles with begin == end.
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop_sm90(
                 local_vocab_size,
                 hidden_size,
@@ -515,6 +523,8 @@ class LinearCrossEntropy(torch.autograd.Function):
             valid_vocab = min(vocab_chunk, local_vocab_size - vocab_offset)
             dlogits_valid = dlogits
             if valid_vocab != vocab_chunk:
+                # TODO(ascend): Avoid the extra tail-chunk `.contiguous()` allocation on NPU by
+                # writing each chunk into a contiguous view of a flat workspace (cf. CUDA #9207).
                 dlogits_valid = (
                     dlogits[:, :valid_vocab] if hidden.device.type == "cuda" else dlogits[:, :valid_vocab].contiguous()
                 )

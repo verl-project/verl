@@ -339,6 +339,9 @@ def linear_cross_entropy_fwd_mainloop(
                                                     if (col >= 0) and (col < tile_valid_n):
                                                         target_logits[row, k] = logits_ub[i, col]
                                         else:
+                                            # TODO(ascend): When num_vocab_tiles > 31 (use_tile_mask=False)
+                                            # or topk > 192 (cache_labels_in_ub=False), replace full per-tile
+                                            # topk scans with tile-indexed queries (cf. CUDA #9378).
                                             for k in range(lane, topk, label_lanes):
                                                 col = T.cast(label_col_ub[i, k], T.int32) - tile_col_offset
                                                 if (col >= 0) and (col < tile_valid_n):
