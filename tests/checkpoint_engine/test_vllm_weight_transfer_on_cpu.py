@@ -238,8 +238,8 @@ def _install_fake_vllm_weight_transfer(monkeypatch):
         ("vllm.plugins", SimpleNamespace(load_general_plugins=Mock())),
         ("vllm.distributed.weight_transfer.nccl_engine", mod_nccl),
         (
-            "vllm_ascend.distributed.weight_transfer.hccl_engine",
-            SimpleNamespace(HCCLTrainerInitInfo=_HCCLTrainerInitInfo),
+            "vllm_ascend.distributed.weight_transfer",
+            SimpleNamespace(hccl_engine=SimpleNamespace(HCCLTrainerInitInfo=_HCCLTrainerInitInfo)),
         ),
         ("vllm.distributed.weight_transfer.sparse_nccl_engine", mod_sparse),
     ]:
@@ -333,6 +333,23 @@ def test_vllm_ipc_checkpoint_engine(monkeypatch, device, backend):
     assert sys.modules["vllm.plugins"].load_general_plugins.call_count == (1 if device == "npu" else 0)
     assert [name for name, _ in events] == ["trainer_init", "send_weights", "send_weights"]
     assert events[0][1] == SimpleNamespace(rank=0, packed=True, packed_buffer_size_bytes=2048 << 20)
+
+
+def test_vllm_hccl_requires_trainer_api_before_rendezvous(monkeypatch):
+    _set_platform(monkeypatch, "npu")
+    events = _install_fake_vllm_weight_transfer(monkeypatch)
+    # vLLM-Ascend releases/v0.30.0 has the worker API but no HCCL trainer plugin.
+    ascend = sys.modules["vllm_ascend.distributed.weight_transfer"]
+    ascend.hccl_engine = SimpleNamespace(HCCLWeightTransferInitInfo=SimpleNamespace)
+    rendezvous = Mock()
+    monkeypatch.setattr(vllm_weight_transfer, "_broadcast_rendezvous_endpoint", rendezvous)
+
+    engine = CheckpointEngineRegistry.new("vllm_nccl", bucket_size=1024)
+    engine.configure_targets([_FakeServerHandle("r0", [])], [1])
+    with pytest.raises(RuntimeError, match="vllm_nccl.*HCCLTrainerInitInfo.*Upgrade"):
+        asyncio.run(engine.send_weights(object(), global_steps=1))
+    rendezvous.assert_not_called()
+    assert not events
 
 
 @pytest.mark.parametrize("device,backend", [("cuda", "nccl"), ("npu", "hccl")])

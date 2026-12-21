@@ -17,6 +17,8 @@ Select `actor_rollout_ref.rollout.checkpoint_engine.backend` according to the de
 | Colocated | `vllm_ipc` | `ipc` | `npu_ipc` |
 | Separate devices, full weights | `vllm_nccl` | `nccl` | `hccl` |
 
+On Ascend, `vllm_nccl` requires a vLLM-Ascend build that exports `HCCLTrainerInitInfo` and registers the `hccl` trainer. The `releases/v0.30.0` branch used by verl's Ascend images supports the `npu_ipc` trainer but lacks the HCCL trainer API. For HCCL, use a build that includes this API (for example, `releases/v0.34.0`) with its matching vLLM version.
+
 ## Run GLM-5.3-Flash
 
 Run from the repository root with Transformers 5.19 or later and a vLLM build that supports `Glm5NextForCausalLM` and native weight transfer. Ascend also requires a compatible vLLM-Ascend build with the `npu_ipc` or `hccl` trainer and worker plugins. Allow about 10 GB of temporary space for the two checkpoints shared across the test session.

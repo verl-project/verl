@@ -308,9 +308,14 @@ def _get_dense_trainer_init_info_cls(backend: str) -> type:
 
         return NPUIPCTrainerInitInfo
     if backend == "hccl":
-        from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
+        from vllm_ascend.distributed.weight_transfer import hccl_engine
 
-        return HCCLTrainerInitInfo
+        if not hasattr(hccl_engine, "HCCLTrainerInitInfo"):
+            raise RuntimeError(
+                "vllm_nccl on NPU requires HCCLTrainerInitInfo. Upgrade vLLM-Ascend and vLLM together "
+                "to compatible builds with the HCCL trainer API (e.g. vLLM-Ascend releases/v0.34.0)."
+            )
+        return hccl_engine.HCCLTrainerInitInfo
     if backend == "ipc":
         from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 
