@@ -32,8 +32,9 @@ from verl.utils.distributed.device import get_device_id, get_device_name, get_to
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
-from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch
+from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch, roundup_divisible
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
+from verl.workers.engine.megatron.models.util import get_thd_padding_alignment, get_thd_quant_align_size
 from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
 from verl.workers.engine.megatron.patch.router_replay_patch import (
     RouterReplay,
@@ -925,12 +926,32 @@ class MegatronEngine(BaseEngine):
             )
             indices = None
         else:
+            sequence_alignment, batch_alignment = 1, 1
+            if self.engine_config.use_remove_padding and tu.get_non_tensor_data(data, "use_dynamic_bsz", default=True):
+                cp_layout = self._get_context_parallel_layout(unwrap_model(self.module[0]))
+                cp_size = mpu.get_context_parallel_world_size()
+                sequence_alignment, batch_alignment = get_thd_padding_alignment(
+                    mpu.get_tensor_model_parallel_world_size(),
+                    cp_size,
+                    get_thd_quant_align_size(self.tf_config),
+                    self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None,
+                    cp_layout,
+                )
+                if cp_layout == "contiguous" and self.engine_config.use_fused_kernels:
+                    token_budget = tu.get_non_tensor_data(data, "max_token_len_per_gpu", default=None) * cp_size
+                    padded_min_rows = self.tf_config.csa_window_size * cp_size
+                    if self.engine_config.pad_to_length:
+                        padded_min_rows = roundup_divisible(padded_min_rows, batch_alignment)
+                    if padded_min_rows > token_budget:
+                        raise ValueError("max_token_len_per_gpu cannot accommodate the minimum THD rows")
             micro_batches, indices = prepare_micro_batches(
                 data=data,
                 dp_group=self.get_data_parallel_group(),
                 num_batches_divided_by=num_batches_divided_by,
                 same_micro_num_in_dp=True,
                 min_num_micro_batch=None,
+                sequence_length_alignment=sequence_alignment,
+                batch_length_alignment=batch_alignment,
             )
 
         if num_batches_divided_by is not None:
@@ -1156,10 +1177,12 @@ class MegatronEngine(BaseEngine):
         """Yield complete local shards converted into final HF coordinates.
         ``with_indices=False`` yields ``hf_idx=None`` and skips the NaN probe
         (cached source runs); values keep the ``with_indices=True`` order."""
-        from ..utils import hf_shard_export
+        from .utils.delta_export import mcore_hf_shard_export
 
         gen, _ = self.get_per_tensor_param_shard()
-        return hf_shard_export(gen, self._hf_delta_entry, with_indices), None
+        return mcore_hf_shard_export(
+            gen, self._delta_export_by_name, self._delta_slot_cache, with_indices=with_indices
+        ), None
 
     def get_per_tensor_param_delta_shard(self, **kwargs):
         """Yield the delta engine's steady payloads -- FINAL HF-coordinate entries

@@ -137,3 +137,14 @@ def test_fragment_capability_rejects_incompatible_actors(monkeypatch, reason):
     assert not engine.supports_expert_weight_fragments()
     with pytest.raises(ValueError, match="require unquantized NPU"):
         list(engine._iter_rollout_parameters({}, expert_fragments=True))
+
+
+def test_turbo_export_converts_only_ordinary_weights():
+    def convert(weights):
+        for name, tensor in weights:
+            yield name, tensor + 1
+
+    fragment = ExpertWeightFragment("expert.weight", (2, 2), (0, 0), 0, torch.ones(2, 2))
+    stream = [("before", torch.tensor(1)), (fragment.name, fragment), ("after", torch.tensor(2))]
+    result = list(_engine({})._export_fragment_stream(iter(stream), convert))
+    assert result == [("before", 2), (fragment.name, fragment), ("after", 3)]

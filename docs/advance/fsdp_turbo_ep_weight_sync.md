@@ -1,6 +1,6 @@
 # FSDP-Turbo EP expert fragment synchronization
 
-Last updated: 12/08/2026.
+Last updated: 12/21/2026.
 
 This experimental path sends packed DeepSeek-V4 experts from their local
 EP/E-FSDP shards to colocated vLLM workers. It avoids `DTensor.full_tensor()`
@@ -57,9 +57,10 @@ from payload collectives, but the engine does not currently configure one.
 The receiver uses the model's native expert mapping, each layer's global-to-local
 expert map, and its actual MoE TP size/rank. Supported destinations are unpadded,
 unquantized FP32/BF16/FP16 `w13_weight`/`w2_weight` parameters with ordinary or
-transposed HF-compatible axes. NPU parameters must carry Ascend transpose metadata
-and use ND format (0 or 2). NZ, quantized, interleaved, redundant and dynamic
-EPLB layouts are rejected. Main-model and synchronized MTP routes are resolved
+transposed HF-compatible axes. NPU parameters must use ND format (0 or 2).
+When transpose metadata is missing, the loader recognizes the Ascend 0.30
+unquantized expert method that replaces both parameters after transposition.
+NZ, quantized, interleaved, redundant and dynamic EPLB layouts are rejected. Main-model and synchronized MTP routes are resolved
 independently; every participating model must satisfy the adapter's constraints.
 
 ## Transfer and memory lifetime
@@ -86,11 +87,11 @@ The 4 MiB limit applies only to the reusable expert broadcast buffer. It is
 device copies, ordinary parameter materialization, collective workspace and
 coverage metadata also consume memory. Use a bucket of at least 4 MiB.
 
-Validation and load failures return an error ACK; the sender raises instead of
-continuing or sending another abort to a closed receiver. Updates are in place
-and are not transactional: after failure, the rollout must not generate from
-partially updated weights. Recover with a complete successful synchronization or
-restart. Process death or a broken collective can still require job-level recovery.
+All ranks must use the same bucket size and weight order. Fragment senders reduce
+the failure flag after each ACK so a rejected bucket stops all ranks before the
+next broadcast. Updates are in place without rollback. After failure, the
+rollout must not generate from partially updated weights. Recover with a
+complete successful synchronization or restart. Process death or a broken collective can still require job-level recovery.
 
 ## Validation
 
@@ -140,3 +141,6 @@ CPU results do not establish NPU correctness, memory savings or throughput.
   Mooncake checkpoint backend with sparse generation publication and ranged
   reads. This implementation uses colocated naive synchronization and bounded
   raw EP/E-FSDP shard broadcasts.
+- [#9209](https://github.com/verl-project/verl/pull/9209) decomposes multidimensional
+  VeOmni shards into contiguous byte ranges for disaggregated transfer. This
+  colocated path streams HF matrix rectangles through existing vLLM IPC buckets.

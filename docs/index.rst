@@ -49,6 +49,8 @@ verl is fast with:
 
    preparation/prepare_data
    preparation/reward_function
+   data/dapo_math_variants.md
+   data/aime_variants.md
 
 .. toctree::
    :maxdepth: 2
@@ -81,10 +83,12 @@ verl is fast with:
    algo/gpg.md
    algo/rollout_corr.md
    algo/rollout_corr_math.md
+   algo/score_centering.md
    algo/otb.md
    algo/dppo.md
    algo/opd.md
    algo/dro.md
+   algo/triage.md
 
 .. toctree::
    :maxdepth: 1
@@ -129,7 +133,7 @@ verl is fast with:
 
    advance/one_step_off
    advance/delta_weight_sync
-   advance/sharded_nixl_weight_sync
+   advance/sharded_p2p_weight_sync
    advance/v1_async_trainer
    advance/fully_async
    advance/async-on-policy-distill

@@ -35,7 +35,7 @@ class VLLMExpertFragmentLoader:
         self._routes = {}
         self._coverage = {}
         self.layers = set()
-        validated = set()
+        self._transposed = {}
         local_ids = {}
         get_mapping = getattr(model, "get_expert_mapping", None)
         if get_mapping is None:
@@ -53,9 +53,8 @@ class VLLMExpertFragmentLoader:
                 if not hf_name.endswith((".gate_proj.weight", ".up_proj.weight", ".down_proj.weight")):
                     continue
                 owner = model.get_submodule(name.rsplit(".", 1)[0])
-                if id(owner) not in validated:
-                    self._validate_owner(owner, hidden, intermediate)
-                    validated.add(id(owner))
+                if owner not in self.layers:
+                    self._transposed.update(self._validate_owner(owner, hidden, intermediate))
                     self.layers.add(owner)
                 key = (id(owner), expert_id)
                 if key not in local_ids:
@@ -91,23 +90,34 @@ class VLLMExpertFragmentLoader:
         if intermediate % parallel.tp_size:
             raise ValueError("Expert intermediate size must divide the actual MoE TP size")
         part = intermediate // parallel.tp_size
+        # Ascend 0.30 replaces both parameters after transposing, dropping custom attributes.
+        # Shape alone cannot identify the orientation of square experts.
+        method = type(getattr(owner, "quant_method", None))
+        ascend_transpose = (
+            method.__module__ == "vllm_ascend.ops.fused_moe.routed_experts"
+            and method.__name__ == "AscendUnquantizedFusedMoEMethod"
+        )
+        transposed = {}
         for name in ("w13_weight", "w2_weight"):
             param = getattr(owner, name)
             if param.ndim != 3 or param.dtype not in (torch.float32, torch.bfloat16, torch.float16):
                 raise ValueError("Expert fragments require floating-point 3-D w13/w2 parameters")
+            transposed[param] = getattr(param, "is_transposed", ascend_transpose)
             if param.device.type == "npu":
-                if not getattr(param, "is_transposed", False):
+                if not transposed[param]:
                     raise ValueError("Initialized NPU experts require the Ascend transpose metadata")
                 import torch_npu
 
                 if torch_npu.get_npu_format(param) not in (0, 2):
                     raise ValueError("Expert fragments require ND NPU storage; NZ is unsupported")
             logical_shape = tuple(param.shape[1:])
-            if getattr(param, "is_transposed", False):
+            if transposed[param]:
                 logical_shape = logical_shape[::-1]
             expected = (2 * part, hidden) if name == "w13_weight" else (hidden, part)
             if logical_shape != expected:
                 raise ValueError(f"Expert fragments require unpadded {name} storage with HF-compatible axes")
+
+        return transposed
 
     @torch.no_grad()
     def load(self, fragment: ExpertWeightFragment) -> None:
@@ -139,7 +149,7 @@ class VLLMExpertFragmentLoader:
             local_expert_id=local_id,
             tp_rank=tp_rank,
             tp_size=tp_size,
-            transposed=getattr(param, "is_transposed", False),
+            transposed=self._transposed[param],
         )
         rectangles.append((starts, ends))
         self._coverage[fragment.name] = (rectangles, count + copied)

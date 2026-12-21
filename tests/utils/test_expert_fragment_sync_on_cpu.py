@@ -20,6 +20,7 @@ import threading
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -207,3 +208,35 @@ def test_real_shm_buckets_keep_fragment_metadata_and_propagate_rejection(monkeyp
         assert errors == []
         _assert_loaded(model, 0)
         torch.testing.assert_close(ordinary["dense.weight"], torch.arange(5).float())
+
+
+def test_ascend_replaced_parameters_without_transpose_attribute():
+    model = _Model(tp_size=1)
+    owner = model.model.layers[0].mlp.experts.routed_experts
+    owner.quant_method = type(
+        "AscendUnquantizedFusedMoEMethod", (), {"__module__": "vllm_ascend.ops.fused_moe.routed_experts"}
+    )()
+    del owner.w13_weight.is_transposed
+    del owner.w2_weight.is_transposed
+    loader = _loader.VLLMExpertFragmentLoader(model)
+    for _, fragment in _fragments():
+        loader.load(fragment)
+    loader.finalize()
+    # w13 is square, so a shape-only check would miss an incorrectly oriented write.
+    owner.w13_weight.is_transposed = True
+    _assert_loaded(model, 0)
+
+
+def test_fragment_ack_propagates_peer_rejection(monkeypatch):
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    monkeypatch.setattr(transfer, "get_device_name", lambda: "cpu")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda status, op: status.fill_(1))
+    sender = transfer.BucketedWeightSender("unused", expert_fragments=True)
+    sender.socket = Mock()
+    sender.socket.recv.return_value = b""
+    with pytest.raises(RuntimeError, match="another rank"):
+        sender._request({})
+    # The local receiver accepted this bucket and is still waiting for an abort.
+    assert not sender._sent_last and not sender._reply_pending

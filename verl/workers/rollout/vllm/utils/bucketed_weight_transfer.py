@@ -84,6 +84,7 @@ class BucketedWeightSender:
         zmq_handle: ZMQ IPC socket path (e.g., "ipc:///tmp/rl-colocate-zmq-<uuid>.sock")
         bucket_size_mb: Communication buffer size in MB
         use_shm: Use shared memory instead of CUDA IPC (for NPU compatibility)
+        expert_fragments: Synchronize receiver failures across the WORLD fragment broadcast group.
     """
 
     def __init__(
@@ -91,8 +92,10 @@ class BucketedWeightSender:
         zmq_handle: str,
         bucket_size_mb: int = 512,
         use_shm: bool = False,
+        expert_fragments: bool = False,
     ):
         self.zmq_handle = zmq_handle
+        self.expert_fragments = expert_fragments
         self.bucket_size_mb = bucket_size_mb
         self.bucket_size = int(bucket_size_mb) << 20
         self.use_shm = use_shm
@@ -241,6 +244,13 @@ class BucketedWeightSender:
         if response:
             # The receiver has already closed this round. Do not send it an abort.
             self._sent_last = True
+        if self.expert_fragments and torch.distributed.is_initialized():
+            # All ranks send the same stream. Agree on each ACK before any rank enters the next broadcast.
+            failed = torch.tensor(int(bool(response)), dtype=torch.int32, device=get_device_name())
+            torch.distributed.all_reduce(failed, op=torch.distributed.ReduceOp.MAX)
+            if not response and failed.item():
+                raise RuntimeError("Weight receiver rejected a bucket on another rank")
+        if response:
             raise RuntimeError(f"Weight receiver rejected a bucket: {response.decode(errors='replace')}")
 
     def _cleanup(self):
@@ -269,6 +279,12 @@ class BucketedWeightSender:
         """Send a weight larger than the bucket size via cuda ipc or share memory."""
         logger.debug(f"Direct sending large weight {name}({weight.shape}, {weight.dtype})")
         # TODO: support fallback to shared memory
+        if not self.use_shm and weight.device.type == "cpu":
+            # Host-staged checkpoint engines (e.g. sharded_p2p with device='cpu') yield
+            # multi-bucket reassembled weights on CPU; stage on the accelerator so
+            # rebuild_ipc receives an accelerator IPC handle instead of a 5-tuple CPU handle.
+            weight = weight.to(f"{get_device_name()}:{get_device_id()}")
+        get_torch_device().synchronize()
         handle = reduce_tensor(weight)
         bucket_meta: dict[str, TensorMetadata] = {}
         bucket_meta[name] = {

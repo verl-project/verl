@@ -21,8 +21,8 @@ import platform
 import re
 import signal
 import threading
-from collections.abc import Mapping
-from contextlib import ExitStack, nullcontext
+from collections.abc import Iterable, Mapping
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
 
 import torch
@@ -162,6 +162,24 @@ def get_vision_placeholder_token_ids(processor) -> list[int]:
         if token_id is not None:
             token_ids.append(token_id)
     return token_ids
+
+
+@contextmanager
+def _ascend_compressed_tensors_reload(models: Iterable[torch.nn.Module], vllm_config):
+    """Restore Ascend scheme weights and scales before vLLM receives the first refit bucket."""
+    from vllm.config import set_current_vllm_config
+
+    models = tuple(models)
+    # A CT recipe can leave individual experts unquantized.
+    with set_current_vllm_config(vllm_config), ascend_moe_reload(models):
+        for model in models:
+            for layer in model.modules():
+                adapter = getattr(layer, "quant_method", None)
+                scheme = getattr(adapter, "quant_method", None)
+                restore = getattr(scheme, "restore_weights_for_rl_loading", None)
+                if restore is not None:
+                    restore(layer)
+        yield
 
 
 class vLLMColocateWorkerExtension:
@@ -306,6 +324,66 @@ class vLLMColocateWorkerExtension:
             attest_nvfp4_per_token_runtime(model, self._nvfp4_per_token_config)
             clear_kv_cache(model)
 
+    def _ensure_device(self) -> torch.device:
+        if getattr(self, "device", None) is None:
+            # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
+            # fall back to the worker's local rank on the current accelerator.
+            self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
+        return self.device
+
+    def _restore_rocm_moe_expert_maps(self) -> None:
+        # The engine came up on dummy weights, whose init zeroes integer buffers on
+        # ROCm -- including the expert-parallel routing maps, which no weight stream
+        # restores. Repair them before the reload so the rollout routes correctly.
+        if torch.version.hip is not None:
+            for model in self._iter_all_models():
+                restore_moe_expert_maps(model)
+
+    @contextmanager
+    def _weight_reload_context(self, *, fragment_layers=()):
+        """Bracket a full base-weight reload across IPC or in-worker pull paths.
+
+        Resolves ``self.device`` when unset, repairs ROCm dummy-init MoE expert
+        maps before loading, and runs platform-appropriate layout restoration
+        and post-processing once after all weights land (Ascend always uses its
+        own reload path regardless of ``VLLM_RELOAD_MODE``; other platforms use
+        vLLM's ``start_reload`` / ``finish_reload`` lifecycle).
+        """
+        device = self._ensure_device()
+        if is_npu_available:
+            vllm_config = self.model_runner.vllm_config
+            quant_config = getattr(vllm_config, "quant_config", None)
+            # Ascend registers its own CT config class under the same vLLM method name.
+            is_ascend_ct = quant_config is not None and quant_config.get_name() == "compressed-tensors"
+            reload_context = nullcontext()
+            if is_ascend_ct:
+                reload_context = _ascend_compressed_tensors_reload(self._iter_all_models(), vllm_config)
+            elif not is_quantized_model(vllm_config):
+                for model in self._iter_all_models():
+                    patch_vllm_moe_model_weight_loader(model)
+                reload_context = ascend_moe_reload(self._iter_all_models(), fragment_layers=fragment_layers)
+            with reload_context:
+                yield
+                # Some post-load transforms are non-idempotent; run once after all weights land.
+                from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+                for model, model_config in self._iter_all_models_with_config():
+                    process_weights_after_loading(model, model_config, device)
+            return
+
+        self._restore_rocm_moe_expert_maps()
+        from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+
+        for model in self._iter_all_models():
+            start_reload(model)
+        yield
+        for model, model_config in self._iter_all_models_with_config():
+            finish_reload(model, model_config, device)
+        if is_quantized_model(self.model_runner.vllm_config):
+            for model in self._iter_all_models():
+                reset_uncalibrated_kv_cache_scales(model)
+                refresh_rocm_attention_weight_caches(model)
+
     def update_weights_from_ipc(
         self,
         peft_config: dict = None,
@@ -314,50 +392,25 @@ class vLLMColocateWorkerExtension:
         expert_fragments: bool = False,
     ):
         """Update the weights of the rollout model."""
-        if self.device is None:
-            # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
-            # fall back to the worker's local rank on the current accelerator.
-            self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
+        device = self._ensure_device()
 
         # =========================== step 1: prepare for weight loading ===========================
-        # The engine came up on dummy weights, whose init zeroes integer buffers on
-        # ROCm -- including the expert-parallel routing maps, which no weight stream
-        # restores. Repair them before the reload so the rollout routes correctly.
-        if torch.version.hip is not None:
-            for model in self._iter_all_models():
-                restore_moe_expert_maps(model)
-
-        fragment_loaders = None if expert_fragments else []
-        reload_context = nullcontext()
-        if expert_fragments:
-            # Validate and enter the layout context inside the first receiver
-            # callback, where a failure can be returned to the sender as an ACK.
-            reload_context = ExitStack()
-        elif peft_config and base_sync_done:
+        lora_sync = bool(peft_config and base_sync_done)
+        if lora_sync:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
             logger.info("LoRA adapter sync: remove old lora and prepare new lora")
-        elif not is_npu_available:
-            # vLLM views the live tensors back to the checkpoint layout the loaders expect (direct reload)
-            from vllm.model_executor.model_loader.reload import start_reload
-
-            for model in self._iter_all_models():
-                start_reload(model)
-        elif not is_quantized_model(self.model_runner.vllm_config):
-            for model in self._iter_all_models():
-                patch_vllm_moe_model_weight_loader(model)
-            reload_context = ascend_moe_reload(self._iter_all_models())
 
         # =========================== step 2: receive weights and update ===========================
         receiver = BucketedWeightReceiver(
             zmq_handle=self._get_zmq_handle(),
-            device=self.device,
+            device=device,
             use_shm=use_shm,
         )
         # LoRA adapters need a single complete tensor dict per ``add_lora``, but
         # the bucketed transport may split one across buckets. Accumulate and
         # apply only after ``is_last``; standard base weights load per bucket.
-        lora_weights: dict[str, torch.Tensor] | None = {} if (peft_config and base_sync_done) else None
+        lora_weights: dict[str, torch.Tensor] | None = {} if lora_sync else None
         lora_config = getattr(getattr(self.model_runner, "lora_manager", None), "lora_config", None)
         lora_dtype = getattr(lora_config, "lora_dtype", None)
         pin_memory = False
@@ -367,6 +420,8 @@ class vLLMColocateWorkerExtension:
             pin_memory = is_pin_memory_available()
 
         received_engram_from_ipc = False
+
+        fragment_loaders = None if expert_fragments else []
 
         def on_bucket_received(weights: list[tuple[str, torch.Tensor | ExpertWeightFragment]], is_last: bool) -> None:
             nonlocal received_engram_from_ipc, fragment_loaders
@@ -378,9 +433,7 @@ class vLLMColocateWorkerExtension:
                 models = list(self._iter_all_models())
                 fragment_loaders = [VLLMExpertFragmentLoader(model) for model in models]
                 fragment_layers = {layer for loader in fragment_loaders for layer in loader.layers}
-                for model in models:
-                    patch_vllm_moe_model_weight_loader(model)
-                reload_context.enter_context(ascend_moe_reload(models, fragment_layers=fragment_layers))
+                reload_stack.enter_context(self._weight_reload_context(fragment_layers=fragment_layers))
             ordinary = []
             for name, weight in weights:
                 if not isinstance(weight, ExpertWeightFragment):
@@ -431,33 +484,11 @@ class vLLMColocateWorkerExtension:
                 peft_config=peft_config,
                 base_sync_done=base_sync_done,
             )
+
             if expert_fragments and is_last:
-                # The receiver sends its final ACK only after this callback
-                # succeeds, including coverage validation and post-processing.
-                process_after_loading()
-                # Staged ordinary layers also validate post-processing on exit.
-                # Include those checks in the ACK; the outer exit is then a no-op.
-                reload_context.close()
-
-        def process_after_loading():
-            if lora_weights is None:
+                # Finish post-processing and layout checks before the receiver acknowledges the last bucket.
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
-            if peft_config and base_sync_done:
-                logger.info("LoRA adapter sync, no post-process needed")
-            elif is_npu_available:
-                from vllm.model_executor.model_loader.utils import process_weights_after_loading
-
-                for model, model_config in self._iter_all_models_with_config():
-                    process_weights_after_loading(model, model_config, self.device)
-            else:
-                from vllm.model_executor.model_loader.reload import finish_reload
-
-                for model, model_config in self._iter_all_models_with_config():
-                    finish_reload(model, model_config, self.device)
-                if is_quantized_model(self.model_runner.vllm_config):
-                    for model in self._iter_all_models():
-                        reset_uncalibrated_kv_cache_scales(model)
-                        refresh_rocm_attention_weight_caches(model)
+                reload_stack.close()
 
         # Bucketed base-weight sync calls load_weights() once per partial bucket, so
         # skip per-call completeness checks (for fused shards, tied aliases, and MTP
@@ -471,11 +502,17 @@ class vLLMColocateWorkerExtension:
                 pass  # Stock vLLM 0.34 removed the per-load check and its helper.
             else:
                 mtp_load_context = disable_mtp_completeness_check
-        with reload_context:
+
+        with ExitStack() as reload_stack:
+            if not lora_sync and not expert_fragments:
+                reload_stack.enter_context(self._weight_reload_context())
             with mtp_load_context():
                 receiver.receive_weights(on_bucket_received=on_bucket_received)
-            if not expert_fragments:
-                process_after_loading()
+            if lora_weights is None and not expert_fragments:
+                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
+
+        if lora_sync:
+            logger.info("LoRA adapter sync, no post-process needed")
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
@@ -511,7 +548,7 @@ class vLLMColocateWorkerExtension:
             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
             plan = getattr(self, "_rank_local_plan", None)
             if plan is not None and param_updates:
-                from verl.workers.rollout.vllm.utils import rank_local_bake
+                from verl.workers.rollout import rank_local_bake
 
                 param_updates = rank_local_bake.apply(self.model_runner.model, plan, param_updates)
             if param_updates:
@@ -617,7 +654,7 @@ class vLLMColocateWorkerExtension:
                 and cfg.speculative_config is None
                 and os.path.isdir(cfg.model_config.model)  # hub ids are not resolved: full tensors
             ):
-                from verl.workers.rollout.vllm.utils import rank_local_bake
+                from verl.workers.rollout import rank_local_bake
 
                 self._rank_local_plan = rank_local_bake.bake(self.model_runner.model, cfg.model_config.model)
         return self._rank_local_plan

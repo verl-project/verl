@@ -75,7 +75,7 @@ Last updated: 11/17/2026.
 
 ##### **使用msleaks工具进行深层次内存分析**
 
-- **操作步骤**：参考 [msleaks工具使用指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920beta1/devaids/msMemScope/docs/zh/user_guide/memory_analysis.md)。
+- **操作步骤**：参考 [msleaks工具使用指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920/devaids/msMemScope/docs/zh/user_guide/memory_analysis.md)。
 - **价值**：可以查看框架内存申请总量折线图/内存块图，并直接对应调用栈，可深层次分析框架内存使用情况。
 - **效果展示**：
 
