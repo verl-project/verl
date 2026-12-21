@@ -18,6 +18,7 @@ import pytest
 import ray
 
 from verl.workers.config import RolloutConfig
+from verl.workers.rollout import replica as replica_module
 from verl.workers.rollout.replica import RolloutReplica, launch_servers_with_timeout
 
 
@@ -36,6 +37,23 @@ class _HangingReplica(RolloutReplica):
 class _FailingReplica(RolloutReplica):
     async def launch_servers(self):
         raise ValueError("engine exploded")
+
+
+class _CleanupReplica(RolloutReplica):
+    """PD-shaped launch: unwinding awaits an RPC on the worker holding the port reservation."""
+
+    def __init__(self, *args, cleanup_delay, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cleanup_delay = cleanup_delay
+        self.cleanup_finished = False
+
+    async def launch_servers(self):
+        self.servers.append("vllm_server_0_0")
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.sleep(self.cleanup_delay)
+            self.cleanup_finished = True
 
 
 def _make_config(**overrides) -> RolloutConfig:
@@ -75,3 +93,29 @@ def test_underlying_error_is_not_masked(monkeypatch):
     with pytest.raises(ValueError, match="engine exploded"):
         asyncio.run(launch_servers_with_timeout(replica))
     assert killed == []
+
+
+def test_timeout_holds_when_cancellation_cleanup_blocks(monkeypatch):
+    monkeypatch.setattr(ray, "kill", lambda actor, *, no_restart=False: None)
+    monkeypatch.setattr(replica_module, "_LAUNCH_CLEANUP_TIMEOUT_S", 0.05)
+    replica = _CleanupReplica(
+        replica_rank=0, config=_make_config(server_init_timeout=0.05), model_config=None, cleanup_delay=3600
+    )
+
+    async def run():
+        # The watchdog only fires if the deadline is lost to the blocked cleanup.
+        await asyncio.wait_for(launch_servers_with_timeout(replica), timeout=5)
+
+    with pytest.raises(RuntimeError, match="server_init_timeout"):
+        asyncio.run(run())
+    assert not replica.cleanup_finished
+
+
+def test_cleanup_that_finishes_within_grace_is_awaited(monkeypatch):
+    monkeypatch.setattr(ray, "kill", lambda actor, *, no_restart=False: None)
+    replica = _CleanupReplica(
+        replica_rank=0, config=_make_config(server_init_timeout=0.05), model_config=None, cleanup_delay=0
+    )
+    with pytest.raises(RuntimeError, match="server_init_timeout"):
+        asyncio.run(launch_servers_with_timeout(replica))
+    assert replica.cleanup_finished

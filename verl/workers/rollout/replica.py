@@ -91,6 +91,16 @@ class RolloutMode(Enum):
     STANDALONE = "standalone"
 
 
+# Cancellation cleanup gets its own bound, independent of the startup deadline.
+_LAUNCH_CLEANUP_TIMEOUT_S = 10.0
+
+
+def _discard_launch_outcome(task: asyncio.Task) -> None:
+    """Consume the outcome of a launch task the driver stopped waiting for."""
+    if not task.cancelled():
+        task.exception()
+
+
 async def launch_servers_with_timeout(replica: "RolloutReplica") -> None:
     """Launch ``replica``'s servers, bounded by ``rollout.server_init_timeout`` when set.
 
@@ -104,18 +114,27 @@ async def launch_servers_with_timeout(replica: "RolloutReplica") -> None:
     if timeout is None:
         await replica.launch_servers()
         return
-    try:
-        await asyncio.wait_for(replica.launch_servers(), timeout=timeout)
-    except asyncio.TimeoutError:
-        for server in getattr(replica, "servers", []):
-            ray.kill(server, no_restart=True)
-        raise RuntimeError(
-            f"Rollout server of replica {replica.replica_rank} did not finish initializing within "
-            f"rollout.server_init_timeout={timeout}s. The engine likely died during startup "
-            "without surfacing the error: check the rollout server actor logs (actor names like "
-            "`rollout_standalone_0_server_0`) for the underlying exception, and raise the timeout "
-            "if startup legitimately takes longer."
-        ) from None
+    launch = asyncio.create_task(replica.launch_servers())
+    done, _ = await asyncio.wait({launch}, timeout=timeout)
+    if done:
+        await launch
+        return
+    for server in getattr(replica, "servers", []):
+        ray.kill(server, no_restart=True)
+    launch.cancel()
+    # asyncio.wait_for would await cancellation here, and PD cleanup awaits a worker
+    # RPC (releasing the PD port reservation) that hangs when that worker is the reason
+    # startup stalled. Bound cleanup separately so the deadline holds regardless.
+    await asyncio.wait({launch}, timeout=_LAUNCH_CLEANUP_TIMEOUT_S)
+    if not launch.done():
+        launch.add_done_callback(_discard_launch_outcome)
+    raise RuntimeError(
+        f"Rollout server of replica {replica.replica_rank} did not finish initializing within "
+        f"rollout.server_init_timeout={timeout}s. The engine likely died during startup "
+        "without surfacing the error: check the rollout server actor logs (actor names like "
+        "`vllm_server_0_0` or `sglang_server_0_0`) for the underlying exception, and raise the "
+        "timeout if startup legitimately takes longer."
+    ) from None
 
 
 class RolloutReplica(ABC):
