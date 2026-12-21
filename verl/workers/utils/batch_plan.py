@@ -44,6 +44,7 @@ def get_batch_plan_spec(engine, config, *, forward_only=False) -> tuple[BatchPla
         sp_size = config.context_parallel_size
         if (config.virtual_pipeline_model_parallel_size or 1) > 1:
             divisor = tf_config.microbatch_group_size_per_vp_stage
+        # Handle THD packing alignment and minimum-row constraints.
         if config.use_remove_padding and config.use_dynamic_bsz:
             contiguous = getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
             factor = 2 if sp_size > 1 and not contiguous else 1
