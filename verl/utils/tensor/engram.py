@@ -19,6 +19,8 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterable, Iterator
+from itertools import groupby
+from operator import itemgetter
 
 import torch
 
@@ -158,6 +160,52 @@ def _resolve_safetensors_plan(
         (os.path.join(model_name_or_path, rel_file), keys)
         for rel_file, keys in sorted(keys_by_rel_file.items(), key=lambda item: _natural_sort_key(item[0]))
     ]
+
+
+def load_engram_table_rows(model_name_or_path: str, targets: dict[str, tuple[torch.Tensor, int, int]]) -> None:
+    """Fill each (local BF16 tensor, first global row, global row count) from indexed safetensors.
+
+    Each table is either a single weight or consecutive shard_N weights. File order and
+    shard sizes are independent of the training mesh. Only read rows owned by this rank.
+    """
+    from safetensors import safe_open
+
+    parts = {name: [] for name in targets}
+    for path, keys in _resolve_safetensors_plan(model_name_or_path, include=is_engram_table_param):
+        for key in keys:
+            match = re.fullmatch(r"(.+)\.shard_(\d+)\.weight", key)
+            name, index = (f"{match[1]}.weight", int(match[2])) if match else (key, 0)
+            if name not in parts:
+                raise ValueError(f"Unexpected frozen table weight: {key}")
+            parts[name].append((index, path, key))
+
+    for name, (local, start, rows) in targets.items():
+        if local.ndim != 2 or local.dtype != torch.bfloat16:
+            raise ValueError(f"Expected a BF16 matrix for {name}, got {local.shape}, {local.dtype}")
+        stop = start + local.size(0)
+        if start < 0 or stop > rows:
+            raise ValueError(f"Invalid row interval [{start}, {stop}) for {name} with {rows} rows")
+        shards = sorted(parts[name])
+        if not shards or [i for i, _, _ in shards] != list(range(len(shards))):
+            raise ValueError(f"Missing or repeated shard numbers for {name}")
+        if len(shards) > 1 and shards[0][2] == name:
+            raise ValueError(f"Mixed whole and sharded weights for {name}")
+
+        offset = 0
+        for path, group in groupby(shards, key=itemgetter(1)):
+            with safe_open(path, framework="pt", device="cpu") as source:
+                for _, _, key in group:
+                    part = source.get_slice(key)
+                    shape = part.get_shape()
+                    if part.get_dtype() != "BF16" or len(shape) != 2 or not shape[0] or shape[1] != local.size(1):
+                        raise ValueError(f"Invalid frozen table {key}: {shape}, {part.get_dtype()}")
+                    end = offset + shape[0]
+                    left, right = max(start, offset), min(stop, end)
+                    if left < right:
+                        local[left - start : right - start].copy_(part[left - offset : right - offset])
+                    offset = end
+        if offset != rows:
+            raise ValueError(f"Expected {rows} rows for {name}, found {offset}")
 
 
 def iter_engram_safetensors_batches(

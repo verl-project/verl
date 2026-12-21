@@ -109,11 +109,9 @@ fused kernels:
 
 * ``model_name_or_path`` — name of the model in Turbo's model registry
   (``qwen3_5`` for the dense Qwen3.5 scripts, ``qwen3_5_moe`` for the MoE
-  script).  When the name resolves to a Turbo model class, the engine
-  temporarily overrides ``verl.utils.tensor.model.get_hf_auto_model_class`` during
-  module construction so that Turbo's optimized implementation is loaded
-  instead of the plain Hugging Face auto class.  The override is restored as
-  soon as the module has been built.
+  script). The engine passes the registered model class directly to the
+  FSDP loader. With no matching registration, ordinary loading falls back to
+  the Hugging Face auto class.
 * ``use_fused_causal_conv1d`` / ``use_fused_gdn`` — enable Turbo's fused
   causal-conv1d and gated-delta-net kernels.  Both are applied to the model's
   ``hf_config`` through ``fsdp_turbo.utils.model.set_fused_overrides`` before
@@ -280,14 +278,20 @@ It requires FSDP-Turbo replay support in verl, a Qwen4 MoE router that calls
 ``resolve_router_replay`` in FSDP-Turbo, and a vLLM build that returns routed
 expert IDs. The reference model retains its native routing.
 
-All workers must see the same immutable, indexed safetensors checkpoint under
-``HF_MODEL_PATH``. Set ``VP`` to a divisor of the world size greater than one
+Frozen Host VP requires a registered Turbo model whose VP plan matches the
+frozen embeddings exactly. All workers must see the same immutable, indexed
+safetensors checkpoint under ``HF_MODEL_PATH``. Each BF16 table can be stored
+as one weight or as consecutive ``shard_0.weight``, ``shard_1.weight``, ... parts.
+The loader uses their actual row counts to copy each rank's local interval.
+
+Set ``VP`` to a divisor of the world size greater than one
 (default: the number of devices per node). The example uses ``host_by_cpu=true``,
 ``prefetch=true`` and vocabulary FSDP size 1. Turbo owns the CPU shards and
 routes lookups by all-to-all. At VP 8 the 35B table takes about 4.77 GiB of
 pinned host memory per rank per model, excluding other buffers. Each replica
 group stores one copy. Allow space for the reference model when enabled.
 
+The rollout model must also support restoring the omitted Engram/PLE weights.
 The rollout worker loads frozen rows from the original checkpoint on first
 weight sync and restores them after sleep if needed. Training checkpoints
 omit the tables and require the same original model on resume. Standalone

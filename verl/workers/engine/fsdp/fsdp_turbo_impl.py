@@ -129,41 +129,34 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         from .utils.host_vp import init_host_vp_model
 
-        config = self.model_config.hf_config
-        if config.model_type != "qwen4_moe" or self._is_lora:
-            raise ValueError("freeze_ple_embeddings requires a non-LoRA qwen4_moe model")
+        if model_cls is None or self._is_lora:
+            raise ValueError("freeze_ple_embeddings requires a registered FSDP-Turbo model without LoRA")
         plan = self.fsdp_turbo_config.distributed.vp_plan
         if plan is None or not plan.host_by_cpu or not plan.prefetch:
             raise ValueError("freeze_ple_embeddings requires Host VP with prefetch and vocab_parallel_size > 1")
-        return init_host_vp_model(model_cls, config, self.model_config.local_path, torch_dtype, plan)
+        return init_host_vp_model(
+            model_cls, self.model_config.hf_config, self.model_config.local_path, torch_dtype, plan
+        )
 
-    def _build_module(self):
+    def _build_module(self, model_cls=None):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
 
-        import verl.utils.tensor.model as verl_model_utils
-
         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
-        turbo_model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
-        _orig_get_class = verl_model_utils.get_hf_auto_model_class
-        if turbo_model_cls is not None:
-            verl_model_utils.get_hf_auto_model_class = lambda **kw: turbo_model_cls
+        if model_cls is None:
+            model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
 
-        # Do not let verl's Qwen VLM monkey patch slice the text model before
-        # FSDP-Turbo's post-fusion model patch does the CP split.
+        # FSDP-Turbo performs the CP split after fusion.
         cp_size = self.ulysses_sequence_parallel_size
         self.ulysses_sequence_parallel_size = 1
         try:
-            return super()._build_module()
+            return super()._build_module(model_cls=model_cls)
         finally:
             self.ulysses_sequence_parallel_size = cp_size
-            if turbo_model_cls is not None:
-                verl_model_utils.get_hf_auto_model_class = _orig_get_class
 
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
-        config = getattr(module, "config", None)
         self._fp32_head = PrecisionType.is_fp32(get_head_dtype_override(self.model_config.override_config))
         if self._fp32_head:
             if self.model_config.use_fused_kernels:
@@ -172,18 +165,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             # FSDP wraps both the head and the root; preserve native output dtypes.
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
+        full_state = module.state_dict()
         tables = {}
         if getattr(self.engine_config, "freeze_ple_embeddings", False):
-            from verl.utils.tensor.engram import is_engram_table_param
+            from .utils.host_vp import prepare_host_vp_tables
 
-            for key, _ in module.named_parameters():
-                if is_engram_table_param(key):
-                    # Restore the checkpoint dtype after the parent's model-wide cast.
-                    tables[key] = module.get_submodule(key.removesuffix(".weight")).to(dtype=torch.bfloat16)
-
-        full_state = module.state_dict()
-        for key in tables:
-            del full_state[key]
+            tables = prepare_host_vp_tables(module, full_state)
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -198,7 +185,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if tables:
             from .utils.host_vp import load_host_vp_tables
 
-            load_host_vp_tables(tables, self.model_config.local_path, config.text_config.split_ngram_parts)
+            load_host_vp_tables(tables, self.model_config.local_path)
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
         return module
 

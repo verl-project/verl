@@ -239,10 +239,12 @@ def test_frozen_host_vp_shard_is_excluded_from_sync_and_restored_for_hf(tmp_path
     table = f"{prefix}.ngram_embedding"
     full = torch.arange(24, dtype=torch.bfloat16).reshape(12, 2)
     files = {}
-    for i, rows in enumerate(full.chunk(3)):
+    # Neither the file order nor a uniform split can determine the row offsets.
+    parts = full.split([3, 5, 4])
+    for i in (2, 0, 1):
         key = f"{table}.shard_{i}.weight"
-        files[key] = f"part-{i}.safetensors"
-        save_file({key: rows}, tmp_path / files[key])
+        files[key] = f"part-{2 - i}.safetensors"
+        save_file({key: parts[i]}, tmp_path / files[key])
     buffer = f"{prefix}.ngram_heads_offsets"
     files[buffer] = "buffers.safetensors"
     save_file({buffer: torch.tensor([0, 6])}, tmp_path / files[buffer])
@@ -256,7 +258,7 @@ def test_frozen_host_vp_shard_is_excluded_from_sync_and_restored_for_hf(tmp_path
     monkeypatch.setattr(embedding.weight, "to_local", lambda: local, raising=False)
     monkeypatch.setattr(host_vp, "_check_ranks", lambda stage: nullcontext())
     monkeypatch.setattr(host_vp.dist, "get_rank", lambda: 1)
-    host_vp.load_host_vp_tables({f"{table}.weight": embedding}, tmp_path, 3)
+    host_vp.load_host_vp_tables({f"{table}.weight": embedding}, tmp_path)
     torch.testing.assert_close(local, full[6:])
     assert not embedding.state_dict() and not list(embedding.parameters())
 
