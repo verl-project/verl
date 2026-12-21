@@ -28,6 +28,7 @@ import ray
 from ray.experimental.state.api import get_actor
 from ray.util.placement_group import PlacementGroup, placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
+from torch.distributed import default_pg_timeout
 
 from verl.plugin.platform import get_platform
 from verl.single_controller.base import ClassWithInitArgs, ResourcePool, Worker, WorkerGroup
@@ -474,7 +475,7 @@ class RayWorkerGroup(WorkerGroup):
             worker_handles: Existing workers to attach to without taking ownership
             ray_wait_register_center_timeout: Seconds to wait for rank zero to publish the endpoint.
             ray_worker_init_timeout: Seconds to wait for all constructors after submitting the workers.
-                Defaults to the discovery timeout for callers that do not override it.
+                Defaults to the PyTorch Gloo timeout plus 300 seconds for worker startup.
             master_addr: Master address of the workers' communication group. Given
                 together with ``master_port``, it skips rank-zero store allocation
                 and ``master_port_range`` is not used.
@@ -482,7 +483,9 @@ class RayWorkerGroup(WorkerGroup):
             **kwargs: Additional keyword arguments
         """
         if ray_worker_init_timeout is None:
-            ray_worker_init_timeout = ray_wait_register_center_timeout
+            # Both TrainingWorker and CheckpointEngineWorker initialize a process group
+            # in their constructors. Allow time for imports before the group timeout starts.
+            ray_worker_init_timeout = default_pg_timeout.total_seconds() + 300
         elif (
             isinstance(ray_worker_init_timeout, bool)
             or not isinstance(ray_worker_init_timeout, int | float)

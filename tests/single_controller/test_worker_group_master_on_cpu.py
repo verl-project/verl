@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from torch.distributed import default_pg_timeout
 
 from verl.single_controller.ray import base
 from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup
@@ -43,9 +44,13 @@ def test_worker_group_keeps_the_master_address_and_port_it_is_given(monkeypatch)
 
 
 @pytest.mark.parametrize("use_subpool", [False, True], ids=["resource-pool", "subresource-pool"])
-@pytest.mark.parametrize("init_timeout", [None, 45], ids=["default", "override"])
-def test_worker_init_timeout_is_independent_of_endpoint_discovery(monkeypatch, use_subpool, init_timeout):
-    """A slow constructor should not inherit a short discovery deadline when overridden."""
+@pytest.mark.parametrize(
+    "options, expected_timeout",
+    [({}, default_pg_timeout.total_seconds() + 300), ({"ray_worker_init_timeout": 45}, 45)],
+    ids=["direct-caller", "override"],
+)
+def test_worker_init_timeout_is_independent_of_endpoint_discovery(monkeypatch, use_subpool, options, expected_timeout):
+    """A short discovery timeout must not cut short initialization, including for direct callers like SFT."""
     pool = RayResourcePool([2], use_gpu=False)
     pool.pgs = [SimpleNamespace(bundle_count=2)]
     if use_subpool:
@@ -71,9 +76,9 @@ def test_worker_init_timeout_is_independent_of_endpoint_discovery(monkeypatch, u
         resource_pool=pool,
         ray_cls_with_init=Mock(fused_worker_used=False),
         ray_wait_register_center_timeout=3,
-        ray_worker_init_timeout=init_timeout,
+        **options,
     )
-    assert waits == [("discovery", 3), ("constructors", 3 if init_timeout is None else init_timeout)]
+    assert waits == [("discovery", 3), ("constructors", expected_timeout)]
 
 
 @pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), True, "invalid"])

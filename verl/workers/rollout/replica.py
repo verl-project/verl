@@ -24,7 +24,6 @@ from omegaconf import DictConfig
 from pydantic import BaseModel
 from ray.actor import ActorHandle
 from ray.util.placement_group import remove_placement_group
-from torch.distributed import default_pg_timeout
 
 from verl.plugin.platform import get_platform
 from verl.single_controller.ray import (
@@ -213,12 +212,6 @@ class RolloutReplica(ABC):
 
     async def _create_rollout_workers(self, name_prefix: str, use_gpu: bool) -> list[ActorHandle]:
         """Keep rank-zero endpoint discovery and constructor checks off the event loop."""
-        init_timeout = self.config.ray_worker_init_timeout
-        if init_timeout is None:
-            # CheckpointEngineWorker joins Gloo in its constructor. Allow another five
-            # minutes for worker startup and imports before Gloo's own timeout starts.
-            init_timeout = default_pg_timeout.total_seconds() + 300
-
         # Each replica gets its own mutable RayClassWithInitArgs and runtime environment.
         # Leave the master endpoint unset so rank zero binds and retains the TCPStore.
         launch = asyncio.create_task(
@@ -230,7 +223,7 @@ class RolloutReplica(ABC):
                 name_prefix=name_prefix,
                 use_gpu=use_gpu,
                 device_name=get_device_name(),
-                ray_worker_init_timeout=init_timeout,
+                ray_worker_init_timeout=self.config.ray_worker_init_timeout,
             )
         )
         try:
