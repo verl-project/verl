@@ -1249,10 +1249,12 @@ class EngineEvalModeCtx(BaseEngineCtx):
         version = fsdp_version(self.engine.module)
         if version == 1 and self.engine.engine_config.fsdp_size > 1:
             self.engine.module._handle.reshard(True)
-        elif version == 2:
+        elif version == 2 and self.engine.model_config.hf_config.model_type == "kimi_k31":
             for module in reversed(list(self.engine.module.modules())):
                 if isinstance(module, FSDPModule):
                     module.reshard()
+        elif version == 2 and self.engine.engine_config.fsdp_size > 1:
+            self.engine.module.reshard()
 
         super().__exit__(exc_type, exc_value, traceback)
 

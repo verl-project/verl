@@ -46,29 +46,22 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         set_accelerator_compatible()
         turbo_config = copy.deepcopy(self.engine_config.turbo_config)
         fsdp_plan = turbo_config.setdefault("distributed", {}).setdefault("fsdp_plan", {})
-        # Preserve the historical forward-only default unless the launcher explicitly
-        # selects a CPU offload policy for this engine.
-        cpu_offload = bool(
-            fsdp_plan.get("cpu_offload", self.engine_config.offload_policy or self.engine_config.forward_only)
+        default_offload = self.engine_config.offload_policy or self.engine_config.forward_only
+        kimi_model = self.model_config.hf_config.model_type == "kimi_k31"
+        fsdp_plan["cpu_offload"] = (
+            bool(fsdp_plan.get("cpu_offload", default_offload)) if kimi_model else default_offload
         )
-        fsdp_plan["cpu_offload"] = cpu_offload
-        if cpu_offload and get_device_name() == "npu":
-            fsdp_plan.setdefault("pin_memory", False)
-        reshard_after_forward = self.engine_config.reshard_after_forward
-        fsdp_plan["reshard_after_forward"] = True if reshard_after_forward is None else reshard_after_forward
+        if kimi_model:
+            if fsdp_plan["cpu_offload"] and get_device_name() == "npu":
+                fsdp_plan.setdefault("pin_memory", False)
+            reshard_after_forward = self.engine_config.reshard_after_forward
+            fsdp_plan["reshard_after_forward"] = True if reshard_after_forward is None else reshard_after_forward
         self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, turbo_config)
-        attn_implementation = getattr(self.fsdp_turbo_config.model, "attn_implementation", "eager")
-        for config in (
-            self.model_config.hf_config,
-            getattr(self.model_config.hf_config, "text_config", None),
-        ):
-            if config is not None:
+        if kimi_model:
+            attn_implementation = self.fsdp_turbo_config.model.attn_implementation
+            for config in (self.model_config.hf_config, self.model_config.hf_config.text_config):
                 config._attn_implementation = attn_implementation
-        vision_config = getattr(self.model_config.hf_config, "vision_config", None)
-        if vision_config is not None:
-            vision_config._attn_implementation = (
-                "flash_attention_2" if self.model_config.hf_config.model_type == "kimi_k31" else attn_implementation
-            )
+            self.model_config.hf_config.vision_config._attn_implementation = "flash_attention_2"
         init_parallel_state(self.fsdp_turbo_config)
         self._parallel_state = get_parallel_state()
         if self._is_cp_enabled():
