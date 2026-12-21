@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import copy
-import logging
 import os
 
 import torch
@@ -24,8 +23,6 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
-
-logger = logging.getLogger(__file__)
 
 
 def _use_kimi_training_state_dict(module, incompatible_keys=None):
@@ -165,14 +162,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             from .streaming_loader import load_kimi_k31_checkpoint_to_local_shards
 
             materialize_device = "cpu" if self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload else get_device_id()
-            zero_init = os.environ.get("VERL_KIMI_ZERO_INIT") == "1"
-            if zero_init and torch.distributed.get_rank() == 0:
-                logger.warning(
-                    "KIMI_ZERO_INIT: materializing zero local parameter shards without reading model weights"
-                )
             load_kimi_k31_checkpoint_to_local_shards(
                 module,
-                None if zero_init else self.model_config.local_path,
+                self.model_config.local_path,
                 materialize_device=materialize_device,
             )
             # The native model defaults to inference-style w1/w2/w3 export

@@ -1,6 +1,6 @@
 # Copyright 2026 Individual Contributor
 # SPDX-License-Identifier: Apache-2.0
-"""Streaming safetensors loading for Kimi-K3 FSDP-Turbo models.
+"""Streaming safetensors loading for Kimi-K3.1 FSDP-Turbo models.
 
 The legacy Kimi loader first assembles every expert into a CPU full state dict
 and lets FSDP-Turbo broadcast/shard that state.  This module builds the final
@@ -214,14 +214,13 @@ def _copy_task(task: _LoadTask, accessor) -> None:
 @torch.no_grad()
 def load_kimi_k31_checkpoint_to_local_shards(
     model: torch.nn.Module,
-    checkpoint_path: str | None,
+    checkpoint_path: str,
     *,
     materialize_device,
 ) -> None:
     """Load raw Kimi checkpoint weights directly into local DTensor shards.
 
     ``model`` must already have the final FSDP-Turbo/TP/EP wrappers applied.
-    When checkpoint_path is None, zero the local parameter shards for a smoke test.
     Missing parameters and mismatched checkpoint shapes are errors when loading weights.
     """
 
@@ -233,21 +232,6 @@ def load_kimi_k31_checkpoint_to_local_shards(
             else tensor.to(device=materialize_device)
         )
     )
-
-    if checkpoint_path is None:
-        for param in model.parameters():
-            local_param = param.to_local() if isinstance(param, DTensor) else param
-            if (
-                __import__("os").environ.get("VERL_KIMI_FAST_CPU_ZERO") == "1"
-                and local_param.device.type == "cpu"
-                and local_param.is_contiguous()
-                and local_param.dim() > 0
-            ):
-                __import__("ctypes").memset(local_param.data_ptr(), 0, local_param.numel() * local_param.element_size())
-                torch.autograd.graph.increment_version(local_param)
-            else:
-                local_param.zero_()
-        return
 
     weight_map = _read_index(checkpoint_path)
     tasks_by_file: dict[str, list[_LoadTask]] = defaultdict(list)

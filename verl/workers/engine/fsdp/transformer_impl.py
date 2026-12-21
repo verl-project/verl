@@ -134,35 +134,6 @@ def _get_fsdp2_parameter_export(module):
     return dict(module.named_parameters(remove_duplicate=False))
 
 
-def _is_weight_source_rank(mesh) -> bool:
-    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
-        return True
-    if mesh is None:
-        return torch.distributed.get_rank() == 0
-    coordinate = mesh.get_coordinate()
-    return coordinate is None or coordinate[-1] == 0
-
-
-def _load_hf_language_model(
-    auto_class,
-    model_config,
-    torch_dtype,
-    load_pretrained=True,
-):
-    if not load_pretrained:
-        return auto_class.from_config(
-            model_config.hf_config,
-            torch_dtype=torch_dtype,
-            trust_remote_code=model_config.trust_remote_code,
-        )
-    return auto_class.from_pretrained(
-        pretrained_model_name_or_path=model_config.local_path,
-        torch_dtype=torch_dtype,
-        config=model_config.hf_config,
-        trust_remote_code=model_config.trust_remote_code,
-    )
-
-
 def _validate_raw_token_logit_indices(logits: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
     """Validate the raw-to-expanded prediction-position mapping."""
     if logits.ndim != 3 or indices.ndim != 2 or logits.shape[0] != indices.shape[0]:
@@ -402,7 +373,7 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
-    def _build_module(self, load_pretrained=None, force_meta=False):
+    def _build_module(self):
         from verl.utils.tensor.model import get_hf_auto_model_class
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
@@ -414,29 +385,21 @@ class FSDPEngine(BaseEngine):
 
         torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
-        if force_meta:
-            # Streaming FSDP-Turbo loading materializes only the final local
-            # DTensor shard.  No rank may construct the full CPU model.
-            from accelerate import init_empty_weights
-
-            init_context = init_empty_weights
-        else:
-            init_context = get_init_weight_context_manager(
-                use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
-            )
+        init_context = get_init_weight_context_manager(
+            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
+        )
 
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
-                if load_pretrained is None:
-                    load_pretrained = _is_weight_source_rank(self.device_mesh)
-                module = _load_hf_language_model(
-                    auto_class=auto_class,
-                    model_config=self.model_config,
+
+                module = auto_class.from_pretrained(
+                    pretrained_model_name_or_path=self.model_config.local_path,
                     torch_dtype=torch_dtype,
-                    load_pretrained=load_pretrained,
+                    config=self.model_config.hf_config,
+                    trust_remote_code=self.model_config.trust_remote_code,
                 )
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
@@ -618,12 +581,7 @@ class FSDPEngine(BaseEngine):
             if self.engine_config.offload_policy or self.engine_config.forward_only:
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
-                # torch_npu cannot reliably complete the asynchronous pinned-CPU
-                # destination used by FSDP2 foreach_reduce().  It reports a null
-                # destination during the first actor backward even when HBM is
-                # available.  Keep CPU offload, but use synchronous pageable host
-                # copies on NPU; CUDA retains the pinned-copy fast path.
-                offload_policy = CPUOffloadPolicy(pin_memory=get_device_name() != "npu")
+                offload_policy = CPUOffloadPolicy(pin_memory=True)
                 self._uses_fsdp2_cpu_offload_policy = True
 
             fsdp_kwargs = {
@@ -965,7 +923,7 @@ class FSDPEngine(BaseEngine):
             # materialized shard when an explicit to("cpu") is requested.
             # Keep the policy for normal execution while honoring this manual
             # residency transition so colocated vLLM can reclaim the NPU.
-            if device == "cpu" and model:
+            if device == "cpu" and model and self.model_config.hf_config.model_type == "kimi_k31":
                 offload_fsdp_model_to_cpu(
                     self.module, empty_cache=os.environ.get("VERL_REF_TO_ACTOR_EMPTY_CACHE", "0") == "1"
                 )
@@ -1072,7 +1030,7 @@ class FSDPEngine(BaseEngine):
         _needs_staging = fsdp_version(self.module) == 1
         if _needs_staging and not self._uses_fsdp2_cpu_offload_policy:
             load_fsdp_model_to_gpu(self.module)
-        use_live_fsdp2_params = fsdp_version(self.module) == 2 and self._uses_fsdp2_cpu_offload_policy
+        use_live_fsdp2_params = self.model_config.hf_config.model_type == "kimi_k31" and fsdp_version(self.module) == 2
         params = _get_fsdp2_parameter_export(self.module) if use_live_fsdp2_params else self.module.state_dict()
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
         if _needs_staging and self._is_offload_param:
@@ -1142,9 +1100,9 @@ class FSDPEngine(BaseEngine):
         self._rollout_weight_quantizer = quantizer
 
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
-        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) == "kimi_k31":
-            return self._get_kimi_per_tensor_param(layered_summon, base_sync_done, **kwargs)
         """Full HF-keyed weights in training precision, before any rollout quantization."""
+        kimi_model = self.model_config.hf_config.model_type == "kimi_k31"
+        rollout_layout = kwargs.get("rollout_layout")
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
         # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
@@ -1188,7 +1146,13 @@ class FSDPEngine(BaseEngine):
                 # Materializing after exit silently sends base weights without adapters.
                 return self._merged_lora_per_tensor_param(), None
         else:
-            params = self.module.state_dict()
+            # Keep native packed expert DTensors; state_dict's external export
+            # would all-gather every expert before rollout can select its owners.
+            params = (
+                _get_fsdp2_parameter_export(self.module)
+                if kimi_model and fsdp_version(self.module) == 2
+                else self.module.state_dict()
+            )
 
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 
@@ -1201,108 +1165,18 @@ class FSDPEngine(BaseEngine):
             per_tensor_param = params.items()
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-            per_tensor_param = (
-                (
-                    name,
-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
-                )
-                for name, param in params.items()
-            )
-            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
-
-        peft_config_dict = peft_config.to_dict() if peft_config is not None else None
-        return per_tensor_param, peft_config_dict
-
-    def _get_kimi_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
-        kimi_rollout_layout = kwargs.pop("rollout_layout", None)
-        kimi_model = self.model_config.hf_config.model_type == "kimi_k31"
-        log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
-
-        # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
-        # leaves the module half-moved and crashes state_dict() below (#5995). The
-        # per-DTensor .to(device).full_tensor() below still produces GPU tensors.
-        #
-        # FSDP2 state_dict() only collects DTensor refs and the generator below already
-        # stages each shard lazily via .to(device).full_tensor(), so the whole-shard
-        # round trip is only needed for FSDP1 (state_dict unshards on-device) and LoRA
-        # (adapter merge does real weight math on the module).
-        _is_peft = hasattr(getattr(self.module, "_fsdp_wrapped_module", self.module), "peft_config")
-        _skip_staging = fsdp_version(self.module) == 2 and not _is_peft
-        use_live_fsdp2_params = (
-            fsdp_version(self.module) == 2 and (self._uses_fsdp2_cpu_offload_policy or kimi_model) and not _is_peft
-        )
-        if not self._uses_fsdp2_cpu_offload_policy and not _skip_staging:
-            load_fsdp_model_to_gpu(self.module)
-
-        log_gpu_memory_usage("After load_fsdp_model_to_gpu", logger=logger)
-
-        peft_config = None
-        merge_lora = self.model_config.lora.get("merge", False)
-
-        peft_model = getattr(self.module, "_fsdp_wrapped_module", self.module)
-        if hasattr(peft_model, "peft_config"):  # LoRA
-            if not merge_lora:
-                peft_config = peft_model.peft_config.get("default", None)
-                params = collect_lora_params(
-                    module=self.module,
-                    layered_summon=layered_summon,
-                    base_sync_done=base_sync_done,
-                )
-                if not base_sync_done:
-                    params = {replace_lora_wrapper(k, peft_config): v for k, v in params.items()}
-            else:  # merge lora
-                # state_dict() aliases the live parameter storage and merged_lora_context
-                # restores the un-merged base weights on exit, so tensors must be
-                # materialized while the context is still open (inside the generator).
-                # Materializing after exit silently sends base weights without adapters.
-                return self._merged_lora_per_tensor_param(), None
-        else:
-            # Kimi routed experts are already packed and Shard(0)-distributed
-            # over the EP mesh.  Keep those physical DTensors in the online
-            # state dict; rewriting them to per-expert w1/w2/w3 here triggers
-            # a full EP all-gather for every layer before rollout can discard
-            # all non-local experts again.
-            if use_live_fsdp2_params:
-                params = _get_fsdp2_parameter_export(self.module)
-            else:
-                # Packed Kimi experts now use nn.Module's physical state-dict
-                # ABI unconditionally. External w1/w2/w3 conversion is an
-                # explicit rank-0 HF-checkpoint post-process only.
-                params = self.module.state_dict()
-
-        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
-
-        log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
-        if self._is_offload_param and not _skip_staging:
-            offload_fsdp_model_to_cpu(self.module)
-        log_gpu_memory_usage("After offload_fsdp_model_to_cpu", logger=logger)
-
-        if peft_config is not None and base_sync_done:
-            per_tensor_param = params.items()
-        else:
-            device = get_device_id()
 
             def iter_rollout_params():
                 for name, param in params.items():
-                    if _is_kimi_packed_expert_param(name, param):
-                        marked_name, local_param = export_kimi_packed_local_param(
-                            name, param, device, kimi_rollout_layout
-                        )
-                        # ``state_dict(keep_vars=False)`` used to provide a
-                        # detached tensor.  Preserve that transport contract
-                        # after the packed-local DTensor has been staged.
-                        yield marked_name, local_param.detach()
+                    if kimi_model and _is_kimi_packed_expert_param(name, param):
+                        marked_name, local = export_kimi_packed_local_param(name, param, device, rollout_layout)
+                        yield marked_name, local.detach()
                     else:
-                        if isinstance(param, DTensor):
-                            # Detach the materialized result, not the live
-                            # CPU-offloaded DTensor handle.
-                            export_param = param.to(device, non_blocking=True).full_tensor().detach()
-                        else:
-                            # Unwrapped parameters are not subject to FSDP2's
-                            # DTensor staging.  Match state_dict's default
-                            # keep_vars=False behavior for the transport.
-                            export_param = param.detach()
-                        yield name, export_param
+                        value = (
+                            param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
+                        )
+                        # Detach live handles only after staging offloaded DTensors.
+                        yield name, value.detach() if kimi_model else value
 
             per_tensor_param = iter_rollout_params()
             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)

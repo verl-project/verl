@@ -41,7 +41,7 @@ Last updated: 2026-12-19
 | rollout显存配置 | `gpu_memory_utilization=0.65`，显式KV cache预算2 GiB |
 | 优化器 | 当时使用的`k31_fast_swap_optimizer.AdamWSwap`，兼容模块已内嵌到shell |
 | 学习率 / 默认训练步数 | `1e-5` / 50步，可用`--steps`修改 |
-| R3 / 初始化 | R3关闭，`VERL_KIMI_ZERO_INIT=0`、`VERL_KIMI_MOCK_ROLLOUT=0` |
+| R3 / 初始化 | R3关闭，`VERL_KIMI_MOCK_ROLLOUT=0` |
 | activation swap / pinned memory | 关闭；重计算输入不交换到CPU |
 | 重计算 | FSDPTurbo重计算开启，`flatten_inputs=True`、`swap_inputs=False` |
 | 输入与batch | packed输入、动态batch；`KIMI_TRAIN_TEXT_ONLY=1` |
