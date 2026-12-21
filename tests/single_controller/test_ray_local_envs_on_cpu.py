@@ -50,9 +50,11 @@ class TestActor(Worker):
         self.master_port_was_bound = False
         if self.rank == 0:
             assert self.master_tcp_store.libuvBackend == expected_use_libuv
-            with socket.socket() as competitor:
+            addr = self.getenv("MASTER_ADDR")
+            family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+            with socket.socket(family) as competitor:
                 try:
-                    competitor.bind((self.getenv("MASTER_ADDR"), int(self.getenv("MASTER_PORT"))))
+                    competitor.bind((addr, int(self.getenv("MASTER_PORT"))))
                 except OSError as error:
                     assert error.errno == errno.EADDRINUSE
                     self.master_port_was_bound = True
