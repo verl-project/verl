@@ -168,6 +168,7 @@ def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
 
     engine = object.__new__(FSDPTurboEngineWithLMHead)
     engine.fsdp_turbo_config = object()
+    engine.model_config = SimpleNamespace(override_config={})
     engine.engine_config = SimpleNamespace(offload_policy=False, forward_only=False)
     module = torch.nn.Linear(2, 2)
 
@@ -175,6 +176,31 @@ def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
     assert out is module
     assert len(created) == 1
     assert engine._turbo is created[0]
+
+
+def test_fp32_projection_preserves_custom_head_and_weight():
+    class CustomHead(torch.nn.Linear):
+        def forward(self, hidden, loss=None):
+            if loss is not None:
+                return loss(hidden, self.weight)
+            return super().forward(hidden), None
+
+    model = torch.nn.Module()
+    model.lm_head = CustomHead(4, 8, bias=False, dtype=torch.bfloat16)
+    weight = model.lm_head.weight
+    fsdp_turbo_impl._enable_fp32_projection(model)
+
+    hidden = torch.randn(2, 4, dtype=torch.bfloat16)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        logits, loss = model.lm_head(hidden, loss=None)
+        loss_output = model.lm_head(hidden, loss=torch.nn.functional.linear)
+    assert loss is None
+    assert loss_output.dtype == torch.bfloat16
+    torch.testing.assert_close(logits, torch.nn.functional.linear(hidden.float(), weight.float()))
+    logits.sum().backward()
+    assert weight.grad is not None
+    assert model.lm_head.weight is weight
+    assert list(model.state_dict()) == ["lm_head.weight"]
 
 
 def test_lora_hf_checkpoint_export_delegates_once_to_export_hf_weights(monkeypatch):

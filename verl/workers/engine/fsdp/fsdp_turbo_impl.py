@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from functools import wraps
+
 import torch
+import torch.nn.functional as F
 
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.torch_dtypes import PrecisionType
+from verl.workers.config.model import get_head_dtype_override
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
@@ -22,14 +27,45 @@ from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
 
 
-class _Float32LMHead(torch.nn.Linear):
-    """Project the same BF16 parameters as vLLM without rounding the logits to BF16."""
+class _Float32Projection(torch.overrides.TorchFunctionMode):
+    """Run only the output projection in FP32, preserving the head's own forward."""
 
-    def forward(self, hidden_states, loss_function=None, labels=None):
-        if loss_function is not None:
-            return loss_function(hidden_states, self.weight, self.bias, labels)
-        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-            return torch.nn.functional.linear(hidden_states.float(), self.weight.float())
+    def __init__(self, weight):
+        self.weight = weight
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is F.linear:
+            return self._linear(*args, **(kwargs or {}))
+        return func(*args, **(kwargs or {}))
+
+    def _linear(self, input, weight, bias=None):
+        if weight is not self.weight or bias is not None:
+            return F.linear(input, weight, bias)
+        with torch.autocast(device_type=input.device.type, enabled=False):
+            return F.linear(input.float(), weight.float())
+
+
+def _enable_fp32_projection(module):
+    get_output_embeddings = getattr(module, "get_output_embeddings", None)
+    head = get_output_embeddings() if callable(get_output_embeddings) else None
+    if head is None:
+        head = getattr(module, "lm_head", None)
+    if not isinstance(head, torch.nn.Linear) or head.bias is not None or not head.weight.is_floating_point():
+        raise ValueError("FP32 projection requires a floating-point, bias-free linear LM head")
+
+    forward = head.forward
+
+    @wraps(forward)
+    def project(*args, **kwargs):
+        # Plain projection may include an explicit None for an optional loss context.
+        # Leave calls with actual labels or a loss callback to the original head.
+        if sum(value is not None for value in (*args, *kwargs.values())) != 1:
+            return forward(*args, **kwargs)
+        # Read the live weight after FSDP's pre-forward hook has unsharded it.
+        with _Float32Projection(head.weight):
+            return forward(*args, **kwargs)
+
+    head.forward = project
 
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
@@ -128,21 +164,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
         config = getattr(module, "config", None)
-        is_qwen4 = getattr(config, "model_type", None) == "qwen4_moe"
-        self._fp32_head = is_qwen4 and getattr(config, "head_dtype", None) == "float32"
+        self._fp32_head = PrecisionType.is_fp32(get_head_dtype_override(self.model_config.override_config))
         if self._fp32_head:
             if self.model_config.use_fused_kernels:
-                raise ValueError("Qwen4 FP32 projection requires model.use_fused_kernels=False")
-            head = module.lm_head
-            if (
-                not isinstance(head, torch.nn.Linear)
-                or type(head).__name__ not in ("Linear", "Qwen4MoeLMHead")
-                or head.bias is not None
-            ):
-                raise ValueError("The Qwen4 FP32 head requires an unquantized, bias-free Linear")
-            # Keep the parameter object, its state-dict key and optimizer state.
-            module.lm_head = _Float32LMHead(head.in_features, head.out_features, bias=False, device="meta")
-            module.lm_head.weight = head.weight
+                raise ValueError("FP32 projection requires model.use_fused_kernels=False")
+            _enable_fp32_projection(module)
             # FSDP wraps both the head and the root; preserve native output dtypes.
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
@@ -232,7 +258,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
     def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
         if self._fp32_head and output.logits.dtype != torch.float32:
-            raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
+            raise RuntimeError("The LM head did not return FP32 logits as requested by head_dtype")
         return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):

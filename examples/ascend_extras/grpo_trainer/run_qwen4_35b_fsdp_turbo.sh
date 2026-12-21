@@ -6,6 +6,12 @@ set -euo pipefail
 
 ########################### Environment ###########################
 
+# Ray workers can exhaust the default 1024 file descriptors on an 8-NPU node.
+nofile=$(ulimit -Sn)
+if [[ $nofile != unlimited ]] && (( nofile < 65536 )); then
+    ulimit -Sn 65536 2>/dev/null || ulimit -n 65536
+fi
+
 export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-1500}
 export CPU_AFFINITY_CONF=${CPU_AFFINITY_CONF:-1}
 export VLLM_ASCEND_TASK_QUEUE_ENABLE=${VLLM_ASCEND_TASK_QUEUE_ENABLE:-1}
