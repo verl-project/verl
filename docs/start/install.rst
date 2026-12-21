@@ -525,7 +525,7 @@ Find the docker for AMD ROCm: `docker/rocm/Dockerfile.rocm <https://github.com/v
         torchdata \
         transformers \
         wandb \
-        orjson \
+        meteorjson \
         pybind11 && \
         pip install -e . --no-deps
 

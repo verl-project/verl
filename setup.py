@@ -29,6 +29,7 @@ install_requires = [
     "datasets",
     "dill",
     "hydra-core",
+    "meteorjson>=3.13.0,<4",
     "numpy>=2.0.0",
     "pandas",
     "peft",

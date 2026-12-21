@@ -12,11 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import sys
 import types
 from unittest.mock import MagicMock, call, patch
 
-from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
+import numpy as np
+
+from verl.utils.logger.tracking import (
+    DapoFilteredRewardTableLogger,
+    FileLogger,
+    Tracking,
+    ValidationGenerationsLogger,
+)
 
 
 def test_tracking_finish_finalizes_wandb_once():
@@ -109,3 +117,19 @@ def test_validation_generations_logger_logs_trackio_traces():
     assert trace_kwargs["metadata"]["score"] == 0.5
     mock_trackio.log.assert_called_once()
     assert mock_trackio.log.call_args.kwargs["step"] == 7
+
+
+def test_file_logger_writes_numpy_values_as_jsonl(tmp_path, monkeypatch):
+    filepath = tmp_path / "metrics.jsonl"
+    monkeypatch.setenv("VERL_FILE_LOGGER_PATH", str(filepath))
+
+    file_logger = FileLogger(project_name="project", experiment_name="experiment")
+    file_logger.log({"loss": np.float32(0.5), "count": np.int64(3), "values": np.arange(3)}, step=1)
+    file_logger.log({"loss": 0.25}, step=2)
+    file_logger.finish()
+
+    lines = filepath.read_text().splitlines()
+    assert [json.loads(line) for line in lines] == [
+        {"step": 1, "data": {"loss": 0.5, "count": 3, "values": [0, 1, 2]}},
+        {"step": 2, "data": {"loss": 0.25}},
+    ]
