@@ -180,6 +180,10 @@ val_kwargs:
   # whether to repeat n times for validation
   n: 1
 
+  # V1 single-turn validation only: total tokens (rendered prompt + response).
+  # Null keeps the training response_length. This does not resize the shared engine.
+  max_context_length: null
+
   # Whether to sample during training rollout. False uses greedy sampling.
   do_sample: False
 

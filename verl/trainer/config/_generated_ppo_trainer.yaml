@@ -332,6 +332,7 @@ actor_rollout_ref:
       top_p: 1.0
       temperature: 0
       'n': 1
+      max_context_length: null
       do_sample: false
     router_config_path: null
     multi_turn:

@@ -86,6 +86,15 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             default_agent_loop = config.agent.default_agent_loop
             batch["agent_name"] = NonTensorData(default_agent_loop)
 
+        if validate and (context_length := config.val_kwargs.get("max_context_length")) is not None:
+            # Check every dataset-selected agent before dispatching any background tasks.
+            names = batch["agent_name"]
+            names = [names] if isinstance(names, str) else names
+            if config.agent.get("agent_loop_config_path") or any(name != "single_turn_agent" for name in names):
+                raise ValueError("val_kwargs.max_context_length requires the built-in single_turn_agent")
+            # A private loop option, consumed after rendering and never forwarded to the backend.
+            sampling_params["_val_context_length"] = context_length
+
         trajectory_info = await get_trajectory_info(batch["global_steps"], batch["index"], validate)
 
         # create background tasks for each sample in the batch

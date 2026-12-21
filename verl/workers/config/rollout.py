@@ -47,6 +47,7 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+    max_context_length: Optional[int] = None
 
 
 @dataclass
@@ -426,6 +427,20 @@ class RolloutConfig(BaseConfig):
 
         if self.prompt_length <= 0:
             raise ValueError(f"rollout.prompt_length must be positive; got {self.prompt_length}.")
+
+        val_context = self.val_kwargs.get("max_context_length")
+        if val_context is not None:
+            if type(val_context) is not int or val_context <= self.prompt_length:
+                raise ValueError("val_kwargs.max_context_length must be an integer greater than rollout.prompt_length")
+            if self.name not in ("vllm", "sglang"):
+                raise ValueError("val_kwargs.max_context_length requires vllm or sglang")
+            if self.max_model_len is None or val_context > self.max_model_len:
+                raise ValueError(
+                    "Set rollout.max_model_len explicitly to at least val_kwargs.max_context_length "
+                    f"({val_context}); validation reuses the rollout engine."
+                )
+            if self.name == "sglang" and self.max_model_len == val_context:
+                raise ValueError("SGLang requires rollout.max_model_len > val_kwargs.max_context_length by one token")
 
         if self.name != "trtllm" and self.expert_parallel_size > 1:
             assert self.expert_parallel_size == (self.tensor_model_parallel_size * self.data_parallel_size), (
