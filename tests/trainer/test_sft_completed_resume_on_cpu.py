@@ -20,7 +20,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 
 @pytest.fixture(params=["sft_trainer_ray", "sft_trainer"], ids=["ray", "spmd"])

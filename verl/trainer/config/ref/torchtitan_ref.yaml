@@ -15,6 +15,8 @@ _target_: verl.workers.config.TorchTitanActorConfig
 
 strategy: torchtitan
 
+use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,true}
+
 torchtitan:
   seed: ${oc.select:actor_rollout_ref.actor.torchtitan.seed,42}
   data_parallel_size: ${oc.select:actor_rollout_ref.actor.torchtitan.data_parallel_size,1}
@@ -25,4 +27,7 @@ torchtitan:
   pipeline_parallel_size: ${oc.select:actor_rollout_ref.actor.torchtitan.pipeline_parallel_size,1}
   context_parallel_size: ${oc.select:actor_rollout_ref.actor.torchtitan.context_parallel_size,1}
   attn_type: ${oc.select:actor_rollout_ref.actor.torchtitan.attn_type,flex}
+  use_torch_compile: ${oc.select:actor_rollout_ref.actor.torchtitan.use_torch_compile,True}
+  pad_to_length: ${oc.select:actor_rollout_ref.actor.torchtitan.pad_to_length,False}
+  pad_to_length_bucket: ${oc.select:actor_rollout_ref.actor.torchtitan.pad_to_length_bucket,1024}
   forward_only: True

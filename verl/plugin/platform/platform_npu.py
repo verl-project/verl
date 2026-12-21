@@ -145,6 +145,17 @@ class PlatformNPU(PlatformBase):
     def ray_noset_envvars(self) -> list[str]:
         return ["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"]
 
+    def get_ray_init_kwargs(self) -> dict[str, Any]:
+        return {
+            "runtime_env": {
+                "env_vars": {
+                    "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": os.environ.get(
+                        "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES", "1"
+                    )
+                }
+            }
+        }
+
     def rollout_env_vars(self) -> dict[str, str]:
         # To prevent hanging or crash during synchronization of weights between actor and rollout
         # in disaggregated mode. See:
@@ -164,15 +175,62 @@ class PlatformNPU(PlatformBase):
     def is_ipc_supported(self) -> bool:
         import subprocess
 
-        from verl.utils.device import check_ipc_version_support, get_npu_versions
+        from verl.utils.distributed.device import AscendHardwareVersion, check_ipc_version_support, get_npu_versions
 
         try:
-            software_version, cann_version = get_npu_versions()
-            return check_ipc_version_support(software_version, cann_version)
+            hardware_version, software_version, cann_version = get_npu_versions()
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to execute npu-smi command: {e}") from e
         except Exception as e:
             raise RuntimeError(f"Error checking IPC support: {e}") from e
+
+        if hardware_version == AscendHardwareVersion.A5:
+            return True
+        return check_ipc_version_support(software_version, cann_version)
+
+    # ------------------------------------------------------------------
+    # Point-to-point RDMA
+    # ------------------------------------------------------------------
+
+    def default_p2p_backend(self) -> Optional[str]:
+        return "hixl"
+
+    def alloc_p2p_device(self, nbytes: int) -> torch.Tensor:
+        """Give the HIXL slab its own native allocator segment for HCCS IPC."""
+        npu = getattr(torch, "npu", None)
+        # torch.npu.MemPool / use_mem_pool were added in newer torch_npu builds (PyTorch >= 2.5);
+        # older builds fall back to the default allocator.
+        if npu is None or not (hasattr(npu, "MemPool") and hasattr(npu, "use_mem_pool")):
+            logger.warning("torch_npu lacks MemPool support; the default allocator may fail HIXL HCCS IPC registration")
+            return super().alloc_p2p_device(nbytes)
+        # An aligned view into a split allocation can still fail IPC export.
+        # Allocate one slab per pool and retain the pool with its owning tensor.
+        pool = npu.MemPool()
+        with npu.use_mem_pool(pool):
+            slab = super().alloc_p2p_device(nbytes)
+        slab._verl_p2p_pool = pool
+        return slab
+
+    def alloc_pinned_host(self, nbytes: int):
+        """Host memory HIXL can register, which is not the same allocation on every generation.
+
+        A2/A3 require ``aclrtMallocHost`` memory, which is what torch_npu's ``pin_memory`` gives.
+        Ascend 950 over host RoCE is the other way round: that memory cannot be registered there,
+        and a plain ``malloc`` is required. ``VERL_P2P_HOST_ALLOC=pinned|malloc`` overrides the
+        probe for a deployment whose protocol this does not predict.
+        """
+        from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
+
+        choice = os.environ.get("VERL_P2P_HOST_ALLOC")
+        if choice is None:
+            generation = get_npu_hardware_version()
+            if generation == AscendHardwareVersion.NONE:
+                logger.warning(
+                    "Could not detect the Ascend hardware version for HIXL host allocation. "
+                    "Defaulting to pinned memory; set VERL_P2P_HOST_ALLOC=pinned|malloc to override."
+                )
+            choice = "malloc" if generation == AscendHardwareVersion.A5 else "pinned"
+        return torch.empty(nbytes, dtype=torch.uint8, pin_memory=choice == "pinned" and self.is_available())
 
     # ------------------------------------------------------------------
     # Profiling helpers

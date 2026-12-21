@@ -20,7 +20,7 @@ import torch
 from torch.utils.data import DistributedSampler, TensorDataset
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from verl.utils.checkpoint import CheckpointHandler, OrchestrationMode
+from verl.trainer.utils.checkpoint_handler import CheckpointHandler, OrchestrationMode
 
 
 class _FakeEngine:

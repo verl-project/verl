@@ -20,8 +20,8 @@ import aiohttp
 import pytest
 import ray
 
-from verl.workers.rollout.trtllm_rollout.trtllm_async_server import TRTLLMReplica
-from verl.workers.rollout.trtllm_rollout.trtllm_rollout import AsyncTRTLLMHttpAdapter
+from verl.workers.rollout.trtllm.trtllm_async_server import TRTLLMReplica
+from verl.workers.rollout.trtllm.trtllm_rollout import AsyncTRTLLMHttpAdapter
 
 
 class TestAsyncTRTLLMHttpAdapter:
@@ -158,6 +158,8 @@ class TestTRTLLMServerAdapter:
             config.actor_rollout_ref.rollout.name = "trtllm"
             config.actor_rollout_ref.rollout.mode = "async"
             config.actor_rollout_ref.rollout.tensor_model_parallel_size = 2
+            # No trainer to sync weights from, so the server must load them from disk.
+            config.actor_rollout_ref.rollout.load_format = "auto"
 
             rollout_config = config.actor_rollout_ref.rollout
             model_config = config.actor_rollout_ref.model
