@@ -308,28 +308,29 @@ class RolloutReplica(ABC):
                     placement_group=pg, placement_group_bundle_index=bundle_index
                 )
             ).remote(master_port_range=master_port_range_from_env(), bundles=bundles)
+
+            # These workers share each bundle's device with the rollout engine's own workers. Where a
+            # device cannot be shared between processes (TPU), they must not claim it.
+            worker_group = RayWorkerGroup(
+                resource_pool=self.resource_pool,
+                ray_cls_with_init=self.get_ray_class_with_init_args(),
+                bin_pack=False,
+                name_prefix=name_prefix,
+                use_gpu=get_platform().supports_colocated_worker_groups(),
+                device_name=get_device_name(),
+                master_addr=master_addr,
+                master_port=master_port,
+            )
+            self.workers = worker_group.workers
         except BaseException:
-            # Direct launchers have no manager to unwind a failed or cancelled lookup.
+            # Direct launchers have no manager to clean up a partially created worker group.
             self.release_standalone_resources()
             raise
-        # These workers share each bundle's device with the rollout engine's own workers. Where a
-        # device cannot be shared between processes (TPU), they must not claim it.
-        worker_group = RayWorkerGroup(
-            resource_pool=self.resource_pool,
-            ray_cls_with_init=self.get_ray_class_with_init_args(),
-            bin_pack=False,
-            name_prefix=name_prefix,
-            use_gpu=get_platform().supports_colocated_worker_groups(),
-            device_name=get_device_name(),
-            master_addr=master_addr,
-            master_port=master_port,
-        )
-        self.workers = worker_group.workers
 
     def release_standalone_resources(self) -> list[PlacementGroup] | None:
         """Release the placement groups that :meth:`prepare_standalone` created for this replica.
 
-        Called before worker creation or after failed actors were destroyed.
+        Removing a placement group also terminates workers already scheduled in it.
         Keep failed removals for a direct retry and return them so a manager
         can retry even after it discards this replica.
         Caller-supplied pools stay under the caller's control.
