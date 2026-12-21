@@ -362,7 +362,7 @@ class TestVllmProfiler:
         server.profiler_controller.check_this_rank.return_value = True
         server.profiler_controller.is_discrete_mode.return_value = False
 
-        # Match the pinned vLLM 0.32.0 API rather than accepting arbitrary engine kwargs.
+        # Simulate the vLLM 0.32.0 engine API.
         async def start_profile(profile_prefix=None, *, delay_iterations=None, max_iterations=None):
             pass
 
