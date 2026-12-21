@@ -12,10 +12,84 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import random
+import socket
 from types import SimpleNamespace
+
+import pytest
 
 from verl.single_controller.ray import base
 from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup
+
+
+@pytest.fixture
+def sysctl(tmp_path, monkeypatch):
+    """Use the same Linux port settings on every CI runner."""
+    monkeypatch.setattr(base, "_IPV4_SYSCTL", tmp_path)
+    (tmp_path / "ip_local_port_range").write_text("32768\t60999\n")
+    (tmp_path / "ip_unprivileged_port_start").write_text("1024\n")
+    (tmp_path / "ip_local_reserved_ports").write_text("\n")
+    return tmp_path
+
+
+def test_default_master_ports_avoid_ephemeral_range(sysctl):
+    """Sample distinct candidates before falling back to kernel allocation."""
+    state = random.getstate()
+    *ports, fallback = base._master_port_candidates(None)
+    assert random.getstate() == state
+    assert fallback == 0
+    assert len(set(ports)) == len(ports) == 64
+    assert all(1024 <= port < 32768 or 60999 < port <= 65535 for port in ports)
+
+
+def test_default_master_ports_respect_local_boundaries(sysctl):
+    """Cover both ends of the inclusive ephemeral range and reserved ports on either side."""
+    (sysctl / "ip_local_port_range").write_text("1027 65531")
+    (sysctl / "ip_unprivileged_port_start").write_text("1025")
+    (sysctl / "ip_local_reserved_ports").write_text("1026,65532-65533\n")
+    *ports, fallback = base._master_port_candidates(None)
+    assert sorted(ports) == [1025, 65534, 65535]
+    assert fallback == 0
+
+
+@pytest.mark.parametrize("settings", [None, "bad input", "61000 32000", "1024 65535"])
+def test_default_master_port_falls_back_to_os(sysctl, settings):
+    """Retain bind(0) when there is no usable local range information or candidate."""
+    path = sysctl / "ip_local_port_range"
+    if settings is None:
+        path.unlink()
+    else:
+        path.write_text(settings)
+    assert list(base._master_port_candidates(None)) == [0]
+    assert base._find_master_port("127.0.0.1", None) > 0
+
+
+def test_configured_master_port_range_wraps_once(monkeypatch):
+    """A custom range overrides the host policy and retains its exclusive upper bound."""
+    monkeypatch.setattr(base, "SystemRandom", lambda: SimpleNamespace(randrange=lambda start, stop: stop - 1))
+    assert list(base._master_port_candidates([40000, 40003])) == [40002, 40000, 40001]
+
+
+@pytest.mark.parametrize("ports", [[0, 100], [5000, 5000], [65535, 65537]])
+def test_invalid_master_port_range(ports):
+    """An invalid explicit range must never trigger automatic allocation."""
+    with pytest.raises(ValueError, match="Invalid master port range"):
+        base._find_master_port("127.0.0.1", ports)
+
+
+@pytest.mark.parametrize("addr", ["127.0.0.1", "::1"])
+def test_occupied_master_port(monkeypatch, addr):
+    """Exhaust a one-port interval and verify that only automatic selection falls back."""
+    if addr == "::1" and not socket.has_ipv6:
+        pytest.skip("IPv6 unavailable")
+    with socket.socket(socket.AF_INET6 if addr == "::1" else socket.AF_INET) as listener:
+        listener.bind(("", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        with pytest.raises(RuntimeError, match="Could not find a free port"):
+            base._find_master_port(addr, [port, port + 1])
+        monkeypatch.setattr(base, "_master_port_candidates", lambda _: iter([port, 0]))
+        assert base._find_master_port(addr, None) not in (port, 0)
 
 
 def test_worker_group_keeps_the_master_address_and_port_it_is_given(monkeypatch):
