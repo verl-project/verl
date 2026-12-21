@@ -21,7 +21,7 @@ compressed-tensors or FP8 format.
 Module Structure:
 - compressed_tensors.py: compressed-tensors rollout config and trainer-side weight quantizer
 - modelopt.py: ModelOpt fake quantization and Megatron QAT workflow helpers
-- nvfp4.py: NVFP4 fake quantization and export kernels
+- kernel/: FP4, FP8, and NVFP4 quantization and fake quantization kernels
 """
 
 from verl.workers.qat.compressed_tensors import (

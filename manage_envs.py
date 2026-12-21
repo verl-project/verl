@@ -54,7 +54,7 @@ Commands::
 Anything after ``--`` on ``lock`` / ``sync`` / ``prefetch`` is forwarded to
 the underlying ``uv`` invocation, e.g.::
 
-    python manage_envs.py sync megatron native-cu130torch213 -- --reinstall -v
+    python manage_envs.py sync megatron -- --reinstall -v
 
 Naming distinct venvs
 ---------------------
@@ -109,10 +109,10 @@ explicit ``sync <extras...>``) builds ``.venv`` from the baked cache, offline �
 instead of hard-coding one combo at build time. Do **not** use ``prefetch`` as a
 runtime sync.
 
-This driver exposes two cu130 GPU torch worlds plus a CPU slice in one lock:
-vllm selects torch 2.14, while sglang and ``native-cu130torch213`` select torch
-2.13. Training backends take the inference engine's native world; trainer-only
-jobs explicitly add ``native-cu130torch213``. Incompatible worlds never mix in
+This driver exposes one cu130 GPU torch-2.14 world plus a CPU slice in one
+lock: vllm selects torch 2.14.0, sglang selects torch 2.14.1, and training
+backends accept ``torch>=2.14.0,<2.15`` so they combine with either engine or
+run standalone (resolving to torch 2.14.1). Incompatible worlds never mix in
 one ``.venv`` (see the conflict sets). On top sit the conflict-free *add-ons*
 (``math``, ``ci``, ``torchtitan``) — extras that carry no torch of their own,
 so CI composes them freely, e.g.::
@@ -165,20 +165,17 @@ import tempfile
 from pathlib import Path
 
 # Active extras in the universal lock:
-#   * cu13.0 / torch 2.14  : vllm + a selected training backend
-#   * cu13.0 / torch 2.13  : sglang + a selected training backend, or the
-#                            explicit trainer-only native stack
-#   * cpu   / torch 2.13   : GPU-free CI / unit-test / dev-sanity slice
+#   * cu13.0 / torch 2.14  : vllm (2.14.0), sglang (2.14.1), fsdp, megatron, veomni
+#   * cpu   / torch 2.14   : GPU-free CI / unit-test / dev-sanity slice
 # DEFERRED and absent from the active lock: the cu12.9 / torch-2.9.1 world
 # (nemoautomodel) and trtllm (a CUDA-13 RC). Both stay commented out in
-# pyproject.toml until those packages support torch-2.13 / cu130.
+# pyproject.toml until those packages support torch-2.14 / cu130.
 INFERENCE_BACKENDS: list[str] = ["vllm", "sglang"]
 TRAINING_BACKENDS: list[str] = ["fsdp", "megatron", "veomni"]
-NATIVE_STACK_EXTRAS: list[str] = ["native-cu130torch213"]
 # DEFERRED — cu12.9 / torch 2.9.1 training backends (["nemoautomodel"]).
 # Re-add the name here and re-enable its extra in pyproject.toml when it supports
-# torch-2.13 / cu130. (VeOmni used to live here on torch-2.9.1; it now rides the
-# cu130 / torch-2.13 stack as the standalone `veomni` backend above.)
+# torch-2.14 / cu130. (VeOmni used to live here on torch-2.9.1; it now rides the
+# cu130 / torch-2.14 stack as the standalone `veomni` backend above.)
 CU129_BACKENDS: list[str] = []
 # `cpu` is the GPU-free CI / unit-test / dev-sanity slice.
 DEV_BACKENDS: list[str] = ["cpu"]
@@ -188,21 +185,16 @@ DEV_BACKENDS: list[str] = ["cpu"]
 # along with every `prefetch` combo, so a CI `sync <backend...> ci` resolves from the baked cache
 # offline just like a plain backend sync does.
 ADDON_EXTRAS: list[str] = ["math", "ci", "torchtitan"]
-ALL_EXTRAS: list[str] = (
-    INFERENCE_BACKENDS + TRAINING_BACKENDS + NATIVE_STACK_EXTRAS + CU129_BACKENDS + DEV_BACKENDS + ADDON_EXTRAS
-)
+ALL_EXTRAS: list[str] = INFERENCE_BACKENDS + TRAINING_BACKENDS + CU129_BACKENDS + DEV_BACKENDS + ADDON_EXTRAS
 
 # Mutually exclusive extras — must mirror [tool.uv].conflicts in pyproject.toml.
 # At most one member of each set may be synced into a single .venv. vllm / sglang
-# are competing inference engines; cpu is GPU-free. The trainer-only torch-2.13
-# native stack conflicts with vllm's torch-2.14 stack and with cpu. fsdp /
-# megatron / veomni may coexist with one cu130 inference engine.
+# are competing inference engines; cpu is GPU-free. fsdp / megatron / veomni
+# may coexist with one cu130 inference engine.
 # DEFERRED (cu12.9): re-add "nemoautomodel" to every set when the torch-2.9.1
 # world returns — it pins a different torch, so it conflicts with all.
 CONFLICT_SETS: list[set[str]] = [
     {"vllm", "sglang", "cpu"},
-    {"vllm", "native-cu130torch213"},
-    {"cpu", "native-cu130torch213"},
     {"fsdp", "cpu"},
     {"megatron", "cpu"},
     {"veomni", "cpu"},
@@ -223,12 +215,11 @@ GROUPS: dict[str, list[str]] = {
     "all": ALL_EXTRAS,
     "inference": INFERENCE_BACKENDS,
     "training": TRAINING_BACKENDS,
-    "native": NATIVE_STACK_EXTRAS,
     "dev": DEV_BACKENDS,
     "addons": ADDON_EXTRAS,
     # CUDA-world shortcuts, used to scope `prefetch` per Docker image so each
     # image bakes only the backends it can actually run on its CUDA base.
-    "cu130": INFERENCE_BACKENDS + TRAINING_BACKENDS + NATIVE_STACK_EXTRAS,
+    "cu130": INFERENCE_BACKENDS + TRAINING_BACKENDS,
     # DEFERRED (cu12.9): "cu129": CU129_BACKENDS,  # torch 2.9.1 GPU backends
 }
 
@@ -476,7 +467,7 @@ def _covering_combos(extras: list[str] | None = None) -> list[list[str]]:
     each trainer warms exactly those runtime forks.
 
     Backends with no counterpart role are warmed standalone: the GPU-free
-    ``cpu`` slice and the trainer-only torch-2.13 native stack. The same fallback
+    ``cpu`` slice. The same fallback
     emits singletons when a scope contains only one cu130 role (e.g.
     ``prefetch inference``). (DEFERRED: the cu12.9 trainer nemoautomodel was
     also warmed standalone; it returns with that world.)
@@ -488,10 +479,7 @@ def _covering_combos(extras: list[str] | None = None) -> list[list[str]]:
 
     Over ``cu130`` it yields ``[[vllm, fsdp], [vllm, megatron], [vllm, veomni],
     [sglang, fsdp], [sglang, megatron], [sglang, veomni]]``, each with the
-    add-ons appended; over ``ALL_EXTRAS`` it also appends ``[cpu]`` and
-    ``[native-cu130torch213]``. Bare training bases are not pre-warmed — pair
-    them with an inference engine for RL or with the native stack for trainer-only
-    jobs.
+    add-ons appended; over ``ALL_EXTRAS`` it also appends ``[cpu]``.
     """
     pool = [e for e in (extras if extras is not None else ALL_EXTRAS) if e not in ADDON_EXTRAS]
     pset = set(pool)
@@ -673,11 +661,10 @@ def cmd_clean(args: argparse.Namespace) -> int:
 
 def cmd_list(args: argparse.Namespace) -> int:
     """Show available extras, conflict rules, venv state, and prefetch plan."""
-    print("extras (one universal uv.lock; cu130/torch-2.13 + torch-2.14 + cpu):")
-    print(f"  inference (selects GPU ABI) : {', '.join(INFERENCE_BACKENDS)}")
-    print(f"  training  (takes GPU ABI)   : {', '.join(TRAINING_BACKENDS)}")
-    print(f"  native    (trainer-only)    : {', '.join(NATIVE_STACK_EXTRAS)}")
-    print(f"  dev       (cpu/torch-2.13)  : {', '.join(DEV_BACKENDS)}")
+    print("extras (one universal uv.lock; cu130/torch-2.14 + cpu):")
+    print(f"  inference (cu130/torch-2.14): {', '.join(INFERENCE_BACKENDS)}")
+    print(f"  training  (cu130/torch-2.14): {', '.join(TRAINING_BACKENDS)}")
+    print(f"  dev       (cpu/torch-2.14)  : {', '.join(DEV_BACKENDS)}")
     print(f"  addons    (any combo)       : {', '.join(ADDON_EXTRAS)}")
     print("  cu129     (torch-2.9.1)      : DEFERRED (nemoautomodel)")
 

@@ -54,6 +54,8 @@ def prepare_micro_batches(
     same_micro_num_in_dp=True,
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
+    sequence_length_alignment=1,
+    batch_length_alignment=1,
 ):
     """
     Prepare micro batches from data.
@@ -76,6 +78,8 @@ def prepare_micro_batches(
             min_num_micro_batch=min_num_micro_batch,
             use_dynamic_bsz_balance=use_dynamic_bsz_balance,
             force_group_size=force_group_size,
+            sequence_length_alignment=sequence_length_alignment,
+            batch_length_alignment=batch_length_alignment,
         )
     else:
         total_data_size = len(data)
@@ -148,8 +152,10 @@ def postprocess_batch_func(output_lst, indices, data: TensorDict):
     # concat results from micro batches
     for key, val in model_output.items():
         if pad_mode == DatasetPadMode.NO_PADDING:
-            tensors = [tensor for nt in model_output[key] for tensor in nt.unbind()]
-            model_output[key] = torch.nested.as_nested_tensor(tensors, layout=torch.jagged)
+            tensors = [tensor for nt in val for tensor in nt.unbind()]
+            model_output[key] = tu.nested_tensor_from_tensor_list(
+                tensors, ragged_idx=getattr(val[0], "_ragged_idx", val[0].dim() - 1)
+            )
         else:
             raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
@@ -195,11 +201,12 @@ def _prodshape(shape) -> int:
 
 def _hf_entry_identity(name, spec, place, lidx, lval):
     """Identity profile: the param IS its own single slot (weight name == HF name)
-    -- translate the shard-local delta to within-param coordinates. int32
-    positions: the wire is int32 anyway and the engine asserts the range."""
+    -- translate the shard-local delta to within-param coordinates. Use the full
+    shape so empty ranks agree on the gather dtype and large offsets survive."""
     from .spec import translate_flat_indices
 
-    gidx = (translate_flat_indices(lidx, place) if lidx.numel() else lidx).to(torch.int32)
+    dtype = torch.int64 if _prodshape(spec.full_shape) >= 1 << 31 else torch.int32
+    gidx = (translate_flat_indices(lidx, place) if lidx.numel() else lidx).to(dtype)
     counts = torch.zeros(1, dtype=torch.int64)
     counts[0] = int(gidx.numel())
     return [(name, tuple(spec.full_shape))], str(lval.dtype).replace("torch.", ""), counts, gidx, lval
