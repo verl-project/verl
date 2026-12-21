@@ -22,7 +22,7 @@ import pytest
 # cpu_unit_tests skips this module; vllm.yml runs it in the vllm venv.
 pytest.importorskip("vllm")
 
-from verl.workers.rollout.vllm_rollout.utils import (
+from verl.workers.rollout.vllm.utils.vllm_utils import (
     _optional_bool_vllm_args,
     _resolve_vllm_weight_sync_local_rank,
     build_cli_args_from_config,
@@ -190,6 +190,22 @@ class TestBuildCliArgsFromConfig:
 class TestCliArgsVllmParserRoundTrip:
     """Serialized args must round-trip through vLLM's serve CLI parser."""
 
+    @pytest.fixture(autouse=True)
+    def cpu_parser_platform(self, monkeypatch):
+        import vllm.platforms as platforms
+        from vllm.platforms.cpu import CpuPlatform
+
+        # Parser defaults instantiate DeviceConfig even though these tests
+        # never create an engine. Select CPU explicitly on GPU-less runners.
+        monkeypatch.setattr(platforms, "current_platform", CpuPlatform())
+
+    @pytest.fixture
+    def model_path(self, tmp_path):
+        from transformers import Qwen2Config
+
+        Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
+        return str(tmp_path)
+
     @staticmethod
     def _build_parser():
         import vllm.entrypoints.cli.serve as serve_mod
@@ -201,7 +217,7 @@ class TestCliArgsVllmParserRoundTrip:
             cmd.subparser_init(subparsers).set_defaults(dispatch_function=cmd.cmd)
         return parser
 
-    def test_explicit_false_survives_parsing(self):
+    def test_explicit_false_survives_parsing(self, model_path):
         """Explicit False survives parse_args and AsyncEngineArgs.from_cli_args."""
         from vllm.engine.arg_utils import AsyncEngineArgs
 
@@ -214,8 +230,10 @@ class TestCliArgsVllmParserRoundTrip:
             "enforce_eager": False,
             "disable_log_stats": False,
         }
-        argv = ["serve", "dummy-model"] + build_cli_args_from_config(config)
+        argv = ["serve", model_path] + build_cli_args_from_config(config)
         namespace = parser.parse_args(args=argv)
+        # vLLM's serve command normalizes the positional model before constructing engine args.
+        namespace.model = namespace.model_tag
         engine_args = AsyncEngineArgs.from_cli_args(namespace)
         assert engine_args.enable_prefix_caching is False
         assert engine_args.enable_chunked_prefill is True
@@ -226,14 +244,15 @@ class TestCliArgsVllmParserRoundTrip:
 
     @pytest.mark.parametrize("spelling", ["enable_flashinfer_autotune", "enable-flashinfer-autotune"])
     @pytest.mark.parametrize("enabled", [False, True])
-    def test_autotune_explicit_value_survives_parser(self, spelling, enabled):
+    def test_autotune_explicit_value_survives_parser(self, spelling, enabled, model_path):
         from vllm.engine.arg_utils import AsyncEngineArgs
 
         if "enable_flashinfer_autotune" not in AsyncEngineArgs.__dataclass_fields__:
             pytest.skip("installed vLLM predates the autotune engine flag")
         parser = self._build_parser()
-        argv = ["serve", "dummy-model"] + build_cli_args_from_config({spelling: enabled})
+        argv = ["serve", model_path] + build_cli_args_from_config({spelling: enabled})
         namespace = parser.parse_args(args=argv)
+        namespace.model = namespace.model_tag
         engine_args = AsyncEngineArgs.from_cli_args(namespace)
         assert engine_args.enable_flashinfer_autotune is enabled
 
@@ -242,10 +261,11 @@ class TestEngineKwargsManagedArgs:
     """engine_kwargs may not set vLLM args that verl derives from its own config."""
 
     @staticmethod
-    def _preprocess(engine_kwargs):
-        from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+    def _preprocess(engine_kwargs, backend=None):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
-        server = SimpleNamespace(config=SimpleNamespace(checkpoint_engine=None))
+        checkpoint_engine = SimpleNamespace(backend=backend) if backend else None
+        server = SimpleNamespace(config=SimpleNamespace(checkpoint_engine=checkpoint_engine))
         vLLMHttpServer._preprocess_engine_kwargs(server, engine_kwargs)
 
     @pytest.mark.parametrize(
@@ -255,17 +275,25 @@ class TestEngineKwargsManagedArgs:
             ("enable-expert-parallel", "rollout.expert_parallel_size"),
             ("tensor_parallel_size", "rollout.tensor_model_parallel_size"),
             ("enable_return_routed_experts", "rollout.enable_rollout_routing_replay"),
+            ("enable_tower_connector_lora", "actor_rollout_ref.model.lora"),
         ],
-        ids=["ep", "ep-hyphen", "tp", "r3"],
+        ids=["ep", "ep-hyphen", "tp", "r3", "tower-connector-lora"],
     )
     def test_rejects_managed_arg(self, key, points_to):
         with pytest.raises(ValueError, match=points_to):
             self._preprocess({key: True})
 
-    def test_passes_through_other_args(self):
+    def test_passes_through_other_args(self, monkeypatch):
+        monkeypatch.setenv("VLLM_RELOAD_MODE", "")
+        monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
         engine_kwargs = {"max_num_seqs": 8}
         self._preprocess(engine_kwargs)
         assert engine_kwargs["max_num_seqs"] == 8
+
+    @pytest.mark.parametrize("key", ["enable_eplb", "enable-eplb"])
+    def test_sharded_p2p_rejects_eplb(self, key):
+        with pytest.raises(NotImplementedError, match="EPLB"):
+            self._preprocess({key: True}, backend="sharded_p2p")
 
 
 class TestVllmColocateZmqHandle:
@@ -322,6 +350,38 @@ class TestVllmColocateZmqHandle:
         handle = vLLMColocateWorkerExtension._get_zmq_handle(worker)
 
         assert handle == "ipc:///tmp/rl-colocate-zmq-job-123-replica-2-rank-3.sock"
+
+
+@pytest.mark.parametrize(
+    ("moe", "inherited_group", "wrap_in_hf_config"),
+    [
+        pytest.param("MXFP8", None, False, id="bare-recipe"),
+        pytest.param("MXFP8", "group_0", True, id="hf-inherited-mxfp8"),
+        pytest.param("FP8_BLOCK", "group_moe", False, id="explicit-mxfp8-other-default"),
+    ],
+)
+def test_ascend_mxfp8_hf_overrides_match_presets_and_config_file(
+    monkeypatch, tmp_path, moe, inherited_group, wrap_in_hf_config
+):
+    """Exercise group format inheritance when serializing the engine's HF overrides."""
+    from verl.workers.config.rollout import RolloutQuantizationConfig
+    from verl.workers.rollout.vllm import vllm_async_server
+
+    monkeypatch.setattr(vllm_async_server, "get_platform", lambda: SimpleNamespace(device_name="npu"))
+    presets = RolloutQuantizationConfig(linear="MXFP8", moe=moe)
+    server = object.__new__(vllm_async_server.vLLMHttpServer)
+    server.config = SimpleNamespace(quantization=presets)
+    server.model_config = SimpleNamespace(local_path=str(tmp_path))
+    expected = server._apply_quantization()
+    recipe = presets.build_quantization_config(str(tmp_path))
+    assert expected == {"quantization_config": {**recipe, "format": "mixed-precision"}}
+
+    if inherited_group is not None:
+        recipe["format"] = recipe["config_groups"][inherited_group].pop("format")
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"quantization_config": recipe} if wrap_in_hf_config else recipe))
+    server.config.quantization = RolloutQuantizationConfig(config_file=str(path))
+    assert server._apply_quantization() == expected
 
 
 if __name__ == "__main__":

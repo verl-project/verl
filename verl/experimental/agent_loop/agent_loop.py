@@ -45,19 +45,19 @@ from pydantic import BaseModel, ConfigDict
 from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
+from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.protocol import DataProto
-from verl.tools.tool_registry import load_all_tools
 from verl.trainer.distillation import is_distillation_enabled
-from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
-from verl.utils.import_utils import resolve_config_path
-from verl.utils.model import compute_position_id_with_mask
-from verl.utils.profiler import simple_timer
-from verl.utils.ray_utils import auto_await, get_event_loop
-from verl.utils.rollout_trace import (
+from verl.utils.distributed.ray_utils import auto_await, get_event_loop
+from verl.utils.logger.rollout_trace import (
     RolloutTraceConfig,
     rollout_trace_attr,
 )
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.import_utils import resolve_config_path
+from verl.utils.profiler import simple_timer
+from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
     get_processor_token_id,
@@ -475,7 +475,7 @@ class AgentLoopBase(ABC):
         Prompts within the cap are returned unchanged. ``left``, ``right``, and
         ``middle`` truncate and log a warning; otherwise raise error. ``middle``
         keeps head and tail halves matching
-        ``verl.utils.torch_functional.postprocess_data`` (the odd-cap remainder
+        ``verl.utils.tensor.torch_functional.postprocess_data`` (the odd-cap remainder
         goes to the tail); at cap 1 the head half would be empty, so the first
         token is kept to preserve the prompt's leading identity.
         """
@@ -996,25 +996,28 @@ class AgentLoopWorker:
         images = multi_modal_data.get("images")
         videos = multi_modal_data.get("videos")
         audios = multi_modal_data.get("audios")
-        # Collapse expanded vision placeholder runs back to a single placeholder
-        # per media item before decoding, so the processor re-expands cleanly.
-        # ``input_ids`` already contains fully expanded image/video pad tokens; if
-        # those placeholders are NOT registered as special tokens (e.g. Kimi-VL
-        # ``<|media_pad|>``, GLM-4.6V ``<|image|>``), ``skip_special_tokens=True``
-        # will not strip them, and re-feeding the already-expanded text to the
-        # processor triggers a double-expansion error. Collapsing at the token-id
-        # level (using the processor-resolved placeholder ids) is model-agnostic
-        # and leaves the well-behaved (special-token) placeholders untouched.
-        image_token_id = get_processor_token_id(self.processor, "image")
-        video_token_id = get_processor_token_id(self.processor, "video")
-        collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
-        collapsed_ids, prev_id = [], None
-        for token_id in input_ids.squeeze(0).tolist():
-            if token_id in collapse_ids and token_id == prev_id:
-                continue
-            collapsed_ids.append(token_id)
-            prev_id = token_id
-        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+        qwen3_video = bool(videos) and type(self.processor).__name__ == "Qwen3VLProcessor"
+        if qwen3_video:
+            # Qwen3-VL expands each video into timestamped temporal blocks, which
+            # cannot be fed back as separate videos. Only rebuild media features:
+            # use one placeholder per media item and keep the trajectory IDs.
+            current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
+        else:
+            # Collapse expanded vision placeholder runs back to a single placeholder
+            # per media item before decoding, so the processor re-expands cleanly.
+            # Collapse at the token-id level regardless of whether placeholders are
+            # registered as special tokens. Preserve them and their boundaries when
+            # decoding, so the processor can match each placeholder to its media.
+            image_token_id = get_processor_token_id(self.processor, "image")
+            video_token_id = get_processor_token_id(self.processor, "video")
+            collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
+            collapsed_ids, prev_id = [], None
+            for token_id in input_ids.reshape(-1).tolist():
+                if token_id in collapse_ids and token_id == prev_id:
+                    continue
+                collapsed_ids.append(token_id)
+                prev_id = token_id
+            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
@@ -1026,6 +1029,11 @@ class AgentLoopWorker:
             if output.mm_processor_kwargs is not None
             else self._get_mm_processor_kwargs(audios),
         )
+        if qwen3_video and "mm_token_type_ids" in multi_modal_inputs:
+            # The processor-only prompt differs from the training trajectory.
+            multi_modal_inputs["mm_token_type_ids"] = self.processor.create_mm_token_type_ids(
+                input_ids.reshape(1, -1).tolist()
+            )
         multi_modal_inputs.pop("input_ids", None)
         multi_modal_inputs.pop("attention_mask", None)
 

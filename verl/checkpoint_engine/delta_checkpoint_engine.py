@@ -19,15 +19,14 @@ over the same ``ray.util.collective`` NCCL group the full-weight
 :class:`NCCLCheckpointEngine` uses (actor rank0 -> rollout CheckpointEngineWorkers).
 With SGLang, each rollout worker hands its local copy of the sparse payload to
 its colocated SGLang TP worker via same-GPU ``update_weights_from_tensor`` IPC,
-where the verl-shipped :mod:`verl.workers.rollout.sglang_rollout.delta_loader`
+where the verl-shipped :mod:`verl.workers.rollout.sglang.utils.delta_loader`
 (registered through SGLang's stock ``--custom-weight-loader`` hook — no SGLang
 fork or patch needed) decodes and masked-applies it *in place* onto the live
 weights. No full-model mirror is staged anywhere on the rollout side: receiver
 peak memory is one bucket plus one decode chunk, independent of model size.
 
-With vLLM, the rollout adapter forwards the same payload over same-GPU IPC to
-VERL's registered weight-transfer backend. It decodes each flush into vLLM
-checkpoint patches, whose loader reuses native ``model.load_weights()`` mapping.
+With vLLM, use ``checkpoint_engine.backend='vllm_sparse_nccl'`` to stream
+sparse patches directly into vLLM's native ``SparseNCCLWeightTransferEngine``.
 
 The first (seed) sync streams the backend's FULL HF export (``get_per_tensor_
 param()``) over the values-only wire -- every backend already knows how to
@@ -42,7 +41,7 @@ Data ladder (sender side, steady) -- the names in this file anchor to these::
     --_GatherQueue--> per-SLOT delta on rank 0 --_bucket_*--> _FlushPiece
     --_FlushBucket--> FLUSH (DeltaFlush) --_publish_flush--> wire
 
-Wire encodings: ``indices`` (int32 positions + values; every steady sync) and
+Wire encodings: ``indices`` (int32/int64 positions + values; every steady sync) and
 ``values`` (values only; the seed). The values meta tag is ``"dense"`` for
 protocol continuity with the receiver's delta_loader.
 
@@ -65,8 +64,8 @@ from dataclasses import dataclass
 import torch
 import zmq
 
-from verl.utils.device import get_device_name, get_torch_device
-from verl.utils.net_utils import get_free_port
+from verl.utils.distributed.device import get_device_name, get_torch_device
+from verl.utils.distributed.net_utils import get_free_port
 
 from .base import CheckpointEngineRegistry
 from .delta_sync.encode import DeltaFlush, DeltaParam
@@ -96,6 +95,10 @@ def _prodshape(shape) -> int:
     for x in shape:
         n *= int(x)
     return n
+
+
+def _position_dtype(numel: int) -> torch.dtype:
+    return torch.int64 if numel >= 1 << 31 else torch.int32
 
 
 @dataclass(slots=True)
@@ -160,14 +163,14 @@ class _FlushBucket:
 def _bucket_sliced(bkt: _FlushBucket, name: str, dtype_str: str, shape, aidx: torch.Tensor, aval: torch.Tensor) -> None:
     """Slice one param's (idx, val) delta into <= MAX_ENTRY_ELEMS pieces and bucket
     them (bounds the receiver-side decode transient; the masked apply is sequential,
-    so splitting is transparent). Bucket bytes = actual wire bytes (int32 positions
-    + values)."""
+    so splitting is transparent). Account for the actual index width on the wire."""
     max_elems = DeltaShardedCheckpointEngine.MAX_ENTRY_ELEMS
+    width = _position_dtype(_prodshape(shape)).itemsize
     for s in range(0, aidx.numel(), max_elems):
         e = min(s + max_elems, aidx.numel())
         bkt.add(
             _FlushPiece(name, dtype_str, list(shape), aidx[s:e], aval[s:e]),
-            (e - s) * (4 + aval.element_size()),
+            (e - s) * (width + aval.element_size()),
         )
 
 
@@ -269,6 +272,8 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
 
     wire_format = "delta_flush"
 
+    send_weights_takes_engine = True
+
     def prepare(self) -> WorkerMetadata:
         # Delta broadcasts small per-flush buffers directly, so skip the parent's
         # 2 * bucket_size fixed buffers. Still hand back the master zmq endpoint
@@ -363,7 +368,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
             # No cupy on this platform (Ascend): the HCCL subclass stages plain
             # torch tensors, so there is no staging pool to release.
             return
-        from verl.utils.device import get_torch_device
+        from verl.utils.distributed.device import get_torch_device
 
         pool = cp.get_default_memory_pool()
         held = pool.total_bytes()
@@ -389,7 +394,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         """Yield delta flushes for the rollout adapter to consume.
 
         Each ``(named_tensors, is_last)`` item contains a JSON manifest, optional
-        int32 position bytes, and patch values. The generator keeps at most one
+        position bytes, and patch values. The generator keeps at most one
         received GPU flush live at a time.
         """
         assert self.rank > 0, "Rank 0 should not receive weights."
@@ -452,7 +457,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         ``per_param``: :class:`_FlushPiece` entries whose ``idx`` are within-parameter
         flat positions (== what the receiver decodes).
 
-        Positions stay on the GPU end to end (int32 pieces -> one cat -> uint8 view);
+        Positions stay on the GPU end to end (per-piece uint8 views -> one cat);
         the wire broadcasts from the GPU anyway, and a host round-trip here
         (``.cpu().numpy().tobytes()`` + join) dominated the whole send at scale
         (~2.4s/sync at 7B steady state, ~83s on the full seed).
@@ -463,13 +468,10 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         pos_off = val_off = 0
         for piece in per_param:
             nnz = int(piece.idx.numel())
-            # positions ride the wire as int32 (pos_width=4); a parameter bigger than
-            # 2^31 elements would silently wrap, so fail loud instead. DeltaParam
-            # carries pos_width for a future 8-byte escalation if a model needs it.
-            assert _prodshape(piece.shape) < (1 << 31), (
-                f"{piece.name}: {_prodshape(piece.shape)} elements exceeds the int32 position encoding"
-            )
-            idx_pieces.append(piece.idx.to(torch.int32))
+            dtype = _position_dtype(_prodshape(piece.shape))
+            width = dtype.itemsize
+            # Concatenate bytes, not integers: one flush can contain both widths.
+            idx_pieces.append(piece.idx.to(dtype).contiguous().view(torch.uint8))
             val_pieces.append(piece.val)
             params.append(
                 DeltaParam(
@@ -477,22 +479,20 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
                     dtype=piece.dtype_str,
                     shape=list(piece.shape),
                     pos_start=pos_off,
-                    pos_end=pos_off + nnz * 4,
-                    pos_width=4,
+                    pos_end=pos_off + nnz * width,
+                    pos_width=width,
                     val_start=val_off,
                     val_end=val_off + nnz,
                 )
             )
-            pos_off += nnz * 4
+            pos_off += nnz * width
             val_off += nnz
 
         values_gpu = (
             torch.cat(val_pieces) if val_pieces else torch.empty(0, dtype=self.rollout_dtype, device=get_device_name())
         )
         positions_u8 = (
-            torch.cat(idx_pieces).contiguous().view(torch.uint8)
-            if idx_pieces
-            else torch.empty(0, dtype=torch.uint8, device=values_gpu.device)
+            torch.cat(idx_pieces) if idx_pieces else torch.empty(0, dtype=torch.uint8, device=values_gpu.device)
         )
         cks = _checksum(positions_u8, values_gpu)
         return DeltaFlush(
@@ -654,7 +654,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
             if aidx is None or aidx.numel() == 0:
                 return
             changed_elems += int(aidx.numel())
-            wire_bytes += int(aidx.numel()) * (4 + aval.element_size())
+            wire_bytes += int(aidx.numel()) * (_position_dtype(full_numel).itemsize + aval.element_size())
             _bucket_sliced(bkt, name, dtype_str, full_shape, aidx, aval)
 
         gq = _GatherQueue(batch_k, self.bucket_size, is_r0, _bucket_slot_delta)
@@ -736,7 +736,7 @@ class HCCLDeltaShardedCheckpointEngine(DeltaShardedCheckpointEngine):
     def init_process_group(self, rank: int, world_size: int, master_metadata: MasterMetadata, num_senders: int):
         """Stand up the HCCL group (a vLLM StatelessProcessGroup, the same scheme
         HCCLCheckpointEngine uses) instead of the parent's ray NCCL group."""
-        from verl.utils.distributed import stateless_init_process_group
+        from verl.utils.distributed.distributed import stateless_init_process_group
 
         self.num_senders = num_senders
         # Actor workers left out of the group are given rank -1.

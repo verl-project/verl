@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from verl.utils.device import is_torch_npu_available
+from verl.utils.distributed.device import is_torch_npu_available
 
 from .base import (
     CheckpointEngine,
@@ -20,6 +20,7 @@ from .base import (
     CheckpointEngineRegistry,
     CheckpointEngineWorker,
     ColocatedCheckpointEngine,
+    RolloutPoolHandle,
     TensorMeta,
 )
 
@@ -30,6 +31,7 @@ __all__ = [
     "ColocatedCheckpointEngine",
     "CheckpointEngineManager",
     "CheckpointEngineWorker",
+    "RolloutPoolHandle",
 ]
 
 # Every engine below is optional: it carries its own transport dependency, and
@@ -96,3 +98,19 @@ try:
 except ImportError as e:
     CheckpointEngineRegistry.record_import_error("delta_checkpoint_engine_npu", e)
     HCCLDeltaShardedCheckpointEngine = None
+
+try:
+    from .vllm_weight_transfer import VLLMWeightTransferCheckpointEngine
+
+    __all__ += ["VLLMWeightTransferCheckpointEngine"]
+except ImportError as e:
+    CheckpointEngineRegistry.record_import_error("vllm_weight_transfer", e)
+    VLLMWeightTransferCheckpointEngine = None
+
+try:
+    from .sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
+
+    __all__ += ["ShardedP2PCheckpointEngine"]
+except ImportError as e:
+    CheckpointEngineRegistry.record_import_error("sharded_p2p_checkpoint_engine", e)
+    ShardedP2PCheckpointEngine = None
