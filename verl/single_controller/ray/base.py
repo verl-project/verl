@@ -392,6 +392,8 @@ class RayClassWithInitArgs(ClassWithInitArgs):
         num_gpus=1,
         sharing_with=None,
         device_name="cuda",
+        *,
+        require_new: bool = False,
     ) -> Any:
         """Create and return a Ray actor with the configured options.
 
@@ -402,6 +404,7 @@ class RayClassWithInitArgs(ClassWithInitArgs):
             num_gpus: Number of GPUs to allocate
             sharing_with: Actor to share resources with
             device_name: Device for training
+            require_new: Fail on a name collision instead of returning an existing actor.
 
         Returns:
             A Ray actor handle with the configured options
@@ -409,7 +412,11 @@ class RayClassWithInitArgs(ClassWithInitArgs):
         if sharing_with is not None:
             target_node_id = ray.get(sharing_with.get_node_id.remote())
             visible_devices = ray.get(sharing_with.get_cuda_visible_devices.remote())
-            options = {"scheduling_strategy": NodeAffinitySchedulingStrategy(node_id=target_node_id, soft=False)}
+            options: dict[str, Any] = {
+                "scheduling_strategy": NodeAffinitySchedulingStrategy(node_id=target_node_id, soft=False)
+            }
+            if require_new:
+                options["get_if_exists"] = False
             return self.cls.options(**options).remote(*self.args, cuda_visible_devices=visible_devices, **self.kwargs)
 
         options = {
@@ -427,9 +434,8 @@ class RayClassWithInitArgs(ClassWithInitArgs):
             for k, v in self._additional_resource.items():
                 options[k] = v
 
-        # print("cls:", self.cls)
-        # print("args: ", self.args)
-        # print("kwargs: ", self.kwargs)
+        if require_new:
+            options["get_if_exists"] = False
         return self.cls.options(**options).remote(*self.args, **self.kwargs)
 
 
@@ -459,9 +465,11 @@ class RayWorkerGroup(WorkerGroup):
             resource_pool: Resource pool for worker allocation
             ray_cls_with_init: Class with initialization arguments for workers
             bin_pack: Whether to use strict bin packing for resource allocation
-            name_prefix: Prefix for worker names
+            name_prefix: Prefix for new workers. A name collision fails creation even if
+                the actor was configured with ``get_if_exists=True``.
             detached: Whether workers should be detached
             worker_names: Names of existing workers to attach to
+            worker_handles: Existing workers to attach to without taking ownership
             ray_wait_register_center_timeout: Timeout for endpoint discovery and constructor checks
             master_addr: Master address of the workers' communication group. Given
                 together with ``master_port``, it skips rank-zero store allocation
@@ -715,8 +723,10 @@ class RayWorkerGroup(WorkerGroup):
         if detached:
             ray_cls_with_init.update_options({"lifetime": "detached"})
 
-        # create a worker
+        # Startup cleanup may kill every worker we create. Reuse is only safe via
+        # the separate worker_names / worker_handles attachment path.
         worker_kwargs = {
+            "require_new": True,
             "placement_group": pg,
             "placement_group_bundle_idx": local_rank,
             "use_gpu": self.use_gpu,

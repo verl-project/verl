@@ -217,6 +217,37 @@ def test_master_endpoint(endpoint_keys):
         ray.shutdown()
 
 
+@pytest.mark.parametrize("occupied_rank", [0, 1], ids=["master", "peer"])
+def test_worker_name_collision_preserves_existing_actor(occupied_rank):
+    """A failed group may stop its own workers, never the owner of a conflicting name."""
+    ray.init(num_cpus=4)
+    try:
+        pool = RayResourcePool([2], use_gpu=False, max_colocate_count=1)
+        original = RayWorkerGroup(
+            resource_pool=split_resource_pool(pool, 1)[occupied_rank],
+            ray_cls_with_init=RayClassWithInitArgs(TestActor),
+            name_prefix="collision",
+        )
+        actor = original.workers[0]
+        endpoint = ray.get(actor.get_master_addr_port.remote(), timeout=10)
+
+        # The new group encounters the original actor either immediately or after starting rank zero.
+        factory = RayClassWithInitArgs(TestActor)
+        factory.update_options({"get_if_exists": True})
+        with patch.object(ray, "kill", wraps=ray.kill) as kill:
+            with pytest.raises(ValueError, match="already taken"):
+                RayWorkerGroup(
+                    resource_pool=pool,
+                    ray_cls_with_init=factory,
+                    name_prefix=original.name_prefix,
+                    ray_wait_register_center_timeout=30,
+                )
+            assert kill.call_count == occupied_rank
+        assert ray.get(actor.get_master_addr_port.remote(), timeout=10) == endpoint
+    finally:
+        ray.shutdown()
+
+
 @pytest.mark.parametrize("port_count", [2, 1], ids=["skip-occupied", "exhausted"])
 def test_master_port_range(port_count):
     """Skip occupied ports in order and report exhaustion without waiting forever."""
