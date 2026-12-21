@@ -279,7 +279,7 @@ It requires FSDP-Turbo replay support in verl, a Qwen4 MoE router that calls
 expert IDs. The reference model retains its native routing.
 
 All workers must see the same immutable, indexed safetensors checkpoint under
-``MODEL_PATH``. Each host maps one copy of each table per model across its local
+``HF_MODEL_PATH``. Each host maps one copy of each table per model across its local
 ranks. Reserve about 38.15 GiB of free space for the 35B table in ``/dev/shm``
 or set ``VERL_NGRAM_DIR`` to a writable, node-local directory shared by the
 workers. Hostnames must distinguish nodes. Mappings remain valid after the
@@ -291,12 +291,10 @@ omit the tables and require the same original model on resume. Standalone
 ``hf_model`` exports include the BF16 shards. Use a fresh ``CHECKPOINT_DIR``
 when switching from a trainable embedding run.
 
-Activate the Python environment on each node and source CANN before launching.
-For Conda, install the dependencies into the active environment and start Ray
-from it. The launcher uses ``python3`` on ``PATH`` and forwards runtime settings
-to Ray workers. On A5 it locates the custom operators in ``fla_npu`` and
-``vllm_ascend``. Install MindSpeed-OPS or set ``MINDSPEED_OPS_PATH`` to its
-source directory. Use the same paths on every node.
+Before launching, activate the Python environment and source CANN on each node.
+For AscendC, make ``fla_npu`` and MindSpeed-OPS importable and configure the
+custom operator and library paths for FLA and vLLM-Ascend. If Ray is already
+running, ensure that its workers have the same environment.
 
 .. warning::
 
@@ -304,18 +302,28 @@ source directory. Use the same paths on every node.
    Review the checkpoint's Python code before running it. Set
    ``TRUST_REMOTE_CODE=False`` to use the installed model implementation.
 
-Set ``MODEL_PATH``, ``TRAIN_FILE`` and ``TEST_FILE`` for your environment. On A5
-the default Geo3K directory is ``/inputs/geo3k`` if present, otherwise
-``~/data/geo3k``. Inspect overrides with ``--dry-run`` before launching.
-Select ``a5`` (8 devices) or ``a3`` (16 devices).
-The A5 system test saves at step 2 and resumes in a fresh process for step 3.
+Run the example from the verl repository root. By default, ``RAY_DATA_HOME``
+is ``$HOME/verl``. The example looks for weights under
+``$RAY_DATA_HOME/models/Qwen4-35B-A3B`` and Geo3K files under
+``$RAY_DATA_HOME/datasets/geo3k``. Override these paths with ``HF_MODEL_PATH``,
+``train_path`` and ``test_path``.
+
+The default is eight devices per node and rollout TP 4. Set ``NDEVICES_PER_NODE``
+and ``GEN_TP`` for your topology. ``FSDP`` and ``EP`` default to the device count
+per node. Both ``GDN_IMPLEMENTATION`` and ``CAUSAL_CONV1D_IMPLEMENTATION``
+default to ``ascendc``.
+
+.. code-block:: bash
+
+   bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh
+
+The system test saves at step 2 and resumes in a fresh process for step 3.
 At each step it checks that the mean absolute difference between rollout and
 old-policy log probabilities is below 0.01 and that the actor's update forward
 matches its old-policy forward on all valid response tokens.
 
 .. code-block:: bash
 
-   bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh a5 --dry-run
    bash tests/special_npu/run_qwen4_35b_fsdp_turbo.sh
 
 Source of truth

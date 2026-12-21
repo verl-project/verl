@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B GRPO with R3 on one 8-NPU A5 node. Use the example's model and Geo3K paths.
+# Qwen4-35B-A3B GRPO with R3 on one 8-NPU node. Use the example's model and Geo3K paths.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -13,7 +13,7 @@ echo "ST artifacts: $CHECKPOINT_DIR"
 run_phase() {
     local steps=$1
     export LOG_DIR="$CHECKPOINT_DIR/logs-$steps"
-    VERL_LOGGING_LEVEL=INFO TOTAL_TRAINING_STEPS=$steps SAVE_FREQ=$2 bash "$launcher" a5 \
+    VERL_LOGGING_LEVEL=INFO TOTAL_TRAINING_STEPS=$steps SAVE_FREQ=$2 bash "$launcher" \
         trainer.val_before_train=False trainer.test_freq=-1
     python3 - "$steps" "$LOG_DIR"/*.log <<'PY'
 import math
