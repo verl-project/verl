@@ -198,3 +198,52 @@ def test_lora_hf_checkpoint_export_delegates_once_to_export_hf_weights(monkeypat
     assert peft_config is None
     assert [name for name, _ in ckpt_weights] == ["hf.merged.w"]
     assert len(calls) == 1
+
+
+def test_frozen_host_vp_shard_is_excluded_from_sync_and_restored_for_hf(tmp_path, monkeypatch):
+    """A local VP interval may cross file boundaries. Hash buffers belong to the ordinary state."""
+    import json
+    from contextlib import nullcontext
+
+    from safetensors.torch import save_file
+
+    from verl.workers.engine.fsdp.utils import host_vp
+
+    prefix = "model.layers.1.ple.ple_embedding"
+    table = f"{prefix}.ngram_embedding"
+    full = torch.arange(24, dtype=torch.bfloat16).reshape(12, 2)
+    files = {}
+    for i, rows in enumerate(full.chunk(3)):
+        key = f"{table}.shard_{i}.weight"
+        files[key] = f"part-{i}.safetensors"
+        save_file({key: rows}, tmp_path / files[key])
+    buffer = f"{prefix}.ngram_heads_offsets"
+    files[buffer] = "buffers.safetensors"
+    save_file({buffer: torch.tensor([0, 6])}, tmp_path / files[buffer])
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": files}))
+
+    # Simulate the second VP rank, which owns rows [6, 12) of a 12-row table.
+    embedding = torch.nn.Embedding(12, 2, dtype=torch.bfloat16).requires_grad_(False)
+    embedding._vp_vocab_start_index = 6
+    embedding.vp_prefetch = lambda ids: None
+    local = embedding.weight.detach()[6:]
+    monkeypatch.setattr(embedding.weight, "to_local", lambda: local, raising=False)
+    monkeypatch.setattr(host_vp, "_check_ranks", lambda stage: nullcontext())
+    monkeypatch.setattr(host_vp.dist, "get_rank", lambda: 1)
+    host_vp.load_host_vp_tables({f"{table}.weight": embedding}, tmp_path, 3)
+    torch.testing.assert_close(local, full[6:])
+    assert not embedding.state_dict() and not list(embedding.parameters())
+
+    engine = _make_engine()
+    engine.engine_config = SimpleNamespace(freeze_ple_embeddings=True)
+    engine.model_config = SimpleNamespace(local_path=tmp_path)
+    monkeypatch.setattr(
+        transformer_impl.FSDPEngineWithLMHead,
+        "_get_per_tensor_param",
+        lambda *args, **kwargs: (iter([(buffer, torch.tensor([0, 6]))]), None),
+    )
+    assert [key for key, _ in engine.get_per_tensor_param()[0]] == [buffer]
+    exported = list(engine._get_hf_export_per_tensor_param()[0])
+    assert len(exported) == len(files)
+    weights = dict(exported)
+    torch.testing.assert_close(torch.cat([weights[f"{table}.shard_{i}.weight"] for i in range(3)]), full)

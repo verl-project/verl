@@ -84,7 +84,7 @@ strategy: fsdp
 # Mixed precision training param dtype
 dtype: bfloat16 # ["bfloat16", "float16"]
 
-# Keep frozen PLE lookup tables in shared CPU memory (FSDP-Turbo only).
+# Shard frozen PLE lookup tables across CPUs with FSDP-Turbo Host VP.
 freeze_ple_embeddings: false
 
 turbo_config:

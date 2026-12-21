@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Qwen4-35B-A3B GRPO with FSDP-Turbo, frozen n-gram tables and R3.
+# Qwen4-35B-A3B GRPO with FSDP-Turbo, frozen Host VP tables and R3.
 # Run from the verl root after setting up Python, CANN and the custom operators.
 
 ########################### Environment ###########################
@@ -34,6 +34,7 @@ test_path=${test_path:-"${RAY_DATA_HOME}/datasets/geo3k/test.parquet"}
 # Training and rollout parallelism
 FSDP=${FSDP:-$NDEVICES_PER_NODE}
 EP=${EP:-$NDEVICES_PER_NODE}
+VP=${VP:-$NDEVICES_PER_NODE}
 GEN_TP=${GEN_TP:-4}
 GEN_PP=${GEN_PP:-1}
 ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.5}
@@ -54,18 +55,18 @@ SAVE_FREQ=${SAVE_FREQ:-10}
 VAL_BEFORE_TRAIN=${VAL_BEFORE_TRAIN:-True}
 TEST_FREQ=${TEST_FREQ:-10}
 PROJECT_NAME=${PROJECT_NAME:-GRPO-Qwen4}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-frozen-ngram-r3}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-frozen-host-vp-r3}
 LOG_DIR=${LOG_DIR:-logs}
 CHECKPOINT_DIR=${CHECKPOINT_DIR:-$PWD/checkpoints/$EXPERIMENT_NAME}
 
 # ---- end user-adjustable ----
 
-for key in NNODES NDEVICES_PER_NODE FSDP EP GEN_TP GEN_PP; do
+for key in NNODES NDEVICES_PER_NODE FSDP EP VP GEN_TP GEN_PP; do
     [[ ${!key} =~ ^[1-9][0-9]*$ ]] || { echo "$key must be a positive integer" >&2; exit 2; }
 done
 world_size=$((NNODES * NDEVICES_PER_NODE))
-if (( world_size % FSDP || world_size % EP || world_size % (GEN_TP * GEN_PP) )); then
-    echo "FSDP, EP and rollout TP x PP must each divide world size $world_size" >&2
+if (( world_size % FSDP || world_size % EP || VP < 2 || world_size % VP || world_size % (GEN_TP * GEN_PP) )); then
+    echo "FSDP, EP, Host VP (>1) and rollout TP x PP must each divide world size $world_size" >&2
     exit 2
 fi
 
@@ -131,7 +132,11 @@ for role in actor ref; do
         "$worker.fsdp_config.param_offload=True"
         "$worker.entropy_from_logits_with_chunking=True"
         "$worker.use_torch_compile=False"
-        "+$turbo.distributed.vocab_parallel_size=1"
+        "+$turbo.distributed.vocab_parallel_size=$VP"
+        "+$turbo.distributed.vocab_fully_shard_parallel_size=1"
+        "+$turbo.distributed.vp_plan.apply_modules=['${layers}.ple.ple_embedding.ngram_embedding']"
+        "+$turbo.distributed.vp_plan.host_by_cpu=True"
+        "+$turbo.distributed.vp_plan.prefetch=True"
     )
 done
 

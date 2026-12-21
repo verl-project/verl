@@ -271,7 +271,9 @@ The Qwen4-35B-A3B GRPO example uses the Qwen4 MoE implementation in FSDP-Turbo,
 Transformers 5.26.0 and a Qwen4-capable vLLM and vLLM-Ascend installation.
 It sets ``fsdp_config.freeze_ple_embeddings=true`` for the actor and reference
 model. Only the BF16 lookup tables are frozen. The projections, gates and
-convolutions stay trainable. Use this mode without LoRA or vocabulary parallelism.
+convolutions stay trainable. Use this mode without LoRA and with a version
+of FSDP-Turbo that supports frozen Host VP embeddings
+(`Ascend/FSDPTurbo #579 <https://gitcode.com/Ascend/FSDPTurbo/pull/579>`_).
 
 The example enables Rollout Routing Replay (R3) for the actor by default.
 It requires FSDP-Turbo replay support in verl, a Qwen4 MoE router that calls
@@ -279,17 +281,18 @@ It requires FSDP-Turbo replay support in verl, a Qwen4 MoE router that calls
 expert IDs. The reference model retains its native routing.
 
 All workers must see the same immutable, indexed safetensors checkpoint under
-``HF_MODEL_PATH``. Each host maps one copy of each table per model across its local
-ranks. Reserve about 38.15 GiB of free space for the 35B table in ``/dev/shm``
-or set ``VERL_NGRAM_DIR`` to a writable, node-local directory shared by the
-workers. Hostnames must distinguish nodes. Mappings remain valid after the
-temporary files are unlinked.
+``HF_MODEL_PATH``. Set ``VP`` to a divisor of the world size greater than one
+(default: the number of devices per node). The example uses ``host_by_cpu=true``,
+``prefetch=true`` and vocabulary FSDP size 1. Turbo owns the CPU shards and
+routes lookups by all-to-all. At VP 8 the 35B table takes about 4.77 GiB of
+pinned host memory per rank per model, excluding other buffers. Each replica
+group stores one copy. Allow space for the reference model when enabled.
 
 The rollout worker loads frozen rows from the original checkpoint on first
 weight sync and restores them after sleep if needed. Training checkpoints
 omit the tables and require the same original model on resume. Standalone
-``hf_model`` exports include the BF16 shards. Use a fresh ``CHECKPOINT_DIR``
-when switching from a trainable embedding run.
+``hf_model`` exports stream the original BF16 shards from ``HF_MODEL_PATH``.
+Use a fresh ``CHECKPOINT_DIR`` when switching from a trainable embedding run.
 
 Before launching, activate the Python environment and source CANN on each node.
 For AscendC, make ``fla_npu`` and MindSpeed-OPS importable and configure the

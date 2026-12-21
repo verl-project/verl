@@ -91,19 +91,15 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if not getattr(self.engine_config, "freeze_ple_embeddings", False):
             return super()._init_language_model(model_cls, torch_dtype)
 
-        from fsdp_turbo.utils.dtype import get_dtype
-
-        from verl.workers.engine.fsdp.models.qwen4 import init_frozen_ngram_model
+        from .utils.host_vp import init_host_vp_model
 
         config = self.model_config.hf_config
         if config.model_type != "qwen4_moe" or self._is_lora:
             raise ValueError("freeze_ple_embeddings requires a non-LoRA qwen4_moe model")
-        distributed = self.fsdp_turbo_config.distributed
-        if distributed.vocab_parallel_size != 1 or distributed.vp_plan is not None:
-            raise ValueError("Frozen CPU n-gram lookup is incompatible with vocabulary parallelism")
-        param_dtype = distributed.fsdp_plan.param_dtype
-        output_dtype = get_dtype(param_dtype) if param_dtype else torch_dtype
-        return init_frozen_ngram_model(model_cls, config, self.model_config.local_path, torch_dtype, output_dtype)
+        plan = self.fsdp_turbo_config.distributed.vp_plan
+        if plan is None or not plan.host_by_cpu or not plan.prefetch:
+            raise ValueError("freeze_ple_embeddings requires Host VP with prefetch and vocab_parallel_size > 1")
+        return init_host_vp_model(model_cls, config, self.model_config.local_path, torch_dtype, plan)
 
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name
@@ -150,7 +146,18 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             # FSDP wraps both the head and the root; preserve native output dtypes.
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
+        tables = {}
+        if getattr(self.engine_config, "freeze_ple_embeddings", False):
+            from verl.utils.tensor.engram import is_engram_table_param
+
+            for key, _ in module.named_parameters():
+                if is_engram_table_param(key):
+                    # Restore the checkpoint dtype after the parent's model-wide cast.
+                    tables[key] = module.get_submodule(key.removesuffix(".weight")).to(dtype=torch.bfloat16)
+
         full_state = module.state_dict()
+        for key in tables:
+            del full_state[key]
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -162,11 +169,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
-        if getattr(self.engine_config, "freeze_ple_embeddings", False):
-            from verl.workers.engine.fsdp.models.qwen4 import materialize_frozen_tables
+        if tables:
+            from .utils.host_vp import load_host_vp_tables
 
-            materialize_frozen_tables(module, self.model_config.local_path)
+            load_host_vp_tables(tables, self.model_config.local_path, config.text_config.split_ngram_parts)
+        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
         return module
 
     def prepare_model_inputs(self, micro_batch):
@@ -246,10 +253,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         elif getattr(getattr(self, "engine_config", None), "freeze_ple_embeddings", False):
             from itertools import chain
 
-            from verl.workers.engine.fsdp.models.qwen4 import iter_frozen_weights
+            from .utils.host_vp import iter_frozen_weights
 
             # Only standalone HF exports need the frozen rows omitted from rollout sync.
-            weights = chain(weights, iter_frozen_weights(self.module))
+            weights = chain(weights, iter_frozen_weights(self.model_config.local_path))
         return weights, peft_config
 
     def _is_cp_enabled(self):

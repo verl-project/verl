@@ -25,7 +25,7 @@ steps = []
 frozen = rollout_loaded = False
 with open(log_path, errors="replace") as log:
     for line in log:
-        if "[Q4_NGRAM]" in line and "frozen CPU tables=" in line:
+        if "[Host VP]" in line and "frozen CPU tables=" in line:
             frozen = True
         if "Engram/PLE tensor(s) from safetensors" in line:
             rollout_loaded = True
@@ -44,7 +44,7 @@ with open(log_path, errors="replace") as log:
         if float(metrics["actor/old_logprobs_mismatch_count"]) != 0:
             raise ValueError(f"Actor log-probabilities changed between forwards at step {steps[-1]}")
 if not frozen:
-    raise ValueError("Missing frozen CPU n-gram initialization")
+    raise ValueError("Missing frozen Host VP initialization")
 if not rollout_loaded:
     raise ValueError("Missing rollout n-gram restore from safetensors")
 expected = [1, 2] if target == "2" else [3]
