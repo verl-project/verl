@@ -1168,6 +1168,47 @@ def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: flo
 
 
 @pytest.mark.parametrize(
+    ("vocab", "topk", "train_hidden", "train_weight", "train_bias", "outputs"),
+    [
+        (513, 1, True, False, False, "logprobs"),
+        (513, 1, False, True, False, "both"),
+        (33025, 1, True, False, False, "logprobs"),
+        (33025, 9, True, False, True, "both"),
+        (33025, 9, False, True, False, "both"),
+        (33025, 9, False, False, True, "entropy"),
+    ],
+)
+def test_tilelang_frozen_inputs_backward(vocab, topk, train_hidden, train_weight, train_bias, outputs, ieee_matmul):
+    """Check the requested gradients and the absence of projections that autograd would silently discard."""
+    _require_backend("tilelang")
+    torch.manual_seed(83)
+    rows, width = 131, 128
+    hidden = torch.randn(rows, width, device=DEVICE_NAME, dtype=torch.bfloat16, requires_grad=train_hidden)
+    weight = torch.randn(vocab, width, device=DEVICE_NAME, dtype=hidden.dtype) / math.sqrt(width)
+    weight.requires_grad_(train_weight)
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=train_bias)
+    labels = torch.randint(vocab, (rows, topk), device=DEVICE_NAME)
+    labels[-1, :] = vocab - 1
+    labels[:, -1] = labels[:, 0]
+    softcap = 10.0 if topk > 1 else None
+    actual = linear_cross_entropy(hidden, weight, labels, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+    expected = _reference_linear_cross_entropy(hidden, weight, labels, 0.8, bias, softcap)
+    torch.testing.assert_close(actual, expected, atol=3e-3, rtol=3e-4)
+    selected = {"logprobs": slice(1), "entropy": slice(1, None), "both": slice(None)}[outputs]
+    upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[selected])
+    inputs = tuple(t for t in (hidden, weight, bias) if t.requires_grad)
+
+    with patch.object(torch, "mm", wraps=torch.mm) as mm, patch.object(torch, "addmm", wraps=torch.addmm) as addmm:
+        grads = torch.autograd.grad(actual[selected], inputs, upstream)
+    # dWeight multiplies by hidden. dHidden multiplies by a vocabulary slice of weight.
+    projections = mm.call_args_list + addmm.call_args_list
+    assert any(call.args[-1].shape == hidden.shape for call in projections) == train_weight
+    assert any(call.args[-1].shape != hidden.shape for call in projections) == train_hidden
+    reference = torch.autograd.grad(expected[selected], inputs, upstream)
+    torch.testing.assert_close(grads, reference, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
     ("topk", "dtype", "softcap", "entropy_only"),
     [(9, torch.float16, None, False), (33, torch.bfloat16, 10.0, True), (129, torch.bfloat16, 10.0, False)],
 )

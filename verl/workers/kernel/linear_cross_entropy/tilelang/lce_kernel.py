@@ -393,8 +393,8 @@ class LinearCrossEntropy(torch.autograd.Function):
             grad_entropy: gradient matching hidden.shape[:-1], or None if entropy loss is not used.
 
         Returns:
-            grad_hidden: gradient matching the forward hidden shape.
-            grad_weight: gradient of the lm head weights tensor of shape (vocab_size/tp_size, h).
+            grad_hidden: gradient matching the forward hidden shape, or None for frozen inputs.
+            grad_weight: gradient of the lm head weights, or None when the weights are frozen.
             grad_bias: gradient of the optional lm head bias tensor of shape (vocab_size/tp_size,), or None.
         """
         if grad_logprobs is None and grad_entropy is None:
@@ -408,6 +408,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         has_softcap = softcap is not None
         softcap_val = softcap if has_softcap else 0.0
         inv_softcap_val = (1.0 / softcap) if has_softcap else 0.0
+        compute_hidden_grad, compute_weight_grad = ctx.needs_input_grad[:2]
         compute_bias_grad = has_bias and ctx.needs_input_grad[5]
         backend_kernels = _get_backend_kernels(hidden.device.type)
 
@@ -479,11 +480,12 @@ class LinearCrossEntropy(torch.autograd.Function):
                 device=hidden.device,
             )
         single_chunk = hidden.device.type == "cuda" and vocab_chunk >= local_vocab_size
-        if single_chunk:
-            grad_hidden_2d = torch.empty_like(hidden)
-        else:
-            grad_hidden_accum = torch.empty_like(hidden, dtype=torch.float32)
-        grad_weight = torch.empty_like(weight)
+        # The projections share dlogits, but each output can be frozen independently.
+        # Keep the original FP32 accumulation across vocabulary chunks for dHidden.
+        grad_hidden = None
+        if compute_hidden_grad:
+            grad_hidden = torch.empty_like(hidden, dtype=hidden.dtype if single_chunk else torch.float32)
+        grad_weight = torch.empty_like(weight) if compute_weight_grad else None
         grad_bias = (
             torch.empty((local_vocab_size,), dtype=ctx.bias_dtype, device=hidden.device) if compute_bias_grad else None
         )
@@ -575,32 +577,32 @@ class LinearCrossEntropy(torch.autograd.Function):
 
             weight_chunk = weight[vocab_offset : vocab_offset + valid_vocab]
 
-            if single_chunk:
-                torch.mm(dlogits_valid, weight_chunk, out=grad_hidden_2d)
-            else:
-                torch.addmm(
-                    grad_hidden_accum,
-                    dlogits_valid,
-                    weight_chunk,
-                    beta=int(vocab_offset != 0),
-                    out_dtype=torch.float32,
-                    out=grad_hidden_accum,
+            if grad_hidden is not None:
+                if single_chunk:
+                    torch.mm(dlogits_valid, weight_chunk, out=grad_hidden)
+                else:
+                    torch.addmm(
+                        grad_hidden,
+                        dlogits_valid,
+                        weight_chunk,
+                        beta=int(vocab_offset != 0),
+                        out_dtype=torch.float32,
+                        out=grad_hidden,
+                    )
+            if grad_weight is not None:
+                torch.mm(
+                    dlogits_valid.T,
+                    hidden,
+                    out=grad_weight[vocab_offset : vocab_offset + valid_vocab],
                 )
-            torch.mm(
-                dlogits_valid.T,
-                hidden,
-                out=grad_weight[vocab_offset : vocab_offset + valid_vocab],
-            )
             if grad_bias is not None:
                 grad_bias[vocab_offset : vocab_offset + valid_vocab] = dlogits_valid.sum(dim=0, dtype=torch.float32).to(
                     ctx.bias_dtype
                 )
 
         del dlogits, dlogits_valid
-        if single_chunk:
-            grad_hidden = grad_hidden_2d.reshape(ctx.original_hidden_shape)
-        else:
-            grad_hidden = grad_hidden_accum.to(hidden.dtype).reshape(ctx.original_hidden_shape)
+        if grad_hidden is not None:
+            grad_hidden = grad_hidden.to(hidden.dtype).reshape(ctx.original_hidden_shape)
         return grad_hidden, grad_weight, None, None, None, grad_bias, None
 
 
