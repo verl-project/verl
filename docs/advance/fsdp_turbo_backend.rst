@@ -291,8 +291,23 @@ omit the tables and require the same original model on resume. Standalone
 ``hf_model`` exports include the BF16 shards. Use a fresh ``CHECKPOINT_DIR``
 when switching from a trainable embedding run.
 
-Set ``TRAIN_FILE`` and ``TEST_FILE`` for your dataset. Inspect overrides with
-``--dry-run`` before launching. Select ``a5`` (8 devices) or ``a3`` (16 devices).
+Activate the Python environment on each node and source CANN before launching.
+For Conda, install the dependencies into the active environment and start Ray
+from it. The launcher uses ``python3`` on ``PATH`` and forwards runtime settings
+to Ray workers. On A5 it locates the custom operators in ``fla_npu`` and
+``vllm_ascend``. Install MindSpeed-OPS or set ``MINDSPEED_OPS_PATH`` to its
+source directory. Use the same paths on every node.
+
+.. warning::
+
+   The Qwen4 example defaults to ``TRUST_REMOTE_CODE=True`` for the model loader.
+   Review the checkpoint's Python code before running it. Set
+   ``TRUST_REMOTE_CODE=False`` to use the installed model implementation.
+
+Set ``MODEL_PATH``, ``TRAIN_FILE`` and ``TEST_FILE`` for your environment. On A5
+the default Geo3K directory is ``/inputs/geo3k`` if present, otherwise
+``~/data/geo3k``. Inspect overrides with ``--dry-run`` before launching.
+Select ``a5`` (8 devices) or ``a3`` (16 devices).
 The A5 system test saves at step 2 and resumes in a fresh process for step 3.
 At each step it checks that the mean absolute difference between rollout and
 old-policy log probabilities is below 0.01 and that the actor's update forward

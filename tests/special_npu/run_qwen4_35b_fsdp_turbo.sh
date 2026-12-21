@@ -13,9 +13,8 @@ echo "ST artifacts: $CHECKPOINT_DIR"
 run_phase() {
     local steps=$1
     export LOG_DIR="$CHECKPOINT_DIR/logs-$steps"
-    TOTAL_TRAINING_STEPS=$steps SAVE_FREQ=$2 bash "$launcher" a5 \
-        trainer.val_before_train=False trainer.test_freq=-1 \
-        '+ray_kwargs.ray_init.runtime_env.env_vars.VERL_LOGGING_LEVEL="INFO"'
+    VERL_LOGGING_LEVEL=INFO TOTAL_TRAINING_STEPS=$steps SAVE_FREQ=$2 bash "$launcher" a5 \
+        trainer.val_before_train=False trainer.test_freq=-1
     python3 - "$steps" "$LOG_DIR"/*.log <<'PY'
 import math
 import re

@@ -3,7 +3,8 @@
 # Frozen CPU n-gram lookup. Rollout baseline: vLLM ebf0f0c0, vLLM-Ascend 0ec97ef2, Transformers 5.26.0.
 # R3 is enabled by default. It requires the native Qwen4 replay router in FSDP-Turbo
 # (Ascend/FSDPTurbo#610) and a vLLM build that returns routed expert IDs.
-# AscendC GDN needs fla_npu and the MindSpeed-OPS ad91dee6 Python sources on PYTHONPATH.
+# A5 needs fla_npu and MindSpeed-OPS (ad91dee6). Set MINDSPEED_OPS_PATH for a source checkout.
+# Activate the training environment and source CANN before running this script.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$script_dir/../../.." && pwd)
@@ -12,8 +13,11 @@ case "${1:-}" in
     a5)
         devices=8; tp=4; validate=True; test_freq=10
         MODEL_PATH=${MODEL_PATH:-/mnt/weight/Qwen4-35B-A3B}
-        TRAIN_FILE=${TRAIN_FILE:-/inputs/geo3k/train.parquet}
-        TEST_FILE=${TEST_FILE:-/inputs/geo3k/test.parquet}
+        # Use the mounted dataset when available, otherwise the Geo3K preprocessing output.
+        geo3k=/inputs/geo3k
+        [[ -d $geo3k ]] || geo3k=${HOME:-$root}/data/geo3k
+        TRAIN_FILE=${TRAIN_FILE:-$geo3k/train.parquet}
+        TEST_FILE=${TEST_FILE:-$geo3k/test.parquet}
         ;;
     a3)
         devices=16; tp=8; validate=False; test_freq=-1
@@ -27,10 +31,11 @@ target=$1
 shift
 dry_run=0
 if [[ ${1:-} == --dry-run ]]; then dry_run=1; shift; fi
+
+# This example permits custom Python code from the checkpoint. Use reviewed checkpoints only.
+TRUST_REMOTE_CODE=${TRUST_REMOTE_CODE:-True}
 export MODEL_PATH TRAIN_FILE TEST_FILE
-# Disable Transformers Hub kernel downloads on the driver and Ray workers.
-export USE_HUB_KERNELS=0 PYTHONUNBUFFERED=1
-export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
+export RAY_TMPDIR=${RAY_TMPDIR:-/tmp}
 NDEVICES_PER_NODE=${NDEVICES_PER_NODE:-$devices}
 NNODES=${NNODES:-1}
 FSDP_SIZE=${FSDP_SIZE:-$NDEVICES_PER_NODE}
@@ -44,21 +49,19 @@ MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-1024}
 MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-2048}
 ROLLOUT_N=${ROLLOUT_N:-5}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-10}
+SAVE_FREQ=${SAVE_FREQ:-10}
 PROJECT_NAME=${PROJECT_NAME:-GRPO-Qwen4}
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-frozen-ngram-$target-r3}
 LOG_DIR=${LOG_DIR:-logs}
 CHECKPOINT_DIR=${CHECKPOINT_DIR:-$root/checkpoints/$EXPERIMENT_NAME}
 
-world_size=$((NNODES * NDEVICES_PER_NODE))
-for size in "$GEN_TP" "$GEN_PP" "$FSDP_SIZE" "$EP_SIZE"; do
-    if ! [[ "$size" =~ ^[1-9][0-9]*$ ]] || (( world_size % size != 0 )); then
-        echo "Parallel size $size must be positive and divide world size $world_size" >&2
-        exit 1
-    fi
+for key in NNODES NDEVICES_PER_NODE FSDP_SIZE EP_SIZE GEN_TP GEN_PP; do
+    [[ ${!key} =~ ^[1-9][0-9]*$ ]] || { echo "$key must be a positive integer" >&2; exit 2; }
 done
-if (( world_size % (GEN_TP * GEN_PP) != 0 )); then
-    echo "Use rollout TP x PP dividing the world size" >&2
-    exit 1
+world_size=$((NNODES * NDEVICES_PER_NODE))
+if (( world_size % FSDP_SIZE || world_size % EP_SIZE || world_size % (GEN_TP * GEN_PP) )); then
+    echo "FSDP, EP and rollout TP x PP must each divide world size $world_size" >&2
+    exit 2
 fi
 
 if (( !dry_run )); then
@@ -66,37 +69,81 @@ if (( !dry_run )); then
         if [[ ! -f "$path" ]]; then echo "File not found: $path" >&2; exit 1; fi
     done
     mkdir -p "$LOG_DIR"
-    python3 - "$MODEL_PATH/config.json" <<'CHECK'
-import json
-import sys
-from importlib.util import find_spec
-
-with open(sys.argv[1], encoding="utf-8") as f:
-    model = json.load(f)
-text = model["text_config"]
-if model["model_type"] != "qwen4_moe" or not text.get("ple_layer_ids"):
-    raise ValueError("Expected a Qwen4 MoE checkpoint with PLE")
-for package in ("verl", "fsdp_turbo", "vllm", "vllm_ascend"):
-    spec = find_spec(package)
-    if spec is None:
-        raise ImportError(f"Missing package: {package}")
-    print(package, spec.origin)
-
-from fsdp_turbo.models.qwen.qwen4_moe import Qwen4MoeForConditionalGeneration
-CHECK
-    hf_modules_cache=$(python3 -c 'from transformers.utils import HF_MODULES_CACHE; print(HF_MODULES_CACHE)')
-    export PYTHONPATH="$PYTHONPATH:$hf_modules_cache"
 fi
 
-export HCCL_CONNECT_TIMEOUT=1500
-export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
-export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
-export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
-export CPU_AFFINITY_CONF=1
-export VLLM_ASCEND_TASK_QUEUE_ENABLE=1
-export TASK_QUEUE_ENABLE=2
-export MULTI_STREAM_MEMORY_REUSE=1
-export HCCL_OP_EXPANSION_MODE=AIV
+# Set defaults once for the driver and for workers on an already running Ray cluster.
+RUNTIME_ENV=()
+worker_env() {
+    local key=$1
+    local value=${!key:-${2:-}}
+    [[ -n $value ]] || return 0
+    export "$key=$value"
+    RUNTIME_ENV+=("++ray_kwargs.ray_init.runtime_env.env_vars.$key=\"$value\"")
+}
+
+worker_env HCCL_CONNECT_TIMEOUT 1500
+worker_env HCCL_HOST_SOCKET_PORT_RANGE 60000-60050
+worker_env HCCL_NPU_SOCKET_PORT_RANGE 61000-61050
+worker_env RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES 1
+worker_env CPU_AFFINITY_CONF 1
+worker_env VLLM_ASCEND_TASK_QUEUE_ENABLE 1
+worker_env TASK_QUEUE_ENABLE 2
+worker_env MULTI_STREAM_MEMORY_REUSE 1
+worker_env HCCL_OP_EXPANSION_MODE AIV
+worker_env VLLM_BATCH_INVARIANT 0
+worker_env OMP_NUM_THREADS 1
+worker_env PYTHONUNBUFFERED 1
+worker_env HYDRA_FULL_ERROR 1
+worker_env PYTHONDONTWRITEBYTECODE 1
+worker_env PYTHONNOUSERSITE 1
+worker_env USE_HUB_KERNELS 0
+worker_env HF_HUB_OFFLINE 1
+worker_env XDG_CACHE_HOME "${HOME:-$root}/.cache"
+worker_env HF_HOME "$XDG_CACHE_HOME/huggingface"
+worker_env HF_MODULES_CACHE "$HF_HOME/modules"
+worker_env TRITON_CACHE_DIR "$XDG_CACHE_HOME/triton"
+worker_env TORCH_EXTENSIONS_DIR
+worker_env VERL_NGRAM_DIR
+worker_env VERL_LOGGING_LEVEL INFO
+
+# Keep the active environment and any paths supplied by CANN.
+export PYTHONPATH="$root${MINDSPEED_OPS_PATH:+:$MINDSPEED_OPS_PATH}${PYTHONPATH:+:$PYTHONPATH}:$HF_MODULES_CACHE"
+worker_env PYTHONPATH
+
+prepend_dir() {
+    local key=$1 dir=$2
+    if [[ -d $dir && :${!key:-}: != *":$dir:"* ]]; then
+        export "$key=$dir${!key:+:${!key}}"
+    fi
+}
+driver_lib=${ASCEND_DRIVER_HOME:-/usr/local/Ascend/driver}/lib64
+prepend_dir LD_LIBRARY_PATH "$driver_lib/common"
+prepend_dir LD_LIBRARY_PATH "$driver_lib/driver"
+if [[ $target == a5 ]]; then
+    worker_env TORCH_NPU_DEVICE_CAPABILITY 8.0
+    worker_env SOC_VERSION ascend950dt_9582
+
+    # Resolve vendor operators from this Python environment without importing torch_npu.
+    opp_dirs=$(python3 - <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+
+for package, vendor in (
+    ("vllm_ascend", "_cann_ops_custom/vendors/custom_transformer"),
+    ("fla_npu", "opp/vendors/fla_npu_transformer"),
+):
+    for root in getattr(find_spec(package), "submodule_search_locations", None) or ():
+        print(Path(root) / vendor)
+PY
+    )
+    while IFS= read -r opp; do
+        [[ -n $opp ]] || continue
+        prepend_dir ASCEND_CUSTOM_OPP_PATH "$opp"
+        prepend_dir LD_LIBRARY_PATH "$opp/op_api/lib"
+    done <<< "$opp_dirs"
+fi
+worker_env ASCEND_CUSTOM_OPP_PATH
+worker_env LD_LIBRARY_PATH
 
 layers='model.language_model.layers.{*}'
 expert_list="['${layers}.mlp.experts']"
@@ -120,8 +167,7 @@ DATA=(
 
 MODEL=(
     "actor_rollout_ref.model.path=\"$MODEL_PATH\""
-    # Set TRUST_REMOTE_CODE=True only after reviewing the checkpoint's Python code.
-    "actor_rollout_ref.model.trust_remote_code=${TRUST_REMOTE_CODE:-False}"
+    "actor_rollout_ref.model.trust_remote_code=$TRUST_REMOTE_CODE"
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.enable_gradient_checkpointing=False
     +actor_rollout_ref.model.override_config.attn_implementation=sdpa
@@ -211,18 +257,11 @@ TRAINER=(
     "trainer.nnodes=$NNODES"
     trainer.balance_batch=False
     "trainer.val_before_train=$validate"
-    "trainer.save_freq=${SAVE_FREQ:-10}"
+    "trainer.save_freq=$SAVE_FREQ"
     "trainer.test_freq=$test_freq"
     "trainer.total_training_steps=$TOTAL_TRAINING_STEPS"
     "trainer.default_local_dir=\"$CHECKPOINT_DIR\""
 )
-
-RUNTIME_ENV=(
-    "+ray_kwargs.ray_init.runtime_env.env_vars.USE_HUB_KERNELS=\"$USE_HUB_KERNELS\""
-)
-if [[ -n ${VERL_NGRAM_DIR:-} ]]; then
-    RUNTIME_ENV+=("+ray_kwargs.ray_init.runtime_env.env_vars.VERL_NGRAM_DIR=\"$VERL_NGRAM_DIR\"")
-fi
 
 args=(
     "${ALGORITHM[@]}"
@@ -234,8 +273,12 @@ args=(
     "${ROLLOUT[@]}"
     "${TRAINER[@]}"
     "${RUNTIME_ENV[@]}"
-    "$@"
 )
+# Existing +env_vars overrides may now replace a launcher default.
+for arg in "$@"; do
+    if [[ $arg == +ray_kwargs.ray_init.runtime_env.env_vars.* ]]; then arg="+$arg"; fi
+    args+=("$arg")
+done
 if (( dry_run )); then
     printf '%s\n' "${args[@]}"
     exit 0
@@ -243,5 +286,6 @@ fi
 run_name="${EXPERIMENT_NAME}-$(date +%Y%m%d_%H%M%S)"
 log_file="$LOG_DIR/$run_name.log"
 echo "Qwen4 Turbo $target: FSDP=$FSDP_SIZE EP=$EP_SIZE frozen CPU n-grams, rollout TP=$GEN_TP"
+echo "Python: $(command -v python3)"
 echo "Log: $log_file"
 python3 -m verl.trainer.main_ppo "${args[@]}" 2>&1 | tee "$log_file"
