@@ -112,15 +112,39 @@ def need_critic(config: DictConfig) -> bool:
 
 
 def validate_minibatching_config(config: DictConfig, use_critic: bool) -> None:
-    """Validate the PPO optimizer mini-batch mode and its shuffle constraints."""
+    """Validate PPO mini-batch mode, static batch sizing, and shuffle constraints."""
     v1_config = config.trainer.get("v1") or {}
     mode = v1_config.get("mini_batch_mode", MINI_BATCH_MODE_FIXED_TRAJECTORY)
     if mode not in MINI_BATCH_MODES:
         raise ValueError(f"trainer.v1.mini_batch_mode must be one of {MINI_BATCH_MODES}, got {mode!r}")
+
+    actor = config.actor_rollout_ref.actor
+    if not actor.use_dynamic_bsz:
+        n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
+        minimal_bsz = n_gpus
+        if actor.strategy == "megatron":
+            mesh = actor.megatron
+            model_parallel_size = mesh.tensor_model_parallel_size * mesh.pipeline_model_parallel_size
+            model_group_size = model_parallel_size * mesh.context_parallel_size
+            assert n_gpus % model_group_size == 0, (
+                f"n_gpus ({n_gpus}) must be divisible by model_parallel_size ({model_parallel_size}) times "
+                f"context_parallel_size ({mesh.context_parallel_size})"
+            )
+            minimal_bsz = (n_gpus // model_group_size) * actor.ppo_micro_batch_size_per_gpu
+
+        assert minimal_bsz > 0, f"minimal possible batch size must be positive, got {minimal_bsz}"
+        # fixed_sample counts prompts; the driver pads each materialized trajectory window before dispatch.
+        if mode == MINI_BATCH_MODE_FIXED_TRAJECTORY:
+            real_train_batch_size = config.data.train_batch_size * config.actor_rollout_ref.rollout.n
+            assert real_train_batch_size % minimal_bsz == 0, (
+                f"real_train_batch_size ({real_train_batch_size}) must be divisible by minimal possible batch size "
+                f"({minimal_bsz})"
+            )
+
     if mode == MINI_BATCH_MODE_FIXED_TRAJECTORY:
         return
 
-    models = [("actor", config.actor_rollout_ref.actor)]
+    models = [("actor", actor)]
     if use_critic:
         models.append(("critic", config.critic))
     for name, model in models:
