@@ -247,55 +247,6 @@ def compile_batch_plan(
     return plans
 
 
-def build_batch_plan(
-    lengths: list[int],
-    dp_size: int,
-    mini_batch_size: int,
-    spec: BatchPlanSpec,
-    epochs: int = 1,
-    seed: int = 42,
-    dataloader_kwargs: dict | None = None,
-    padding_mask: list[bool] | None = None,
-    *,
-    hf_config=None,
-) -> list[dict]:
-    """Plan seeded epochs starting from contiguous legacy rank shards."""
-    from verl.utils.tensor.seqlen_balancing import calculate_workload
-
-    if dp_size <= 0 or not lengths or len(lengths) % dp_size:
-        raise ValueError("Global batch must contain equal non-empty DP shards")
-    local_batch = len(lengths) // dp_size
-    samples_by_rank = [list(range(rank * local_batch, (rank + 1) * local_batch)) for rank in range(dp_size)]
-    costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
-    layout = build_epoch_batch_layout(
-        costs, samples_by_rank, mini_batch_size, epochs, seed, dataloader_kwargs, spec.force_group_size
-    )
-    return compile_batch_plan(lengths, layout, spec, padding_mask=padding_mask, hf_config=hf_config)
-
-
-def build_window_batch_plan(
-    lengths: list[int],
-    windows: list[list[int]],
-    dp_size: int,
-    spec: BatchPlanSpec,
-    epochs: int = 1,
-    real_size: int | None = None,
-    *,
-    hf_config=None,
-) -> list[dict]:
-    """Keep explicit optimizer membership, including variable fixed-sample windows."""
-    from verl.utils.tensor.seqlen_balancing import calculate_workload, get_window_balanced_layout
-
-    if dp_size <= 0 or epochs <= 0 or not windows:
-        raise ValueError("DP size, epochs and optimizer windows must be positive")
-    real_size = len(lengths) if real_size is None else real_size
-    costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
-    layout = get_window_balanced_layout(costs, windows, dp_size, spec.force_group_size)
-    return compile_batch_plan(
-        lengths, layout, spec, epochs, [i >= real_size for i in range(len(lengths))], hf_config=hf_config
-    )
-
-
 def consume_micro_batch_plan(data: TensorDict, expected: BatchPlanSpec) -> list[list[int]] | None:
     """Validate a driver plan using CPU metadata only, without DP collectives or token copies."""
     from verl.utils.tensor import tensordict_utils as tu

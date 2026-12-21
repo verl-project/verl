@@ -28,7 +28,7 @@ from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
 from verl.utils.tensor import seqlen_balancing as sb
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.batch_plan import DISPATCH_PLAN_KEY, MICRO_PLAN_KEY, BatchPlanSpec
-from verl.utils.tensor.seqlen_balancing import build_mini_batch_windows, get_window_balanced_partitions
+from verl.utils.tensor.seqlen_balancing import build_mini_batch_windows, get_window_balanced_layout
 from verl.utils.tensor.tensordict_utils import PADDING_MASK_KEY
 from verl.workers.engine.utils import prepare_micro_batches
 
@@ -654,17 +654,16 @@ def test_window_helpers_preserve_boundaries_and_order_ends():
 
     padded_windows = [[0, 1, 2, 3], [4, 5]]
     workloads = [10, 40, 20, 30, 100, 50]
-    partitions = get_window_balanced_partitions(workloads, padded_windows, k_partitions=2)
+    layout = get_window_balanced_layout(workloads, padded_windows, k_partitions=2)
 
-    assert len(partitions) == 2
-    assert [len(p) for p in partitions] == [3, 3]
-    # The first window occupies two slots per rank, the second one slot.
-    assert set(partitions[0][:2]) | set(partitions[1][:2]) == {0, 1, 2, 3}
-    assert set(partitions[0][2:]) | set(partitions[1][2:]) == {4, 5}
+    assert len(layout) == 2
+    assert [[len(part) for part in step] for step in layout] == [[2, 2], [1, 1]]
+    assert set(layout[0][0]) | set(layout[0][1]) == {0, 1, 2, 3}
+    assert set(layout[1][0]) | set(layout[1][1]) == {4, 5}
     # Karmarkar-Karp pairs (10, 40) vs (20, 30) in the first window.
-    assert sum(workloads[i] for i in partitions[0][:2]) == 50
-    assert sum(workloads[i] for i in partitions[1][:2]) == 50
+    assert sum(workloads[i] for i in layout[0][0]) == 50
+    assert sum(workloads[i] for i in layout[0][1]) == 50
 
     # Within a single 4-item share on 1 rank, smaller workloads sit at both ends: [w0, w2, w3, w1].
-    single_rank = get_window_balanced_partitions([10, 40, 20, 30], [[0, 1, 2, 3]], k_partitions=1)
-    assert [workloads[i] for i in single_rank[0]] == [10, 30, 40, 20]
+    single_rank = get_window_balanced_layout([10, 40, 20, 30], [[0, 1, 2, 3]], k_partitions=1)
+    assert [workloads[i] for i in single_rank[0][0]] == [10, 30, 40, 20]

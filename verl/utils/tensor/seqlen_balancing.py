@@ -776,14 +776,3 @@ def get_window_balanced_layout(
             samples_by_rank.append(list(chain.from_iterable(groups[i] for i in share[::2] + share[1::2][::-1])))
         layout.append(samples_by_rank)
     return layout
-
-
-def get_window_balanced_partitions(
-    workload_list: Sequence[float] | torch.Tensor,
-    windows: Sequence[Sequence[int]],
-    k_partitions: int,
-    group_size: int = 1,
-) -> list[list[int]]:
-    """Flatten window layouts into equal rank shards for legacy dispatch."""
-    layout = get_window_balanced_layout(workload_list, windows, k_partitions, group_size)
-    return [list(chain.from_iterable(step[rank] for step in layout)) for rank in range(k_partitions)]

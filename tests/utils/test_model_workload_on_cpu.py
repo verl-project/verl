@@ -21,8 +21,8 @@ import pytest
 import torch
 
 from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
-from verl.utils.tensor.batch_plan import BatchPlanSpec, build_batch_plan, build_window_batch_plan, plan_micro_batches
-from verl.utils.tensor.seqlen_balancing import calculate_workload
+from verl.utils.tensor.batch_plan import BatchPlanSpec, build_epoch_batch_layout, compile_batch_plan, plan_micro_batches
+from verl.utils.tensor.seqlen_balancing import calculate_workload, get_window_balanced_layout
 
 
 @pytest.fixture
@@ -117,12 +117,15 @@ def test_incomplete_estimator_and_hybrid_fallback():
 def test_model_flops_changes_dp_assignment_within_the_same_window(qwen35_config, explicit_windows):
     lengths = [57000, 32000, 74000, 123000, 7000, 138000, 93000, 82000]
     spec = BatchPlanSpec(max_token_len=200000)
-    if explicit_windows:
-        plans = build_window_batch_plan(lengths, [list(range(8))], 2, spec, hf_config=qwen35_config)
-        legacy = build_window_batch_plan(lengths, [list(range(8))], 2, spec)
-    else:
-        plans = build_batch_plan(lengths, 2, 8, spec, hf_config=qwen35_config)
-        legacy = build_batch_plan(lengths, 2, 8, spec)
+    plans_by_model = []
+    for hf_config in (qwen35_config, None):
+        costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
+        if explicit_windows:
+            layout = get_window_balanced_layout(costs, [list(range(8))], 2)
+        else:
+            layout = build_epoch_batch_layout(costs, [list(range(4)), list(range(4, 8))], mini_batch_size=8)
+        plans_by_model.append(compile_batch_plan(lengths, layout, spec, hf_config=hf_config))
+    plans, legacy = plans_by_model
     assert {tuple(sorted(p["sample_indices"])) for p in plans} == {(0, 4, 5, 6), (1, 2, 3, 7)}
     assert {tuple(sorted(p["sample_indices"])) for p in legacy} == {(0, 1, 5, 7), (2, 3, 4, 6)}
     assert sorted(i for p in plans for i in p["sample_indices"]) == list(range(8))

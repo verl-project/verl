@@ -35,13 +35,12 @@ from verl.utils.tensor.batch_plan import (
     MICRO_PLAN_KEY,
     MINI_PLAN_KEY,
     BatchPlanSpec,
-    build_batch_plan,
     build_epoch_batch_layout,
     compile_batch_plan,
     iterate_batch_plan,
     plan_micro_batches,
 )
-from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
+from verl.utils.tensor.seqlen_balancing import calculate_workload, rearrange_micro_batches, restore_dynamic_batch
 from verl.workers.engine.utils import prepare_micro_batches
 
 
@@ -55,6 +54,17 @@ def _batch(lengths):
         batch_size=[len(lengths)],
     )
     return batch
+
+
+def _seeded_plan(lengths, dp_size, mini_batch_size, spec, epochs=1, seed=42, dataloader_kwargs=None):
+    """Compile test fixtures from contiguous rank shards through the production layout/compiler APIs."""
+    local_batch = len(lengths) // dp_size
+    samples_by_rank = [list(range(rank * local_batch, (rank + 1) * local_batch)) for rank in range(dp_size)]
+    costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64))
+    layout = build_epoch_batch_layout(
+        costs, samples_by_rank, mini_batch_size, epochs, seed, dataloader_kwargs, spec.force_group_size
+    )
+    return compile_batch_plan(lengths, layout, spec)
 
 
 @pytest.mark.parametrize("alignment", [1, 4])
@@ -98,7 +108,7 @@ def test_epochs_preserve_each_global_optimizer_batch(shuffle, dp_size):
     lengths = [2 + i % 7 for i in range(32)]
     epochs, mini_size, seed = 3, 16, 17
     spec = BatchPlanSpec(max_token_len=32)
-    plans = build_batch_plan(lengths, dp_size, mini_size, spec, epochs, seed, {"shuffle": shuffle})
+    plans = _seeded_plan(lengths, dp_size, mini_size, spec, epochs, seed, {"shuffle": shuffle})
     legacy = [
         list(
             tu.make_iterator(
@@ -120,7 +130,7 @@ def test_epochs_preserve_each_global_optimizer_batch(shuffle, dp_size):
         expected = [int(i) for rank in range(dp_size) for i in legacy[rank][step]["id"]]
         assert sorted(actual) == sorted(expected)
         assert len({len(plans[rank]["mini_batches"][step]["micro_plan"]["indices"]) for rank in range(dp_size)}) == 1
-    assert plans == build_batch_plan(lengths, dp_size, mini_size, spec, epochs, seed, {"shuffle": shuffle})
+    assert plans == _seeded_plan(lengths, dp_size, mini_size, spec, epochs, seed, {"shuffle": shuffle})
 
 
 def test_epoch_layout_preserves_seeded_membership_with_noncontiguous_global_rows():
@@ -165,7 +175,7 @@ def test_compiler_reuses_rank_unions_and_step_statistics_for_repeated_samples():
 @pytest.mark.parametrize("use_metadata", [False, True])
 def test_transport_selects_rank_union_and_does_not_mutate_input(use_metadata):
     lengths = [2 + i % 7 for i in range(32)]
-    plans = build_batch_plan(lengths, 2, 16, BatchPlanSpec(max_token_len=32), 3, 17, {"shuffle": True})
+    plans = _seeded_plan(lengths, 2, 16, BatchPlanSpec(max_token_len=32), 3, 17, {"shuffle": True})
     if use_metadata:
         data = BatchMeta(
             global_indexes=list(range(32)),
@@ -198,7 +208,7 @@ def test_transport_selects_rank_union_and_does_not_mutate_input(use_metadata):
 
 
 def test_kv_transport_converts_once_on_driver():
-    plans = build_batch_plan([3] * 8, 2, 8, BatchPlanSpec(max_token_len=8))
+    plans = _seeded_plan([3] * 8, 2, 8, BatchPlanSpec(max_token_len=8))
     kv_meta = KVBatchMeta(
         partition_id="test",
         keys=[str(i) for i in range(8)],
@@ -214,7 +224,7 @@ def test_kv_transport_converts_once_on_driver():
 
 def test_static_plan_keeps_original_order_and_none_restore_indices():
     spec = BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=2)
-    plans = build_batch_plan([3] * 16, 2, 8, spec)
+    plans = _seeded_plan([3] * 16, 2, 8, spec)
     data = _batch([3] * 16)
     tu.assign_non_tensor(data, use_dynamic_bsz=False, micro_batch_size_per_gpu=2)
     tu.assign_non_tensor_data(data, DISPATCH_PLAN_KEY, plans)
@@ -258,7 +268,7 @@ def _distributed_parity(rank, init_file):
     try:
         lengths = [2, 9, 3, 8, 5, 7, 6, 4] * 2
         spec = BatchPlanSpec(max_token_len=16, num_batches_divided_by=2)
-        plans = build_batch_plan(lengths, 2, 16, spec, 2, 29, {"shuffle": True})
+        plans = _seeded_plan(lengths, 2, 16, spec, 2, 29, {"shuffle": True})
         param = torch.tensor(0.25, requires_grad=True)
         baseline = param.detach().clone().requires_grad_()
         for step, mini in enumerate(plans[rank]["mini_batches"]):
@@ -302,7 +312,7 @@ def test_two_dp_gloo_legacy_and_masked_optimizer_parity(tmp_path):
 @pytest.mark.parametrize("metadata", [False, True])
 @pytest.mark.parametrize("src_only", [False, True])
 def test_real_nd_dispatch_shares_rank_plan_with_model_parallel_peers(monkeypatch, metadata, src_only):
-    plans = build_batch_plan([3] * 16, 2, 8, BatchPlanSpec(max_token_len=12), epochs=2)
+    plans = _seeded_plan([3] * 16, 2, 8, BatchPlanSpec(max_token_len=12), epochs=2)
     if metadata:
         data = BatchMeta(
             global_indexes=list(range(16)), partition_ids=["test"] * 16, extra_info={DISPATCH_PLAN_KEY: plans}
