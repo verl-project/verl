@@ -37,7 +37,7 @@ HAS_CUDA = "cuda" in DEVICE_NAME
 PROCESS_TIMEOUT = 60
 # Spawned Ascend workers can spend most of a minute importing vLLM and MindSpeed
 # and initializing CANN under coverage. Keep the in-process abort tests at 60s.
-TRANSFER_TIMEOUT = 120 if DEVICE_NAME == "npu" else PROCESS_TIMEOUT
+NPU_TRANSFER_TIMEOUT = 120
 
 
 def _unique_zmq_handle():
@@ -240,8 +240,23 @@ def _receiver_fn(zmq_handle, use_shm, result_queue):
 
 
 # ---------------------------------------------------------------------------
-# Test helper
+# Test helpers
 # ---------------------------------------------------------------------------
+def _wait_for_npu_transfer(sender_p, receiver_p):
+    """Share one deadline and report a failed worker even if its peer is blocked in ZMQ."""
+    pending = {p.sentinel: p for p in (sender_p, receiver_p)}
+    deadline = time.monotonic() + NPU_TRANSFER_TIMEOUT
+    while pending:
+        ready = wait(pending, timeout=max(0, deadline - time.monotonic()))
+        if not ready:
+            names = ", ".join(p.name for p in pending.values())
+            pytest.fail(f"Weight transfer timed out after {NPU_TRANSFER_TIMEOUT}s waiting for {names}")
+        for sentinel in ready:
+            process = pending.pop(sentinel)
+            process.join()
+            assert process.exitcode == 0, f"{process.name} process failed with exit code {process.exitcode}"
+
+
 def _transfer_and_validate(weight_specs, bucket_size_mb, use_shm):
     """Spawn sender + receiver processes, then validate received tensors."""
     zmq_handle = _unique_zmq_handle()
@@ -263,18 +278,13 @@ def _transfer_and_validate(weight_specs, bucket_size_mb, use_shm):
     try:
         sender_p.start()
         receiver_p.start()
-        # Both workers run concurrently. Report the first failure even if its peer is blocked in ZMQ.
-        pending = {p.sentinel: p for p in (sender_p, receiver_p)}
-        deadline = time.monotonic() + TRANSFER_TIMEOUT
-        while pending:
-            ready = wait(pending, timeout=max(0, deadline - time.monotonic()))
-            if not ready:
-                names = ", ".join(p.name for p in pending.values())
-                pytest.fail(f"Weight transfer timed out after {TRANSFER_TIMEOUT}s waiting for {names}")
-            for sentinel in ready:
-                process = pending.pop(sentinel)
-                process.join()
-                assert process.exitcode == 0, f"{process.name} process failed with exit code {process.exitcode}"
+        if DEVICE_NAME == "npu":
+            _wait_for_npu_transfer(sender_p, receiver_p)
+        else:
+            sender_p.join(timeout=PROCESS_TIMEOUT)
+            receiver_p.join(timeout=PROCESS_TIMEOUT)
+            assert sender_p.exitcode == 0, f"Sender process failed with exit code {sender_p.exitcode}"
+            assert receiver_p.exitcode == 0, f"Receiver process failed with exit code {receiver_p.exitcode}"
 
         summaries = result_queue.get(timeout=5)
     finally:
