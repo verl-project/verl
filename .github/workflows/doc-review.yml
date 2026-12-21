@@ -56,6 +56,11 @@ concurrency:
     }}
   cancel-in-progress: true
 
+# Keep `pull_request_target`: fork PRs do not receive repository secrets under
+# `pull_request`, and this workflow needs them to fetch the doc-quality rules and
+# call the LLM. Never check out or execute untrusted PR head code in this job;
+# the review action only fetches PR head blobs to compute the diff against the
+# trusted base.
 on:
   pull_request_target:
     types: [opened, reopened]
@@ -67,9 +72,8 @@ on:
     types: [created]
 
 permissions:
-  contents: write
+  contents: read
   pull-requests: write
-  actions: write
 
 jobs:
   doc-review:
@@ -96,7 +100,7 @@ jobs:
       - name: Get PR context
         id: pr-context
         if: github.event_name == 'issue_comment'
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const prNumber = context.issue.number;
@@ -108,25 +112,16 @@ jobs:
             core.setOutput('base_ref', pullRequest.base.ref);
             core.setOutput('head_sha', pullRequest.head.sha);
             core.setOutput('base_ok', pullRequest.base.ref === 'main' ? 'true' : 'false');
-
-      - name: Skip non-main PR
-        if: github.event_name == 'issue_comment' && steps.pr-context.outputs.base_ok != 'true'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            core.notice('Cancelled: doc review only runs on PRs targeting main.');
-            await github.rest.actions.cancelWorkflowRun({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              run_id: context.runId
-            });
-            await new Promise(resolve => setTimeout(resolve, 60000));
+            if (pullRequest.base.ref !== 'main') {
+              core.notice('Skipped: doc review only runs on PRs targeting main.');
+            }
 
       - name: Checkout repo
         if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.base_ok == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Clone doc-quality and generate rule JSON
         id: rule
@@ -188,7 +183,7 @@ jobs:
           echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
 
       - name: Run Doc Quality Review
-        uses: alibaba/open-code-review@main
+        uses: alibaba/open-code-review@0ec4f613d66e1d291b7d424f154235bebafc58bb # v1.14.16
         if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.base_ok == 'true'
         timeout-minutes: 60
         continue-on-error: true
@@ -198,12 +193,12 @@ jobs:
           llm_model: ${{ steps.llm.outputs.model }}
           llm_use_anthropic: 'false'
           language: Chinese
+          ocr_version: '1.14.16'
           rule: ${{ steps.rule.outputs.generated == 'true' && '/tmp/doc-quality-rule.json' || '' }}
           effort: medium
           stream_progress: true
           checkpoint_range: true
           incremental: true
-          resolve_outdated: 'true'
           base_ref: ${{ steps.pr-context.outputs.base_ref }}
           head_sha: ${{ steps.pr-context.outputs.head_sha }}
 
