@@ -762,3 +762,110 @@ def test_fsdp2_autocast_dtype_honors_mixed_precision(world_size, tmp_path, confi
         nprocs=world_size,
         join=True,
     )
+
+
+def _ref_from_actor_worker(rank: int, world_size: int, rendezvous_file: str, model_path: str, strategy: str):
+    get_torch_device().set_device(rank)
+    dist.init_process_group(
+        backend=get_nccl_backend(),
+        init_method=f"file://{rendezvous_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    from verl.workers.engine import BaseEngine, EngineRegistry
+
+    model_config = HFModelConfig(
+        path=model_path,
+        load_tokenizer=False,
+        override_config={"attn_implementation": "sdpa"},
+        use_fused_kernels=False,
+    )
+
+    def build_engine(forward_only: bool, ref_from_actor: bool = False) -> BaseEngine:
+        engine_config = FSDPEngineConfig(
+            forward_only=forward_only,
+            fsdp_size=world_size,
+            strategy=strategy,
+            ulysses_sequence_parallel_size=1,
+            use_fused_kernels=False,
+            ref_from_actor=ref_from_actor,
+        )
+        engine: BaseEngine = EngineRegistry.new(
+            model_type="language_model",
+            backend=engine_config.strategy,
+            model_config=model_config,
+            engine_config=engine_config,
+            optimizer_config=FSDPOptimizerConfig(),
+            checkpoint_config=CheckpointConfig(),
+        )
+        engine.initialize()
+        return engine
+
+    # Same order as ActorRolloutRefWorker: empty ref shell first, then the actor.
+    shell = build_engine(forward_only=True, ref_from_actor=True)
+    with pytest.raises(RuntimeError, match="before ref weights were copied"):
+        shell.forward_backward_batch(TensorDict({}, batch_size=[]), loss_function=None, forward_only=True)
+
+    actor = build_engine(forward_only=False)
+    stats = shell.copy_from_actor(actor)
+    assert stats["params"] > 0, stats
+    with pytest.raises(RuntimeError, match="not built as a ref_from_actor shell"):
+        shell.copy_from_actor(actor)
+
+    # A ref engine loaded from the HF checkpoint is the ground truth.
+    baseline = build_engine(forward_only=True)
+
+    shell_params = dict(shell.module.named_parameters())
+    base_params = dict(baseline.module.named_parameters())
+    assert shell_params.keys() == base_params.keys()
+    for name, base_param in base_params.items():
+        shell_local, base_local = _local_tensor(shell_params[name]), _local_tensor(base_param)
+        assert shell_local.device == base_local.device, f"{name}: {shell_local.device} != {base_local.device}"
+        assert torch.equal(shell_local.cpu(), base_local.cpu()), f"{name} differs from the checkpoint-loaded ref"
+
+    shell_bufs = dict(shell.module.named_buffers())
+    base_bufs = dict(baseline.module.named_buffers())
+    assert shell_bufs.keys() == base_bufs.keys()
+    for name, base_buf in base_bufs.items():
+        # FSDP2 does not manage buffers: they must be on the device like the checkpoint-loaded ref.
+        assert shell_bufs[name].device == base_buf.device, f"{name}: {shell_bufs[name].device} != {base_buf.device}"
+        assert torch.equal(shell_bufs[name].cpu(), base_buf.cpu()), f"buffer {name} differs"
+
+    generator = torch.Generator().manual_seed(rank)
+    input_ids = torch.randint(0, 128, (1, 32), generator=generator).to(get_device_name())
+    position_ids = torch.arange(32, device=get_device_name()).unsqueeze(0)
+    with torch.no_grad():
+        shell_logits = shell.module(input_ids=input_ids, position_ids=position_ids, use_cache=False).logits
+        base_logits = baseline.module(input_ids=input_ids, position_ids=position_ids, use_cache=False).logits
+    torch.testing.assert_close(shell_logits, base_logits, rtol=0, atol=0)
+
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(get_torch_device().device_count() < 2, reason="requires at least 2 accelerator devices")
+@pytest.mark.parametrize("tie_word_embeddings", [False, True])
+@pytest.mark.parametrize("strategy", ["fsdp", "fsdp2"])
+def test_fsdp_ref_from_actor_matches_checkpoint_load(strategy, tie_word_embeddings, tmp_path):
+    world_size = 2
+    rendezvous_file = str(tmp_path / f"rdzv_ref_from_actor_{strategy}_{tie_word_embeddings}")
+    os.makedirs(os.path.dirname(rendezvous_file), exist_ok=True)
+    model_path = create_actor_model(
+        tmp_path,
+        Qwen3Config(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            tie_word_embeddings=tie_word_embeddings,
+        ),
+    )
+    mp.spawn(
+        fn=_ref_from_actor_worker,
+        args=(world_size, rendezvous_file, model_path, strategy),
+        nprocs=world_size,
+        join=True,
+    )
