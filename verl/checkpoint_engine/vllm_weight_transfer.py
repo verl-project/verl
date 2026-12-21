@@ -44,8 +44,8 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
 }
 
 _NPU_BACKENDS = {"ipc": "npu_ipc", "nccl": "hccl"}
-DENSE_VLLM_BACKENDS = {*_NPU_BACKENDS, *_NPU_BACKENDS.values()}
-QUANTIZED_WEIGHTS_ERROR = "verl's three-stage vLLM weight transfer does not support quantized weights"
+_DENSE_VLLM_BACKENDS = {*_NPU_BACKENDS, *_NPU_BACKENDS.values()}
+_QUANTIZED_WEIGHTS_ERROR = "verl's three-stage vLLM weight transfer does not support quantized weights"
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 _SPARSE_INDEX_LIMIT = 1 << 31
@@ -135,6 +135,18 @@ def resolve_vllm_weight_transfer_backend(
             f"backend={expected!r}, got {configured!r}"
         )
     return expected or configured
+
+
+def validate_vllm_weight_transfer_quantization(backend: str, *, quantization_enabled: bool, hf_config: Any) -> None:
+    """Reject online and checkpoint quantization for dense three-stage transfers."""
+    if backend not in _DENSE_VLLM_BACKENDS:
+        return
+    if (
+        quantization_enabled
+        or getattr(hf_config, "quantization_config", None)
+        or getattr(getattr(hf_config, "text_config", None), "quantization_config", None)
+    ):
+        raise ValueError(f"{_QUANTIZED_WEIGHTS_ERROR}. Use an unquantized model and disable quantization.")
 
 
 class VerlRayVLLMWeightSyncClient:
@@ -274,7 +286,7 @@ class VerlEngineWeightSource(_WeightSourceBase):
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in _iter_engine_params(self._engine, layered_summon=self._layered_summon):
             if self._reject_quantized and tensor.is_quantized:
-                raise ValueError(f"{QUANTIZED_WEIGHTS_ERROR}, got {name!r} with dtype={tensor.dtype}.")
+                raise ValueError(f"{_QUANTIZED_WEIGHTS_ERROR}, got {name!r} with dtype={tensor.dtype}.")
             yield name, tensor
 
     def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -481,7 +493,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                     layered_summon=self.layered_summon,
                     use_local_shards=(self.vllm_backend == "nccl_m2n"),
                     trainer_world_size=world_size,
-                    reject_quantized=self.vllm_backend in DENSE_VLLM_BACKENDS,
+                    reject_quantized=self.vllm_backend in _DENSE_VLLM_BACKENDS,
                 )
             source = self._weight_source
         init_info = _build_trainer_init_info(

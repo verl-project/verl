@@ -969,6 +969,9 @@ def test_vllm_server_dense_backends(monkeypatch, device, key, expected):
     server.model_config.hf_config = SimpleNamespace(text_config=server.model_config.hf_config)
     with pytest.raises(ValueError, match=error):
         server._preprocess_engine_kwargs({})
+    server.config.checkpoint_engine.backend = "naive"
+    with pytest.raises(ValueError, match=error):
+        server._preprocess_engine_kwargs({"weight_transfer_config": {"backend": expected}})
 
 
 def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
@@ -981,10 +984,11 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
         cfg_dict = {"engine_kwargs": {"vllm": engine_kwargs_vllm or {}}}
         server.config = SimpleNamespace(
             checkpoint_engine=SimpleNamespace(backend=ce_backend),
+            quantization=SimpleNamespace(enabled=False),
             mtp=None,
             get=lambda k, default=None: cfg_dict.get(k, default),
         )
-        server.model_config = SimpleNamespace(lora_rank=0, lora={})
+        server.model_config = SimpleNamespace(lora_rank=0, lora={}, hf_config=SimpleNamespace())
         return server
 
     # Ensure monkeypatch always restores VLLM_RELOAD_MODE and VLLM_ALLOW_INSECURE_SERIALIZATION after this test.
@@ -995,6 +999,7 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
     ek = {"quantization": "nvfp4_per_token"}
     _make_server("naive")._preprocess_engine_kwargs(ek)
+    _make_server("naive")._preprocess_engine_kwargs({**ek, "weight_transfer_config": {"backend": "modelexpress"}})
     assert "VLLM_RELOAD_MODE" not in os.environ
 
     monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
