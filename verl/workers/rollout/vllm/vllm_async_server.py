@@ -1585,7 +1585,11 @@ class vLLMHttpServer:
             # See: https://github.com/vllm-project/vllm/pull/43001/
             engine_kwargs.setdefault("mm_processor_cache_gb", 0)
 
-        from verl.checkpoint_engine.vllm_weight_transfer import resolve_vllm_weight_transfer_backend
+        from verl.checkpoint_engine.vllm_weight_transfer import (
+            DENSE_VLLM_BACKENDS,
+            resolve_vllm_weight_transfer_backend,
+            validate_bf16_weights,
+        )
 
         checkpoint_config = getattr(self.config, "checkpoint_engine", None)
         wt_backend = resolve_vllm_weight_transfer_backend(
@@ -1593,6 +1597,15 @@ class vLLMHttpServer:
             engine_kwargs,
             allow_delta_sharded=getattr(self, "rollout_mode", None) == RolloutMode.HYBRID,
         )
+        if wt_backend in DENSE_VLLM_BACKENDS:
+            validate_bf16_weights(
+                engine_kwargs.get("dtype", self.config.dtype),
+                quantized=bool(
+                    self.config.quantization.enabled
+                    or engine_kwargs.get("quantization")
+                    or getattr(self.model_config.hf_config, "quantization_config", None)
+                ),
+            )
         if wt_backend is not None:
             existing_wtc = dict(engine_kwargs.get("weight_transfer_config") or {})
             existing_wtc["backend"] = wt_backend

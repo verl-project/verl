@@ -313,6 +313,32 @@ def test_non_dense_backends_skip_device_detection(monkeypatch):
     get_platform.assert_not_called()
 
 
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+@pytest.mark.parametrize("backend", ["vllm_ipc", "vllm_nccl"])
+def test_three_stage_transfer_requires_bf16(monkeypatch, device, backend):
+    _set_platform(monkeypatch, device)
+    for dtype in ("float16", torch.float32):
+        with pytest.raises(ValueError, match="three-stage.*only supports BF16 weights"):
+            CheckpointEngineRegistry.new(backend, bucket_size=1024, rollout_dtype=dtype)
+    engine = CheckpointEngineRegistry.new(backend, bucket_size=1024, rollout_dtype="bf16")
+    assert engine.rollout_dtype == torch.bfloat16
+
+
+def test_three_stage_transfer_checks_exported_weights(monkeypatch):
+    _install_fake_vllm_weight_transfer(monkeypatch)
+    weights = [("w0", torch.ones(1, dtype=torch.bfloat16)), ("w1", torch.ones(1, dtype=torch.float16))]
+    actor = SimpleNamespace(get_per_tensor_param=lambda **kwargs: (iter(weights), None))
+    source = VerlEngineWeightSource(actor, bf16_only=True)
+    with pytest.raises(ValueError, match="BF16 weights.*w1.*torch.float16"):
+        _ = source.metadata
+    weights[1] = ("w1", weights[1][1].bfloat16())
+    assert len(source.metadata) == 2
+    # Cached metadata must not hide a dtype change on the next update.
+    weights[1] = ("w1", torch.ones(1, dtype=torch.float32))
+    with pytest.raises(ValueError, match="BF16 weights.*w1.*torch.float32"):
+        list(source.iter_full())
+
+
 @pytest.mark.parametrize("device,backend", [("cuda", "ipc"), ("npu", "npu_ipc")])
 def test_vllm_ipc_checkpoint_engine(monkeypatch, device, backend):
     _set_platform(monkeypatch, device)
@@ -914,7 +940,10 @@ def test_vllm_server_dense_backends(monkeypatch, device, key, expected):
     # Installed packages alone should not determine the active device.
     monkeypatch.setattr(mod, "is_torch_npu_available", lambda check_device=False: device == "cuda")
     server = object.__new__(mod.vLLMHttpServer)
-    server.config = SimpleNamespace(checkpoint_engine=SimpleNamespace(backend=key))
+    server.config = SimpleNamespace(
+        checkpoint_engine=SimpleNamespace(backend=key), dtype="bfloat16", quantization=SimpleNamespace(enabled=False)
+    )
+    server.model_config = SimpleNamespace(hf_config=SimpleNamespace())
     for name in ("VLLM_RELOAD_MODE", "VLLM_ALLOW_INSECURE_SERIALIZATION"):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
@@ -924,6 +953,21 @@ def test_vllm_server_dense_backends(monkeypatch, device, key, expected):
     assert os.getenv("VLLM_ALLOW_INSECURE_SERIALIZATION") == ("1" if key == "vllm_ipc" else None)
     assert os.getenv("VLLM_RELOAD_MODE") == ("direct" if device == "cuda" else None)
     assert kwargs.get("additional_config", {}) == ({"rl_config": {"enabled": True}} if device == "npu" else {})
+
+    for override in ({"dtype": "float16"}, {"quantization": "fp8"}):
+        with pytest.raises(ValueError, match="only supports BF16 weights"):
+            server._preprocess_engine_kwargs(override)
+    server.config.dtype = "float32"
+    with pytest.raises(ValueError, match="only supports BF16 weights"):
+        server._preprocess_engine_kwargs({})
+    server.config.dtype = "bfloat16"
+    server.config.quantization.enabled = True
+    with pytest.raises(ValueError, match="only supports BF16 weights"):
+        server._preprocess_engine_kwargs({})
+    server.config.quantization.enabled = False
+    server.model_config.hf_config.quantization_config = {"quant_method": "fp8"}
+    with pytest.raises(ValueError, match="only supports BF16 weights"):
+        server._preprocess_engine_kwargs({})
 
 
 def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):

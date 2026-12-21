@@ -26,6 +26,7 @@ import torch
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.net_utils import get_free_port
+from verl.utils.tensor.torch_dtypes import PrecisionType
 
 try:
     from vllm.distributed.weight_transfer.base import WeightSource as _WeightSourceBase
@@ -43,6 +44,8 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
 }
 
 _NPU_BACKENDS = {"ipc": "npu_ipc", "nccl": "hccl"}
+DENSE_VLLM_BACKENDS = {*_NPU_BACKENDS, *_NPU_BACKENDS.values()}
+_BF16_ONLY = "verl's three-stage vLLM weight transfer only supports BF16 weights"
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 _SPARSE_INDEX_LIMIT = 1 << 31
@@ -92,6 +95,13 @@ def _split_large_expert_delta(
         end = start + count
         yield part.name, part.shape, (indices[start:end] - part.src_elem_offset).int(), values[start:end]
         start = end
+
+
+def validate_bf16_weights(dtype: torch.dtype | str, *, quantized: bool = False) -> None:
+    """Check the effective weight format before starting a dense vLLM transfer."""
+    if quantized or not PrecisionType.is_bf16(dtype):
+        actual = "quantized weights" if quantized else f"dtype={dtype}"
+        raise ValueError(f"{_BF16_ONLY}, got {actual}. Set rollout.dtype=bfloat16 and disable weight quantization.")
 
 
 def _worker_backend(backend: str, *, require_device: bool = False) -> str:
@@ -230,22 +240,26 @@ class VerlEngineWeightSource(_WeightSourceBase):
     """WeightSource adapter over a verl training engine's HF parameter export."""
 
     def __init__(
-        self, engine: Any, *, layered_summon: bool = False, use_local_shards: bool = False, trainer_world_size: int = 1
+        self,
+        engine: Any,
+        *,
+        layered_summon: bool = False,
+        use_local_shards: bool = False,
+        trainer_world_size: int = 1,
+        bf16_only: bool = False,
     ) -> None:
         self._engine = engine
         self._layered_summon = layered_summon
         self._use_local_shards = use_local_shards
         self._trainer_world_size = trainer_world_size
+        self._bf16_only = bf16_only
 
     @cached_property
     def metadata(self) -> list[Any]:
         from vllm.distributed.weight_transfer.base import ParamMeta
 
         if not self._use_local_shards:
-            return [
-                ParamMeta(name, t.dtype, tuple(t.shape))
-                for name, t in _iter_engine_params(self._engine, layered_summon=self._layered_summon)
-            ]
+            return [ParamMeta(name, t.dtype, tuple(t.shape)) for name, t in self.iter_full()]
         all_ranks = tuple(range(self._trainer_world_size))
         metas = []
         for entry in _iter_engine_params(self._engine, shards=True):
@@ -265,7 +279,10 @@ class VerlEngineWeightSource(_WeightSourceBase):
         return metas
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        return _iter_engine_params(self._engine, layered_summon=self._layered_summon)
+        for name, tensor in _iter_engine_params(self._engine, layered_summon=self._layered_summon):
+            if self._bf16_only and tensor.dtype != torch.bfloat16:
+                raise ValueError(f"{_BF16_ONLY}, got {name!r} with dtype={tensor.dtype}.")
+            yield name, tensor
 
     def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
         for entry in _iter_engine_params(self._engine, shards=True):
@@ -399,6 +416,9 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         **trainer_kwargs: Any,
     ) -> None:
         self.vllm_backend = _worker_backend(self.vllm_backend, require_device=True)
+        if self.vllm_backend in DENSE_VLLM_BACKENDS:
+            validate_bf16_weights(rollout_dtype)
+            rollout_dtype = torch.bfloat16
         if self.vllm_backend == "hccl" and trainer_kwargs.get("use_load_plan"):
             raise ValueError("The vLLM-Ascend hccl trainer does not support use_load_plan=True")
         self.bucket_size = int(bucket_size)
@@ -469,6 +489,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                     layered_summon=self.layered_summon,
                     use_local_shards=(self.vllm_backend == "nccl_m2n"),
                     trainer_world_size=world_size,
+                    bf16_only=self.vllm_backend in DENSE_VLLM_BACKENDS,
                 )
             source = self._weight_source
         init_info = _build_trainer_init_info(
