@@ -502,6 +502,62 @@ class TrainingWorker(Worker, DistProfilerExtension):
         return self.engine.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def probe_storage_visibility(self, root_path: str, driver_probe_relpath: str, expected_driver_token: str):
+        from verl.workers.engine.checkpoint_lifecycle import worker_probe_storage_visibility
+
+        return worker_probe_storage_visibility(
+            root_path=root_path,
+            driver_probe_relpath=driver_probe_relpath,
+            expected_driver_token=expected_driver_token,
+            worker_id=f"{self.role}_rank_{self.rank}",
+        )
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def save_checkpoint_coordinated(
+        self, local_path, staging_root, run_id, attempt_id, global_step, role="critic", storage_domain="local"
+    ):
+        return self.engine.save_checkpoint_coordinated(
+            local_path=local_path,
+            staging_root=staging_root,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            storage_domain=storage_domain,
+        )
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def save_checkpoint_async(
+        self,
+        local_path,
+        staging_root,
+        run_id,
+        attempt_id,
+        global_step,
+        role="critic",
+        storage_domain="local",
+        max_in_flight_epochs=1,
+    ):
+        return self.engine.save_checkpoint_async(
+            local_path=local_path,
+            staging_root=staging_root,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            storage_domain=storage_domain,
+            max_in_flight_epochs=max_in_flight_epochs,
+        )
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def poll_async_saves(self, attempt_ids: list[str]):
+        return self.engine.poll_async_saves(attempt_ids)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def wait_async_saves(self, attempt_ids: list[str], timeout_s: float = 120.0):
+        return self.engine.wait_async_saves(attempt_ids, timeout_s=timeout_s)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         return self.engine.load_checkpoint(local_path, hdfs_path, del_local_after_load)
 
@@ -838,6 +894,60 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         assert "actor" in self.role, "save_checkpoint only support actor role"
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def probe_storage_visibility(self, root_path: str, driver_probe_relpath: str, expected_driver_token: str):
+        assert "actor" in self.role, "probe_storage_visibility only support actor role"
+        return self.actor.probe_storage_visibility(root_path, driver_probe_relpath, expected_driver_token)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def save_checkpoint_coordinated(
+        self, local_path, staging_root, run_id, attempt_id, global_step, role="actor", storage_domain="local"
+    ):
+        assert "actor" in self.role, "save_checkpoint_coordinated only support actor role"
+        return self.actor.save_checkpoint_coordinated(
+            local_path=local_path,
+            staging_root=staging_root,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            storage_domain=storage_domain,
+        )
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def save_checkpoint_async(
+        self,
+        local_path,
+        staging_root,
+        run_id,
+        attempt_id,
+        global_step,
+        role="actor",
+        storage_domain="local",
+        max_in_flight_epochs=1,
+    ):
+        assert "actor" in self.role, "save_checkpoint_async only support actor role"
+        return self.actor.save_checkpoint_async(
+            local_path=local_path,
+            staging_root=staging_root,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            storage_domain=storage_domain,
+            max_in_flight_epochs=max_in_flight_epochs,
+        )
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def poll_async_saves(self, attempt_ids: list[str]):
+        assert "actor" in self.role, "poll_async_saves only support actor role"
+        return self.actor.poll_async_saves(attempt_ids)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def wait_async_saves(self, attempt_ids: list[str], timeout_s: float = 120.0):
+        assert "actor" in self.role, "wait_async_saves only support actor role"
+        return self.actor.wait_async_saves(attempt_ids, timeout_s=timeout_s)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     @DistProfiler.annotate(color="orange", role="update_weights")

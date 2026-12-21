@@ -508,9 +508,14 @@ class PPOTrainer(ABC):
         Args:
             streaming_dataloader: Actor owning async train data iteration and replay sampling.
         """
+        training_failed = False
         try:
             self._fit(streaming_dataloader)
+        except BaseException:
+            training_failed = True
+            raise
         finally:
+            self._drain_checkpoint_coordinator(on_exception=training_failed)
             self.close_dataloaders()
 
     def _fit(self, streaming_dataloader):
@@ -610,6 +615,8 @@ class PPOTrainer(ABC):
                     ):
                         with marked_timer("save_checkpoint", self.timing_raw, color="green"):
                             self._save_checkpoint()
+                    elif getattr(self, "_ckpt_coordinator", None) is not None:
+                        self._ckpt_coordinator.poll()
 
                     # Weight synchronization runs in this hook. Keep this step's profiler
                     # and rank/step selection active until the update has completed.
@@ -1084,8 +1091,28 @@ class PPOTrainer(ABC):
 
         self._resume_checkpoint_dir = global_step_folder
 
+    def _get_checkpoint_coordinator(self):
+        coord = getattr(self, "_ckpt_coordinator", None)
+        if coord is None:
+            from verl.workers.engine.checkpoint_lifecycle import TrainerCheckpointCoordinator
+
+            coord = TrainerCheckpointCoordinator(self)
+            self._ckpt_coordinator = coord
+        return coord
+
+    def _drain_checkpoint_coordinator(self, timeout_s: Optional[float] = None, on_exception: bool = False) -> None:
+        coord = getattr(self, "_ckpt_coordinator", None)
+        if coord is not None:
+            coord.drain(timeout_s=timeout_s, on_exception=on_exception)
+
     def _save_checkpoint(self):
         """Save actor, critic, and dataloader checkpoints to local (and optionally remote) storage."""
+        from verl.workers.engine.checkpoint_lifecycle import TrainerCheckpointCoordinator
+
+        if TrainerCheckpointCoordinator.is_enabled(self):
+            self._get_checkpoint_coordinator().save_checkpoint(critic_role=str(Role.Critic))
+            return
+
         from verl.utils.misc.fs import local_mkdir_safe
 
         local_global_step_folder = os.path.abspath(

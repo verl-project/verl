@@ -54,7 +54,11 @@ class CheckpointConfig(BaseConfig):
         save_contents (list[str]): What to include in saved checkpoints.
             Options: 'model', 'optimizer', 'extra', 'hf_model'.
         load_contents (list[str]): Contents to load from checkpoint. Defaults to same as save_contents.
-        async_save (bool): Whether to save checkpoints asynchronously. Only implemented for Megatron as of now.
+        async_save (bool): Whether to save checkpoints asynchronously.
+        coordinated_commit (bool): Enable driver-coordinated atomic epoch commit via COMMIT.json.
+        async_error_policy (str): Error policy for async saves: "fail_fast" or "log_and_keep_last".
+        max_in_flight_epochs (int): Maximum concurrent in-flight async checkpoint epochs.
+        drain_timeout_s (float): Timeout in seconds when draining in-flight saves on normal shutdown.
         strict (bool): Whether to perform strict validation during weight export
         save_lora_only (bool): When True and the model has LoRA adapters, only
             save LoRA adapter weights instead of the full model state dict.
@@ -67,6 +71,10 @@ class CheckpointConfig(BaseConfig):
     save_contents: list[str] = field(default_factory=lambda: ["model", "optimizer", "extra"])
     load_contents: list[str] = field(default_factory=lambda: ["model", "optimizer", "extra"])
     async_save: bool = False
+    coordinated_commit: bool = False
+    async_error_policy: str = "fail_fast"
+    max_in_flight_epochs: int = 1
+    drain_timeout_s: float = 120.0
     strict: bool = True
     save_lora_only: bool = False
 

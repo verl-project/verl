@@ -1,0 +1,316 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CPU tests for PPOTrainer v1 coordinated checkpointing, sole authority, GC, and drain semantics."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+import torch
+from omegaconf import OmegaConf
+
+from verl.trainer.ppo.checkpoint_callback import CheckpointCallback
+from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+from verl.utils.misc.fs import find_latest_ckpt_path
+from verl.workers.engine.checkpoint_lifecycle import (
+    SaveStage,
+    TrainerCheckpointCoordinator,
+    WorkerSaveReceipt,
+    compute_file_artifact,
+    fsync_file,
+    read_commit_manifest,
+    worker_probe_storage_visibility,
+)
+
+
+class _StubTrainer(PPOTrainer):
+    def on_step_end(self):
+        pass
+
+    def on_sample_end(self):
+        pass
+
+
+class _RealFileWorkerGroup:
+    """In-process worker group performing real torch.save + fsync writes (supports sync & async)."""
+
+    def __init__(self, role: str, world_size: int = 1):
+        self.role = role
+        self.world_size = world_size
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self._lock = threading.Lock()
+        self._receipts: dict[str, WorkerSaveReceipt] = {}
+        self._futures = {}
+        self.legacy_save_calls = 0
+
+    def probe_storage_visibility(self, root_path, relpath, token):
+        return [worker_probe_storage_visibility(root_path, relpath, token, f"{self.role}_rank_0")]
+
+    def save_checkpoint(self, *args, **kwargs):
+        self.legacy_save_calls += 1
+
+    def _write_artifacts(self, local_path: str, staging_root: str, step: int) -> tuple:
+        os.makedirs(local_path, exist_ok=True)
+        arts = []
+        for fname in (
+            f"model_world_size_{self.world_size}_rank_0.pt",
+            f"optim_world_size_{self.world_size}_rank_0.pt",
+            f"extra_state_world_size_{self.world_size}_rank_0.pt",
+        ):
+            fpath = os.path.join(local_path, fname)
+            torch.save({"role": self.role, "step": step, "file": fname}, fpath)
+            fsync_file(fpath)
+            arts.append(compute_file_artifact(fpath, staging_root))
+        cfg_path = os.path.join(local_path, "fsdp_config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            f.write('{"FSDP_version": 2, "world_size": 1}')
+            f.flush()
+            os.fsync(f.fileno())
+        arts.append(compute_file_artifact(cfg_path, staging_root))
+        return tuple(arts)
+
+    def save_checkpoint_coordinated(
+        self, local_path, staging_root, run_id, attempt_id, global_step, role, storage_domain
+    ):
+        arts = self._write_artifacts(local_path, staging_root, global_step)
+        rec = WorkerSaveReceipt(
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            rank=0,
+            world_size=self.world_size,
+            storage_domain=storage_domain,
+            stage=SaveStage.PERSISTED,
+            files=arts,
+            persisted_ts_ns=time.monotonic_ns(),
+        )
+        return [rec]
+
+    def save_checkpoint_async(
+        self, local_path, staging_root, run_id, attempt_id, global_step, role, storage_domain, max_in_flight_epochs=1
+    ):
+        frozen = WorkerSaveReceipt(
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            rank=0,
+            world_size=self.world_size,
+            storage_domain=storage_domain,
+            stage=SaveStage.SOURCE_FROZEN,
+        )
+        with self._lock:
+            self._receipts[attempt_id] = frozen
+
+        def _bg():
+            arts = self._write_artifacts(local_path, staging_root, global_step)
+            rec = WorkerSaveReceipt(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                global_step=global_step,
+                role=role,
+                rank=0,
+                world_size=self.world_size,
+                storage_domain=storage_domain,
+                stage=SaveStage.PERSISTED,
+                files=arts,
+                persisted_ts_ns=time.monotonic_ns(),
+            )
+            with self._lock:
+                self._receipts[attempt_id] = rec
+
+        self._futures[attempt_id] = self.executor.submit(_bg)
+        return [frozen]
+
+    def poll_async_saves(self, attempt_ids):
+        with self._lock:
+            return [[self._receipts[aid] for aid in attempt_ids if aid in self._receipts]]
+
+    def wait_async_saves(self, attempt_ids, timeout_s=120.0):
+        for aid in attempt_ids:
+            fut = self._futures.get(aid)
+            if fut is not None:
+                fut.result(timeout=timeout_s)
+        return self.poll_async_saves(attempt_ids)
+
+    def close(self):
+        self.executor.shutdown(wait=True)
+
+
+class _DummyDataLoader:
+    def __init__(self, step=0):
+        self._step = step
+
+    def state_dict(self):
+        return {"cursor": self._step}
+
+
+def _make_trainer_shell(
+    root_dir: str,
+    *,
+    async_save: bool,
+    coordinated_commit: bool,
+    strategy: str = "fsdp2",
+    use_critic: bool = True,
+    max_actor: int = 1,
+    max_critic: int = 1,
+    default_hdfs_dir=None,
+):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.use_critic = use_critic
+    trainer.global_steps = 1
+    trainer.streaming_dataloader = None
+    trainer.train_dataloader = _DummyDataLoader(step=1)
+    trainer._ckpt_coordinator = None
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {
+                "default_local_dir": root_dir,
+                "default_hdfs_dir": default_hdfs_dir,
+                "max_actor_ckpt_to_keep": max_actor,
+                "max_critic_ckpt_to_keep": max_critic,
+                "remove_previous_ckpt_in_save": False,
+            },
+            "actor_rollout_ref": {
+                "actor": {
+                    "strategy": strategy,
+                    "checkpoint": {
+                        "save_contents": ["model", "optimizer", "extra"],
+                        "load_contents": ["model", "optimizer", "extra"],
+                        "async_save": async_save,
+                        "coordinated_commit": coordinated_commit,
+                        "async_error_policy": "fail_fast",
+                        "max_in_flight_epochs": 1,
+                        "drain_timeout_s": 30.0,
+                    },
+                }
+            },
+            "critic": {
+                "strategy": strategy,
+                "checkpoint": {
+                    "save_contents": ["model", "optimizer", "extra"],
+                    "load_contents": ["model", "optimizer", "extra"],
+                    "async_save": async_save,
+                    "coordinated_commit": coordinated_commit,
+                    "async_error_policy": "fail_fast",
+                    "max_in_flight_epochs": 1,
+                    "drain_timeout_s": 30.0,
+                },
+            },
+        }
+    )
+    trainer.checkpoint_callback = CheckpointCallback(config=trainer.config)
+    actor_wg = _RealFileWorkerGroup("actor")
+    trainer.actor_rollout_wg = actor_wg
+    critic_wg = _RealFileWorkerGroup("critic") if use_critic else None
+    if critic_wg is not None:
+        trainer.critic_wg = critic_wg
+    return trainer, actor_wg, critic_wg
+
+
+def test_asymmetric_retention_rejected_in_coordinated_mode(tmp_path):
+    trainer, actor_wg, critic_wg = _make_trainer_shell(
+        str(tmp_path), async_save=True, coordinated_commit=True, use_critic=True, max_actor=2, max_critic=1
+    )
+    try:
+        with pytest.raises(ValueError, match="symmetric"):
+            trainer._get_checkpoint_coordinator().ensure()
+    finally:
+        actor_wg.close()
+        if critic_wg:
+            critic_wg.close()
+
+
+def test_hdfs_rejected_in_coordinated_mode(tmp_path):
+    trainer, actor_wg, critic_wg = _make_trainer_shell(
+        str(tmp_path),
+        async_save=False,
+        coordinated_commit=True,
+        use_critic=False,
+        default_hdfs_dir="hdfs://dummy/path",
+    )
+    try:
+        with pytest.raises(NotImplementedError, match="remote"):
+            trainer._get_checkpoint_coordinator().ensure()
+    finally:
+        actor_wg.close()
+
+
+def test_coordinated_async_sole_authority_and_gc(tmp_path):
+    root = str(tmp_path)
+    trainer, actor_wg, critic_wg = _make_trainer_shell(
+        root, async_save=True, coordinated_commit=True, use_critic=True, max_actor=1, max_critic=1
+    )
+    try:
+        trainer.global_steps = 1
+        trainer.train_dataloader._step = 1
+        trainer._save_checkpoint()
+        trainer._drain_checkpoint_coordinator(on_exception=False)
+
+        assert find_latest_ckpt_path(root) == os.path.join(root, "global_step_1")
+        manifest1 = read_commit_manifest(os.path.join(root, "global_step_1"))
+        assert manifest1 is not None and manifest1["global_step"] == 1
+        assert actor_wg.legacy_save_calls == 0
+        assert critic_wg.legacy_save_calls == 0
+
+        trainer.global_steps = 2
+        trainer.train_dataloader._step = 2
+        trainer._save_checkpoint()
+        trainer._drain_checkpoint_coordinator(on_exception=False)
+
+        assert find_latest_ckpt_path(root) == os.path.join(root, "global_step_2")
+        assert not os.path.exists(os.path.join(root, "global_step_1"))
+        assert os.path.isfile(os.path.join(root, "global_step_2", "data.pt"))
+        assert os.path.isfile(os.path.join(root, "global_step_2", "actor", "model_world_size_1_rank_0.pt"))
+        assert os.path.isfile(os.path.join(root, "global_step_2", "critic", "model_world_size_1_rank_0.pt"))
+    finally:
+        actor_wg.close()
+        critic_wg.close()
+
+
+def test_exception_drain_never_masks_training_exception(tmp_path):
+    root = str(tmp_path)
+    trainer, actor_wg, _ = _make_trainer_shell(
+        root, async_save=True, coordinated_commit=True, use_critic=False, max_actor=1, max_critic=1
+    )
+    try:
+        coord = trainer._get_checkpoint_coordinator().ensure()
+        trainer.actor_rollout_wg.wait_async_saves = lambda ids, timeout_s=10.0: (_ for _ in ()).throw(
+            RuntimeError("drain_secondary_failure")
+        )
+        coord.create_attempt(1, participants=())
+        with pytest.raises(ValueError, match="original_training_bug"):
+            try:
+                raise ValueError("original_training_bug")
+            except BaseException:
+                trainer._drain_checkpoint_coordinator(on_exception=True)
+                raise
+    finally:
+        actor_wg.close()
+
+
+def test_megatron_legacy_async_unaffected_when_coordinated_false(tmp_path):
+    trainer, actor_wg, _ = _make_trainer_shell(
+        str(tmp_path), async_save=True, coordinated_commit=False, strategy="megatron", use_critic=False
+    )
+    try:
+        assert TrainerCheckpointCoordinator.is_enabled(trainer) is False
+    finally:
+        actor_wg.close()

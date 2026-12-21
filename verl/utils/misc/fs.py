@@ -310,24 +310,41 @@ def get_checkpoint_tracker_filename(root_path: str):
     return os.path.join(root_path, "latest_checkpointed_iteration.txt")
 
 
-def find_latest_ckpt_path(path, directory_format="global_step_{}"):
-    """Return the most recent checkpoint directory based on a tracker file."""
+def find_latest_ckpt_path(
+    path,
+    directory_format="global_step_{}",
+    *,
+    required_artifact_kinds=None,
+    required_roles=None,
+    required_contents=None,
+):
+    """Return the most recent recoverable checkpoint directory.
+
+    Committed epochs containing a valid ``COMMIT.json`` take precedence over
+    ``latest_checkpointed_iteration.txt`` (compared numerically so step 10 > 9),
+    and stale or corrupted tracker files are repaired best-effort. When no
+    committed epoch exists, falls back to the legacy tracker file.
+    """
     import torch.distributed
 
     if path is None:
         return None
 
-    tracker_file = get_checkpoint_tracker_filename(path)
-    if not os.path.exists(tracker_file):
-        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-            print(f"Checkpoint tracker file does not exist: {tracker_file}")
-        return None
+    from verl.workers.engine.checkpoint_lifecycle import discover_latest_checkpoint
 
-    with open(tracker_file, "rb") as f:
-        iteration = int(f.read().decode())
-    ckpt_path = os.path.join(path, directory_format.format(iteration))
-    if not os.path.exists(ckpt_path):
-        print("Checkpoint does not exist: %s", ckpt_path)
+    ckpt_path = discover_latest_checkpoint(
+        path,
+        directory_format=directory_format,
+        required_artifact_kinds=required_artifact_kinds,
+        required_roles=required_roles,
+        required_contents=required_contents,
+        repair_tracker=True,
+    )
+    if ckpt_path is None:
+        tracker_file = get_checkpoint_tracker_filename(path)
+        if not os.path.exists(tracker_file):
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                print(f"Checkpoint tracker file does not exist: {tracker_file}")
         return None
 
     print("Found checkpoint: %s", ckpt_path)

@@ -819,6 +819,65 @@ class MegatronEngine(BaseEngine):
         if self._is_offload_param:
             offload_megatron_model_to_cpu(self.module)
 
+    def save_checkpoint_coordinated(
+        self,
+        local_path: str,
+        staging_root: str,
+        run_id: str,
+        attempt_id: str,
+        global_step: int,
+        role: str = "actor",
+        storage_domain: str = "local",
+    ):
+        origin_module_device = get_megatron_module_device(self.module)
+        if self._is_offload_param or origin_module_device == "cpu":
+            load_megatron_model_to_gpu(self.module, load_grad=True)
+        try:
+            receipt = self.checkpoint_mananager.save_checkpoint(
+                local_path=local_path,
+                hdfs_path=None,
+                global_step=global_step,
+                max_ckpt_to_keep=None,
+                coordinated=True,
+                staging_root=staging_root,
+                run_id=run_id,
+                attempt_id=attempt_id,
+                role=role,
+                storage_domain=storage_domain,
+            )
+            torch.distributed.barrier()
+            return receipt
+        finally:
+            if self._is_offload_param:
+                offload_megatron_model_to_cpu(self.module)
+
+    def save_checkpoint_async(
+        self,
+        local_path: str,
+        staging_root: str,
+        run_id: str,
+        attempt_id: str,
+        global_step: int,
+        role: str = "actor",
+        storage_domain: str = "local",
+        max_in_flight_epochs: int = 1,
+    ):
+        return self.save_checkpoint_coordinated(
+            local_path=local_path,
+            staging_root=staging_root,
+            run_id=run_id,
+            attempt_id=attempt_id,
+            global_step=global_step,
+            role=role,
+            storage_domain=storage_domain,
+        )
+
+    def poll_async_saves(self, attempt_ids: list[str]):
+        return self.checkpoint_mananager.poll_async_saves(attempt_ids)
+
+    def wait_async_saves(self, attempt_ids: list[str], timeout_s: float = 120.0):
+        return self.checkpoint_mananager.wait_async_saves(attempt_ids, timeout_s=timeout_s)
+
     def load_checkpoint(
         self, local_path: str, hdfs_path: str | None = None, del_local_after_load: bool = True, **kwargs
     ) -> None:
