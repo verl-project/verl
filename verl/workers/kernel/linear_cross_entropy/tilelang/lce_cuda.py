@@ -295,37 +295,264 @@ def linear_cross_entropy_fwd_mainloop_sm100(
     return linear_cross_entropy_fwd_mainloop_sm100_kernel
 
 
-@tilelang.jit
+@tilelang.jit(pass_configs={"tl.disable_shared_memory_reuse": True, "tl.disable_warp_specialized": True})
 def linear_cross_entropy_fwd_mainloop_sm90(
     N: int,
     K: int,
     topk: int,
     dtype=T.bfloat16,
-    BLOCK_M=128,
+    BLOCK_M=64,
     BLOCK_N=128,
     BLOCK_K=64,
-    VOCAB_PER_CTA=128,
-    num_threads=256,
+    VOCAB_PER_CTA=512,
+    num_threads=384,
     num_stages=3,
     HAS_BIAS: bool = False,
     HAS_SOFTCAP: bool = False,
 ):
-    """Hopper SM90 warp-specialized TMA + WGMMA forward mainloop (single vocab tile per CTA)."""
-    assert VOCAB_PER_CTA == BLOCK_N
-    assert num_threads % 32 == 0
+    """Hopper SM90 3-warpgroup vocab-tile ping-pong TMA + WGMMA forward mainloop."""
+    assert VOCAB_PER_CTA % (2 * BLOCK_N) == 0
+    assert num_threads == 384
     M = T.dynamic("M")
-    num_splits = (N + BLOCK_N - 1) // BLOCK_N
+    k_iters = (K + BLOCK_K - 1) // BLOCK_K
+    num_splits = (N + VOCAB_PER_CTA - 1) // VOCAB_PER_CTA
+    use_wg1 = N > BLOCK_N
+    tiles_per_wg = (VOCAB_PER_CTA // BLOCK_N) // 2 if use_wg1 else 1
     use_small_k = topk <= 8
-    num_warps = num_threads // 32
-    row_iters = (BLOCK_M + num_warps - 1) // num_warps
-    k_warp_iters = (topk + 31) // 32
+    num_edges = (N + BLOCK_N - 1) // BLOCK_N + 1
+    label_shape = [M, topk] if use_small_k else [T.ceildiv(M, BLOCK_M), num_edges + BLOCK_M * topk]
+    label_dtype = T.int64 if use_small_k or not _use_int32_query_index(N, topk, BLOCK_M, BLOCK_N) else T.int32
     bias_size = N if HAS_BIAS else 1
+    use_pingpong_lock = use_wg1 and ((K <= 2048) or HAS_SOFTCAP)
+    swizzle_fp32 = T.Layout((BLOCK_M, BLOCK_N), lambda i, j: (i, j ^ ((i & 7) << 2)))
+
+    @T.macro
+    def run_consumer_wg(
+        wg_id,
+        labels,
+        bias,
+        inv_temperature,
+        inv_softcap,
+        softcap,
+        partial_max,
+        partial_sum,
+        partial_weighted_sum,
+        target_logits,
+        A_s,
+        B_s,
+        logits_s,
+        bias_s,
+        label_col_s,
+        any_hit_s,
+        merge_max_s,
+        merge_sum_s,
+        merge_wsum_s,
+        full_bar,
+        empty_bar,
+        my_turn,
+        other_turn,
+        merge_bar,
+        bx,
+        by,
+    ):
+        T.inc_max_nreg(232)
+        logits = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
+        probs = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
+        row_max = T.alloc_fragment([BLOCK_M], T.float32)
+        row_sum = T.alloc_fragment([BLOCK_M], T.float32)
+        row_wsum = T.alloc_fragment([BLOCK_M], T.float32)
+        tile_max = T.alloc_fragment([BLOCK_M], T.float32)
+        tile_sum = T.alloc_fragment([BLOCK_M], T.float32)
+        tile_wsum = T.alloc_fragment([BLOCK_M], T.float32)
+
+        T.fill(row_max, -T.infinity(T.float32))
+        T.clear(row_sum)
+        T.clear(row_wsum)
+
+        for lt in T.Serial(tiles_per_wg):
+            vt = lt * 2 + wg_id
+            vocab_offset = by * VOCAB_PER_CTA + vt * BLOCK_N
+            if vocab_offset < N:
+                if use_pingpong_lock:
+                    if wg_id == 0:
+                        if lt > 0:
+                            T.mbarrier_wait_parity(my_turn[0], (lt - 1) & 1)
+                    else:
+                        T.mbarrier_wait_parity(my_turn[0], lt & 1)
+
+                T.clear(logits)
+                for k_tile in T.Serial(k_iters):
+                    step = lt * k_iters + k_tile
+                    s = step % num_stages
+                    p = (step // num_stages) & 1
+                    T.mbarrier_wait_parity(full_bar[s], p)
+                    T.gemm(A_s[s, :, :], B_s[s, :, :], logits, transpose_B=True)
+                    T.mbarrier_arrive(empty_bar[s])
+
+                if use_pingpong_lock:
+                    T.mbarrier_arrive(other_turn[0])
+
+                if HAS_BIAS:
+                    for j in T.Parallel(BLOCK_N):
+                        bias_s[j] = T.if_then_else(vocab_offset + j < N, bias[vocab_offset + j], 0.0)
+
+                if not use_small_k:
+                    tile = vocab_offset // BLOCK_N
+                    begin = T.cast(labels[bx, tile], T.int32)
+                    end = T.cast(labels[bx, tile + 1], T.int32)
+                    if begin < end:
+                        for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                            raw_val = logits[i, j] + bias_s[j] if HAS_BIAS else logits[i, j]
+                            val = T.alloc_var(
+                                T.float32,
+                                init=(
+                                    T.tanh(raw_val * inv_softcap) * (softcap * inv_temperature)
+                                    if HAS_SOFTCAP
+                                    else raw_val * inv_temperature
+                                ),
+                            )
+                            scaled = T.alloc_var(
+                                T.float32,
+                                init=T.if_then_else(
+                                    (bx * BLOCK_M + i < M) & (vocab_offset + j < N),
+                                    val,
+                                    -T.infinity(T.float32),
+                                ),
+                            )
+                            logits[i, j] = scaled
+                            logits_s[i, j] = scaled
+                        for step in T.Serial(T.ceildiv(end - begin, 128)):
+                            for lane in T.Parallel(128):
+                                pos = begin + step * 128 + lane
+                                if pos < end:
+                                    entry = labels[bx, pos]
+                                    query = entry // BLOCK_N
+                                    row_local = query // topk
+                                    target_logits[bx * BLOCK_M + row_local, query % topk] = logits_s[
+                                        row_local, entry % BLOCK_N
+                                    ]
+                    else:
+                        for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                            raw_val = logits[i, j] + bias_s[j] if HAS_BIAS else logits[i, j]
+                            val = (
+                                T.tanh(raw_val * inv_softcap) * (softcap * inv_temperature)
+                                if HAS_SOFTCAP
+                                else raw_val * inv_temperature
+                            )
+                            logits[i, j] = T.if_then_else(
+                                (bx * BLOCK_M + i < M) & (vocab_offset + j < N),
+                                val,
+                                -T.infinity(T.float32),
+                            )
+                else:
+                    for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                        row = bx * BLOCK_M + i
+                        is_valid = (row < M) & (vocab_offset + j < N)
+                        raw_val = logits[i, j] + bias_s[j] if HAS_BIAS else logits[i, j]
+                        val = T.alloc_var(
+                            T.float32,
+                            init=(
+                                T.tanh(raw_val * inv_softcap) * (softcap * inv_temperature)
+                                if HAS_SOFTCAP
+                                else raw_val * inv_temperature
+                            ),
+                        )
+                        scaled = T.alloc_var(
+                            T.float32,
+                            init=T.if_then_else(is_valid, val, -T.infinity(T.float32)),
+                        )
+                        logits[i, j] = scaled
+                        if any_hit_s[0] != 0:
+                            if is_valid:
+                                col_in_cta = vt * BLOCK_N + j
+                                for idx in T.unroll(topk):
+                                    if col_in_cta == label_col_s[i, idx]:
+                                        target_logits[row, idx] = scaled
+
+                T.reduce_max(logits, tile_max, dim=-1)
+                for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                    is_valid = (bx * BLOCK_M + i < M) & (vocab_offset + j < N)
+                    val = logits[i, j]
+                    e = T.if_then_else(is_valid, T.exp(val - tile_max[i]), 0.0)
+                    probs[i, j] = e
+                    logits[i, j] = T.if_then_else(is_valid, e * val, 0.0)
+                T.reduce_sum(probs, tile_sum, dim=-1)
+                T.reduce_sum(logits, tile_wsum, dim=-1)
+
+                for i in T.Parallel(BLOCK_M):
+                    m_tile = tile_max[i]
+                    m_prev = row_max[i]
+                    m_new = T.alloc_var(T.float32, init=T.max(m_prev, m_tile))
+                    scale_prev = T.alloc_var(
+                        T.float32,
+                        init=T.if_then_else(
+                            m_prev == -T.infinity(T.float32),
+                            0.0,
+                            T.exp(T.if_then_else(m_prev == -T.infinity(T.float32), 0.0, m_prev - m_new)),
+                        ),
+                    )
+                    scale_tile = T.alloc_var(
+                        T.float32,
+                        init=T.if_then_else(
+                            m_tile == -T.infinity(T.float32),
+                            0.0,
+                            T.exp(T.if_then_else(m_tile == -T.infinity(T.float32), 0.0, m_tile - m_new)),
+                        ),
+                    )
+                    row_max[i] = m_new
+                    row_sum[i] = row_sum[i] * scale_prev + tile_sum[i] * scale_tile
+                    row_wsum[i] = row_wsum[i] * scale_prev + tile_wsum[i] * scale_tile
+
+        if not use_wg1:
+            for i in T.Parallel(BLOCK_M):
+                row = bx * BLOCK_M + i
+                if row < M:
+                    partial_max[row, by] = row_max[i]
+                    partial_sum[row, by] = row_sum[i]
+                    partial_weighted_sum[row, by] = row_wsum[i]
+        elif wg_id == 0:
+            for i in T.Parallel(BLOCK_M):
+                merge_max_s[i] = row_max[i]
+                merge_sum_s[i] = row_sum[i]
+                merge_wsum_s[i] = row_wsum[i]
+            T.mbarrier_arrive(merge_bar[0])
+        else:
+            T.mbarrier_wait_parity(merge_bar[0], 0)
+            for i in T.Parallel(BLOCK_M):
+                row = bx * BLOCK_M + i
+                if row < M:
+                    m0 = merge_max_s[i]
+                    s0 = merge_sum_s[i]
+                    w0 = merge_wsum_s[i]
+                    m1 = row_max[i]
+                    s1 = row_sum[i]
+                    w1 = row_wsum[i]
+                    m_out = T.alloc_var(T.float32, init=T.max(m0, m1))
+                    sc0 = T.alloc_var(
+                        T.float32,
+                        init=T.if_then_else(
+                            m0 == -T.infinity(T.float32),
+                            0.0,
+                            T.exp(T.if_then_else(m0 == -T.infinity(T.float32), 0.0, m0 - m_out)),
+                        ),
+                    )
+                    sc1 = T.alloc_var(
+                        T.float32,
+                        init=T.if_then_else(
+                            m1 == -T.infinity(T.float32),
+                            0.0,
+                            T.exp(T.if_then_else(m1 == -T.infinity(T.float32), 0.0, m1 - m_out)),
+                        ),
+                    )
+                    partial_max[row, by] = m_out
+                    partial_sum[row, by] = s0 * sc0 + s1 * sc1
+                    partial_weighted_sum[row, by] = w0 * sc0 + w1 * sc1
 
     @T.prim_func
     def linear_cross_entropy_fwd_mainloop_sm90_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
-        labels: T.Tensor([M, topk], T.int64),
+        labels: T.Tensor(label_shape, label_dtype),
         bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
         inv_softcap: T.float32,
@@ -337,106 +564,191 @@ def linear_cross_entropy_fwd_mainloop_sm90(
         target_logits: T.Tensor([M, topk], T.float32),
     ):
         with T.Kernel(T.ceildiv(M, BLOCK_M), num_splits, threads=num_threads) as (bx, by):
-            hidden_shared = T.alloc_shared([BLOCK_M, BLOCK_K], dtype)
-            weight_shared = T.alloc_shared([BLOCK_N, BLOCK_K], dtype)
-            logits = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
-            probs = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
+            A0 = T.alloc_shared([num_stages, BLOCK_M, BLOCK_K], dtype)
+            B0 = T.alloc_shared([num_stages, BLOCK_N, BLOCK_K], dtype)
+            if use_wg1:
+                A1 = T.alloc_shared([num_stages, BLOCK_M, BLOCK_K], dtype)
+                B1 = T.alloc_shared([num_stages, BLOCK_N, BLOCK_K], dtype)
+            if not use_small_k:
+                logits_s0 = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
+                T.annotate_layout({logits_s0: swizzle_fp32})
+                if use_wg1:
+                    logits_s1 = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
+                    T.annotate_layout({logits_s1: swizzle_fp32})
+            else:
+                logits_s0 = T.alloc_shared([1], T.float32)
+                if use_wg1:
+                    logits_s1 = T.alloc_shared([1], T.float32)
             if HAS_BIAS:
-                bias_shared = T.alloc_shared([BLOCK_N], T.float32)
+                bias_s0 = T.alloc_shared([BLOCK_N], T.float32)
+                if use_wg1:
+                    bias_s1 = T.alloc_shared([BLOCK_N], T.float32)
+            else:
+                bias_s0 = T.alloc_shared([1], T.float32)
+                if use_wg1:
+                    bias_s1 = T.alloc_shared([1], T.float32)
             if use_small_k:
                 label_col_s = T.alloc_shared([BLOCK_M, topk], T.int32)
                 any_hit_s = T.alloc_shared([1], T.int32)
             else:
-                logits_s = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
+                label_col_s = T.alloc_shared([1], T.int32)
+                any_hit_s = T.alloc_shared([1], T.int32)
+            merge_max_s = T.alloc_shared([BLOCK_M], T.float32)
+            merge_sum_s = T.alloc_shared([BLOCK_M], T.float32)
+            merge_wsum_s = T.alloc_shared([BLOCK_M], T.float32)
 
-            tile_max = T.alloc_fragment([BLOCK_M], T.float32)
-            tile_sum = T.alloc_fragment([BLOCK_M], T.float32)
-            tile_weighted_sum = T.alloc_fragment([BLOCK_M], T.float32)
+            full0 = T.alloc_barrier([1] * num_stages)
+            empty0 = T.alloc_barrier([128] * num_stages)
+            full1 = T.alloc_barrier([1] * num_stages)
+            empty1 = T.alloc_barrier([128] * num_stages)
+            turn0 = T.alloc_barrier([128])
+            turn1 = T.alloc_barrier([128])
+            merge_bar = T.alloc_barrier([128])
+            any_init_bar = T.alloc_barrier([1])
+            label_ready = T.alloc_barrier([128])
 
             tx = T.get_thread_binding()
             T.use_swizzle(8)
-            vocab_offset = by * BLOCK_N
-            tile_global_vocab = vocab_start + vocab_offset
-            T.clear(logits)
 
-            for k_tile in T.Pipelined(T.ceildiv(K, BLOCK_K), num_stages=num_stages):
-                T.copy(hidden[bx * BLOCK_M, k_tile * BLOCK_K], hidden_shared)
-                T.copy(weight[vocab_offset, k_tile * BLOCK_K], weight_shared)
-                T.gemm(hidden_shared, weight_shared, logits, transpose_B=True)
-
-            if HAS_BIAS:
-                for j in T.Parallel(BLOCK_N):
-                    bias_shared[j] = T.if_then_else(vocab_offset + j < N, bias[vocab_offset + j], 0.0)
-
-            if use_small_k:
-                if tx == 0:
-                    any_hit_s[0] = 0
-                for i, idx in T.Parallel(BLOCK_M, topk):
-                    row = bx * BLOCK_M + i
-                    col = T.if_then_else(row < M, labels[row, idx] - tile_global_vocab, T.int64(-1))
-                    in_tile = (col >= 0) & (col < BLOCK_N)
-                    label_col_s[i, idx] = T.if_then_else(in_tile, T.cast(col, T.int32), -1)
-                    if in_tile:
-                        any_hit_s[0] = 1
-
-            for i, j in T.Parallel(BLOCK_M, BLOCK_N):
-                raw_logit = logits[i, j] + bias_shared[j] if HAS_BIAS else logits[i, j]
-                scaled = (
-                    T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
-                    if HAS_SOFTCAP
-                    else raw_logit * inv_temperature
-                )
-                logits[i, j] = T.if_then_else(
-                    (bx * BLOCK_M + i < M) & (vocab_offset + j < N),
-                    scaled,
-                    -T.infinity(T.float32),
-                )
-
-            if use_small_k:
-                if any_hit_s[0] != 0:
-                    for i, j in T.Parallel(BLOCK_M, BLOCK_N):
-                        row = bx * BLOCK_M + i
-                        for idx in T.unroll(topk):
-                            if (row < M) & (vocab_offset + j < N) & (j == label_col_s[i, idx]):
-                                target_logits[row, idx] = logits[i, j]
-            else:
-                # TODO(sm90): Replace full per-tile label scan with tile-indexed queries
-                # (_index_queries_by_tile with BLOCK_M=128, BLOCK_N=128) and skip T.copy(logits, logits_s)
-                # when begin == end.
-                T.copy(logits, logits_s)
-                for ri in T.Serial(row_iters):
-                    for kt in T.Serial(k_warp_iters):
-                        for w, lane in T.Parallel(num_warps, 32):
-                            i = ri * num_warps + w
+            if tx >= 256:
+                with T.ws(2):
+                    T.dec_max_nreg(40)
+                    if use_small_k:
+                        if tx == 256:
+                            any_hit_s[0] = 0
+                            T.mbarrier_arrive(any_init_bar[0])
+                        T.mbarrier_wait_parity(any_init_bar[0], 0)
+                        cta_local_base = by * VOCAB_PER_CTA
+                        cta_global_vocab = vocab_start + cta_local_base
+                        cta_valid_cols = T.min(VOCAB_PER_CTA, N - cta_local_base)
+                        for i, idx in T.Parallel(BLOCK_M, topk):
                             row = bx * BLOCK_M + i
-                            idx = kt * 32 + lane
-                            if (i < BLOCK_M) & (row < M) & (idx < topk):
-                                col = labels[row, idx] - tile_global_vocab
-                                if (col >= 0) & (col < BLOCK_N) & (vocab_offset + col < N):
-                                    target_logits[row, idx] = logits_s[i, col]
+                            col = T.if_then_else(row < M, labels[row, idx] - cta_global_vocab, T.int64(-1))
+                            in_cta = (col >= 0) & (col < cta_valid_cols)
+                            label_col_s[i, idx] = T.if_then_else(in_cta, T.cast(col, T.int32), -1)
+                            if in_cta:
+                                any_hit_s[0] = 1
+                        T.mbarrier_arrive(label_ready[0])
 
-            T.reduce_max(logits, tile_max, dim=-1)
-
-            for i, j in T.Parallel(BLOCK_M, BLOCK_N):
-                is_valid = (bx * BLOCK_M + i < M) & (vocab_offset + j < N)
-                probs[i, j] = T.if_then_else(
-                    is_valid,
-                    T.exp(logits[i, j] - tile_max[i]),
-                    0.0,
-                )
-                logits[i, j] = T.if_then_else(
-                    is_valid,
-                    logits[i, j] * probs[i, j],
-                    0.0,
-                )
-
-            T.reduce_sum(probs, tile_sum, dim=-1)
-            T.reduce_sum(logits, tile_weighted_sum, dim=-1)
-            for i in T.Parallel(BLOCK_M):
-                if bx * BLOCK_M + i < M:
-                    partial_max[bx * BLOCK_M + i, by] = tile_max[i]
-                    partial_sum[bx * BLOCK_M + i, by] = tile_sum[i]
-                    partial_weighted_sum[bx * BLOCK_M + i, by] = tile_weighted_sum[i]
+                    if tx == 256:
+                        for lt in T.Serial(tiles_per_wg):
+                            vt = lt * 2
+                            vocab_offset = by * VOCAB_PER_CTA + vt * BLOCK_N
+                            if vocab_offset < N:
+                                for k_tile in T.Serial(k_iters):
+                                    step = lt * k_iters + k_tile
+                                    s = step % num_stages
+                                    p = (step // num_stages) & 1
+                                    T.mbarrier_wait_parity(empty0[s], p ^ 1)
+                                    T.tma_copy(
+                                        hidden[
+                                            bx * BLOCK_M : (bx + 1) * BLOCK_M,
+                                            k_tile * BLOCK_K : (k_tile + 1) * BLOCK_K,
+                                        ],
+                                        A0[s, :, :],
+                                        barrier=full0[s],
+                                    )
+                                    T.tma_copy(
+                                        weight[
+                                            vocab_offset : vocab_offset + BLOCK_N,
+                                            k_tile * BLOCK_K : (k_tile + 1) * BLOCK_K,
+                                        ],
+                                        B0[s, :, :],
+                                        barrier=full0[s],
+                                    )
+                                    T.mbarrier_arrive(full0[s])
+                    elif use_wg1 and tx == 288:
+                        for lt in T.Serial(tiles_per_wg):
+                            vt = lt * 2 + 1
+                            vocab_offset = by * VOCAB_PER_CTA + vt * BLOCK_N
+                            if vocab_offset < N:
+                                for k_tile in T.Serial(k_iters):
+                                    step = lt * k_iters + k_tile
+                                    s = step % num_stages
+                                    p = (step // num_stages) & 1
+                                    T.mbarrier_wait_parity(empty1[s], p ^ 1)
+                                    T.tma_copy(
+                                        hidden[
+                                            bx * BLOCK_M : (bx + 1) * BLOCK_M,
+                                            k_tile * BLOCK_K : (k_tile + 1) * BLOCK_K,
+                                        ],
+                                        A1[s, :, :],
+                                        barrier=full1[s],
+                                    )
+                                    T.tma_copy(
+                                        weight[
+                                            vocab_offset : vocab_offset + BLOCK_N,
+                                            k_tile * BLOCK_K : (k_tile + 1) * BLOCK_K,
+                                        ],
+                                        B1[s, :, :],
+                                        barrier=full1[s],
+                                    )
+                                    T.mbarrier_arrive(full1[s])
+            elif tx < 128:
+                with T.ws(0):
+                    if use_small_k:
+                        T.mbarrier_wait_parity(label_ready[0], 0)
+                    run_consumer_wg(
+                        0,
+                        labels,
+                        bias,
+                        inv_temperature,
+                        inv_softcap,
+                        softcap,
+                        partial_max,
+                        partial_sum,
+                        partial_weighted_sum,
+                        target_logits,
+                        A0,
+                        B0,
+                        logits_s0,
+                        bias_s0,
+                        label_col_s,
+                        any_hit_s,
+                        merge_max_s,
+                        merge_sum_s,
+                        merge_wsum_s,
+                        full0,
+                        empty0,
+                        turn0,
+                        turn1,
+                        merge_bar,
+                        bx,
+                        by,
+                    )
+            else:
+                if use_wg1:
+                    with T.ws(1):
+                        if use_small_k:
+                            T.mbarrier_wait_parity(label_ready[0], 0)
+                        run_consumer_wg(
+                            1,
+                            labels,
+                            bias,
+                            inv_temperature,
+                            inv_softcap,
+                            softcap,
+                            partial_max,
+                            partial_sum,
+                            partial_weighted_sum,
+                            target_logits,
+                            A1,
+                            B1,
+                            logits_s1,
+                            bias_s1,
+                            label_col_s,
+                            any_hit_s,
+                            merge_max_s,
+                            merge_sum_s,
+                            merge_wsum_s,
+                            full1,
+                            empty1,
+                            turn1,
+                            turn0,
+                            merge_bar,
+                            bx,
+                            by,
+                        )
 
     return linear_cross_entropy_fwd_mainloop_sm90_kernel
 
@@ -1363,7 +1675,7 @@ def linear_cross_entropy_bwd_dlogits_sm100(
     return linear_cross_entropy_bwd_dlogits_sm100_kernel
 
 
-@tilelang.jit
+@tilelang.jit(pass_configs={"tl.disable_shared_memory_reuse": True, "tl.disable_warp_specialized": True})
 def linear_cross_entropy_bwd_dlogits_sm90(
     N: int,
     K: int,
@@ -1372,27 +1684,220 @@ def linear_cross_entropy_bwd_dlogits_sm90(
     HAS_LOGPROBS_GRAD: bool,
     HAS_ENTROPY_GRAD: bool,
     dtype=T.bfloat16,
-    BLOCK_M=128,
+    BLOCK_M=64,
     BLOCK_N=128,
     BLOCK_K=64,
-    num_threads=256,
-    num_stages=3,
+    TILES_PER_CTA=4,
+    num_threads=384,
     HAS_BIAS: bool = False,
     HAS_SOFTCAP: bool = False,
 ):
-    """Hopper SM90 TMA + WGMMA backward dlogits kernel."""
+    """Hopper SM90 3-warpgroup vocab-tile ping-pong TMA + WGMMA backward dlogits kernel."""
     assert VOCAB_CHUNK % BLOCK_N == 0
+    assert TILES_PER_CTA % 2 == 0
+    assert num_threads == 384
     M = T.dynamic("M")
-    lanes_per_row = num_threads // BLOCK_M
-    topk_iters = (topk + lanes_per_row - 1) // lanes_per_row
+    k_iters = (K + BLOCK_K - 1) // BLOCK_K
     use_small_k = topk <= 8
+    use_tile_index = (not use_small_k) and HAS_LOGPROBS_GRAD
+    num_stages = 2 if use_tile_index else 3
+    num_edges = (N + BLOCK_N - 1) // BLOCK_N + 1
+    label_shape = [M, topk] if use_small_k else [T.ceildiv(M, BLOCK_M), num_edges + BLOCK_M * topk]
+    label_dtype = T.int64 if use_small_k or not _use_int32_query_index(N, topk, BLOCK_M, BLOCK_N) else T.int32
     bias_size = N if HAS_BIAS else 1
+    use_wg1 = (N > BLOCK_N) and (VOCAB_CHUNK > BLOCK_N)
+    if use_wg1:
+        eff_tiles = min(TILES_PER_CTA, VOCAB_CHUNK // BLOCK_N)
+        if eff_tiles < 2:
+            eff_tiles = 2
+        elif eff_tiles % 2 != 0:
+            eff_tiles += 1
+        tiles_per_wg = eff_tiles // 2
+    else:
+        eff_tiles = 1
+        tiles_per_wg = 1
+    vocab_per_cta = eff_tiles * BLOCK_N
+    use_pingpong_lock = use_wg1 and (K <= 2048)
+    swizzle_fp32 = T.Layout((BLOCK_M, BLOCK_N), lambda i, j: (i, j ^ ((i & 7) << 2)))
+
+    @T.macro
+    def run_consumer_wg(
+        wg_id,
+        labels,
+        bias,
+        max_logits,
+        sum_exp,
+        mean_logits,
+        grad_logprobs,
+        grad_logprobs_sum,
+        grad_entropy,
+        inv_temperature,
+        inv_softcap,
+        softcap,
+        vocab_offset,
+        dlogits,
+        A_s,
+        B_s,
+        dlogits_s,
+        dlogits_fp32_s,
+        bias_s,
+        label_col_s,
+        grad_lp_s,
+        any_hit_s,
+        full_bar,
+        empty_bar,
+        my_turn,
+        other_turn,
+        bx,
+        by,
+    ):
+        T.inc_max_nreg(232)
+        buf = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
+        max_f = T.alloc_fragment([BLOCK_M], T.float32)
+        inv_sum_f = T.alloc_fragment([BLOCK_M], T.float32)
+        mean_f = T.alloc_fragment([BLOCK_M], T.float32)
+        grad_ent_f = T.alloc_fragment([BLOCK_M], T.float32)
+        grad_lp_sum_f = T.alloc_fragment([BLOCK_M], T.float32)
+
+        for i in T.Parallel(BLOCK_M):
+            row = bx * BLOCK_M + i
+            max_f[i] = T.if_then_else(row < M, max_logits[row], 0.0)
+            inv_sum_f[i] = T.if_then_else(row < M, 1.0 / sum_exp[row], 0.0)
+            grad_lp_sum_f[i] = T.if_then_else(row < M, grad_logprobs_sum[row], 0.0) if HAS_LOGPROBS_GRAD else 0.0
+            mean_f[i] = T.if_then_else(row < M, mean_logits[row], 0.0) if HAS_ENTROPY_GRAD else 0.0
+            grad_ent_f[i] = T.if_then_else(row < M, grad_entropy[row], 0.0) if HAS_ENTROPY_GRAD else 0.0
+
+        for lt in T.Serial(tiles_per_wg):
+            vt = lt * 2 + wg_id
+            chunk_col_offset = by * vocab_per_cta + vt * BLOCK_N
+            local_vocab_offset = vocab_offset + chunk_col_offset
+            if (chunk_col_offset < VOCAB_CHUNK) & (local_vocab_offset < N):
+                if use_pingpong_lock:
+                    if wg_id == 0:
+                        if lt > 0:
+                            T.mbarrier_wait_parity(my_turn[0], (lt - 1) & 1)
+                    else:
+                        T.mbarrier_wait_parity(my_turn[0], lt & 1)
+
+                T.clear(buf)
+                for k_tile in T.Serial(k_iters):
+                    step = lt * k_iters + k_tile
+                    s = step % num_stages
+                    p = (step // num_stages) & 1
+                    T.mbarrier_wait_parity(full_bar[s], p)
+                    T.gemm(A_s[s, :, :], B_s[s, :, :], buf, transpose_B=True)
+                    T.mbarrier_arrive(empty_bar[s])
+
+                if use_pingpong_lock:
+                    T.mbarrier_arrive(other_turn[0])
+
+                if HAS_BIAS:
+                    for j in T.Parallel(BLOCK_N):
+                        bias_s[j] = T.if_then_else(local_vocab_offset + j < N, bias[local_vocab_offset + j], 0.0)
+
+                if not use_tile_index:
+                    for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                        row = bx * BLOCK_M + i
+                        local_vocab_id = local_vocab_offset + j
+                        is_valid = (row < M) & (local_vocab_id < N)
+                        raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
+                        if HAS_SOFTCAP:
+                            tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
+                            logit = tanh_val * (softcap * inv_temperature)
+                            dlogit_scale = (1.0 - tanh_val * tanh_val) * inv_temperature
+                        else:
+                            logit = raw_logit * inv_temperature
+                            dlogit_scale = inv_temperature
+                        prob = T.if_then_else(is_valid, T.exp(logit - max_f[i]) * inv_sum_f[i], 0.0)
+                        grad = T.alloc_var(T.float32, init=(-grad_lp_sum_f[i] * prob) if HAS_LOGPROBS_GRAD else 0.0)
+                        if HAS_ENTROPY_GRAD:
+                            grad -= grad_ent_f[i] * prob * (logit - mean_f[i])
+                        if use_small_k and HAS_LOGPROBS_GRAD:
+                            if any_hit_s[0] != 0:
+                                col_in_cta = vt * BLOCK_N + j
+                                for idx in T.unroll(topk):
+                                    if col_in_cta == label_col_s[i, idx]:
+                                        grad += grad_lp_s[i, idx]
+                        dlogits_s[i, j] = T.if_then_else(
+                            is_valid, T.cast(grad * dlogit_scale, dtype), T.cast(0.0, dtype)
+                        )
+                    T.copy(
+                        dlogits_s,
+                        dlogits[bx * BLOCK_M : (bx + 1) * BLOCK_M, chunk_col_offset : chunk_col_offset + BLOCK_N],
+                    )
+                else:
+                    tile = local_vocab_offset // BLOCK_N
+                    begin = T.cast(labels[bx, tile], T.int32)
+                    end = T.cast(labels[bx, tile + 1], T.int32)
+                    if begin < end:
+                        for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                            row = bx * BLOCK_M + i
+                            local_vocab_id = local_vocab_offset + j
+                            is_valid = (row < M) & (local_vocab_id < N)
+                            raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
+                            if HAS_SOFTCAP:
+                                tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
+                                logit = tanh_val * (softcap * inv_temperature)
+                                buf[i, j] = (1.0 - tanh_val * tanh_val) * inv_temperature
+                            else:
+                                logit = raw_logit * inv_temperature
+                            prob = T.if_then_else(is_valid, T.exp(logit - max_f[i]) * inv_sum_f[i], 0.0)
+                            grad = T.alloc_var(T.float32, init=-grad_lp_sum_f[i] * prob)
+                            if HAS_ENTROPY_GRAD:
+                                grad -= grad_ent_f[i] * prob * (logit - mean_f[i])
+                            dlogits_fp32_s[i, j] = T.if_then_else(
+                                is_valid, grad if HAS_SOFTCAP else grad * inv_temperature, 0.0
+                            )
+                        for step in T.Serial(T.ceildiv(end - begin, 128)):
+                            for lane in T.Parallel(128):
+                                pos = begin + step * 128 + lane
+                                if pos < end:
+                                    entry = labels[bx, pos]
+                                    query = entry // BLOCK_N
+                                    row_local = query // topk
+                                    g = grad_logprobs[bx * BLOCK_M + row_local, query % topk]
+                                    T.atomic_add(
+                                        dlogits_fp32_s[row_local, entry % BLOCK_N],
+                                        g if HAS_SOFTCAP else g * inv_temperature,
+                                    )
+                        for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                            is_valid = (bx * BLOCK_M + i < M) & (local_vocab_offset + j < N)
+                            val = dlogits_fp32_s[i, j] * buf[i, j] if HAS_SOFTCAP else dlogits_fp32_s[i, j]
+                            dlogits_s[i, j] = T.if_then_else(is_valid, T.cast(val, dtype), T.cast(0.0, dtype))
+                        T.copy(
+                            dlogits_s,
+                            dlogits[bx * BLOCK_M : (bx + 1) * BLOCK_M, chunk_col_offset : chunk_col_offset + BLOCK_N],
+                        )
+                    else:
+                        for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                            row = bx * BLOCK_M + i
+                            local_vocab_id = local_vocab_offset + j
+                            is_valid = (row < M) & (local_vocab_id < N)
+                            raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
+                            if HAS_SOFTCAP:
+                                tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
+                                logit = tanh_val * (softcap * inv_temperature)
+                                dlogit_scale = (1.0 - tanh_val * tanh_val) * inv_temperature
+                            else:
+                                logit = raw_logit * inv_temperature
+                                dlogit_scale = inv_temperature
+                            prob = T.if_then_else(is_valid, T.exp(logit - max_f[i]) * inv_sum_f[i], 0.0)
+                            grad = T.alloc_var(T.float32, init=-grad_lp_sum_f[i] * prob)
+                            if HAS_ENTROPY_GRAD:
+                                grad -= grad_ent_f[i] * prob * (logit - mean_f[i])
+                            dlogits_s[i, j] = T.if_then_else(
+                                is_valid, T.cast(grad * dlogit_scale, dtype), T.cast(0.0, dtype)
+                            )
+                        T.copy(
+                            dlogits_s,
+                            dlogits[bx * BLOCK_M : (bx + 1) * BLOCK_M, chunk_col_offset : chunk_col_offset + BLOCK_N],
+                        )
 
     @T.prim_func
     def linear_cross_entropy_bwd_dlogits_sm90_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
-        labels: T.Tensor([M, topk], T.int64),
+        labels: T.Tensor(label_shape, label_dtype),
         bias: T.Tensor([bias_size], T.float32),
         max_logits: T.Tensor([M], T.float32),
         sum_exp: T.Tensor([M], T.float32),
@@ -1409,131 +1914,202 @@ def linear_cross_entropy_bwd_dlogits_sm90(
     ):
         with T.Kernel(
             T.ceildiv(M, BLOCK_M),
-            VOCAB_CHUNK // BLOCK_N,
+            T.min(T.ceildiv(VOCAB_CHUNK, vocab_per_cta), T.ceildiv(N - vocab_offset, vocab_per_cta)),
             threads=num_threads,
         ) as (bx, by):
-            hidden_shared = T.alloc_shared([BLOCK_M, BLOCK_K], dtype)
-            weight_shared = T.alloc_shared([BLOCK_N, BLOCK_K], dtype)
-            buf = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
-
-            if not use_small_k and HAS_LOGPROBS_GRAD:
-                dlogits_fp32_s = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
-            dlogits_s = T.alloc_shared([BLOCK_M, BLOCK_N], dtype)
-
-            max_s = T.alloc_shared([BLOCK_M], T.float32)
-            inv_sum_s = T.alloc_shared([BLOCK_M], T.float32)
-            mean_s = T.alloc_shared([BLOCK_M], T.float32)
-            grad_ent_s = T.alloc_shared([BLOCK_M], T.float32)
-            grad_lp_sum_s = T.alloc_shared([BLOCK_M], T.float32)
+            A0 = T.alloc_shared([num_stages, BLOCK_M, BLOCK_K], dtype)
+            B0 = T.alloc_shared([num_stages, BLOCK_N, BLOCK_K], dtype)
+            if use_wg1:
+                A1 = T.alloc_shared([num_stages, BLOCK_M, BLOCK_K], dtype)
+                B1 = T.alloc_shared([num_stages, BLOCK_N, BLOCK_K], dtype)
+            dlogits_s0 = T.alloc_shared([BLOCK_M, BLOCK_N], dtype)
+            if use_wg1:
+                dlogits_s1 = T.alloc_shared([BLOCK_M, BLOCK_N], dtype)
+            if use_tile_index:
+                dlogits_fp32_s0 = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
+                T.annotate_layout({dlogits_fp32_s0: swizzle_fp32})
+                if use_wg1:
+                    dlogits_fp32_s1 = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
+                    T.annotate_layout({dlogits_fp32_s1: swizzle_fp32})
+            else:
+                dlogits_fp32_s0 = T.alloc_shared([1], T.float32)
+                if use_wg1:
+                    dlogits_fp32_s1 = T.alloc_shared([1], T.float32)
             if HAS_BIAS:
-                bias_s = T.alloc_shared([BLOCK_N], T.float32)
+                bias_s0 = T.alloc_shared([BLOCK_N], T.float32)
+                if use_wg1:
+                    bias_s1 = T.alloc_shared([BLOCK_N], T.float32)
+            else:
+                bias_s0 = T.alloc_shared([1], T.float32)
+                if use_wg1:
+                    bias_s1 = T.alloc_shared([1], T.float32)
             if use_small_k and HAS_LOGPROBS_GRAD:
-                label_col_s = T.alloc_shared([BLOCK_M, topk], T.int64)
+                label_col_s = T.alloc_shared([BLOCK_M, topk], T.int32)
                 grad_lp_s = T.alloc_shared([BLOCK_M, topk], T.float32)
+                any_hit_s = T.alloc_shared([1], T.int32)
+            else:
+                label_col_s = T.alloc_shared([1], T.int32)
+                grad_lp_s = T.alloc_shared([1], T.float32)
+                any_hit_s = T.alloc_shared([1], T.int32)
 
+            full0 = T.alloc_barrier([1] * num_stages)
+            empty0 = T.alloc_barrier([128] * num_stages)
+            full1 = T.alloc_barrier([1] * num_stages)
+            empty1 = T.alloc_barrier([128] * num_stages)
+            turn0 = T.alloc_barrier([128])
+            turn1 = T.alloc_barrier([128])
+            any_init_bar = T.alloc_barrier([1])
+            label_ready = T.alloc_barrier([128])
+
+            tx = T.get_thread_binding()
             T.use_swizzle(8)
-            local_vocab_offset = vocab_offset + by * BLOCK_N
-            tile_global_vocab = vocab_start + local_vocab_offset
 
-            T.clear(buf)
-            for k_tile in T.Pipelined(T.ceildiv(K, BLOCK_K), num_stages=num_stages):
-                T.copy(hidden[bx * BLOCK_M, k_tile * BLOCK_K], hidden_shared)
-                T.copy(weight[local_vocab_offset, k_tile * BLOCK_K], weight_shared)
-                T.gemm(hidden_shared, weight_shared, buf, transpose_B=True)
-
-            for i in T.Parallel(BLOCK_M):
-                row = bx * BLOCK_M + i
-                max_s[i] = T.if_then_else(row < M, max_logits[row], 0.0)
-                inv_sum_s[i] = T.if_then_else(row < M, 1.0 / sum_exp[row], 0.0)
-                if HAS_LOGPROBS_GRAD:
-                    grad_lp_sum_s[i] = T.if_then_else(row < M, grad_logprobs_sum[row], 0.0)
-                else:
-                    grad_lp_sum_s[i] = 0.0
-                if HAS_ENTROPY_GRAD:
-                    mean_s[i] = T.if_then_else(row < M, mean_logits[row], 0.0)
-                    grad_ent_s[i] = T.if_then_else(row < M, grad_entropy[row], 0.0)
-                else:
-                    mean_s[i] = 0.0
-                    grad_ent_s[i] = 0.0
-
-            if HAS_BIAS:
-                for j in T.Parallel(BLOCK_N):
-                    bias_s[j] = T.if_then_else(local_vocab_offset + j < N, bias[local_vocab_offset + j], 0.0)
-
-            if use_small_k and HAS_LOGPROBS_GRAD:
-                for i, idx in T.Parallel(BLOCK_M, topk):
-                    row = bx * BLOCK_M + i
-                    label_col_s[i, idx] = T.if_then_else(row < M, labels[row, idx] - tile_global_vocab, -1)
-                    grad_lp_s[i, idx] = T.if_then_else(row < M, grad_logprobs[row, idx], 0.0)
-
-            if use_small_k or not HAS_LOGPROBS_GRAD:
-                for i, j in T.Parallel(BLOCK_M, BLOCK_N):
-                    row = bx * BLOCK_M + i
-                    local_vocab_id = local_vocab_offset + j
-                    is_valid = (row < M) & (local_vocab_id < N)
-                    raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
-                    if HAS_SOFTCAP:
-                        tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
-                        logit = tanh_val * (softcap * inv_temperature)
-                        dlogit_scale = (1.0 - tanh_val * tanh_val) * inv_temperature
-                    else:
-                        logit = raw_logit * inv_temperature
-                        dlogit_scale = inv_temperature
-                    prob = T.if_then_else(is_valid, T.exp(logit - max_s[i]) * inv_sum_s[i], 0.0)
-                    grad = T.alloc_var(T.float32, init=-grad_lp_sum_s[i] * prob)
-                    if HAS_ENTROPY_GRAD:
-                        grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
+            if tx >= 256:
+                with T.ws(2):
+                    T.dec_max_nreg(40)
                     if use_small_k and HAS_LOGPROBS_GRAD:
-                        for idx in T.unroll(topk):
-                            if j == label_col_s[i, idx]:
-                                grad += grad_lp_s[i, idx]
-                    dlogits_s[i, j] = T.if_then_else(
-                        is_valid,
-                        T.cast(grad * dlogit_scale, dtype),
-                        T.cast(0.0, dtype),
+                        if tx == 256:
+                            any_hit_s[0] = 0
+                            T.mbarrier_arrive(any_init_bar[0])
+                        T.mbarrier_wait_parity(any_init_bar[0], 0)
+                        cta_local_base = vocab_offset + by * vocab_per_cta
+                        cta_global_vocab = vocab_start + cta_local_base
+                        cta_valid_cols = T.min(vocab_per_cta, N - cta_local_base)
+                        for i, idx in T.Parallel(BLOCK_M, topk):
+                            row = bx * BLOCK_M + i
+                            col = T.if_then_else(row < M, labels[row, idx] - cta_global_vocab, T.int64(-1))
+                            in_cta = (col >= 0) & (col < cta_valid_cols)
+                            label_col_s[i, idx] = T.if_then_else(in_cta, T.cast(col, T.int32), -1)
+                            grad_lp_s[i, idx] = T.if_then_else(in_cta, grad_logprobs[row, idx], 0.0)
+                            if in_cta:
+                                any_hit_s[0] = 1
+                        T.mbarrier_arrive(label_ready[0])
+
+                    if tx == 256:
+                        for lt in T.Serial(tiles_per_wg):
+                            vt = lt * 2
+                            chunk_col_offset = by * vocab_per_cta + vt * BLOCK_N
+                            local_vocab_offset = vocab_offset + chunk_col_offset
+                            if (chunk_col_offset < VOCAB_CHUNK) & (local_vocab_offset < N):
+                                for k_tile in T.Serial(k_iters):
+                                    step = lt * k_iters + k_tile
+                                    s = step % num_stages
+                                    p = (step // num_stages) & 1
+                                    T.mbarrier_wait_parity(empty0[s], p ^ 1)
+                                    T.tma_copy(
+                                        hidden[
+                                            bx * BLOCK_M : (bx + 1) * BLOCK_M,
+                                            k_tile * BLOCK_K : (k_tile + 1) * BLOCK_K,
+                                        ],
+                                        A0[s, :, :],
+                                        barrier=full0[s],
+                                    )
+                                    T.tma_copy(
+                                        weight[
+                                            local_vocab_offset : local_vocab_offset + BLOCK_N,
+                                            k_tile * BLOCK_K : (k_tile + 1) * BLOCK_K,
+                                        ],
+                                        B0[s, :, :],
+                                        barrier=full0[s],
+                                    )
+                                    T.mbarrier_arrive(full0[s])
+                    elif use_wg1 and tx == 288:
+                        for lt in T.Serial(tiles_per_wg):
+                            vt = lt * 2 + 1
+                            chunk_col_offset = by * vocab_per_cta + vt * BLOCK_N
+                            local_vocab_offset = vocab_offset + chunk_col_offset
+                            if (chunk_col_offset < VOCAB_CHUNK) & (local_vocab_offset < N):
+                                for k_tile in T.Serial(k_iters):
+                                    step = lt * k_iters + k_tile
+                                    s = step % num_stages
+                                    p = (step // num_stages) & 1
+                                    T.mbarrier_wait_parity(empty1[s], p ^ 1)
+                                    T.tma_copy(
+                                        hidden[
+                                            bx * BLOCK_M : (bx + 1) * BLOCK_M,
+                                            k_tile * BLOCK_K : (k_tile + 1) * BLOCK_K,
+                                        ],
+                                        A1[s, :, :],
+                                        barrier=full1[s],
+                                    )
+                                    T.tma_copy(
+                                        weight[
+                                            local_vocab_offset : local_vocab_offset + BLOCK_N,
+                                            k_tile * BLOCK_K : (k_tile + 1) * BLOCK_K,
+                                        ],
+                                        B1[s, :, :],
+                                        barrier=full1[s],
+                                    )
+                                    T.mbarrier_arrive(full1[s])
+            elif tx < 128:
+                with T.ws(0):
+                    if use_small_k and HAS_LOGPROBS_GRAD:
+                        T.mbarrier_wait_parity(label_ready[0], 0)
+                    run_consumer_wg(
+                        0,
+                        labels,
+                        bias,
+                        max_logits,
+                        sum_exp,
+                        mean_logits,
+                        grad_logprobs,
+                        grad_logprobs_sum,
+                        grad_entropy,
+                        inv_temperature,
+                        inv_softcap,
+                        softcap,
+                        vocab_offset,
+                        dlogits,
+                        A0,
+                        B0,
+                        dlogits_s0,
+                        dlogits_fp32_s0,
+                        bias_s0,
+                        label_col_s,
+                        grad_lp_s,
+                        any_hit_s,
+                        full0,
+                        empty0,
+                        turn0,
+                        turn1,
+                        bx,
+                        by,
                     )
             else:
-                for i, j in T.Parallel(BLOCK_M, BLOCK_N):
-                    row = bx * BLOCK_M + i
-                    local_vocab_id = local_vocab_offset + j
-                    is_valid = (row < M) & (local_vocab_id < N)
-                    raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
-                    if HAS_SOFTCAP:
-                        tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
-                        logit = tanh_val * (softcap * inv_temperature)
-                        buf[i, j] = 1.0 - tanh_val * tanh_val
-                    else:
-                        logit = raw_logit * inv_temperature
-                    prob = T.if_then_else(is_valid, T.exp(logit - max_s[i]) * inv_sum_s[i], 0.0)
-                    grad = -grad_lp_sum_s[i] * prob
-                    if HAS_ENTROPY_GRAD:
-                        grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
-                    dlogits_fp32_s[i, j] = T.if_then_else(is_valid, grad, 0.0)
-
-                # TODO(sm90): Replace full per-tile label scan with tile-indexed queries
-                # (BLOCK_M=128, BLOCK_N=128); also check whether aliasing dlogits_fp32_s after
-                # max_s/inv_sum_s/mean_s/grad_*_s (via buf -> T.copy when not HAS_SOFTCAP) improves occupancy.
-                for kt in T.Serial(topk_iters):
-                    for i, lane in T.Parallel(BLOCK_M, lanes_per_row):
-                        row = bx * BLOCK_M + i
-                        idx = kt * lanes_per_row + lane
-                        if (row < M) & (idx < topk):
-                            col = labels[row, idx] - tile_global_vocab
-                            if (col >= 0) & (col < BLOCK_N) & (local_vocab_offset + col < N):
-                                T.atomic_add(dlogits_fp32_s[i, col], grad_logprobs[row, idx])
-
-                for i, j in T.Parallel(BLOCK_M, BLOCK_N):
-                    row = bx * BLOCK_M + i
-                    local_vocab_id = local_vocab_offset + j
-                    is_valid = (row < M) & (local_vocab_id < N)
-                    dlogit_scale = buf[i, j] * inv_temperature if HAS_SOFTCAP else inv_temperature
-                    dlogits_s[i, j] = T.if_then_else(
-                        is_valid,
-                        T.cast(dlogits_fp32_s[i, j] * dlogit_scale, dtype),
-                        T.cast(0.0, dtype),
-                    )
-
-            T.copy(dlogits_s, dlogits[bx * BLOCK_M, by * BLOCK_N])
+                if use_wg1:
+                    with T.ws(1):
+                        if use_small_k and HAS_LOGPROBS_GRAD:
+                            T.mbarrier_wait_parity(label_ready[0], 0)
+                        run_consumer_wg(
+                            1,
+                            labels,
+                            bias,
+                            max_logits,
+                            sum_exp,
+                            mean_logits,
+                            grad_logprobs,
+                            grad_logprobs_sum,
+                            grad_entropy,
+                            inv_temperature,
+                            inv_softcap,
+                            softcap,
+                            vocab_offset,
+                            dlogits,
+                            A1,
+                            B1,
+                            dlogits_s1,
+                            dlogits_fp32_s1,
+                            bias_s1,
+                            label_col_s,
+                            grad_lp_s,
+                            any_hit_s,
+                            full1,
+                            empty1,
+                            turn1,
+                            turn0,
+                            bx,
+                            by,
+                        )
 
     return linear_cross_entropy_bwd_dlogits_sm90_kernel
 

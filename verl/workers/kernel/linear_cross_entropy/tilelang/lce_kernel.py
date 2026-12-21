@@ -62,6 +62,8 @@ def _get_backend_kernels(device_type: str):
 
 _GENERIC_ROWS = 64
 _GENERIC_COLS = 128
+_SM90_ROWS = 64
+_SM90_COLS = 128
 _SM100_ROWS = 128
 _SM100_COLS = 256
 
@@ -219,7 +221,9 @@ class LinearCrossEntropy(torch.autograd.Function):
 
         arch_tier = _cuda_arch_tier(hidden.device, hidden_size, hidden.dtype)
         if arch_tier == "sm90":
-            vocab_per_cta = 128
+            # Keep 4 vocab tiles per CTA (512 cols) across 2 consumer warpgroups so
+            # ping-pong epilogue work overlaps with WGMMA and partial_* shrinks 4x.
+            vocab_per_cta = 512
         elif arch_tier == "sm100":
             # Keep 4 vocab tiles per CTA (1024 cols) so warp-specialized 2-stage TMEM
             # overlaps epilogue work with the next tile's tcgen05 GEMM.
@@ -253,8 +257,8 @@ class LinearCrossEntropy(torch.autograd.Function):
                 HAS_SOFTCAP=has_softcap,
             )
         elif arch_tier == "sm90":
-            # TODO(sm90): Reuse _index_queries_by_tile with (BLOCK_M=128, BLOCK_N=128) for topk > 8
-            # in SM90 fwd/bwd kernels and skip shared-memory staging on tiles with begin == end.
+            if topk > 8:
+                labels = _index_queries_by_tile(labels, vocab_start, local_vocab_size, _SM90_ROWS, _SM90_COLS)
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop_sm90(
                 local_vocab_size,
                 hidden_size,
@@ -439,7 +443,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         if arch_tier == "sm100":
             block_n = _SM100_COLS
         elif arch_tier == "sm90":
-            block_n = 128
+            block_n = _SM90_COLS
         elif num_tokens >= 8192 and topk <= 8 and hidden.device.type != "cuda":
             block_m, block_n, block_k = 128, 256, 64
             num_threads, num_stages, min_blocks_per_sm = 256, 2, 1
