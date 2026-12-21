@@ -170,6 +170,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             )
         model_inputs["routed_experts"] = targets.unsqueeze(0)
         return model_inputs, output_args
+
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         weights, peft_config = super()._get_per_tensor_param(
             layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
