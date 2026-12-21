@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
@@ -24,13 +25,16 @@ from transfer_queue import KVBatchMeta
 from verl.trainer.ppo.padding_utils import construct_minimal_padding_template
 from verl.trainer.ppo.utils import validate_minibatching_config
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+from verl.trainer.utils.config import validate_config
 from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
 from verl.utils.tensor import seqlen_balancing as sb
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.batch_plan import DISPATCH_PLAN_KEY, MICRO_PLAN_KEY, BatchPlanSpec
 from verl.utils.tensor.seqlen_balancing import build_mini_batch_windows, get_window_balanced_layout
 from verl.utils.tensor.tensordict_utils import PADDING_MASK_KEY
+from verl.workers.config.engine import McoreEngineConfig
 from verl.workers.engine.utils import prepare_micro_batches
+from verl.workers.utils.batch_plan import get_batch_plan_spec
 
 
 class _StubTrainer(PPOTrainer):
@@ -448,12 +452,56 @@ def test_static_update_uses_only_its_own_multiple(stub_padding):
         assert critic.extra_info["global_mini_batch_padding_counts"] == [8, 8, 9]
 
 
+def test_static_fixed_sample_preflight_and_partial_window(stub_padding):
+    with initialize_config_module(config_module="verl.trainer.config", version_base=None):
+        config = compose(
+            config_name="ppo_trainer",
+            overrides=[
+                "model_engine=megatron",
+                "trainer.n_gpus_per_node=4",
+                "trainer.nnodes=1",
+                "trainer.v1.mini_batch_mode=fixed_sample",
+                "data.train_batch_size=10",
+                "actor_rollout_ref.rollout.n=1",
+                "actor_rollout_ref.rollout.name=vllm",
+                "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=2",
+                "actor_rollout_ref.actor.use_dynamic_bsz=false",
+                "actor_rollout_ref.actor.megatron.tensor_model_parallel_size=2",
+                "actor_rollout_ref.actor.ppo_mini_batch_size=4",
+                "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2",
+            ],
+        )
+    validate_config(config, use_reference_policy=False, use_critic=False)
+    trainer = _trainer(config, use_critic=False)
+    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(
+        2, BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=2)
+    )
+    with _plan(trainer, _batch([f"p{i}_0_0" for i in range(10)])) as view:
+        assert len(view) == 12
+        for rank in view.extra_info[DISPATCH_PLAN_KEY]:
+            minis = rank["mini_batches"]
+            assert [mini["global_batch_size"] for mini in minis] == [4, 4, 2]
+            assert [len(mini["indices"]) for mini in minis] == [2, 2, 2]
+
+    # Prompt windows may be padded; invalid GPU meshes may not.
+    config.trainer.n_gpus_per_node = 3
+    with pytest.raises(AssertionError, match="model_parallel_size"):
+        validate_config(config, use_reference_policy=False, use_critic=False)
+    config.trainer.n_gpus_per_node = 4
+    config.trainer.v1.mini_batch_mode = "fixed_trajectory"
+    with pytest.raises(AssertionError, match="real_train_batch_size"):
+        validate_config(config, use_reference_policy=False, use_critic=False)
+
+
 @pytest.mark.parametrize(
     "mesh,update", [("actor", False), ("ref", False), ("train", False), ("actor", True), ("train", True)]
 )
-@pytest.mark.parametrize("rows,group_size,expected", [(10, 1, 16), (2, 1, 8), (18, 2, 32)])
+@pytest.mark.parametrize(
+    "rows,group_size,expected,precision",
+    [(10, 1, 16, {"fp8": "hybrid"}), (10, 1, 16, {"fp4": "e2m1"}), (2, 1, 8, {}), (18, 2, 32, {})],
+)
 def test_static_vpp_padding_makes_each_rank_micro_count_divisible(
-    mesh, update, rows, group_size, expected, stub_padding
+    mesh, update, rows, group_size, expected, precision, stub_padding
 ):
     config = _minibatching_config(dynamic=False)
     config.actor_rollout_ref.actor.ppo_mini_batch_size = rows
@@ -463,7 +511,19 @@ def test_static_vpp_padding_makes_each_rank_micro_count_divisible(
     config.critic.ppo_micro_batch_size_per_gpu = 2
     config.critic.forward_micro_batch_size_per_gpu = 2
     trainer = _trainer(config)
-    spec = BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=2, num_batches_divided_by=2)
+    engine = SimpleNamespace(tf_config=SimpleNamespace(microbatch_group_size_per_vp_stage=2, **precision))
+    spec, _ = get_batch_plan_spec(
+        engine,
+        McoreEngineConfig(
+            use_dynamic_bsz=False,
+            tensor_model_parallel_size=2,
+            pipeline_model_parallel_size=2,
+            virtual_pipeline_model_parallel_size=2,
+            micro_batch_size_per_gpu=2,
+            infer_micro_batch_size_per_gpu=2,
+        ),
+        forward_only=not update,
+    )
     group = {"actor": trainer.actor_rollout_wg, "ref": trainer.ref_policy_wg, "train": trainer.critic_wg}[mesh]
     group._dispatch_info[mesh] = _dispatch_infos(2, spec)
     batch = _batch([f"p{i}_0_0" for i in range(rows)])

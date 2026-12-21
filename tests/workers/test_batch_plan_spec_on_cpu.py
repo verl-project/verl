@@ -86,12 +86,13 @@ def test_megatron_cp_vpp_and_padding_constraints(contiguous, monkeypatch):
     )
 
 
-def test_dcp_and_quantized_megatron_keep_legacy_scheduler():
-    config = SimpleNamespace(strategy="megatron", dynamic_context_parallel=True)
+@pytest.mark.parametrize("precision", [{"fp8": "hybrid"}, {"fp4": "e2m1"}])
+def test_dcp_and_dynamic_quantized_megatron_keep_legacy_scheduler(precision):
+    config = SimpleNamespace(strategy="megatron", dynamic_context_parallel=True, use_dynamic_bsz=True)
     spec, reason = get_batch_plan_spec(None, config)
     assert spec is None and "DCP" in reason
     config.dynamic_context_parallel = False
-    engine = SimpleNamespace(tf_config=SimpleNamespace(fp8="hybrid"))
+    engine = SimpleNamespace(tf_config=SimpleNamespace(**precision))
     spec, reason = get_batch_plan_spec(engine, config)
     assert spec is None and "low-precision" in reason
 

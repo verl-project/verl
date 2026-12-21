@@ -71,8 +71,10 @@ contiguous fixed-size chunks. Workers consume the execution plan through shared
 tensor utilities; engine implementations and APIs are unchanged.
 
 Inference and `fixed_sample` windows receive independent zero-loss padding to fit
-the executing role's DP and micro-batch constraints. `fixed_trajectory` pads only
-its final window and requires its configured window size to fit those constraints.
+the executing role's DP and micro-batch constraints. In static `fixed_sample` mode,
+the configured prompt count need not be divisible by the physical row multiple.
+`fixed_trajectory` pads only its final window and requires its configured window
+size to fit those constraints.
 For static batching, every window must be divisible by
 `DP * micro_batch_size_per_gpu * force_group_size * VPP_micro_batch_divisor`.
 The VPP divisor defaults to 1 without virtual pipeline constraints. Thus 10
@@ -81,8 +83,9 @@ giving four micro-batches per rank. An incompatible `fixed_trajectory` window is
 rejected before dispatch; static plan errors do not retry the same rows through
 the legacy worker splitter.
 Plans carry real global trajectory counts for loss normalization and token counts
-for metrics. Unsupported schedulers (including Megatron DCP and low-precision
-recipe-specific packing) retain their original worker splitter.
+for metrics. Megatron DCP and dynamic FP8/FP4 packing retain their original worker
+splitter. Static FP8/FP4 batching with DCP disabled uses the same row-count and VPP
+constraints as other static Megatron batches.
 
 KK balancing is independent of the loss function. As with existing dynamic
 batching, losses using local means, token selection, or importance-weight

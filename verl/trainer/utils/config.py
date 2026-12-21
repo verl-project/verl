@@ -15,7 +15,7 @@
 
 from typing import Any, Literal, get_args
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from verl.utils.misc.config import omega_conf_to_dataclass
 
@@ -114,6 +114,8 @@ def validate_config(
         use_reference_policy (bool): is ref policy needed
         use_critic (bool): is critic needed
     """
+    from verl.trainer.ppo.utils import MINI_BATCH_MODE_FIXED_SAMPLE, validate_minibatching_config
+
     # number of GPUs total
     n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
 
@@ -136,12 +138,14 @@ def validate_config(
         else:
             minimal_bsz = n_gpus
 
-        # 1. Check total batch size for data correctness
-        real_train_batch_size = config.data.train_batch_size * config.actor_rollout_ref.rollout.n
-        assert real_train_batch_size % minimal_bsz == 0, (
-            f"real_train_batch_size ({real_train_batch_size}) must be divisible by minimal possible batch size "
-            f"({minimal_bsz})"
-        )
+        assert minimal_bsz > 0, f"minimal possible batch size must be positive, got {minimal_bsz}"
+        # fixed_sample counts prompts. The driver pads each materialized trajectory window before dispatch.
+        if OmegaConf.select(config, "trainer.v1.mini_batch_mode") != MINI_BATCH_MODE_FIXED_SAMPLE:
+            real_train_batch_size = config.data.train_batch_size * config.actor_rollout_ref.rollout.n
+            assert real_train_batch_size % minimal_bsz == 0, (
+                f"real_train_batch_size ({real_train_batch_size}) must be divisible by minimal possible batch size "
+                f"({minimal_bsz})"
+            )
 
     # A helper function to check "micro_batch_size" vs "micro_batch_size_per_gpu"
     # We throw an error if the user sets both. The new convention is "..._micro_batch_size_per_gpu".
@@ -193,8 +197,6 @@ def validate_config(
     if use_critic:
         critic_config = omega_conf_to_dataclass(config.critic)
         critic_config.validate(n_gpus, config.data.train_batch_size)
-
-    from verl.trainer.ppo.utils import validate_minibatching_config
 
     validate_minibatching_config(config, use_critic)
 

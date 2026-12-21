@@ -39,7 +39,8 @@ def get_batch_plan_spec(engine, config, *, forward_only=False) -> tuple[BatchPla
         if config.dynamic_context_parallel:
             return None, "Megatron DCP uses its own scheduler"
         tf_config = engine.tf_config
-        if getattr(tf_config, "fp8", None) or getattr(tf_config, "fp4", None):
+        # Static splits count rows; only dynamic token packing needs recipe-specific alignment.
+        if config.use_dynamic_bsz and (getattr(tf_config, "fp8", None) or getattr(tf_config, "fp4", None)):
             return None, "Megatron low-precision THD packing needs recipe-specific alignment"
         sp_size = config.context_parallel_size
         if (config.virtual_pipeline_model_parallel_size or 1) > 1:
