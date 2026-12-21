@@ -204,6 +204,23 @@ def test_qwen4_with_native_qwen3_vl_processor_accepts_text_only_inputs():
     torch.testing.assert_close(actual["mm_token_type_ids"], original["mm_token_type_ids"])
 
 
+def test_processor_with_explicit_token_input_skips_decode():
+    class TokenProcessor:
+        image_token_id = 11
+        video_token_id = 12
+
+        def __call__(self, *, input_ids, **kwargs):
+            from transformers import BatchFeature
+
+            return BatchFeature({"received_ids": input_ids})
+
+    worker = SimpleNamespace(processor=TokenProcessor(), tokenizer=None)
+    output = SimpleNamespace(multi_modal_data=None, mm_processor_kwargs={})
+    ids = torch.tensor([[1, 11, 11, 12, 12, 2]])
+    actual = AgentLoopWorker._compute_multi_modal_inputs(worker, output, ids)
+    assert actual["received_ids"].tolist() == [1, 11, 12, 2]
+
+
 def test_recompute_image_inputs_still_collapses_non_special_placeholders():
     processor = _make_processor(Qwen2VLProcessor, special_vision_tokens=False)
     images = [Image.new("RGB", (56, 56), color="red")]

@@ -19,7 +19,7 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI
 
-from verl.utils.tokenizer import get_processor_token_id, is_qwen4_moe_processor
+from verl.utils.tokenizer import collapse_vision_tokens, get_processor_token_id, uses_vision_token_expansion
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -113,18 +113,8 @@ def dedup_image_tokens(prompt_ids: list[int], processor, *, preserve_image_bound
     ```
     """
     match processor.__class__.__name__:
-        case name if is_qwen4_moe_processor(processor) or name in (
-            "Qwen2VLProcessor",
-            "Qwen2_5_VLProcessor",
-            "Qwen3VLProcessor",
-        ):
-            prompt_ids = np.array(prompt_ids)
-            mask = np.ones(len(prompt_ids), dtype=bool)
-            image_id = get_processor_token_id(processor, "image")
-            video_id = get_processor_token_id(processor, "video")
-            is_value = (prompt_ids == image_id) | (prompt_ids == video_id)
-            mask[1:] &= ~(is_value[1:] & is_value[:-1])
-            return prompt_ids[mask].tolist()
+        case _ if uses_vision_token_expansion(processor):
+            return collapse_vision_tokens(prompt_ids, processor)
         case "Gemma4Processor":
             prompt_ids = np.array(prompt_ids)
             is_image = prompt_ids == get_processor_token_id(processor, "image")

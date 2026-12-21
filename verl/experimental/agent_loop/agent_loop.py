@@ -28,7 +28,6 @@ and is designed to be fully replaceable by other agent frameworks such as:
 """
 
 import asyncio
-import inspect
 import logging
 import os
 import random
@@ -61,8 +60,8 @@ from verl.utils.profiler import simple_timer
 from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
+    collapse_vision_tokens,
     get_processor_token_id,
-    is_qwen4_moe_processor,
 )
 from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
 from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
@@ -1006,25 +1005,10 @@ class AgentLoopWorker:
             current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
             sequence_input = {"text": [current_text]}
         else:
-            # Collapse expanded vision placeholder runs back to a single placeholder
-            # per media item before decoding, so the processor re-expands cleanly.
-            # Collapse at the token-id level regardless of whether placeholders are
-            # registered as special tokens. Preserve them and their boundaries when
-            # decoding, so the processor can match each placeholder to its media.
-            image_token_id = get_processor_token_id(self.processor, "image")
-            video_token_id = get_processor_token_id(self.processor, "video")
-            collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
-            collapsed_ids, prev_id = [], None
-            for token_id in input_ids.reshape(-1).tolist():
-                if token_id in collapse_ids and token_id == prev_id:
-                    continue
-                collapsed_ids.append(token_id)
-                prev_id = token_id
-            # Qwen4 checkpoints can also use the native Qwen3VLProcessor, which expects text.
-            if is_qwen4_moe_processor(self.processor) and "input_ids" in inspect.signature(self.processor).parameters:
-                sequence_input = {"input_ids": collapsed_ids}
-            else:
-                sequence_input = {"text": [self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)]}
+            sequence_input = {
+                "input_ids": collapse_vision_tokens(input_ids.reshape(-1).tolist(), self.processor),
+                "tokenizer": self.tokenizer,
+            }
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,

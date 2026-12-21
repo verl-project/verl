@@ -13,8 +13,14 @@
 # limitations under the License.
 """Utils for tokenization."""
 
+import inspect
 import types
 import warnings
+from functools import lru_cache
+
+import numpy as np
+
+_VISION_PAD_PROCESSORS = frozenset({"Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor"})
 
 __all__ = [
     "hf_tokenizer",
@@ -22,7 +28,8 @@ __all__ = [
     "normalize_token_ids",
     "build_multimodal_processor_inputs",
     "get_processor_token_id",
-    "is_qwen4_moe_processor",
+    "collapse_vision_tokens",
+    "uses_vision_token_expansion",
 ]
 
 
@@ -63,9 +70,33 @@ def normalize_token_ids(tokenized_output) -> list[int]:
     return normalized_ids
 
 
-def is_qwen4_moe_processor(processor) -> bool:
-    """Identify Qwen4 MoE processors by the HF config bound in hf_processor."""
-    return getattr(getattr(processor, "config", None), "model_type", None) == "qwen4_moe"
+@lru_cache
+def _accepts_input_ids(processor_type: type) -> bool:
+    """Only pass trajectory IDs to processors with an explicit keyword for them."""
+    try:
+        params = inspect.signature(processor_type.__call__).parameters
+    except (TypeError, ValueError):
+        return False
+    ids = params.get("input_ids")
+    text = params.get("text")
+    return (
+        ids is not None
+        and ids.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        and (text is None or text.default is not inspect.Parameter.empty)
+    )
+
+
+def uses_vision_token_expansion(processor) -> bool:
+    """Recognize processors whose repeated image/video pads expand from one placeholder."""
+    if any(cls.__name__ in _VISION_PAD_PROCESSORS for cls in type(processor).__mro__):
+        return True
+    # A checkpoint may supply a custom processor for a known HF processor family.
+    model_type = getattr(getattr(processor, "config", None), "model_type", None)
+    if model_type is None:
+        return False
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+
+    return PROCESSOR_MAPPING_NAMES.get(model_type) in _VISION_PAD_PROCESSORS
 
 
 def get_processor_token_id(processor, token_name: str) -> int | None:
@@ -95,6 +126,19 @@ def get_processor_token_id(processor, token_name: str) -> int | None:
     return None
 
 
+def collapse_vision_tokens(token_ids: list[int], processor) -> list[int]:
+    """Collapse runs of the same visual placeholder, preserving media boundaries."""
+    image_id = get_processor_token_id(processor, "image")
+    video_id = get_processor_token_id(processor, "video")
+    if image_id is None and video_id is None:
+        return token_ids
+    ids = np.asarray(token_ids)
+    visual = (ids == image_id) | (ids == video_id)
+    keep = np.ones(len(ids), dtype=bool)
+    keep[1:] = ~(visual[1:] & (ids[1:] == ids[:-1]))
+    return ids[keep].tolist()
+
+
 def _split_videos_and_metadata(videos):
     if videos is None:
         return None, None
@@ -110,16 +154,16 @@ def build_multimodal_processor_inputs(
     *,
     text=None,
     input_ids=None,
+    tokenizer=None,
     images=None,
     videos=None,
     audio=None,
     mm_processor_kwargs=None,
     return_tensors: str = "pt",
 ):
-    """Build kwargs for multimodal processor calls.
+    """Process text or trajectory IDs together with the associated media.
 
-    This keeps the existing VL flow intact while extending it with audio-aware
-    paths for processors that accept audio inputs.
+    Preserve special tokens when decoding IDs for text-only processor interfaces.
     """
     processor_kwargs = dict(mm_processor_kwargs or {})
     if audio is not None and "sampling_rate" not in processor_kwargs:
@@ -134,6 +178,10 @@ def build_multimodal_processor_inputs(
         processor_kwargs.setdefault("video_metadata", video_metadata)
         processor_kwargs.setdefault("do_sample_frames", False)
 
+    if input_ids is not None and not _accepts_input_ids(type(processor)):
+        decoder = tokenizer if tokenizer is not None else processor.tokenizer
+        text = [decoder.decode(input_ids, skip_special_tokens=False)]
+        input_ids = None
     sequence_input = {"text": text} if input_ids is None else {"input_ids": input_ids}
     processor_inputs = {**sequence_input, "images": images, "videos": videos, **processor_kwargs}
     if audio is not None:
@@ -214,10 +262,6 @@ def hf_processor(name_or_path, **kwargs):
         processor.config = config
         model_class = None
         match processor.__class__.__name__:
-            case _ if is_qwen4_moe_processor(processor):
-                from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
-
-                model_class = Qwen4MoeModel
             case "Qwen2VLProcessor":
                 from transformers.models.qwen2_vl import Qwen2VLModel
 
@@ -244,6 +288,12 @@ def hf_processor(name_or_path, **kwargs):
                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                 # per-image-token check (which Qwen's processor lacks).
                 processor.validate_inputs = lambda *args, **kwargs: None
+            case _ if uses_vision_token_expansion(processor):
+                # Resolve the matching RoPE implementation for custom checkpoint processors.
+                from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+                from transformers.models.auto.modeling_auto import MODEL_MAPPING
+
+                model_class = MODEL_MAPPING[CONFIG_MAPPING[config.model_type]]
             case _:
                 raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
 

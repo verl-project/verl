@@ -14,11 +14,12 @@
 
 from .tokenizer import (
     build_multimodal_processor_inputs,
+    collapse_vision_tokens,
     get_processor_token_id,
     hf_processor,
     hf_tokenizer,
-    is_qwen4_moe_processor,
     normalize_token_ids,
+    uses_vision_token_expansion,
 )
 
 __all__ = [
@@ -27,5 +28,6 @@ __all__ = [
     "normalize_token_ids",
     "build_multimodal_processor_inputs",
     "get_processor_token_id",
-    "is_qwen4_moe_processor",
+    "collapse_vision_tokens",
+    "uses_vision_token_expansion",
 ]
