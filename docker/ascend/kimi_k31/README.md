@@ -1,32 +1,38 @@
-# Kimi K3.1 validated Ascend runtime
+# Kimi K3.1 on Ascend 950DT: public-source build
 
-`../Dockerfile.kimi_k31` packages the tested Ascend 950DT environment. It follows the repository's Ascend image layout, with CANN, Python dependencies, training/rollout backends and verl in the image. Model checkpoints, datasets, host drivers and credentials are excluded.
-
-This is an offline snapshot build. The tested CANN build and Kimi-enabled vLLM-Ascend sources are not reproducible by installing their version strings alone. Use the recorded base image and runtime archive; a generic CANN image or an unmodified vLLM-Ascend checkout is not an equivalent substitute.
-
-| Component | Tested version |
-| --- | --- |
-| Architecture / OS / Python | aarch64 / openEuler 24.03 / 3.12.13 |
-| CANN | 9.2.0, captured toolkit build |
-| PyTorch / torch-npu | 2.10.0+cpu / 2.10.0.post6 |
-| Transformers / Ray | 5.14.1 / 2.48.0 |
-| vLLM | 0.30.0, captured Kimi-enabled sources |
-| vLLM-Ascend | captured 0.30.0 development sources |
-| FLA NPU | flash-linear-attention-npu-a5 26.11.0 |
-| FSDPTurbo | 1b62e3cd451fc6a8a4e5a99e9f41cb2c11572407 plus the recorded DSA key-dtype fix |
-
-The base image is `codex-kimi-k31:tnd-20261219`, image ID `sha256:d734860acf791af92d0a35cdf17a0f1bf1946c227438b487ecf9b2c585faf88c`. Load its exported archive before building on another host. `runtime-manifest.json` in the resulting image records dependency source paths and file hashes. `SHA256SUMS` verifies both build archives.
+Build `docker/ascend/Dockerfile.kimi_k31` from the root of the PR checkout:
 
 ```bash
-docker build --network none -f docker/ascend/Dockerfile.kimi_k31 \
-  --build-arg BASE_IMAGE=codex-kimi-k31:tnd-20261219 \
-  -t kimi-k31:validated /path/to/validated-build-context
+docker build --pull --network host \
+  -f docker/ascend/Dockerfile.kimi_k31 \
+  -t verl-kimi-k31:source .
 ```
 
-The build context contains `runtime.tar.gz`, `verl.tar.gz`, `runtime.sha256`, `verl.sha256` and the combined `SHA256SUMS`. Keep these immutable artifacts with the image. The runtime archive contains the resolved Python packages and native operators, and the verl archive contains the source snapshot without Git metadata or runtime observers. Separate unpack stages allow source-only rebuilds to reuse the much larger runtime layer.
+The base is the official `quay.io/ascend/vllm-ascend:v0.30.0.post2-a5` image. See the [official 950DT image instructions](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/getting_started/quick_start/ascend_image/atlas-950dt.inc.md) and [Kimi K3.1 Pro support documentation](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Kimi-K3.1-Pro.md). The host needs compatible Ascend drivers, firmware and Ascend Docker Runtime; the image supplies the user-space CANN and Torch stack.
 
-At runtime, expose the Ascend devices and mount the host driver and DCMI read-only, as for the repository's other Ascend images. Mount model/data/output directories separately. Use an empty read-only mount at `/home/cann/920_b111/cann-9.2.0/opp/vendors/cust`; the historical toolkit vendor directory must remain isolated. The image includes the toolkit itself, so do not replace it with an unrelated host CANN installation.
+| Component | Public source / build ref |
+| --- | --- |
+| vLLM | [vllm-project/vllm](https://github.com/vllm-project/vllm), `v0.30.0` |
+| vLLM-Ascend | [vllm-project/vllm-ascend](https://github.com/vllm-project/vllm-ascend), `v0.30.0.post2` |
+| FSDPTurbo | [Ascend/FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo), `1d37d213074f0e140137be3abdeb807e732cf05b` |
+| FLA NPU | [flashserve/flash-linear-attention-npu](https://github.com/flashserve/flash-linear-attention-npu), `3ecae21d8a69f3a88ec657fc295a028b211b9da5` |
+| verl | This checkout, copied as the Docker build context |
 
-The default command opens Bash. For a non-interactive command, pass it after the image name. The entrypoint selects one Python environment and the matching FLA OPP before any framework imports. `docker exec` does not rerun the entrypoint; invoke `bash /opt/kimi-runtime/entrypoint.sh <command>` explicitly when starting another process with `docker exec`.
+vLLM and vLLM-Ascend are rebuilt, including Ascend custom kernels. FLA builds its A5 wheel from source with `FLA_NPU_SOC=ascend950`; FSDPTurbo is installed from a locally built source wheel. Ordinary Python dependencies come from their public package distributions. There are no runtime archives, private base tags, copied server packages, mounted source dependencies or checkpoint/data files in the recipe. The default build leaves the official image's matching Torch/TorchNPU/triton-ascend versions constrained; it excludes verl's unrelated shared triton pin from the image-specific requirements.
 
-The 28-node launcher is `/opt/verl/examples/grpo_trainer/run_kimi_k31_28_nodes.sh`. Pass the model/data/output and network settings explicitly. The historical 224-device run and the reduced-expert validation runs are separate results; this image does not imply that full 28-node training has been repeated.
+`fsdpturbo-indexer-dtype.patch` is the two-line native dependency fix used with FP32 master weights: LayerNorm can return an FP32 index key under autocast while its query is BF16, and the fused indexer requires matching dtypes. `git apply --check` ensures that the patch matches the pinned source. No DSA implementation is duplicated in verl.
+
+Build refs and `BASE_IMAGE` are Docker build arguments. Keep the vLLM/vLLM-Ascend pair matched when changing them; do not combine unrelated nightly and release dependencies. For reproducibility, retain the resolved base digest from the build log, `/opt/kimi-source-refs.txt` and `/opt/kimi-python-packages.txt` from the image.
+
+The build checks native model imports, rollout architecture registration and required TorchNPU operator interfaces. These checks do not allocate an NPU or establish numerical correctness. Run the same check with the host driver available using the device/driver mounts recommended in the official image instructions:
+
+```bash
+docker run --rm --net host \
+  -e ASCEND_VISIBLE_DEVICES=0 \
+  verl-kimi-k31:source \
+  python /opt/verl/docker/ascend/kimi_k31/check_runtime.py
+```
+
+Models, datasets and outputs must be mounted separately. The entrypoint only initializes the image's CANN environment and source-built FLA operator path. It does not select a server-side Python environment or private operator tree.
+
+The historical 28-node settings are recorded in `examples/grpo_trainer/run_kimi_k31_28_nodes.sh`. That reproduction launcher still includes the original site's runtime preparation and operator checks; it must not be presented as a validated launcher for this new public stack. Public-stack build, image-expanded TND accuracy and full training validation are pending. The previous private snapshot's three-step result is not validation of this recipe.

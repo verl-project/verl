@@ -74,7 +74,7 @@ ref.fsdp_config.turbo_config.distributed.fsdp_plan.cpu_offload=True
 
 ## 运行环境
 
-验证环境的镜像构建入口见[docker/ascend/kimi_k31/README.md](../../../../docker/ascend/kimi_k31/README.md)及[Dockerfile.kimi_k31](../../../../docker/ascend/Dockerfile.kimi_k31)。它使用带校验和的运行时快照；模型和数据不打入镜像。
+验证环境的镜像构建入口见[docker/ascend/kimi_k31/README.md](../../../../docker/ascend/kimi_k31/README.md)及[Dockerfile.kimi_k31](../../../../docker/ascend/Dockerfile.kimi_k31)。它基于官方 vLLM-Ascend 950DT 镜像从公开源码构建后端；新镜像的构建和训练验证仍在进行，不能沿用旧快照的验证结论。模型和数据不打入镜像。
 
 入口连接已经准备好的28机Ray集群。每个节点需要声明`NPU:8`、设备空闲，并能访问相同的模型、数据、依赖和任务输出目录。脚本不创建容器、不选择节点，也不启动或停止Ray。
 
