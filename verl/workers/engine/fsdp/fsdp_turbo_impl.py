@@ -93,7 +93,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         from fsdp_turbo.utils.dtype import get_dtype
 
-        from .frozen_ngram import init_frozen_ngram_model
+        from verl.workers.engine.fsdp.models.qwen4 import init_frozen_ngram_model
 
         config = self.model_config.hf_config
         if config.model_type != "qwen4_moe" or self._is_lora:
@@ -164,7 +164,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._uses_fsdp2_cpu_offload_policy = True
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
         if getattr(self.engine_config, "freeze_ple_embeddings", False):
-            from .frozen_ngram import materialize_frozen_tables
+            from verl.workers.engine.fsdp.models.qwen4 import materialize_frozen_tables
 
             materialize_frozen_tables(module, self.model_config.local_path)
         return module
@@ -246,7 +246,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         elif getattr(getattr(self, "engine_config", None), "freeze_ple_embeddings", False):
             from itertools import chain
 
-            from .frozen_ngram import iter_frozen_weights
+            from verl.workers.engine.fsdp.models.qwen4 import iter_frozen_weights
 
             # Only standalone HF exports need the frozen rows omitted from rollout sync.
             weights = chain(weights, iter_frozen_weights(self.module))

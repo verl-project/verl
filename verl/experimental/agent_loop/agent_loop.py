@@ -61,6 +61,7 @@ from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
     get_processor_token_id,
+    is_qwen4_moe_processor,
 )
 from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
 from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
@@ -1018,7 +1019,7 @@ class AgentLoopWorker:
                     continue
                 collapsed_ids.append(token_id)
                 prev_id = token_id
-            if type(self.processor).__name__ == "Qwen4VLProcessor":
+            if is_qwen4_moe_processor(self.processor):
                 # Qwen4 expands visual placeholders directly from token IDs.
                 sequence_input = {"input_ids": collapsed_ids}
             else:

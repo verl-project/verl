@@ -22,6 +22,7 @@ __all__ = [
     "normalize_token_ids",
     "build_multimodal_processor_inputs",
     "get_processor_token_id",
+    "is_qwen4_moe_processor",
 ]
 
 
@@ -60,6 +61,11 @@ def normalize_token_ids(tokenized_output) -> list[int]:
         except (TypeError, ValueError) as e:
             raise TypeError(f"token_id must be int-convertible, got {type(token_id).__name__}: {token_id!r}") from e
     return normalized_ids
+
+
+def is_qwen4_moe_processor(processor) -> bool:
+    """Identify Qwen4 MoE processors by the HF config bound in hf_processor."""
+    return getattr(getattr(processor, "config", None), "model_type", None) == "qwen4_moe"
 
 
 def get_processor_token_id(processor, token_name: str) -> int | None:
@@ -208,6 +214,10 @@ def hf_processor(name_or_path, **kwargs):
         processor.config = config
         model_class = None
         match processor.__class__.__name__:
+            case _ if is_qwen4_moe_processor(processor):
+                from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
+
+                model_class = Qwen4MoeModel
             case "Qwen2VLProcessor":
                 from transformers.models.qwen2_vl import Qwen2VLModel
 
@@ -216,10 +226,6 @@ def hf_processor(name_or_path, **kwargs):
                 from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
 
                 model_class = Qwen2_5_VLModel
-            case "Qwen4VLProcessor" if processor.config.model_type == "qwen4_moe":
-                from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
-
-                model_class = Qwen4MoeModel
             case "Qwen3VLProcessor":
                 from transformers.models.qwen3_vl import Qwen3VLModel
 
@@ -250,9 +256,4 @@ def hf_processor(name_or_path, **kwargs):
         # TODO(haibin.lin): try-catch should be removed after adding transformer version req to setup.py to avoid
         # silent failure
         warnings.warn(f"Failed to create processor: {e}. This may affect multimodal processing", stacklevel=1)
-    # Avoid load tokenizer, see:
-    # https://github.com/huggingface/transformers/blob/v4.49.0/src/transformers/models/auto/processing_auto.py#L344
-    if processor is not None and "Processor" not in processor.__class__.__name__:
-        processor = None
-
     return processor

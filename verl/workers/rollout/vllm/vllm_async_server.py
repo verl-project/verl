@@ -25,7 +25,6 @@ from pprint import pprint
 from typing import Any, Callable, Optional
 
 import ray
-import torch
 import vllm.entrypoints.cli.serve
 from packaging import version
 from ray.actor import ActorHandle
@@ -61,6 +60,7 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.config.rollout import validate_vllm_head_dtype
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -619,13 +619,7 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
-        hf_config = self.model_config.hf_config
-        if (
-            getattr(hf_config, "model_type", None) == "qwen4_moe"
-            and getattr(hf_config, "head_dtype", None) == "float32"
-            and getattr(vllm_config.model_config, "head_dtype", None) != torch.float32
-        ):
-            raise RuntimeError("Qwen4 FP32 head requires rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32")
+        validate_vllm_head_dtype(self.model_config.hf_config, vllm_config.model_config)
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group

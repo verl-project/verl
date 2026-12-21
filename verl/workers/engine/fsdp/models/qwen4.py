@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Frozen Qwen4 n-gram lookup shared by the local FSDP-Turbo ranks."""
+"""Frozen Qwen4 n-gram embeddings shared by ranks on the same host."""
 
 import json
 import logging
@@ -70,8 +70,7 @@ class FrozenNGramEmbedding(nn.Module):
             (f"{name.removesuffix('.weight')}.shard_{i}.weight", start, min(start + chunk, rows))
             for i, start in enumerate(range(0, rows, chunk))
         ]
-        # Deliberately neither a Parameter nor a buffer: .to(), FSDP, optimizer
-        # and rollout sync must never materialize the full table on device.
+        # Keep the CPU table out of module transfers, optimizer state and rollout sync.
         self.weight: torch.Tensor
 
     def forward(self, ids):
@@ -170,7 +169,7 @@ def materialize_frozen_tables(model, model_dir):
     tables = [m for m in model.modules() if isinstance(m, FrozenNGramEmbedding)]
     layouts = _gather([(t.parts, t.shape) for t in tables])
     if not tables or any(layout != layouts[0] for layout in layouts):
-        raise ValueError("Missing or inconsistent n-gram tables after FSDP wrapping")
+        raise ValueError("Missing or inconsistent n-gram tables across ranks")
 
     with ExitStack() as stack:
         paths = []

@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import torch
 from omegaconf import MISSING, DictConfig, OmegaConf
 
 from verl.base_config import BaseConfig
@@ -184,6 +185,16 @@ class RolloutQuantizationConfig(BaseConfig):
             model_path=model_path,
             moe_activation=self.moe_activation,
         )
+
+
+def validate_vllm_head_dtype(hf_config: Any, vllm_model_config: Any) -> None:
+    """Check the effective head dtype after vLLM has applied its HF overrides."""
+    if (
+        getattr(hf_config, "model_type", None) == "qwen4_moe"
+        and getattr(hf_config, "head_dtype", None) == "float32"
+        and getattr(vllm_model_config, "head_dtype", None) != torch.float32
+    ):
+        raise RuntimeError("Qwen4 FP32 head requires rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32")
 
 
 # vLLM KV connectors that key their store by vLLM's prefix block hashes, which carry the cache_salt.
