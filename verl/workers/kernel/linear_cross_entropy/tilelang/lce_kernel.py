@@ -62,25 +62,44 @@ def _get_backend_kernels(device_type: str):
 
 _GENERIC_ROWS = 64
 _GENERIC_COLS = 128
+_SM100_ROWS = 128
+_SM100_COLS = 256
 
 
-def _index_queries_by_tile(labels: torch.Tensor, vocab_start: int, vocab_size: int) -> torch.Tensor:
-    """Index local queries once per row block for both generic CUDA passes.
+def _use_int32_query_index(vocab_size: int, topk: int, block_m: int, block_n: int) -> bool:
+    num_edges = (vocab_size + block_n - 1) // block_n + 1
+    return (
+        vocab_size < (1 << 31) and (num_edges + block_m * topk) < (1 << 31) and (block_m * topk * block_n) < (1 << 31)
+    )
+
+
+def _index_queries_by_tile(
+    labels: torch.Tensor,
+    vocab_start: int,
+    vocab_size: int,
+    block_m: int = _GENERIC_ROWS,
+    block_n: int = _GENERIC_COLS,
+) -> torch.Tensor:
+    """Index local queries once per row block for both CUDA passes.
 
     Each block starts with offsets for its vocabulary tiles. The remaining entries
     encode (original query position, column in tile). Searching shard boundaries
     excludes other ranks and padding without dropping duplicate queries.
     """
     rows, topk = labels.shape
-    padding = -rows % _GENERIC_ROWS
+    use_int32 = _use_int32_query_index(vocab_size, topk, block_m, block_n)
+    index_dtype = torch.int32 if use_int32 else torch.int64
+    local_ids = labels.sub(vocab_start)
+    local_ids = torch.where((local_ids >= 0) & (local_ids < vocab_size), local_ids, vocab_size).to(index_dtype)
+    padding = -rows % block_m
     if padding:
-        labels = torch.nn.functional.pad(labels, (0, 0, 0, padding), value=vocab_start + vocab_size)
-    ids, positions = labels.view(-1, _GENERIC_ROWS * topk).sort(dim=1)
-    edges = torch.arange(0, vocab_size + _GENERIC_COLS, _GENERIC_COLS, device=labels.device)
-    edges.clamp_max_(vocab_size).add_(vocab_start)
-    offsets = torch.searchsorted(ids, edges.expand(ids.size(0), -1).contiguous())
-    columns = ids.sub_(vocab_start).remainder_(_GENERIC_COLS)
-    entries = positions.mul_(_GENERIC_COLS).add_(columns)
+        local_ids = torch.nn.functional.pad(local_ids, (0, 0, 0, padding), value=vocab_size)
+    ids, positions = local_ids.view(-1, block_m * topk).sort(dim=1)
+    edges = torch.arange(0, vocab_size + block_n, block_n, device=labels.device, dtype=index_dtype)
+    edges.clamp_max_(vocab_size)
+    offsets = torch.searchsorted(ids, edges.expand(ids.size(0), -1).contiguous(), out_int32=use_int32)
+    columns = ids.remainder_(block_n)
+    entries = positions.to(index_dtype).mul_(block_n).add_(columns)
     return torch.cat((offsets.add_(edges.numel()), entries), dim=1)
 
 
@@ -201,10 +220,10 @@ class LinearCrossEntropy(torch.autograd.Function):
         arch_tier = _cuda_arch_tier(hidden.device, hidden_size, hidden.dtype)
         if arch_tier == "sm90":
             vocab_per_cta = 128
-        elif arch_tier == "sm100" and topk > 8:
-            # Keep a single vocab tile per CTA so the epilogue logit staging buffer aliases
-            # the 5-stage TMA pipeline shared memory instead of shrinking num_stages.
-            vocab_per_cta = 256
+        elif arch_tier == "sm100":
+            # Keep 4 vocab tiles per CTA (1024 cols) so warp-specialized 2-stage TMEM
+            # overlaps epilogue work with the next tile's tcgen05 GEMM.
+            vocab_per_cta = 1024
         elif arch_tier == "generic" and hidden.device.type == "cuda" and topk > 8:
             # Keep a single vocab tile per CTA so logits_s aliases the GEMM shared-memory
             # buffers instead of adding 32 KB per CTA and lowering occupancy.
@@ -222,8 +241,8 @@ class LinearCrossEntropy(torch.autograd.Function):
         target_logits = torch.zeros((num_tokens, topk), dtype=torch.float32, device=hidden.device)
 
         if arch_tier == "sm100":
-            # TODO(sm100): Reuse _index_queries_by_tile with (BLOCK_M=128, BLOCK_N=256) for topk > 8
-            # in SM100 fwd/bwd kernels and skip shared-memory staging on tiles with begin == end.
+            if topk > 8:
+                labels = _index_queries_by_tile(labels, vocab_start, local_vocab_size, _SM100_ROWS, _SM100_COLS)
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop_sm100(
                 local_vocab_size,
                 hidden_size,
@@ -418,7 +437,7 @@ class LinearCrossEntropy(torch.autograd.Function):
 
         arch_tier = _cuda_arch_tier(hidden.device, hidden_size, hidden.dtype)
         if arch_tier == "sm100":
-            block_n = 256
+            block_n = _SM100_COLS
         elif arch_tier == "sm90":
             block_n = 128
         elif num_tokens >= 8192 and topk <= 8 and hidden.device.type != "cuda":

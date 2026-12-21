@@ -1198,6 +1198,40 @@ def test_tilelang_generic_multilabel_tiles(topk, dtype, softcap, entropy_only, i
         torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize(
+    ("rows", "topk", "dtype", "softcap", "entropy_only"),
+    [
+        (67, 9, torch.float16, None, False),
+        (129, 33, torch.bfloat16, 10.0, True),
+        (257, 129, torch.bfloat16, 10.0, False),
+    ],
+)
+def test_tilelang_sm100_multilabel_tiles(rows, topk, dtype, softcap, entropy_only, ieee_matmul):
+    """SM100 2-CTA fwd/bwd handle odd row blocks, repeated queries, and partial tail chunks."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda" or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100 tcgen05 kernel requires compute capability 10.x")
+
+    torch.manual_seed(73)
+    vocab, width = 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 255
+    ids[-1, :6] = ids.new_tensor([0, 255, 256, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+
+    actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+    expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    outputs = slice(1, None) if entropy_only else slice(None)
+    upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+    actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+    expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("arch_tier", ["sm100", "sm90", "generic"])
 @pytest.mark.parametrize("topk", [1, 12])
 def test_tilelang_confident_labels_non_positive_logprobs(arch_tier: str, topk: int):
