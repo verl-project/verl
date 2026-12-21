@@ -965,6 +965,59 @@ def test_hixl_async_connect_does_not_block_event_loop(hixl_env, monkeypatch):
         target.close()
 
 
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("second_op", ["write", "read"])
+def test_hixl_connect_failure_fences_queued_transfer(hixl_env, monkeypatch, raises, second_op):
+    """Both buckets using the failed registration must stop before transfer_async."""
+    _fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    started = threading.Event()
+    release = threading.Event()
+    original = initiator.engine.connect
+    calls = []
+
+    def fail_once(peer, timeout_in_millis):
+        calls.append(peer)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(5)
+            if raises:
+                raise RuntimeError("connect raised")
+            return 103900
+        return original(peer, timeout_in_millis=timeout_in_millis)
+
+    try:
+        slab = torch.zeros(32, dtype=torch.uint8)
+        region = target.register(slab).remote_region
+        src = initiator.register(torch.full((32,), 9, dtype=torch.uint8))
+        peer = initiator.add_peer(target.connect_info())
+        monkeypatch.setattr(initiator.engine, "connect", fail_once)
+
+        async def exercise():
+            first = asyncio.create_task(initiator.write_ranges(src, region, [(0, 0, 16)]))
+            assert await asyncio.to_thread(started.wait, 2)
+            transfer = getattr(initiator, f"{second_op}_ranges")
+            second = asyncio.create_task(transfer(src, region, [(16, 16, 16)]))
+            await asyncio.sleep(0)  # Queue the second transfer while the native connect is blocked.
+            release.set()
+            one, two = await asyncio.gather(first, second, return_exceptions=True)
+            assert isinstance(one, RuntimeError)
+            assert ("connect raised" if raises else "code=103900") in str(one)
+            assert isinstance(two, RuntimeError) and "registration" in str(two)
+            assert calls == [peer]
+            assert torch.all(slab == 0)
+            await initiator.write_ranges(src, region, [(0, 0, 32)])
+            assert calls == [peer, peer]
+            assert torch.all(slab == 9)
+
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        initiator.close()
+        target.close()
+
+
 def test_hixl_async_failure_keeps_newer_same_port_registration(hixl_env):
     fake, HixlEngine = hixl_env
     target1 = HixlEngine(role="target", host="127.0.0.1")

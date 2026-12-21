@@ -553,6 +553,9 @@ class HixlEngine(P2PEngine):
                 self._disconnect_raw(peer)
         return peer
 
+    def refresh_peers_after_local_registration(self) -> bool:
+        return True
+
     def invalidate_peer(self, peer: str) -> None:
         with self._peer_lock(peer):
             with self._state_lock:
@@ -625,12 +628,20 @@ class HixlEngine(P2PEngine):
             host_part, _, port_part = peer.rpartition(":")
             if not host_part or not port_part.isdigit() or int(port_part) <= 0:
                 raise RuntimeError(f"HIXL peer {peer!r} has no listening port; build the target with role='target'")
-            ret = self.engine.connect(peer, timeout_in_millis=self.connect_timeout_ms)
-            already = getattr(hixl, "ALREADY_CONNECTED", None)
-            if ret != hixl.SUCCESS and (already is None or ret != already):
-                # HixlCSClient::Connect prefetches and imports remote memory (ExportMem/ImportMem),
-                # so remote MEM_HOST under intra-node HCCS can fail at connect() time.
-                raise RuntimeError(f"HIXL connect({peer}) failed: code={ret}{self._host_memory_hint(region.kind)}")
+            try:
+                ret = self.engine.connect(peer, timeout_in_millis=self.connect_timeout_ms)
+                already = getattr(hixl, "ALREADY_CONNECTED", None)
+                if ret != hixl.SUCCESS and (already is None or ret != already):
+                    # HixlCSClient::Connect prefetches and imports remote memory (ExportMem/ImportMem),
+                    # so remote MEM_HOST under intra-node HCCS can fail at connect() time.
+                    raise RuntimeError(f"HIXL connect({peer}) failed: code={ret}{self._host_memory_hint(region.kind)}")
+            except Exception:
+                # Fence transfers already queued behind this failed connect. Keep the peer
+                # and its instance ID so a later explicit request can try again.
+                with self._state_lock:
+                    if self._known_peers.get(peer) is registration:
+                        self._known_peers[peer] = _PeerRegistration(registration.instance_id)
+                raise
             with self._state_lock:
                 if self._known_peers.get(peer) is registration and not self._closed:
                     self._connected[peer] = registration

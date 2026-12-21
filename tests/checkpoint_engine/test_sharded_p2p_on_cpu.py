@@ -560,6 +560,101 @@ def test_receive_close_clears_active_task_and_closes_chunks(monkeypatch):
             engine.close()
 
 
+@pytest.mark.parametrize("slot", [0, 1])
+@pytest.mark.parametrize("grow", [False, True])
+def test_staging_registration_rolls_back_and_retries(monkeypatch, slot, grow):
+    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+
+    trainers, gens = _make_engines(1, 1)
+    trainer = trainers[0]
+    register = LoopbackEngine.register
+    unregister = LoopbackEngine.unregister
+    resize_bytes = 1 << 20
+    active = set()
+    calls = 0
+    fail = False
+
+    def inject(self, buf, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if fail and calls == slot + 1:
+            raise RuntimeError("injected registration failure")
+        handle = register(self, buf, *args, **kwargs)
+        if self is trainer.p2p:
+            active.add(id(handle))
+        return handle
+
+    def remove(self, handle):
+        if self is trainer.p2p:
+            active.remove(id(handle))
+        return unregister(self, handle)
+
+    monkeypatch.setattr(LoopbackEngine, "register", inject)
+    monkeypatch.setattr(LoopbackEngine, "unregister", remove)
+    try:
+        if grow:
+            trainer.prepare()
+        calls = 0
+        fail = True
+        with pytest.raises(RuntimeError, match="injected registration failure"):
+            trainer._ensure_send_capacity(resize_bytes) if grow else trainer.prepare()
+        assert not trainer.reg_mems and not trainer.bufs and not trainer.regions and not active
+        fail = False
+        if grow:
+            trainer._ensure_send_capacity(resize_bytes)
+            assert trainer.bufs[0].numel() == resize_bytes
+        else:
+            trainer.prepare()
+        assert len(active) == trainer.num_buffers
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+    assert not active
+
+
+@pytest.mark.parametrize("needs_refresh", [False, True])
+def test_staging_resize_refreshes_only_transport_that_caches_registrations(monkeypatch, needs_refresh):
+    trainers, gens = _make_engines(1, 1)
+    trainer, receiver = trainers[0], gens[0]
+    try:
+        tmeta, rmeta = trainer.prepare(), receiver.prepare()
+        trainer.init_process_group("trainer", 0, 1, [rmeta], 1)
+        receiver.init_process_group("rollout", 0, 1, [tmeta], 1)
+        calls = []
+        invalidate, add = trainer.p2p.invalidate_peer, trainer.p2p.add_peer
+
+        def remove(peer):
+            calls.append(("invalidate", peer))
+            return invalidate(peer)
+
+        def restore(info):
+            calls.append(("add", info))
+            return add(info)
+
+        monkeypatch.setattr(trainer.p2p, "refresh_peers_after_local_registration", lambda: needs_refresh, raising=False)
+        monkeypatch.setattr(trainer.p2p, "invalidate_peer", remove)
+        monkeypatch.setattr(trainer.p2p, "add_peer", restore)
+        expected = [("invalidate", rmeta.peer_id), ("add", rmeta.p2p_info)] if needs_refresh else []
+        # A failed resize must restore the peer information for the next attempt too.
+        with monkeypatch.context() as scoped:
+
+            def fail_alloc(*args):
+                raise RuntimeError("injected growth failure")
+
+            scoped.setattr(trainer, "_alloc_one_buffer", fail_alloc)
+            with pytest.raises(RuntimeError, match="injected growth failure"):
+                trainer._ensure_send_capacity(1 << 20)
+        assert calls == expected
+        assert not trainer.reg_mems
+        calls.clear()
+        trainer._ensure_send_capacity(1 << 20)
+        assert calls == expected
+        assert len(trainer.reg_mems) == trainer.num_buffers
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+
+
 def test_sharded_p2p_uses_remote_region_peer_and_platform_device_alloc(monkeypatch):
     """Engines without a ``.name`` attribute (like ``HixlEngine``) derive ``peer_id`` from
     ``mem.remote_region.peer``, and non-CUDA accelerator staging delegates to ``alloc_p2p_device``."""

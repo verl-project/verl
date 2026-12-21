@@ -160,6 +160,10 @@ class P2PEngine(ABC):
     def add_peer(self, info: bytes) -> str:
         """Learn a peer from its :meth:`connect_info`; returns its id, as in ``RemoteRegion.peer``."""
 
+    def refresh_peers_after_local_registration(self) -> bool:
+        """Whether established links cache local memory registrations."""
+        return False
+
     def invalidate_peer(self, peer: str) -> None:  # noqa: B027
         """Forget a peer: it restarted, or a transfer against it failed.
 

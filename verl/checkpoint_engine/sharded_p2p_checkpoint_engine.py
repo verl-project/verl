@@ -485,6 +485,14 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         )
 
     def _alloc_buffers(self, nbytes: int) -> None:
+        try:
+            self._register_buffers(nbytes)
+        except BaseException:
+            # prepare() must never publish a partially registered staging ring on retry.
+            self._free_buffers()
+            raise
+
+    def _register_buffers(self, nbytes: int) -> None:
         assert self.p2p is not None
         platform = get_platform()
         is_loopback = self.p2p_backend == "loopback" or type(self.p2p).__name__ == "LoopbackEngine"
@@ -548,8 +556,21 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         old = self.bufs[0].numel() if self.bufs else 0
         logger.warning(f"sharded_p2p: growing trainer staging buffers {old} -> {new} bytes ({self.active_wire_format})")
         self._alloc_size = max(self._alloc_size, new)
-        self._free_buffers()
-        self._alloc_buffers(new)
+        assert self.p2p is not None
+        refresh = self.p2p.refresh_peers_after_local_registration()
+        if refresh:
+            for peer in self.peers.values():
+                self.p2p.invalidate_peer(peer.name)
+        try:
+            self._free_buffers()
+            self._alloc_buffers(new)
+        finally:
+            if refresh:
+                # add_peer only records the connection info. The next write opens the new link.
+                for peer in self.peers.values():
+                    peer_id = self.p2p.add_peer(peer.meta.p2p_info)
+                    if peer_id != peer.name:
+                        raise RuntimeError(f"sharded_p2p: peer id mismatch {peer_id!r} != {peer.name!r}")
 
     @classmethod
     def build_topology(cls, actor_wg_world_size: int, rollout_world_size: int, metadata: list[ShardedP2PWorkerMeta]):
