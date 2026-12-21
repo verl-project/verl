@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
 import random
 import socket
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
@@ -82,8 +84,15 @@ def test_occupied_master_port(monkeypatch, addr):
     """Exhaust a one-port interval and verify that only automatic selection falls back."""
     if addr == "::1" and not socket.has_ipv6:
         pytest.skip("IPv6 unavailable")
-    with socket.socket(socket.AF_INET6 if addr == "::1" else socket.AF_INET) as listener:
-        listener.bind(("", 0))
+    family = socket.AF_INET6 if addr == "::1" else socket.AF_INET
+    with ExitStack() as stack:
+        try:
+            listener = stack.enter_context(socket.socket(family))
+            listener.bind(("", 0))
+        except OSError as exc:
+            if addr == "::1" and exc.errno in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL):
+                pytest.skip(f"IPv6 unavailable: {exc}")
+            raise
         listener.listen()
         port = listener.getsockname()[1]
         with pytest.raises(RuntimeError, match="Could not find a free port"):
