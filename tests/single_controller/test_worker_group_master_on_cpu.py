@@ -17,6 +17,7 @@ import random
 import socket
 from contextlib import ExitStack
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -101,19 +102,68 @@ def test_occupied_master_port(monkeypatch, addr):
         assert base._find_master_port(addr, None) not in (port, 0)
 
 
+@pytest.mark.parametrize(
+    "start, nodes, ephemeral",
+    [
+        (0, ["a", "b", "b", "b"], True),  # PACK split one placement group.
+        (1, ["b", "a", "a", "b"], False),  # Only the sub-pool's two bundles matter.
+        (1, ["a", "a", "b", "b"], True),  # The sub-pool crosses nodes.
+    ],
+)
+def test_worker_group_uses_its_own_bundle_placement(monkeypatch, sysctl, start, nodes, ephemeral):
+    """Only cross-node groups need the legacy bind(0) default on Linux."""
+    monkeypatch.delenv(base.MASTER_PORT_RANGE_ENV, raising=False)
+    pgs = [MagicMock(bundle_count=2, nodes=dict(enumerate(nodes[i : i + 2]))) for i in (0, 2)]
+    pool = base.SubRayResourcePool(pgs, start, 2, process_on_nodes=[2, 2])
+    monkeypatch.setattr(base.ray, "get", lambda result: result)
+    monkeypatch.setattr(base.ray, "get_runtime_context", lambda: SimpleNamespace(get_node_id=lambda: "a"))
+    monkeypatch.setattr(base.ray.util, "get_node_ip_address", lambda: "127.0.0.1")
+    monkeypatch.setattr(base, "placement_group_table", lambda pg: {"bundles_to_node_id": pg.nodes})
+    monkeypatch.setattr(RayWorkerGroup, "_create_worker", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        base.get_master_addr_port,
+        "options",
+        lambda **kwargs: SimpleNamespace(remote=base.get_master_addr_port._function),
+    )
+    listener = MagicMock()
+    listener.__enter__.return_value = listener
+    listener.getsockname.return_value = ("", 40000)
+    monkeypatch.setattr(base.socket, "socket", lambda *args: listener)
+    RayWorkerGroup(resource_pool=pool)
+    port = listener.bind.call_args.args[0][1]
+    if ephemeral:
+        assert port == 0
+    else:
+        assert 1024 <= port < 32768 or 60999 < port <= 65535
+
+
+def test_worker_group_passes_the_job_range_to_rank_zero(monkeypatch):
+    """An explicit group range overrides the job setting before the first probe."""
+    pool = RayResourcePool(process_on_nodes=[1, 1])
+    pool.pgs = [SimpleNamespace(bundle_count=1), SimpleNamespace(bundle_count=1)]
+    monkeypatch.setattr(base, "sort_placement_group_by_node_ip", lambda pgs: pgs)
+    monkeypatch.setattr(RayWorkerGroup, "_create_worker", lambda *args, **kwargs: None)
+    monkeypatch.setattr(base.ray, "get", lambda ref: ("master", "40000"))
+    lookup = MagicMock()
+    monkeypatch.setattr(base, "get_master_addr_port", lookup)
+    monkeypatch.setenv(base.MASTER_PORT_RANGE_ENV, "40000:40003")
+    RayWorkerGroup(resource_pool=pool)
+    lookup.options.return_value.remote.assert_called_once_with(master_port_range=[40000, 40003], bundles={})
+    monkeypatch.setenv(base.MASTER_PORT_RANGE_ENV, "invalid")
+    RayWorkerGroup(resource_pool=pool, master_port_range=[50000, 50010])
+    assert lookup.options.return_value.remote.call_args.kwargs["master_port_range"] == [50000, 50010]
+    with pytest.raises(ValueError, match="VERL_MASTER_PORT_RANGE"):
+        RayWorkerGroup(resource_pool=pool)
+
+
 def test_worker_group_keeps_the_master_address_and_port_it_is_given(monkeypatch):
     """``WorkerGroup.__init__`` resets both values, so a pair supplied by the
     caller is set again after it and the group's blocking lookup is skipped."""
-    lookups = []
+    lookup = MagicMock()
+    monkeypatch.setattr(base, "request_master_addr_port", lookup)
+    monkeypatch.setenv(base.MASTER_PORT_RANGE_ENV, "invalid")
     monkeypatch.setattr(
-        base,
-        "get_master_addr_port",
-        SimpleNamespace(
-            options=lambda **options: SimpleNamespace(remote=lambda **kwargs: lookups.append(kwargs) or "ref")
-        ),
-    )
-    monkeypatch.setattr(
-        RayWorkerGroup, "_init_with_resource_pool", lambda self, **kwargs: self._get_master_addr_port(pg=None)
+        RayWorkerGroup, "_init_with_resource_pool", lambda self, **kwargs: self._get_master_addr_port(None, [])
     )
 
     group = RayWorkerGroup(
@@ -121,4 +171,4 @@ def test_worker_group_keeps_the_master_address_and_port_it_is_given(monkeypatch)
     )
 
     assert (group._master_addr, group._master_port) == ("10.0.0.1", 29500)
-    assert lookups == []
+    lookup.assert_not_called()

@@ -26,7 +26,7 @@ from typing import Any, Optional
 import numpy as np
 import ray
 from ray.experimental.state.api import get_actor
-from ray.util.placement_group import PlacementGroup, placement_group
+from ray.util.placement_group import PlacementGroup, placement_group, placement_group_table
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
@@ -43,6 +43,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 # OMP_NUM_THREADS for the workers of a RayWorkerGroup. Every other Ray worker keeps Ray's own default.
 TRAINING_WORKER_OMP_NUM_THREADS_ENV = "VERL_TRAINING_WORKER_OMP_NUM_THREADS"
+MASTER_PORT_RANGE_ENV = "VERL_MASTER_PORT_RANGE"
 _IPV4_SYSCTL = Path("/proc/sys/net/ipv4")
 
 
@@ -127,10 +128,12 @@ def _master_port_candidates(master_port_range: Optional[list[int]]) -> Iterator[
     yield 0
 
 
-def _find_master_port(addr: str, master_port_range: Optional[list[int]]) -> int:
+def _find_master_port(addr: str, master_port_range: Optional[list[int]], *, multi_node: bool = False) -> int:
     """Probe a port without reserving it. Another explicit bind can still race TCPStore."""
     family = socket.AF_INET6 if is_valid_ipv6_address(addr) else socket.AF_INET
-    for port in _master_port_candidates(master_port_range):
+    # Other nodes may only be allowed to connect to the kernel's ephemeral range.
+    ports = (0,) if multi_node and master_port_range is None else _master_port_candidates(master_port_range)
+    for port in ports:
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             try:
                 sock.bind(("", port))
@@ -143,10 +146,22 @@ def _find_master_port(addr: str, master_port_range: Optional[list[int]]) -> int:
 
 
 @ray.remote
-def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple[str, str]:
+def get_master_addr_port(
+    master_port_range: Optional[list[int]] = None, *, bundles: Optional[dict[PlacementGroup, list[int]]] = None
+) -> tuple[str, str]:
     """Choose a master endpoint on the Ray node hosting rank zero."""
     addr = ray.util.get_node_ip_address().strip("[]")
-    return addr, str(_find_master_port(addr, master_port_range))
+    # PACK can split a placement group across nodes. Inspect only this group's
+    # bundles, and keep the Ray state queries off the rollout actor's event loop.
+    multi_node = False
+    if master_port_range is None and bundles:
+        node_id = ray.get_runtime_context().get_node_id()
+        for pg, indices in bundles.items():
+            nodes = placement_group_table(pg).get("bundles_to_node_id", {})
+            if any(nodes.get(i) != node_id for i in indices):
+                multi_node = True
+                break
+    return addr, str(_find_master_port(addr, master_port_range, multi_node=multi_node))
 
 
 class RayResourcePool(ResourcePool):
@@ -234,6 +249,33 @@ class SubRayResourcePool(RayResourcePool):
     @property
     def world_size(self):
         return self.subgroup_world_size
+
+
+def request_master_addr_port(pool: RayResourcePool, pgs: list[PlacementGroup], master_port_range=None) -> ray.ObjectRef:
+    """Submit the rank-zero lookup for a worker group or standalone replica."""
+    if master_port_range is None and MASTER_PORT_RANGE_ENV in os.environ:
+        value = os.environ[MASTER_PORT_RANGE_ENV]
+        try:
+            low, high = map(int, value.split(":"))
+        except ValueError as exc:
+            raise ValueError(f"Invalid {MASTER_PORT_RANGE_ENV} {value!r}, expected start:stop") from exc
+        master_port_range = [low, high]
+
+    # Match the bundle indexing in both RayWorkerGroup creation paths. A
+    # sub-pool can start in the middle of its parent's placement group.
+    width = pool.store[0]
+    start = pool.start_bundle_index if isinstance(pool, SubRayResourcePool) else 0
+    first, offset = divmod(start, width)
+    bundles: dict[PlacementGroup, list[int]] = {}
+    if master_port_range is None and pool.world_size > 1:
+        for rank in range(start, start + pool.world_size):
+            pg_index, bundle_index = divmod(rank, width)
+            bundles.setdefault(pgs[pg_index], []).append(bundle_index)
+    return get_master_addr_port.options(
+        scheduling_strategy=PlacementGroupSchedulingStrategy(
+            placement_group=pgs[first], placement_group_bundle_index=offset
+        )
+    ).remote(master_port_range=master_port_range, bundles=bundles)
 
 
 @dataclass
@@ -509,8 +551,10 @@ class RayWorkerGroup(WorkerGroup):
                 first placement group bundle, and ``master_port_range`` is not used.
             master_port: Master port of the workers' communication group.
             master_port_range: Optional half-open port interval ``[start, stop)``. Probe it from
-                a random starting point and fail if exhausted. By default, try up to 64 ports
-                outside Linux's ephemeral and reserved ranges, then let the OS choose a port.
+                a random starting point and fail if exhausted. Defaults to the job's
+                ``VERL_MASTER_PORT_RANGE`` (e.g. ``40000:40100``). Without a range, multi-node
+                groups use OS allocation. Single-node groups first try up to 64 ports
+                outside Linux's ephemeral and reserved ranges.
                 Probing does not reserve the port until the worker binds it.
             **kwargs: Additional keyword arguments
         """
@@ -587,15 +631,11 @@ class RayWorkerGroup(WorkerGroup):
         self._workers = workers
         self._world_size = len(workers)
 
-    def _get_master_addr_port(self, pg, bundle_index=0, master_port_range=None):
+    def _get_master_addr_port(self, resource_pool, pgs):
         """Get master addr and port for this worker group"""
         if self._master_addr is None and self._master_port is None:
             self._master_addr, self._master_port = ray.get(
-                get_master_addr_port.options(
-                    scheduling_strategy=PlacementGroupSchedulingStrategy(
-                        placement_group=pg, placement_group_bundle_index=bundle_index
-                    ),
-                ).remote(master_port_range=master_port_range)
+                request_master_addr_port(resource_pool, pgs, self._ray_master_port_range)
             )
         elif self._master_addr is not None and self._master_port is not None:
             logger.debug(f"{self._master_addr=} {self._master_port=}")
@@ -632,10 +672,10 @@ class RayWorkerGroup(WorkerGroup):
 
         rank = -1
         local_world_size = resource_pool.store[0]
-        for pg_idx, pg in enumerate(sort_placement_group_by_node_ip(pgs)):
+        pgs = sort_placement_group_by_node_ip(pgs)
+        self._get_master_addr_port(resource_pool, pgs)
+        for pg_idx, pg in enumerate(pgs):
             assert local_world_size <= pg.bundle_count, f"when generating for {self.name_prefix}, for the "
-            if pg_idx == 0:
-                self._get_master_addr_port(pg, bundle_index=0, master_port_range=self._ray_master_port_range)
 
             for local_rank in range(local_world_size):
                 rank += 1
@@ -667,11 +707,7 @@ class RayWorkerGroup(WorkerGroup):
 
         rank = -1
         local_world_size = resource_pool.store[0]
-        self._get_master_addr_port(
-            pgs[resource_pool.start_bundle_index // local_world_size],
-            bundle_index=resource_pool.start_bundle_index % local_world_size,
-            master_port_range=self._ray_master_port_range,
-        )
+        self._get_master_addr_port(resource_pool, pgs)
         for curr_rank in range(resource_pool.start_bundle_index, resource_pool.start_bundle_index + world_size):
             pg_idx = curr_rank // local_world_size
             pg = pgs[pg_idx]

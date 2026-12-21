@@ -24,7 +24,6 @@ from omegaconf import DictConfig
 from pydantic import BaseModel
 from ray.actor import ActorHandle
 from ray.util.placement_group import remove_placement_group
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
 from verl.single_controller.ray import (
@@ -32,9 +31,8 @@ from verl.single_controller.ray import (
     RayResourcePool,
     RayWorkerGroup,
     ResourcePoolManager,
-    SubRayResourcePool,
 )
-from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
+from verl.single_controller.ray.base import request_master_addr_port, sort_placement_group_by_node_ip
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -276,16 +274,7 @@ class RolloutReplica(ABC):
             pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
             await asyncio.gather(*(pg.ready() for pg in pool.pgs))
             pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
-        if isinstance(pool, SubRayResourcePool):
-            first = pool.start_bundle_index
-            pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
-        else:
-            pg, bundle_index = pool.pgs[0], 0
-        master_addr, master_port = await get_master_addr_port.options(
-            scheduling_strategy=PlacementGroupSchedulingStrategy(
-                placement_group=pg, placement_group_bundle_index=bundle_index
-            )
-        ).remote()
+        master_addr, master_port = await request_master_addr_port(pool, pool.pgs)
         # These workers share each bundle's device with the rollout engine's own workers. Where a
         # device cannot be shared between processes (TPU), they must not claim it.
         worker_group = RayWorkerGroup(
