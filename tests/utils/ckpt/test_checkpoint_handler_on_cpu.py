@@ -37,14 +37,15 @@ class _FakeEngine:
         return 0
 
 
-def _make_loader(dataset_size=8, batch_size=2):
+def _make_loader(dataset_size=8, batch_size=2, *, num_workers=0):
     dataset = TensorDataset(torch.arange(dataset_size))
     sampler = DistributedSampler(dataset, num_replicas=1, rank=0, shuffle=True, seed=0, drop_last=True)
     loader = StatefulDataLoader(
         dataset,
         batch_size=batch_size,
         sampler=sampler,
-        num_workers=0,
+        num_workers=num_workers,
+        snapshot_every_n_steps=3 if num_workers else 1,
         drop_last=True,
     )
     return sampler, loader
@@ -70,8 +71,8 @@ def _save_after_batches(checkpoint_dir, batches, *, dataset_size=8, batch_size=2
     return consumed, remaining
 
 
-def _resume(checkpoint_dir, *, dataset_size=8, batch_size=2, mode=OrchestrationMode.RAY):
-    sampler, loader = _make_loader(dataset_size=dataset_size, batch_size=batch_size)
+def _resume(checkpoint_dir, *, dataset_size=8, batch_size=2, mode=OrchestrationMode.RAY, num_workers=0):
+    sampler, loader = _make_loader(dataset_size=dataset_size, batch_size=batch_size, num_workers=num_workers)
     handler = CheckpointHandler(
         engine=_FakeEngine(),
         train_dataloader=loader,
@@ -100,6 +101,39 @@ def test_epoch_boundary_resume_starts_next_sft_epoch(tmp_path, monkeypatch, mode
 
     assert resume_step == 4
     assert resumed_batches == expected_next_epoch
+
+
+@pytest.mark.parametrize("mode,num_workers", [(OrchestrationMode.SPMD, 0), (OrchestrationMode.RAY, 2)])
+@pytest.mark.parametrize("initial_step", [0, 3])
+def test_boundary_resume_checks_batches_yielded(tmp_path, monkeypatch, mode, num_workers, initial_step):
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    # Model-only recovery at step 3 starts a fresh iterator, so the step-4
+    # checkpoint has consumed just one of four batches. A clean run consumed all four.
+    checkpoint = None
+    if initial_step:
+        checkpoint = str(tmp_path / f"global_step_{initial_step}")
+        os.mkdir(checkpoint)
+    _, loader = _make_loader(num_workers=num_workers)
+    handler = CheckpointHandler(
+        engine=_FakeEngine(),
+        train_dataloader=loader,
+        default_local_dir=str(tmp_path),
+        resume_from_path=checkpoint,
+        mode=mode,
+    )
+    assert handler.load_checkpoint() == initial_step
+    iterator = iter(loader)
+    for _ in range(4 - initial_step):
+        next(iterator)
+    handler.save_checkpoint(step=4)
+
+    step, resumed = _resume(str(tmp_path), mode=mode, num_workers=num_workers)
+    sampler, fresh = _make_loader()
+    sampler.set_epoch(1)
+    assert step == 4
+    next_epoch = _batch_values(fresh)
+    assert resumed == (next_epoch[1:] if initial_step else next_epoch)
 
 
 @pytest.mark.parametrize("mode", [OrchestrationMode.RAY, OrchestrationMode.SPMD])

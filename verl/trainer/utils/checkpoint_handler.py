@@ -44,6 +44,21 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_SFT_LOGGING_LEVEL", "WARN"))
 
 
+def _batches_yielded(state: dict) -> int | None:
+    """Read completed batches from torchdata's single- or multi-worker iterator state."""
+    if "_num_yielded" in state:
+        return state["_num_yielded"]
+    # Workers can prefetch beyond the last batch seen by the trainer. Use
+    # snapshot progress plus its replay offset, never the sampler cursor.
+    snapshot = state.get("_snapshot")
+    if isinstance(snapshot, dict):
+        step = snapshot.get("_snapshot_step")
+        offset = state.get("_steps_since_snapshot")
+        if isinstance(step, int) and isinstance(offset, int):
+            return step + offset
+    return None
+
+
 class OrchestrationMode(Enum):
     SPMD = 0
     RAY = 1
@@ -183,9 +198,13 @@ class CheckpointHandler:
             saved_steps_per_epoch = dataloader_state_dict.pop("_verl_steps_per_epoch", None)
             steps_per_epoch = len(self.train_dataloader)
             if saved_steps_per_epoch == steps_per_epoch and steps_per_epoch > 0:
-                if resume_step > 0 and resume_step % steps_per_epoch == 0:
-                    # The trainer starts the next epoch; restoring an exhausted
-                    # iterator would skip that epoch without running any updates.
+                # A model-only recovery can leave global_step ahead of a fresh
+                # iterator. Only skip a position known to exhaust the epoch.
+                if (
+                    resume_step > 0
+                    and resume_step % steps_per_epoch == 0
+                    and _batches_yielded(dataloader_state_dict) == steps_per_epoch
+                ):
                     return
             else:
                 reason = (
