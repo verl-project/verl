@@ -848,18 +848,42 @@ def _selected_logprob_grad(
     num_tokens,
     TOPK: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    QUERY_BLOCK_SIZE: tl.constexpr = 1,
 ):
     mask = global_ids[None, :] == labels[:, None]
     d_logits = d_logprobs[:, None] * (probs - mask)
     if TOPK > 1:
-        # Each repeated ID has its own upstream gradient.
+        # Every query contributes to the softmax term, even on other TP ranks.
+        # Keep its accumulation order independent of the local matches.
         total_extra = tl.full((BLOCK_SIZE_M,), 0, tl.float32)
         for q in range(1, TOPK):
-            label = tl.load(labels_ptr + offs_am * stride_labels + q, mask=offs_am < num_tokens, other=-1)
+            if QUERY_BLOCK_SIZE == 1:
+                label = tl.load(labels_ptr + offs_am * stride_labels + q, mask=offs_am < num_tokens, other=-1)
             grad = tl.load(d_logprobs_ptr + offs_am * stride_d_logprobs + q, mask=offs_am < num_tokens, other=0.0)
             total_extra += grad
-            match = global_ids[None, :] == label[:, None]
-            d_logits += tl.where(match, grad[:, None], 0.0)
+            if QUERY_BLOCK_SIZE == 1:
+                match = global_ids[None, :] == label[:, None]
+                d_logits += tl.where(match, grad[:, None], 0.0)
+
+        if QUERY_BLOCK_SIZE > 1:
+            # For wide queries, only touch the full logits tile for local matches.
+            # Pop the first matching column per row so repeated IDs retain query order.
+            tile_start = tl.min(global_ids, axis=0)
+            tile_end = tile_start + global_ids.shape[0]
+            label_rows = labels_ptr + offs_am.to(tl.int64) * stride_labels
+            grad_rows = d_logprobs_ptr + offs_am.to(tl.int64) * stride_d_logprobs
+            for start in range(1, TOPK, QUERY_BLOCK_SIZE):
+                cols = start + tl.arange(0, QUERY_BLOCK_SIZE)
+                valid = (offs_am[:, None] < num_tokens) & (cols[None, :] < TOPK)
+                ids = tl.load(label_rows[:, None] + cols[None, :], mask=valid, other=-1)
+                pending = tl.where((ids >= tile_start) & (ids < tile_end), cols[None, :], TOPK)
+                first = tl.min(pending, axis=1)
+                while tl.min(first, axis=0) < TOPK:
+                    label = tl.load(label_rows + first, mask=first < TOPK, other=-1)
+                    grad = tl.load(grad_rows + first, mask=first < TOPK, other=0.0)
+                    d_logits += tl.where(global_ids[None, :] == label[:, None], grad[:, None], 0.0)
+                    pending = tl.where(pending == first[:, None], TOPK, pending)
+                    first = tl.min(pending, axis=1)
         d_logits -= probs * total_extra[:, None]
     return d_logits
 
@@ -1570,7 +1594,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
 @triton.autotune(
     configs=[
         triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 16},
+            {"BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 16},
             num_stages=3,
             num_warps=8,
         ),
@@ -1579,11 +1603,11 @@ def efficient_entropy_backward_kernel_general_d_logits(
 )
 @triton.jit
 def efficient_entropy_backward_kernel_general_d_logits_split_N(
-    split_idx: int,
+    vocab_start: int,
     num_tokens: int,
     hidden_size: int,
     vocab_size: int,
-    vocab_per_split: int,
+    split_width: int,
     rank: int,
     hidden_ptr,
     stride_hidden_m: tl.int64,
@@ -1618,13 +1642,14 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     GROUP_SIZE_M: tl.constexpr,
     USE_TMA: tl.constexpr,
     TOPK: tl.constexpr = 1,
+    QUERY_BLOCK_SIZE: tl.constexpr = 1,
     HAS_BIAS: tl.constexpr = False,
     COMPUTE_BIAS_GRAD: tl.constexpr = False,
     HAS_SOFTCAP: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(num_tokens, BLOCK_SIZE_M)
-    num_pid_n = tl.cdiv(vocab_per_split, BLOCK_SIZE_N)
+    num_pid_n = tl.cdiv(split_width, BLOCK_SIZE_N)
     num_pid_in_group = GROUP_SIZE_M * num_pid_n
     group_id = pid // num_pid_in_group
     first_pid_m = group_id * GROUP_SIZE_M
@@ -1634,7 +1659,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
     start_offs_am = pid_m * BLOCK_SIZE_M
     offs_am = start_offs_am + tl.arange(0, BLOCK_SIZE_M)
-    start_offs_bn = split_idx * vocab_per_split + pid_n * BLOCK_SIZE_N
+    start_offs_bn = vocab_start + pid_n * BLOCK_SIZE_N
     offs_bn = start_offs_bn + tl.arange(0, BLOCK_SIZE_N)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
 
@@ -1656,7 +1681,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
     logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-    vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
+    vocab_right_bound = vocab_start + split_width
     if USE_TMA:
         # using TMA and device-side descriptor creation
         hidden_desc = tl.make_tensor_descriptor(
@@ -1720,6 +1745,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         num_tokens,
         TOPK,
         BLOCK_SIZE_M,
+        QUERY_BLOCK_SIZE,
     )
     d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
@@ -1730,7 +1756,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
     # filter d_logits with mask
     result_offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    mask = (offs_am[:, None] < num_tokens) & (result_offs_n[None, :] < vocab_per_split)
+    mask = (offs_am[:, None] < num_tokens) & (result_offs_n[None, :] < split_width)
 
     tl.store(
         d_logits_ptr + offs_am[:, None] * stride_d_logits_m + result_offs_n[None, :] * stride_d_logits_n, d_logits, mask
@@ -1740,6 +1766,18 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_right_bound)
         _d_bias = tl.sum(tl.where(valid_mn, d_logits, 0.0), axis=0)
         tl.atomic_add(d_bias_ptr + offs_bn, _d_bias, mask=offs_bn < vocab_right_bound)
+
+
+def _iter_d_logits_splits(hidden: torch.Tensor, vocab_size: int) -> typing.Iterator[tuple[int, torch.Tensor]]:
+    """Yield each vocabulary offset and a contiguous output view reused by the next split."""
+    num_tokens = hidden.size(0)
+    split_size = min(9504, vocab_size)
+    workspace = hidden.new_empty(num_tokens * split_size)
+    for start in range(0, vocab_size, split_size):
+        width = min(split_size, vocab_size - start)
+        # Pack the tail before launching Triton. Slicing columns after the launch would
+        # require a second [num_tokens, width] allocation to make the GEMM input contiguous.
+        yield start, workspace[: num_tokens * width].view(num_tokens, width)
 
 
 def efficient_entropy_backward(
@@ -1784,6 +1822,9 @@ def efficient_entropy_backward(
 
     num_tokens, hidden_size = hidden.shape
     topk = labels.shape[1] if labels.ndim == 2 else 1
+    # One action plus at least 32 extra queries. Halve the row tile to keep
+    # register pressure down while both probabilities and gradients are live.
+    query_block_size = 32 if topk > 32 else 1
     vocab_size, hidden_size = weight.shape
     assert hidden_size % 128 == 0
 
@@ -1822,10 +1863,6 @@ def efficient_entropy_backward(
     assert maximum.device == hidden.device and acc.device == hidden.device
     assert maximum.shape == (num_tokens,) == acc.shape
     assert maximum.device.type != "cpu" and acc.device.type != "cpu"
-
-    vocab_per_split = 1024
-    assert vocab_per_split % 128 == 0
-    num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
 
     assert entropy_b.is_contiguous() and entropy_b.device.type != "cpu"
     assert entropy_b.shape == (num_tokens,)
@@ -1931,22 +1968,20 @@ def efficient_entropy_backward(
             raise AssertionError("Triton is required for efficient entropy kernel")
 
     elif _config._backward == BackwardEnum._Split_Dlogits_N:
-        vocab_per_split = 9504
-        num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
-
-        _d_logits = torch.empty((num_tokens, vocab_per_split), device=hidden.device, dtype=hidden.dtype).contiguous()
-        assert _d_logits.is_contiguous()
 
         def d_logits_grid(meta):
-            return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * triton.cdiv(vocab_per_split, meta["BLOCK_SIZE_N"]),)
+            rows = triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"])
+            cols = triton.cdiv(meta["split_width"], meta["BLOCK_SIZE_N"])
+            return (rows * cols,)
 
-        for split_idx in range(num_splits):
+        for vocab_start, _d_logits in _iter_d_logits_splits(hidden, vocab_size):
+            split_width = _d_logits.size(1)
             efficient_entropy_backward_kernel_general_d_logits_split_N[d_logits_grid](
-                split_idx,
+                vocab_start,
                 num_tokens,
                 hidden_size,
                 vocab_size,
-                vocab_per_split,
+                split_width,
                 _rank,
                 hidden,
                 hidden.stride(0),
@@ -1977,24 +2012,24 @@ def efficient_entropy_backward(
                 inv_softcap_val,
                 USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
                 TOPK=topk,
+                QUERY_BLOCK_SIZE=query_block_size,
+                BLOCK_SIZE_M=64 if query_block_size > 1 else 128,
                 HAS_BIAS=has_bias,
                 COMPUTE_BIAS_GRAD=need_bias_grad,
                 HAS_SOFTCAP=has_softcap,
             )
 
-            if split_idx == (num_splits - 1):
-                vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size) - split_idx * vocab_per_split
-                _d_logits = _d_logits[:, :vocab_right_bound].contiguous()
-
-            weight_slice = slice(split_idx * vocab_per_split, (split_idx + 1) * vocab_per_split)
+            weight_slice = slice(vocab_start, vocab_start + split_width)
             if accumulate_chunks_fp32:
                 torch.addmm(d_hidden, _d_logits, weight[weight_slice], out_dtype=torch.float32, out=d_hidden)
-            elif split_idx == 0:
+            elif vocab_start == 0:
                 torch.matmul(_d_logits, weight[weight_slice], out=d_hidden)
             else:
                 d_hidden += torch.matmul(_d_logits, weight[weight_slice])
             torch.matmul(_d_logits.T, hidden, out=d_weight[weight_slice])
         if accumulate_chunks_fp32:
+            # Release the last workspace view before allocating the low-precision output.
+            del _d_logits
             d_hidden = d_hidden.to(hidden.dtype)
 
     elif _config._backward == BackwardEnum._Split_Dlogits_M:
