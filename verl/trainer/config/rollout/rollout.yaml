@@ -575,7 +575,7 @@ kv_cache_pool:
     # Overwritten with the actor bind address when auto_start=true.
     address: null
 
-    # Bind port when auto_start=true. null or 0 = pick a free port. Negative values raise.
+    # Bind port when auto_start=true. null or 0 = pick a free port.
     port: null
 
     # mooncake_master --eviction_high_watermark_ratio. null = omit.
@@ -601,6 +601,7 @@ kv_cache_pool:
     config_path: null
 
     # GPU only. null = rdma. Allowed: rdma|tcp.
+    # Sleep mode accepts only rdma, unless extra_config.reuse_pd_transfer_engine=true.
     protocol: null
 
     # Per-rank CPU segment. NPU must be 1GB-aligned.
@@ -610,6 +611,8 @@ kv_cache_pool:
     local_buffer_size: 4GB
 
     # GPU only. Independent from disaggregation.ib_device.
+    # Required while sleep mode stays on, unless extra_config.reuse_pd_transfer_engine=true
+    # or a hand-written JSON sets device_name_per_gpu. 
     device_name: ""
 
   # Store child kv_connector_extra_config first-class fields.
@@ -618,5 +621,5 @@ kv_cache_pool:
     # null = omit (GPU default true, NPU default false in vLLM).
     load_async: null
 
-    # PD decode on GPU and NPU. Written only when true. Non-PD rejects true.
-    save_decode_cache: False
+    # Non-PD and PD decode on GPU and NPU. Written only when true.
+    save_decode_cache: True

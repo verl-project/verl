@@ -655,6 +655,20 @@ def test_ascend_connector_config_carries_asymmetric_tp(role):
         decode_tp=2,
         kv_cache_pool=KVCachePoolConfig(enabled=False),
     )
+    if role == "prefill":
+        assert (
+            build._build_kv_transfer_config(
+                role,
+                role,
+                "mooncake",
+                mooncake_protocol="nvlink",
+                use_ascend_mooncake=True,
+                kv_port=39000,
+                prefill_tp=4,
+                decode_tp=2,
+            )
+            == cfg
+        )
     assert cfg["kv_connector"] == "MooncakeConnectorV2"
     assert cfg["kv_role"] == {"prefill": "kv_producer", "decode": "kv_consumer"}[role]
     assert cfg["engine_id"] == role

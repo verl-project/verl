@@ -206,7 +206,48 @@ def validate_vllm_head_dtype(hf_config: Any, vllm_model_config: Any) -> None:
 # vLLM KV connectors that key their store by vLLM's prefix block hashes, which carry the cache_salt.
 # Whether or not they implement reset_cache(), old-version entries are never matched under "salt".
 # Others (e.g. LMCacheConnectorV1, which looks up by raw token ids) would serve old-version KV.
-_SALTED_VLLM_KV_CONNECTORS = ("MooncakeStoreConnector", "OffloadingConnector", "LMCacheMPConnector", "HF3FSKVConnector")
+# AscendStoreConnector keys its store by vLLM block hashes, same as MooncakeStoreConnector.
+# kv_cache_pool emits one of those two, chosen by platform at engine start.
+_SALTED_VLLM_KV_CONNECTORS = (
+    "MooncakeStoreConnector",
+    "AscendStoreConnector",
+    "OffloadingConnector",
+    "LMCacheMPConnector",
+    "HF3FSKVConnector",
+)
+
+
+def _last_cli_bool(mapping, name: str) -> bool | None:
+    """Return the last boolean CLI value for ``name``, accepting hyphen or underscore keys."""
+    if not mapping:
+        return None
+    found = None
+    for key, value in mapping.items():
+        if isinstance(value, bool) and str(key).replace("-", "_") == name:
+            found = value
+    return found
+
+
+def _has_kv_transfer_payload(mapping) -> bool:
+    """True when either CLI spelling carries a non-empty kv transfer payload."""
+    if not mapping:
+        return False
+    return any(mapping.get(key) for key in ("kv_transfer_config", "kv-transfer-config"))
+
+
+def _pool_prefix_caching_disabled(vllm_kwargs, disaggregation) -> bool:
+    """True when the flag vLLM receives would turn prefix caching off."""
+    shared = _last_cli_bool(vllm_kwargs, "enable_prefix_caching")
+    if not disaggregation.enabled:
+        return shared is False
+    for role_kwargs in (disaggregation.prefill_engine_kwargs, disaggregation.decode_engine_kwargs):
+        effective = shared
+        role_value = _last_cli_bool(role_kwargs, "enable_prefix_caching")
+        if role_value is not None:
+            effective = role_value
+        if effective is False:
+            return True
+    return False
 
 
 def _check_salted_kv_connectors(engine_kwargs) -> None:
@@ -523,28 +564,34 @@ class RolloutConfig(BaseConfig):
                 raise ValueError(f"rollout.kv_cache_pool.enabled=True requires rollout.name='vllm'; got {self.name!r}.")
             if not self.enable_prefix_caching:
                 raise ValueError("rollout.kv_cache_pool.enabled=True requires enable_prefix_caching=True.")
-            if self.disaggregation.enabled:
-                if self.disaggregation.transfer_backend != "mooncake":
-                    raise ValueError(
-                        "rollout.kv_cache_pool.enabled=True requires disaggregation.transfer_backend='mooncake'; "
-                        f"got {self.disaggregation.transfer_backend!r}."
-                    )
-            else:
-                connector = self.kv_cache_pool.kv_connector
-                if connector.save_decode_cache:
-                    raise ValueError(
-                        "kv_cache_pool.kv_connector.save_decode_cache requires rollout.disaggregation.enabled=True"
-                    )
+            if self.disaggregation.enabled and self.disaggregation.transfer_backend != "mooncake":
+                raise ValueError(
+                    "rollout.kv_cache_pool.enabled=True requires disaggregation.transfer_backend='mooncake'; "
+                    f"got {self.disaggregation.transfer_backend!r}."
+                )
+            extra_save_decode_cache = (self.kv_cache_pool.extra_config or {}).get("save_decode_cache")
+            if extra_save_decode_cache and not self.kv_cache_pool.kv_connector.save_decode_cache:
+                raise ValueError(
+                    "kv_cache_pool.extra_config cannot set save_decode_cache; "
+                    "set kv_cache_pool.kv_connector.save_decode_cache"
+                )
             # The pool builds kv_transfer_config itself and would silently overwrite a user payload.
             vllm_kwargs = (self.engine_kwargs or {}).get("vllm") or {}
-            if vllm_kwargs.get("kv_transfer_config"):
+            if _has_kv_transfer_payload(vllm_kwargs):
                 raise ValueError("engine_kwargs.vllm.kv_transfer_config conflicts with kv_cache_pool.enabled=True")
+            if _pool_prefix_caching_disabled(vllm_kwargs, self.disaggregation):
+                raise ValueError(
+                    "kv_cache_pool.enabled=True requires enable_prefix_caching=True. "
+                    "engine_kwargs.vllm.enable_prefix_caching and PD prefill_engine_kwargs / "
+                    "decode_engine_kwargs cannot set it to false."
+                )
 
         if self.external_kv_cache_invalidation == "salt":
             # PD dispatch runs before the server's pause gate and salts prefill and decode apart.
             if self.disaggregation.enabled:
                 raise ValueError("external_kv_cache_invalidation='salt' does not support PD disaggregation yet")
-            if self.name == "vllm":
+            # The pool's own connector is not in engine_kwargs.
+            if self.name == "vllm" and not self.kv_cache_pool.enabled:
                 _check_salted_kv_connectors(self.engine_kwargs)
 
         if self.topk_log_probs < 0:

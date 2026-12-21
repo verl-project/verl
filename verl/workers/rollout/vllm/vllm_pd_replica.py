@@ -36,7 +36,7 @@ from verl.workers.config import HFModelConfig, KVCachePoolConfig, RolloutConfig
 from verl.workers.rollout.pd_ports import release_pd_ports, reserve_pd_ports
 from verl.workers.rollout.vllm.kv_cache_pool import (
     build_pd_kv_transfer_config,
-    mooncake_json_path,
+    mooncake_json_path_for_pool,
 )
 from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
@@ -467,7 +467,9 @@ class vLLMPDReplica(vLLMReplica):
         pool = self.config.kv_cache_pool
         if pool.enabled:
             env_vars["PYTHONHASHSEED"] = "0"
-            env_vars["MOONCAKE_CONFIG_PATH"] = pool.mooncake_store.config_path or mooncake_json_path(job_id)
+            env_vars["MOONCAKE_CONFIG_PATH"] = pool.mooncake_store.config_path or mooncake_json_path_for_pool(
+                job_id, pool, self._is_ascend_platform()
+            )
         # GPU Mooncake uses bootstrap; Ascend V2 does not.
         if mooncake_bootstrap_port is not None:
             env_vars["VLLM_MOONCAKE_BOOTSTRAP_PORT"] = str(mooncake_bootstrap_port)

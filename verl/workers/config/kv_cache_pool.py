@@ -61,7 +61,7 @@ class KVConnectorConfig(BaseConfig):
     """Store sub-connector extra_config fields for MultiConnector."""
 
     load_async: Optional[bool] = None
-    save_decode_cache: bool = False
+    save_decode_cache: bool = True
 
 
 @dataclass
@@ -96,9 +96,14 @@ class KVCachePoolConfig(BaseConfig):
         if self.mooncake_master.port is not None and (
             not isinstance(self.mooncake_master.port, int)
             or isinstance(self.mooncake_master.port, bool)
-            or self.mooncake_master.port < 0
+            or not 0 <= self.mooncake_master.port <= 65535
         ):
             raise ValueError(
                 f"kv_cache_pool.mooncake_master.port={self.mooncake_master.port!r} "
-                "must be None, 0 (auto), or a positive int"
+                "must be None, 0 (auto), or an integer port in 1..65535"
+            )
+        protocol = self.mooncake_store.protocol
+        if protocol is not None and protocol not in ("rdma", "tcp"):
+            raise ValueError(
+                f"kv_cache_pool.mooncake_store.protocol={protocol!r} must be null, 'rdma', or 'tcp'"
             )

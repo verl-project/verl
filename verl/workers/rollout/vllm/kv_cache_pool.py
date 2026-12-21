@@ -14,8 +14,13 @@
 """Pure helpers for Mooncake JSON, connector assembly, and master actor."""
 
 import atexit
+import ctypes
+import hashlib
 import json
 import math
+import os
+import platform
+import signal
 import socket
 import subprocess
 import tempfile
@@ -45,9 +50,40 @@ _ROLE_TO_KV_ROLE = {
 }
 
 
-def mooncake_json_path(job_id: str) -> str:
-    """Return the per-job Mooncake JSON path under the process temp dir."""
-    return str(Path(tempfile.gettempdir()) / f"verl_mooncake_{job_id}.json")
+def _set_death_signal() -> None:
+    """SIGKILL this process when its parent dies."""
+    if platform.system() != "Linux":
+        return
+    libc = ctypes.CDLL("libc.so.6")
+    libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    if os.getppid() == 1:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def _stop_master_on_exit(actor) -> None:
+    """Stop the master actor at shutdown. Ray may already be gone."""
+    try:
+        if ray.is_initialized():
+            ray.get(actor.stop.remote(), timeout=10)
+    except Exception:
+        pass
+
+
+def mooncake_json_path(job_id: str, payload: dict) -> str:
+    """Return ``verl_mooncake_{job_id}_{digest}.json`` under the process temp dir."""
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    return str(Path(tempfile.gettempdir()) / f"verl_mooncake_{job_id}_{digest}.json")
+
+
+def mooncake_json_path_for_pool(job_id: str, pool, is_npu: bool) -> str:
+    """JSON path ``pool`` will materialize on this platform."""
+    payload = build_mooncake_json(
+        mooncake_store=pool.mooncake_store,
+        master_address=pool.mooncake_master.address or "",
+        is_npu=is_npu,
+    )
+    return mooncake_json_path(job_id, payload)
 
 
 def build_mooncake_json(mooncake_store: MooncakeStoreConfig, master_address: str, is_npu: bool) -> dict:
@@ -106,6 +142,14 @@ def build_pd_p2p_connector_config(
     return cfg
 
 
+def _apply_save_decode_cache(extra: dict, enabled: bool) -> None:
+    """Write the field, or drop a value that arrived through ``extra_config``."""
+    if enabled:
+        extra["save_decode_cache"] = True
+    else:
+        extra.pop("save_decode_cache", None)
+
+
 def build_pd_store_connector_config(
     role: str,
     is_npu: bool,
@@ -122,8 +166,6 @@ def build_pd_store_connector_config(
     extra: dict = {}
     if connector.load_async is not None:
         extra["load_async"] = connector.load_async
-    if role == "decode" and connector.save_decode_cache:
-        extra["save_decode_cache"] = True
 
     if is_npu:
         extra["backend"] = "mooncake"
@@ -141,6 +183,7 @@ def build_pd_store_connector_config(
         kv_role = "kv_both" if role == "prefill" else "kv_consumer"
 
     extra.update(kv_cache_pool.extra_config)
+    _apply_save_decode_cache(extra, role == "decode" and connector.save_decode_cache)
     extra["lookup_rpc_port"] = engine_id
     return {
         "kv_connector": kv_connector,
@@ -159,7 +202,7 @@ def build_pd_kv_transfer_config(
     kv_port: int,
     prefill_tp: int,
     decode_tp: int,
-    kv_cache_pool: KVCachePoolConfig,
+    kv_cache_pool: KVCachePoolConfig | None = None,
 ) -> dict:
     """Assemble a single P2P connector or a MultiConnector with a Store child."""
     p2p = build_pd_p2p_connector_config(
@@ -171,7 +214,7 @@ def build_pd_kv_transfer_config(
         prefill_tp=prefill_tp,
         decode_tp=decode_tp,
     )
-    if not kv_cache_pool.enabled:
+    if kv_cache_pool is None or not kv_cache_pool.enabled:
         return {**p2p, "engine_id": engine_id, "kv_buffer_device": kv_buffer_device}
 
     store = build_pd_store_connector_config(
@@ -210,6 +253,7 @@ def build_kv_transfer_config(
         kv_connector = "MooncakeStoreConnector"
 
     extra.update(kv_cache_pool.extra_config)
+    _apply_save_decode_cache(extra, connector.save_decode_cache)
     extra["lookup_rpc_port"] = uuid.uuid4().hex
     return {
         "kv_connector": kv_connector,
@@ -231,11 +275,46 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _effective_enable_sleep_mode(config) -> bool:
+    """Return the sleep flag vLLM actually receives."""
+    enabled = getattr(config, "enable_sleep_mode", True)
+    engine_kwargs = getattr(config, "engine_kwargs", None) or {}
+    vllm_kwargs = engine_kwargs.get("vllm") if hasattr(engine_kwargs, "get") else None
+    if not vllm_kwargs:
+        return bool(enabled)
+    for key, value in vllm_kwargs.items():
+        if isinstance(value, bool) and str(key).replace("-", "_") == "enable_sleep_mode":
+            enabled = value
+    return bool(enabled)
+
+
+def _reject_incompatible_gpu_sleep(config, pool, mooncake_json: dict) -> None:
+    """Match ``MooncakeStoreConnector.supports_sleep_mode`` before the engine starts."""
+    if get_device_name() == "npu" or not _effective_enable_sleep_mode(config):
+        return
+    extra = getattr(pool, "extra_config", None) or {}
+    if extra.get("reuse_pd_transfer_engine") is True:
+        return
+    protocol = mooncake_json.get("protocol") or "rdma"
+    device = mooncake_json.get("device_name") or mooncake_json.get("device_name_per_gpu")
+    if protocol == "rdma" and device:
+        return
+    raise ValueError(
+        "GPU kv_cache_pool with sleep mode enabled requires mooncake protocol 'rdma' and "
+        "a non-empty device_name or device_name_per_gpu. MooncakeStoreConnector rejects "
+        "an empty device name and any other protocol. Set kv_cache_pool.mooncake_store.device_name, "
+        "or disable sleep with rollout.enable_sleep_mode=false or "
+        "engine_kwargs.vllm.enable_sleep_mode=false. "
+        "extra_config.reuse_pd_transfer_engine=true skips this check."
+    )
+
+
 def materialize_mooncake_config(config, environ) -> None:
     """Write or validate Mooncake JSON before the vLLM engine starts."""
     pool = getattr(config, "kv_cache_pool", None)
     if pool is None or not pool.enabled:
         return
+    is_npu = get_device_name() == "npu"
     if pool.mooncake_store.config_path:
         path = Path(pool.mooncake_store.config_path)
         if not path.is_file():
@@ -243,18 +322,17 @@ def materialize_mooncake_config(config, environ) -> None:
         data = json.loads(path.read_text())
         if not data.get("master_server_address"):
             raise ValueError(f"master_server_address missing in {path}")
+        _reject_incompatible_gpu_sleep(config, pool, data)
         return
     address = pool.mooncake_master.address
     if not address:
-        raise ValueError("kv_cache_pool.mooncake_master.address")
-    is_npu = get_device_name() == "npu"
-    if not is_npu and getattr(config, "enable_sleep_mode", True) and not pool.mooncake_store.device_name:
-        raise ValueError(
-            "kv_cache_pool.mooncake_store.device_name must be non-empty when enable_sleep_mode=True. "
-            "MooncakeStoreConnector rejects an empty device_name for GPU RDMA sleep."
-        )
+        raise ValueError("kv_cache_pool.mooncake_master.address must be set before launching vLLM")
     payload = build_mooncake_json(mooncake_store=pool.mooncake_store, master_address=address, is_npu=is_npu)
-    out = Path(environ.get("MOONCAKE_CONFIG_PATH") or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0")))
+    _reject_incompatible_gpu_sleep(config, pool, payload)
+    out = Path(
+        environ.get("MOONCAKE_CONFIG_PATH")
+        or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0"), payload)
+    )
     _atomic_write_text(out, json.dumps(payload, indent=2))
 
 
@@ -333,6 +411,7 @@ class MooncakeMasterProcess:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            preexec_fn=_set_death_signal,
         )
         stdout = self._proc.stdout
         if stdout is None:
@@ -428,7 +507,7 @@ class MooncakeMasterActor:
         self._proc.stop()
         return self._proc._output or ""
 
-    def get_address(self) -> str:
+    def get_address(self) -> str | None:
         return self._address
 
     def stop(self) -> None:
@@ -468,7 +547,9 @@ def setup_kv_cache_pool(rollout_cfg) -> None:
         except Exception:
             ray.kill(actor)
             raise
-        atexit.register(lambda: ray.get(actor.stop.remote()))
+        atexit.register(_stop_master_on_exit, actor)
     else:
         address = ray.get(actor.get_address.remote())
+    if not address:
+        raise RuntimeError(f"mooncake_master actor {name!r} has no address")
     OmegaConf.update(rollout_cfg, "kv_cache_pool.mooncake_master.address", address, force_add=True)

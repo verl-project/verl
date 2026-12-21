@@ -74,7 +74,7 @@ from verl.workers.rollout.utils import (
 from verl.workers.rollout.vllm.kv_cache_pool import (
     build_kv_transfer_config,
     materialize_mooncake_config,
-    mooncake_json_path,
+    mooncake_json_path_for_pool,
 )
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
@@ -222,10 +222,10 @@ class vLLMHttpServer:
         self._validate_configs()
 
         if self.config.full_determinism:
-            from verl.utils.distributed.determinism import enable_full_determinism
+            from verl.utils.distributed.determinism import enable_full_determinism, share_prefix_hash_enabled
 
             rollout_seed = replica_rank + self.config.seed
-            enable_full_determinism(seed=rollout_seed, share_prefix_hash=bool(self.config.kv_cache_pool.enabled))
+            enable_full_determinism(seed=rollout_seed, share_prefix_hash=share_prefix_hash_enabled())
             os.environ["VERL_FULL_DETERMINISM"] = "1"
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
@@ -1786,7 +1786,8 @@ class vLLMReplica(RolloutReplica):
         job_id = ray.get_runtime_context().get_job_id()
         env_vars = {
             "PYTHONHASHSEED": "0",
-            "MOONCAKE_CONFIG_PATH": pool.mooncake_store.config_path or mooncake_json_path(job_id),
+            "MOONCAKE_CONFIG_PATH": pool.mooncake_store.config_path
+            or mooncake_json_path_for_pool(job_id, pool, get_device_name() == "npu"),
             "VERL_RAY_JOB_ID": job_id,
         }
         return kv_cfg, env_vars

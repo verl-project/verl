@@ -31,10 +31,23 @@ from verl.workers.rollout.vllm.kv_cache_pool import (
     build_pd_kv_transfer_config,
     build_pd_store_connector_config,
     materialize_mooncake_config,
+    _set_death_signal,
+    _stop_master_on_exit,
     mooncake_json_path,
+    mooncake_json_path_for_pool,
     probe_tcp,
     setup_kv_cache_pool,
 )
+
+
+def test_mooncake_json_path_differs_when_payload_differs():
+    payload = build_mooncake_json(KVCachePoolConfig().mooncake_store, "10.0.0.1:50051", is_npu=False)
+    larger = build_mooncake_json(
+        KVCachePoolConfig(mooncake_store={"global_segment_size": "8GB"}).mooncake_store,
+        "10.0.0.1:50051",
+        is_npu=False,
+    )
+    assert mooncake_json_path("job-1", payload) != mooncake_json_path("job-1", larger)
 
 
 def test_gpu_json_keys():
@@ -87,6 +100,7 @@ def test_gpu_multiconnector_prefill():
     assert p2p["kv_connector_extra_config"] == {"mooncake_protocol": "nvlink"}
     assert store["kv_connector"] == "MooncakeStoreConnector"
     assert store["kv_role"] == "kv_both"
+    assert "save_decode_cache" not in store["kv_connector_extra_config"]
 
 
 def test_gpu_multiconnector_decode_save_decode_cache():
@@ -179,14 +193,19 @@ def test_unified_gpu_store_connector():
     )
     assert cfg["kv_connector"] == "MooncakeStoreConnector"
     extra = cfg["kv_connector_extra_config"]
+    assert extra["save_decode_cache"] is True
     assert isinstance(extra["lookup_rpc_port"], str) and extra["lookup_rpc_port"]
     assert extra["lookup_rpc_port"] != other["kv_connector_extra_config"]["lookup_rpc_port"]
 
 
 def test_extra_config_cannot_override_lookup_rpc_port():
-    pool = KVCachePoolConfig(enabled=True, extra_config={"lookup_rpc_port": 19001})
+    pool = KVCachePoolConfig(
+        enabled=True,
+        kv_connector={"save_decode_cache": False},
+        extra_config={"lookup_rpc_port": 19001, "save_decode_cache": True},
+    )
     cfg = build_pd_kv_transfer_config(
-        role="prefill",
+        role="decode",
         engine_id="e0",
         kv_buffer_device="cuda",
         transfer_backend="mooncake",
@@ -199,6 +218,7 @@ def test_extra_config_cannot_override_lookup_rpc_port():
     )
     extra = cfg["kv_connector_extra_config"]["connectors"][1]["kv_connector_extra_config"]
     assert extra["lookup_rpc_port"] == "e0"
+    assert "save_decode_cache" not in extra
 
 
 def test_gpu_store_tp_size_is_lcm():
@@ -394,6 +414,7 @@ def test_process_start_does_not_probe():
     ):
         proc.start(["mooncake_master", "--port", "1"])
     popen.assert_called_once()
+    assert popen.call_args.kwargs["preexec_fn"] is _set_death_signal
     probe.assert_not_called()
     proc.stop()
 
@@ -552,7 +573,7 @@ def test_setup_kv_cache_pool_creates_named_actor_on_miss():
     p.options_handle.remote.assert_called_once()
     p.actor.start.remote.assert_called_once()
     assert cfg.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
-    p.atexit_reg.assert_called_once()
+    p.atexit_reg.assert_called_once_with(_stop_master_on_exit, p.actor)
     p.kill.assert_not_called()
 
 
@@ -566,6 +587,31 @@ def test_setup_kv_cache_pool_reuses_existing_actor():
     p.actor.start.remote.assert_not_called()
     assert cfg.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
     p.atexit_reg.assert_not_called()
+
+
+def test_stop_master_on_exit_is_best_effort():
+    actor = MagicMock()
+    actor.stop.remote.return_value = "stop-ref"
+    with (
+        patch("verl.workers.rollout.vllm.kv_cache_pool.ray.is_initialized", return_value=False),
+        patch("verl.workers.rollout.vllm.kv_cache_pool.ray.get") as ray_get,
+    ):
+        _stop_master_on_exit(actor)
+    ray_get.assert_not_called()
+    with (
+        patch("verl.workers.rollout.vllm.kv_cache_pool.ray.is_initialized", return_value=True),
+        patch("verl.workers.rollout.vllm.kv_cache_pool.ray.get", side_effect=RuntimeError("ray down")) as ray_get,
+    ):
+        _stop_master_on_exit(actor)
+    ray_get.assert_called_once_with("stop-ref", timeout=10)
+
+
+def test_setup_kv_cache_pool_rejects_reused_actor_without_address():
+    cfg = _rollout_cfg()
+    with _patch_setup_ray(get_actor_side_effect=None) as p:
+        p.ray_get.return_value = None
+        with pytest.raises(RuntimeError, match="has no address"):
+            setup_kv_cache_pool(cfg)
 
 
 def test_setup_kv_cache_pool_auto_start_false_skips_actor():
@@ -688,6 +734,12 @@ def test_apply_kv_cache_pool_address_leaves_existing_and_manual_master():
     assert manual.kv_cache_pool.mooncake_master.address is None
 
 
+def test_materialize_requires_master_address_before_launch():
+    config = SimpleNamespace(kv_cache_pool=KVCachePoolConfig(enabled=True))
+    with pytest.raises(ValueError, match="must be set before launching vLLM"):
+        materialize_mooncake_config(config, {})
+
+
 def test_materialize_mooncake_config_user_file_missing_master(tmp_path):
     path = tmp_path / "user.json"
     path.write_text("{}")
@@ -741,6 +793,63 @@ def test_materialize_uses_ascend_json_when_device_is_npu(tmp_path):
     data = json.loads(dest.read_text())
     assert data["protocol"] == "ascend"
     assert data["device_name"] == ""
+
+
+@pytest.mark.parametrize(
+    ("sleep", "vllm_kwargs", "store", "extra", "user_json", "rejects"),
+    [
+        (True, {}, {}, {}, None, True),
+        (True, {}, {"protocol": "tcp", "device_name": "mlx5_0"}, {}, None, True),
+        (True, {"enable_sleep_mode": False}, {}, {}, None, False),
+        (True, {"enable-sleep-mode": False}, {}, {}, None, False),
+        (False, {"enable_sleep_mode": True}, {}, {}, None, True),
+        (True, {}, {"protocol": "tcp"}, {"reuse_pd_transfer_engine": True}, None, False),
+        (
+            True,
+            {},
+            {},
+            {},
+            {"master_server_address": "10.0.0.1:50051", "protocol": "tcp", "device_name": "mlx5_0"},
+            True,
+        ),
+        (
+            True,
+            {},
+            {},
+            {},
+            {"master_server_address": "10.0.0.1:50051", "device_name_per_gpu": ["mlx5_0"]},
+            False,
+        ),
+    ],
+)
+def test_gpu_sleep_follows_effective_flag_and_store_protocol(
+    tmp_path, sleep, vllm_kwargs, store, extra, user_json, rejects
+):
+    store = dict(store)
+    if user_json is not None:
+        path = tmp_path / "user.json"
+        path.write_text(json.dumps(user_json))
+        store["config_path"] = str(path)
+        master = {"auto_start": False}
+    else:
+        master = {"address": "10.0.0.1:50051"}
+    config = SimpleNamespace(
+        enable_sleep_mode=sleep,
+        engine_kwargs={"vllm": vllm_kwargs},
+        kv_cache_pool=KVCachePoolConfig(
+            enabled=True,
+            mooncake_master=master,
+            mooncake_store=store,
+            extra_config=extra,
+        ),
+    )
+    dest = tmp_path / "mooncake.json"
+    with patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="cuda"):
+        if rejects:
+            with pytest.raises(ValueError, match="sleep mode enabled"):
+                materialize_mooncake_config(config, {"MOONCAKE_CONFIG_PATH": str(dest)})
+            return
+        materialize_mooncake_config(config, {"MOONCAKE_CONFIG_PATH": str(dest)})
 
 
 def _make_spawn_replica(*, kv_cache_pool=None):
@@ -802,7 +911,9 @@ def test_spawn_injects_pool_env():
     replica = _make_spawn_replica()
     preexisting = {"kv_connector": "preexisting"}
     _, env_vars, remote_kwargs = _spawn(replica, kv_transfer_config=preexisting)
-    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path("job-1")
+    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path_for_pool(
+        "job-1", replica.config.kv_cache_pool, replica._is_ascend_platform()
+    )
     assert remote_kwargs["disaggregation_kv_transfer_config"] is preexisting
 
 
@@ -856,7 +967,9 @@ def test_prepare_kv_transfer_config_gpu_injects_store_and_env():
     replica = _make_unified_replica()
     kv_cfg, env_vars = _prepare_kv_transfer_config(replica)
     assert kv_cfg["kv_connector"] == "MooncakeStoreConnector"
-    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path("job-1")
+    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path_for_pool(
+        "job-1", replica.config.kv_cache_pool, False
+    )
     assert env_vars["VERL_RAY_JOB_ID"] == "job-1"
 
 

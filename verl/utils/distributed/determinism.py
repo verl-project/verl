@@ -28,6 +28,14 @@ from verl.utils.distributed.device import manual_seed as device_manual_seed
 from verl.utils.distributed.device import manual_seed_all as device_manual_seed_all
 
 
+def share_prefix_hash_enabled() -> bool:
+    """True when ``MOONCAKE_CONFIG_PATH`` is set.
+
+    Server and vLLM worker share this check so ``PYTHONHASHSEED`` matches.
+    """
+    return bool(os.environ.get("MOONCAKE_CONFIG_PATH"))
+
+
 def enable_full_determinism(seed: int, share_prefix_hash: bool = False):
     """Helper function for reproducibility in distributed training and rollout.
 

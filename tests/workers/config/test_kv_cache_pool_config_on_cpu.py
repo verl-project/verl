@@ -21,11 +21,9 @@ def test_nested_dict_coercion():
     cfg = KVCachePoolConfig(
         mooncake_master={"auto_start": False, "address": "10.0.0.1:50051"},
         mooncake_store={"global_segment_size": "8GB"},
-        kv_connector={"save_decode_cache": True},
     )
     assert cfg.mooncake_master.address == "10.0.0.1:50051"
     assert cfg.mooncake_store.global_segment_size == "8GB"
-    assert cfg.kv_connector.save_decode_cache is True
 
 
 def test_auto_start_conflicts_with_config_path():
@@ -50,13 +48,20 @@ def test_auto_start_false_with_config_path_ok():
     )
 
 
-def test_enabled_rejects_negative_master_port():
+@pytest.mark.parametrize("port", [-1, 65536])
+def test_enabled_rejects_negative_master_port(port):
     with pytest.raises(ValueError, match="port"):
-        KVCachePoolConfig(enabled=True, mooncake_master={"port": -1})
+        KVCachePoolConfig(enabled=True, mooncake_master={"port": port})
 
 
-def test_enabled_allows_master_port_zero():
-    KVCachePoolConfig(enabled=True, mooncake_master={"port": 0})
+@pytest.mark.parametrize("port", [0, 65535])
+def test_enabled_allows_master_port_zero(port):
+    KVCachePoolConfig(enabled=True, mooncake_master={"port": port})
+
+
+def test_enabled_rejects_unknown_store_protocol():
+    with pytest.raises(ValueError, match="protocol"):
+        KVCachePoolConfig(enabled=True, mooncake_store={"protocol": "nvlink"})
 
 
 def test_disabled_allows_negative_master_port():
@@ -66,22 +71,7 @@ def test_disabled_allows_negative_master_port():
 def test_rollout_cache_pool_default_disabled():
     cfg = RolloutConfig(name="vllm")
     assert cfg.kv_cache_pool.enabled is False
-
-
-def test_rollout_cache_pool_non_pd_rejects_save_decode_cache():
-    with pytest.raises(ValueError, match="save_decode_cache"):
-        RolloutConfig(
-            name="vllm",
-            kv_cache_pool={"enabled": True, "kv_connector": {"save_decode_cache": True}},
-        )
-
-
-def test_rollout_cache_pool_pd_allows_save_decode_cache():
-    RolloutConfig(
-        name="vllm",
-        disaggregation={"enabled": True, "transfer_backend": "mooncake"},
-        kv_cache_pool={"enabled": True, "kv_connector": {"save_decode_cache": True}},
-    )
+    assert cfg.kv_cache_pool.kv_connector.save_decode_cache is True
 
 
 def test_rollout_cache_pool_rejects_nixl_transfer():
@@ -112,12 +102,55 @@ def test_rollout_cache_pool_requires_prefix_caching():
         )
 
 
-def test_rollout_cache_pool_rejects_user_kv_transfer_config():
+@pytest.mark.parametrize("key", ["kv_transfer_config", "kv-transfer-config"])
+def test_rollout_cache_pool_rejects_user_kv_transfer_config(key):
     with pytest.raises(ValueError, match="engine_kwargs.vllm.kv_transfer_config conflicts with kv_cache_pool.enabled"):
         RolloutConfig(
             name="vllm",
             kv_cache_pool={"enabled": True},
-            engine_kwargs={"vllm": {"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector"}}},
+            engine_kwargs={"vllm": {key: {"kv_connector": "MooncakeStoreConnector"}}},
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"engine_kwargs": {"vllm": {"enable_prefix_caching": False}}},
+        {
+            "disaggregation": {"enabled": True, "transfer_backend": "mooncake"},
+            "engine_kwargs": {"vllm": {"enable_prefix_caching": False}},
+        },
+        {
+            "disaggregation": {
+                "enabled": True,
+                "transfer_backend": "mooncake",
+                "prefill_engine_kwargs": {"enable_prefix_caching": False},
+            }
+        },
+        {
+            "disaggregation": {
+                "enabled": True,
+                "transfer_backend": "mooncake",
+                "decode_engine_kwargs": {"enable-prefix-caching": False},
+            }
+        },
+    ],
+)
+def test_rollout_cache_pool_rejects_prefix_caching_override(overrides):
+    with pytest.raises(ValueError, match="enable_prefix_caching"):
+        RolloutConfig(name="vllm", kv_cache_pool={"enabled": True}, **overrides)
+
+
+def test_rollout_cache_pool_rejects_extra_save_decode_cache_on_pd():
+    with pytest.raises(ValueError, match="extra_config cannot set save_decode_cache"):
+        RolloutConfig(
+            name="vllm",
+            disaggregation={"enabled": True, "transfer_backend": "mooncake"},
+            kv_cache_pool={
+                "enabled": True,
+                "kv_connector": {"save_decode_cache": False},
+                "extra_config": {"save_decode_cache": True},
+            },
         )
 
 

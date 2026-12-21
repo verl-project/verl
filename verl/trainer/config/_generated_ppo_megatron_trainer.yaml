@@ -481,7 +481,7 @@ actor_rollout_ref:
         device_name: ''
       kv_connector:
         load_async: null
-        save_decode_cache: false
+        save_decode_cache: true
   model:
     _target_: verl.workers.config.HFModelConfig
     path: ~/models/deepseek-llm-7b-chat
