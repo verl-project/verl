@@ -167,6 +167,8 @@ class RolloutQuantizationConfig(BaseConfig):
     ignore: list[str] = field(default_factory=list)
     # compressed-tensors quantization_config JSON, used as is; exclusive with the fields above.
     config_file: Optional[str] = None
+    # Trainer-side weight export options, independent of the Hugging Face quantization_config.
+    kernel_options: dict[str, Any] = field(default_factory=dict)
 
     @property
     def enabled(self) -> bool:

@@ -517,6 +517,15 @@ quantization:
   # compressed-tensors quantization_config JSON used as is, exclusive with linear/moe/ignore
   config_file: null
 
+  # Trainer-side weight export kernels. These settings do not change the rollout model's quantization recipe.
+  kernel_options:
+
+    # Use tilelang (default) or cann for vLLM-Ascend with MXFP8 in every quantized group.
+    impl_backend: tilelang
+
+    # CANN MXFP8 scale algorithm passed to npu_dynamic_mx_quant (0 or 1).
+    scale_alg: 0
+
 # MTP configuration, reuse model configuration
 mtp: ${oc.select:actor_rollout_ref.model.mtp, null}
 
