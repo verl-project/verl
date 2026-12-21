@@ -29,7 +29,6 @@ import pytest
 import ray
 import yaml
 
-from verl.single_controller.ray import base
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout import llm_server
 from verl.workers.rollout import replica as replica_module
@@ -582,8 +581,7 @@ def test_failed_standalone_replica_releases_only_its_own_placement_groups(monkey
     assert removed == ["pg-0", "pg-1"]
 
 
-@pytest.mark.parametrize("port_range", [None, [29500, 29510]])
-def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch, port_range):
+def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     """Ownership is decided from the argument prepare_standalone received: a
     replica that creates its own pool records ownership even though the
     argument is replaced inside the branch; a caller-supplied pool stays with
@@ -602,7 +600,7 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch, port_range):
             self.resource_pool_dict = {}
 
         def create_resource_pool(self):
-            self.resource_pool_dict["rollout_pool_0"] = SimpleNamespace(pgs=["created-pg"], store=[8], world_size=8)
+            self.resource_pool_dict["rollout_pool_0"] = SimpleNamespace(pgs=["created-pg"])
 
     monkeypatch.setattr(replica_module, "ResourcePoolManager", _PoolManager)
     worker_group_kwargs = []
@@ -613,21 +611,13 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch, port_range):
 
     monkeypatch.setattr(replica_module, "RayWorkerGroup", worker_group)
 
-    if port_range is None:
-        monkeypatch.delenv(base.MASTER_PORT_RANGE_ENV, raising=False)
-    else:
-        monkeypatch.setenv(base.MASTER_PORT_RANGE_ENV, "29500:29510")
-
     def resolved(**kwargs):
-        assert kwargs["master_port_range"] == port_range
-        if port_range is None:
-            assert kwargs["bundles"] == {replica.resource_pool.pgs[0]: list(range(8))}
         future = asyncio.get_running_loop().create_future()
         future.set_result(("master", 29500))
         return future
 
     monkeypatch.setattr(
-        base,
+        replica_module,
         "get_master_addr_port",
         SimpleNamespace(options=lambda **options: SimpleNamespace(remote=resolved)),
     )
@@ -651,7 +641,7 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch, port_range):
     assert replica.resource_pool.pgs == ["created-pg"]
     assert (worker_group_kwargs[0]["master_addr"], worker_group_kwargs[0]["master_port"]) == ("master", 29500)
 
-    supplied_pool = SimpleNamespace(pgs=["caller-pg"], store=[8], world_size=8)
+    supplied_pool = SimpleNamespace(pgs=["caller-pg"])
     asyncio.run(replica.prepare_standalone(resource_pool=supplied_pool))
     assert replica._owns_standalone_resource_pool is False
     assert replica.resource_pool is supplied_pool

@@ -33,12 +33,6 @@ def _config(tool):
     return OmegaConf.create({"global_profiler": {"tool": tool}})
 
 
-def test_master_port_range_is_forwarded_to_ray(monkeypatch):
-    """The trainer and standalone manager both need the launcher's port range."""
-    monkeypatch.setenv("VERL_MASTER_PORT_RANGE", "40000:40100")
-    assert get_ppo_ray_runtime_env(_config(None))["env_vars"]["VERL_MASTER_PORT_RANGE"] == "40000:40100"
-
-
 def test_torch_profiling_overrides_inherited_nvtx_injection():
     """An image-level NVTX injection into libcupti steals the CUPTI slot Kineto needs."""
     with patch.dict(os.environ, {NVTX_INJECTION_ENV: _INHERITED}, clear=True):

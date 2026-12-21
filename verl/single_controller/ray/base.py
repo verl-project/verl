@@ -251,31 +251,32 @@ class SubRayResourcePool(RayResourcePool):
         return self.subgroup_world_size
 
 
-def request_master_addr_port(pool: RayResourcePool, pgs: list[PlacementGroup], master_port_range=None) -> ray.ObjectRef:
-    """Submit the rank-zero lookup for a worker group or standalone replica."""
-    if master_port_range is None and MASTER_PORT_RANGE_ENV in os.environ:
-        value = os.environ[MASTER_PORT_RANGE_ENV]
-        try:
-            low, high = map(int, value.split(":"))
-        except ValueError as exc:
-            raise ValueError(f"Invalid {MASTER_PORT_RANGE_ENV} {value!r}, expected start:stop") from exc
-        master_port_range = [low, high]
+def master_port_range_from_env() -> Optional[list[int]]:
+    """Read the job's allowed interval before submitting the rank-zero task."""
+    value = os.getenv(MASTER_PORT_RANGE_ENV)
+    if value is None:
+        return None
+    try:
+        low, high = map(int, value.split(":"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid {MASTER_PORT_RANGE_ENV} {value!r}, expected start:stop") from exc
+    return [low, high]
 
-    # Match the bundle indexing in both RayWorkerGroup creation paths. A
-    # sub-pool can start in the middle of its parent's placement group.
-    width = pool.store[0]
-    start = pool.start_bundle_index if isinstance(pool, SubRayResourcePool) else 0
+
+def master_port_placement(pool: RayResourcePool, pgs: list[PlacementGroup], width: int):
+    """Return rank zero's placement and the bundles used by this group."""
+    if isinstance(pool, SubRayResourcePool):
+        # A slice can start partway through a wider parent placement group.
+        start, width, size = pool.start_bundle_index, pool.store[0], pool.world_size
+    else:
+        start, size = 0, len(pgs) * width
     first, offset = divmod(start, width)
     bundles: dict[PlacementGroup, list[int]] = {}
-    if master_port_range is None and pool.world_size > 1:
-        for rank in range(start, start + pool.world_size):
+    if size > 1:
+        for rank in range(start, start + size):
             pg_index, bundle_index = divmod(rank, width)
             bundles.setdefault(pgs[pg_index], []).append(bundle_index)
-    return get_master_addr_port.options(
-        scheduling_strategy=PlacementGroupSchedulingStrategy(
-            placement_group=pgs[first], placement_group_bundle_index=offset
-        )
-    ).remote(master_port_range=master_port_range, bundles=bundles)
+    return pgs[first], offset, bundles
 
 
 @dataclass
@@ -631,11 +632,17 @@ class RayWorkerGroup(WorkerGroup):
         self._workers = workers
         self._world_size = len(workers)
 
-    def _get_master_addr_port(self, resource_pool, pgs):
+    def _get_master_addr_port(self, pg, bundle_index=0, master_port_range=None, *, bundles=None):
         """Get master addr and port for this worker group"""
         if self._master_addr is None and self._master_port is None:
+            if master_port_range is None:
+                master_port_range = master_port_range_from_env()
             self._master_addr, self._master_port = ray.get(
-                request_master_addr_port(resource_pool, pgs, self._ray_master_port_range)
+                get_master_addr_port.options(
+                    scheduling_strategy=PlacementGroupSchedulingStrategy(
+                        placement_group=pg, placement_group_bundle_index=bundle_index
+                    ),
+                ).remote(master_port_range=master_port_range, bundles=bundles)
             )
         elif self._master_addr is not None and self._master_port is not None:
             logger.debug(f"{self._master_addr=} {self._master_port=}")
@@ -673,7 +680,8 @@ class RayWorkerGroup(WorkerGroup):
         rank = -1
         local_world_size = resource_pool.store[0]
         pgs = sort_placement_group_by_node_ip(pgs)
-        self._get_master_addr_port(resource_pool, pgs)
+        pg, offset, bundles = master_port_placement(resource_pool, pgs, local_world_size)
+        self._get_master_addr_port(pg, offset, self._ray_master_port_range, bundles=bundles)
         for pg_idx, pg in enumerate(pgs):
             assert local_world_size <= pg.bundle_count, f"when generating for {self.name_prefix}, for the "
 
@@ -707,7 +715,8 @@ class RayWorkerGroup(WorkerGroup):
 
         rank = -1
         local_world_size = resource_pool.store[0]
-        self._get_master_addr_port(resource_pool, pgs)
+        pg, offset, bundles = master_port_placement(resource_pool, pgs, local_world_size)
+        self._get_master_addr_port(pg, offset, self._ray_master_port_range, bundles=bundles)
         for curr_rank in range(resource_pool.start_bundle_index, resource_pool.start_bundle_index + world_size):
             pg_idx = curr_rank // local_world_size
             pg = pgs[pg_idx]
