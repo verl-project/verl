@@ -84,7 +84,9 @@ class _FakeEngine:
 
         return _Collector()
 
-    async def pause_generation(self, **kwargs):
+    async def pause_generation(self, *, mode=None, **kwargs):
+        if mode is not None:
+            kwargs["mode"] = mode
         self.pause_calls += 1
         self.pause_kwargs.append(kwargs)
         self.admitting_at_pause = self.server._admitting
@@ -151,6 +153,7 @@ def test_abort_does_not_pause_until_inflight_admissions_land():
     [
         ("0.29.0", {"wait_for_inflight_requests": False, "clear_cache": False}),
         ("0.32.0", {"mode": "abort", "clear_cache": False}),
+        ("0.1.dev1", {"mode": "abort", "clear_cache": False}),
     ],
 )
 def test_abort_uses_compatible_vllm_pause_api(monkeypatch, vllm_version, expected_kwargs):

@@ -1363,7 +1363,10 @@ class vLLMHttpServer:
             #    clears only the local caches via clear_kv_cache().
             reset_connector = self.config.external_kv_cache_invalidation == "reset"
             clear_cache = reset_prefix_cache and reset_connector
-            if _VLLM_VERSION >= version.parse("0.32.0"):
+            # Untagged source builds can report 0.1.dev even after the legacy pause argument was removed.
+            if _VLLM_VERSION >= version.parse("0.32.0") or (
+                _VLLM_VERSION.is_devrelease and "mode" in inspect.signature(self.engine.pause_generation).parameters
+            ):
                 await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
             else:
                 await self.engine.pause_generation(
