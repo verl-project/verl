@@ -66,7 +66,7 @@ export VAL_FILE="$DATA_DIR/test.parquet"
 
 MiniMax M3 目前仅支持全量权重同步，请保留脚本默认的 `actor_rollout_ref.rollout.checkpoint_engine.backend=naive`。暂不支持 Delta 增量同步和分片导出。使用主机共享内存传输时，单个分桶必须能容纳最大的导出张量。
 
-按[多机启动指南](multi-machine_task_startup_practice.rst)搭建 4 节点、每节点 8 卡的 Ray 集群（建议将 Ray、Gloo 和 HCCL 绑定到高速数据面网卡）。脚本默认通过 `examples/grpo_trainer/minimax_m3_thp.py` 作为 Ray Worker 启动钩子（`M3_DISABLE_THP=1`）禁用透明大页（THP）。
+按[多机启动指南](multi-machine_task_startup_practice.rst)搭建 4 节点、每节点 8 卡的 Ray 集群（建议将 Ray、Gloo 和 HCCL 绑定到高速数据面网卡）。
 
 在头节点先运行两步验证：
 

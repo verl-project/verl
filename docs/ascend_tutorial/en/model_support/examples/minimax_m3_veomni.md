@@ -66,7 +66,7 @@ export VAL_FILE="$DATA_DIR/test.parquet"
 
 MiniMax M3 currently supports only full weight synchronization. Keep the script default `actor_rollout_ref.rollout.checkpoint_engine.backend=naive`. Delta synchronization and sharded weight export are unsupported. For host shared-memory transfers, each bucket must fit the largest exported tensor.
 
-Follow the [multi-node guide](multi-machine_task_startup_practice.rst) to start Ray on 4 nodes with 8 NPUs each (binding Ray, Gloo and HCCL to your high-speed data-plane interface). By default, the launcher ships `examples/grpo_trainer/minimax_m3_thp.py` as a Ray worker setup hook (`M3_DISABLE_THP=1`) to disable transparent huge pages per worker.
+Follow the [multi-node guide](multi-machine_task_startup_practice.rst) to start Ray on 4 nodes with 8 NPUs each (binding Ray, Gloo and HCCL to your high-speed data-plane interface).
 
 Run a 2-step smoke check on the head node:
 

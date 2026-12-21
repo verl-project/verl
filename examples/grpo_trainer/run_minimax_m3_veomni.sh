@@ -38,14 +38,6 @@ for key in VERL_PLATFORM MODELING_BACKEND VLLM_USE_V2_MODEL_RUNNER VLLM_WORKER_M
     ray_env+=("++ray_kwargs.ray_init.runtime_env.env_vars.$key='${!key}'")
 done
 
-# Existing Ray workers do not inherit the head node's THP policy.
-# Ship only the setup hook. Set M3_DISABLE_THP=0 to keep the host default.
-if [[ ${M3_DISABLE_THP:-1} == 1 ]]; then
-    thp_hook="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/minimax_m3_thp.py"
-    ray_env+=("++ray_kwargs.ray_init.runtime_env.py_modules=['$thp_hook']"
-              "++ray_kwargs.ray_init.runtime_env.worker_process_setup_hook=minimax_m3_thp.disable_thp")
-fi
-
 # 32 prompts x 8 responses = 256 responses per step, two PPO minibatches of 128 responses (4 per NPU).
 # Actor/Ref use FSDP32 + EP32 (4 experts/NPU for 128-expert M3.1-Flash) with native VeOmni SwapAdamW CPU state offload.
 # Rollout uses 1 replica across all 32 NPUs (TP8 x DP4, EP32).
