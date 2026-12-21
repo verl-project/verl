@@ -1088,6 +1088,34 @@ def test_linear_cross_entropy_tp_bias_and_softcap(impl_backend: str):
         )
 
 
+@pytest.mark.parametrize("topk", [33, 34, 129])
+def test_triton_wide_query_gradients(ieee_matmul, topk):
+    """Check repeated actions, incomplete query groups and the last token/vocab tiles."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton multi-label backward test")
+
+    torch.manual_seed(42)
+    num_tokens, hidden_size, vocab_size = 129, 256, 9505
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) / math.sqrt(hidden_size)
+    bias = torch.randn(vocab_size, device=DEVICE_NAME)
+    labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+    labels[0] = vocab_size - 1
+    labels[1, :4] = torch.tensor([0, 255, 256, 0], device=DEVICE_NAME)
+    labels[1, -2:] = 0
+    labels[-1, -1] = vocab_size - 1
+
+    inputs = tuple(t.requires_grad_() for t in (hidden, weight, bias))
+    actual = linear_cross_entropy(hidden, weight, labels, 1.3, bias=bias, softcap=30.0, impl_backend="triton")
+    expected = _reference_linear_cross_entropy(hidden, weight, labels, 1.3, bias=bias, softcap=30.0)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    grads = tuple(torch.randn_like(t) / math.sqrt(num_tokens) for t in expected)
+    actual_grads = torch.autograd.grad(actual, inputs, grads)
+    expected_grads = torch.autograd.grad(expected, inputs, grads)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=1e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("bias_shift", [-120.0, 120.0])
 @pytest.mark.parametrize("backward_mode", ["fuse_mn", "separate", "split_n"])
 def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: float, backward_mode: str):
