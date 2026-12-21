@@ -30,7 +30,7 @@ from verl.protocol import (
     union_numpy_dict,
     union_tensor_dict,
 )
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 
 def test_union_tensor_dict():

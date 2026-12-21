@@ -21,6 +21,7 @@ from .aggregate_logger import (
     print_with_rank,
     print_with_rank_and_timer,
 )
+from .logging_utils import configure_verl_logging, log_to_file, set_basic_config
 
 __all__ = [
     "LocalLogger",
@@ -29,4 +30,7 @@ __all__ = [
     "print_with_rank",
     "print_with_rank_and_timer",
     "log_with_rank",
+    "configure_verl_logging",
+    "log_to_file",
+    "set_basic_config",
 ]

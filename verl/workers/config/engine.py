@@ -20,13 +20,13 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional
 
 from verl.base_config import BaseConfig
-from verl.trainer.config import CheckpointConfig
 
 from ...utils.profiler import ProfilerConfig
 from .model import HFModelConfig
 from .optimizer import OptimizerConfig
 
 __all__ = [
+    "CheckpointConfig",
     "FSDPEngineConfig",
     "McoreEngineConfig",
     "TrainingWorkerConfig",
@@ -38,9 +38,37 @@ __all__ = [
     "QATEngineConfig",
 ]
 
-
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+@dataclass
+class CheckpointConfig(BaseConfig):
+    """Configuration for model checkpointing.
+
+    The inheritance from BaseConfig provides omegaconf.DictConfig-like interface for a dataclass config.
+
+    Keep this base class limited to fields every backend understands.
+
+    Args:
+        save_contents (list[str]): What to include in saved checkpoints.
+            Options: 'model', 'optimizer', 'extra', 'hf_model'.
+        load_contents (list[str]): Contents to load from checkpoint. Defaults to same as save_contents.
+        async_save (bool): Whether to save checkpoints asynchronously. Only implemented for Megatron as of now.
+        strict (bool): Whether to perform strict validation during weight export
+        save_lora_only (bool): When True and the model has LoRA adapters, only
+            save LoRA adapter weights instead of the full model state dict.
+            Dramatically reduces checkpoint size (e.g. ~150 MiB vs ~54 GiB for a
+            27B model). Loaded LoRA-only checkpoints are auto-detected and merged
+            into the current model state. Has no effect when the model has no LoRA
+            adapters.
+    """
+
+    save_contents: list[str] = field(default_factory=lambda: ["model", "optimizer", "extra"])
+    load_contents: list[str] = field(default_factory=lambda: ["model", "optimizer", "extra"])
+    async_save: bool = False
+    strict: bool = True
+    save_lora_only: bool = False
 
 
 # TODO: rename to RouterReplayConfig after removing the legacy implementation
@@ -212,7 +240,7 @@ class McoreEngineConfig(EngineConfig):
         """config validation logics go here"""
         assert self.strategy == "megatron"
         assert self.dtype in ["bfloat16", "float16"], f"dtype {self.dtype} not supported"
-        from verl.utils.real_nvfp4 import real_nvfp4_enabled
+        from verl.workers.qat.low_precision import real_nvfp4_enabled
 
         if real_nvfp4_enabled(self.override_transformer_config):
             if self.qat.enable:
@@ -345,10 +373,9 @@ class VeOmniEngineConfig(EngineConfig):
             7. `native-sparse`
             default "flash_attention_2"
             Note: In case VeOmni add more attn_implementation, please check https://github.com/ByteDance-Seed/VeOmni/
-        moe_implementation (str): MoE implementation to use.
-            1. `eager`
-            2. `fused`
-            default "fused"
+        moe_implementation (Optional[str]): MoE implementation to use.
+            Default None lets VeOmni select its platform-compatible kernel.
+            Explicit choices include `eager`, `fused_triton`, and `fused_quack` (SM90+).
             Note: In case VeOmni add more moe_implementation, please check https://github.com/ByteDance-Seed/VeOmni/
         cross_entropy_loss_implementation (str): Cross-entropy kernel selected via VeOmni's
             ``OpsImplementationConfig``. Common values: ``"eager"`` (default), ``"liger_kernel"``,
@@ -454,7 +481,7 @@ class VeOmniEngineConfig(EngineConfig):
     broadcast_model_weights_from_rank0: bool = False
     ep_sharded_stream_load: bool = True
     attn_implementation: str = "flash_attention_2"
-    moe_implementation: str = "fused"
+    moe_implementation: Optional[str] = None
     # Kernel-backend selectors for VeOmni's per-model patches; passed into
     # OpsImplementationConfig and consumed by apply_per_model_patches in each
     # model's device_patch.py. Defaults match VeOmni's OpsImplementationConfig

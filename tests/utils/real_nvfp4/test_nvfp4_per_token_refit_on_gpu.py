@@ -30,7 +30,7 @@ os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 pytest.importorskip("compressed_tensors")
 pytest.importorskip("vllm")
 
-from verl.utils.qat.compressed_tensors import (  # noqa: E402
+from verl.workers.qat.compressed_tensors import (  # noqa: E402
     NVFP4PerTokenWeightQuantizer,
     build_compressed_tensors_config,
 )
@@ -196,13 +196,13 @@ def _set_reload_mode(monkeypatch, mode: str | None) -> None:
 
 
 def test_preset_refit_matches_online_quantization(model_dir, request, monkeypatch):
-    from verl.utils.vllm.vllm_nvfp4_per_token_utils import (
+    from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
         attest_nvfp4_per_token_runtime,
         clear_kv_cache,
         nvfp4_per_token_quantization_config,
         routed_expert_layers,
     )
-    from verl.utils.vllm.vllm_quant_utils import apply_vllm_quant_patches
+    from verl.workers.rollout.vllm.patch.quant_patch import apply_vllm_quant_patches
 
     carved = [0, NUM_LAYERS - 1]
     # Online quantization refuses VLLM_RELOAD_MODE=direct; keep default reload mode for the baseline.

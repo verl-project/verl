@@ -18,11 +18,11 @@ import ray
 import torch
 from tensordict import TensorDict
 
-import verl.utils.tensordict_utils as tu
+import verl.utils.tensor.tensordict_utils as tu
 from verl import DataProto
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import make_nd_compute_dataproto_dispatch_fn, register
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 
 
 def _broadcast_preprocess(mesh_name: str):

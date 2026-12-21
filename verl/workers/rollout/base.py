@@ -21,7 +21,7 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 
 from verl import DataProto
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
 
 __all__ = ["BaseRollout", "RolloutLayout"]
@@ -30,7 +30,7 @@ __all__ = ["BaseRollout", "RolloutLayout"]
 @dataclass
 class RolloutLayout:
     """The parameters one inference worker loads, reported by its server adapter so
-    ownership-aware checkpoint engines (``sharded_nixl``) send it only those. Plain Python
+    ownership-aware checkpoint engines (``sharded_p2p``) send it only those. Plain Python
     fields: it crosses Ray calls as a dict.
 
     * ``tp_*``, ``pp_*``, ``ep_*``: the worker's place in the inference parallel layout.
@@ -138,9 +138,9 @@ class BaseRollout(ABC):
 
 
 _ROLLOUT_REGISTRY = {
-    ("vllm", "async"): "verl.workers.rollout.vllm_rollout.ServerAdapter",
-    ("sglang", "async"): "verl.workers.rollout.sglang_rollout.sglang_rollout.ServerAdapter",
-    ("trtllm", "async"): "verl.workers.rollout.trtllm_rollout.trtllm_rollout.ServerAdapter",
+    ("vllm", "async"): "verl.workers.rollout.vllm.ServerAdapter",
+    ("sglang", "async"): "verl.workers.rollout.sglang.sglang_rollout.ServerAdapter",
+    ("trtllm", "async"): "verl.workers.rollout.trtllm.trtllm_rollout.ServerAdapter",
 }
 
 

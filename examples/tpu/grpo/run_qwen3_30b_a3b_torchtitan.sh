@@ -108,7 +108,7 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-256}"
 ENABLE_THINKING="${ENABLE_THINKING:-True}"
 
 # Rollout & training overlap settings (see run_qwen3_4b_torchtitan.sh)
-NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-2}"
+WATERMARK_BATCHES="${WATERMARK_BATCHES:-2}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 PAD_TO_LENGTH_BUCKET="${PAD_TO_LENGTH_BUCKET:-512}"
 
@@ -215,7 +215,7 @@ esac
 
 python3 -m verl.trainer.main_ppo \
     trainer.v1.trainer_mode=separate_async \
-    trainer.v1.separate_async.num_warmup_batches="${NUM_WARMUP_BATCHES}" \
+    trainer.v1.separate_async.watermark_batches="${WATERMARK_BATCHES}" \
     trainer.v1.separate_async.parameter_sync_step=1 \
     transfer_queue.enable=True \
     transfer_queue.backend.SimpleStorage.total_storage_size=100000 \

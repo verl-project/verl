@@ -34,11 +34,19 @@ ARG VLLM_TAG="62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
 # [Bugfix][ROCm] Restore MoE weight padding dropped by #46009 (merged after v0.32.0)
 # Ref: https://github.com/vllm-project/vllm/pull/61872
 ARG VLLM_PR_61872="3b43d2b01c2fb667101746e1acd33b6a3c9d0863"
+# [Bugfix][ROCm] Keep MoE weight padding across a direct weight reload. Without it a
+# BF16 MoE rollout is silently wrong after verl's weight sync. Not merged yet, so the
+# source change is kept as a patch file (description at its top). The patch applies
+# on top of vllm#61872.
+# Ref: https://github.com/vllm-project/vllm/pull/71171
+COPY docker/rocm/patches/vllm-moe-padding-direct-reload.patch /tmp/vllm-patches/
 RUN pip install --no-cache-dir setuptools_scm && \
     cd /workspace && git clone https://github.com/vllm-project/vllm && \
     cd vllm && git checkout ${VLLM_TAG} && \
     # Apply only the vllm/ source change; its test file conflicts on v0.32.0.
     git show ${VLLM_PR_61872} -- vllm/ | git apply && \
+    git apply -v /tmp/vllm-patches/vllm-moe-padding-direct-reload.patch && \
+    rm -rf /tmp/vllm-patches && \
     pip install --no-cache-dir -r requirements/rocm.txt && \
     MAX_JOBS=64 python3 setup.py develop --no-deps
 # Put the runtime ROCm (_rocm_sdk_core) ahead of the base image's _rocm_sdk_devel

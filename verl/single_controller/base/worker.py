@@ -26,13 +26,13 @@ from urllib.parse import parse_qs, urlparse
 
 import ray
 
-from verl.utils.device import (
+from verl.utils.distributed.device import (
     get_resource_name,
     get_torch_device,
     get_visible_devices_keyword,
 )
-from verl.utils.distributed import create_tcp_store
-from verl.utils.net_utils import is_valid_ipv6_address
+from verl.utils.distributed.distributed import create_tcp_store
+from verl.utils.distributed.net_utils import is_valid_ipv6_address
 
 from .decorator import Dispatch, Execute, register
 
@@ -282,7 +282,7 @@ class Worker(WorkerHelper):
             master_endpoint_metadata.set_master_endpoint.remote(addr, os.environ["MASTER_PORT"])
 
     def _setup_env_cuda_visible_devices(self):
-        from verl.utils.ray_utils import ray_noset_visible_devices
+        from verl.utils.distributed.ray_utils import ray_noset_visible_devices
 
         is_ray_noset_visible_devices = ray_noset_visible_devices()
 

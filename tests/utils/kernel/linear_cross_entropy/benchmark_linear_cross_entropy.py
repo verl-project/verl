@@ -50,13 +50,13 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from verl.utils.device import (
+from verl.utils.distributed.device import (
     get_device_name,
     get_nccl_backend,
     get_torch_device,
     is_device_available,
 )
-from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
+from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 
 GiB = 1024**3
 
@@ -285,7 +285,7 @@ def _build_fsdp_eager_runner(
     compile_entropy: Optional[bool] = None,
 ) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float, bool], tuple[torch.Tensor, Optional[torch.Tensor]]]:
     """Build the exact TP=1 FSDP Eager runner from `verl/workers/engine/fsdp/transformer_impl.py`."""
-    import verl.utils.torch_functional as verl_F
+    import verl.utils.tensor.torch_functional as verl_F
     from verl.trainer.ppo.score_centering import topk_log_probs_from_logits
     from verl.workers.engine.fsdp.transformer_impl import _scale_logits_by_temperature
 
@@ -360,7 +360,7 @@ def _build_megatron_eager_runner(
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 
     from verl.trainer.ppo.score_centering import topk_log_probs_from_logits
-    from verl.utils.megatron.tensor_parallel import (
+    from verl.workers.engine.megatron.utils.tensor_parallel import (
         vocab_parallel_entropy,
         vocab_parallel_entropy_with_chunking,
         vocab_parallel_log_probs_from_logits,

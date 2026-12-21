@@ -165,7 +165,7 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-256}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.6}"
 
 # Rollout & training overlap settings
-NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-2}"
+WATERMARK_BATCHES="${WATERMARK_BATCHES:-2}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 PAD_TO_LENGTH_BUCKET="${PAD_TO_LENGTH_BUCKET:-512}"
 DATA_MAX_LENGTH="${DATA_MAX_LENGTH:-$(( MAX_MODEL_LEN > 8192 ? MAX_MODEL_LEN : 8192 ))}"
@@ -218,7 +218,7 @@ fi
 
 python3 -m verl.trainer.main_ppo \
     trainer.v1.trainer_mode=separate_async \
-    trainer.v1.separate_async.num_warmup_batches="${NUM_WARMUP_BATCHES}" \
+    trainer.v1.separate_async.watermark_batches="${WATERMARK_BATCHES}" \
     trainer.v1.separate_async.parameter_sync_step=1 \
     transfer_queue.enable=True \
     transfer_queue.backend.SimpleStorage.total_storage_size=100000 \

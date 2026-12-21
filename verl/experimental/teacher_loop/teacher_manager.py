@@ -20,7 +20,7 @@ import torch
 from omegaconf import DictConfig
 from torch.nn import functional as F
 
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import (
     DistillationConfig,
     DistillationLossConfig,

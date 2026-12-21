@@ -31,8 +31,8 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, Place
 from verl.plugin.platform import get_platform
 from verl.single_controller.base import ClassWithInitArgs, ResourcePool, Worker, WorkerGroup
 from verl.single_controller.base.decorator import MAGIC_ATTR, Dispatch
-from verl.utils.device import get_device_name
-from verl.utils.py_functional import temp_env_var
+from verl.utils.distributed.device import get_device_name
+from verl.utils.misc.py_functional import temp_env_var
 
 __all__ = ["Worker"]
 
@@ -130,10 +130,12 @@ class RayResourcePool(ResourcePool):
         self.detached = detached
         self.accelerator_type = accelerator_type
 
-    def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
-        if self.pgs is not None:
-            return self.pgs
+    def request_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+        """Create the placement groups of this pool without waiting for them.
 
+        Unlike :meth:`get_placement_groups`, this leaves the groups pending and
+        does not record them in ``self.pgs``.
+        """
         pg_name_prefix = (
             name if name else f"{self.name_prefix}verl_group_{'_'.join([str(count) for count in self._store])}:"
         )
@@ -158,10 +160,16 @@ class RayResourcePool(ResourcePool):
 
         lifetime = "detached" if self.detached else None
 
-        pgs = [
+        return [
             placement_group(bundles=bundles, strategy=strategy, name=pg_name_prefix + str(idx), lifetime=lifetime)
             for idx, bundles in enumerate(pg_scheme)
         ]
+
+    def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+        if self.pgs is not None:
+            return self.pgs
+
+        pgs = self.request_placement_groups(strategy=strategy, name=name, device_name=device_name)
 
         ray.get([pg.ready() for pg in pgs])
 
@@ -455,6 +463,10 @@ class RayWorkerGroup(WorkerGroup):
             detached: Whether workers should be detached
             worker_names: Names of existing workers to attach to
             ray_wait_register_center_timeout: Timeout for endpoint discovery and constructor checks
+            master_addr: Master address of the workers' communication group. Given
+                together with ``master_port``, it skips rank-zero store allocation
+                and ``master_port_range`` is not used.
+            master_port: Master port of the workers' communication group.
             **kwargs: Additional keyword arguments
         """
         master_addr = kwargs.pop("master_addr", None)
@@ -462,6 +474,7 @@ class RayWorkerGroup(WorkerGroup):
         self.use_gpu = kwargs.pop("use_gpu", resource_pool.use_gpu if resource_pool is not None else True)
         self._ray_master_port_range = kwargs.pop("master_port_range", None)
         super().__init__(resource_pool=resource_pool, **kwargs)
+        # WorkerGroup.__init__ sets both to None, so they are assigned after it.
         self._master_addr = master_addr
         self._master_port = master_port
         self.ray_cls_with_init = ray_cls_with_init
