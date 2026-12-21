@@ -46,11 +46,15 @@ def get_batch_plan_spec(engine, config, *, forward_only=False) -> tuple[BatchPla
             divisor = tf_config.microbatch_group_size_per_vp_stage
         # Handle THD packing alignment and minimum-row constraints.
         if config.use_remove_padding and config.use_dynamic_bsz:
+            from verl.workers.engine.megatron.models.util import get_thd_padding_alignment
+
             contiguous = getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-            factor = 2 if sp_size > 1 and not contiguous else 1
-            sequence_alignment = config.tensor_model_parallel_size * sp_size * factor
-            if config.pad_to_length:
-                batch_alignment = math.lcm(config.pad_to_length_bucket, sp_size)
+            sequence_alignment, batch_alignment = get_thd_padding_alignment(
+                tp_size=config.tensor_model_parallel_size,
+                cp_size=sp_size,
+                pad_to_length_bucket=config.pad_to_length_bucket if config.pad_to_length else None,
+                cp_layout="contiguous" if contiguous else "zigzag",
+            )
             if contiguous and config.use_fused_kernels:
                 min_rows = tf_config.csa_window_size * sp_size
                 min_rows = math.ceil(min_rows / batch_alignment) * batch_alignment

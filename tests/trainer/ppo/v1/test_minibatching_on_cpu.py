@@ -25,6 +25,7 @@ from verl.trainer.ppo.padding_utils import construct_minimal_padding_template
 from verl.trainer.ppo.utils import validate_minibatching_config
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
+from verl.utils.tensor import seqlen_balancing as sb
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.batch_plan import DISPATCH_PLAN_KEY, MICRO_PLAN_KEY, BatchPlanSpec
 from verl.utils.tensor.seqlen_balancing import build_mini_batch_windows, get_window_balanced_partitions
@@ -258,9 +259,18 @@ def test_fixed_trajectory_pads_only_the_role_tail(n, actor_size, critic_size, cr
     for mesh, size in (("train", critic_size), ("actor", actor_size)):
         with _plan(trainer, batch, mesh) as view:
             count = (n + size - 1) // size
-            assert view.extra_info["global_mini_batch_sizes"] == [size] * count
-            assert view.extra_info["global_mini_batch_padding_counts"] == [0] * (count - 1) + [(-n) % size]
             assert (DISPATCH_PLAN_KEY in view.extra_info) == planned
+            if planned:
+                assert set(view.extra_info) == {DISPATCH_PLAN_KEY}
+                for plan in view.extra_info[DISPATCH_PLAN_KEY]:
+                    dp = critic_dp if mesh == "train" else 2
+                    assert [len(mini["indices"]) * dp for mini in plan["mini_batches"]] == [size] * count
+                    assert [mini["global_batch_size"] for mini in plan["mini_batches"]] == [size] * (count - 1) + [
+                        n - size * (count - 1)
+                    ]
+            else:
+                assert view.extra_info["global_mini_batch_sizes"] == [size] * count
+                assert view.extra_info["global_mini_batch_padding_counts"] == [0] * (count - 1) + [(-n) % size]
             assert sorted(k for k in view.keys if not k.startswith("pad")) == sorted(keys)
             assert len(view) == count * size
     assert batch.keys == keys and batch.extra_info == {}
@@ -276,18 +286,7 @@ def test_fixed_trajectory_multi_epoch_shuffle_is_planned_by_driver(stub_padding,
     trainer.critic_wg._dispatch_info["train"] = _dispatch_infos(2, spec)
     batch = _batch([f"row{i}" for i in range(n)])
     with _plan(trainer, batch) as view:
-        expected = {
-            "mini_batch_size": 8,
-            "epochs": 2,
-            "seed": 42,
-            "dataloader_kwargs": {"shuffle": True},
-        }
-        if n == 16:
-            expected["global_batch_size"] = 8
-        else:
-            expected[PADDING_MASK_KEY] = [bool(tag.get("is_padding", False)) for tag in view.tags]
-        assert DISPATCH_PLAN_KEY in view.extra_info
-        assert {k: v for k, v in view.extra_info.items() if k != DISPATCH_PLAN_KEY} == expected
+        assert set(view.extra_info) == {DISPATCH_PLAN_KEY}
         plans = view.extra_info[DISPATCH_PLAN_KEY]
         assert len(plans[0]["mini_batches"]) == (n + 7) // 8 * 2
         for step in range(len(plans[0]["mini_batches"])):
@@ -300,9 +299,9 @@ def test_fixed_trajectory_multi_epoch_shuffle_is_planned_by_driver(stub_padding,
             )
             assert minis[0]["global_batch_size"] == real
     with _plan(trainer, batch, "train") as view:
-        assert DISPATCH_PLAN_KEY in view.extra_info
-        assert view.extra_info["global_mini_batch_sizes"] == [4] * 4
-        assert PADDING_MASK_KEY not in view.extra_info
+        assert set(view.extra_info) == {DISPATCH_PLAN_KEY}
+        for plan in view.extra_info[DISPATCH_PLAN_KEY]:
+            assert [len(mini["indices"]) for mini in plan["mini_batches"]] == [2] * 4
 
 
 def test_critic_shuffle_never_changes_actor_membership():
@@ -341,14 +340,78 @@ def test_planned_fixed_sample_uses_equal_dp_shards_and_real_denominators(stub_pa
     trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, BatchPlanSpec(max_token_len=1024))
     batch = _batch(["a_0_0", "b_0_0", "b_1_0", "c_0_0", "d_0_0", "e_0_0"])
     with _plan(trainer, batch) as view:
-        assert view.extra_info["global_mini_batch_sizes"] == [6, 2]
-        assert view.extra_info["global_mini_batch_padding_counts"] == [1, 1]
+        assert set(view.extra_info) == {DISPATCH_PLAN_KEY}
         plans = view.extra_info[DISPATCH_PLAN_KEY]
         assert [[len(m["indices"]) for m in p["mini_batches"]] for p in plans] == [[3, 1], [3, 1]]
         assert [[m["global_batch_size"] for m in p["mini_batches"]] for p in plans] == [[5, 1], [5, 1]]
         windows = _global_minibatches(view, [6, 2])
         assert {k.split("_")[0] for k in windows[0] if not k.startswith("pad")} == {"a", "b", "c", "d"}
         assert {k.split("_")[0] for k in windows[1] if not k.startswith("pad")} == {"e"}
+
+
+@pytest.mark.parametrize("shuffle,expected_dp_calls", [(False, 4), (True, 5)])
+def test_driver_reuses_dp_layout_and_prepares_each_cost_vector_once(shuffle, expected_dp_calls):
+    config = _minibatching_config(mode="fixed_trajectory" if shuffle else "fixed_sample", shuffle=shuffle, epochs=2)
+    trainer = _trainer(config)
+    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(
+        2, BatchPlanSpec(max_token_len=1024, sequence_length_alignment=4)
+    )
+    batch = _batch([f"p{i}_0_0" for i in range(16)])
+    calculate_workload = sb.calculate_workload
+    with (
+        patch.object(sb, "get_seqlen_balanced_partitions", wraps=sb.get_seqlen_balanced_partitions) as kk,
+        patch.object(sb, "calculate_workload", wraps=calculate_workload) as micro_costs,
+        patch("verl.trainer.ppo.v1.trainer_base.calculate_workload", wraps=calculate_workload) as dp_costs,
+        _plan(trainer, batch) as view,
+    ):
+        assert sum(call.kwargs["equal_size"] for call in kk.call_args_list) == expected_dp_calls
+        dp_costs.assert_called_once()
+        micro_costs.assert_called_once()
+        assert dp_costs.call_args.args[0].tolist() == list(range(1, 17))
+        assert micro_costs.call_args.args[0].tolist() == [4 * ((i + 3) // 4) for i in range(1, 17)]
+        plans = view.extra_info[DISPATCH_PLAN_KEY]
+        for step in range(len(plans[0]["mini_batches"])):
+            minis = [plan["mini_batches"][step] for plan in plans]
+            assert minis[0]["global_token_num"] is minis[1]["global_token_num"]
+
+
+def test_planned_metadata_discards_inherited_fallback_fields_without_mutating_input():
+    trainer = _trainer(_minibatching_config())
+    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, BatchPlanSpec(max_token_len=1024))
+    batch = _batch([f"p{i}_0_0" for i in range(4)])
+    legacy = dict(
+        mini_batch_size=8,
+        epochs=9,
+        seed=17,
+        dataloader_kwargs={"shuffle": True},
+        global_mini_batch_sizes=[8],
+        global_mini_batch_padding_counts=[4],
+    )
+    legacy[PADDING_MASK_KEY] = [False] * 4
+    batch.extra_info = {**legacy, "temperature": 0.7}
+    with _plan(trainer, batch) as view:
+        assert set(view.extra_info) == {DISPATCH_PLAN_KEY, "temperature"}
+        assert view.extra_info["temperature"] == 0.7
+    assert batch.extra_info == {**legacy, "temperature": 0.7}
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_failed_dynamic_plan_retains_legacy_order_and_complete_metadata(shuffle, monkeypatch, stub_padding):
+    config = _minibatching_config(mode="fixed_trajectory", shuffle=shuffle, epochs=2)
+    trainer = _trainer(config)
+    batch = _batch([f"row{i}" for i in range(13)])
+    batch.extra_info[DISPATCH_PLAN_KEY] = [{"stale": True}]
+    with _plan(trainer, batch) as baseline:
+        expected_keys, expected_metadata = baseline.keys, baseline.extra_info
+    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, BatchPlanSpec(max_token_len=1024))
+    trainer._batch_plan_specs = {}
+    monkeypatch.setattr(
+        "verl.trainer.ppo.v1.trainer_base.compile_batch_plan", MagicMock(side_effect=ValueError("cannot fit"))
+    )
+    with _plan(trainer, batch) as view:
+        assert view.keys == expected_keys
+        assert view.extra_info == expected_metadata
+        assert DISPATCH_PLAN_KEY not in view.extra_info
 
 
 @pytest.mark.parametrize("planned", [False, True])
@@ -409,9 +472,8 @@ def test_static_vpp_padding_makes_each_rank_micro_count_divisible(
         assert len(view) == expected
         assert DISPATCH_PLAN_KEY in view.extra_info, "Static VPP must not fall back with an invalid row count"
         assert sum(not tag.get("is_padding", False) for tag in view.tags) == rows
-        if update:
-            assert view.extra_info["global_mini_batch_sizes"] == [expected]
-            assert view.extra_info["global_mini_batch_padding_counts"] == [expected - rows]
+        assert "global_mini_batch_sizes" not in view.extra_info
+        assert "global_mini_batch_padding_counts" not in view.extra_info
         for plan in view.extra_info[DISPATCH_PLAN_KEY]:
             assert len(plan["sample_indices"]) == expected // 2
             micro_plan = plan["mini_batches"][0]["micro_plan"] if update else plan["micro_plan"]
@@ -470,7 +532,7 @@ def test_static_plan_error_does_not_dispatch_a_legacy_fallback(monkeypatch, stub
         2, BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=2, num_batches_divided_by=2)
     )
     monkeypatch.setattr(
-        "verl.trainer.ppo.v1.trainer_base.build_window_batch_plan",
+        "verl.trainer.ppo.v1.trainer_base.compile_batch_plan",
         MagicMock(side_effect=ValueError("invalid static plan")),
     )
     append = MagicMock(side_effect=_fake_append_padding_samples)

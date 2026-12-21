@@ -36,6 +36,8 @@ from verl.utils.tensor.batch_plan import (
     MINI_PLAN_KEY,
     BatchPlanSpec,
     build_batch_plan,
+    build_epoch_batch_layout,
+    compile_batch_plan,
     iterate_batch_plan,
     plan_micro_batches,
 )
@@ -119,6 +121,45 @@ def test_epochs_preserve_each_global_optimizer_batch(shuffle, dp_size):
         assert sorted(actual) == sorted(expected)
         assert len({len(plans[rank]["mini_batches"][step]["micro_plan"]["indices"]) for rank in range(dp_size)}) == 1
     assert plans == build_batch_plan(lengths, dp_size, mini_size, spec, epochs, seed, {"shuffle": shuffle})
+
+
+def test_epoch_layout_preserves_seeded_membership_with_noncontiguous_global_rows():
+    lengths = [2 + i % 7 for i in range(32)]
+    rank_samples = [list(range(0, 32, 2))[::-1], list(range(1, 32, 2))]
+    spec = BatchPlanSpec(max_token_len=32)
+    layout = build_epoch_batch_layout(lengths, rank_samples, 16, epochs=3, seed=17, dataloader_kwargs={"shuffle": True})
+    plans = compile_batch_plan(lengths, layout, spec)
+    legacy = [
+        list(
+            tu.make_iterator(
+                TensorDict({"id": torch.tensor(samples)}, batch_size=[16]), 8, 3, 17 + rank, {"shuffle": True}
+            )
+        )
+        for rank, samples in enumerate(rank_samples)
+    ]
+    for step, samples_by_rank in enumerate(layout):
+        assert sorted(i for samples in samples_by_rank for i in samples) == sorted(
+            int(i) for minis in legacy for i in minis[step]["id"]
+        )
+        for rank, samples in enumerate(samples_by_rank):
+            plan = plans[rank]
+            assert [plan["sample_indices"][i] for i in plan["mini_batches"][step]["indices"]] == samples
+
+
+def test_compiler_reuses_rank_unions_and_step_statistics_for_repeated_samples():
+    lengths = [2, 3, 4, 5, 6, 7]
+    layout = [[[4, 0], [1, 3]], [[1, 4], [5, 0]]]
+    plans = compile_batch_plan(lengths, layout, BatchPlanSpec(max_token_len=16), padding_mask=[False] * 5 + [True])
+    assert [plan["sample_indices"] for plan in plans] == [[4, 0, 1], [1, 3, 5, 0]]
+    assert [[mini["indices"] for mini in plan["mini_batches"]] for plan in plans] == [
+        [[0, 1], [2, 0]],
+        [[0, 1], [2, 3]],
+    ]
+    for step, real_count in enumerate([4, 3]):
+        minis = [plan["mini_batches"][step] for plan in plans]
+        assert all(mini["global_batch_size"] == real_count for mini in minis)
+        assert minis[0]["global_token_num"] is minis[1]["global_token_num"]
+        assert minis[0]["global_token_num"] == [lengths[i] for samples in layout[step] for i in samples]
 
 
 @pytest.mark.parametrize("use_metadata", [False, True])

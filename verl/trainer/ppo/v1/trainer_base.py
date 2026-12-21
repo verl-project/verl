@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from functools import partial
+from itertools import chain
 from pprint import pprint
 from typing import Any, Optional
 
@@ -101,15 +102,15 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.batch_plan import (
     DISPATCH_PLAN_KEY,
     BatchPlanSpec,
-    build_batch_plan,
-    build_window_batch_plan,
+    build_epoch_batch_layout,
+    compile_batch_plan,
     plan_micro_batches,
 )
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
 from verl.utils.tensor.seqlen_balancing import (
     build_mini_batch_windows,
     calculate_workload,
-    get_window_balanced_partitions,
+    get_window_balanced_layout,
     log_seqlen_unbalance,
 )
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
@@ -1761,6 +1762,7 @@ class PPOTrainer(ABC):
         dp_size = self._get_worker_data_parallel_size(worker_group, mesh_name)
         hf_config = self.__dict__.get("_batch_plan_hf_configs", {}).get(mesh_name)
         metadata = {**(batch.extra_info or {}), **extra_info}
+        metadata.pop(DISPATCH_PLAN_KEY, None)
         group_size = metadata.get("force_group_size", 1)
         if type(group_size) is not int or group_size < 1:
             raise ValueError(f"Invalid force_group_size={group_size!r}")
@@ -1769,12 +1771,7 @@ class PPOTrainer(ABC):
             windows, fixed_size = [list(range(len(batch)))], None
         else:
             windows, fixed_size = self._optimizer_windows(batch, model_config)
-            metadata["epochs"] = model_config.ppo_epochs
             worker_shuffle = model_config.shuffle and model_config.ppo_epochs > 1
-            if worker_shuffle:
-                metadata.update(
-                    mini_batch_size=fixed_size, seed=model_config.data_loader_seed, dataloader_kwargs={"shuffle": True}
-                )
         real_sizes = [len(window) for window in windows]
         lengths = [tag["seq_len"] for tag in batch.tags]
         if any(type(n) is not int or n < 0 for n in lengths):
@@ -1812,32 +1809,29 @@ class PPOTrainer(ABC):
             minimum = multiple if static_size is not None else dp_size * group_size * vpp_divisor
             pad_windows(multiple, minimum=minimum)
         workloads = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
-        partitions = get_window_balanced_partitions(workloads, windows, dp_size, group_size)
+        layout = get_window_balanced_layout(workloads, windows, dp_size, group_size)
+        partitions = [list(chain.from_iterable(step[rank] for step in layout)) for rank in range(dp_size)]
 
         plans = None
         if spec is not None:
             try:
                 if worker_shuffle:
-                    dp_order = [i for part in partitions for i in part]
-                    plans = build_batch_plan(
-                        [lengths[i] for i in dp_order],
-                        dp_size,
+                    layout = build_epoch_batch_layout(
+                        workloads,
+                        partitions,
                         fixed_size,
-                        spec,
                         epochs=model_config.ppo_epochs,
                         seed=model_config.data_loader_seed,
                         dataloader_kwargs={"shuffle": True},
-                        padding_mask=[i >= len(batch) for i in dp_order],
-                        hf_config=hf_config,
+                        group_size=group_size,
                     )
-                elif is_update:
-                    plans = build_window_batch_plan(
+                if is_update:
+                    plans = compile_batch_plan(
                         lengths,
-                        windows,
-                        dp_size,
+                        layout,
                         spec,
-                        epochs=model_config.ppo_epochs,
-                        real_size=len(batch),
+                        epochs=1 if worker_shuffle else model_config.ppo_epochs,
+                        padding_mask=[i >= len(batch) for i in range(len(lengths))],
                         hf_config=hf_config,
                     )
                 else:
@@ -1858,23 +1852,39 @@ class PPOTrainer(ABC):
                 )
 
         order = [i for part in partitions for i in part]
-        if plans is not None:
-            metadata[DISPATCH_PLAN_KEY] = plans
-            if not worker_shuffle:
-                # Plans index the original global rows; only dispatch selects the DP sample unions.
-                order = list(range(len(lengths)))
         pad_count = len(lengths) - len(batch)
-        if worker_shuffle:
-            if pad_count:
-                metadata[tu.PADDING_MASK_KEY] = [i >= len(batch) for i in order]
-            else:
-                metadata["global_batch_size"] = fixed_size
+        if plans is not None:
+            # Select one dispatch protocol, including when upstream metadata still has legacy fields.
+            for key in (
+                "mini_batch_size",
+                "global_mini_batch_sizes",
+                "global_mini_batch_padding_counts",
+                tu.PADDING_MASK_KEY,
+                "epochs",
+                "seed",
+                "dataloader_kwargs",
+            ):
+                metadata.pop(key, None)
+            metadata[DISPATCH_PLAN_KEY] = plans
+            # Every plan indexes canonical global rows; dispatch alone selects each rank's union.
+            order = list(range(len(lengths)))
         elif is_update:
-            metadata["global_mini_batch_sizes"] = [len(w) for w in windows]
-            metadata["global_mini_batch_padding_counts"] = [
-                len(w) - n for w, n in zip(windows, real_sizes, strict=True)
-            ]
+            metadata["epochs"] = model_config.ppo_epochs
+            if worker_shuffle:
+                metadata.update(
+                    mini_batch_size=fixed_size, seed=model_config.data_loader_seed, dataloader_kwargs={"shuffle": True}
+                )
+                if pad_count:
+                    metadata[tu.PADDING_MASK_KEY] = [i >= len(batch) for i in order]
+                else:
+                    metadata["global_batch_size"] = fixed_size
+            else:
+                metadata["global_mini_batch_sizes"] = [len(w) for w in windows]
+                metadata["global_mini_batch_padding_counts"] = [
+                    len(w) - n for w, n in zip(windows, real_sizes, strict=True)
+                ]
         if mesh_name == "actor" and is_update:
+            # These describe the initial equal rank shards, not cross-epoch unique unions or shuffled updates.
             metrics.update(log_seqlen_unbalance(lengths, partitions, prefix="global_seqlen"))
 
         padded = append_padding_samples(batch, pad_count, self.tokenizer.eos_token_id) if pad_count else batch

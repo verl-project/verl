@@ -14,7 +14,9 @@
 
 """Worker adapters publish role-local constraints without changing engine APIs."""
 
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -31,7 +33,8 @@ from verl.workers.utils.batch_plan import get_batch_plan_spec
         ("torchtitan", "tensor_parallel_size"),
     ],
 )
-def test_worker_budget_matches_shared_splitter(strategy, parallel_key):
+def test_worker_budget_matches_shared_splitter(strategy, parallel_key, monkeypatch):
+    monkeypatch.setitem(sys.modules, "verl.workers.engine.megatron.models.util", None)
     config = SimpleNamespace(
         strategy=strategy,
         use_dynamic_bsz=True,
@@ -46,7 +49,11 @@ def test_worker_budget_matches_shared_splitter(strategy, parallel_key):
 
 
 @pytest.mark.parametrize("contiguous", [False, True])
-def test_megatron_cp_vpp_and_padding_constraints(contiguous):
+def test_megatron_cp_vpp_and_padding_constraints(contiguous, monkeypatch):
+    alignment = Mock(return_value=(8 if contiguous else 16, 128))
+    monkeypatch.setitem(
+        sys.modules, "verl.workers.engine.megatron.models.util", SimpleNamespace(get_thd_padding_alignment=alignment)
+    )
     engine = SimpleNamespace(
         tf_config=SimpleNamespace(
             fp8=None,
@@ -74,6 +81,9 @@ def test_megatron_cp_vpp_and_padding_constraints(contiguous):
     assert spec.num_batches_divided_by == 4
     assert spec.sequence_length_alignment == (8 if contiguous else 16)
     assert spec.batch_length_alignment == 128
+    alignment.assert_called_once_with(
+        tp_size=4, cp_size=2, pad_to_length_bucket=128, cp_layout="contiguous" if contiguous else "zigzag"
+    )
 
 
 def test_dcp_and_quantized_megatron_keep_legacy_scheduler():
