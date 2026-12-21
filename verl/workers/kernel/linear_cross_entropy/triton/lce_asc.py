@@ -873,7 +873,8 @@ def _compute_tile_d_logits(
     offs_m_i64 = offs_am.to(tl.int64)
 
     g_sum = tl.load(d_logprobs_sum_ptr + offs_m_i64, mask=mask_m, other=0.0).to(tl.float32)
-    d_logits = (-g_sum[:, None] - d_entropy[:, None] * (logits - entropy_b[:, None])) * probs
+    neg_g_sum = -g_sum
+    d_logits = (neg_g_sum[:, None] - d_entropy[:, None] * (logits - entropy_b[:, None])) * probs
 
     vocab_end = vocab_start + vocab_size.to(tl.int64)
     for q in range(0, topk):
@@ -886,7 +887,7 @@ def _compute_tile_d_logits(
         local_lbl = tl.where(in_shard, (lbl_q - vocab_start).to(tl.int32), -1)
         gq = tl.load(
             d_logprobs_ptr + offs_m_i64 * stride_d_logprobs_m + q * stride_d_logprobs_k,
-            mask=in_shard,
+            mask=mask_m,
             other=0.0,
         ).to(tl.float32)
         match_q = offs_bn[None, :] == local_lbl[:, None]
@@ -903,30 +904,27 @@ def _compute_tile_d_logits(
     return d_logits
 
 
-@triton.jit(do_not_specialize=["topk"])
+@triton.jit
 def efficient_entropy_backward_kernel_general_d_logits_split_N(
     split_idx,
     num_tokens,
     hidden_size,
     vocab_size,
     vocab_per_split,
-    topk,
     hidden_ptr,
     stride_hidden_m: tl.int64,
     stride_hidden_k,
     weight_ptr,
     stride_weight_n: tl.int64,
     stride_weight_k,
-    sorted_ids_ptr,
-    stride_labels_m: tl.int64,
-    stride_labels_k,
-    sorted_glp_ptr,
-    stride_glp_m: tl.int64,
-    stride_glp_k,
+    packed_ids_ptr,
+    stride_pids_s: tl.int64,
+    packed_glp_ptr,
+    stride_pglp_s: tl.int64,
     tile_max_hits_ptr,
     stride_hits_m: tl.int64,
-    tile_starts_ptr,
-    stride_starts_n: tl.int64,
+    tile_slot_offset_ptr,
+    stride_off_m: tl.int64,
     bias_ptr,
     maximum_ptr,
     stride_maximum,
@@ -969,6 +967,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     total_tiles = num_pid_m * num_pid_n
     num_pid_in_group = GROUP_SIZE_M * num_pid_n
     offs_k = tl.arange(0, BLOCK_SIZE_K)
+    offs_local_m = tl.arange(0, BLOCK_SIZE_M)
 
     for tile_id in range(pid, total_tiles, num_programs):
         group_id = tile_id // num_pid_in_group
@@ -977,7 +976,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         pid_m = first_pid_m + ((tile_id % num_pid_in_group) % group_size_m)
         pid_n = (tile_id % num_pid_in_group) // group_size_m
 
-        offs_am = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        offs_am = pid_m * BLOCK_SIZE_M + offs_local_m
         mask_m = offs_am < num_tokens
         offs_m_i64 = offs_am.to(tl.int64)
 
@@ -1027,26 +1026,23 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         g_sum = tl.load(d_logprobs_sum_ptr + offs_m_i64, mask=mask_m, other=0.0).to(tl.float32)
 
         probs = tl.exp(tl.where(mask_n[None, :], logits - maximum[:, None], -float("inf"))) * accu_rcp[:, None]
-        d_logits = (-g_sum[:, None] - d_entropy[:, None] * (logits - entropy_b[:, None])) * probs
+        # Negate 1D g_sum before expanding to [BM, 1] so BiShengIR avoids an expand_shape/collapse_shape
+        # roundtrip that breaks hivm-bind-sub-block (192KB UB fit and 2x AIV split on Ascend 910).
+        neg_g_sum = -g_sum
+        d_logits = (neg_g_sum[:, None] - d_entropy[:, None] * (logits - entropy_b[:, None])) * probs
 
         if not IS_MULTI_K:
-            lbl_0 = tl.load(sorted_ids_ptr + offs_m_i64 * stride_labels_m, mask=mask_m, other=-1)
+            lbl_0 = tl.load(packed_ids_ptr + offs_m_i64 * stride_pids_s, mask=mask_m, other=-1)
             d_logits += tl.where(offs_bn[None, :] == lbl_0[:, None], g_sum[:, None], 0.0)
         else:
-            global_pid_n = split_vocab_offset // BLOCK_SIZE_N + pid_n
-            n_steps = tl.load(tile_max_hits_ptr + pid_m.to(tl.int64) * stride_hits_m + global_pid_n.to(tl.int64))
+            n_steps = tl.load(tile_max_hits_ptr + pid_m.to(tl.int64) * stride_hits_m + pid_n.to(tl.int64))
             if n_steps > 0:
-                lo = tl.load(
-                    tile_starts_ptr + global_pid_n.to(tl.int64) * stride_starts_n + offs_m_i64,
-                    mask=mask_m,
-                    other=topk,
-                )
+                slot_base = tl.load(tile_slot_offset_ptr + pid_m.to(tl.int64) * stride_off_m + pid_n.to(tl.int64))
                 for step in range(n_steps):
-                    p = lo + step
-                    p_mask = mask_m & (p < topk)
-                    flat_idx = offs_m_i64 * stride_labels_m + p.to(tl.int64) * stride_labels_k
-                    cur_lbl = tl.load(sorted_ids_ptr + flat_idx, mask=p_mask, other=-1)
-                    cur_g = tl.load(sorted_glp_ptr + flat_idx, mask=p_mask, other=0.0)
+                    slot = (slot_base + step).to(tl.int64)
+                    # Contiguous 1D vector loads keep hivm-bind-sub-block and cv-pipelining enabled on Ascend 910.
+                    cur_lbl = tl.load(packed_ids_ptr + slot * stride_pids_s + offs_local_m)
+                    cur_g = tl.load(packed_glp_ptr + slot * stride_pglp_s + offs_local_m)
                     d_logits += tl.where(offs_bn[None, :] == cur_lbl[:, None], cur_g[:, None], 0.0)
 
         if HAS_SOFTCAP:
@@ -1232,6 +1228,42 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
             )
 
 
+def _scatter_packed_slots(
+    pair_vals: torch.Tensor,
+    tile_n: torch.Tensor,
+    elem_step: torch.Tensor,
+    valid_mask: torch.Tensor,
+    slot_offset: torch.Tensor,
+    row_pid_m: torch.Tensor,
+    local_r: torch.Tensor,
+    tile_n_offset: int,
+    num_pid_n_slice: int,
+    total_slots: int,
+    block_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack valid (label_id, grad_logprob) hits into contiguous [total_slots, block_m] buffers."""
+    device = pair_vals.device
+    if total_slots == 0:
+        packed_ids = torch.full((1, block_m), -1, device=device, dtype=torch.int32)
+        packed_glp = torch.zeros((1, block_m), device=device, dtype=torch.float32)
+        return packed_ids, packed_glp
+
+    num_tokens, topk = pair_vals.shape
+    tn_local = (tile_n - tile_n_offset).clamp(0, num_pid_n_slice - 1)
+    slot_base = slot_offset.view(-1)[(row_pid_m * num_pid_n_slice + tn_local).view(-1)].view(num_tokens, topk)
+    dst_flat = (slot_base + elem_step).to(torch.int64) * block_m + local_r
+    dst_valid = torch.masked_select(dst_flat, valid_mask)
+    vals_valid = torch.masked_select(pair_vals, valid_mask)
+
+    packed_pair = torch.empty((total_slots, block_m, 2), device=device, dtype=torch.int32)
+    packed_pair[..., 0].fill_(-1)
+    packed_pair[..., 1].zero_()
+    packed_pair.view(torch.int64).view(-1).index_put_((dst_valid,), vals_valid)
+    packed_ids = packed_pair[..., 0].contiguous()
+    packed_glp = packed_pair[..., 1].view(torch.float32).contiguous()
+    return packed_ids, packed_glp
+
+
 def efficient_entropy_backward(
     dlogprobs: torch.Tensor,
     dentropy: torch.Tensor,
@@ -1386,43 +1418,92 @@ def efficient_entropy_backward(
         local_labels_full = labels_2d.to(torch.int64) - vocab_start
         in_shard = (local_labels_full >= 0) & (local_labels_full < vocab_size)
         is_multi_k = topk > 1
+        pack_per_split = False
+        pair_vals = None
+        tile_n_all = None
+        elem_step = None
+        valid_mask_all = None
+        row_pid_m = None
+        local_r = None
+        num_pid_m_all = triton.cdiv(num_tokens, block_m)
+        num_pid_n_all = triton.cdiv(vocab_size, split_block_n)
+
         if is_multi_k:
             local_i32 = torch.where(in_shard, local_labels_full, vocab_size).to(torch.int32)
-            sorted_ids, sorted_pos = local_i32.sort(dim=1)
+            # IEEE 754 float32 represents all integers < 2^24 exactly and uses Ascend's fast hardware sort.
+            if vocab_size < (1 << 24):
+                sorted_f32, sorted_pos = local_i32.to(torch.float32).sort(dim=1)
+                sorted_ids = sorted_f32.to(torch.int32)
+                del sorted_f32
+            else:
+                sorted_ids, sorted_pos = local_i32.sort(dim=1)
             sorted_glp = dlogprobs_2d.to(torch.float32).expand(num_tokens, topk).gather(1, sorted_pos).contiguous()
             del sorted_pos, local_i32
 
-            num_pid_m_all = triton.cdiv(num_tokens, block_m)
-            num_pid_n_all = triton.cdiv(vocab_size, split_block_n)
+            valid_mask_all = sorted_ids < vocab_size
+            tile_n_all = torch.where(
+                valid_mask_all,
+                torch.div(sorted_ids, split_block_n, rounding_mode="floor"),
+                num_pid_n_all,
+            ).to(torch.int64)
             tile_max_hits = torch.empty((num_pid_m_all, num_pid_n_all), device=hidden.device, dtype=torch.int32)
-            tile_starts = torch.empty((num_pid_n_all, num_tokens), device=hidden.device, dtype=torch.int32)
+            elem_step = torch.empty((num_tokens, topk), device=hidden.device, dtype=torch.int32)
+            arange_k = torch.arange(topk, device=hidden.device, dtype=torch.int32)[None, :]
             row_chunk = 4096
             ones_chunk = torch.ones((min(num_tokens, row_chunk), topk), device=hidden.device, dtype=torch.int32)
             for r0 in range(0, num_tokens, row_chunk):
                 r1 = min(r0 + row_chunk, num_tokens)
                 rc = r1 - r0
-                ids_c = sorted_ids[r0:r1]
-                tile_n = torch.where(
-                    ids_c < vocab_size,
-                    torch.div(ids_c, split_block_n, rounding_mode="floor"),
-                    num_pid_n_all,
-                ).to(torch.int64)
+                tn_c = tile_n_all[r0:r1]
                 counts = torch.zeros((rc, num_pid_n_all + 1), device=hidden.device, dtype=torch.int32)
-                counts.scatter_add_(1, tile_n, ones_chunk[:rc])
+                counts.scatter_add_(1, tn_c, ones_chunk[:rc])
                 c = counts[:, :num_pid_n_all]
-                tile_starts[:, r0:r1] = (c.cumsum(dim=1) - c).T
+                rts = c.cumsum(dim=1, dtype=torch.int32) - c
+                elem_step[r0:r1] = arange_k - rts.gather(1, tn_c.clamp(max=num_pid_n_all - 1))
                 pm_c = triton.cdiv(rc, block_m)
                 pad_r = pm_c * block_m - rc
                 if pad_r > 0:
                     c = torch.nn.functional.pad(c, (0, 0, 0, pad_r))
                 pm0 = r0 // block_m
                 tile_max_hits[pm0 : pm0 + pm_c] = c.view(pm_c, block_m, num_pid_n_all).amax(dim=1)
-            del ones_chunk
+            del ones_chunk, arange_k
+
+            flat_cs = tile_max_hits.view(-1).cumsum(dim=0, dtype=torch.int32)
+            tot_slots_all = int(flat_cs[-1].item())
+            pair_vals = torch.stack([sorted_ids, sorted_glp.view(torch.int32)], dim=-1).view(torch.int64).squeeze(-1)
+            del sorted_ids, sorted_glp
+            row_idx = torch.arange(num_tokens, device=hidden.device, dtype=torch.int64)
+            row_pid_m_1d = torch.div(row_idx, block_m, rounding_mode="floor")
+            row_pid_m = row_pid_m_1d[:, None]
+            local_r = (row_idx - row_pid_m_1d * block_m)[:, None]
+            del row_idx, row_pid_m_1d
+
+            if num_splits == 1 or tot_slots_all <= 131072:
+                tile_slot_offset = (flat_cs - tile_max_hits.view(-1)).view(num_pid_m_all, num_pid_n_all)
+                packed_ids, packed_glp = _scatter_packed_slots(
+                    pair_vals,
+                    tile_n_all,
+                    elem_step,
+                    valid_mask_all,
+                    tile_slot_offset,
+                    row_pid_m,
+                    local_r,
+                    0,
+                    num_pid_n_all,
+                    tot_slots_all,
+                    block_m,
+                )
+                del pair_vals, tile_n_all, elem_step, valid_mask_all, row_pid_m, local_r
+                pair_vals = tile_n_all = elem_step = valid_mask_all = row_pid_m = local_r = None
+            else:
+                pack_per_split = True
+                packed_ids = packed_glp = tile_slot_offset = None
+            del flat_cs
         else:
-            sorted_ids = torch.where(in_shard, local_labels_full, -1).to(torch.int32).contiguous()
-            sorted_glp = dlogprobs_2d.to(torch.float32).contiguous()
-            tile_max_hits = sorted_ids
-            tile_starts = sorted_ids
+            packed_ids = torch.where(in_shard, local_labels_full, -1).to(torch.int32).contiguous()
+            packed_glp = dlogprobs_2d.to(torch.float32).contiguous()
+            tile_max_hits = packed_ids
+            tile_slot_offset = packed_ids
         del local_labels_full, in_shard
 
         # Flat workspace reused as contiguous (num_tokens, valid_vocab) views across splits,
@@ -1445,8 +1526,42 @@ def efficient_entropy_backward(
         for split_idx in range(num_splits):
             split_offset = split_idx * vocab_per_split
             valid_vocab = min(vocab_per_split, vocab_size - split_offset)
-            total_tiles = triton.cdiv(num_tokens, block_m) * triton.cdiv(valid_vocab, split_block_n)
+            pn0 = split_offset // split_block_n
+            pn_cnt = triton.cdiv(valid_vocab, split_block_n)
+            total_tiles = num_pid_m_all * pn_cnt
             _d_logits_valid = _d_logits_buf[: num_tokens * valid_vocab].view(num_tokens, valid_vocab)
+
+            if is_multi_k:
+                if pack_per_split:
+                    hits_s = tile_max_hits[:, pn0 : pn0 + pn_cnt].contiguous()
+                    cs_s = hits_s.view(-1).cumsum(dim=0, dtype=torch.int32)
+                    tot_s = int(cs_s[-1].item())
+                    off_s = (cs_s - hits_s.view(-1)).view(num_pid_m_all, pn_cnt)
+                    in_s = valid_mask_all & (tile_n_all >= pn0) & (tile_n_all < pn0 + pn_cnt)
+                    pids_s, pglp_s = _scatter_packed_slots(
+                        pair_vals,
+                        tile_n_all,
+                        elem_step,
+                        in_s,
+                        off_s,
+                        row_pid_m,
+                        local_r,
+                        pn0,
+                        pn_cnt,
+                        tot_s,
+                        block_m,
+                    )
+                    del cs_s, in_s
+                else:
+                    hits_s = tile_max_hits[:, pn0 : pn0 + pn_cnt]
+                    off_s = tile_slot_offset[:, pn0 : pn0 + pn_cnt]
+                    pids_s = packed_ids
+                    pglp_s = packed_glp
+            else:
+                hits_s = tile_max_hits
+                off_s = tile_slot_offset
+                pids_s = packed_ids
+                pglp_s = packed_glp
 
             efficient_entropy_backward_kernel_general_d_logits_split_N[(min(total_tiles, num_cube_cores),)](
                 split_idx,
@@ -1454,23 +1569,20 @@ def efficient_entropy_backward(
                 hidden_size,
                 vocab_size,
                 vocab_per_split,
-                topk,
                 hidden,
                 hidden.stride(0),
                 hidden.stride(1),
                 weight,
                 weight.stride(0),
                 weight.stride(1),
-                sorted_ids,
-                sorted_ids.stride(0),
-                sorted_ids.stride(1),
-                sorted_glp,
-                sorted_glp.stride(0),
-                sorted_glp.stride(1),
-                tile_max_hits,
-                tile_max_hits.stride(0),
-                tile_starts,
-                tile_starts.stride(0),
+                pids_s,
+                pids_s.stride(0),
+                pglp_s,
+                pglp_s.stride(0),
+                hits_s,
+                hits_s.stride(0),
+                off_s,
+                off_s.stride(0),
                 bias_arg,
                 maximum,
                 maximum.stride(0),
@@ -1495,6 +1607,8 @@ def efficient_entropy_backward(
                 HAS_BIAS=has_bias,
                 HAS_SOFTCAP=has_softcap,
             )
+            if pack_per_split:
+                del pids_s, pglp_s, hits_s, off_s
 
             weight_slice = slice(split_offset, split_offset + valid_vocab)
             if d_bias is not None:
@@ -1516,7 +1630,8 @@ def efficient_entropy_backward(
 
             torch.mm(_d_logits_valid.T, hidden, out=d_weight_compute[weight_slice])
 
-        del _d_logits_buf, _d_logits_valid, sorted_ids, sorted_glp, tile_max_hits, tile_starts
+        del _d_logits_buf, _d_logits_valid, packed_ids, packed_glp, tile_max_hits, tile_slot_offset
+        del pair_vals, tile_n_all, elem_step, valid_mask_all, row_pid_m, local_r
         if accumulate_fp32:
             d_hidden = d_hidden_accum if should_return_fp32_grad else d_hidden_accum.to(hidden.dtype)
         d_weight = d_weight_compute.to(torch.float32) if should_return_fp32_grad else d_weight_compute.to(weight.dtype)
