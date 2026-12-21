@@ -28,12 +28,14 @@ import torch.distributed as dist
 from verl.single_controller.base.worker import Worker
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, base
 from verl.utils.distributed.distributed import initialize_global_process_group_ray
+from verl.workers.config import RolloutConfig
 from verl.workers.rollout import replica as replica_module
 from verl.workers.rollout.replica import RolloutReplica
 
 
 class _Replica(RolloutReplica):
     def __init__(self, rank=0, worker_cls=None):
+        self.config = RolloutConfig(name="vllm")
         self.replica_rank = rank
         self.worker_cls = worker_cls
         self.name_suffix = ""
@@ -96,7 +98,7 @@ def test_standalone_subpools_bind_independent_stores(monkeypatch):
 
 
 @pytest.mark.parametrize("owned", [True, False])
-@pytest.mark.parametrize("outcome", ["cancel", "discovery-error", "constructor-error"])
+@pytest.mark.parametrize("outcome", ["cancel", "discovery-error", "constructor-error", "constructor-timeout"])
 def test_standalone_startup_cleanup(monkeypatch, owned, outcome):
     """Hold rank-zero discovery open until the event loop schedules cancellation or failure."""
     replica = _Replica()
@@ -120,8 +122,13 @@ def test_standalone_startup_cleanup(monkeypatch, owned, outcome):
         return worker
 
     def get(ref, **kwargs):
-        if isinstance(ref, list) and outcome == "constructor-error":
-            raise RuntimeError(outcome)
+        if isinstance(ref, list):
+            # Worker setup and Gloo initialization can outlast endpoint discovery.
+            assert kwargs["timeout"] == dist.default_pg_timeout.total_seconds() + 300
+            if outcome == "constructor-timeout":
+                raise ray.exceptions.GetTimeoutError(outcome)
+            if outcome == "constructor-error":
+                raise RuntimeError(outcome)
         return "localhost", "12345"
 
     monkeypatch.setattr(RayClassWithInitArgs, "__call__", submit)
@@ -134,6 +141,7 @@ def test_standalone_startup_cleanup(monkeypatch, owned, outcome):
 
         def wait(refs, **kwargs):
             loop.call_soon_threadsafe(waiting.set)
+            assert kwargs["timeout"] == 300
             assert resume.wait(timeout=10), "the event loop was blocked during endpoint discovery"
             if outcome == "discovery-error":
                 raise RuntimeError(outcome)
@@ -155,7 +163,8 @@ def test_standalone_startup_cleanup(monkeypatch, owned, outcome):
             with pytest.raises(asyncio.CancelledError):
                 await task
         else:
-            with pytest.raises(RuntimeError, match=outcome):
+            error = ray.exceptions.GetTimeoutError if outcome == "constructor-timeout" else RuntimeError
+            with pytest.raises(error, match=outcome):
                 await task
 
     pg = pool.pgs[0]

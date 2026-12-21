@@ -91,6 +91,11 @@ max_num_seqs: 256
 # can be starved.
 ray_actor_max_concurrency: 1024
 
+# Seconds to wait for standalone or colocated worker constructors after submission.
+# Null allows the default Gloo timeout plus 300 seconds for startup and imports.
+# This does not change endpoint discovery or the process group's own timeout.
+ray_worker_init_timeout: null
+
 # may get higher throughput when set to True. When activated, Please increase max_num_batched_tokens or decrease max_model_len.
 enable_chunked_prefill: True
 

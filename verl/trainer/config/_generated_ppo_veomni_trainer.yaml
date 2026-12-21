@@ -328,6 +328,7 @@ actor_rollout_ref:
     max_model_len: null
     max_num_seqs: 256
     ray_actor_max_concurrency: 1024
+    ray_worker_init_timeout: null
     enable_chunked_prefill: true
     enable_prefix_caching: true
     external_kv_cache_invalidation: reset
@@ -840,6 +841,7 @@ reward:
     rollout:
       _target_: verl.workers.config.RolloutConfig
       name: ???
+      ray_worker_init_timeout: null
       dtype: bfloat16
       gpu_memory_utilization: 0.5
       enforce_eager: true
@@ -955,6 +957,7 @@ distillation:
       inference:
         _target_: verl.workers.config.RolloutConfig
         name: ${oc.select:actor_rollout_ref.rollout.name}
+        ray_worker_init_timeout: null
         dtype: ${oc.select:actor_rollout_ref.rollout.dtype}
         gpu_memory_utilization: 0.5
         enforce_eager: true

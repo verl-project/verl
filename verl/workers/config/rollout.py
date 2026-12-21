@@ -408,6 +408,9 @@ class RolloutConfig(BaseConfig):
 
     router_config_path: Optional[str] = None
 
+    # Outer Ray wait for standalone and colocated workers, independent of endpoint discovery.
+    ray_worker_init_timeout: Optional[float] = None
+
     def __post_init__(self):
         """Validate the rollout config"""
         # Deprecation warning for mode field - only async mode is supported

@@ -15,6 +15,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import os
 import socket
 import time
@@ -457,6 +458,7 @@ class RayWorkerGroup(WorkerGroup):
         worker_names=None,
         worker_handles: list[ray.actor.ActorHandle] = None,
         ray_wait_register_center_timeout: int = 300,
+        ray_worker_init_timeout: float | None = None,
         **kwargs,
     ) -> None:
         """Initialize a RayWorkerGroup.
@@ -470,13 +472,25 @@ class RayWorkerGroup(WorkerGroup):
             detached: Whether workers should be detached
             worker_names: Names of existing workers to attach to
             worker_handles: Existing workers to attach to without taking ownership
-            ray_wait_register_center_timeout: Timeout for endpoint discovery and constructor checks
+            ray_wait_register_center_timeout: Seconds to wait for rank zero to publish the endpoint.
+            ray_worker_init_timeout: Seconds to wait for all constructors after submitting the workers.
+                Defaults to the discovery timeout for callers that do not override it.
             master_addr: Master address of the workers' communication group. Given
                 together with ``master_port``, it skips rank-zero store allocation
                 and ``master_port_range`` is not used.
             master_port: Master port of the workers' communication group.
             **kwargs: Additional keyword arguments
         """
+        if ray_worker_init_timeout is None:
+            ray_worker_init_timeout = ray_wait_register_center_timeout
+        elif (
+            isinstance(ray_worker_init_timeout, bool)
+            or not isinstance(ray_worker_init_timeout, int | float)
+            or not math.isfinite(ray_worker_init_timeout)
+            or ray_worker_init_timeout <= 0
+        ):
+            raise ValueError("ray_worker_init_timeout must be a positive finite number of seconds")
+
         master_addr = kwargs.pop("master_addr", None)
         master_port = kwargs.pop("master_port", None)
         self.use_gpu = kwargs.pop("use_gpu", resource_pool.use_gpu if resource_pool is not None else True)
@@ -519,6 +533,11 @@ class RayWorkerGroup(WorkerGroup):
                     bin_pack=bin_pack,
                     detached=detached,
                     worker_env=self.customized_worker_env,
+                )
+                # A worker may still be joining its process group after endpoint discovery.
+                ray.get(
+                    [worker.get_master_addr_port.remote() for worker in self._workers],
+                    timeout=ray_worker_init_timeout,
                 )
 
             if ray_cls_with_init is not None:
@@ -597,11 +616,6 @@ class RayWorkerGroup(WorkerGroup):
                     detached=detached,
                 )
 
-        ray.get(
-            [worker.get_master_addr_port.remote() for worker in self._workers],
-            timeout=self._ray_wait_register_center_timeout,
-        )
-
     def _init_with_subresource_pool(self, resource_pool, ray_cls_with_init, bin_pack, detached, worker_env=None):
         """Initialize the worker group by creating new workers from a resource pool or sub resource pool.
         Args:
@@ -636,11 +650,6 @@ class RayWorkerGroup(WorkerGroup):
                 worker_env=worker_env,
                 detached=detached,
             )
-
-        ray.get(
-            [worker.get_master_addr_port.remote() for worker in self._workers],
-            timeout=self._ray_wait_register_center_timeout,
-        )
 
     def _create_worker(self, rank, pg_idx, pg, local_rank, resource_pool, ray_cls_with_init, worker_env, detached):
         world_size = resource_pool.world_size

@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/21/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -410,6 +410,14 @@ Reference model will be enabled when ``actor.use_kl_loss`` or/and ``algorithm.us
 **Rollout Model**
 
 - ``actor_rollout_ref.rollout.name``: hf/vllm/sglang.
+
+- ``actor_rollout_ref.rollout.ray_worker_init_timeout`` sets how many seconds Ray waits for
+  standalone or colocated workers to finish initialization after all ranks have been submitted.
+  The default (``null``) allows PyTorch's default Gloo timeout plus 300 seconds for worker startup.
+  Set a positive value to override this wait. It leaves endpoint discovery and Gloo's own
+  timeout unchanged. A longer wait can delay cleanup if you cancel startup.
+  Reward models and teachers use the same option under ``reward.reward_model.rollout``
+  and ``distillation.teacher_models.<teacher>.inference``, respectively.
 
 - Rollout (Auto-regressive) parameters. The key should be equal to the
   property name in vLLM's ``SamplingParams``.

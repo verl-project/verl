@@ -15,6 +15,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from verl.single_controller.ray import base
 from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup
 
@@ -38,3 +40,46 @@ def test_worker_group_keeps_the_master_address_and_port_it_is_given(monkeypatch)
     assert (env["MASTER_ADDR"], env["MASTER_PORT"]) == ("master.example.org", "29500")
     assert env["WG_MASTER_ENDPOINT_CONFIG"] == ""
     allocate.assert_not_called()
+
+
+@pytest.mark.parametrize("use_subpool", [False, True], ids=["resource-pool", "subresource-pool"])
+@pytest.mark.parametrize("init_timeout", [None, 45], ids=["default", "override"])
+def test_worker_init_timeout_is_independent_of_endpoint_discovery(monkeypatch, use_subpool, init_timeout):
+    """A slow constructor should not inherit a short discovery deadline when overridden."""
+    pool = RayResourcePool([2], use_gpu=False)
+    pool.pgs = [SimpleNamespace(bundle_count=2)]
+    if use_subpool:
+        pool = base.split_resource_pool(pool, 1)[1]
+    monkeypatch.setattr(base, "sort_placement_group_by_node_ip", lambda groups: groups)
+    monkeypatch.setattr(base, "MasterEndpointMetadata", Mock())
+    monkeypatch.setattr(base.ray, "get_runtime_context", lambda: SimpleNamespace(namespace="test"))
+    monkeypatch.setattr(RayWorkerGroup, "_bind_worker_method", lambda *args: None)
+    waits = []
+
+    def wait(refs, *, num_returns, timeout):
+        waits.append(("discovery", timeout))
+        return refs[:num_returns], refs[num_returns:]
+
+    def get(ref, **kwargs):
+        if isinstance(ref, list):
+            waits.append(("constructors", kwargs["timeout"]))
+        return "localhost", "12345"
+
+    monkeypatch.setattr(base.ray, "wait", wait)
+    monkeypatch.setattr(base.ray, "get", get)
+    RayWorkerGroup(
+        resource_pool=pool,
+        ray_cls_with_init=Mock(fused_worker_used=False),
+        ray_wait_register_center_timeout=3,
+        ray_worker_init_timeout=init_timeout,
+    )
+    assert waits == [("discovery", 3), ("constructors", 3 if init_timeout is None else init_timeout)]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), True, "invalid"])
+def test_invalid_worker_init_timeout_fails_before_allocating_workers(timeout):
+    """Reject invalid deadlines before requesting a placement group."""
+    pool = Mock()
+    with pytest.raises(ValueError, match="ray_worker_init_timeout"):
+        RayWorkerGroup(resource_pool=pool, ray_worker_init_timeout=timeout)
+    pool.get_placement_groups.assert_not_called()

@@ -42,6 +42,7 @@ reward_model:
   rollout:
     _target_: verl.workers.config.RolloutConfig
     name: ???
+    ray_worker_init_timeout: null
     dtype: bfloat16
     gpu_memory_utilization: 0.5
     enforce_eager: true

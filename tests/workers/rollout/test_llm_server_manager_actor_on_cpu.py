@@ -618,6 +618,7 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     monkeypatch.setattr(replica_module, "get_device_name", lambda: "cpu")
 
     replica = _Replica.__new__(_Replica)
+    replica.config = replica_module.RolloutConfig(name="vllm", ray_worker_init_timeout=720)
     replica.is_reward_model = False
     replica.is_teacher_model = False
     replica.replica_rank = 0
@@ -635,6 +636,7 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     assert replica.resource_pool is supplied_pool
     for kwargs in worker_group_kwargs:
         assert "master_addr" not in kwargs and "master_port" not in kwargs
+        assert kwargs["ray_worker_init_timeout"] == 720
         assert not kwargs["use_gpu"]
 
 

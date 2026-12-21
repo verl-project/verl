@@ -92,6 +92,7 @@ teacher_models:
     inference:
       _target_: verl.workers.config.RolloutConfig
       name: ${oc.select:actor_rollout_ref.rollout.name}
+      ray_worker_init_timeout: null
       dtype: ${oc.select:actor_rollout_ref.rollout.dtype}
       gpu_memory_utilization: 0.5
       enforce_eager: true
