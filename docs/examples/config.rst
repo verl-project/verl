@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/21/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -639,6 +639,7 @@ Trainer
      experiment_name: gsm8k
      logger: ['console', 'wandb']
      log_val_generations: 0
+     custom_rollout_log_function: null
      nnodes: 1
      n_gpus_per_node: 8
      save_freq: -1
@@ -686,6 +687,44 @@ Trainer
 - ``trainer.ray_wait_register_center_timeout``: The timeout for waiting
   for the ray register center to be ready. Default is 300 seconds.
 
+
+Custom rollout sample logging (V1)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Set ``trainer.custom_rollout_log_function=my_hooks.log_samples`` to call a trusted,
+importable Python function on the trainer. No dump directory or validation table is
+required. The default (``null``) requests no extra fields and does not enable decoding.
+The function runs synchronously once per non-empty training step (excluding synthetic
+padding) and once per non-empty validation batch (final output per session).
+
+For example, put this in ``my_hooks.py`` on the trainer's Python path with ``wandb``
+in ``trainer.logger``. It logs up to 16 rows every tenth training step without advancing the
+W&B step or sending the full batch. Only log data you intend to share with the backend.
+
+.. code-block:: python
+
+   def log_samples(*, step, inputs, outputs, scores, ground_truths,
+                   reward_extra_infos, batch, timing, config):
+       import wandb
+
+       if batch.meta_info["validate"] or step % 10:
+           return False
+       table = wandb.Table(columns=["prompt", "response", "reward"])
+       for row in zip(inputs[:16], outputs[:16], scores[:16], strict=True):
+           table.add_data(*row)
+       wandb.log({"train/samples": table}, step=step, commit=False)
+       return False
+
+Return ``True`` to skip the default sample table and JSONL dump for that batch, or
+``False`` to keep them. Scalar metrics and validation results are independent of this
+choice. Exceptions propagate; catch them in your function for best-effort logging.
+
+Treat the arguments as read-only. ``batch`` is a row-aligned ``DataProto`` of logging
+fields (padded prompt and response token IDs, token rewards and available metadata),
+not the full optimizer batch. ``batch.meta_info["keys"]`` identifies the trajectories.
+``reward_extra_infos`` maps reward detail names to aligned lists, padding missing values
+with ``None``. ``timing`` is a snapshot of the step timings available so far and can be
+empty before training. ``config`` is the trainer's full configuration.
 
 This figure illustrates how the configurations affect the training.
 

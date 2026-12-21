@@ -70,6 +70,7 @@ from verl.trainer.ppo.utils import (
     need_teacher_policy,
 )
 from verl.trainer.ppo.v1 import tq_schema
+from verl.trainer.ppo.v1.rollout_logging import load_rollout_log_function, log_rollout_samples
 from verl.trainer.ppo.v1.streaming_dataloader import DAPO_FILTERED_REWARD_COUNTS_KEY, resolve_gen_batch_size
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
 from verl.trainer.utils.debug.metrics import calculate_debug_metrics
@@ -117,8 +118,11 @@ class PPOTrainer(ABC):
         config: DictConfig from yaml config file.
     """
 
+    custom_rollout_log_function = None
+
     def __init__(self, config: DictConfig):
         self.config = config
+        self.custom_rollout_log_function = load_rollout_log_function(config.trainer.get("custom_rollout_log_function"))
         self.checkpoint_callback = build_checkpoint_callback(config)
         self.use_critic = need_critic(self.config)
         self.use_reference_policy = need_reference_policy(self.config)
@@ -566,9 +570,11 @@ class PPOTrainer(ABC):
                     # TransferQueue only hold untrained data.
                     metric_data = self._fetch_metric_data(batch)
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-                    if rollout_data_dir:
-                        self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
-                    tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+                    try:
+                        if rollout_data_dir or self.custom_rollout_log_function is not None:
+                            self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
+                    finally:
+                        tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
                     # 2. save checkpoint
                     if self.config.trainer.save_freq > 0 and (
@@ -1136,6 +1142,9 @@ class PPOTrainer(ABC):
         dump_all_outputs: list[str] = []
         dump_all_keys: list[str] = []
         session_to_sample_idx: dict[str, int] = {}
+        # Scores for the default table can exclude batches handled by the custom hook.
+        hook = self.custom_rollout_log_function
+        table_scores = [] if hook is not None else sample_scores
         # To avoid failure sessions
         expected_acc_counts: dict[tuple[str, str], int] = {}
 
@@ -1206,17 +1215,17 @@ class PPOTrainer(ABC):
             all_outputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in text_data["responses"]]
 
             fields = ["uid", "rm_scores", "num_turns", "reward_model", "data_source", "extra_fields"]
+            if hook is not None and self.reward_loop_manager.reward_loop_worker_handles is None:
+                fields.append("rollout_log_reward_info")
             data = tq.kv_batch_get(keys=final_keys, partition_id=batch.partition_id, select_fields=fields)
 
-            sample_uids.extend(data.pop("uid").tolist())
-            sample_outputs.extend(all_outputs[i] for i in final_indices)
-            sample_inputs.extend(all_inputs[i] for i in final_indices)
+            sample_uids.extend(data.get("uid").tolist())
             scores = data["rm_scores"].sum(dim=1).tolist()
             sample_scores.extend(scores)
-            sample_turns.extend(data.pop("num_turns").tolist())
+            sample_turns.extend(data.get("num_turns").tolist())
             reward_extra_infos_dict["reward"].extend(scores)
 
-            extra_fields_list = data.pop("extra_fields", None)
+            extra_fields_list = data.get("extra_fields", None)
             if extra_fields_list is not None:
                 n_prior = len(reward_extra_infos_dict["reward"]) - len(extra_fields_list.tolist())
                 for extra_field in extra_fields_list.tolist():
@@ -1232,31 +1241,51 @@ class PPOTrainer(ABC):
                         reward_extra_infos_dict[key].append(value)
                     n_prior += 1
 
-            reward_model = data.pop("reward_model", None)
+            reward_model = data.get("reward_model", None)
             if reward_model is not None:
                 sample_gts.extend([item.get("ground_truth", None) for item in reward_model.tolist()])
             else:
                 sample_gts.extend([None] * len(final_indices))
 
-            data_source = data.pop("data_source", None)
+            data_source = data.get("data_source", None)
             if data_source is not None:
                 data_sources.extend(data_source.tolist())
             else:
                 data_sources.extend(["unknown"] * len(final_indices))
 
+            # 5. The hook uses only fields already fetched above, so release the queue before calling user code.
+            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+            if hook is not None:
+                for field in ("prompts", "responses"):
+                    tokens = text_data[field]
+                    data[field] = tokens if len(final_indices) == len(batch) else tokens[final_indices]
+                if log_rollout_samples(
+                    hook,
+                    step=self.global_steps,
+                    config=self.config,
+                    timing=getattr(self, "timing_raw", {}),
+                    validate=True,
+                    keys=final_keys,
+                    data=data,
+                    inputs=[all_inputs[i] for i in final_indices],
+                    outputs=[all_outputs[i] for i in final_indices],
+                    scores=list(scores),
+                    gts=sample_gts[base_offset:],
+                ):
+                    continue
+                table_scores.extend(scores)
+            sample_outputs.extend(all_outputs[i] for i in final_indices)
+            sample_inputs.extend(all_inputs[i] for i in final_indices)
             dump_all_inputs.extend(all_inputs)
             dump_all_outputs.extend(all_outputs)
             dump_all_keys.extend(batch.keys)
 
-            # 5. cleanup transfer queue
-            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
-
-        # logger to wandb
-        self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
+        if table_scores or hook is None:
+            self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=table_scores)
 
         # dump to local dir
         val_data_dir = self.config.trainer.get("validation_data_dir", None)
-        if val_data_dir:
+        if val_data_dir and (dump_all_keys or hook is None):
             # Sort according to uid (so that generations in the same rollout are together)
             sort_keys = [tq_schema.parse_trajectory_key(key) or (key, 0, 0) for key in dump_all_keys]
             sorted_indices = sorted(range(len(dump_all_keys)), key=lambda i: sort_keys[i])
@@ -1384,24 +1413,44 @@ class PPOTrainer(ABC):
         self._dump_futures.clear()
         self._dump_executor.shutdown(wait=True)
 
-    def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str):
-        """Fetch rollout data from TransferQueue and dump sorted by uid."""
+    def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str | None):
+        """Log the training rollout before the trainer releases its TransferQueue rows."""
         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
             fields = ["uid", "prompts", "responses", "rm_scores", "reward_model"]
+            if self.custom_rollout_log_function is not None:
+                fields.extend(["data_source", "extra_fields"])
+                if self.reward_loop_manager.reward_loop_worker_handles is None:
+                    fields.append("rollout_log_reward_info")
             data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
             data["prompts"] = data["prompts"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
             data["responses"] = data["responses"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
 
-            uids = data.pop("uid").tolist()
             inputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["prompts"]]
             outputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["responses"]]
             scores = data["rm_scores"].sum(dim=1).tolist()
+            reward_model = tu.get(data, "reward_model")
+            gts = (
+                [item.get("ground_truth") for item in reward_model] if reward_model is not None else [None] * len(batch)
+            )
 
-            reward_model = data.pop("reward_model", None)
-            if reward_model is not None:
-                gts = [item.get("ground_truth", None) for item in reward_model.tolist()]
-            else:
-                gts = [None] * len(uids)
+            if self.custom_rollout_log_function is not None:
+                real = [i for i, tag in enumerate(batch.tags) if not tag.get("is_padding", False)]
+                if real and log_rollout_samples(
+                    self.custom_rollout_log_function,
+                    step=self.global_steps,
+                    config=self.config,
+                    timing=timing_raw,
+                    validate=False,
+                    keys=[batch.keys[i] for i in real],
+                    data=data if len(real) == len(batch) else tu.index_select_tensor_dict(data, real),
+                    inputs=[inputs[i] for i in real],
+                    outputs=[outputs[i] for i in real],
+                    scores=[scores[i] for i in real],
+                    gts=[gts[i] for i in real],
+                ):
+                    return
+            if not rollout_data_dir:
+                return
 
             sort_keys = [tq_schema.parse_trajectory_key(key) or (key, 0, 0) for key in batch.keys]
             sorted_indices = sorted(range(len(sort_keys)), key=lambda i: sort_keys[i])
@@ -1596,8 +1645,15 @@ class PPOTrainer(ABC):
             layout=torch.jagged,
         )
         write_back = {"rm_scores": rm_scores}
-        for key in rm_output.meta_info.get("reward_extra_keys", []):
+        reward_keys = rm_output.meta_info.get("reward_extra_keys", [])
+        for key in reward_keys:
             write_back[key] = rm_output.non_tensor_batch[key]
+        if self.custom_rollout_log_function is not None:
+            # Colocated scores arrive after the agent loop. Keep their per-row details
+            # aligned through rebalancing and combined mini-batches, even with sparse keys.
+            write_back["rollout_log_reward_info"] = [
+                {key: rm_output.non_tensor_batch[key][i] for key in reward_keys} for i in range(len(batch))
+            ]
         tq.kv_batch_put(
             keys=batch.keys,
             partition_id=batch.partition_id,
