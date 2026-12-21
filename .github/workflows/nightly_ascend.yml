@@ -32,6 +32,11 @@
 name: nightly_ci_ascend
 
 on:
+  pull_request:
+    branches: [main, 'v0.*']
+    paths:
+      - '.github/workflows/nightly_ascend.yml'
+      - 'tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_30b_megatron_sglang_npu.sh'
   schedule:
     - cron: "0 17 * * *"
     - cron: "0 18 * * *"
@@ -283,7 +288,10 @@ jobs:
 
   # Test grpo qwen3-30b megatron sglang
   nightlyCI_grpo-qwen3-30b-megatron-sglang_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
+    if: ${{ github.repository_owner == 'verl-project' && (github.event.schedule == '0 17 * * *' || github.event_name == 'pull_request') }}
+    concurrency:
+      group: nightlyCI_grpo-qwen3-30b-megatron-sglang_ascend
+      cancel-in-progress: false
     runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
@@ -325,8 +333,13 @@ jobs:
           MODEL_PATH: /root/.cache/modelscope/hub/models/Qwen/Qwen3-30B-A3B-Instruct-2507
         run: |
           ray stop --force
-          bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_30b_megatron_sglang_npu.sh
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_30b_megatron_sglang_npu.sh trainer.total_training_steps=1
+          else
+            bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_30b_megatron_sglang_npu.sh
+          fi
       - name: Running nightlyCI_grpo-qwen3-30b-megatron-sglang_ascend checking script
+        if: ${{ github.event_name == 'schedule' }}
         run: |
           cd /root/.cache/nightly_log/
           curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
