@@ -20,9 +20,9 @@ from itertools import chain
 import torch
 from tensordict import TensorDict
 
-DISPATCH_PLAN_KEY = "driver_batch_plan"
-MINI_PLAN_KEY = "driver_mini_batch_plan"
-MICRO_PLAN_KEY = "driver_micro_batch_plan"
+DISPATCH_PLAN_KEY = "global_batch_plan"
+MINI_PLAN_KEY = "local_mini_batch_plan"
+MICRO_PLAN_KEY = "local_micro_batch_plan"
 
 
 @dataclass(frozen=True)
