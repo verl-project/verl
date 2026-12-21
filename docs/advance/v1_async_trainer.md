@@ -70,9 +70,9 @@ recipe-specific packing) retain their original worker splitter.
 
 KK balancing is independent of the loss function. As with existing dynamic
 batching, losses using local means, token selection, or importance-weight
-normalization can depend on micro-batch membership. For
-`seq-mean-token-sum-norm`, use a fixed `loss_scale_factor` when the denominator
-must not depend on each micro-batch's longest response.
+normalization can depend on micro-batch membership. For algorithms such as
+`kl-conv` and `clip-conv`, gradients depend on micro-batch partitioning. A fix for
+the `seq-mean-token-sum-norm` normalization issue has been submitted in a separate PR.
 
 The built-in sync sampler can keep failed prompt groups that produced no trajectories by setting
 `trainer.v1.sampler.sync_refill_failed_groups=false`. Under `fixed_sample`, only
