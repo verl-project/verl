@@ -19,6 +19,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
 from itertools import chain
+from numbers import Real
 from typing import Optional
 
 import psutil
@@ -372,13 +373,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 metrics = {}
                 for output in actor_output:
                     for key, val in output.items():
-                        # flattn dp and micro batch
-                        if isinstance(val, list):
-                            output[key] = (
-                                Metric.aggregate_dp(val)
-                                if isinstance(val[0], Metric)
-                                else list(chain.from_iterable(val))
-                            )
+                        if not isinstance(val, list) or not val:
+                            continue
+                        if isinstance(val[0], Metric):
+                            output[key] = Metric.aggregate_dp(val)
+                        elif not all(isinstance(x, Real) or (torch.is_tensor(x) and x.ndim == 0) for x in val):
+                            # Gathered singletons are already flat; only flatten per-rank micro-batches.
+                            output[key] = list(chain.from_iterable(val))
                     append_to_dict(metrics, output)
 
                 output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()

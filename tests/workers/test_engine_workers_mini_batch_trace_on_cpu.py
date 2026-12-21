@@ -29,6 +29,7 @@ from unittest.mock import MagicMock
 import torch
 from tensordict import TensorDict
 
+from verl.utils.logger.metric import Metric
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine_workers import TrainingWorker
 
@@ -94,6 +95,30 @@ def test_update_loop_names_each_mini_batch(monkeypatch):
     # The profiler is advanced once per mini-batch -- the unit a torch.profiler.schedule
     # sub-samples the update loop by.
     assert worker.profiler.step.call_count == len(mini_batches)
+
+
+def test_train_mini_batch_preserves_scalar_metrics():
+    # train_batch returns one value per DP rank, either a singleton or a list of micro-batch values.
+    worker = _worker(_engine(is_mp_src_rank_with_outputs=lambda: True, get_data_parallel_size=lambda: 2))
+    first = {
+        "scalar": [0.0, 0.5],
+        "tensor": [torch.tensor(1.0), torch.tensor(2.0)],
+        "micro": [[1.0, 2.0], [3.0]],
+        "count": [Metric("sum", 2.0), Metric("sum", 4.0)],
+        "empty": [],
+    }
+    second = {"scalar": [1.0, 1.5]}
+    worker.train_batch = MagicMock(
+        side_effect=[tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": m}) for m in (first, second)]
+    )
+    data = TensorDict({}, batch_size=[2])
+    tu.assign_non_tensor(data, num_mini_batch=2)
+    metrics = tu.get(TrainingWorker.train_mini_batch(worker, data), "metrics")
+    assert metrics["scalar"] == [0.0, 0.5, 1.0, 1.5]
+    torch.testing.assert_close(torch.stack(metrics["tensor"]), torch.tensor([1.0, 2.0]))
+    assert metrics["micro"] == [1.0, 2.0, 3.0]
+    assert metrics["count"] == [3.0]
+    assert metrics["empty"] == []
 
 
 def test_train_batch_prepares_loss_arguments_before_engine_split():
