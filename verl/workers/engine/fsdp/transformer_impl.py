@@ -652,6 +652,18 @@ class FSDPEngine(BaseEngine):
                 raise RuntimeError(
                     f"copy_from_actor: FSDP1 shared-param mismatch unit {a_name!r}: actor={a_shared} ref={r_shared}"
                 )
+            # Equal shard shapes do not imply equal layouts: with use_orig_params=True, FSDP1 aligns each
+            # parameter to the forward/backward param dtype, so a different mixed_precision.param_dtype
+            # shifts parameter offsets inside the flat shard. A raw copy would then misplace values.
+            a_layout = (a_fp._numels_with_padding, tuple(a_fp._is_padding_mask), a_fp._shard_param_infos)
+            r_layout = (r_fp._numels_with_padding, tuple(r_fp._is_padding_mask), r_fp._shard_param_infos)
+            if a_layout != r_layout:
+                raise RuntimeError(
+                    f"copy_from_actor: FSDP1 flat-param layout mismatch unit {a_name!r}: "
+                    f"actor numels_with_padding={a_fp._numels_with_padding} "
+                    f"ref numels_with_padding={r_fp._numels_with_padding}. Use the same "
+                    "mixed_precision.param_dtype and use_orig_params for actor and ref."
+                )
             at = self._fsdp1_local_shard(a_fp)
             rt = self._fsdp1_local_shard(r_fp)
             if tuple(at.shape) != tuple(rt.shape) or at.dtype != rt.dtype:
