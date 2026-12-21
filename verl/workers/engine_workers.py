@@ -42,7 +42,7 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.profiler.flops_counter import FlopsCounter
-from verl.utils.profiler.memory_utils import aggressive_empty_cache
+from verl.utils.profiler.memory_utils import aggressive_empty_cache, get_cuda_stack_limit, restore_cuda_stack_limit
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config import (
@@ -711,6 +711,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = self.actor_worker_cls(config=actor_training_config)
             self.actor.reset()
+            self._cuda_stack_limit = get_cuda_stack_limit()
             prepare_batch_fn = get_ppo_batch_prepare_fn(actor_config)
             if prepare_batch_fn is None:
                 self.actor.set_loss_fn(self.loss_fn)
@@ -940,6 +941,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 4. resume kv_cache
         if self.config.rollout.free_cache_engine:
+            # empty_cache() cannot release CUDA thread stacks grown by training kernels.
+            restore_cuda_stack_limit(self._cuda_stack_limit)
             # All trainer ranks enter this naive sync path via ONE_TO_ALL. Wait for
             # their offload and device cleanup before a leader wakes the rollout
             # workers; local device synchronization alone cannot prevent OOM on peers.

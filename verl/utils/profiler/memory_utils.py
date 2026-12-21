@@ -29,6 +29,34 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def get_cuda_stack_limit() -> int | None:
+    """Return the current context's per-thread stack limit without initializing CUDA."""
+    if not torch.version.cuda or not torch.cuda.is_initialized():
+        return None
+    try:
+        from cuda.bindings import driver
+    except ImportError:
+        return None
+
+    status, size = driver.cuCtxGetLimit(driver.CUlimit.CU_LIMIT_STACK_SIZE)
+    return size if status == driver.CUresult.CUDA_SUCCESS else None
+
+
+def restore_cuda_stack_limit(initial_limit: int | None) -> None:
+    """Release driver-managed stack growth after the caller has synchronized the device."""
+    if initial_limit is None:
+        return
+    current = get_cuda_stack_limit()
+    if current is None or current <= initial_limit:
+        return
+
+    from cuda.bindings import driver
+
+    (status,) = driver.cuCtxSetLimit(driver.CUlimit.CU_LIMIT_STACK_SIZE, initial_limit)
+    if status != driver.CUresult.CUDA_SUCCESS:
+        logger.warning("Failed to restore CUDA stack limit: %s", status)
+
+
 def aggressive_empty_cache(force_sync: bool = True, max_retries: int = 3) -> None:
     """
     More aggressive GPU memory cleanup function, tries to release PyTorch reserved
