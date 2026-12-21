@@ -14,6 +14,9 @@ export MULTI_STREAM_MEMORY_REUSE=${MULTI_STREAM_MEMORY_REUSE:-1}
 export HCCL_OP_EXPANSION_MODE=${HCCL_OP_EXPANSION_MODE:-AIV}
 export USE_HUB_KERNELS=${USE_HUB_KERNELS:-0}
 
+hf_modules_cache=$(python3 -c 'from transformers.utils import HF_MODULES_CACHE; print(HF_MODULES_CACHE)')
+export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$hf_modules_cache"
+
 ########################### Quick Config ###########################
 
 # Node Info
