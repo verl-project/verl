@@ -84,6 +84,22 @@ def _index_queries_by_tile(labels: torch.Tensor, vocab_start: int, vocab_size: i
     return torch.cat((offsets.add_(edges.numel()), entries), dim=1)
 
 
+def _sort_local_labels_npu(labels: torch.Tensor, vocab_start: int, vocab_size: int) -> torch.Tensor:
+    """Sort shard-local labels per row once for both NPU TileLang passes.
+
+    Returns a ``(2, M, topk)`` ``int32`` tensor holding sorted shard-local label IDs
+    (with out-of-shard entries mapped to ``vocab_size``) and their original query
+    indices. Duplicate labels are preserved in order and storage matches ``int64`` labels.
+    """
+    if vocab_size >= (1 << 31):
+        raise ValueError(f"local vocab_size={vocab_size} exceeds int32 range")
+    local = labels - vocab_start
+    in_shard = (local >= 0) & (local < vocab_size)
+    local_i32 = torch.where(in_shard, local, vocab_size).to(torch.int32)
+    sorted_ids, sorted_pos = local_i32.sort(dim=1)
+    return torch.stack((sorted_ids, sorted_pos.to(torch.int32)), dim=0).contiguous()
+
+
 class LinearCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -232,6 +248,8 @@ class LinearCrossEntropy(torch.autograd.Function):
         else:
             if hidden.device.type == "cuda" and topk > 8:
                 labels = _index_queries_by_tile(labels, vocab_start, local_vocab_size)
+            elif hidden.device.type == "npu" and topk > 1:
+                labels = _sort_local_labels_npu(labels, vocab_start, local_vocab_size)
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop(
                 local_vocab_size,
                 hidden_size,
@@ -420,14 +438,23 @@ class LinearCrossEntropy(torch.autograd.Function):
             else:
                 max_vocab_chunk = 16384
         else:
-            max_vocab_chunk = 8192
+            max_vocab_chunk = 4096 if num_tokens > 32768 else 8192
         vocab_chunk = min(max_vocab_chunk, aligned_local_vocab_size)
 
-        dlogits = torch.empty(
-            (num_tokens, vocab_chunk),
-            dtype=hidden.dtype,
-            device=hidden.device,
-        )
+        if hidden.device.type == "cuda":
+            dlogits = torch.empty(
+                (num_tokens, vocab_chunk),
+                dtype=hidden.dtype,
+                device=hidden.device,
+            )
+        else:
+            # Flat workspace reused as contiguous (num_tokens, valid_vocab) views across chunks,
+            # avoiding an extra tail-chunk `.contiguous()` copy on NPU (cf. CUDA #9207).
+            dlogits = torch.empty(
+                (num_tokens * vocab_chunk,),
+                dtype=hidden.dtype,
+                device=hidden.device,
+            )
         single_chunk = hidden.device.type == "cuda" and vocab_chunk >= local_vocab_size
         if single_chunk:
             grad_hidden_2d = torch.empty_like(hidden)
@@ -482,6 +509,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         inv_temperature = 1.0 / temperature
         dlogits_valid = dlogits
         for vocab_offset in range(0, local_vocab_size, vocab_chunk):
+            valid_vocab = min(vocab_chunk, local_vocab_size - vocab_offset)
             if hidden.device.type == "cuda":
                 dlogits_kernel(
                     hidden,
@@ -501,7 +529,9 @@ class LinearCrossEntropy(torch.autograd.Function):
                     vocab_offset,
                     dlogits,
                 )
+                dlogits_valid = dlogits if valid_vocab == vocab_chunk else dlogits[:, :valid_vocab]
             else:
+                dlogits_valid = dlogits[: num_tokens * valid_vocab].view(num_tokens, valid_vocab)
                 dlogits_kernel(
                     hidden,
                     weight,
@@ -517,17 +547,9 @@ class LinearCrossEntropy(torch.autograd.Function):
                     softcap_val,
                     vocab_start,
                     vocab_offset,
-                    dlogits,
+                    dlogits_valid,
                 )
 
-            valid_vocab = min(vocab_chunk, local_vocab_size - vocab_offset)
-            dlogits_valid = dlogits
-            if valid_vocab != vocab_chunk:
-                # TODO(ascend): Avoid the extra tail-chunk `.contiguous()` allocation on NPU by
-                # writing each chunk into a contiguous view of a flat workspace (cf. CUDA #9207).
-                dlogits_valid = (
-                    dlogits[:, :valid_vocab] if hidden.device.type == "cuda" else dlogits[:, :valid_vocab].contiguous()
-                )
             weight_chunk = weight[vocab_offset : vocab_offset + valid_vocab]
 
             if single_chunk:
