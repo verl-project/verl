@@ -45,6 +45,7 @@ import asyncio
 import concurrent.futures
 import json
 import logging
+import math
 import os
 import random
 import socket
@@ -64,6 +65,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["HixlEngine"]
 
+_POLL_INTERVAL = 0.0005
 _TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
 _CANN_HIXL_PARAM_INVALID = 103900
 # CANN HIXL returns 503900 (FAILED) both for transient ephemeral-port bind races and for
@@ -341,6 +343,8 @@ class HixlEngine(P2PEngine):
         orphan_drain_timeout: Extra seconds after ``xfer_timeout`` to poll an abandoned handle so
             HIXL can release its internal request record once ``disconnect`` aborts the DMA
             (defaults to ``VERL_P2P_HIXL_ORPHAN_DRAIN`` or ``5.0``).
+        read_poll_interval: Seconds between pending READ status checks. Defaults to 0.5 ms.
+            Try 0.001 on event loops that round sub-millisecond sleeps down to zero.
     """
 
     # HIXL exchanges its registered memory table at connect time, so buffers cannot be
@@ -358,9 +362,13 @@ class HixlEngine(P2PEngine):
         connect_timeout: float = float(os.getenv("VERL_P2P_CONNECT_TIMEOUT", 60.0)),
         xfer_timeout: float = float(os.getenv("VERL_P2P_XFER_TIMEOUT", 300.0)),
         orphan_drain_timeout: float = float(os.getenv("VERL_P2P_HIXL_ORPHAN_DRAIN", 5.0)),
+        read_poll_interval: float = _POLL_INTERVAL,
         **options: Any,
     ):
         super().__init__(role=role, device=device, **options)
+        if isinstance(read_poll_interval, bool) or not math.isfinite(read_poll_interval) or read_poll_interval <= 0:
+            raise ValueError("read_poll_interval must be finite and positive")
+        self._read_poll_interval = read_poll_interval
         self.host = (host or _default_host()).strip("[]")
         explicit_port = int(port) if role == "target" and int(port) > 0 else 0
         auto_port = role == "target" and explicit_port == 0
@@ -773,6 +781,7 @@ class HixlEngine(P2PEngine):
                 f"HIXL transfer_async {op} against {peer} failed: code={ret}{self._transfer_hint(region, mem)}"
             )
 
+        poll_interval = self._read_poll_interval if op == "READ" else _POLL_INTERVAL
         self._active_handles.add(req)
         self._handle_peers[req] = (peer, registration)
         terminal = False
@@ -830,14 +839,18 @@ class HixlEngine(P2PEngine):
                     await self._invalidate_registration_async(peer, registration)
                     raise RuntimeError(f"HIXL {op} against {peer} returned unexpected status={name!r}")
 
-                if deadline is not None and time.monotonic() > deadline:
-                    self._active_handles.discard(req)
-                    self._orphan_handles.add(req)
-                    terminal = True
-                    await self._invalidate_registration_async(peer, registration)
-                    await self._drain_orphan(req)
-                    raise TimeoutError(f"HIXL {op} against {peer} took longer than {self.xfer_timeout}s")
-                await asyncio.sleep(0.0005)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._active_handles.discard(req)
+                        self._orphan_handles.add(req)
+                        terminal = True
+                        await self._invalidate_registration_async(peer, registration)
+                        await self._drain_orphan(req)
+                        raise TimeoutError(f"HIXL {op} against {peer} took longer than {self.xfer_timeout}s")
+                    if remaining < poll_interval:
+                        poll_interval = remaining
+                await asyncio.sleep(poll_interval)
         finally:
             self._active_handles.discard(req)
             self._reaped_results.pop(req, None)

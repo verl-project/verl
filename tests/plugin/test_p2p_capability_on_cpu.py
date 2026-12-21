@@ -719,6 +719,46 @@ def test_hixl_lifecycle_read_write_and_deferred_connect(hixl_env):
         target.close()
 
 
+@pytest.mark.parametrize("options, expected", [({}, 0.0005), ({"read_poll_interval": 0.001}, 0.001)])
+def test_hixl_read_poll_interval(hixl_env, monkeypatch, options, expected):
+    _, engine = hixl_env
+    target = engine(role="target", host="127.0.0.1")
+    client = PlatformNPU().new_p2p_engine(backend="hixl", host="127.0.0.1", **options)
+    waits = []
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    backend = sys.modules[engine.__module__]
+    monkeypatch.setattr(backend, "asyncio", SimpleNamespace(get_running_loop=asyncio.get_running_loop, sleep=sleep))
+    try:
+        region = target.register(torch.ones(64, dtype=torch.uint8)).remote_region
+        buf = client.register(torch.zeros(64, dtype=torch.uint8))
+        client.add_peer(target.connect_info())
+        _read(client, buf, region, [(0, 0, 64)])
+        _write(client, buf, region, [(0, 0, 64)])
+        assert waits == [expected, 0.0005]
+
+        # A longer configured sleep must not consume more than the remaining timeout.
+        client.xfer_timeout = 0.0002
+        ticks = iter([0.0, 0.00005, 1.0, 1.00005])
+        with monkeypatch.context() as scoped:
+            scoped.setattr(backend, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+            _read(client, buf, region, [(0, 0, 64)])
+            _write(client, buf, region, [(0, 0, 64)])
+        assert waits == pytest.approx([expected, 0.0005, 0.00015, 0.00015])
+    finally:
+        client.close()
+        target.close()
+
+
+@pytest.mark.parametrize("interval", [True, False, 0.0, -1.0, float("inf"), float("nan")])
+def test_hixl_rejects_invalid_read_poll_interval(hixl_env, interval):
+    _, engine = hixl_env
+    with pytest.raises(ValueError, match="read_poll_interval"):
+        engine(host="127.0.0.1", read_poll_interval=interval)
+
+
 def test_hixl_unknown_peer_and_restarted_peer_same_port(hixl_env):
     _fake, HixlEngine = hixl_env
     target1 = HixlEngine(role="target", host="127.0.0.1")
