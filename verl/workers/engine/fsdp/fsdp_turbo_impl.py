@@ -170,6 +170,22 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             )
         model_inputs["routed_experts"] = targets.unsqueeze(0)
         return model_inputs, output_args
+    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        weights, peft_config = super()._get_per_tensor_param(
+            layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
+        )
+        export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
+        if callable(export_weights) and (peft_config is None or not base_sync_done):
+            weights = export_weights(weights)
+        return weights, peft_config
+
+    def _get_hf_export_per_tensor_param(self):
+        weights, peft_config = super()._get_hf_export_per_tensor_param()
+        if getattr(self, "_is_lora", False):
+            export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
+            if callable(export_weights):
+                weights = export_weights(weights)
+        return weights, peft_config
 
     def _is_cp_enabled(self):
         return self._parallel_state.get_cp_group_size() > 1
