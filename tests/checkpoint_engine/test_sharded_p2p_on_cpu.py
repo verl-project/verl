@@ -655,6 +655,33 @@ def test_staging_resize_refreshes_only_transport_that_caches_registrations(monke
             engine.close()
 
 
+def test_layout_export_hook_primes_once_and_replays_fresh_values():
+    calls = []
+
+    class Trainer(_FakeMegatronTrainer):
+        def get_per_tensor_param_hf_shard_for_layout(self):
+            calls.append("layout")
+            return super().get_per_tensor_param_hf_shard(with_indices=True)
+
+        def get_per_tensor_param_hf_shard(self, with_indices=True):
+            assert not with_indices
+            calls.append("values")
+            return super().get_per_tensor_param_hf_shard(with_indices=False)
+
+    trainers, gens = _make_engines(1, 1)
+    weight = torch.arange(128, dtype=torch.bfloat16)
+    model = Trainer({"w": weight}, 0, 1)
+    try:
+        for step in (1, 2):
+            weight.add_(1)
+            _, received = asyncio.run(_run_sync_round(trainers, [model], gens, step=step))
+            assert torch.equal(received[0]["w"], weight)
+        assert calls == ["layout", "values", "values"]
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+
+
 def test_sharded_p2p_uses_remote_region_peer_and_platform_device_alloc(monkeypatch):
     """Engines without a ``.name`` attribute (like ``HixlEngine``) derive ``peer_id`` from
     ``mem.remote_region.peer``, and non-CUDA accelerator staging delegates to ``alloc_p2p_device``."""

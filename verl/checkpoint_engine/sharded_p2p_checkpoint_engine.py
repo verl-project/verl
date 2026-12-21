@@ -837,7 +837,11 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         return gen
 
     def _iter_hf_export(self, engine, with_indices: bool = True):
-        gen, _ = engine.get_per_tensor_param_hf_shard(with_indices=with_indices)
+        layout_export = getattr(engine, "get_per_tensor_param_hf_shard_for_layout", None) if with_indices else None
+        if layout_export is None:
+            gen, _ = engine.get_per_tensor_param_hf_shard(with_indices=with_indices)
+        else:
+            gen, _ = layout_export()
         return gen
 
     def _model_type(self, engine) -> Optional[str]:

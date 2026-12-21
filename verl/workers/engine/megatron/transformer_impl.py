@@ -1156,7 +1156,11 @@ class MegatronEngine(BaseEngine):
         (zero-count lockstep rows; see the index builder)."""
         return self._mcore_local_shards(raw=True), None
 
-    def get_per_tensor_param_hf_shard(self, with_indices: bool = True):
+    def get_per_tensor_param_hf_shard_for_layout(self):
+        """Indexed layout export that also validates the value replay for this model."""
+        return self.get_per_tensor_param_hf_shard(with_indices=True, prime_runs=True)
+
+    def get_per_tensor_param_hf_shard(self, with_indices: bool = True, *, prime_runs: bool = False):
         """Yield complete local shards converted into final HF coordinates.
         ``with_indices=False`` reuses cached source runs where available;
         values keep the ``with_indices=True`` order."""
@@ -1164,7 +1168,7 @@ class MegatronEngine(BaseEngine):
 
         gen = self._mcore_local_shards()
         return mcore_hf_shard_export(
-            gen, self._delta_export_by_name, self._delta_slot_cache, with_indices=with_indices
+            gen, self._delta_export_by_name, self._delta_slot_cache, with_indices=with_indices, prime_runs=prime_runs
         ), None
 
     def get_per_tensor_param_delta_shard(self, **kwargs):
