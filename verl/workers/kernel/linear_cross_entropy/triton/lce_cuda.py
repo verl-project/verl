@@ -1759,7 +1759,8 @@ def efficient_entropy_backward(
     softcap: typing.Optional[float] = None,
     bias_dtype: typing.Optional[torch.dtype] = None,
     compute_bias_grad: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, typing.Optional[torch.Tensor]]:
+    compute_weight_grad: bool = True,
+) -> tuple[torch.Tensor, typing.Optional[torch.Tensor], typing.Optional[torch.Tensor]]:
     """
     backward host function
     """
@@ -1805,13 +1806,17 @@ def efficient_entropy_backward(
         and hidden.dtype in (torch.float16, torch.bfloat16)
         and hidden.is_cuda
     )
+    # LoRA normally freezes the LM head. Avoid its vocabulary-sized gradient
+    # allocation and matmuls in the chunked/separate paths. The experimental
+    # fully fused kernel still needs both buffers for its unconditional stores.
+    need_weight_buffer = compute_weight_grad or _config._backward == BackwardEnum._Total_Fuse_MN
     if _config._backward == BackwardEnum._Total_Fuse_MN or should_return_fp32_grad:
         d_hidden = torch.zeros_like(hidden, dtype=torch.float32, device=hidden.device)
-        d_weight = torch.zeros_like(weight, dtype=torch.float32, device=weight.device)
+        d_weight = torch.zeros_like(weight, dtype=torch.float32, device=weight.device) if need_weight_buffer else None
     else:
         d_hidden = torch.zeros_like(hidden, dtype=torch.float32) if accumulate_chunks_fp32 else torch.empty_like(hidden)
-        d_weight = torch.empty_like(weight, dtype=hidden.dtype, device=weight.device)
-    assert d_hidden.is_contiguous() and d_weight.is_contiguous()
+        d_weight = torch.empty_like(weight, dtype=hidden.dtype, device=weight.device) if need_weight_buffer else None
+    assert d_hidden.is_contiguous() and (d_weight is None or d_weight.is_contiguous())
 
     d_bias: typing.Optional[torch.Tensor] = (
         torch.zeros((vocab_size,), dtype=torch.float32, device=hidden.device) if need_bias_grad else None
@@ -1926,7 +1931,8 @@ def efficient_entropy_backward(
             )
 
             torch.matmul(_d_logits, weight, out=d_hidden)
-            torch.matmul(_d_logits.T, hidden, out=d_weight)
+            if compute_weight_grad:
+                torch.matmul(_d_logits.T, hidden, out=d_weight)
         else:
             raise AssertionError("Triton is required for efficient entropy kernel")
 
@@ -1993,7 +1999,8 @@ def efficient_entropy_backward(
                 torch.matmul(_d_logits, weight[weight_slice], out=d_hidden)
             else:
                 d_hidden += torch.matmul(_d_logits, weight[weight_slice])
-            torch.matmul(_d_logits.T, hidden, out=d_weight[weight_slice])
+            if compute_weight_grad:
+                torch.matmul(_d_logits.T, hidden, out=d_weight[weight_slice])
         if accumulate_chunks_fp32:
             d_hidden = d_hidden.to(hidden.dtype)
 
@@ -2003,4 +2010,4 @@ def efficient_entropy_backward(
     if d_bias is not None and d_bias.dtype != target_bias_dtype:
         d_bias = d_bias.to(target_bias_dtype)
 
-    return d_hidden, d_weight, d_bias
+    return d_hidden, d_weight if compute_weight_grad else None, d_bias
