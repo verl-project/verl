@@ -104,10 +104,10 @@ def _format_score(response, answer):
 
 def _tools(text):
     """Read one JSON object per line from an RLLA tool call block."""
-    _, start, body = text.partition("<tool_call>")
-    block, end, _ = body.partition("</tool_call>")
-    if not start or not end:
+    if "<tool_call>" not in text or "</tool_call>" not in text:
         raise ValueError("Missing tool call block")
+    # RLLA stops at the next opening tag even if it precedes the closing tag.
+    block = text.split("<tool_call>", 2)[1].split("</tool_call>", 1)[0]
     return [json.loads(line) for line in block.strip().split("\n")]
 
 
@@ -126,7 +126,7 @@ def compute_score(data_source, solution_str, ground_truth, extra_info, **kwargs)
         expected = _tools(ground_truth)
         try:
             accuracy_reward = _tool_score(expected, _tools(response))
-        except (ValueError, TypeError, KeyError, AttributeError):
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             accuracy_reward = -3.0
 
     return {

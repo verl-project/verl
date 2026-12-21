@@ -16,6 +16,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
 from omegaconf import OmegaConf
 
 from verl.utils.misc.import_utils import load_extern_object
@@ -56,3 +57,23 @@ def test_gdpo_example_loads_both_reward_components(monkeypatch):
     assert set(config.algorithm.gdpo_reward_keys) == valid.keys() - {"score"}
     invalid = scorer(solution_str="<think>look up</think>\n<tool_call>\ninvalid\n</tool_call>", **kwargs)
     assert invalid == {"score": -2.0, "accuracy_reward": -3.0, "format_reward": 1.0}
+
+
+@pytest.mark.parametrize(
+    ("body", "accuracy", "format_reward"),
+    [
+        pytest.param('{"name":"weather","parameters":{"city":"Paris"}}\n<tool_call>', 3.0, 0.0, id="repeated-tag"),
+        pytest.param('{"name":"weather","parameters":{"city":"<tool_call>"}}', -3.0, 0.0, id="tag-in-value"),
+        pytest.param("[" * 4096 + "0" + "]" * 4096, -3.0, 1.0, id="deep-json"),
+    ],
+)
+def test_gdpo_malformed_predictions_match_rlla(body, accuracy, format_reward):
+    path = Path(__file__).resolve().parents[3] / "examples/gdpo_trainer/reward_fn.py"
+    scorer = load_extern_object(str(path), "compute_score")
+    result = scorer(
+        data_source="rlla_4k",
+        solution_str=f"<think>look up</think>\n<tool_call>\n{body}\n</tool_call>",
+        ground_truth='<tool_call>\n{"name":"weather","parameters":{"city":"Paris"}}\n</tool_call>',
+        extra_info={"experiment_name": "qwen"},
+    )
+    assert result == {"score": accuracy + format_reward, "accuracy_reward": accuracy, "format_reward": format_reward}
