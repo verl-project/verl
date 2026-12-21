@@ -766,7 +766,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             checkpoint_engine_config = omega_conf_to_dataclass(self.config.rollout.checkpoint_engine)
             backend = checkpoint_engine_config.backend
             bucket_size = checkpoint_engine_config.update_weights_bucket_megabytes << 20
-            engine_kwargs = checkpoint_engine_config.engine_kwargs.get(backend, {})
+            engine_kwargs = dict(checkpoint_engine_config.engine_kwargs.get(backend, {}))
+            if backend == "vllm_remote_delta":
+                lora_rank = model_config.lora_rank or model_config.lora.get("rank", 0)
+                if lora_rank > 0 and not model_config.lora.get("merge", False):
+                    raise ValueError(
+                        "checkpoint_engine.backend='vllm_remote_delta' requires merged LoRA (model.lora.merge=True) "
+                        "or full-parameter training."
+                    )
+                engine_kwargs.setdefault("rollout_dtype", self.config.rollout.get("dtype", "bfloat16"))
+                engine_kwargs.setdefault("layered_summon", bool(self.config.rollout.get("layered_summon", False)))
             # If custom_backend_module is set, import it so plugins can register
             # in CheckpointEngineRegistry before the backend is instantiated.
             import_external_libs(checkpoint_engine_config.custom_backend_module or None)

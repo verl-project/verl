@@ -18,6 +18,7 @@ import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from omegaconf import MISSING, DictConfig, OmegaConf
 
@@ -34,9 +35,12 @@ __all__ = [
     "TraceConfig",
     "ServerConfig",
     "PrometheusConfig",
+    "RemoteRolloutConfig",
     "RolloutConfig",
     "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
+    "normalize_remote_endpoint_url",
+    "parse_remote_endpoints",
 ]
 
 
@@ -127,6 +131,61 @@ class PrometheusConfig(BaseConfig):
     served_model_name: Optional[str] = None
 
 
+def normalize_remote_endpoint_url(endpoint: str) -> tuple[str, str]:
+    """Normalize a remote rollout HTTP(S) endpoint URL into ``(base_url, endpoint_key)``."""
+    raw = str(endpoint).strip()
+    if not raw:
+        raise ValueError("Remote rollout endpoint URL must not be empty")
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError(f"Invalid remote rollout endpoint URL: {endpoint!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Remote rollout endpoint URL must not include query or fragment: {endpoint!r}")
+    clean_path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{clean_path}", f"{parsed.netloc}{clean_path}"
+
+
+def parse_remote_endpoints(raw: Any, *, normalize: bool = False) -> list[str]:
+    """Parse a comma-delimited string or sequence of remote endpoint URLs into a clean list."""
+    if raw is None:
+        items: list[str] = []
+    elif isinstance(raw, str):
+        items = [ep.strip() for ep in raw.split(",") if ep.strip()]
+    else:
+        items = [str(ep).strip() for ep in raw if str(ep).strip()]
+    return [normalize_remote_endpoint_url(ep)[0] for ep in items] if normalize else items
+
+
+@dataclass
+class RemoteRolloutConfig(BaseConfig):
+    """Configuration for standalone rollout replicas running on an external cluster."""
+
+    endpoints: list[str] = field(default_factory=list)
+    api_key: Optional[str] = None
+    request_timeout_s: float = 600.0
+    control_timeout_s: float = 300.0
+    health_check_timeout_s: float = 120.0
+    max_retries: int = 3
+
+    def __post_init__(self) -> None:
+        norm_list = parse_remote_endpoints(self.endpoints, normalize=True)
+        if len(set(norm_list)) != len(norm_list):
+            raise ValueError(f"rollout.remote.endpoints must not contain duplicates; got {norm_list!r}")
+        object.__setattr__(self, "endpoints", norm_list)
+        if self.api_key is not None:
+            object.__setattr__(self, "api_key", str(self.api_key).strip() or None)
+        if self.request_timeout_s <= 0 or self.control_timeout_s <= 0 or self.health_check_timeout_s <= 0:
+            raise ValueError("rollout.remote timeouts must be positive")
+        if self.max_retries < 1:
+            raise ValueError("rollout.remote.max_retries must be >= 1")
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.endpoints)
+
+
 @dataclass
 class CheckpointEngineConfig(BaseConfig):
     """
@@ -136,7 +195,7 @@ class CheckpointEngineConfig(BaseConfig):
     _mutable_fields = {"backend"}
 
     # Backend for checkpoint engine: naive, nccl, nixl, hccl, delta_sharded,
-    # vllm_ipc, vllm_nccl, vllm_sparse_nccl, vllm_sharded_rdt, vllm_nccl_m2n
+    # vllm_ipc, vllm_nccl, vllm_sparse_nccl, vllm_sharded_rdt, vllm_nccl_m2n, vllm_remote_delta
     backend: Optional[str] = "naive"
     # Bucket size in MB to transfer multiple weights at one time
     update_weights_bucket_megabytes: int = 2048
@@ -406,6 +465,8 @@ class RolloutConfig(BaseConfig):
 
     disaggregation: DisaggregationConfig = field(default_factory=DisaggregationConfig)
 
+    remote: RemoteRolloutConfig = field(default_factory=RemoteRolloutConfig)
+
     router_config_path: Optional[str] = None
 
     def __post_init__(self):
@@ -484,6 +545,38 @@ class RolloutConfig(BaseConfig):
             raise ValueError(
                 f"rollout.disaggregation.enabled=True requires rollout.name in ('sglang', 'vllm'); got {self.name!r}."
             )
+
+        if isinstance(self.remote, dict):
+            object.__setattr__(self, "remote", RemoteRolloutConfig(**self.remote))
+        elif not isinstance(self.remote, RemoteRolloutConfig):
+            if not isinstance(self.remote, DictConfig):
+                raise TypeError(
+                    f"rollout.remote must be dict, DictConfig, or RemoteRolloutConfig; "
+                    f"got {type(self.remote).__name__}."
+                )
+            object.__setattr__(self, "remote", RemoteRolloutConfig(**OmegaConf.to_container(self.remote, resolve=True)))
+
+        if self.remote.enabled:
+            if self.name != "vllm":
+                raise ValueError(
+                    f"rollout.remote.endpoints currently supports rollout.name='vllm' only; got {self.name!r}."
+                )
+            if self.disaggregation.enabled:
+                raise ValueError(
+                    "rollout.remote.endpoints cannot be combined with rollout.disaggregation.enabled=True."
+                )
+            if self.external_kv_cache_invalidation == "salt":
+                raise ValueError(
+                    "rollout.remote.endpoints cannot be combined with external_kv_cache_invalidation='salt'."
+                )
+            if self.enable_rollout_routing_replay:
+                raise ValueError("rollout.remote.endpoints does not support enable_rollout_routing_replay=True yet.")
+            if (
+                self.mtp is not None
+                and getattr(self.mtp, "enable", False)
+                and getattr(self.mtp, "enable_rollout", False)
+            ):
+                raise ValueError("rollout.remote.endpoints does not support mtp.enable_rollout=True yet.")
 
         if self.external_kv_cache_invalidation == "salt":
             # PD dispatch runs before the server's pause gate and salts prefill and decode apart.
