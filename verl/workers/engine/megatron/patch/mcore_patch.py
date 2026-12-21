@@ -622,10 +622,130 @@ def apply_mtp_inference_patch():
     GPTModel._postprocess = _patched
 
 
+def _release_recompute_inputs(ctx, detached_inputs):
+    """Free the recomputed inputs and their grads after a checkpointed segment's backward."""
+    import torch
+
+    cur_stream = torch.cuda.current_stream()
+    # Release saved input/grad tensors (MoE residual-memory leak fix, commit 04df110c).
+    # Skip MTP layer checkpoints: their saved ``hidden_states`` aliases the decoder
+    # output (a ``torch.chunk`` view), and MTP backward runs before the decoder
+    # backward, so ``resize_(0)`` would truncate storage the decoder still needs
+    # -> async CUDA illegal-memory-access.
+    is_mtp_checkpoint = False
+    run_fn = getattr(ctx, "run_function", None)
+    for cell in getattr(run_fn, "__closure__", None) or ():
+        try:
+            obj = cell.cell_contents
+        except ValueError:
+            continue
+        if obj.__class__.__name__ == "MultiTokenPredictionLayer":
+            is_mtp_checkpoint = True
+            break
+    if not is_mtp_checkpoint:
+        for t in detached_inputs:
+            if isinstance(t, torch.Tensor) and t.requires_grad:
+                t.record_stream(cur_stream)
+                t.untyped_storage().resize_(0)
+                if t.grad is not None:
+                    t.grad.record_stream(cur_stream)
+                    t.grad.untyped_storage().resize_(0)
+
+
+def _clone_input_grads(detached_inputs):
+    """Return the input grads as copies, because the release frees the original storage."""
+    import torch
+
+    return tuple(
+        inp.grad.clone()
+        if isinstance(inp, torch.Tensor) and inp.grad is not None
+        else inp.grad
+        if isinstance(inp, torch.Tensor)
+        else inp
+        for inp in detached_inputs
+    )
+
+
+def _apply_activation_policy_recomputation_backward(checkpointing):
+    """Patch the recompute backward of Megatron Core builds with ``activation_policy``.
+
+    Megatron-LM#9643 moved ``CheckpointFunction`` to
+    ``megatron.core.activation_policy.recompute.checkpointing``. This body is that module's
+    backward, plus the release of the recomputed inputs. It keeps the checkpointing flag, the
+    replay of the forward autocast policy and the recompute and tensor-observation contexts.
+    """
+    import torch
+
+    @staticmethod
+    def patch_backward(ctx, *args):
+        """Backward pass."""
+        from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
+        if not torch.autograd._is_checkpoint_valid() and not is_graph_capturing():
+            raise RuntimeError("Checkpointing is not compatible with .grad(), please use .backward() if possible")
+        checkpointing._set_checkpointing()
+
+        inputs = ctx.saved_tensors
+        if ctx.distribute_saved_activations:
+            checkpointing.safely_set_viewless_tensor_data(
+                inputs[0],
+                checkpointing._tp_utils()
+                .gather_split_1d_tensor(inputs[0].data, tp_group=getattr(ctx, "tp_group", None))
+                .view(ctx.input_0_shape),
+            )
+
+        with checkpointing._tp_random()._fork_rng():
+            # Set the states to what it used to be before the forward pass.
+            checkpointing._tp_random()._set_all_rng_states(*ctx.rng_states)
+
+            # Compute the forward pass.
+            detached_inputs = checkpointing.detach_variable(inputs)
+            autocast_context = torch.autocast(
+                device_type="cuda",
+                dtype=ctx.autocast_dtype,
+                enabled=ctx.autocast_enabled,
+                cache_enabled=ctx.autocast_cache_enabled,
+            )
+            with (
+                torch.enable_grad(),
+                autocast_context,
+                checkpointing.activation_recompute_context(),
+                checkpointing.suspend_tensor_observations(),
+            ):
+                outputs = ctx.run_function(*detached_inputs)
+
+        if isinstance(outputs, torch.Tensor):
+            outputs = (outputs,)
+
+        # filter out non tensor outputs for backward pass
+        outputs, args = zip(
+            *filter(lambda x: torch.is_tensor(x[0]) and x[0].requires_grad, zip(outputs, args, strict=False)),
+            strict=False,
+        )
+        torch.autograd.backward(outputs, args)
+        grads = _clone_input_grads(detached_inputs)
+        _release_recompute_inputs(ctx, detached_inputs)
+
+        checkpointing._unset_checkpointing()
+        # The forward takes run_function, distribute_saved_activations and, since
+        # Megatron-LM#9043, tp_group before the tensor inputs. Return no grad for each of them.
+        return (None,) * (len(ctx.needs_input_grad) - len(grads)) + grads
+
+    checkpointing.CheckpointFunction.backward = patch_backward
+
+
 # When using checkpoint + MoE models (like Qwen3-30B-A3B and Qwen3-VL-30B-A3B),
 # input tensors and their grads will stay in gpu memory after forward_backward completes.
 # see https://github.com/NVIDIA/Megatron-LM/pull/3267
 def apply_patch_megatron_recomputation_backward():
+    try:
+        from megatron.core.activation_policy.recompute import checkpointing
+    except ImportError:
+        checkpointing = None
+    if checkpointing is not None:
+        _apply_activation_policy_recomputation_backward(checkpointing)
+        return
+
     import megatron.core.tensor_parallel.random as rd
     import torch
 
@@ -663,40 +783,8 @@ def apply_patch_megatron_recomputation_backward():
             strict=False,
         )
         torch.autograd.backward(outputs, args)
-        # Clone grads to return
-        grads = tuple(
-            inp.grad.clone()
-            if isinstance(inp, torch.Tensor) and inp.grad is not None
-            else inp.grad
-            if isinstance(inp, torch.Tensor)
-            else inp
-            for inp in detached_inputs
-        )
-        cur_stream = torch.cuda.current_stream()
-        # Release saved input/grad tensors (MoE residual-memory leak fix, commit 04df110c).
-        # Skip MTP layer checkpoints: their saved ``hidden_states`` aliases the decoder
-        # output (a ``torch.chunk`` view), and MTP backward runs before the decoder
-        # backward, so ``resize_(0)`` would truncate storage the decoder still needs
-        # -> async CUDA illegal-memory-access.
-        is_mtp_checkpoint = False
-        run_fn = getattr(ctx, "run_function", None)
-        for cell in getattr(run_fn, "__closure__", None) or ():
-            try:
-                obj = cell.cell_contents
-            except ValueError:
-                continue
-            if obj.__class__.__name__ == "MultiTokenPredictionLayer":
-                is_mtp_checkpoint = True
-                break
-        if not is_mtp_checkpoint:
-            for t in detached_inputs:
-                if isinstance(t, torch.Tensor) and t.requires_grad:
-                    t.record_stream(cur_stream)
-                    t.untyped_storage().resize_(0)
-                    if t.grad is not None:
-                        t.grad.record_stream(cur_stream)
-                        t.grad.untyped_storage().resize_(0)
-        # ctx.saved_tensors = None
+        grads = _clone_input_grads(detached_inputs)
+        _release_recompute_inputs(ctx, detached_inputs)
         return (None, None) + grads
 
     rd.CheckpointFunction.backward = patch_backward
