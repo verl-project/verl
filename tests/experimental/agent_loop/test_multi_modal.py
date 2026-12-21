@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 import pytest
 import ray
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from PIL import Image
 from transformers.utils import get_json_schema
 
@@ -97,12 +97,16 @@ def init_config() -> DictConfig:
     config.actor_rollout_ref.rollout.prompt_length = 10240
     config.actor_rollout_ref.rollout.response_length = 4096
     config.actor_rollout_ref.rollout.n = int(os.getenv("VERL_TEST_ROLLOUT_N", "4"))
+    config.actor_rollout_ref.rollout.temperature = 0.0
+    config.actor_rollout_ref.rollout.top_p = 1.0
+    config.actor_rollout_ref.rollout.top_k = -1
     config.actor_rollout_ref.rollout.seed = 0
     config.actor_rollout_ref.rollout.agent.num_workers = 2
     config.actor_rollout_ref.rollout.skip_tokenizer_init = True
 
     if rollout_config := os.getenv("AGENT_LOOP_TOOL_AGENT_ROLLOUT_CONFIG"):
-        config.actor_rollout_ref.rollout.merge_with(OmegaConf.create(rollout_config))
+        with open_dict(config.actor_rollout_ref.rollout):
+            config.actor_rollout_ref.rollout.merge_with(OmegaConf.create(rollout_config))
 
     return config
 
@@ -173,13 +177,6 @@ def test_multimodal_tool_agent(init_config, video_content):
         ignore_reinit_error=True,
     )
 
-    # Add custom chat template to enable tool calling support (same as recipe/deepeyes)
-    template_path = os.path.join(os.path.dirname(__file__), "qwen_vl_tool_chat_template.jinja2")
-    with open(template_path, encoding="utf-8") as f:
-        custom_chat_template = f.read()
-
-    init_config.actor_rollout_ref.model.custom_chat_template = custom_chat_template
-
     # =========================== 1. Init rollout manager with image tool ===========================
     tool_config = {
         "tools": [
@@ -195,6 +192,7 @@ def test_multimodal_tool_agent(init_config, video_content):
 
     n = int(os.getenv("VERL_TEST_ROLLOUT_N", "2"))
     init_config.actor_rollout_ref.rollout.n = n
+    init_config.actor_rollout_ref.rollout.multi_turn.format = "qwen3_coder"
     init_config.actor_rollout_ref.rollout.multi_turn.tool_config_path = tool_config_path
     init_config.actor_rollout_ref.rollout.multi_turn.max_parallel_calls = 1
     init_config.actor_rollout_ref.rollout.multi_turn.max_user_turns = 1

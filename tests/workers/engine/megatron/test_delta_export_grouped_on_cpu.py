@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.checkpoint_engine.sharded_nixl_layout import expand_fused_moe_entry
+from verl.checkpoint_engine.sharded_p2p_layout import expand_fused_moe_entry
 from verl.workers.engine.megatron.utils import delta_export as de
 from verl.workers.engine.spec import ShardSpec
 

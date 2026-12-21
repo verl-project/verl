@@ -828,8 +828,20 @@ def test_linear_cross_entropy_strongly_negative_logits_no_nan(impl_backend: str)
     torch.testing.assert_close(gb_a, gb_r, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.parametrize("backward_mode", ["split_n", "separate", "fuse_mn"])
-def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str):
+@pytest.mark.parametrize(
+    "backward_mode, vocab_size",
+    [
+        ("split_n", 2048),
+        pytest.param(
+            "split_n",
+            2 * 9504 + 7,
+            marks=pytest.mark.skipif(DEVICE_NAME != "cuda", reason="CUDA split-N workspace"),
+        ),
+        ("separate", 2048),
+        ("fuse_mn", 2048),
+    ],
+)
+def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str, vocab_size: int):
     _require_backend("triton")
 
     from verl.workers.kernel.linear_cross_entropy.triton import _get_backend_kernels
@@ -845,12 +857,15 @@ def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str):
     lce_backend.set_backward_method(mode_map[backward_mode])
     try:
         torch.manual_seed(17)
-        num_tokens, vocab_size, hidden_size, topk = 67, 2048, 256, 3
+        num_tokens, hidden_size, topk = 67, 256, 3
         temperature, softcap = 0.8, 25.0
         hidden_base = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.7
         weight_base = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.7
         bias_base = torch.randn(vocab_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 1.2
         labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+        if vocab_size > 2 * 9504:
+            # Exercise both sides of the final split boundary and the last column.
+            labels[0] = torch.tensor([2 * 9504 - 1, 2 * 9504, vocab_size - 1], device=DEVICE_NAME)
         g_lp = torch.randn(num_tokens, topk, device=DEVICE_NAME)
         g_ent = torch.randn(num_tokens, device=DEVICE_NAME)
 
@@ -1073,6 +1088,34 @@ def test_linear_cross_entropy_tp_bias_and_softcap(impl_backend: str):
         )
 
 
+@pytest.mark.parametrize("topk", [33, 34, 129])
+def test_triton_wide_query_gradients(ieee_matmul, topk):
+    """Check repeated actions, incomplete query groups and the last token/vocab tiles."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton multi-label backward test")
+
+    torch.manual_seed(42)
+    num_tokens, hidden_size, vocab_size = 129, 256, 9505
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) / math.sqrt(hidden_size)
+    bias = torch.randn(vocab_size, device=DEVICE_NAME)
+    labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+    labels[0] = vocab_size - 1
+    labels[1, :4] = torch.tensor([0, 255, 256, 0], device=DEVICE_NAME)
+    labels[1, -2:] = 0
+    labels[-1, -1] = vocab_size - 1
+
+    inputs = tuple(t.requires_grad_() for t in (hidden, weight, bias))
+    actual = linear_cross_entropy(hidden, weight, labels, 1.3, bias=bias, softcap=30.0, impl_backend="triton")
+    expected = _reference_linear_cross_entropy(hidden, weight, labels, 1.3, bias=bias, softcap=30.0)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    grads = tuple(torch.randn_like(t) / math.sqrt(num_tokens) for t in expected)
+    actual_grads = torch.autograd.grad(actual, inputs, grads)
+    expected_grads = torch.autograd.grad(expected, inputs, grads)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=1e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("bias_shift", [-120.0, 120.0])
 @pytest.mark.parametrize("backward_mode", ["fuse_mn", "separate", "split_n"])
 def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: float, backward_mode: str):
@@ -1122,6 +1165,105 @@ def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: flo
         torch.testing.assert_close(gb.float(), gb_ref.float(), atol=2e-2, rtol=3e-2)
     finally:
         lce_cuda.set_backward_method(prev_mode)
+
+
+@pytest.mark.parametrize(
+    ("topk", "dtype", "softcap", "entropy_only"),
+    [(9, torch.float16, None, False), (33, torch.bfloat16, 10.0, True), (129, torch.bfloat16, 10.0, False)],
+)
+def test_tilelang_generic_multilabel_tiles(topk, dtype, softcap, entropy_only, ieee_matmul):
+    """Queries may repeat, cross vocabulary chunks and leave a partial last row block."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("Requires the generic CUDA kernel")
+    import verl.workers.kernel.linear_cross_entropy.tilelang.lce_kernel as lce_kernel
+
+    torch.manual_seed(57)
+    rows, vocab, width = 67, 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 127
+    ids[-1, :6] = ids.new_tensor([0, 127, 128, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+    with patch.object(lce_kernel, "_cuda_arch_tier", return_value="generic"):
+        actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+        expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+        outputs = slice(1, None) if entropy_only else slice(None)
+        upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+        actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+        expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+        torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("rows", "topk", "dtype", "softcap", "entropy_only"),
+    [
+        (67, 9, torch.float16, None, False),
+        (129, 33, torch.bfloat16, 10.0, True),
+        (257, 129, torch.bfloat16, 10.0, False),
+    ],
+)
+def test_tilelang_sm100_multilabel_tiles(rows, topk, dtype, softcap, entropy_only, ieee_matmul):
+    """SM100 2-CTA fwd/bwd handle odd row blocks, repeated queries, and partial tail chunks."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda" or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100 tcgen05 kernel requires compute capability 10.x")
+
+    torch.manual_seed(73)
+    vocab, width = 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 255
+    ids[-1, :6] = ids.new_tensor([0, 255, 256, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+
+    actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+    expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    outputs = slice(1, None) if entropy_only else slice(None)
+    upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+    actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+    expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("rows", "topk", "dtype", "softcap", "entropy_only"),
+    [
+        (67, 9, torch.float16, None, False),
+        (129, 33, torch.bfloat16, 10.0, True),
+        (257, 129, torch.bfloat16, 10.0, False),
+    ],
+)
+def test_tilelang_sm90_multilabel_tiles(rows, topk, dtype, softcap, entropy_only, ieee_matmul):
+    """SM90 3-WG ping-pong fwd/bwd handle odd row blocks, repeated queries, and partial tail chunks."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda" or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("SM90 WGMMA kernel requires compute capability 9.x")
+
+    torch.manual_seed(79)
+    vocab, width = 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 511
+    ids[-1, :6] = ids.new_tensor([0, 127, 128, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+
+    actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+    expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    outputs = slice(1, None) if entropy_only else slice(None)
+    upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+    actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+    expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize("arch_tier", ["sm100", "sm90", "generic"])
