@@ -846,7 +846,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False))
             if is_colocated:
                 set_expandable_segments(False)
-                get_torch_device().empty_cache()
+                aggressive_empty_cache(force_sync=True)
             try:
                 if getattr(self.checkpoint_engine, "requires_engine", False) or getattr(
                     self.checkpoint_engine, "send_weights_takes_engine", False
@@ -859,8 +859,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 if self.actor.engine.is_param_offload_enabled:
                     self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
                 if is_colocated:
-                    get_torch_device().synchronize()
-                    get_torch_device().empty_cache()
+                    aggressive_empty_cache(force_sync=True)
                     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
                         await asyncio.to_thread(torch.distributed.barrier)
             finally:
@@ -869,8 +868,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             return metrics or {}
 
         set_expandable_segments(False)
-        get_torch_device().empty_cache()
-        log_gpu_memory_usage("Before resume weights", logger=logger)
+        aggressive_empty_cache(force_sync=True)
+        log_gpu_memory_usage("Before resume weights", logger=logger, level=logging.INFO)
 
         # 1. resume rollout memory (weights were released during sleep)
         # sleep_level=1 (adapter mode) in SGLang never released weights, so do not resume them.
@@ -883,7 +882,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             resume_weights = self.config.rollout.free_cache_engine
         if resume_weights:
             await self.rollout.resume(tags=["weights"])
-        log_gpu_memory_usage("After resume weights", logger=logger)
+        log_gpu_memory_usage("After resume weights", logger=logger, level=logging.INFO)
 
         # 2. determine if we need a base weight sync (adapter path only)
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
@@ -908,14 +907,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
         )
 
-        log_gpu_memory_usage("After update_weights", logger=logger)
+        log_gpu_memory_usage("After update_weights", logger=logger, level=logging.INFO)
 
         # 3. offload model to cpu
         if self.actor.engine.is_param_offload_enabled:
             self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
-        get_torch_device().synchronize()
-        get_torch_device().empty_cache()
-        log_gpu_memory_usage("After offload model to cpu", logger=logger)
+        aggressive_empty_cache(force_sync=True)
+        log_gpu_memory_usage("After offload model to cpu", logger=logger, level=logging.INFO)
 
         # 4. resume kv_cache
         if self.config.rollout.free_cache_engine:
@@ -924,7 +922,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             # workers; local device synchronization alone cannot prevent OOM on peers.
             await asyncio.to_thread(torch.distributed.barrier)
             await self.rollout.resume(tags=["kv_cache"])
-        log_gpu_memory_usage("After resume kv_cache", logger=logger)
+        log_gpu_memory_usage("After resume kv_cache", logger=logger, level=logging.INFO)
 
         self.base_sync_done = True
         set_expandable_segments(True)

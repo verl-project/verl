@@ -75,6 +75,7 @@ from verl.utils.megatron_utils import (
     unwrap_model,
 )
 from verl.utils.model import extract_multi_modal_inputs, load_mcore_dist_weights
+from verl.utils.npu_memory_snapshot import maybe_npu_memory_snapshot
 from verl.utils.seqlen_balancing import restore_dynamic_batch
 from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
 
@@ -475,6 +476,16 @@ class MegatronEngine(BaseEngine):
             peft_config=self.model_config.get("lora", None),
         )
         self.tf_config = updated_tf_config
+        # Megatron-Bridge providers may auto-enable calculate_per_token_loss at
+        # CP>1, but verl's static BSHD path cannot compose the per-token MoE aux/z
+        # loss (no router padding mask), which postprocess rejects. Keep it off on
+        # the non-remove-padding, non-DCP path so BSHD configs run unchanged.
+        if (
+            self.tf_config is not None
+            and not self.engine_config.use_remove_padding
+            and not self.engine_config.dynamic_context_parallel
+        ):
+            self.tf_config.calculate_per_token_loss = False
         print(f"module: {len(module)}")
 
         if self.engine_config.use_dist_checkpointing:
@@ -976,15 +987,16 @@ class MegatronEngine(BaseEngine):
 
         # TODO: we may use the new schedule instead
         # for flash-attn: (seq_len, batch_size, hidden_size) = (mbs*seq_len, 1, hidden_size)
-        losses_reduced = forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=batch_generator,
-            model=self.module,
-            num_microbatches=n_micro_batch,
-            seq_length=1,  # the communication shape is obtained via p2p comm
-            micro_batch_size=1,  # the communication shape is obtained via p2p comm
-            forward_only=forward_only,
-        )
+        with maybe_npu_memory_snapshot("megatron_train", enabled=not forward_only):
+            losses_reduced = forward_backward_func(
+                forward_step_func=forward_step,
+                data_iterator=batch_generator,
+                model=self.module,
+                num_microbatches=n_micro_batch,
+                seq_length=1,  # the communication shape is obtained via p2p comm
+                micro_batch_size=1,  # the communication shape is obtained via p2p comm
+                forward_only=forward_only,
+            )
 
         if self.model_config.mtp.enable and mpu.is_pipeline_last_stage(ignore_virtual=True):
             # All CP ranks must participate in the all_reduce inside get_megatron_mtp_loss,
