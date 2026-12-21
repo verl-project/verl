@@ -49,6 +49,7 @@ import os
 import struct
 import time
 from collections import defaultdict, deque
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Callable, Optional
 from unittest.mock import patch
@@ -415,6 +416,32 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             bucket_size=self.bucket_size,
             num_buffers=self.num_buffers,
         )
+
+    @contextmanager
+    def _sync_scope(self):
+        """Release the caller registered by the sender or receiver, even on early generator close."""
+        task = asyncio.current_task()
+        try:
+            yield
+        finally:
+            if self._sync_task is task:
+                self._sync_task = None
+
+    def _drop_stale_traffic(self) -> None:
+        """Quiesce leftover transfers and drop stale messages/notifications from a failed sync.
+
+        The manager returns as soon as one side fails, so the other side may still be running;
+        ``finalize`` waits for every outstanding P2P WRITE to stop touching staging memory (or fails
+        ``prepare`` if one is still running at the deadline) before the staging buffers are reused,
+        and each retry advances ``_attempt`` so delayed notifications or ZMQ messages cannot match
+        the new sync.
+        """
+        # prepare runs on the actor's event loop, so the old task cannot poll again before it unwinds
+        if self._sync_task is not None and not self._sync_task.done():
+            self._sync_task.cancel()
+        self.finalize()
+        if self.channel is not None:
+            self.channel.drop_all()
 
     def _is_host_only_p2p(self) -> bool:
         """True when the active P2P engine only supports host memory (e.g. Ascend 950 Host RoCE)."""
@@ -938,6 +965,22 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
     @torch.no_grad()
     async def send_weights(self, engine, global_steps: int | None = None) -> dict[str, float] | None:
         """Send this rank's shards; metrics are returned on rank 0 only."""
+        with self._sync_scope():
+            attempt = self._attempt
+            try:
+                return await self._send_weights(engine, global_steps)
+            except BaseException:
+                if self._attempt == attempt:
+                    # Other buckets may still have active WRITEs when one bucket or the exporter fails.
+                    tasks = [task for bucket in self._inflight.values() for task in bucket]
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                # finalize() still fences transport-level DMA before any buffer can be reused.
+                raise
+
+    async def _send_weights(self, engine, global_steps: int | None) -> dict[str, float] | None:
         assert self.role == "trainer", f"send_weights called on role={self.role}"
         assert self.p2p is not None and self.channel is not None
         t_start = time.time()
@@ -1233,8 +1276,13 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
     # ------------------------------------------------------------------ generator side
     @torch.no_grad()
     async def receive_weights(self, global_steps: int | None = None) -> AsyncGenerator[tuple[str, torch.Tensor], None]:
-        async for name, weight in merge_weight_chunks(self._receive_chunks(global_steps), self.bucket_size):
-            yield name, weight
+        with self._sync_scope():
+            async with (
+                aclosing(self._receive_chunks(global_steps)) as chunks,
+                aclosing(merge_weight_chunks(chunks, self.bucket_size)) as weights,
+            ):
+                async for name, weight in weights:
+                    yield name, weight
 
     async def _receive_chunks(self, global_steps: int | None) -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
         assert self.role == "rollout", f"receive_weights called on role={self.role}"
