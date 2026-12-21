@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -23,6 +23,7 @@ from transfer_queue import KVBatchMeta
 from verl.trainer.ppo.padding_utils import construct_minimal_padding_template
 from verl.trainer.ppo.utils import validate_minibatching_config
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
 from verl.utils.tensor.batch_plan import DISPATCH_PLAN_KEY, BatchPlanSpec
 from verl.utils.tensor.seqlen_balancing import build_mini_batch_windows, get_window_balanced_partitions
 from verl.utils.tensor.tensordict_utils import PADDING_MASK_KEY
@@ -162,6 +163,39 @@ def _plan(trainer, batch, mesh="actor", *, update=True):
         logging_prefix=mesh,
         extra_info={},
     )
+
+
+@pytest.mark.parametrize("mesh", ["actor", "ref", "train"])
+@pytest.mark.parametrize("update", [False, True])
+def test_driver_uses_the_executing_role_model_for_every_kk_stage(mesh, update, monkeypatch):
+    trainer = _trainer(_minibatching_config(mode="fixed_trajectory"))
+    actor = SimpleNamespace(model_type="actor_workload")
+    critic = SimpleNamespace(model_type="critic_workload")
+    trainer._batch_plan_hf_configs = {"actor": actor, "ref": actor, "train": critic}
+    estimator = MagicMock(side_effect=lambda config, tokens, lengths, time: float(tokens + tokens**2))
+    monkeypatch.setitem(ESTIMATE_FUNC, "actor_workload", estimator)
+    monkeypatch.setitem(ESTIMATE_FUNC, "critic_workload", estimator)
+    for group in (trainer.actor_rollout_wg, trainer.ref_policy_wg, trainer.critic_wg):
+        for name, infos in group._dispatch_info.items():
+            group._dispatch_info[name] = _dispatch_infos(len(infos), BatchPlanSpec(max_token_len=1024))
+    with _plan(trainer, _batch([f"p{i}_0_0" for i in range(8)]), mesh, update=update) as view:
+        assert DISPATCH_PLAN_KEY in view.extra_info
+        assert "hf_config" not in view.extra_info
+    expected = critic if mesh == "train" else actor
+    assert estimator.call_count > 0
+    assert all(call.args[0] is expected for call in estimator.call_args_list)
+
+
+def test_tokenizer_initialization_caches_actor_model_without_replacing_critic():
+    trainer = _trainer(_minibatching_config())
+    trainer.config.actor_rollout_ref.model = {}
+    actor = SimpleNamespace(model_type="actor")
+    critic = SimpleNamespace(model_type="critic")
+    trainer._batch_plan_hf_configs = {"train": critic}
+    model_config = SimpleNamespace(hf_config=actor, tokenizer=trainer.tokenizer, processor=None)
+    with patch("verl.trainer.ppo.v1.trainer_base.omega_conf_to_dataclass", return_value=model_config):
+        trainer._init_tokenizer()
+    assert trainer._batch_plan_hf_configs == {"actor": actor, "ref": actor, "train": critic}
 
 
 @pytest.mark.parametrize(("mesh", "expected"), [("actor", 6), ("ref", 16), ("train", 12)])

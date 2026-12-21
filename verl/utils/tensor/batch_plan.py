@@ -38,7 +38,9 @@ class BatchPlanSpec:
     force_group_size: int = 1
 
 
-def plan_micro_batches(lengths_by_rank: list[list[int]], spec: BatchPlanSpec) -> list[list[list[int]]]:
+def plan_micro_batches(
+    lengths_by_rank: list[list[int]], spec: BatchPlanSpec, *, hf_config=None
+) -> list[list[list[int]]]:
     """Apply local KK with a common micro count and the legacy hard token limit."""
     # Lazy import avoids the protocol -> batch_plan -> seqlen_balancing -> protocol cycle.
     from verl.utils.tensor.seqlen_balancing import (
@@ -75,7 +77,7 @@ def plan_micro_batches(lengths_by_rank: list[list[int]], spec: BatchPlanSpec) ->
             raise ValueError("Sequence lengths cannot be negative")
         aligned = roundup_divisible(torch.tensor(lengths, dtype=torch.int64), spec.sequence_length_alignment)
         token_lengths.append(aligned.view(-1, group_size).sum(1).tolist())
-        workloads.append(calculate_workload(aligned).view(-1, group_size).sum(1).tolist())
+        workloads.append(calculate_workload(aligned, hf_config=hf_config).view(-1, group_size).sum(1).tolist())
     if any(max(lengths) > capacity for lengths in token_lengths):
         raise ValueError("A forced group exceeds max_token_len and cannot be split")
     count = max(min(len(lengths), ceildiv(sum(lengths), capacity)) for lengths in token_lengths)
@@ -116,6 +118,8 @@ def build_batch_plan(
     seed: int = 42,
     dataloader_kwargs: dict | None = None,
     padding_mask: list[bool] | None = None,
+    *,
+    hf_config=None,
 ) -> list[dict]:
     """Balance each legacy global optimizer mini-batch, then plan all local micros.
 
@@ -156,7 +160,7 @@ def build_batch_plan(
     ]
     plans = [{"sample_indices": [], "mini_batches": []} for _ in range(dp_size)]
     local_indices = [{} for _ in range(dp_size)]
-    all_costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64)).tolist()
+    all_costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config).tolist()
     for _ in range(epochs):
         for rank_minis in zip(*loaders, strict=True):
             global_indices = [rank * local_batch + int(i) for rank, mini in enumerate(rank_minis) for i in mini]
@@ -164,7 +168,9 @@ def build_batch_plan(
             costs = [sum(all_costs[i] for i in group) for group in groups]
             dp_partitions = get_seqlen_balanced_partitions(costs, dp_size, equal_size=True)
             rank_samples = [list(chain.from_iterable(groups[i] for i in part)) for part in dp_partitions]
-            micros = plan_micro_batches([[lengths[i] for i in samples] for samples in rank_samples], spec)
+            micros = plan_micro_batches(
+                [[lengths[i] for i in samples] for samples in rank_samples], spec, hf_config=hf_config
+            )
             for rank, (samples, micro_indices) in enumerate(zip(rank_samples, micros, strict=True)):
                 indices = local_indices[rank]
                 for sample in samples:
@@ -191,6 +197,8 @@ def build_window_batch_plan(
     spec: BatchPlanSpec,
     epochs: int = 1,
     real_size: int | None = None,
+    *,
+    hf_config=None,
 ) -> list[dict]:
     """Keep explicit optimizer membership, including variable fixed-sample windows."""
     from verl.utils.tensor.seqlen_balancing import calculate_workload, get_window_balanced_partitions
@@ -198,12 +206,14 @@ def build_window_batch_plan(
     if dp_size <= 0 or epochs <= 0 or not windows:
         raise ValueError("DP size, epochs and optimizer windows must be positive")
     real_size = len(lengths) if real_size is None else real_size
-    costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64))
+    costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
     plans = [{"sample_indices": [], "mini_batches": []} for _ in range(dp_size)]
     local_indices = [{} for _ in range(dp_size)]
     for window in windows:
         samples_by_rank = get_window_balanced_partitions(costs, [window], dp_size, spec.force_group_size)
-        micros = plan_micro_batches([[lengths[i] for i in samples] for samples in samples_by_rank], spec)
+        micros = plan_micro_batches(
+            [[lengths[i] for i in samples] for samples in samples_by_rank], spec, hf_config=hf_config
+        )
         tokens = [lengths[i] for samples in samples_by_rank for i in samples]
         for rank, (samples, micro_indices) in enumerate(zip(samples_by_rank, micros, strict=True)):
             indices = local_indices[rank]

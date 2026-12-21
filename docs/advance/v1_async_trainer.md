@@ -53,6 +53,15 @@ is rejected. For multiple shuffled `fixed_trajectory` epochs, the driver reprodu
 the original rank-seeded DataLoader order and balances each resulting global
 optimizer mini-batch. Its sample membership and optimizer update count are preserved.
 
+The driver uses the executing model's FLOPs estimator from the `FlopsCounter`
+registry for both per-window DP balancing and dynamic micro-batch KK. Actor and
+reference share the actor model configuration; critic uses its own configuration.
+Costs are analytical per-sequence FLOPs, evaluated once per distinct length,
+without accelerator throughput queries. Sequence alignment is applied before
+estimating micro-batch costs, while token limits remain token-based. Unregistered
+or incomplete models use the experimental hidden-size/full-attention-ratio
+fallback; calls without a model configuration retain the legacy workload formula.
+
 The driver plans mini-batches and micro-batches for inference and update calls
 (`old_log_prob`, `ref_log_prob`, `values`, `update_critic`, and `update_actor`).
 Workers publish their existing batching constraints through a worker adapter.

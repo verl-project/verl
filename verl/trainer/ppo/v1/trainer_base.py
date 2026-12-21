@@ -277,6 +277,7 @@ class PPOTrainer(ABC):
         # 2. define critic class
         if self.use_critic:
             critic_cfg: CriticConfig = omega_conf_to_dataclass(self.config.critic)
+            self.__dict__.setdefault("_batch_plan_hf_configs", {})["train"] = critic_cfg.model.hf_config
             critic_cfg.engine.use_dynamic_bsz = critic_cfg.use_dynamic_bsz
             critic_cfg.engine.micro_batch_size_per_gpu = critic_cfg.ppo_micro_batch_size_per_gpu
             critic_cfg.engine.infer_micro_batch_size_per_gpu = _critic_infer_micro_batch_size(critic_cfg)
@@ -828,6 +829,9 @@ class PPOTrainer(ABC):
     def _init_tokenizer(self):
         """Initialize tokenizer and processor from the model config."""
         model_config: HFModelConfig = omega_conf_to_dataclass(self.config.actor_rollout_ref.model)
+        self.__dict__.setdefault("_batch_plan_hf_configs", {}).update(
+            actor=model_config.hf_config, ref=model_config.hf_config
+        )
         self.tokenizer = model_config.tokenizer
         # Used for multimodal LLM, could be None
         self.processor = model_config.processor
@@ -1755,6 +1759,7 @@ class PPOTrainer(ABC):
             raise ValueError("Dispatch requires a non-empty batch of real trajectories")
         is_update = model_config is not None
         dp_size = self._get_worker_data_parallel_size(worker_group, mesh_name)
+        hf_config = self.__dict__.get("_batch_plan_hf_configs", {}).get(mesh_name)
         metadata = {**(batch.extra_info or {}), **extra_info}
         group_size = metadata.get("force_group_size", 1)
         if type(group_size) is not int or group_size < 1:
@@ -1801,7 +1806,7 @@ class PPOTrainer(ABC):
         if fixed_size is None:
             minimum = dp_size * group_size * ((spec.num_batches_divided_by or 1) if spec else 1)
             pad_windows(multiple, minimum=minimum)
-        workloads = calculate_workload(torch.tensor(lengths, dtype=torch.int64))
+        workloads = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
         partitions = get_window_balanced_partitions(workloads, windows, dp_size, group_size)
 
         plans = None
@@ -1818,13 +1823,22 @@ class PPOTrainer(ABC):
                         seed=model_config.data_loader_seed,
                         dataloader_kwargs={"shuffle": True},
                         padding_mask=[i >= len(batch) for i in dp_order],
+                        hf_config=hf_config,
                     )
                 elif is_update:
                     plans = build_window_batch_plan(
-                        lengths, windows, dp_size, spec, epochs=model_config.ppo_epochs, real_size=len(batch)
+                        lengths,
+                        windows,
+                        dp_size,
+                        spec,
+                        epochs=model_config.ppo_epochs,
+                        real_size=len(batch),
+                        hf_config=hf_config,
                     )
                 else:
-                    micros = plan_micro_batches([[lengths[i] for i in part] for part in partitions], spec)
+                    micros = plan_micro_batches(
+                        [[lengths[i] for i in part] for part in partitions], spec, hf_config=hf_config
+                    )
                     plans = [
                         {"sample_indices": part, "micro_plan": {"spec": asdict(spec), "indices": micro}}
                         for part, micro in zip(partitions, micros, strict=True)
