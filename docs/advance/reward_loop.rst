@@ -156,7 +156,14 @@ an outage. Monitor ``training/reward_failure/evicted_samples`` for the number of
 groups. The default limit of zero disables this policy. Only sync mode requires
 ``sync_refill_failed_groups=True`` (which also replaces empty rollout failures).
 
-This policy requires scoring during rollout, with ``reward.reward_model.enable=False``.
+Async checkpoints preserve the number of groups already discarded. Only materializing a
+training batch resets the count. Older checkpoints without this field start at zero.
+If a restored queue still exceeds the limit, check the scorer and raise the limit to allow
+more replacements; restarting with the same limit does not grant a fresh budget.
+
+This policy requires the registered ``rate_limited`` manager and scoring during rollout,
+with ``reward.reward_model.enable=False``. Disable ``skip.rollout_tq`` when using this policy:
+cached samples bypass live filtering and may lack failure markers.
 Validation and successful scores of zero are unchanged. Let the scorer raise on service
 failure: if it catches the exception and returns zero itself, the score is considered valid.
 

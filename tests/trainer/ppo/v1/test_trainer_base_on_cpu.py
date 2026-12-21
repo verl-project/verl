@@ -102,14 +102,16 @@ def test_trainer_rejects_invalid_poll_interval(poll_interval):
 
 
 @pytest.mark.parametrize(
-    "manager,refill,enable_rm,expected",
+    "manager,source,refill,enable_rm,replay,expected",
     [
-        ("naive", True, False, "rate_limited"),
-        ("rate_limited", False, False, "sync_refill_failed_groups"),
-        ("rate_limited", True, True, "reward_model.enable=False"),
+        ("naive", "register", True, False, False, "rate_limited"),
+        ("rate_limited", "importlib", True, False, False, "rate_limited"),
+        ("rate_limited", "register", True, False, True, "skip.rollout_tq"),
+        ("rate_limited", "register", False, False, False, "sync_refill_failed_groups"),
+        ("rate_limited", "register", True, True, False, "reward_model.enable=False"),
     ],
 )
-def test_trainer_rejects_unsupported_reward_failure_policy(manager, refill, enable_rm, expected):
+def test_trainer_rejects_unsupported_reward_failure_policy(manager, source, refill, enable_rm, replay, expected):
     config = _trainer_with_filter_groups({"enable": False}).config
     config.trainer.v1.sampler.max_reward_failure_groups = 4
     config.trainer.v1.sampler.sync_refill_failed_groups = refill
@@ -117,7 +119,8 @@ def test_trainer_rejects_unsupported_reward_failure_policy(manager, refill, enab
     config.algorithm.use_kl_in_reward = False
     config.critic = {"enable": False}
     config.reward.reward_model.enable = enable_rm
-    config.reward.reward_manager = {"name": manager}
+    config.reward.reward_manager = {"name": manager, "source": source}
+    config.skip = {"rollout_tq": {"enable": replay, "steps": [1]}}
     config.distillation = {"enabled": False}
     with pytest.raises(ValueError, match=expected):
         _StubTrainer(config)

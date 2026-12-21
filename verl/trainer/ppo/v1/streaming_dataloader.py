@@ -27,6 +27,7 @@ Modes:
 """
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -724,13 +725,14 @@ class StreamingDataloader:
                 tq_schema.uid_of(key) for key, tag in self.partitions[partition_id].items() if tag.get("reward_failed")
             )
             if reward_failures:
-                self._reward_failures_since_batch += len(reward_failures)
-                if self._reward_failures_since_batch > self.max_reward_failure_groups:
+                used = self._reward_failures_since_batch + len(reward_failures)
+                if used > self.max_reward_failure_groups:
                     raise RuntimeError(
                         f"Exceeded max_reward_failure_groups={self.max_reward_failure_groups} before the next "
                         "training batch. Check the external reward service and its timeout."
                     )
                 self._clear_groups(partition_id, reward_failures)
+                self._reward_failures_since_batch = used
         reasons = self._terminal_eviction_reasons(global_steps, partition_id)
         stale_uids, dapo_uids, failed_uids, _ = reasons
         sampleable_keys = (self.finished_keys[partition_id] | self.failure_keys[partition_id]) - (
@@ -909,13 +911,14 @@ class StreamingDataloaderAsync(StreamingDataloader):
     def save_checkpoint(self, local_global_step_folder: str, global_steps: int) -> None:
         if not self._save_dataloader_state(local_global_step_folder):
             return
-        tq.save_checkpoint(
-            os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue"),
-            metadata={"global_steps": global_steps},
-        )
+        metadata = {"global_steps": global_steps}
+        if self._reward_failures_since_batch:
+            metadata["reward_failures_since_batch"] = self._reward_failures_since_batch
+        tq.save_checkpoint(os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue"), metadata=metadata)
 
     def load_checkpoint(self, local_global_step_folder: str | None, global_steps: int) -> dict:
         self._train_state_ready = False
+        self._reward_failures_since_batch = 0
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
         if local_global_step_folder is not None:
@@ -923,6 +926,14 @@ class StreamingDataloaderAsync(StreamingDataloader):
             tq_path = os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue")
             if os.path.exists(tq_path):
                 tq.load_checkpoint(tq_path)
+                if self.max_reward_failure_groups:
+                    # TransferQueue 0.1.12 saves user metadata with the queue but returns None on load.
+                    with open(os.path.join(tq_path, "metadata.json")) as f:
+                        metadata = json.load(f).get("user_metadata", {})
+                    used = metadata.get("reward_failures_since_batch", 0)
+                    if type(used) is not int or used < 0:
+                        raise ValueError("Invalid reward_failures_since_batch in TransferQueue checkpoint")
+                    self._reward_failures_since_batch = used
             else:
                 logger.warning(
                     f"Skipping TransferQueue restore because {tq_path} does not exist; "

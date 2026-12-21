@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 from collections import defaultdict
 from types import SimpleNamespace
 
@@ -35,6 +36,8 @@ def _stub_methods(actor, **methods):
 
 def _async_stub():
     actor = object.__new__(StreamingDataloaderAsync)
+    actor.max_reward_failure_groups = 0
+    actor._reward_failures_since_batch = 0
     actor._validation_active = False
     return actor
 
@@ -764,8 +767,11 @@ def test_async_checkpoint_saves_dataloader_and_transfer_queue(monkeypatch, tmp_p
     assert tq_saves == [(str(tmp_path / "transfer_queue"), {"global_steps": 7})]
 
 
-def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path, legacy):
     actor = _async_stub()
+    actor.max_reward_failure_groups = 2
+    actor._reward_failures_since_batch = 1
     loaded_states = []
     tq_loads = []
     actor.train_dataloader = SimpleNamespace(load_state_dict=loaded_states.append)
@@ -776,8 +782,14 @@ def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path
     actor._wakeup = SimpleNamespace(set=lambda: None)
     torch.save({"cursor": 5}, tmp_path / "data.pt")
     (tmp_path / "transfer_queue").mkdir()
+    metadata = {"global_steps": 4}
+    if not legacy:
+        metadata["reward_failures_since_batch"] = 2
+    (tmp_path / "transfer_queue" / "metadata.json").write_text(json.dumps({"user_metadata": metadata}))
 
     metrics = actor.load_checkpoint(str(tmp_path), global_steps=5)
+
+    assert actor._reward_failures_since_batch == (0 if legacy else 2)
 
     assert loaded_states == [{"cursor": 5}]
     assert tq_loads == [str(tmp_path / "transfer_queue")]
@@ -930,8 +942,10 @@ def test_load_checkpoint_clears_cached_replay_state(monkeypatch):
     actor._ensure_coordinator = lambda: None
     actor._wakeup = SimpleNamespace(set=lambda: None)
 
+    actor._reward_failures_since_batch = 1
     actor.load_checkpoint(None, global_steps=1)
 
+    assert actor._reward_failures_since_batch == 0
     assert actor.input_exhausted is False
     assert actor._dapo_classification_cache == {}
     assert actor._pending_metrics == {}

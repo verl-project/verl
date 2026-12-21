@@ -128,14 +128,17 @@ class PPOTrainer(ABC):
 
         self.trainer_mode = self.config.trainer.v1.trainer_mode
         self.parameter_sync_step = self.config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
-        custom_sampler = self.config.trainer.v1.sampler.get("custom_sampler", None)
+        sampler = self.config.trainer.v1.sampler
+        custom_sampler = sampler.get("custom_sampler", None)
         has_custom_sampler = bool(
             custom_sampler is not None and custom_sampler.get("path") and custom_sampler.get("name")
         )
-        sampler = self.config.trainer.v1.sampler
         if sampler.get("max_reward_failure_groups", 0):
-            if has_custom_sampler or self.config.reward.reward_manager.name != "rate_limited":
+            manager = self.config.reward.reward_manager
+            if has_custom_sampler or manager.source != "register" or manager.name != "rate_limited":
                 raise ValueError("max_reward_failure_groups requires the built-in sampler and rate_limited manager")
+            if OmegaConf.select(config, "skip.rollout_tq.enable") and OmegaConf.select(config, "skip.rollout_tq.steps"):
+                raise ValueError("max_reward_failure_groups requires live sampling; disable skip.rollout_tq")
             if self.trainer_mode == "sync" and not sampler.get("sync_refill_failed_groups"):
                 raise ValueError("max_reward_failure_groups requires sync_refill_failed_groups=True in sync mode")
             if self.config.reward.reward_model.enable:
