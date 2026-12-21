@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 import random
 import re
@@ -196,6 +197,10 @@ class BaseCheckpointManager:
         checkpoints beyond max_ckpt_to_keep.
         """
         self.previous_saved_paths.append(new_path)
+        # A resumed SFT job must also protect each subsequent checkpoint
+        # until the handler publishes its successor, beyond the model save.
+        if max_ckpt_to_keep == 1 and self._loaded_checkpoint_path is not None:
+            return
         if not (max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0):
             return
         if len(self.previous_saved_paths) > max_ckpt_to_keep:
@@ -209,27 +214,43 @@ class BaseCheckpointManager:
             self._loaded_checkpoint_path = os.path.abspath(loaded_path)
 
     def finalize_loaded_checkpoint_retention(self, new_path: str, max_ckpt_to_keep: int):
-        """Delete a loaded SFT checkpoint after its max-one replacement is committed."""
+        """Rotate known SFT checkpoints only after the handler publishes their replacement."""
         loaded_path = self._loaded_checkpoint_path
-        self._loaded_checkpoint_path = None
         new_path = os.path.abspath(new_path)
-        registered_paths = {os.path.abspath(path) for path in self.previous_saved_paths}
         if (
             max_ckpt_to_keep != 1
             or loaded_path is None
-            or new_path not in registered_paths
+            or not self.previous_saved_paths
+            or os.path.abspath(self.previous_saved_paths[-1]) != new_path
             or not os.path.isdir(new_path)
+            or os.path.islink(new_path)
         ):
             return
 
-        loaded_step = self._sft_checkpoint_series_step(loaded_path)
         new_step = self._sft_checkpoint_series_step(new_path)
-        if loaded_step is None or new_step is None:
+        if new_step is None:
             return
-        loaded_series, loaded_step_number = loaded_step
         new_series, new_step_number = new_step
-        if loaded_series == new_series and new_step_number > loaded_step_number:
-            self.remove_previous_save_local_path(loaded_path)
+        pending = []
+        candidates = {loaded_path, *(os.path.abspath(path) for path in self.previous_saved_paths[:-1])}
+        for path in candidates:
+            step = self._sft_checkpoint_series_step(path)
+            if step is None or step[0] != new_series or step[1] >= new_step_number or os.path.islink(path):
+                continue
+            try:
+                if os.path.samefile(path, new_path):
+                    continue
+                self.remove_previous_save_local_path(path)
+                if not os.path.lexists(path):
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            logging.warning("Checkpoint cleanup incomplete for %s; retrying after the next save", path)
+            pending.append(path)
+        self.previous_saved_paths = [*pending, self.previous_saved_paths[-1]]
+        self._loaded_checkpoint_path = new_path
 
     @staticmethod
     def _sft_checkpoint_series_step(path: str):

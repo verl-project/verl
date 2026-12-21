@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import os
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -110,6 +112,71 @@ def test_restart_loaded_checkpoint_is_removed_after_replacement_commits(tmp_path
     assert (tmp_path / "latest_checkpointed_iteration.txt").read_text() == "2"
 
 
+def test_replacement_symlink_does_not_delete_its_target(tmp_path, manager):
+    old_checkpoint = _write_checkpoint(tmp_path, 1)
+    _write_tracker(tmp_path, 1)
+    handler = _handler(tmp_path, manager)
+    assert handler.load_checkpoint() == 1
+    replacement = tmp_path / "global_step_2"
+    replacement.symlink_to(old_checkpoint, target_is_directory=True)
+
+    handler.save_checkpoint(2)
+
+    assert (replacement / "model.pt").is_file()
+    assert (replacement / "data_0.pt").is_file()
+
+
+def test_second_save_after_restart_keeps_last_published_step_on_failure(tmp_path, manager):
+    _write_checkpoint(tmp_path, 1)
+    _write_tracker(tmp_path, 1)
+    loader = _Dataloader()
+    handler = _handler(tmp_path, manager, dataloader=loader)
+    assert handler.load_checkpoint() == 1
+    handler.save_checkpoint(2)
+
+    loader.fail_on_save = True
+    with pytest.raises(RuntimeError, match="dataloader save failed"):
+        handler.save_checkpoint(3)
+    assert (tmp_path / "latest_checkpointed_iteration.txt").read_text() == "2"
+    assert (tmp_path / "global_step_2" / "model.pt").is_file()
+    assert (tmp_path / "global_step_2" / "data_0.pt").is_file()
+
+    loader.fail_on_save = False
+    handler.save_checkpoint(3)
+    assert not (tmp_path / "global_step_2").exists()
+    assert (tmp_path / "global_step_3" / "data_0.pt").is_file()
+
+
+def test_restart_cleanup_retries_failed_removal_on_next_save(tmp_path, manager, monkeypatch):
+    old_checkpoint = _write_checkpoint(tmp_path, 1)
+    _write_tracker(tmp_path, 1)
+    handler = _handler(tmp_path, manager)
+    assert handler.load_checkpoint() == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "remove_previous_save_local_path", lambda path: None)
+        handler.save_checkpoint(2)
+    assert old_checkpoint.is_dir()
+    handler.save_checkpoint(3)
+    assert not old_checkpoint.exists()
+    assert not (tmp_path / "global_step_2").exists()
+    assert (tmp_path / "global_step_3" / "data_0.pt").is_file()
+
+
+@pytest.mark.parametrize("strategy", ["fsdp", "fsdp2", "veomni", "fsdp_turbo"])
+def test_only_fsdp_engines_use_restart_retention(strategy):
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+
+    manager = Mock(rank=0)
+    engine = SimpleNamespace(engine_config=SimpleNamespace(strategy=strategy), checkpoint_manager=manager)
+    FSDPEngine.prepare_checkpoint_retention(engine, "global_step_1")
+    FSDPEngine.finalize_checkpoint_retention(engine, "global_step_2", 1)
+    if strategy in ("fsdp", "fsdp2"):
+        manager.record_loaded_checkpoint.assert_called_once_with("global_step_1")
+        manager.finalize_loaded_checkpoint_retention.assert_called_once_with("global_step_2", 1)
+    else:
+        assert not manager.mock_calls
+
+
 def test_restart_loaded_checkpoint_survives_dataloader_save_failure(tmp_path, manager):
     old_checkpoint = _write_checkpoint(tmp_path, 1)
     _write_tracker(tmp_path, 1)
@@ -191,6 +258,8 @@ def test_spmd_waits_for_dataloader_before_finalizing_retention(tmp_path, manager
     dataloader = _Dataloader(events=events)
     engine = _Engine(manager, events=events)
     monkeypatch.setattr(torch.distributed, "barrier", lambda: events.append("barrier"))
+    monkeypatch.setattr("verl.trainer.utils.checkpoint_handler.hdfs_io.makedirs", lambda *args, **kwargs: None)
+    monkeypatch.setattr("verl.trainer.utils.checkpoint_handler.hdfs_io.copy", lambda **kwargs: events.append("copy"))
     real_rename = os.rename
 
     def record_rename(src, dst):
@@ -202,10 +271,11 @@ def test_spmd_waits_for_dataloader_before_finalizing_retention(tmp_path, manager
         engine=engine,
         train_dataloader=dataloader,
         default_local_dir=str(tmp_path),
+        default_hdfs_dir="hdfs://checkpoints",
         max_ckpt_to_keep=1,
         mode=OrchestrationMode.SPMD,
     )
 
     handler.save_checkpoint(1)
 
-    assert events == ["model", "dataloader", "tracker", "barrier", "finalize"]
+    assert events == ["model", "dataloader", "barrier", "tracker", "copy", "barrier", "finalize"]

@@ -126,6 +126,11 @@ class CheckpointHandler:
             torch.save(dataloader_state_dict, dataloader_local_path)
             print(f"Saved dataloader state to: {dataloader_local_path}")
 
+        # Publish and copy a max-one replacement only after every DP rank
+        # has finished writing its own loader state.
+        if self.mode == OrchestrationMode.SPMD and max_ckpt_to_keep == 1:
+            torch.distributed.barrier()
+
         if self.rank == 0:
             # Update latest checkpoint tracker (atomic write)
             tracker_file = get_checkpoint_tracker_filename(self.default_local_dir)
@@ -148,8 +153,6 @@ class CheckpointHandler:
                     self.default_hdfs_dir,
                 )
 
-        # Reuse the existing save barrier so rank 0 cannot remove the loaded
-        # checkpoint while another rank is still writing dataloader state.
         if self.mode == OrchestrationMode.SPMD:
             torch.distributed.barrier()
 
@@ -182,7 +185,8 @@ class CheckpointHandler:
         self.engine.load_checkpoint(checkpoint_path)
         # Always load dataloader state for StatefulDataLoader
         self._load_dataloader_state(checkpoint_path)
-        self.engine.prepare_checkpoint_retention(checkpoint_path)
+        if self.max_ckpt_to_keep == 1:
+            self.engine.prepare_checkpoint_retention(checkpoint_path)
 
         return resume_step
 

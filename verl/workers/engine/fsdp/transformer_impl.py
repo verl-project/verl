@@ -892,11 +892,11 @@ class FSDPEngine(BaseEngine):
             offload_fsdp_optimizer(self.optimizer)
 
     def prepare_checkpoint_retention(self, loaded_path: str) -> None:
-        if self.checkpoint_manager.rank == 0:
+        if self.engine_config.strategy in ("fsdp", "fsdp2") and self.checkpoint_manager.rank == 0:
             self.checkpoint_manager.record_loaded_checkpoint(loaded_path)
 
     def finalize_checkpoint_retention(self, new_path: str, max_ckpt_to_keep: Optional[int] = None) -> None:
-        if self.checkpoint_manager.rank == 0:
+        if self.engine_config.strategy in ("fsdp", "fsdp2") and self.checkpoint_manager.rank == 0:
             self.checkpoint_manager.finalize_loaded_checkpoint_retention(new_path, max_ckpt_to_keep)
 
     def get_per_tensor_param_shard(self, **kwargs):
