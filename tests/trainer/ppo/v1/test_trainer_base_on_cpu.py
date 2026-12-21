@@ -101,6 +101,28 @@ def test_trainer_rejects_invalid_poll_interval(poll_interval):
         _StubTrainer(config)
 
 
+@pytest.mark.parametrize(
+    "manager,refill,enable_rm,expected",
+    [
+        ("naive", True, False, "rate_limited"),
+        ("rate_limited", False, False, "sync_refill_failed_groups"),
+        ("rate_limited", True, True, "reward_model.enable=False"),
+    ],
+)
+def test_trainer_rejects_unsupported_reward_failure_policy(manager, refill, enable_rm, expected):
+    config = _trainer_with_filter_groups({"enable": False}).config
+    config.trainer.v1.sampler.max_reward_failure_groups = 4
+    config.trainer.v1.sampler.sync_refill_failed_groups = refill
+    config.actor_rollout_ref = {"actor": {"use_kl_loss": False}, "model": {}, "ref": {}}
+    config.algorithm.use_kl_in_reward = False
+    config.critic = {"enable": False}
+    config.reward.reward_model.enable = enable_rm
+    config.reward.reward_manager = {"name": manager}
+    config.distillation = {"enabled": False}
+    with pytest.raises(ValueError, match=expected):
+        _StubTrainer(config)
+
+
 def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured():
     trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_num_gen_batches": 10})
 

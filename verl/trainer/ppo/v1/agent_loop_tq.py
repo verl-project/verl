@@ -213,7 +213,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             logger.warning(f"Empty output for prompt {uid}_{session_id}")
             return
 
-        await self._compute_score(outputs, kwargs=kwargs)
+        reward_failed = await self._compute_score(outputs, kwargs=kwargs)
 
         final_output = outputs[-1]
         # TODO: Support output:list[AgentLoopOutput]
@@ -270,6 +270,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                     "max_global_steps": field["extra_fields"].get("max_global_steps"),
                 }
             )
+            if reward_failed and not validate:
+                tags[-1]["reward_failed"] = True
 
         await tq.async_kv_batch_put(
             keys=keys,

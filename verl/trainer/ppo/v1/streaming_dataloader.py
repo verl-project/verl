@@ -151,6 +151,7 @@ class StreamingDataloader:
             sampler_kwargs=sampler_cfg.sampler_kwargs,
             filter_groups_metric=filter_groups_metric,
             poll_interval=sampler_cfg.poll_interval,
+            max_reward_failure_groups=sampler_cfg.get("max_reward_failure_groups", 0),
         )
         self._init_refill_policy()
 
@@ -208,7 +209,12 @@ class StreamingDataloader:
         sampler_kwargs,
         poll_interval: float,
         filter_groups_metric: str | None = None,
+        max_reward_failure_groups: int = 0,
     ) -> None:
+        if type(max_reward_failure_groups) is not int or max_reward_failure_groups < 0:
+            raise ValueError("trainer.v1.sampler.max_reward_failure_groups must be a non-negative integer")
+        self.max_reward_failure_groups = max_reward_failure_groups
+        self._reward_failures_since_batch = 0
         self.max_off_policy_threshold = max_off_policy_threshold
         self.max_off_policy_strategy = max_off_policy_strategy
         self.sampler_kwargs = sampler_kwargs
@@ -709,13 +715,31 @@ class StreamingDataloader:
     def _poll_and_evict(self, global_steps: int, partition_id: str) -> tuple[set[str], dict, int, int]:
         """Refresh TQ metadata, evict terminal groups, and return ``(sampleable, metrics, dapo_cnt, failed_cnt)``."""
         self._sync_metadata_from_transfer_queue()
+        # Only clear terminal prompts: a running sibling may still publish trajectories.
+        # Do this before DAPO so a fallback never counts as a real metric or earns double refill credit.
+        reward_failures = set()
+        if self.max_reward_failure_groups and partition_id != "val":
+            terminal = self.finished_keys[partition_id] | self.failure_keys[partition_id]
+            reward_failures = terminal.intersection(
+                tq_schema.uid_of(key) for key, tag in self.partitions[partition_id].items() if tag.get("reward_failed")
+            )
+            if reward_failures:
+                self._reward_failures_since_batch += len(reward_failures)
+                if self._reward_failures_since_batch > self.max_reward_failure_groups:
+                    raise RuntimeError(
+                        f"Exceeded max_reward_failure_groups={self.max_reward_failure_groups} before the next "
+                        "training batch. Check the external reward service and its timeout."
+                    )
+                self._clear_groups(partition_id, reward_failures)
         reasons = self._terminal_eviction_reasons(global_steps, partition_id)
         stale_uids, dapo_uids, failed_uids, _ = reasons
         sampleable_keys = (self.finished_keys[partition_id] | self.failure_keys[partition_id]) - (
             stale_uids | dapo_uids | failed_uids
         )
         _, _, dapo_count, metrics = self._evict_terminal_groups(global_steps, partition_id, reasons)
-        return sampleable_keys, metrics, dapo_count, len(failed_uids)
+        if reward_failures:
+            metrics["training/reward_failure/evicted_samples"] = len(reward_failures)
+        return sampleable_keys, metrics, dapo_count, len(failed_uids) + len(reward_failures)
 
     def _select_prompt_uids(
         self, partition_id: str, sampleable_keys: set[str], batch_size: int
@@ -747,6 +771,8 @@ class StreamingDataloader:
             if tq_schema.uid_of(key) in selected:
                 keys.append(key)
                 tags.append(tag)
+        if partition_id != "val":
+            self._reward_failures_since_batch = 0
         return KVBatchMeta(partition_id=partition_id, keys=keys, tags=tags)
 
 

@@ -139,6 +139,27 @@ The ``RewardManager`` maintains a reward function and defines its computation lo
 - **rate_limited**: Restricts the concurrency and rate of the reward function, useful when external API calls are rate-limited.
 - **remote**: Runs in a separate process, effective for CPU-intensive tasks such as ``Math-Verify``.
 
+For an external scoring API, ``rate_limited`` returns a fallback score of zero on a timeout or
+exception. By default this score can affect relative advantages just like a legitimate zero.
+To exclude the entire prompt group from V1 training when any of its scores falls back, use:
+
+.. code:: bash
+
+   reward.reward_manager.name=rate_limited \
+   trainer.v1.sampler.sync_refill_failed_groups=True \
+   trainer.v1.sampler.max_reward_failure_groups=32
+
+A positive limit enables filtering in the built-in sampler. It counts failed prompt groups
+between training batches, not individual calls. The sampler replaces discarded groups with
+fresh prompts and raises if the limit is exceeded, rather than refilling indefinitely during
+an outage. Monitor ``training/reward_failure/evicted_samples`` for the number of discarded
+groups. The default limit of zero disables this policy. Only sync mode requires
+``sync_refill_failed_groups=True`` (which also replaces empty rollout failures).
+
+This policy requires scoring during rollout, with ``reward.reward_model.enable=False``.
+Validation and successful scores of zero are unchanged. Let the scorer raise on service
+failure: if it catches the exception and returns zero itself, the score is considered valid.
+
 Users can also customize their own ``RewardManager``, inheriting from ``RewardManagerBase``, and implementing the ``run_single`` function.
 
 .. code:: python

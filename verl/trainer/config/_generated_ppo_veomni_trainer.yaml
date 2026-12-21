@@ -1049,6 +1049,7 @@ trainer:
       max_off_policy_threshold: 8
       max_off_policy_strategy: drop
       sync_refill_failed_groups: false
+      max_reward_failure_groups: 0
       poll_interval: 2.0
       custom_sampler:
         path: null

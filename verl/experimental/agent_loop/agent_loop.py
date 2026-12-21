@@ -1085,8 +1085,8 @@ class AgentLoopWorker:
         position_ids = torch.cat((text_position_ids, vision_position_ids), dim=1)  # (1, 4, seq_length)
         return position_ids
 
-    async def _compute_score(self, outputs: list[AgentLoopOutput], kwargs: dict) -> None:
-        """Compute reward score for all outputs in a trajectory; assigns result to outputs[-1]."""
+    async def _compute_score(self, outputs: list[AgentLoopOutput], kwargs: dict) -> bool:
+        """Assign the final score and report whether the scorer returned a failure fallback."""
         enable_async_reward = self.reward_loop_worker_handles is not None
 
         final_output = outputs[-1]
@@ -1148,6 +1148,8 @@ class AgentLoopWorker:
                 final_output.reward_score = result["reward_score"]
                 final_output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
             final_output.metrics.compute_score = timing["compute_score"]
+            return result.get("reward_failed", False)
+        return False
 
     async def _compute_teacher_logprobs(
         self,

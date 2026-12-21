@@ -132,6 +132,14 @@ class PPOTrainer(ABC):
         has_custom_sampler = bool(
             custom_sampler is not None and custom_sampler.get("path") and custom_sampler.get("name")
         )
+        sampler = self.config.trainer.v1.sampler
+        if sampler.get("max_reward_failure_groups", 0):
+            if has_custom_sampler or self.config.reward.reward_manager.name != "rate_limited":
+                raise ValueError("max_reward_failure_groups requires the built-in sampler and rate_limited manager")
+            if self.trainer_mode == "sync" and not sampler.get("sync_refill_failed_groups"):
+                raise ValueError("max_reward_failure_groups requires sync_refill_failed_groups=True in sync mode")
+            if self.config.reward.reward_model.enable:
+                raise ValueError("max_reward_failure_groups requires reward.reward_model.enable=False")
         self.filter_groups_metric = None if has_custom_sampler else self._resolve_filter_groups_metric()
         # replay_buffer is now integrated into streaming_dataloader
         self.streaming_dataloader = None

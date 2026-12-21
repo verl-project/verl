@@ -351,6 +351,10 @@ trainer:
       # Whether sync trainers replace failed groups that have no trajectories
       sync_refill_failed_groups: False
 
+      # Opt in to discarding groups with failed rate_limited scores. Maximum replacements per
+      # training batch; 0 keeps fallback scores. Sync mode also requires sync_refill_failed_groups.
+      max_reward_failure_groups: 0
+
       # Seconds between TransferQueue polls while waiting for rollouts; separate_async counts a step as idle
       # when its sample wait exceeds one poll interval
       poll_interval: 2.0
