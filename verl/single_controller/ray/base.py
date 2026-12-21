@@ -11,12 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import errno
 import inspect
 import logging
 import os
 import socket
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
+from pathlib import Path
+from random import SystemRandom
 from typing import Any, Optional
 
 import numpy as np
@@ -29,6 +33,7 @@ from verl.plugin.platform import get_platform
 from verl.single_controller.base import ClassWithInitArgs, ResourcePool, Worker, WorkerGroup
 from verl.single_controller.base.decorator import MAGIC_ATTR, Dispatch
 from verl.utils.distributed.device import get_device_name
+from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.utils.misc.py_functional import temp_env_var
 
 __all__ = ["Worker"]
@@ -38,6 +43,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 # OMP_NUM_THREADS for the workers of a RayWorkerGroup. Every other Ray worker keeps Ray's own default.
 TRAINING_WORKER_OMP_NUM_THREADS_ENV = "VERL_TRAINING_WORKER_OMP_NUM_THREADS"
+_IPV4_SYSCTL = Path("/proc/sys/net/ipv4")
 
 
 def get_random_string(length: int) -> str:
@@ -82,27 +88,65 @@ def sort_placement_group_by_node_ip(pgs: list[PlacementGroup]) -> list[Placement
     return sorted(pgs, key=lambda pg: pg_ip[pg.id])
 
 
+def _master_port_candidates(master_port_range: Optional[list[int]]) -> Iterator[int]:
+    """Spread concurrent probes across ports independently of the training seed."""
+    rng = SystemRandom()
+    if master_port_range is not None:
+        start, stop = master_port_range
+        if not 1 <= start < stop <= 65536:
+            raise ValueError(f"Invalid master port range {master_port_range}")
+        first = rng.randrange(start, stop)
+        yield from range(first, stop)
+        yield from range(start, first)
+        return
+
+    # A Ray worker can claim an ephemeral port between this probe and TCPStore startup.
+    # Read the settings on the node that will host rank zero, in its network namespace.
+    try:
+        low, high = map(int, (_IPV4_SYSCTL / "ip_local_port_range").read_text().split())
+        unprivileged = int((_IPV4_SYSCTL / "ip_unprivileged_port_start").read_text())
+        reserved = (_IPV4_SYSCTL / "ip_local_reserved_ports").read_text().strip()
+        if not (1 <= low <= high <= 65535 and 0 <= unprivileged <= low):
+            raise ValueError("Invalid local port settings")
+        floor = max(1024, unprivileged)
+        ports = [*range(floor, low), *range(max(floor, high + 1), 65536)]
+        if reserved:
+            excluded = set()
+            for entry in reserved.split(","):
+                left, _, right = entry.partition("-")
+                start, end = int(left), int(right or left)
+                if not 0 <= start <= end <= 65535:
+                    raise ValueError("Invalid reserved port range")
+                excluded.update(range(start, end + 1))
+            ports = [port for port in ports if port not in excluded]
+    except (OSError, ValueError):
+        ports = []
+
+    # Bound the work on busy hosts. Keep bind(0) as the portable fallback.
+    yield from rng.sample(ports, min(len(ports), 64))
+    yield 0
+
+
+def _find_master_port(addr: str, master_port_range: Optional[list[int]]) -> int:
+    """Probe a port without reserving it. Another explicit bind can still race TCPStore."""
+    family = socket.AF_INET6 if is_valid_ipv6_address(addr) else socket.AF_INET
+    for port in _master_port_candidates(master_port_range):
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("", port))
+            except OSError as exc:
+                if port == 0 or exc.errno not in (errno.EADDRINUSE, errno.EACCES, errno.EPERM):
+                    raise
+                continue
+            return sock.getsockname()[1]
+    raise RuntimeError(f"Could not find a free port in range {master_port_range}")
+
+
 @ray.remote
 def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple[str, str]:
+    """Choose a master endpoint on the Ray node hosting rank zero."""
     addr = ray.util.get_node_ip_address().strip("[]")
-
-    if master_port_range is None:
-        with socket.socket() as s:
-            s.bind(("", 0))
-            port = s.getsockname()[1]
-    else:
-        port = master_port_range[0]
-        while port < master_port_range[1]:
-            try:
-                with socket.socket() as s:
-                    s.bind(("", port))
-                    break
-            except OSError:
-                port += 1  # Increment port number if already in use
-                logger.info("Port %d is already in use, trying port %d", port - 1, port)
-        else:
-            raise RuntimeError(f"Could not find a free port in range {master_port_range}")
-    return addr, str(port)
+    return addr, str(_find_master_port(addr, master_port_range))
 
 
 class RayResourcePool(ResourcePool):
@@ -464,6 +508,10 @@ class RayWorkerGroup(WorkerGroup):
                 together with ``master_port``, it replaces the lookup on the
                 first placement group bundle, and ``master_port_range`` is not used.
             master_port: Master port of the workers' communication group.
+            master_port_range: Optional half-open port interval ``[start, stop)``. Probe it from
+                a random starting point and fail if exhausted. By default, try up to 64 ports
+                outside Linux's ephemeral and reserved ranges, then let the OS choose a port.
+                Probing does not reserve the port until the worker binds it.
             **kwargs: Additional keyword arguments
         """
         master_addr = kwargs.pop("master_addr", None)
