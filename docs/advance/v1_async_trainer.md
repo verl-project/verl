@@ -73,6 +73,13 @@ tensor utilities; engine implementations and APIs are unchanged.
 Inference and `fixed_sample` windows receive independent zero-loss padding to fit
 the executing role's DP and micro-batch constraints. `fixed_trajectory` pads only
 its final window and requires its configured window size to fit those constraints.
+For static batching, every window must be divisible by
+`DP * micro_batch_size_per_gpu * force_group_size * VPP_micro_batch_divisor`.
+The VPP divisor defaults to 1 without virtual pipeline constraints. Thus 10
+trajectories with DP=2, static micro-batch size=2 and VPP divisor=2 pad to 16,
+giving four micro-batches per rank. An incompatible `fixed_trajectory` window is
+rejected before dispatch; static plan errors do not retry the same rows through
+the legacy worker splitter.
 Plans carry real global trajectory counts for loss normalization and token counts
 for metrics. Unsupported schedulers (including Megatron DCP and low-precision
 recipe-specific packing) retain their original worker splitter.

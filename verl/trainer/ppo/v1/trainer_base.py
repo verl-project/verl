@@ -1788,11 +1788,16 @@ class PPOTrainer(ABC):
                 lengths.extend([SYNTHETIC_PADDING_SEQ_LEN] * count)
 
         static_size = self._static_micro_batch_size(mesh_name, model_config)
-        if fixed_size is not None:
-            # Never add a whole optimizer window just to align with another role.
-            pad_windows(fixed_size)
-
+        spec = self._get_batch_plan_spec(worker_group, mesh_name, forward_only=not is_update)
+        if spec is not None:
+            spec = replace(spec, force_group_size=group_size)
+        vpp_divisor = (spec.num_batches_divided_by or 1) if spec else 1
+        if vpp_divisor < 1:
+            raise ValueError("The virtual pipeline micro-batch divisor must be positive")
         multiple = dp_size * (static_size or 1) * group_size
+        if static_size is not None:
+            # Static row counts fix the micro count, so VPP must divide every window, not just its minimum.
+            multiple *= vpp_divisor
         if fixed_size is not None and fixed_size % multiple:
             raise ValueError(
                 f"{mesh_name} fixed_trajectory window size {fixed_size} must be divisible by {multiple} "
@@ -1800,11 +1805,11 @@ class PPOTrainer(ABC):
             )
         if group_size > 1 and (worker_shuffle or any(n % group_size for n in real_sizes)):
             raise ValueError(f"Window boundaries or shuffle would split force_group_size={group_size} groups")
-        spec = self._get_batch_plan_spec(worker_group, mesh_name, forward_only=not is_update)
-        if spec is not None:
-            spec = replace(spec, force_group_size=group_size)
-        if fixed_size is None:
-            minimum = dp_size * group_size * ((spec.num_batches_divided_by or 1) if spec else 1)
+        if fixed_size is not None:
+            # Preserve configured optimizer membership; only the final partial window is filled.
+            pad_windows(fixed_size)
+        else:
+            minimum = multiple if static_size is not None else dp_size * group_size * vpp_divisor
             pad_windows(multiple, minimum=minimum)
         workloads = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
         partitions = get_window_balanced_partitions(workloads, windows, dp_size, group_size)
@@ -1844,6 +1849,9 @@ class PPOTrainer(ABC):
                         for part, micro in zip(partitions, micros, strict=True)
                     ]
             except ValueError as exc:
+                if static_size is not None:
+                    # Retrying a static split on the same rows cannot repair an invalid execution plan.
+                    raise
                 self._warn_batch_plan_once(
                     f"batch_plan_fallback_{logging_prefix}",
                     f"Using the legacy worker splitter for {logging_prefix}: {exc}",
