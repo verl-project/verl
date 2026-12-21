@@ -585,8 +585,7 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     """Ownership is decided from the argument prepare_standalone received: a
     replica that creates its own pool records ownership even though the
     argument is replaced inside the branch; a caller-supplied pool stays with
-    the caller. Either way the worker group gets the master address and port
-    the replica resolved."""
+    the caller. Either way rank zero must allocate its own endpoint."""
 
     class _Replica(RolloutReplica):
         async def launch_servers(self):
@@ -611,16 +610,6 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
 
     monkeypatch.setattr(replica_module, "RayWorkerGroup", worker_group)
 
-    def resolved(**kwargs):
-        future = asyncio.get_running_loop().create_future()
-        future.set_result(("master", 29500))
-        return future
-
-    monkeypatch.setattr(
-        replica_module,
-        "get_master_addr_port",
-        SimpleNamespace(options=lambda **options: SimpleNamespace(remote=resolved)),
-    )
     monkeypatch.setattr(
         replica_module,
         "get_platform",
@@ -639,12 +628,14 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     asyncio.run(replica.prepare_standalone(resource_pool=None))
     assert replica._owns_standalone_resource_pool is True
     assert replica.resource_pool.pgs == ["created-pg"]
-    assert (worker_group_kwargs[0]["master_addr"], worker_group_kwargs[0]["master_port"]) == ("master", 29500)
 
     supplied_pool = SimpleNamespace(pgs=["caller-pg"])
     asyncio.run(replica.prepare_standalone(resource_pool=supplied_pool))
     assert replica._owns_standalone_resource_pool is False
     assert replica.resource_pool is supplied_pool
+    for kwargs in worker_group_kwargs:
+        assert "master_addr" not in kwargs and "master_port" not in kwargs
+        assert not kwargs["use_gpu"]
 
 
 @pytest.mark.parametrize("field", ["name", "disaggregation.enabled"])

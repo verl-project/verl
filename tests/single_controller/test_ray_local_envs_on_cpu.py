@@ -220,14 +220,18 @@ def test_master_port_range(port_count):
     """Skip occupied ports in order and report exhaustion without waiting forever."""
     ray.init(num_cpus=4)
     try:
+        # Winsock can allow a specific bind over a wildcard listener. Occupy
+        # exactly the address that rank zero will bind in this local cluster.
+        addr = ray.util.get_node_ip_address().strip("[]")
+        family = socket.AF_INET6 if ":" in addr else socket.AF_INET
         for _ in range(100):
-            with socket.socket() as listener, socket.socket() as successor:
-                listener.bind(("", 0))
+            with socket.socket(family) as listener, socket.socket(family) as successor:
+                listener.bind((addr, 0))
                 listener.listen()
                 port = listener.getsockname()[1]
                 if port_count == 2:
                     try:
-                        successor.bind(("", port + 1))
+                        successor.bind((addr, port + 1))
                     except (OSError, OverflowError):
                         continue
 

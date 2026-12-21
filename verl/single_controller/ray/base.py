@@ -496,27 +496,32 @@ class RayWorkerGroup(WorkerGroup):
             assert self._is_init_with_detached_workers
             self._worker_names = worker_names
 
-        if self._is_init_with_detached_workers:
-            self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
-        elif isinstance(resource_pool, SubRayResourcePool):
-            self._init_with_subresource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
-        else:
-            self._init_with_resource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
+        try:
+            if self._is_init_with_detached_workers:
+                self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
+            else:
+                init_pool = (
+                    self._init_with_subresource_pool
+                    if isinstance(resource_pool, SubRayResourcePool)
+                    else self._init_with_resource_pool
+                )
+                init_pool(
+                    resource_pool=resource_pool,
+                    ray_cls_with_init=ray_cls_with_init,
+                    bin_pack=bin_pack,
+                    detached=detached,
+                    worker_env=self.customized_worker_env,
+                )
 
-        if ray_cls_with_init is not None:
-            self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+            if ray_cls_with_init is not None:
+                self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+        except BaseException:
+            # Failed constructors cannot hand their workers to the caller for cleanup.
+            # Handles supplied by a caller still belong to the original group.
+            if not self._is_init_with_detached_workers:
+                for worker in self._workers:
+                    ray.kill(worker)
+            raise
 
         self.wg_dict = None
         self.method_names = []
@@ -719,14 +724,13 @@ class RayWorkerGroup(WorkerGroup):
             "device_name": self.device_name,
         }
         if allocate_master_endpoint:
-            worker, self._master_addr, self._master_port = self._create_master_store_worker(worker_kwargs, env_vars)
+            self._master_addr, self._master_port = self._create_master_store_worker(worker_kwargs, env_vars)
         else:
-            worker = ray_cls_with_init(**worker_kwargs)
-        self._workers.append(worker)
+            self._workers.append(ray_cls_with_init(**worker_kwargs))
         self._worker_names.append(name)
 
     def _create_master_store_worker(self, worker_kwargs, env_vars):
-        """Start the master store worker and return it with its published endpoint."""
+        """Start the master store worker and return its published endpoint."""
         metadata_name = f"master_endpoint_{get_random_string(length=6)}"
         master_endpoint_metadata = MasterEndpointMetadata.options(
             name=metadata_name,
@@ -740,6 +744,8 @@ class RayWorkerGroup(WorkerGroup):
             (metadata_name, ray.get_runtime_context().namespace, self._ray_master_port_range)
         )
         worker = self.ray_cls_with_init(**worker_kwargs)
+        # Track rank zero before any wait that can fail or time out.
+        self._workers.append(worker)
         master_addr_port_ref = master_endpoint_metadata.get_master_endpoint.remote()
         timeout = self._ray_wait_register_center_timeout
         # Both waits share one endpoint-discovery timeout, even if the worker RPC completes first.
@@ -752,7 +758,7 @@ class RayWorkerGroup(WorkerGroup):
         # Watch for constructor failures while waiting for the master endpoint.
         ray.get(completed[0])
         master_addr, master_port = ray.get(master_addr_port_ref, timeout=max(0, deadline - time.monotonic()))
-        return worker, master_addr, master_port
+        return master_addr, master_port
 
     @property
     def worker_names(self):

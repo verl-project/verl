@@ -24,7 +24,6 @@ from omegaconf import DictConfig
 from pydantic import BaseModel
 from ray.actor import ActorHandle
 from ray.util.placement_group import remove_placement_group
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
 from verl.single_controller.ray import (
@@ -32,9 +31,8 @@ from verl.single_controller.ray import (
     RayResourcePool,
     RayWorkerGroup,
     ResourcePoolManager,
-    SubRayResourcePool,
 )
-from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
+from verl.single_controller.ray.base import sort_placement_group_by_node_ip
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -209,16 +207,40 @@ class RolloutReplica(ABC):
         else:
             name_prefix = f"rollout_colocate_{self.replica_rank}{self.name_suffix}"
 
-        worker_group = RayWorkerGroup(
-            resource_pool=self.resource_pool,
-            ray_cls_with_init=self.get_ray_class_with_init_args(),
-            bin_pack=False,
-            name_prefix=name_prefix,
-            use_gpu=use_gpu,
-            device_name=get_device_name(),
-        )
-        self.workers = worker_group.workers
+        self.workers = await self._create_rollout_workers(name_prefix, use_gpu)
         await self.launch_servers()
+
+    async def _create_rollout_workers(self, name_prefix: str, use_gpu: bool) -> list[ActorHandle]:
+        """Keep rank-zero endpoint discovery and constructor checks off the event loop."""
+        # Each replica gets its own mutable RayClassWithInitArgs and runtime environment.
+        # Leave the master endpoint unset so rank zero binds and retains the TCPStore.
+        launch = asyncio.create_task(
+            asyncio.to_thread(
+                RayWorkerGroup,
+                resource_pool=self.resource_pool,
+                ray_cls_with_init=self.get_ray_class_with_init_args(),
+                bin_pack=False,
+                name_prefix=name_prefix,
+                use_gpu=use_gpu,
+                device_name=get_device_name(),
+            )
+        )
+        try:
+            return (await asyncio.shield(launch)).workers
+        except asyncio.CancelledError:
+            # Cancelling to_thread cannot stop a running constructor. Drain it before
+            # the caller releases the pool, including workers submitted after cancellation.
+            finished = asyncio.gather(launch, return_exceptions=True)
+            while not finished.done():
+                try:
+                    await asyncio.shield(finished)
+                except asyncio.CancelledError:
+                    continue  # Repeated cancellation must not cancel the constructor.
+            (result,) = finished.result()
+            if not isinstance(result, BaseException):
+                for worker in result.workers:
+                    ray.kill(worker)
+            raise
 
     async def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
         """Create the resource pool and the worker group of a standalone replica.
@@ -271,34 +293,21 @@ class RolloutReplica(ABC):
             name_prefix = f"rollout_teacher_standalone_{self.replica_rank}{self.name_suffix}"
         else:
             name_prefix = f"rollout_standalone_{self.replica_rank}{self.name_suffix}"
-        pool = self.resource_pool
-        if pool.pgs is None:
-            pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
-            await asyncio.gather(*(pg.ready() for pg in pool.pgs))
-            pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
-        if isinstance(pool, SubRayResourcePool):
-            first = pool.start_bundle_index
-            pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
-        else:
-            pg, bundle_index = pool.pgs[0], 0
-        master_addr, master_port = await get_master_addr_port.options(
-            scheduling_strategy=PlacementGroupSchedulingStrategy(
-                placement_group=pg, placement_group_bundle_index=bundle_index
+        try:
+            if resource_pool.pgs is None:
+                resource_pool.pgs = resource_pool.request_placement_groups(
+                    strategy="PACK", device_name=get_device_name()
+                )
+                await asyncio.gather(*(pg.ready() for pg in resource_pool.pgs))
+                resource_pool.pgs = await asyncio.to_thread(sort_placement_group_by_node_ip, resource_pool.pgs)
+            # These workers share each bundle's device with the rollout engine's workers.
+            # Where a device cannot be shared between processes (TPU), they must not claim it.
+            self.workers = await self._create_rollout_workers(
+                name_prefix, get_platform().supports_colocated_worker_groups()
             )
-        ).remote()
-        # These workers share each bundle's device with the rollout engine's own workers. Where a
-        # device cannot be shared between processes (TPU), they must not claim it.
-        worker_group = RayWorkerGroup(
-            resource_pool=self.resource_pool,
-            ray_cls_with_init=self.get_ray_class_with_init_args(),
-            bin_pack=False,
-            name_prefix=name_prefix,
-            use_gpu=get_platform().supports_colocated_worker_groups(),
-            device_name=get_device_name(),
-            master_addr=master_addr,
-            master_port=master_port,
-        )
-        self.workers = worker_group.workers
+        except BaseException:
+            self.release_standalone_resources()
+            raise
 
     def release_standalone_resources(self) -> None:
         """Release the placement groups that :meth:`prepare_standalone` created for this replica.
