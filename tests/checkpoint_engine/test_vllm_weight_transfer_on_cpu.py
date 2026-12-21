@@ -19,6 +19,7 @@ import asyncio
 import os
 import sys
 import types
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -322,15 +323,24 @@ def test_three_stage_transfer_preserves_dtype(monkeypatch, device, backend):
         assert engine.rollout_dtype == expected
 
 
-def test_three_stage_transfer_checks_exported_weights(monkeypatch):
+@pytest.mark.parametrize("device", ["cuda", "npu"])
+@pytest.mark.parametrize("backend", ["vllm_ipc", "vllm_nccl"])
+def test_three_stage_transfer_checks_exported_weights(monkeypatch, device, backend):
+    _set_platform(monkeypatch, device)
     _install_fake_vllm_weight_transfer(monkeypatch)
+    monkeypatch.setattr(vllm_weight_transfer, "_build_trainer_init_info", Mock())
+    engine = CheckpointEngineRegistry.new(backend, bucket_size=1024)
+    engine.configure_targets([_FakeServerHandle("r0", [])], [1])
     weights = [("w0", torch.ones(1, dtype=torch.float16)), ("w1", torch.ones(1, dtype=torch.float32))]
     actor = SimpleNamespace(get_per_tensor_param=lambda **kwargs: (iter(weights), None))
-    source = VerlEngineWeightSource(actor, reject_quantized=True)
+    source = engine._ensure_trainer_engine(actor).source
     assert [meta.dtype for meta in source.metadata] == [torch.float16, torch.float32]
     assert all(tensor is original for (_, tensor), (_, original) in zip(source.iter_full(), weights, strict=True))
     # Cached metadata must not hide a quantized tensor on a later update.
     weights[1] = ("w1", torch.quantize_per_tensor(weights[1][1], 0.1, 0, torch.qint8))
+    if device == "cuda":
+        assert list(source.iter_full())[1][1] is weights[1][1]
+        return
     with pytest.raises(ValueError, match="does not support quantized weights.*w1.*torch.qint8"):
         list(source.iter_full())
 
@@ -932,9 +942,8 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
 def test_vllm_server_dense_backends(monkeypatch, device, key, expected):
     mod = _load_vllm_async_server_with_stubs(monkeypatch)
     _set_platform(monkeypatch, device)
-    monkeypatch.setattr(mod, "get_platform", vllm_weight_transfer.get_platform)
-    # Installed packages alone should not determine the active device.
-    monkeypatch.setattr(mod, "is_torch_npu_available", lambda check_device=False: device == "cuda")
+    npu_available = Mock(return_value=device == "npu")
+    monkeypatch.setattr(mod, "is_torch_npu_available", npu_available)
     server = object.__new__(mod.vLLMHttpServer)
     server.config = SimpleNamespace(
         checkpoint_engine=SimpleNamespace(backend=key), dtype="bfloat16", quantization=SimpleNamespace(enabled=False)
@@ -945,6 +954,7 @@ def test_vllm_server_dense_backends(monkeypatch, device, key, expected):
         monkeypatch.delenv(name)
     kwargs = {}
     server._preprocess_engine_kwargs(kwargs)
+    npu_available.assert_called_once_with(check_device=False)
     assert kwargs["weight_transfer_config"] == {"backend": expected}
     assert os.getenv("VLLM_ALLOW_INSECURE_SERIALIZATION") == ("1" if key == "vllm_ipc" else None)
     assert os.getenv("VLLM_RELOAD_MODE") == ("direct" if device == "cuda" else None)
@@ -956,28 +966,71 @@ def test_vllm_server_dense_backends(monkeypatch, device, key, expected):
     server.config.dtype = "float32"
     server._preprocess_engine_kwargs({})
     server.config.dtype = "bfloat16"
-    error = "three-stage.*does not support quantized weights"
-    with pytest.raises(ValueError, match=error):
-        server._preprocess_engine_kwargs({"quantization": "fp8"})
+
+    def quantization_check():
+        if device == "npu":
+            return pytest.raises(ValueError, match="three-stage.*Ascend.*does not support quantized weights")
+        return nullcontext()
+
+    fp8 = {"quantization_config": {"quant_method": "fp8"}}
+    server._preprocess_engine_kwargs({"hf_overrides": {"max_position_embeddings": 4096}})
+    for kwargs in (
+        {"quantization": "fp8"},
+        {"hf_overrides": fp8},
+        {"hf_overrides": {"text_config": fp8}},
+        {"hf-overrides": '{"quantization_config": {"quant_method": "fp8"}}'},
+    ):
+        with quantization_check():
+            server._preprocess_engine_kwargs(kwargs)
     server.config.quantization.enabled = True
-    with pytest.raises(ValueError, match=error):
+    with quantization_check():
         server._preprocess_engine_kwargs({})
     server.config.quantization.enabled = False
-    server.model_config.hf_config.quantization_config = {"quant_method": "fp8"}
-    with pytest.raises(ValueError, match=error):
+    server.model_config.hf_config = SimpleNamespace(**fp8)
+    with quantization_check():
         server._preprocess_engine_kwargs({})
     server.model_config.hf_config = SimpleNamespace(text_config=server.model_config.hf_config)
-    with pytest.raises(ValueError, match=error):
-        server._preprocess_engine_kwargs({})
-    server.config.checkpoint_engine.backend = "naive"
-    with pytest.raises(ValueError, match=error):
+    with quantization_check():
         server._preprocess_engine_kwargs({"weight_transfer_config": {"backend": expected}})
+    # An explicit receiver does not change the naive sender's update path.
+    server.config.checkpoint_engine.backend = "naive"
+    server._preprocess_engine_kwargs({"weight_transfer_config": {"backend": expected}, "quantization": "fp8"})
+
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "0")
+    explicit = {"weight_transfer_config": {"backend": expected}}
+    if key == "vllm_ipc":
+        with pytest.raises(ValueError, match="VLLM_ALLOW_INSECURE_SERIALIZATION=1"):
+            server._preprocess_engine_kwargs(explicit)
+    else:
+        server._preprocess_engine_kwargs(explicit)
+    assert os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] == "0"
+
+
+def test_ipc_serialization_respects_job_and_actor_env(monkeypatch):
+    mod = _load_vllm_async_server_with_stubs(monkeypatch)
+    key = "VLLM_ALLOW_INSECURE_SERIALIZATION"
+    monkeypatch.delenv(key, raising=False)
+    actor_env = {}
+    mod._configure_ipc_serialization(actor_env)
+    assert actor_env == {key: "1"}
+    assert key not in os.environ
+
+    actor_env = {key: "0"}
+    with pytest.raises(ValueError, match=key):
+        mod._configure_ipc_serialization(actor_env)
+    assert actor_env[key] == "0"
+
+    monkeypatch.setenv(key, "0")
+    actor_env = {}
+    with pytest.raises(ValueError, match=key):
+        mod._configure_ipc_serialization(actor_env)
+    assert key not in actor_env
 
 
 def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     mod = _load_vllm_async_server_with_stubs(monkeypatch)
     _set_platform(monkeypatch, "cuda")
-    monkeypatch.setattr(mod, "get_platform", vllm_weight_transfer.get_platform)
+    monkeypatch.setattr(mod, "is_torch_npu_available", lambda check_device=False: False)
 
     def _make_server(ce_backend: str, engine_kwargs_vllm: dict | None = None):
         server = object.__new__(mod.vLLMHttpServer)

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Iterator, Mapping
 from functools import cached_property, lru_cache
@@ -44,8 +45,7 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
 }
 
 _NPU_BACKENDS = {"ipc": "npu_ipc", "nccl": "hccl"}
-_DENSE_VLLM_BACKENDS = {*_NPU_BACKENDS, *_NPU_BACKENDS.values()}
-_QUANTIZED_WEIGHTS_ERROR = "verl's three-stage vLLM weight transfer does not support quantized weights"
+_QUANTIZED_WEIGHTS_ERROR = "verl's three-stage vLLM weight transfer on Ascend does not support quantized weights"
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 _SPARSE_INDEX_LIMIT = 1 << 31
@@ -137,12 +137,20 @@ def resolve_vllm_weight_transfer_backend(
     return expected or configured
 
 
-def validate_vllm_weight_transfer_quantization(backend: str, *, quantization_enabled: bool, hf_config: Any) -> None:
-    """Reject online and checkpoint quantization for dense three-stage transfers."""
-    if backend not in _DENSE_VLLM_BACKENDS:
+def validate_vllm_weight_transfer_quantization(
+    backend: str | None, *, quantization_enabled: bool, engine_kwargs: Mapping[str, Any], hf_config: Any
+) -> None:
+    """Reject online and checkpoint quantization for Ascend IPC and HCCL transfers."""
+    if backend not in _NPU_BACKENDS.values():
         return
+    overrides = engine_kwargs.get("hf_overrides") or engine_kwargs.get("hf-overrides") or {}
+    if isinstance(overrides, str):
+        overrides = json.loads(overrides)
     if (
         quantization_enabled
+        or engine_kwargs.get("quantization")
+        or overrides.get("quantization_config")
+        or (overrides.get("text_config") or {}).get("quantization_config")
         or getattr(hf_config, "quantization_config", None)
         or getattr(getattr(hf_config, "text_config", None), "quantization_config", None)
     ):
@@ -493,7 +501,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                     layered_summon=self.layered_summon,
                     use_local_shards=(self.vllm_backend == "nccl_m2n"),
                     trainer_world_size=world_size,
-                    reject_quantized=self.vllm_backend in _DENSE_VLLM_BACKENDS,
+                    reject_quantized=self.vllm_backend in _NPU_BACKENDS.values(),
                 )
             source = self._weight_source
         init_info = _build_trainer_init_info(
