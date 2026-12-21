@@ -118,6 +118,8 @@ class RolloutReplica(ABC):
         gpus_per_node: int, number of gpus per node.
     """
 
+    _standalone_cleanup_pending = False
+
     def __init__(
         self,
         replica_rank: int,
@@ -244,6 +246,11 @@ class RolloutReplica(ABC):
         an error. Until verl-hardware-plugin#224 lands (it reads the claims from
         Ray), run such jobs on one slice per pool.
         """
+        # Do not overwrite the last references to bundles Ray failed to release.
+        if self._standalone_cleanup_pending:
+            self.release_standalone_resources()
+            if self._standalone_cleanup_pending:
+                raise RuntimeError("Could not release the previous standalone placement groups")
         self.rollout_mode = RolloutMode.STANDALONE
         # Ownership must be decided before the branch below replaces a None
         # pool with a self-created one; a failed launch only releases owned pools.
@@ -276,16 +283,23 @@ class RolloutReplica(ABC):
         else:
             name_prefix = f"rollout_standalone_{self.replica_rank}{self.name_suffix}"
         pool = self.resource_pool
-        if pool.pgs is None:
-            pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
-            await asyncio.gather(*(pg.ready() for pg in pool.pgs))
-            pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
-        pg, bundle_index, bundles = master_port_placement(pool, pool.pgs, self.gpus_per_replica_node)
-        master_addr, master_port = await get_master_addr_port.options(
-            scheduling_strategy=PlacementGroupSchedulingStrategy(
-                placement_group=pg, placement_group_bundle_index=bundle_index
-            )
-        ).remote(master_port_range=master_port_range_from_env(), bundles=bundles)
+        try:
+            if pool.pgs is None:
+                pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
+                await asyncio.gather(*(pg.ready() for pg in pool.pgs))
+                pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
+            # Match RayWorkerGroup's layout. Pools without a layout use the replica's width.
+            width = getattr(pool, "store", (self.gpus_per_replica_node,))[0]
+            pg, bundle_index, bundles = master_port_placement(pool, pool.pgs, width)
+            master_addr, master_port = await get_master_addr_port.options(
+                scheduling_strategy=PlacementGroupSchedulingStrategy(
+                    placement_group=pg, placement_group_bundle_index=bundle_index
+                )
+            ).remote(master_port_range=master_port_range_from_env(), bundles=bundles)
+        except BaseException:
+            # Direct launchers have no manager to unwind a failed or cancelled lookup.
+            self.release_standalone_resources()
+            raise
         # These workers share each bundle's device with the rollout engine's own workers. Where a
         # device cannot be shared between processes (TPU), they must not claim it.
         worker_group = RayWorkerGroup(
@@ -303,17 +317,21 @@ class RolloutReplica(ABC):
     def release_standalone_resources(self) -> None:
         """Release the placement groups that :meth:`prepare_standalone` created for this replica.
 
-        Called after the launch of a standalone replica failed and its actors
-        were destroyed. The placement groups outlive those actors: they belong
-        to the process that created them, the rollout manager, and keep their
-        GPU bundles reserved. A resource pool the caller passed in is not
-        touched; it stays under the caller's control.
+        Called before worker creation or after failed actors were destroyed.
+        Keep only failed removals for a retry without masking the startup error.
+        Caller-supplied pools stay under the caller's control.
         """
         if not self._owns_standalone_resource_pool or self.resource_pool is None:
             return
+        pending = []
         for pg in self.resource_pool.pgs or []:
-            remove_placement_group(pg)
-        self.resource_pool.pgs = None
+            try:
+                remove_placement_group(pg)
+            except Exception:
+                logger.exception("Failed to remove standalone placement group %s", pg)
+                pending.append(pg)
+        self.resource_pool.pgs = pending or None
+        self._standalone_cleanup_pending = bool(pending)
 
     async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
         """Init standalone rollout server.
