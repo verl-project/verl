@@ -84,9 +84,7 @@ class _FakeEngine:
 
         return _Collector()
 
-    async def pause_generation(self, *, mode=None, **kwargs):
-        if mode is not None:
-            kwargs["mode"] = mode
+    async def pause_generation(self, **kwargs):
         self.pause_calls += 1
         self.pause_kwargs.append(kwargs)
         self.admitting_at_pause = self.server._admitting
@@ -148,22 +146,25 @@ def test_abort_does_not_pause_until_inflight_admissions_land():
     asyncio.run(main())
 
 
-@pytest.mark.parametrize(
-    ("vllm_version", "expected_kwargs"),
-    [
-        ("0.29.0", {"wait_for_inflight_requests": False, "clear_cache": False}),
-        ("0.32.0", {"mode": "abort", "clear_cache": False}),
-        ("0.1.dev1", {"mode": "abort", "clear_cache": False}),
-    ],
-)
-def test_abort_uses_compatible_vllm_pause_api(monkeypatch, vllm_version, expected_kwargs):
+def test_abort_uses_compatible_vllm_pause_api():
     async def main():
-        server = _make_server()
-        monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", vllm_async_server.version.parse(vllm_version))
+        calls = []
 
-        await server.abort_all_requests(reset_prefix_cache=False)
+        async def legacy_pause(*, wait_for_inflight_requests, clear_cache):
+            calls.append({"wait_for_inflight_requests": wait_for_inflight_requests, "clear_cache": clear_cache})
 
-        assert server.engine.pause_kwargs == [expected_kwargs]
+        async def pause(*, mode, clear_cache):
+            calls.append({"mode": mode, "clear_cache": clear_cache})
+
+        for pause_fn in (legacy_pause, pause):
+            server = _make_server()
+            server.engine.pause_generation = pause_fn
+            await server.abort_all_requests(reset_prefix_cache=False)
+
+        assert calls == [
+            {"wait_for_inflight_requests": False, "clear_cache": False},
+            {"mode": "abort", "clear_cache": False},
+        ]
 
     asyncio.run(main())
 

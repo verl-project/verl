@@ -561,29 +561,11 @@ class vLLMHttpServer:
             args.update(lora_args)
 
         if self.config.enable_rollout_routing_replay:
-            # R3 (Rollout Router Replay) relies on vLLM's ``enable_return_routed_experts``
-            # path (RoutedExpertsManager / RoutedExpertsCapturer), which is only correct
-            # for hybrid-attention MoE models (e.g. Qwen3.5, whose linear + full attention
-            # layout produces >1 KV-cache group) starting from vLLM 0.22.0. Earlier
-            # releases either lack the feature or under-size the routed-experts host
-            # buffer and crash with an IndexError. Fail fast with an actionable message
-            # instead of surfacing an opaque runtime error deep inside vLLM.
-            # Untagged vLLM source builds can report 0.1.dev despite supporting
-            # KV-group-aware routed experts via the auxiliary output connector.
-            fields = getattr(AsyncEngineArgs, "__dataclass_fields__", {})
-            qwen4_dev_build = (
-                _VLLM_VERSION.is_devrelease
-                and getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
-                and "enable_return_routed_experts" in fields
-                and "aux_output_config" in fields
-            )
-            if _VLLM_VERSION < version.parse("0.22.0") and not qwen4_dev_build:
+            if "enable_return_routed_experts" not in inspect.signature(AsyncEngineArgs).parameters:
                 raise RuntimeError(
-                    "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
-                    f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
-                    "'vllm>=0.22.0'`) or disable enable_rollout_routing_replay."
+                    "rollout.enable_rollout_routing_replay=True requires vLLM support for enable_return_routed_experts."
                 )
-            args.update({"enable_return_routed_experts": True})
+            args["enable_return_routed_experts"] = True
 
         if self._disaggregation_role != "null":
             args["kv_transfer_config"] = json.dumps(self._disaggregation_kv_transfer_config)
@@ -619,7 +601,7 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
-        validate_vllm_head_dtype(self.model_config.hf_config, vllm_config.model_config)
+        validate_vllm_head_dtype(self.model_config.override_config, vllm_config.model_config)
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
@@ -1363,10 +1345,7 @@ class vLLMHttpServer:
             #    clears only the local caches via clear_kv_cache().
             reset_connector = self.config.external_kv_cache_invalidation == "reset"
             clear_cache = reset_prefix_cache and reset_connector
-            # Untagged source builds can report 0.1.dev even after the legacy pause argument was removed.
-            if _VLLM_VERSION >= version.parse("0.32.0") or (
-                _VLLM_VERSION.is_devrelease and "mode" in inspect.signature(self.engine.pause_generation).parameters
-            ):
+            if "mode" in inspect.signature(self.engine.pause_generation).parameters:
                 await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
             else:
                 await self.engine.pause_generation(

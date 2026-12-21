@@ -28,6 +28,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import random
@@ -1019,8 +1020,8 @@ class AgentLoopWorker:
                     continue
                 collapsed_ids.append(token_id)
                 prev_id = token_id
-            if is_qwen4_moe_processor(self.processor):
-                # Qwen4 expands visual placeholders directly from token IDs.
+            # Qwen4 checkpoints can also use the native Qwen3VLProcessor, which expects text.
+            if is_qwen4_moe_processor(self.processor) and "input_ids" in inspect.signature(self.processor).parameters:
                 sequence_input = {"input_ids": collapsed_ids}
             else:
                 sequence_input = {"text": [self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)]}

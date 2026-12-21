@@ -192,6 +192,18 @@ def test_recompute_text_only_inputs_with_processor(processor):
     torch.testing.assert_close(input_ids, original["input_ids"])
 
 
+def test_qwen4_with_native_qwen3_vl_processor_accepts_text_only_inputs():
+    processor = _make_processor(Qwen3VLProcessor)
+    processor.config = SimpleNamespace(model_type="qwen4_moe")
+    worker = SimpleNamespace(processor=processor, tokenizer=processor.tokenizer)
+    output = SimpleNamespace(multi_modal_data=None, mm_processor_kwargs={})
+    original = processor(text=["user describe"], return_tensors="pt")
+
+    actual = AgentLoopWorker._compute_multi_modal_inputs(worker, output, original["input_ids"])
+
+    torch.testing.assert_close(actual["mm_token_type_ids"], original["mm_token_type_ids"])
+
+
 def test_recompute_image_inputs_still_collapses_non_special_placeholders():
     processor = _make_processor(Qwen2VLProcessor, special_vision_tokens=False)
     images = [Image.new("RGB", (56, 56), color="red")]

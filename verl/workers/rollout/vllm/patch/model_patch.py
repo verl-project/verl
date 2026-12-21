@@ -178,9 +178,7 @@ def patch_vllm_moe_model_weight_loader(model):
 
 
 # https://github.com/vllm-project/vllm/issues/13175
-def monkey_patch_compute_logits(
-    model, vocab_size: int, banned_token_ids: Optional[list[int]] = None, *, check_fp32: bool = False
-):
+def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
     """Mask the tokens the sampler must never pick.
 
     Beyond the out-of-vocabulary tail, `banned_token_ids` covers tokens that live *inside* the
@@ -200,8 +198,6 @@ def monkey_patch_compute_logits(
         nonlocal banned_index
 
         logits = original_compute_logits(*args, **kwargs)
-        if check_fp32 and logits.dtype != torch.float32:
-            raise RuntimeError(f"Qwen4 FP32 rollout returned {logits.dtype} logits")
         logits[..., vocab_size:] = float("-inf")
         if banned_index is not None:
             if banned_index.device != logits.device:

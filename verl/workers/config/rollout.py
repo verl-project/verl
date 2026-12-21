@@ -19,11 +19,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-import torch
 from omegaconf import MISSING, DictConfig, OmegaConf
 
 from verl.base_config import BaseConfig
 from verl.utils.profiler import ProfilerConfig
+from verl.utils.tensor.torch_dtypes import PrecisionType
 from verl.workers.config.disaggregation import DisaggregationConfig
 from verl.workers.config.model import MtpConfig
 
@@ -187,14 +187,22 @@ class RolloutQuantizationConfig(BaseConfig):
         )
 
 
-def validate_vllm_head_dtype(hf_config: Any, vllm_model_config: Any) -> None:
-    """Check the effective head dtype after vLLM has applied its HF overrides."""
-    if (
-        getattr(hf_config, "model_type", None) == "qwen4_moe"
-        and getattr(hf_config, "head_dtype", None) == "float32"
-        and getattr(vllm_model_config, "head_dtype", None) != torch.float32
-    ):
-        raise RuntimeError("Qwen4 FP32 head requires rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32")
+def validate_vllm_head_dtype(override_config: Mapping[str, Any], vllm_model_config: Any) -> None:
+    """Check an explicit actor head dtype against vLLM's resolved projection dtype."""
+    requested = override_config.get("model_config", override_config).get("head_dtype")
+    if requested is None:
+        return
+
+    if isinstance(requested, str):
+        requested = requested.lower()
+        requested = {"half": "fp16", "float": "fp32"}.get(requested, requested)
+    expected = vllm_model_config.dtype if requested == "model" else PrecisionType.to_dtype(requested)
+    actual = getattr(vllm_model_config, "head_dtype", None)
+    if actual != expected:
+        raise RuntimeError(
+            f"Actor head_dtype resolves to {expected}, but vLLM resolved {actual}. "
+            "Check rollout.engine_kwargs.vllm.hf_overrides.head_dtype."
+        )
 
 
 # vLLM KV connectors that key their store by vLLM's prefix block hashes, which carry the cache_salt.
