@@ -61,7 +61,7 @@ which boundary owns the mismatch:
 
 * Training state names or packed tensors: inspect
   ``verl/workers/engine/fsdp/transformer_impl.py`` and
-  ``verl/workers/engine/fsdp/utils.py``.
+  ``verl/workers/engine/fsdp/utils/fsdp_utils.py``.
 * Generic trainer-to-rollout transfer: inspect
   ``verl/workers/engine_workers.py``.
 * Rollout-specific loading or post-processing: inspect the selected adapter
@@ -79,15 +79,15 @@ remove-padding execution, Ulysses sequence parallelism, multimodal inputs, or
 fused kernels. In that case:
 
 1. Add the smallest reusable implementation or patch under
-   ``verl/models/transformers/``.
-2. Dispatch it from ``verl.models.transformers.monkey_patch.apply_monkey_patch``
+   ``verl/workers/engine/fsdp/models/``.
+2. Dispatch it from ``verl.workers.engine.fsdp.models.monkey_patch.apply_monkey_patch``
    using the model configuration rather than duplicating the upstream model.
 3. Preserve the normal padded Hugging Face path when the feature is disabled.
 4. Add focused tests under ``tests/models/`` that compare the patched behavior
    with the upstream implementation.
 
 Megatron model definitions and checkpoint conversion are separate from the
-FSDP path. See ``verl/models/mcore/`` and :doc:`../workers/model_engine` when
+FSDP path. See ``verl/workers/engine/megatron/models/`` and :doc:`../workers/model_engine` when
 the training backend is Megatron.
 
 Validation checklist
@@ -123,4 +123,4 @@ Source of truth
   FSDP/FSDP2 wrapping, and named-tensor export.
 * ``verl/workers/engine_workers.py``: trainer-to-rollout synchronization.
 * ``verl/workers/rollout/``: inference-backend-specific weight loading.
-* ``verl/models/transformers/``: narrow verl-specific Transformers patches.
+* ``verl/workers/engine/fsdp/models/``: narrow verl-specific Transformers patches.

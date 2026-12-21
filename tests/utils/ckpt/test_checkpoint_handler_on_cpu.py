@@ -17,8 +17,8 @@ import os
 import pytest
 import torch
 
-from verl.utils.checkpoint.checkpoint_handler import CheckpointHandler, OrchestrationMode
-from verl.utils.checkpoint.checkpoint_manager import BaseCheckpointManager
+from verl.trainer.utils.checkpoint_handler import CheckpointHandler, OrchestrationMode
+from verl.workers.engine.checkpoint_manager import BaseCheckpointManager
 
 
 class _Dataloader:
@@ -177,8 +177,8 @@ def test_restart_loaded_checkpoint_survives_failed_hdfs_copy(tmp_path, manager, 
     _write_tracker(tmp_path, 1)
     handler = _handler(tmp_path, manager, default_hdfs_dir="hdfs://checkpoints")
     assert handler.load_checkpoint() == 1
-    monkeypatch.setattr("verl.utils.checkpoint.checkpoint_handler.hdfs_io.makedirs", lambda *args, **kwargs: None)
-    monkeypatch.setattr("verl.utils.checkpoint.checkpoint_handler.hdfs_io.copy", lambda *args, **kwargs: False)
+    monkeypatch.setattr("verl.trainer.utils.checkpoint_handler.hdfs_io.makedirs", lambda *args, **kwargs: None)
+    monkeypatch.setattr("verl.trainer.utils.checkpoint_handler.hdfs_io.copy", lambda *args, **kwargs: False)
 
     handler.save_checkpoint(2)
 

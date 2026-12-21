@@ -15,14 +15,14 @@
 """Router replay addressed through the forwarded model rather than the global router list.
 
 Every ``RouterReplay`` appends itself to the process-global ``RouterReplay.router_instances``, so
-when a build registers routers that are not part of the final model — an mbridge prebuild does this
+when a build registers routers that are not part of the final model
 for Qwen3-VL — that list is longer than the model's local layer count and a positional slice of it
 addresses the wrong objects. Replay targets then land on orphans while the real routers keep an
 unset ``target_topk_idx``, and the action toggle never reaches the routers that actually forward.
 
 Megatron-Core is not importable in the lightweight CPU CI image, so the ``megatron.core`` surfaces
 ``router_replay_utils`` needs at import are stubbed with ``MagicMock`` via ``sys.modules``
-(``setdefault``, so a real install wins), along with ``verl.models.mcore.util`` — importing it for
+(``setdefault``, so a real install wins), along with ``verl.workers.engine.megatron.models.util`` — importing it for
 real pulls in the whole Megatron model-provider registry. The sequence-parallel scatter and the
 pack/unpack are monkeypatched to identity so the tests exercise the addressing, not the tensor
 plumbing (that is covered by the GPU and e2e suites).
@@ -35,7 +35,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-for _mod in (
+_STUB_MODULES = (
     "megatron",
     "megatron.core",
     "megatron.core.pipeline_parallel",
@@ -49,13 +49,40 @@ for _mod in (
     "megatron.core.transformer.moe.token_dispatcher",
     "megatron.core.transformer.transformer_config",
     "megatron.core.transformer.transformer_layer",
-    "verl.models.mcore.util",
-):
-    sys.modules.setdefault(_mod, MagicMock())
+    "verl.workers.engine.megatron.models.util",
+)
 
-
-from verl.utils.megatron import router_replay_utils  # noqa: E402
-from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction  # noqa: E402
+try:
+    from verl.workers.engine.megatron.patch.router_replay_patch import (  # noqa: E402
+        RouterReplay,
+        RouterReplayAction,
+    )
+    from verl.workers.engine.megatron.utils import router_replay_utils  # noqa: E402
+except ImportError:
+    _SENTINEL = object()
+    _prev_stubs = {mod: sys.modules.get(mod, _SENTINEL) for mod in _STUB_MODULES if sys.modules.get(mod) is None}
+    for _mod in _prev_stubs:
+        sys.modules[_mod] = MagicMock()
+    try:
+        from verl.workers.engine.megatron.patch.router_replay_patch import (  # noqa: E402
+            RouterReplay,
+            RouterReplayAction,
+        )
+        from verl.workers.engine.megatron.utils import router_replay_utils  # noqa: E402
+    finally:
+        for _mod, _prev in _prev_stubs.items():
+            if _prev is _SENTINEL:
+                sys.modules.pop(_mod, None)
+            else:
+                sys.modules[_mod] = _prev
+        sys.modules.pop("verl.workers.engine.megatron.utils.router_replay_utils", None)
+        sys.modules.pop("verl.workers.engine.megatron.patch.router_replay_patch", None)
+        _parent_pkg = sys.modules.get("verl.workers.engine.megatron.utils")
+        if _parent_pkg is not None and hasattr(_parent_pkg, "router_replay_utils"):
+            delattr(_parent_pkg, "router_replay_utils")
+        _patch_pkg = sys.modules.get("verl.workers.engine.megatron.patch")
+        if _patch_pkg is not None and hasattr(_patch_pkg, "router_replay_patch"):
+            delattr(_patch_pkg, "router_replay_patch")
 
 NUM_LAYERS = 4
 NUM_TOKENS = 3
@@ -83,7 +110,7 @@ def _routers(model):
 @pytest.fixture
 def orphans_then_model(monkeypatch):
     """Register routers that never make it into the model, then build the model — the registration
-    order an mbridge prebuild produces."""
+    order a preliminary model build can produce."""
     monkeypatch.setattr(router_replay_utils, "TopKRouter", FakeTopKRouter)
     RouterReplay.router_instances.clear()
     orphans = [RouterReplay() for _ in range(NUM_LAYERS)]
@@ -108,7 +135,8 @@ def test_targets_are_written_to_the_forwarded_models_own_routers(orphans_then_mo
     for layer in range(NUM_LAYERS):
         layers_topk_idx[:, :, layer, :] = layer
 
-    router_replay_utils.set_router_replay_data(layers_topk_idx, None, tf_config, vp_rank=0, model=model)
+    attention_mask = torch.ones(1, NUM_TOKENS, dtype=torch.bool)
+    router_replay_utils.set_router_replay_data(layers_topk_idx, attention_mask, tf_config, vp_rank=0, model=model)
 
     for layer, router in enumerate(_routers(model)):
         assert torch.equal(router.target_topk_idx, torch.full((NUM_TOKENS, TOPK), layer, dtype=torch.int64))

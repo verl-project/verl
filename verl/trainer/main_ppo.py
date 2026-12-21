@@ -13,18 +13,26 @@
 # limitations under the License.
 import logging
 import os
+from contextlib import ExitStack
 from pprint import pprint
 
 import hydra
 import ray
+import torch
 from omegaconf import DictConfig, OmegaConf
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
+from verl.plugin.platform import get_platform
+from verl.trainer.constants_ppo import (
+    available_physical_cores,
+    batch_invariant_requested,
+    export_batch_invariant_env,
+    get_ppo_ray_runtime_env,
+)
 from verl.trainer.ppo.utils import need_critic, need_reference_policy
-from verl.utils.config import validate_config
-from verl.utils.device import auto_set_device, is_cuda_available
-from verl.utils.import_utils import load_class_from_fqn
-from verl.utils.logging_utils import configure_verl_logging
+from verl.trainer.utils.config import validate_config
+from verl.utils.distributed.device import auto_set_device, is_cuda_available
+from verl.utils.logger import configure_verl_logging
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -48,6 +56,8 @@ def run_ppo(config, task_runner_class) -> None:
         os.environ["VERL_FULL_DETERMINISM"] = "1"
         os.environ["VLLM_BATCH_INVARIANT"] = "1"
         os.environ["PYTHONHASHSEED"] = str(rollout_cfg.seed)
+    if batch_invariant_requested(config):
+        export_batch_invariant_env()
 
     trainer_logger = config.trainer.get("logger", [])
     if "rl_insight" in ([trainer_logger] if isinstance(trainer_logger, str) else trainer_logger or []):
@@ -64,12 +74,14 @@ def run_ppo(config, task_runner_class) -> None:
         runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
 
         if config.transfer_queue.enable:
-            # Add runtime environment variables for transfer queue
-            runtime_env_vars = runtime_env_kwargs.get("env_vars", {})
-            runtime_env_vars["TRANSFER_QUEUE_ENABLE"] = "1"
-            runtime_env_kwargs["env_vars"] = runtime_env_vars
+            # Set this on the defaults, not on ray_init.runtime_env: the latter is a struct
+            # DictConfig, so adding an `env_vars` key to it raises ConfigKeyError.
+            default_runtime_env.setdefault("env_vars", {})["TRANSFER_QUEUE_ENABLE"] = "1"
 
-        runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
+        # Platform settings (e.g. TPU's worker_process_setup_hook) sit between verl's defaults and the
+        # user's ray_kwargs.ray_init.runtime_env, so the user's config wins on conflicts.
+        platform_runtime_env = get_platform().get_ray_init_kwargs().get("runtime_env", {})
+        runtime_env = OmegaConf.merge(default_runtime_env, platform_runtime_env, runtime_env_kwargs)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         print(f"ray init kwargs: {ray_init_kwargs}")
         ray.init(**OmegaConf.to_container(ray_init_kwargs))
@@ -82,7 +94,7 @@ def run_ppo(config, task_runner_class) -> None:
         and config.global_profiler.get("steps") is not None
         and len(config.global_profiler.get("steps", [])) > 0
     ):
-        from verl.utils.import_utils import is_nvtx_available
+        from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
         nsight_options = OmegaConf.to_container(
@@ -100,6 +112,9 @@ def run_ppo(config, task_runner_class) -> None:
         ray.timeline(filename=timeline_json_file)
 
 
+STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S = float(os.getenv("VERL_STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S", "30"))
+
+
 @ray.remote
 class TaskRunnerV1:
     """V1 TaskRunner for PPO training."""
@@ -107,29 +122,46 @@ class TaskRunnerV1:
     def __init__(self):
         self.config = None
         self.trainer = None
-        self.agent_loop_manager = None
+        self.streaming_dataloader = None
 
-    def init_agent_loop_manager(self):
-        """Initialize the agent loop manager to generate sequences.
+        value = str(available_physical_cores())
+        os.environ["OMP_NUM_THREADS"] = value
+        torch.set_num_threads(int(value))
 
-        NOTE: User can customize their own agent loop manager, the only requirement is:
-        1. implement `generate_sequences` method
-        2. put agent loop outputs into TransferQueue
+    def init_streaming_dataloader(self):
+        """Spawn the actor that owns async train data, replay, and rollout dispatch.
+
+        Spawned before ``trainer.init()`` so train dataset / dataloader construction runs in parallel
+        with worker group and rollout engine initialization; rollout/teacher/reward clients are attached
+        once ``trainer.init()`` finishes setting them up.
         """
-        from verl.trainer.ppo.v1 import AgentLoopManagerTQ
+        from verl.trainer.ppo.v1.streaming_dataloader import create_streaming_dataloader_actor_cls
 
-        manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
-        if manager_class_fqn:
-            agent_loop_manager_cls = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
-        else:
-            agent_loop_manager_cls = AgentLoopManagerTQ
-
-        self.agent_loop_manager = agent_loop_manager_cls.create(
+        dataloader_cls = create_streaming_dataloader_actor_cls(self.config)
+        self.streaming_dataloader = dataloader_cls.options(
+            scheduling_strategy=NodeAffinitySchedulingStrategy(
+                node_id=ray.get_runtime_context().get_node_id(),
+                soft=False,
+            )
+        ).remote(
             config=self.config,
-            llm_client=self.trainer.get_llm_client(),
-            teacher_client=self.trainer.get_teacher_client(),
-            reward_loop_worker_handles=self.trainer.get_reward_handles(),
+            tokenizer=self.trainer.tokenizer,
+            processor=self.trainer.processor,
+            filter_groups_metric=self.trainer.filter_groups_metric,
         )
+
+    def _shutdown_streaming_dataloader(self):
+        if self.streaming_dataloader is None:
+            return
+        try:
+            ray.get(
+                self.streaming_dataloader.shutdown.remote(),
+                timeout=STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S,
+            )
+        except Exception:
+            logger.warning("StreamingDataloader shutdown failed during cleanup", exc_info=True)
+        finally:
+            ray.kill(self.streaming_dataloader)
 
     def run(self, config: DictConfig):
         """Run the PPO training process."""
@@ -149,19 +181,25 @@ class TaskRunnerV1:
         # initialize transfer queue
         tq.init(config.transfer_queue)
         succeeded = False
-        try:
+
+        def _finish_tracking():
+            tracking = getattr(self.trainer, "logger", None)
+            if tracking is not None:
+                tracking.finish(exit_code=0 if succeeded else 1)
+
+        with ExitStack() as stack:
+            stack.callback(tq.close)
+            stack.callback(self._shutdown_streaming_dataloader)
+            stack.callback(_finish_tracking)
+
             self.trainer = trainer_cls(config=config)
-            self.trainer.init()
-            self.init_agent_loop_manager()
-            self.trainer.fit(self.agent_loop_manager)
+            if (close_dataloaders := getattr(self.trainer, "close_dataloaders", None)) is not None:
+                stack.callback(close_dataloaders)
+            self.trainer.init_tokenizer()
+            self.init_streaming_dataloader()
+            self.trainer.init(streaming_dataloader=self.streaming_dataloader)
+            self.trainer.fit(streaming_dataloader=self.streaming_dataloader)
             succeeded = True
-        finally:
-            try:
-                tracking = getattr(self.trainer, "logger", None)
-                if tracking is not None:
-                    tracking.finish(exit_code=0 if succeeded else 1)
-            finally:
-                tq.close()
 
 
 @hydra.main(config_path="config", config_name="ppo_trainer", version_base=None)
@@ -181,16 +219,7 @@ def main(config):
         use_critic=need_critic(config),
     )
 
-    if config.trainer.use_v1:
-        run_ppo(config, task_runner_class=TaskRunnerV1)
-    else:
-        from verl.trainer.main_ppo_v0 import TaskRunner
-
-        logger.warning(
-            "Legacy trainer `main_ppo_v0.py` is deprecated, and wil be removed in v0.9.0."
-            "Please set `trainer.use_v1=True` in config to use V1 trainer."
-        )
-        run_ppo(config, task_runner_class=TaskRunner)
+    run_ppo(config, task_runner_class=TaskRunnerV1)
 
 
 if __name__ == "__main__":
