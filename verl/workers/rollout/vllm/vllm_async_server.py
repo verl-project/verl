@@ -1587,8 +1587,8 @@ class vLLMHttpServer:
 
         from verl.checkpoint_engine.vllm_weight_transfer import (
             DENSE_VLLM_BACKENDS,
+            QUANTIZED_WEIGHTS_ERROR,
             resolve_vllm_weight_transfer_backend,
-            validate_bf16_weights,
         )
 
         checkpoint_config = getattr(self.config, "checkpoint_engine", None)
@@ -1598,14 +1598,14 @@ class vLLMHttpServer:
             allow_delta_sharded=getattr(self, "rollout_mode", None) == RolloutMode.HYBRID,
         )
         if wt_backend in DENSE_VLLM_BACKENDS:
-            validate_bf16_weights(
-                engine_kwargs.get("dtype", self.config.dtype),
-                quantized=bool(
-                    self.config.quantization.enabled
-                    or engine_kwargs.get("quantization")
-                    or getattr(self.model_config.hf_config, "quantization_config", None)
-                ),
-            )
+            hf_config = self.model_config.hf_config
+            if (
+                self.config.quantization.enabled
+                or engine_kwargs.get("quantization")
+                or getattr(hf_config, "quantization_config", None)
+                or getattr(getattr(hf_config, "text_config", None), "quantization_config", None)
+            ):
+                raise ValueError(f"{QUANTIZED_WEIGHTS_ERROR}. Use an unquantized model and disable quantization.")
         if wt_backend is not None:
             existing_wtc = dict(engine_kwargs.get("weight_transfer_config") or {})
             existing_wtc["backend"] = wt_backend

@@ -19,7 +19,7 @@ Select `actor_rollout_ref.rollout.checkpoint_engine.backend` according to the de
 
 On Ascend, `vllm_nccl` requires a vLLM-Ascend build that exports `HCCLTrainerInitInfo` and registers the `hccl` trainer. The `releases/v0.30.0` branch used by verl's Ascend images supports the `npu_ipc` trainer but lacks the HCCL trainer API. For HCCL, use a build that includes this API (for example, `releases/v0.34.0`) with its matching vLLM version.
 
-The three-stage update (`start_weight_update`, `update_weights`, `finish_weight_update`) in verl's `vllm_ipc` and `vllm_nccl` paths requires BF16 weights. Set `actor_rollout_ref.rollout.dtype=bfloat16`, disable weight quantization and export BF16 tensors from the trainer. These paths reject other weight dtypes without casting them.
+The three-stage update (`start_weight_update`, `update_weights`, `finish_weight_update`) in verl's `vllm_ipc` and `vllm_nccl` paths requires unquantized weights. The trainer preserves the exported dtype, including FP16, BF16 and FP32. The GLM tests below use BF16.
 
 ## Run GLM-5.3-Flash
 

@@ -315,27 +315,23 @@ def test_non_dense_backends_skip_device_detection(monkeypatch):
 
 @pytest.mark.parametrize("device", ["cuda", "npu"])
 @pytest.mark.parametrize("backend", ["vllm_ipc", "vllm_nccl"])
-def test_three_stage_transfer_requires_bf16(monkeypatch, device, backend):
+def test_three_stage_transfer_preserves_dtype(monkeypatch, device, backend):
     _set_platform(monkeypatch, device)
-    for dtype in ("float16", torch.float32):
-        with pytest.raises(ValueError, match="three-stage.*only supports BF16 weights"):
-            CheckpointEngineRegistry.new(backend, bucket_size=1024, rollout_dtype=dtype)
-    engine = CheckpointEngineRegistry.new(backend, bucket_size=1024, rollout_dtype="bf16")
-    assert engine.rollout_dtype == torch.bfloat16
+    for dtype, expected in (("bf16", torch.bfloat16), ("float16", torch.float16), (torch.float32, torch.float32)):
+        engine = CheckpointEngineRegistry.new(backend, bucket_size=1024, rollout_dtype=dtype)
+        assert engine.rollout_dtype == expected
 
 
 def test_three_stage_transfer_checks_exported_weights(monkeypatch):
     _install_fake_vllm_weight_transfer(monkeypatch)
-    weights = [("w0", torch.ones(1, dtype=torch.bfloat16)), ("w1", torch.ones(1, dtype=torch.float16))]
+    weights = [("w0", torch.ones(1, dtype=torch.float16)), ("w1", torch.ones(1, dtype=torch.float32))]
     actor = SimpleNamespace(get_per_tensor_param=lambda **kwargs: (iter(weights), None))
-    source = VerlEngineWeightSource(actor, bf16_only=True)
-    with pytest.raises(ValueError, match="BF16 weights.*w1.*torch.float16"):
-        _ = source.metadata
-    weights[1] = ("w1", weights[1][1].bfloat16())
-    assert len(source.metadata) == 2
-    # Cached metadata must not hide a dtype change on the next update.
-    weights[1] = ("w1", torch.ones(1, dtype=torch.float32))
-    with pytest.raises(ValueError, match="BF16 weights.*w1.*torch.float32"):
+    source = VerlEngineWeightSource(actor, reject_quantized=True)
+    assert [meta.dtype for meta in source.metadata] == [torch.float16, torch.float32]
+    assert all(tensor is original for (_, tensor), (_, original) in zip(source.iter_full(), weights, strict=True))
+    # Cached metadata must not hide a quantized tensor on a later update.
+    weights[1] = ("w1", torch.quantize_per_tensor(weights[1][1], 0.1, 0, torch.qint8))
+    with pytest.raises(ValueError, match="does not support quantized weights.*w1.*torch.qint8"):
         list(source.iter_full())
 
 
@@ -954,19 +950,24 @@ def test_vllm_server_dense_backends(monkeypatch, device, key, expected):
     assert os.getenv("VLLM_RELOAD_MODE") == ("direct" if device == "cuda" else None)
     assert kwargs.get("additional_config", {}) == ({"rl_config": {"enabled": True}} if device == "npu" else {})
 
-    for override in ({"dtype": "float16"}, {"quantization": "fp8"}):
-        with pytest.raises(ValueError, match="only supports BF16 weights"):
-            server._preprocess_engine_kwargs(override)
+    override = {"dtype": "float16"}
+    server._preprocess_engine_kwargs(override)
+    assert override["dtype"] == "float16"
     server.config.dtype = "float32"
-    with pytest.raises(ValueError, match="only supports BF16 weights"):
-        server._preprocess_engine_kwargs({})
+    server._preprocess_engine_kwargs({})
     server.config.dtype = "bfloat16"
+    error = "three-stage.*does not support quantized weights"
+    with pytest.raises(ValueError, match=error):
+        server._preprocess_engine_kwargs({"quantization": "fp8"})
     server.config.quantization.enabled = True
-    with pytest.raises(ValueError, match="only supports BF16 weights"):
+    with pytest.raises(ValueError, match=error):
         server._preprocess_engine_kwargs({})
     server.config.quantization.enabled = False
     server.model_config.hf_config.quantization_config = {"quant_method": "fp8"}
-    with pytest.raises(ValueError, match="only supports BF16 weights"):
+    with pytest.raises(ValueError, match=error):
+        server._preprocess_engine_kwargs({})
+    server.model_config.hf_config = SimpleNamespace(text_config=server.model_config.hf_config)
+    with pytest.raises(ValueError, match=error):
         server._preprocess_engine_kwargs({})
 
 

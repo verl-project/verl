@@ -45,7 +45,7 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
 
 _NPU_BACKENDS = {"ipc": "npu_ipc", "nccl": "hccl"}
 DENSE_VLLM_BACKENDS = {*_NPU_BACKENDS, *_NPU_BACKENDS.values()}
-_BF16_ONLY = "verl's three-stage vLLM weight transfer only supports BF16 weights"
+QUANTIZED_WEIGHTS_ERROR = "verl's three-stage vLLM weight transfer does not support quantized weights"
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 _SPARSE_INDEX_LIMIT = 1 << 31
@@ -95,13 +95,6 @@ def _split_large_expert_delta(
         end = start + count
         yield part.name, part.shape, (indices[start:end] - part.src_elem_offset).int(), values[start:end]
         start = end
-
-
-def validate_bf16_weights(dtype: torch.dtype | str, *, quantized: bool = False) -> None:
-    """Check the effective weight format before starting a dense vLLM transfer."""
-    if quantized or not PrecisionType.is_bf16(dtype):
-        actual = "quantized weights" if quantized else f"dtype={dtype}"
-        raise ValueError(f"{_BF16_ONLY}, got {actual}. Set rollout.dtype=bfloat16 and disable weight quantization.")
 
 
 def _worker_backend(backend: str, *, require_device: bool = False) -> str:
@@ -246,13 +239,13 @@ class VerlEngineWeightSource(_WeightSourceBase):
         layered_summon: bool = False,
         use_local_shards: bool = False,
         trainer_world_size: int = 1,
-        bf16_only: bool = False,
+        reject_quantized: bool = False,
     ) -> None:
         self._engine = engine
         self._layered_summon = layered_summon
         self._use_local_shards = use_local_shards
         self._trainer_world_size = trainer_world_size
-        self._bf16_only = bf16_only
+        self._reject_quantized = reject_quantized
 
     @cached_property
     def metadata(self) -> list[Any]:
@@ -280,8 +273,8 @@ class VerlEngineWeightSource(_WeightSourceBase):
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in _iter_engine_params(self._engine, layered_summon=self._layered_summon):
-            if self._bf16_only and tensor.dtype != torch.bfloat16:
-                raise ValueError(f"{_BF16_ONLY}, got {name!r} with dtype={tensor.dtype}.")
+            if self._reject_quantized and tensor.is_quantized:
+                raise ValueError(f"{QUANTIZED_WEIGHTS_ERROR}, got {name!r} with dtype={tensor.dtype}.")
             yield name, tensor
 
     def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -416,16 +409,15 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         **trainer_kwargs: Any,
     ) -> None:
         self.vllm_backend = _worker_backend(self.vllm_backend, require_device=True)
-        if self.vllm_backend in DENSE_VLLM_BACKENDS:
-            validate_bf16_weights(rollout_dtype)
-            rollout_dtype = torch.bfloat16
         if self.vllm_backend == "hccl" and trainer_kwargs.get("use_load_plan"):
             raise ValueError("The vLLM-Ascend hccl trainer does not support use_load_plan=True")
         self.bucket_size = int(bucket_size)
         self.is_master = is_master
         self.rebuild_group = rebuild_group
         self.layered_summon = layered_summon
-        self.rollout_dtype = getattr(torch, rollout_dtype) if isinstance(rollout_dtype, str) else rollout_dtype
+        if isinstance(rollout_dtype, str):
+            rollout_dtype = getattr(torch, rollout_dtype, None) or PrecisionType.to_dtype(rollout_dtype)
+        self.rollout_dtype = rollout_dtype
         self.batch_gather = int(batch_gather)
         self.skip_seed = bool(skip_seed)
         self.trainer_kwargs = dict(trainer_kwargs)
@@ -489,7 +481,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                     layered_summon=self.layered_summon,
                     use_local_shards=(self.vllm_backend == "nccl_m2n"),
                     trainer_world_size=world_size,
-                    bf16_only=self.vllm_backend in DENSE_VLLM_BACKENDS,
+                    reject_quantized=self.vllm_backend in DENSE_VLLM_BACKENDS,
                 )
             source = self._weight_source
         init_info = _build_trainer_init_info(
