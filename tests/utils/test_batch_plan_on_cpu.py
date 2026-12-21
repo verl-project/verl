@@ -35,8 +35,8 @@ from verl.utils.tensor.batch_plan import (
     MICRO_PLAN_KEY,
     MINI_PLAN_KEY,
     BatchPlanSpec,
-    build_epoch_batch_layout,
     compile_batch_plan,
+    get_whole_balanced_layout,
     iterate_batch_plan,
     plan_micro_batches,
 )
@@ -61,7 +61,7 @@ def _seeded_plan(lengths, dp_size, mini_batch_size, spec, epochs=1, seed=42, dat
     local_batch = len(lengths) // dp_size
     samples_by_rank = [list(range(rank * local_batch, (rank + 1) * local_batch)) for rank in range(dp_size)]
     costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64))
-    layout = build_epoch_batch_layout(
+    layout = get_whole_balanced_layout(
         costs, samples_by_rank, mini_batch_size, epochs, seed, dataloader_kwargs, spec.force_group_size
     )
     return compile_batch_plan(lengths, layout, spec)
@@ -137,7 +137,9 @@ def test_epoch_layout_preserves_seeded_membership_with_noncontiguous_global_rows
     lengths = [2 + i % 7 for i in range(32)]
     rank_samples = [list(range(0, 32, 2))[::-1], list(range(1, 32, 2))]
     spec = BatchPlanSpec(max_token_len=32)
-    layout = build_epoch_batch_layout(lengths, rank_samples, 16, epochs=3, seed=17, dataloader_kwargs={"shuffle": True})
+    layout = get_whole_balanced_layout(
+        lengths, rank_samples, 16, epochs=3, seed=17, dataloader_kwargs={"shuffle": True}
+    )
     plans = compile_batch_plan(lengths, layout, spec)
     legacy = [
         list(

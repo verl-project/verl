@@ -21,7 +21,12 @@ import pytest
 import torch
 
 from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
-from verl.utils.tensor.batch_plan import BatchPlanSpec, build_epoch_batch_layout, compile_batch_plan, plan_micro_batches
+from verl.utils.tensor.batch_plan import (
+    BatchPlanSpec,
+    compile_batch_plan,
+    get_whole_balanced_layout,
+    plan_micro_batches,
+)
 from verl.utils.tensor.seqlen_balancing import calculate_workload, get_window_balanced_layout
 
 
@@ -123,7 +128,7 @@ def test_model_flops_changes_dp_assignment_within_the_same_window(qwen35_config,
         if explicit_windows:
             layout = get_window_balanced_layout(costs, [list(range(8))], 2)
         else:
-            layout = build_epoch_batch_layout(costs, [list(range(4)), list(range(4, 8))], mini_batch_size=8)
+            layout = get_whole_balanced_layout(costs, [list(range(4)), list(range(4, 8))], mini_batch_size=8)
         plans_by_model.append(compile_batch_plan(lengths, layout, spec, hf_config=hf_config))
     plans, legacy = plans_by_model
     assert {tuple(sorted(p["sample_indices"])) for p in plans} == {(0, 4, 5, 6), (1, 2, 3, 7)}

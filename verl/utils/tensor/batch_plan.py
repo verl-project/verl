@@ -132,7 +132,7 @@ def plan_micro_batches(
     return _plan_micro_batches(aligned_by_rank, costs_by_rank if costs is not None else None, spec)
 
 
-def build_epoch_batch_layout(
+def get_whole_balanced_layout(
     workload_list: Sequence[float] | torch.Tensor,
     samples_by_rank: list[list[int]],
     mini_batch_size: int,
@@ -141,7 +141,11 @@ def build_epoch_batch_layout(
     dataloader_kwargs: dict | None = None,
     group_size: int = 1,
 ) -> list[list[list[int]]]:
-    """Reproduce rank-seeded DataLoader membership, then balance each step in global row coordinates."""
+    """Build optimizer-step layouts from the whole batch's initial DP shards.
+
+    Reproduce rank-seeded DataLoader membership across epochs, then balance each
+    optimizer step in global sample coordinates.
+    """
     from torch.utils.data import DataLoader
 
     from verl.utils.tensor.seqlen_balancing import get_seqlen_balanced_partitions

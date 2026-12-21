@@ -102,8 +102,8 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.batch_plan import (
     DISPATCH_PLAN_KEY,
     BatchPlanSpec,
-    build_epoch_batch_layout,
     compile_batch_plan,
+    get_whole_balanced_layout,
     plan_micro_batches,
 )
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
@@ -1816,7 +1816,7 @@ class PPOTrainer(ABC):
         if spec is not None:
             try:
                 if worker_shuffle:
-                    layout = build_epoch_batch_layout(
+                    layout = get_whole_balanced_layout(
                         workloads,
                         partitions,
                         fixed_size,
