@@ -29,6 +29,7 @@ from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
 from verl.trainer.utils.skip import SkipManager
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import marked_timer
+from verl.workers.config.rollout import parse_remote_endpoints
 from verl.workers.engine_workers import DetachActorWorker
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerManager
 
@@ -51,6 +52,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     # Default for instances that bypass __init__ (e.g. test stubs): hybrid
     # replicas are enabled unless hybrid_rollout.enable_switch=False.
     _enable_hybrid_replicas = True
+    _supports_remote_rollout = True
     _standalone_pool_ref = None
 
     def __init__(self, config: DictConfig):
@@ -62,13 +64,35 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             f"training, but got train_batch_size={train_batch_size}, "
             f"parameter_sync_step={parameter_sync_step}, ppo_mini_batch_size={ppo_mini_batch_size}"
         )
-        assert config.actor_rollout_ref.rollout.nnodes > 0, "nnodes must be > 0 in separate async training"
-        assert config.actor_rollout_ref.rollout.n_gpus_per_node > 0, (
-            "n_gpus_per_node must be > 0 in separate async training"
+        remote_endpoints = parse_remote_endpoints(
+            OmegaConf.select(config, "actor_rollout_ref.rollout.remote.endpoints", default=None)
         )
+        if remote_endpoints:
+            ce_backend = config.actor_rollout_ref.rollout.checkpoint_engine.backend
+            custom_mod = config.actor_rollout_ref.rollout.checkpoint_engine.get("custom_backend_module", None)
+            if ce_backend != "vllm_remote_delta" and not custom_mod:
+                raise ValueError(
+                    "Cross-cluster rollout (actor_rollout_ref.rollout.remote.endpoints) requires "
+                    f"checkpoint_engine.backend='vllm_remote_delta' (or a custom_backend_module), got {ce_backend!r}"
+                )
+            if bool(OmegaConf.select(config, "trainer.v1.separate_async.hybrid_rollout.enable_switch", default=False)):
+                raise ValueError(
+                    "trainer.v1.separate_async.hybrid_rollout.enable_switch=True cannot be combined with "
+                    "cross-cluster actor_rollout_ref.rollout.remote.endpoints"
+                )
+        else:
+            if config.actor_rollout_ref.rollout.checkpoint_engine.backend == "vllm_remote_delta":
+                raise ValueError(
+                    "checkpoint_engine.backend='vllm_remote_delta' requires non-empty "
+                    "actor_rollout_ref.rollout.remote.endpoints"
+                )
+            assert config.actor_rollout_ref.rollout.nnodes > 0, "nnodes must be > 0 in separate async training"
+            assert config.actor_rollout_ref.rollout.n_gpus_per_node > 0, (
+                "n_gpus_per_node must be > 0 in separate async training"
+            )
         assert config.actor_rollout_ref.rollout.checkpoint_engine.backend not in ("naive", "vllm_ipc"), (
-            "please use nccl/nixl/mooncake/vllm_nccl/vllm_sparse_nccl/vllm_sharded_rdt/vllm_nccl_m2n, etc. "
-            "backend for separate async training"
+            "please use nccl/nixl/mooncake/vllm_nccl/vllm_sparse_nccl/vllm_sharded_rdt/vllm_nccl_m2n/"
+            "vllm_remote_delta, etc. backend for separate async training"
         )
         if need_reward_model(config):
             assert config.reward.reward_model.enable_resource_pool, (
@@ -442,9 +466,14 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     def _get_n_gpus_for_throughput(self) -> int:
         """Include standalone rollout GPUs in the throughput denominator."""
         trainer_gpus = self.resource_pool_manager.get_n_gpus()
-        rollout_gpus = (
-            self.config.actor_rollout_ref.rollout.n_gpus_per_node * self.config.actor_rollout_ref.rollout.nnodes
+        rollout_cfg = self.config.actor_rollout_ref.rollout
+        remote_endpoints = parse_remote_endpoints(
+            OmegaConf.select(self.config, "actor_rollout_ref.rollout.remote.endpoints", default=None)
         )
+        if remote_endpoints:
+            rollout_gpus = len(remote_endpoints) * LLMServerManager.replica_world_size(rollout_cfg)
+        else:
+            rollout_gpus = rollout_cfg.n_gpus_per_node * rollout_cfg.nnodes
         return trainer_gpus + rollout_gpus
 
     def switch_to_rollout(self, *, already_registered: bool = False):
