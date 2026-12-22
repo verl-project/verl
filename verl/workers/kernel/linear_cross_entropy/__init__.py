@@ -111,6 +111,8 @@ def linear_cross_entropy(
             - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"tilelang"``: TileLang fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"liger"``: Liger FLSCE / TP-FLSCE kernel (multi-label only without TP).
+            - ``"gluon"``: Triton Gluon fused kernel on AMD gfx950 GPUs (ROCm only, ``reduction="none"``,
+              any ``hidden_size``; unaligned H is zero-padded to a multiple of 128 internally).
             Defaults to ``"triton"``.
 
     Returns:
@@ -179,8 +181,33 @@ def linear_cross_entropy(
             softcap,
         )
 
+    if impl_backend == "gluon":
+        # ROCm-only backend (Triton Gluon with explicit AMD CDNA4 MFMA layouts), tuned for gfx950 (MI350X / MI355X).
+        # Imported lazily so that the gluon kernels and their Triton compile hook are only loaded when selected.
+        if hidden.device.type != "cuda" or torch.version.hip is None:
+            raise RuntimeError("The Gluon linear cross entropy backend requires a ROCm GPU")
+        arch = getattr(torch.cuda.get_device_properties(hidden.device), "gcnArchName", "")
+        if not arch.startswith("gfx950"):
+            raise RuntimeError(
+                f"The Gluon linear cross entropy backend requires an AMD gfx950 GPU (MI350X / MI355X), got {arch!r}"
+            )
+        if reduction != "none":
+            raise ValueError("The Gluon linear cross entropy backend only supports reduction='none'")
+
+        from .gluon import linear_cross_entropy as gluon_lce
+
+        return gluon_lce(
+            hidden,
+            weight,
+            labels,
+            float(temperature),
+            dist_process_group,
+            bias,
+            softcap,
+        )
+
     raise ValueError(
-        f"Unsupported linear cross entropy backend {impl_backend!r}; choose 'triton', 'liger', or 'tilelang'"
+        f"Unsupported linear cross entropy backend {impl_backend!r}; choose 'triton', 'liger', 'tilelang', or 'gluon'"
     )
 
 

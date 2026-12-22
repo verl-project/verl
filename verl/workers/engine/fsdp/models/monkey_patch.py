@@ -26,7 +26,7 @@
   ``DecoderLayer`` and ``GatedDeltaNet`` for packed ``cu_seqlens`` and
   context-parallel linear attention.
 - Fused LM-head kernels (``fused_kernel.py``): routes standard HF models
-  through ``fused_causal_lm_forward`` (``triton`` / ``liger`` / ``tilelang``)
+  through ``fused_causal_lm_forward`` (``triton`` / ``liger`` / ``tilelang`` / ``gluon``)
   inside FSDP2's forward/backward lifecycle, and re-exports the VeOmni fused
   head patcher.
 """
@@ -87,7 +87,7 @@ def apply_monkey_patch(
         ulysses_sp_size: The size of Ulysses sequence parallel.
         use_remove_padding: Whether to use remove padding.
         use_fused_kernels: Whether to use fused LM-head kernels.
-        fused_kernels_backend: The backend to use for fused kernels (``triton``, ``liger``, or ``tilelang``).
+        fused_kernels_backend: The backend to use for fused kernels (``triton``, ``liger``, ``tilelang``, or ``gluon``).
     """
     validate_ulysses_heads(model.config, ulysses_sp_size)
     if not use_remove_padding:
