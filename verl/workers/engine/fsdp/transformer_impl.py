@@ -40,6 +40,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.tensor.padding import build_attention_mask_from_nested
 from verl.utils.tensor.seqlen_balancing import ceildiv
+from verl.utils.tensor.torch_dtypes import PrecisionType
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
@@ -1100,9 +1101,15 @@ class FSDPEngine(BaseEngine):
         self._rollout_weight_quantizer = quantizer
 
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
-        """Full HF-keyed weights in training precision, before any rollout quantization."""
+        """HF-keyed weights, with an optional rollout dtype for large vocabulary shards."""
         kimi_model = self.model_config.hf_config.model_type == "kimi_k31"
         rollout_layout = kwargs.get("rollout_layout")
+        rollout_dtype = rollout_layout.get("dtype") if kimi_model and rollout_layout else None
+        vocab_export_dtype = (
+            PrecisionType.to_dtype(rollout_dtype)
+            if rollout_dtype not in (None, "auto") and self._rollout_weight_quantizer is None
+            else None
+        )
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
         # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
@@ -1168,6 +1175,10 @@ class FSDPEngine(BaseEngine):
 
             def iter_rollout_params():
                 for name, param in params.items():
+                    # Cast the large vocabulary shards before gathering; retain
+                    # FP32 masters and the dtype of intrinsic FP32 model state.
+                    if vocab_export_dtype is not None and name.endswith(("embed_tokens.weight", "lm_head.weight")):
+                        param = param.to(dtype=vocab_export_dtype)
                     if kimi_model and _is_kimi_packed_expert_param(name, param):
                         marked_name, local = export_kimi_packed_local_param(name, param, device, rollout_layout)
                         yield marked_name, local.detach()

@@ -34,6 +34,8 @@ actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.fsdp_plan.cpu_offload
 
 actor的通用`offload_policy=False`不表示Turbo CPU offload关闭；模型参数卸载与AdamWSwap的优化器状态交换是不同机制。
 
+使用FP32主权重与BF16 rollout时，词嵌入和LM head在all-gather前按rollout dtype转换，减少大词表同步缓冲。CPU主权重、checkpoint导出及模型原有FP32状态的精度不变。
+
 ## 环境与启动
 
 镜像构建见[Dockerfile.kimi_k31](../../../../docker/ascend/Dockerfile.kimi_k31)和[构建说明](../../../../docker/ascend/kimi_k31/README.md)。每个节点须使用相同环境、声明Ray资源`NPU:8`，并挂载相同的模型、数据和输出路径。脚本不创建容器或启动Ray。

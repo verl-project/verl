@@ -83,13 +83,24 @@ RUN cd /opt/FSDPTurbo && \
     python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/kimi-wheels . && \
     python3 -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/kimi-wheels/fsdp_turbo-*.whl
 
+# KDA uses these public Triton helpers with the image's existing compiler stack.
+ARG TRITON_ASCEND_KERNELS_REF=3a5148d63818c559015a3e79d084abee60c45ec9
+RUN git init /opt/triton-ascend-kernels && \
+    git -C /opt/triton-ascend-kernels remote add origin https://gitcode.com/Ascend/triton-ascend-kernels.git && \
+    git -C /opt/triton-ascend-kernels fetch --depth 1 origin "${TRITON_ASCEND_KERNELS_REF}" && \
+    git -C /opt/triton-ascend-kernels checkout --detach FETCH_HEAD && \
+    cd /opt/triton-ascend-kernels && \
+    python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/kimi-wheels . && \
+    python3 -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/kimi-wheels/triton_ascend_kernels-*.whl && \
+    printf '%s %s\n' https://gitcode.com/Ascend/triton-ascend-kernels.git "${TRITON_ASCEND_KERNELS_REF}" >> /opt/kimi-source-refs.txt
+
 # Build the checked-out PR. Do not replace it with a remote default branch.
 COPY . /opt/verl
 RUN sed -E '/^(triton-ascend==|numpy<)/d' /opt/verl/requirements-npu.txt > /tmp/verl-requirements.txt && \
     python3 -m pip install --no-cache-dir -c /opt/kimi-stack-constraints.txt -r /tmp/verl-requirements.txt && \
     python3 -m pip install --no-cache-dir --no-deps /opt/verl && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    python3 /opt/verl/docker/ascend/kimi_k31/check_runtime.py && \
+    python3 -c 'import importlib.util,importlib.metadata,json; modules=("verl","fsdp_turbo","fla_npu","triton_ascend_kernels","vllm_ascend"); assert all(importlib.util.find_spec(name) for name in modules); print(json.dumps({name:importlib.metadata.version(name) for name in ("vllm","vllm-ascend","fsdp-turbo","triton-ascend-kernels")}))' && \
     python3 -m pip freeze > /opt/kimi-python-packages.txt && \
     rm -rf /tmp/kimi-wheels /tmp/verl-requirements.txt
 

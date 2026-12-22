@@ -909,6 +909,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             "pipeline_model_parallel_size": getattr(self.config.rollout, "pipeline_model_parallel_size", None) or 1,
         }
         export_kwargs = {"rollout_layout": rollout_layout} if self._is_kimi_k31 else {}
+        if self._is_kimi_k31:
+            rollout_layout["dtype"] = self.config.rollout.dtype
 
         # 0. send_weights for disaggregated or vLLM-native checkpoint engines
         if effective_mode != "naive":
