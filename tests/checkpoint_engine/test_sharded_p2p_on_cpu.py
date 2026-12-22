@@ -655,6 +655,44 @@ def test_staging_resize_refreshes_only_transport_that_caches_registrations(monke
             engine.close()
 
 
+@pytest.mark.parametrize("growth", [False, True])
+def test_disconnect_failure_retries_unchanged_peer(monkeypatch, growth):
+    trainers, gens = _make_engines(1, 1)
+    trainer, receiver = trainers[0], gens[0]
+    try:
+        trainer.prepare()
+        meta = receiver.prepare()
+        trainer.init_process_group("trainer", 0, 1, [meta], 1)
+        transport = trainer.p2p
+        invalidate = transport.invalidate_peer
+
+        def fail_after_removal(peer):
+            invalidate(peer)
+            raise RuntimeError("disconnect failed")
+
+        def fail_restore(info):
+            raise RuntimeError("restore failed")
+
+        monkeypatch.setattr(transport, "refresh_peers_after_local_registration", lambda: True)
+        with monkeypatch.context() as faults:
+            faults.setattr(transport, "invalidate_peer", fail_after_removal)
+            faults.setattr(transport, "add_peer", fail_restore)
+            with pytest.raises(RuntimeError, match="disconnect failed"):
+                if growth:
+                    trainer._ensure_send_capacity(1 << 20)
+                else:
+                    trainer.init_process_group("trainer", 0, 1, [], 1)
+        assert meta.peer_id not in transport._peers
+        if growth:
+            trainer._ensure_send_capacity(1)  # A smaller retry fits the retained ring.
+        else:
+            trainer.init_process_group("trainer", 0, 1, [meta], 1)
+        assert meta.peer_id in transport._peers
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+
+
 def test_layout_export_hook_primes_once_and_replays_fresh_values():
     calls = []
 

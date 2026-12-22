@@ -138,8 +138,12 @@ class P2PEngine(ABC):
 
     @abstractmethod
     def unregister(self, mem: MemHandle) -> None:
-        """Release a registration. Failure is logged, never raised: NIXL reports
-        ``no available backends for mem type 'DRAM_SEG'`` on teardown in some containers."""
+        """Release a registration according to the backend's completion contract.
+
+        NIXL logs teardown failures on a best-effort basis. HIXL raises if release
+        is unconfirmed. On failure, retain the handle and backing storage until
+        a retry succeeds. Do not reuse the storage or finalize the transport.
+        """
 
     def _bind_region(self, mem: MemHandle, peer: str) -> None:
         """Attach a :class:`RemoteRegion` to ``mem`` when this engine is a ``target``."""

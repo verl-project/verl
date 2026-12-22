@@ -349,6 +349,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self.reg_mems: list[Any] = []
         self.regions: list[RemoteRegion] = []
         self.peers: dict[str, _Peer] = {}
+        self._pending_peer_restore: set[str] = set()
         self.peer_order: list[str] = []
         self.role: Optional[str] = None
         self.rank: Optional[int] = None
@@ -554,6 +555,18 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             # Withdraw the entire ring while keeping failed handles and allocator references.
             raise first_error
 
+    def _invalidate_peer(self, name: str) -> None:
+        # HIXL can withdraw the registration before native disconnect fails.
+        self._pending_peer_restore.add(name)
+        self.p2p.invalidate_peer(name)
+
+    def _restore_peers(self) -> None:
+        for name in tuple(self._pending_peer_restore):
+            added = self.p2p.add_peer(self.peers[name].meta.p2p_info)
+            if added != name:
+                raise RuntimeError(f"sharded_p2p: peer id mismatch {added!r} != {name!r}")
+            self._pending_peer_restore.remove(name)
+
     def _ensure_send_capacity(self, nbytes: int) -> None:
         """Trainer only: grow the staging buffers to ``nbytes``.
 
@@ -564,6 +577,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         buffers, so the advertised ``bucket_size`` is unchanged.
         """
         if self.bufs and self.bufs[0].numel() >= nbytes:
+            if self._pending_peer_restore:
+                self._restore_peers()
             return
         assert not self._inflight, "sharded_p2p: cannot resize staging buffers with transfers in flight"
         new = align_up(nbytes, 1 << 20)
@@ -572,19 +587,19 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self._alloc_size = max(self._alloc_size, new)
         assert self.p2p is not None
         refresh = self.p2p.refresh_peers_after_local_registration()
-        if refresh:
-            for peer in self.peers.values():
-                self.p2p.invalidate_peer(peer.name)
         try:
+            if refresh:
+                for name in self.peers:
+                    self._invalidate_peer(name)
             self._free_buffers()
             self._alloc_buffers(new)
-        finally:
-            if refresh:
-                # add_peer only records the connection info. The next write opens the new link.
-                for peer in self.peers.values():
-                    peer_id = self.p2p.add_peer(peer.meta.p2p_info)
-                    if peer_id != peer.name:
-                        raise RuntimeError(f"sharded_p2p: peer id mismatch {peer_id!r} != {peer.name!r}")
+        except BaseException:
+            try:
+                self._restore_peers()
+            except Exception:
+                logger.exception("Peer restoration deferred until retry")
+            raise
+        self._restore_peers()
 
     @classmethod
     def build_topology(cls, actor_wg_world_size: int, rollout_world_size: int, metadata: list[ShardedP2PWorkerMeta]):
@@ -624,16 +639,21 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             name = meta.peer_id
             seen.add(name)
             new_order.append(name)
-            prev = self.peers.get(name)
-            if prev is not None and prev.meta.p2p_info != meta.p2p_info:
-                self.p2p.invalidate_peer(name)
-            added = self.p2p.add_peer(meta.p2p_info)
-            assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
-            self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
-            if prev is not None:
-                prev.meta = meta
-                prev.rank = i
+            if name in self.peers:
+                prev_meta = self.peers[name].meta
+                if prev_meta.p2p_info != meta.p2p_info:
+                    self._invalidate_peer(name)
+                if name in self._pending_peer_restore:
+                    added = self.p2p.add_peer(meta.p2p_info)
+                    assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
+                self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
+                self._pending_peer_restore.discard(name)
+                self.peers[name].meta = meta
+                self.peers[name].rank = i
             else:
+                added = self.p2p.add_peer(meta.p2p_info)
+                assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
+                self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
                 self.peers[name] = _Peer(meta=meta, name=name, rank=i)
             if meta.num_buffers != self.num_buffers or meta.bucket_size != self.bucket_size:
                 raise ValueError(
@@ -642,8 +662,9 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 )
         for name in list(self.peers):
             if name not in seen:
-                self.p2p.invalidate_peer(name)
+                self._invalidate_peer(name)
                 self.channel.disconnect_peer(name)
+                self._pending_peer_restore.discard(name)
                 del self.peers[name]
         self.peer_order = new_order
         logger.info(
@@ -692,6 +713,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             self.channel.close()
             self.channel = None
         self.peers.clear()
+        self._pending_peer_restore.clear()
         self.peer_order.clear()
         self._layouts_by_digest.clear()
 
