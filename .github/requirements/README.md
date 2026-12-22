@@ -25,7 +25,7 @@ HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 OMP_NUM_THREADS=2 \
   tests/workers/test_fsdp_hf_export_layout_on_cpu.py \
   tests/workers/rollout/test_vllm_moe_param_converter_on_cpu.py \
   tests/workers/test_fsdp_rollout_quantizer_on_cpu.py \
-  tests/checkpoint_engine/test_sharded_nixl_layout_on_cpu.py \
+  tests/checkpoint_engine/test_sharded_p2p_layout_on_cpu.py \
   --junitxml=ergo-export.xml
 ```
 

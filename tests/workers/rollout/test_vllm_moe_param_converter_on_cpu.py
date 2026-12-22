@@ -15,7 +15,7 @@
 
 import torch
 
-from verl.checkpoint_engine.sharded_nixl_layout import expand_fused_moe_entry
+from verl.checkpoint_engine.sharded_p2p_layout import expand_fused_moe_entry
 from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
 
 
