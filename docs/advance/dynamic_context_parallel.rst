@@ -1,7 +1,7 @@
 Dynamic Context Parallelism
 ===========================
 
-Last updated: 07/26/2026.
+Last updated: 12/22/2026.
 
 Dynamic Context Parallelism (DCP) lets the Megatron engine choose a context
 parallel size for each packed micro-batch. It replaces verl's previous
@@ -66,6 +66,13 @@ verl records the original sample IDs and restores their order after the
 pipeline schedule. Losses continue to use verl's native loss functions and
 Megatron-Core's per-token loss callback; DCP does not define a separate loss
 implementation.
+
+When V1 pads a training batch with whole synthetic samples, the scheduler
+keeps their full lengths for placement. For text MoE actors with
+``moe_z_loss_coeff`` enabled, static and dynamic CP use the V1 padding tag
+to exclude those samples from router z-loss and routed-token counts.
+Real prompts and fully masked real responses still count. This handling
+does not cover MTP, expert-bias updates or quantile balancing.
 
 Current limitations
 -------------------
