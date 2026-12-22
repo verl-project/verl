@@ -80,6 +80,8 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
         if spec.get("verify"):
             _verify_dense(model, spec["params"], values, bool(spec.get("is_last")))
             return
+        # A recovery seed supersedes any verification sweep interrupted mid-stream.
+        _VERIFY_STATS.update(params=0, pieces=[], by_param={})
         _apply_dense(model, spec["params"], values)
         return
 

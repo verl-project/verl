@@ -444,6 +444,23 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         # three collectives per parameter).
         self.batch_gather = int(batch_gather)
 
+    def reset_after_failure(self) -> None:
+        """Discard this attempt's diff base and transport before the next group is built."""
+        # Even non-broadcast trainer ranks advanced their snapshots. They must all
+        # enter the same full-export collectives and restart the verification cadence.
+        self._shard_seeded = False
+        self._steady_count = 0
+        if getattr(self, "rank", None) is None:
+            return
+        # A failed commit skips normal teardown. Reuse the transport's own
+        # finalizer (NCCL or HCCL), even for groups normally kept across steps.
+        rebuild = self.rebuild_group
+        try:
+            self.rebuild_group = True
+            self.finalize()
+        finally:
+            self.rebuild_group = rebuild
+
     def _verify_due(self) -> bool:
         """True on every K-th steady sync when constructed with ``verify_every=K``."""
         if self.verify_every <= 0:

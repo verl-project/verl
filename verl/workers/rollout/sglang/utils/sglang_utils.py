@@ -526,6 +526,44 @@ def broadcast_pyobj(
         return data
 
 
+async def apply_delta_flushes(flushes, gather_flush, engine) -> int:
+    """Keep receiving and gathering after a TP leader's HTTP failure, without applying more weights.
+
+    Exiting early would leave peers blocked in the next broadcast or TP gather.
+    Non-leaders pass no engine and only participate in the collectives.
+    """
+
+    async def checked(request):
+        response = await request
+        if isinstance(response, dict) and response.get("success") is False:
+            raise RuntimeError(f"SGLang rejected delta weight update: {response.get('message')}")
+
+    error = None
+    applied = 0
+    if engine is not None:
+        try:
+            await checked(engine.begin_weight_update())
+        except Exception as exc:
+            error = exc
+    started = engine is not None and error is None
+    try:
+        for named, is_last in flushes:
+            request = gather_flush(named, flush_cache=is_last)
+            if engine is not None and error is None:
+                try:
+                    await checked(engine.update_weights_from_tensor(request))
+                except Exception as exc:
+                    error = exc
+            del request, named
+            applied += 1
+        if error is not None:
+            raise error
+    finally:
+        if started:
+            await checked(engine.end_weight_update())
+    return applied
+
+
 def _compact_for_bucket(tensor: torch.Tensor) -> torch.Tensor:
     """Return a tensor safe to retain in a weight-sync bucket without pinning extra memory.
 

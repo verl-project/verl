@@ -96,7 +96,19 @@ checkpoint engine (including the V1 ``separate_async`` trainer).
 - **Seeding**: the first sync is an explicit **dense** pass — the raw weights stream through the same
   bucketed wire with no positions attached (values only), populating the trainer-side snapshot as they
   go — so a dummy-initialized rollout gets a correct base without any sparse-encoding overhead.
-  Subsequent syncs are sparse.
+  Subsequent successful updates are sparse.
+
+### Retrying a failed ``delta_sharded`` update (SGLang)
+
+If applying an update fails, keep generation paused and call ``CheckpointEngineManager.update_weights``
+again on the same manager once the failure is resolved. The manager does not retry in a loop. On the next
+update it resets the transfer group and sends a **dense seed** from the current trainer weights, even for
+an unchanged step. This replaces any partially installed weights before sparse updates resume. A failed
+reseed leaves generation blocked and the next attempt retries the seed.
+
+Recovery requires the same participating workers and a working transport. If the previous attempt still
+has outstanding worker calls, the manager refuses to start a competing transfer. A hung collective or a
+lost process still requires external recovery. This does not change native ``vllm_sparse_nccl``.
 
 ## Backend
 

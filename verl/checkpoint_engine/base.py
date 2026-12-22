@@ -535,6 +535,7 @@ class CheckpointEngineManager:
         # if those paths need it
         self._weights_dirty = False
         self._applied_global_steps = None
+        self._pending_delta_workers: list[asyncio.Future] = []
 
         self._update_ticket = None
         self._background_loop = asyncio.new_event_loop()
@@ -809,6 +810,25 @@ class CheckpointEngineManager:
             await self.resume_generation_replicas()
         return self._merge_sync_metrics(results)
 
+    async def _wait_for_workers(self, *refs):
+        """Surface the first error promptly, but never reset a still-running delta transfer."""
+        if self.backend != "delta_sharded":
+            return await asyncio.gather(*refs)
+        workers = [asyncio.ensure_future(ref) for ref in refs]
+        try:
+            return await asyncio.gather(*workers)
+        except Exception:
+            # gather does not cancel siblings. A failed peer can even strand a
+            # collective, so don't wait for those siblings to report the error.
+            self._pending_delta_workers = [worker for worker in workers if not worker.done()]
+            raise
+
+    async def _run_on_all_workers(self, rollout: RayWorkerGroup, method: str):
+        await self._wait_for_workers(
+            *self.actor_wg.execute_checkpoint_engine([method] * self.actor_wg.world_size),
+            *rollout.execute_checkpoint_engine([method] * rollout.world_size),
+        )
+
     async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
         # Salted external KV caches tell weights apart only by global_steps, and the shared KV store
         # is no longer wiped, so a weight change without a new version would serve stale KV.
@@ -825,7 +845,14 @@ class CheckpointEngineManager:
                 workers.extend(replica.workers)
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
-        if not self.backend_cls.support_publish_weights:
+        if self.backend == "delta_sharded" and self._weights_dirty:
+            # The failed attempt already paused generation and released the KV cache.
+            # Its sender snapshots may include weights that a receiver never installed.
+            if any(not worker.done() for worker in self._pending_delta_workers):
+                raise RuntimeError("Previous delta transfer is still running; retry once all workers have stopped")
+            self._pending_delta_workers.clear()
+            await self._run_on_all_workers(rollout, "reset_after_failure")
+        elif not self.backend_cls.support_publish_weights:
             # Coupled transports allocate receive buffers and start collectives in
             # build_process_group(), so preserve the original ordering: quiesce
             # rollout and release its KV cache before either of those operations.
@@ -838,6 +865,9 @@ class CheckpointEngineManager:
         rollout.fetch_rollout_layout()
 
         # 3. trainer publish weights
+        if self.backend == "delta_sharded":
+            # Publishing itself mutates the diff base, even if dispatch fails partway.
+            self._weights_dirty = True
         trainer_published = self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
 
         # 4. rollout consume weights
@@ -868,14 +898,10 @@ class CheckpointEngineManager:
 
         self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
-        results = await asyncio.gather(*trainer_published, *rollout_committed)
+        results = await self._wait_for_workers(*trainer_published, *rollout_committed)
+        await self._run_on_all_workers(rollout, "finalize")
         self._weights_dirty = False
         self._applied_global_steps = global_steps
-
-        await asyncio.gather(
-            *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),
-            *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
-        )
 
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()

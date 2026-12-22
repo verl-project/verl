@@ -39,6 +39,7 @@ from verl.workers.rollout.sglang.utils.quant_utils import (
 from verl.workers.rollout.sglang.utils.sglang_utils import (
     DEEPSEEK_V4_FUSION_GROUPS,
     SGLANG_LORA_NAME,
+    apply_delta_flushes,
     get_named_tensor_buckets,
     lora_base_kept_on_sleep,
     normalize_peft_config_for_sglang,
@@ -347,23 +348,14 @@ class ServerAdapter(BaseRollout):
         flush of the stream.
         """
         assert self._pd_role is None, "delta checkpoint engine does not support PD disaggregation"
-        if self._engine is not None and self._is_server_tp_leader():
-            await self._engine.begin_weight_update()
-        applied = 0
-        try:
-            for named, is_last in flushes:
-                await self._update_weights_delta_flush(named, flush_cache=is_last)
-                applied += 1
-                del named
-        finally:
-            if self._engine is not None and self._is_server_tp_leader():
-                await self._engine.end_weight_update()
-        if self._engine is not None and self._is_server_tp_leader() and global_steps is not None:
+        engine = self._engine if self._is_server_tp_leader() else None
+        applied = await apply_delta_flushes(flushes, self._gather_delta_flush, engine)
+        if engine is not None and global_steps is not None:
             await self.server_actor.set_global_steps.remote(global_steps)
         logger.info("delta apply v=%s flushes=%d (in-place via sglang loader)", global_steps, applied)
 
-    async def _update_weights_delta_flush(self, params_batch, flush_cache: bool) -> None:
-        """Hand one sparse flush to the colocated SGLang server via same-GPU CUDA IPC.
+    def _gather_delta_flush(self, params_batch, flush_cache: bool):
+        """Gather one flush's IPC handles and build the SGLang request on TP0.
 
         SPMD across the replica's CheckpointEngineWorkers: every rank serializes its
         local GPU copy, TP0 gathers the IPC handles and posts one
@@ -399,12 +391,11 @@ class ServerAdapter(BaseRollout):
             (group[0][0], LocalSerializedTensor(values=[part[1] for part in group]))
             for group in zip(*gathered, strict=True)
         ]
-        req = UpdateWeightsFromTensorReqInput(
+        return UpdateWeightsFromTensorReqInput(
             serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in range(tp_size)],
             load_format=LOADER_FQN,
             flush_cache=flush_cache,
         )
-        await self._engine.update_weights_from_tensor(req)
 
     def wrap_lora_params(self, peft_config: dict, weights: Generator[tuple[str, torch.Tensor]]):
         # peft config
