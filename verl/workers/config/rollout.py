@@ -192,6 +192,24 @@ class RolloutQuantizationConfig(BaseConfig):
 _SALTED_VLLM_KV_CONNECTORS = ("MooncakeStoreConnector", "OffloadingConnector", "LMCacheMPConnector", "HF3FSKVConnector")
 
 
+def _config_value(config: Any, name: str) -> Any:
+    return config.get(name) if isinstance(config, Mapping) else getattr(config, name, None)
+
+
+def _vllm_kwarg(engine_kwargs: Optional[Mapping[str, Any]], name: str, default: Any) -> Any:
+    """Value of a vLLM engine arg given as ``snake_case`` or ``dash-case``, else ``default``.
+
+    Both spellings reach vLLM as the same flag, so different values for the two are rejected.
+    """
+    engine_kwargs = engine_kwargs or {}
+    values = {engine_kwargs[key] for key in (name, name.replace("_", "-")) if engine_kwargs.get(key) is not None}
+    if len(values) > 1:
+        raise ValueError(
+            f"rollout vLLM engine kwargs set {name} twice with different values: {sorted(map(str, values))}."
+        )
+    return values.pop() if values else default
+
+
 def _check_salted_kv_connectors(engine_kwargs) -> None:
     vllm_kwargs = (engine_kwargs or {}).get("vllm", {}) or {}
     # Keys reach vLLM as CLI flags spelled as written, so both spellings set the connector.
@@ -321,6 +339,10 @@ class RolloutConfig(BaseConfig):
     max_num_batched_tokens: int = 8192
     logprobs_mode: Optional[str] = "processed_logprobs"
     scheduling_policy: Optional[str] = "fcfs"
+    # V1 async trainers: schedule a request resumed after a weight-sync abort before requests that
+    # have not started, oldest weight version first. vLLM needs scheduling_policy=priority; SGLang
+    # turns on priority scheduling without preemption.
+    prioritize_resumed_requests: bool = False
 
     # TODO: enable train_kwargs
     # train_sampling_config: SamplingConfig = field(default_factory=SamplingConfig)
@@ -426,6 +448,27 @@ class RolloutConfig(BaseConfig):
 
         if self.prompt_length <= 0:
             raise ValueError(f"rollout.prompt_length must be positive; got {self.prompt_length}.")
+
+        if self.prioritize_resumed_requests:
+            if self.name not in ("vllm", "sglang"):
+                raise ValueError(
+                    f"rollout.prioritize_resumed_requests supports vllm and sglang rollouts; got {self.name!r}."
+                )
+            if self.name == "vllm":
+                # engine_kwargs.vllm overrides scheduling_policy; with PD enabled, each role's kwargs are merged on top.
+                base = dict(self.engine_kwargs.get("vllm") or {})
+                launched = [base]
+                if _config_value(self.disaggregation, "enabled"):
+                    launched = []
+                    for role in ("prefill", "decode"):
+                        overrides = _config_value(self.disaggregation, f"{role}_engine_kwargs") or {}
+                        launched.append({**base, **{key: val for key, val in overrides.items() if val is not None}})
+                policies = {_vllm_kwarg(kwargs, "scheduling_policy", self.scheduling_policy) for kwargs in launched}
+                if policies != {"priority"}:
+                    raise ValueError(
+                        "rollout.prioritize_resumed_requests on vllm needs rollout.scheduling_policy=priority, "
+                        f"also after engine_kwargs overrides; got {sorted(map(str, policies))}."
+                    )
 
         if self.name != "trtllm" and self.expert_parallel_size > 1:
             assert self.expert_parallel_size == (self.tensor_model_parallel_size * self.data_parallel_size), (

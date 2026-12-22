@@ -174,11 +174,18 @@ class LLMServerClient:
             mm_processor_output = kwargs.pop("mm_processor_output", None)
             if self.config.actor_rollout_ref.rollout.name == "sglang":
                 video_data = mm_processor_output
-            # priority is only supported by vLLM rollout server.
+            # Lower priority values are scheduled first. vLLM always takes them and reads a missing one as 0.
+            # SGLang only orders its queue by them when prioritize_resumed_requests turns its priority
+            # scheduling on, and then ranks a request without one last, so 0 is sent as well.
             priority = kwargs.pop("priority", 0)
-            priority_kwargs = (
-                {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
-            )
+            rollout_config = self.config.actor_rollout_ref.rollout
+            if rollout_config.name == "vllm":
+                send_priority = priority != 0
+            else:
+                send_priority = rollout_config.name == "sglang" and getattr(
+                    rollout_config, "prioritize_resumed_requests", False
+                )
+            priority_kwargs = {"priority": priority} if send_priority else {}
             output: TokenOutput = await server.generate.remote(
                 request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
                 prompt_ids=prompt_ids,
@@ -199,6 +206,11 @@ class LLMServerClient:
                 server_id,
                 request_id=request_id,
             )
+
+
+# Priority offset for a resumed request: it puts every resumed request ahead of every request that has
+# not started (their priorities are the non-negative per-sample priorities, or 0).
+RESUMED_REQUEST_PRIORITY_OFFSET = 1 << 30
 
 
 class FullyAsyncLLMServerClient(LLMServerClient):
@@ -226,6 +238,9 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         """
         super().__init__(config=config, load_balancer_handle=load_balancer_handle, **kwargs)
         self._only_hybrid = only_hybrid
+        # Config stubs without a rollout section keep the default.
+        rollout_config = getattr(getattr(config, "actor_rollout_ref", None), "rollout", None)
+        self._prioritize_resumed = bool(getattr(rollout_config, "prioritize_resumed_requests", False))
 
     async def _acquire_server(self, request_id: str, **extra) -> tuple[str, ray.actor.ActorHandle]:
         # Atomic acquire: returns (server_id, handle) in one Ray RPC.
@@ -320,7 +335,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         num_cached_tokens = None
 
         while True:
-            # 1. generate tokens
+            # 1. generate tokens. A resumed request goes ahead of requests that have not started, oldest
+            # weights first: otherwise it waits behind fresh prompts and falls further behind the trainer.
+            if self._prioritize_resumed and min_global_steps is not None:
+                kwargs["priority"] = min_global_steps - RESUMED_REQUEST_PRIORITY_OFFSET
             output = await super().generate(
                 request_id=request_id,
                 prompt_ids=prompt_ids + final_output.token_ids,
