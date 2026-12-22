@@ -27,7 +27,7 @@ from uuid import uuid4
 
 import numpy as np
 import ray
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
@@ -39,6 +39,7 @@ from verl.workers.rollout.replica import (
     RolloutPoolTargets,
     RolloutReplica,
     TokenOutput,
+    abort_rollout_replicas,
     collect_rollout_pool_targets,
     get_rollout_replica_class,
 )
@@ -57,6 +58,52 @@ def _as_actor(cls: type["LLMServerManager"]) -> "ray.actor.ActorClass":
     the actor runs.
     """
     return ray.remote(cls).options(num_cpus=0)
+
+
+def _setup_rollout_kv_cache_pool(rollout_config) -> None:
+    """Start the job-level Mooncake master on the driver before the manager actor exists."""
+    if rollout_config is None or not hasattr(rollout_config, "get"):
+        return
+    pool = rollout_config.get("kv_cache_pool")
+    if pool is None or not bool(pool.get("enabled", False)):
+        return
+    if rollout_config.get("name") != "vllm":
+        return
+    from verl.workers.rollout.vllm.kv_cache_pool import setup_kv_cache_pool
+
+    setup_kv_cache_pool(rollout_config)
+
+
+def _apply_kv_cache_pool_address(rollout_config, source_config) -> None:
+    """Copy ``mooncake_master.address`` from ``source_config`` onto ``rollout_config``."""
+    if rollout_config is None or not hasattr(rollout_config, "get"):
+        return
+    pool = rollout_config.get("kv_cache_pool")
+    if pool is None or not bool(pool.get("enabled", False)):
+        return
+    if rollout_config.get("name") != "vllm":
+        return
+    master = pool.get("mooncake_master")
+    auto_start = True if master is None else bool(master.get("auto_start", True))
+    current = None if master is None else master.get("address")
+    if not auto_start or current:
+        return
+    address = None
+    if source_config is not None and hasattr(source_config, "get"):
+        source_pool = source_config.get("kv_cache_pool")
+        source_master = None
+        if source_pool is not None and hasattr(source_pool, "get"):
+            source_master = source_pool.get("mooncake_master")
+        if source_master is not None and hasattr(source_master, "get"):
+            address = source_master.get("address") or None
+    if not address:
+        raise ValueError(
+            "kv_cache_pool.mooncake_master.auto_start=True requires LLMServerManager.create "
+            "to start mooncake_master on the driver from actor_rollout_ref.rollout. "
+            "Enable kv_cache_pool on that config, or set auto_start=false and provide "
+            "mooncake_master.address or mooncake_store.config_path."
+        )
+    OmegaConf.update(rollout_config, "kv_cache_pool.mooncake_master.address", address, force_add=True)
 
 
 @dataclass
@@ -511,6 +558,8 @@ class LLMServerManager:
         Returns:
             The actor handle.
         """
+        rollout_config = getattr(getattr(config, "actor_rollout_ref", None), "rollout", None)
+        _setup_rollout_kv_cache_pool(rollout_config)
         if constructor_kwargs.get("load_balancer_cls") is None:
             router_config = load_router_config(getattr(config.actor_rollout_ref.rollout, "router_config_path", None))
             if router_config is not None:
@@ -645,6 +694,30 @@ class LLMServerManager:
             rollout_config: The rollout section they were launched with. It is
                 kept with the pool for :meth:`_register_pool_metrics`.
         """
+        # Independently routed pools cannot provide a shared pause barrier.
+        # Check before publishing endpoints, under the same lock as registration.
+        store = getattr(rollout_config, "kv_cache_pool", None)
+        if store and store.enabled:
+            for other in self._pools.values():
+                peer = getattr(other.rollout_config, "kv_cache_pool", None)
+                if not peer or not peer.enabled:
+                    continue
+                if all(
+                    getattr(cfg, "external_kv_cache_invalidation", "reset") == "salt"
+                    for cfg in (rollout_config, other.rollout_config)
+                ):
+                    continue
+                # Explicit JSON files may alias the same master on remote hosts.
+                addresses = {
+                    p.mooncake_master.address
+                    for p in (store, peer)
+                    if not p.mooncake_store.config_path and p.mooncake_master.address
+                }
+                if len(addresses) != 2:
+                    raise ValueError(
+                        "Independently paused rollout pools require distinct Mooncake master addresses "
+                        "or external_kv_cache_invalidation='salt' on both pools."
+                    )
         request_endpoints = [endpoint for replica in replicas for endpoint in replica.get_request_server_endpoints()]
         pool = RolloutPool(
             name=name,
@@ -801,6 +874,7 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             rollout_config = self.rollout_config
+            _apply_kv_cache_pool_address(rollout_config, self.rollout_config)
             self._check_pool_absent(self.HYBRID_POOL)
             self._check_metrics_config(rollout_config)
             replica_world_size = self.replica_world_size(rollout_config)
@@ -895,6 +969,7 @@ class LLMServerManager:
         async with self._pool_lock:
             self._check_pool_absent(self.STANDALONE_POOL)
             rollout_config = self.rollout_config if config is None else config.actor_rollout_ref.rollout
+            _apply_kv_cache_pool_address(rollout_config, self.rollout_config)
             model_config = self.model_config if config is None else config.actor_rollout_ref.model
             self._check_metrics_config(rollout_config)
             self._check_standalone_topology(rollout_config, self.rollout_config)
@@ -986,7 +1061,7 @@ class LLMServerManager:
         async with self._pool_lock:
             pool = self._pool(name)
             self.global_load_balancer.remove_servers(pool.server_addresses)
-            await asyncio.gather(*[replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
+            await abort_rollout_replicas(pool.replicas, reject_request=True)
             await asyncio.gather(*[replica.sleep() for replica in pool.replicas])
 
     async def _call_pool(self, name: str, method: str, **kwargs) -> None:
@@ -1008,11 +1083,13 @@ class LLMServerManager:
             reject_request: Fail requests that arrive while generation is blocked
                 instead of holding them until the next resume.
         """
-        await self._call_pool(name, "abort_all_requests", reject_request=reject_request)
+        async with self._pool_lock:
+            await abort_rollout_replicas(self._pool(name).replicas, reject_request=reject_request)
 
     async def resume_generation_pool(self, name: str) -> None:
         """Resume generation on the engines of a pool after :meth:`abort_pool`."""
-        await self._call_pool(name, "resume_generation")
+        async with self._pool_lock:
+            await self._call_pool(name, "resume_generation")
 
     async def release_kv_cache_pool(self, name: str) -> None:
         """Release only the KV cache memory of a pool, keeping its model weights in place."""

@@ -1037,6 +1037,26 @@ def test_metrics_registrations_take_turns(in_process_manager, monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("mode,address,allowed", [("reset", "a", False), ("salt", "a", True), ("reset", "b", True)])
+def test_shared_reset_requires_exclusive_master(in_process_manager, mode, address, allowed):
+    def config(host):
+        pool = SimpleNamespace(
+            enabled=True,
+            mooncake_master=SimpleNamespace(address=host),
+            mooncake_store=SimpleNamespace(config_path=None),
+        )
+        return SimpleNamespace(kv_cache_pool=pool, external_kv_cache_invalidation=mode)
+
+    manager = in_process_manager
+    manager._register_pool("hybrid", [], config("a"))
+    if allowed:
+        manager._register_pool("standalone", [], config(address))
+    else:
+        with pytest.raises(ValueError, match="distinct Mooncake"):
+            manager._register_pool("standalone", [], config(address))
+        assert "standalone" not in manager._pools
+
+
 def test_disable_pool_unroutes_then_rejects_then_sleeps(in_process_manager, monkeypatch):
     """``disable_pool`` takes the servers out of routing first, then aborts the
     in-flight requests with ``reject_request=True`` (late arrivals are rejected
