@@ -387,12 +387,14 @@ class CheckpointEngineWorker(Worker):
             self._rollout_layout_sent = True
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
-    async def update_weights(self, global_steps: int = None):
+    async def update_weights(self, global_steps: int = None, preserve_kv_cache: bool = False):
         weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
+        kwargs = {"preserve_kv_cache": True} if preserve_kv_cache else {}
         await self.server_adapter.update_weights(
             weights,
             global_steps=global_steps,
             wire_format=getattr(self.checkpoint_engine, "wire_format", "named_tensors"),
+            **kwargs,
         )
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
@@ -448,6 +450,9 @@ class RolloutPoolHandle:
 
     async def abort_all_requests(self, reject_request: bool = False):
         await self._manager.abort_pool.remote(self.name, reject_request=reject_request)
+
+    async def pause_generation(self):
+        await self._manager.pause_generation_pool.remote(self.name)
 
     async def resume_generation(self):
         await self._manager.resume_generation_pool.remote(self.name)
@@ -611,9 +616,15 @@ class CheckpointEngineManager:
 
     def _requires_global_steps(self, pool_targets: RolloutPoolTargets | None) -> bool:
         """Whether the rollout side tells weight versions apart by ``global_steps`` in a shared KV cache."""
-        if pool_targets is not None:
-            return pool_targets.requires_global_steps
-        return any(r.config.external_kv_cache_invalidation == "salt" for r in self.replicas)
+        if pool_targets is None:
+            pool_targets = collect_rollout_pool_targets(self.replicas)
+        return pool_targets.requires_global_steps
+
+    def _should_preserve_kv_cache(self, pool_targets: RolloutPoolTargets | None) -> bool:
+        """Whether every replica can pause in place and consume a full weight update without flushing KV."""
+        if pool_targets is None:
+            pool_targets = collect_rollout_pool_targets(self.replicas)
+        return pool_targets.preserve_kv_cache
 
     def add_replicas(self, replicas: list[RolloutReplica]):
         """Add rollout replicas to the manager for elastic scale up, will rebuild process group.
@@ -674,6 +685,14 @@ class CheckpointEngineManager:
             await self._rollout_pool.abort_all_requests(reject_request=reject_request)
             return
         await asyncio.gather(*[r.abort_all_requests(reject_request=reject_request) for r in self.replicas])
+
+    @auto_await
+    async def pause_generation_replicas(self):
+        """Pause generation in place without aborting requests or releasing KV cache."""
+        if self._rollout_pool is not None:
+            await self._rollout_pool.pause_generation()
+            return
+        await asyncio.gather(*[r.pause_generation() for r in self.replicas])
 
     @auto_await
     async def resume_generation_replicas(self):
@@ -825,12 +844,16 @@ class CheckpointEngineManager:
                 workers.extend(replica.workers)
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
+        preserve_kv_cache = self._should_preserve_kv_cache(pool_targets)
         if not self.backend_cls.support_publish_weights:
             # Coupled transports allocate receive buffers and start collectives in
             # build_process_group(), so preserve the original ordering: quiesce
             # rollout and release its KV cache before either of those operations.
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
+            if preserve_kv_cache:
+                await self.pause_generation_replicas()
+            else:
+                await self.abort_replicas()
+                await self.release_kv_cache_replicas()
 
         # 2. build process group
         self.build_process_group(rollout)
@@ -846,6 +869,7 @@ class CheckpointEngineManager:
                 rollout=rollout,
                 trainer_published=trainer_published,
                 global_steps=global_steps,
+                preserve_kv_cache=preserve_kv_cache,
             ),
             self._background_loop,
         )
@@ -860,14 +884,19 @@ class CheckpointEngineManager:
         rollout: RayWorkerGroup,
         trainer_published: list[ray.ObjectRef],
         global_steps: int | None,
+        preserve_kv_cache: bool = False,
     ):
         """Install a published weight version on rollout workers."""
         if self.backend_cls.support_publish_weights:
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
+            if preserve_kv_cache:
+                await self.pause_generation_replicas()
+            else:
+                await self.abort_replicas()
+                await self.release_kv_cache_replicas()
 
         self._weights_dirty = True
-        rollout_committed = rollout.update_weights(global_steps=global_steps)
+        update_kwargs = {"preserve_kv_cache": True} if preserve_kv_cache else {}
+        rollout_committed = rollout.update_weights(global_steps=global_steps, **update_kwargs)
         results = await asyncio.gather(*trainer_published, *rollout_committed)
         self._weights_dirty = False
         self._applied_global_steps = global_steps
@@ -877,7 +906,8 @@ class CheckpointEngineManager:
             *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
         )
 
-        await self.resume_kv_cache_replicas()
+        if not preserve_kv_cache:
+            await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()
         return self._merge_sync_metrics(results[: self.actor_wg.world_size])
 

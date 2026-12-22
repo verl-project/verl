@@ -49,11 +49,17 @@ _PREFIX_CACHE_NAMESPACE = uuid.uuid4().hex
 def prefix_cache_salt(config: RolloutConfig, global_steps: Optional[int]) -> Optional[str]:
     """Engine cache_salt for a request served by weights of ``global_steps``.
 
-    None under ``external_kv_cache_invalidation="reset"``, where verl resets caches instead.
+    None where verl resets caches instead: under ``external_kv_cache_invalidation="reset"``,
+    unless ``preserve_kv_cache`` keeps a versioned prefix cache across weight updates.
     The server computes the salt after its pause gate, so a request parked across a weight
     update is salted with the weights it actually runs on.
     """
-    if config.external_kv_cache_invalidation != "salt":
+    versioned = bool(
+        getattr(config, "preserve_kv_cache", False)
+        and getattr(config, "enable_prefix_caching", True)
+        and getattr(config, "prefix_cache_mode", "versioned") == "versioned"
+    )
+    if config.external_kv_cache_invalidation != "salt" and not versioned:
         return None
     # Set by RolloutReplica; without it, salts from different runs would collide in a shared store.
     assert config.prefix_cache_namespace, "prefix_cache_namespace is unset; servers must be launched by RolloutReplica"
@@ -396,6 +402,15 @@ class RolloutReplica(ABC):
             *[server.abort_all_requests.remote(reject_request=reject_request) for server in self.servers]
         )
 
+    @property
+    def supports_preserved_weight_updates(self) -> bool:
+        """Whether this replica can pause in place and keep KV across weight updates."""
+        return False
+
+    async def pause_generation(self):
+        """Pause generation in place without aborting requests or releasing KV cache."""
+        await asyncio.gather(*[server.pause_generation.remote() for server in self.servers])
+
     async def resume_generation(self):
         """Resume generation on all servers after abort_all_requests."""
         await asyncio.gather(*[server.resume_generation.remote() for server in self.servers])
@@ -446,6 +461,9 @@ class RolloutPoolTargets:
     """Whether any replica tells weight versions apart by ``global_steps`` in a shared KV
     cache. Every weight update must then carry ``global_steps``."""
 
+    preserve_kv_cache: bool = False
+    """Whether every replica can keep in-flight requests and KV alive during a full weight update."""
+
 
 def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolTargets:
     """Sum up :class:`RolloutPoolTargets` over the replicas of one pool."""
@@ -454,6 +472,7 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
     replica_world_sizes: list[int] = []
     wake_server_handles: list[ActorHandle] = []
     requires_global_steps = False
+    preserve_kv_cache = bool(replicas)
     for replica in replicas:
         worker_handles.extend(replica.workers)
         # Ordinary replicas expose one transfer target (their first server); backends with
@@ -469,13 +488,26 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
             replica_world_sizes.append(world_size)
             if free_cache_engine:
                 wake_server_handles.append(handle)
-        requires_global_steps |= replica.config.external_kv_cache_invalidation == "salt"
+        config = replica.config
+        versioned = bool(
+            getattr(config, "preserve_kv_cache", False)
+            and getattr(config, "prefix_cache_mode", "versioned") == "versioned"
+            and getattr(config, "enable_prefix_caching", True)
+        )
+        requires_global_steps |= config.external_kv_cache_invalidation == "salt" or versioned
+        preserve_kv_cache &= (
+            getattr(config, "preserve_kv_cache", False)
+            and getattr(replica, "rollout_mode", None) == RolloutMode.STANDALONE
+            and not getattr(getattr(config, "disaggregation", None), "enabled", False)
+            and bool(getattr(replica, "supports_preserved_weight_updates", False))
+        )
     return RolloutPoolTargets(
         worker_handles=worker_handles,
         server_handles=server_handles,
         replica_world_sizes=replica_world_sizes,
         wake_server_handles=wake_server_handles,
         requires_global_steps=requires_global_steps,
+        preserve_kv_cache=preserve_kv_cache,
     )
 
 

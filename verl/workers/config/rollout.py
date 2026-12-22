@@ -377,6 +377,12 @@ class RolloutConfig(BaseConfig):
 
     enable_prefix_caching: bool = True
 
+    # Keep in-flight standalone SGLang requests and their KV cache across full weight updates.
+    preserve_kv_cache: bool = False
+
+    # While preserving KV, isolate prefixes by weight version or share them across versions.
+    prefix_cache_mode: str = "versioned"
+
     # "reset" or "salt"; see rollout.yaml.
     external_kv_cache_invalidation: str = "reset"
 
@@ -456,6 +462,14 @@ class RolloutConfig(BaseConfig):
             raise ValueError(
                 f"rollout.external_kv_cache_invalidation must be 'reset' or 'salt', "
                 f"got {self.external_kv_cache_invalidation!r}"
+            )
+        if self.prefix_cache_mode not in ("versioned", "shared"):
+            raise ValueError(
+                f"rollout.prefix_cache_mode must be 'versioned' or 'shared', got {self.prefix_cache_mode!r}"
+            )
+        if self.preserve_kv_cache and self.name != "sglang":
+            raise ValueError(
+                f"rollout.preserve_kv_cache=True currently requires rollout.name='sglang', got {self.name!r}"
             )
 
         if self.pipeline_model_parallel_size > 1:
