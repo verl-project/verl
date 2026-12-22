@@ -1301,3 +1301,11 @@ def test_serialize_deserialize_zero_element_tensor_and_tensordict(shape, dtype):
     td_restored = deserialize_tensordict(serialize_tensordict(td))
     assert tuple(td_restored["empty"].shape) == shape
     assert td_restored["empty"].dtype == dtype
+
+
+def test_deserialize_empty_buffer_rejects_nonzero_shape():
+    """deserialize_single_tensor must reject an empty buffer when the declared shape has nonzero elements."""
+    from verl.protocol import deserialize_single_tensor
+
+    with pytest.raises(ValueError, match="Empty buffer"):
+        deserialize_single_tensor(("float32", (2, 3), b""))

@@ -244,6 +244,8 @@ def deserialize_single_tensor(arr: Any) -> torch.Tensor:
 
     buffer = bytearray(data)
     if len(buffer) == 0:
+        if torch.Size(shape).numel() != 0:
+            raise ValueError(f"Empty buffer cannot encode a tensor with shape {tuple(shape)}")
         return torch.empty(shape, dtype=torch_dtype)
     # Create uint8 array
     arr = torch.frombuffer(buffer, dtype=torch.uint8)
