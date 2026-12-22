@@ -109,6 +109,9 @@ class HCCLCheckpointEngine(CheckpointEngine):
         rollout_dtype (torch.dtype): The dtype of the weights received from rollout workers. Defaults to torch.bfloat16.
     """
 
+    # The group is kept across syncs: rollout fault tolerance renames it by the generation it sends.
+    needs_group_generation = True
+
     def __init__(
         self,
         bucket_size: int,

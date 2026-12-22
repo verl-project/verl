@@ -814,17 +814,17 @@ class TestSupervisor:
         assert pacing.try_acquire_state() == "cooldown"
 
     def test_applicability_gates(self, monkeypatch):
+        # Spelled out below on purpose: a name added here has to get its own refused row.
+        assert set(ft_module.FT_UNSUPPORTED_BACKENDS) == {"naive", "delta_sharded", "kimi_ckpt_engine"}
         for bad in [
             dict(name="trtllm"),
             dict(name="sglang"),  # the server-side restart contract is not implemented this phase
             dict(tensor_model_parallel_size=4, n_gpus_per_node=2),  # a replica that spans nodes
             dict(disaggregation=SimpleNamespace(enabled=True)),
-            dict(checkpoint_engine=SimpleNamespace(backend="delta_sharded")),
-            # Only the nccl engine rebuilds its group after a membership change; "hccl" is
-            # not a backend name (the hccl engine registers as "nccl" on Ascend).
+            # Engines that cannot reach a changed set of replicas; every other engine is admitted.
             *[
                 dict(checkpoint_engine=SimpleNamespace(backend=name))
-                for name in ("nixl", "kimi_ckpt_engine", "hccl", "naive", "")
+                for name in ("naive", "delta_sharded", "kimi_ckpt_engine")
             ],
             dict(engine_kwargs={"vllm": {"distributed_executor_backend": "ray"}}),
             dict(engine_kwargs={"vllm": {"weight_transfer_config": {"backend": "sharded_rdt"}}}),
@@ -877,13 +877,44 @@ class TestSupervisor:
         rollout_cfg = SimpleNamespace(name="vllm", nnodes=1, checkpoint_engine=SimpleNamespace(backend="nccl"))
         with pytest.raises(NotImplementedError, match="vLLM-native"):
             ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+        monkeypatch.undo()
 
-        # An engine without the fencing parameter would only fail at the first
-        # sync after a conviction.
-        strict_engine = type("StrictEngine", (), {"init_process_group": lambda self, rank, world_size: None})
-        monkeypatch.setattr(base_mod.CheckpointEngineRegistry, "get", lambda backend: strict_engine)
-        with pytest.raises(NotImplementedError, match="group_generation"):
+        # A name no engine registered is the registry's error ("hccl" is not a backend name: the
+        # hccl engine registers as "nccl" on Ascend).
+        for unknown in ("hccl", ""):
+            rollout_cfg = SimpleNamespace(name="vllm", nnodes=1, checkpoint_engine=SimpleNamespace(backend=unknown))
+            with pytest.raises(ValueError, match="not registered"):
+                ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+
+        # Every other engine is admitted as it is: the manager sends the fencing generation only to
+        # an engine that asks for it (needs_group_generation).
+        for backend in ("nccl", "sharded_p2p"):
+            rollout_cfg = SimpleNamespace(name="vllm", nnodes=1, checkpoint_engine=SimpleNamespace(backend=backend))
             ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+        plugin_engine = type("PluginEngine", (), {"init_process_group": lambda self, rank, world_size: None})
+        monkeypatch.setattr(base_mod.CheckpointEngineRegistry, "get", lambda backend: plugin_engine)
+        ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+
+        # A declaration and a signature that disagree are refused here: the fence is first sent
+        # after a conviction, so either mismatch would otherwise show only at that recovery.
+        asks_only = type(
+            "AsksOnly", (), {"needs_group_generation": True, "init_process_group": lambda self, rank: None}
+        )
+        monkeypatch.setattr(base_mod.CheckpointEngineRegistry, "get", lambda backend: asks_only)
+        with pytest.raises(NotImplementedError, match="takes none"):
+            ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+
+        takes_only = type("TakesOnly", (), {"init_process_group": lambda self, rank, group_generation=None: None})
+        monkeypatch.setattr(base_mod.CheckpointEngineRegistry, "get", lambda backend: takes_only)
+        with pytest.raises(NotImplementedError, match="does not set needs_group_generation"):
+            ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+
+        # A subclass that only forwards init_process_group to its base asks for the fence and takes it.
+        forwarding = type(
+            "Forwarding", (), {"needs_group_generation": True, "init_process_group": lambda self, *a, **kw: None}
+        )
+        monkeypatch.setattr(base_mod.CheckpointEngineRegistry, "get", lambda backend: forwarding)
+        ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
 
 
 class EngineDeadError(Exception):
@@ -988,6 +1019,7 @@ class TestDetection:
             await supervisor.detect_faults()  # it dies inside the sync: proven, so convicted now
             await asyncio.gather(*supervisor._recovery_tasks)
             assert (replica.restarts, supervisor.get_state("0")) == (0, ReplicaRuntimeState.ISOLATED)
+            assert supervisor.issued_member_convicted() and supervisor.is_convicted(replica)  # what the sync waits read
 
             if ends_with == "the in-flight bound":  # no completion notification ever comes
                 supervisor._weight_sync_issued_at -= ft_module._WEIGHT_SYNC_IN_FLIGHT_CAP_S + 1.0
@@ -996,6 +1028,7 @@ class TestDetection:
             await supervisor.detect_faults()  # a polling round retries the fenced replica
             await asyncio.gather(*supervisor._recovery_tasks)
             assert (replica.restarts, supervisor.get_state("0")) == (1, ReplicaRuntimeState.COLD_START)
+            assert not supervisor.issued_member_convicted()  # the rebuilt replica is no conviction
 
         asyncio.run(scenario())
 

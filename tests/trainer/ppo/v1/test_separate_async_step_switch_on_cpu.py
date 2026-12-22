@@ -172,11 +172,13 @@ def _construct_trainer(
     enable_switch: bool = True,
     disaggregation: bool = False,
     fault_tolerance: bool | None = None,
+    backend: str = "nccl",
 ):
     rollout = {
+        "name": "vllm",
         "nnodes": 1,
         "n_gpus_per_node": 8,
-        "checkpoint_engine": {"backend": "nccl"},
+        "checkpoint_engine": {"backend": backend},
         "disaggregation": {"enabled": disaggregation},
     }
     if fault_tolerance is not None:
@@ -446,6 +448,11 @@ def test_switching_rejects_rollout_fault_tolerance(monkeypatch):
 
     trainer = _construct_trainer(monkeypatch, fault_tolerance=False)
     assert trainer._enable_hybrid_replicas is True
+
+    # Without a hybrid pool the rule is the standalone pool's own, but that pool is created
+    # while the trainer initializes, so the trainer asks for the verdict here as well.
+    with pytest.raises(NotImplementedError, match="delta_sharded"):
+        _construct_trainer(monkeypatch, enable_switch=False, fault_tolerance=True, backend="delta_sharded")
 
 
 def test_disabled_switching_does_not_create_hybrid_replicas(monkeypatch):

@@ -1213,6 +1213,9 @@ def test_standalone_pool_mounts_the_fault_supervisor_only_when_enabled(in_proces
     # The pool states its mode for the trainer's weight updates; no other pool runs it.
     assert asyncio.run(manager.pool_fault_tolerance(manager.STANDALONE_POOL)) is enabled
     assert asyncio.run(manager.pool_fault_tolerance(manager.HYBRID_POOL)) is False
+    # The same scope for the read-back the trainer's commit wait polls.
+    assert manager.issued_member_convicted(manager.STANDALONE_POOL) is False
+    assert manager.issued_member_convicted(manager.HYBRID_POOL) is False
 
 
 def test_a_hanging_supervisor_probe_never_holds_up_a_request(in_process_manager, monkeypatch):
@@ -1263,7 +1266,7 @@ def test_supervised_pool_state_calls_skip_unsyncable_replicas_and_fail_on_a_reac
     manager = in_process_manager
     calls = _record_pool(manager, manager.STANDALONE_POOL)
     replica = manager._pools[manager.STANDALONE_POOL].replicas[0]
-    manager.fault_supervisor = SimpleNamespace(is_syncable=lambda r: r is replica)
+    manager.fault_supervisor = SimpleNamespace(is_syncable=lambda r: r is replica, is_convicted=lambda r: False)
 
     async def fail(reject_request=False):
         raise RuntimeError("engine gone")
@@ -1281,6 +1284,48 @@ def test_supervised_pool_state_calls_skip_unsyncable_replicas_and_fail_on_a_reac
     with pytest.raises(RuntimeError, match="engine gone"):
         asyncio.run(manager.sleep_pool(manager.HYBRID_POOL))
     assert ("sleep", 3) in hybrid_calls  # the failing replica's sibling was reached as well
+
+
+def test_a_reached_replica_convicted_while_a_pool_call_is_pending_is_dropped(in_process_manager, monkeypatch):
+    """A pool call drops a replica that is convicted while the call is pending on it — its
+    engine is gone, so the call, and the weight sync behind it, completes on the replicas
+    that answer instead of waiting for the trainer's bound — and keeps waiting for a replica
+    that is merely slow."""
+    manager = in_process_manager
+    monkeypatch.setattr(llm_server, "CONVICTED_MEMBER_POLL_S", 0.01)
+    calls = _record_pool(manager, manager.STANDALONE_POOL)
+    replica, sibling = manager._pools[manager.STANDALONE_POOL].replicas
+    convicted = set()
+    manager.fault_supervisor = SimpleNamespace(is_syncable=lambda r: True, is_convicted=lambda r: r in convicted)
+
+    async def _never(*args, **kwargs):
+        await asyncio.sleep(60)
+
+    def _slow(rank):
+        async def _call(*args, **kwargs):
+            await asyncio.sleep(0.05)  # several polls go by while the call is pending
+            calls.append(("resume_generation", rank))
+
+        return _call
+
+    async def _pool_call():
+        await asyncio.wait_for(manager.resume_generation_pool(manager.STANDALONE_POOL), timeout=5.0)
+
+    replica.resume_generation, sibling.resume_generation = _slow(0), _slow(1)
+    asyncio.run(_pool_call())
+    assert calls == [("resume_generation", 0), ("resume_generation", 1)]  # not convicted: both were waited for
+
+    calls.clear()
+    replica.resume_generation = _never
+
+    async def _convicted_meanwhile():
+        call = asyncio.create_task(_pool_call())
+        await asyncio.sleep(0.05)
+        convicted.add(replica)
+        await call
+
+    asyncio.run(_convicted_meanwhile())
+    assert calls == [("resume_generation", 1)]  # the sibling was waited for; the convicted replica was dropped
 
 
 def test_weight_transfer_targets_carry_the_fencing_state_under_fault_tolerance(in_process_manager):

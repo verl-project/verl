@@ -146,6 +146,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
             keeps the group at one sender (actor rank 0) plus the rollout workers.
     """
 
+    # The group is kept across syncs: rollout fault tolerance renames it by the generation it sends.
+    needs_group_generation = True
+
     def __init__(
         self,
         bucket_size: int,

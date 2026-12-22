@@ -38,6 +38,7 @@ from verl.utils.logger.logging_utils import update_prometheus_config_async
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout.fault_tolerance import (
+    CONVICTED_MEMBER_POLL_S,
     EngineRecovery,
     is_engine_failure,
     make_engine_recovery,
@@ -1370,13 +1371,45 @@ class LLMServerManager:
         replicas a weight update can use: a replica that is being restarted
         must not stop the others from being aborted, released or resumed. A
         failure on a replica that is reached fails the call, as it does without
-        fault tolerance.
+        fault tolerance; a replica that is convicted while the call is pending
+        is dropped from it instead (see :meth:`_call_replica`).
         """
         replicas = self._pool(name).replicas
         supervisor = self.fault_supervisor
-        if name == self.STANDALONE_POOL and supervisor is not None:
-            replicas = [replica for replica in replicas if supervisor.is_syncable(replica)]
-        await asyncio.gather(*[getattr(replica, method)(**kwargs) for replica in replicas])
+        if name != self.STANDALONE_POOL or supervisor is None:
+            await asyncio.gather(*[getattr(replica, method)(**kwargs) for replica in replicas])
+            return
+        reached = [replica for replica in replicas if supervisor.is_syncable(replica)]
+        await asyncio.gather(*[self._call_replica(replica, method, **kwargs) for replica in reached])
+
+    async def _call_replica(self, replica: RolloutReplica, method: str, **kwargs) -> None:
+        """Run an async method on one replica of the supervised standalone pool.
+
+        The call is polled rather than awaited, so that a replica convicted
+        while it is pending is dropped: its engine is gone, so it would
+        otherwise hold the call, and the weight sync behind it, until the
+        trainer's bound runs out. This holds for every pool call, weight-sync
+        or not. A replica convicted as a member of the sync in flight is held
+        ISOLATED until that sync ends, so the poll always sees it; one
+        convicted outside a sync may be RESTARTING by the next poll, and a
+        call pending on it then fails as it does without the poll.
+        """
+        call = asyncio.ensure_future(getattr(replica, method)(**kwargs))
+        try:
+            while True:
+                done, _ = await asyncio.wait({call}, timeout=CONVICTED_MEMBER_POLL_S)
+                if done:
+                    call.result()
+                    return
+                if self.fault_supervisor.is_convicted(replica):
+                    logger.warning(
+                        "replica %s: dropped from %s — convicted while the call was pending",
+                        replica.replica_rank,
+                        method,
+                    )
+                    return
+        finally:
+            call.cancel()  # nothing once the call has ended; ends the local wait if the caller is cancelled
 
     async def sleep_pool(self, name: str) -> None:
         """Sleep the engines of a pool: free weight and KV cache device memory."""
@@ -1424,6 +1457,17 @@ class LLMServerManager:
             return collect_rollout_pool_targets(self._pool(name).replicas)
         targets = collect_rollout_pool_targets(await supervisor.probe_syncable_replicas())
         return replace(targets, group_generation=self._group_generation, fatal_error=self._fatal_error)
+
+    def issued_member_convicted(self, name: str) -> bool:
+        """Whether a replica the pool issued for its in-flight weight sync has been
+        convicted since, so that the sync can stop waiting on it.
+
+        Read-only: unlike the sync entry it runs no detection round and leaves
+        the in-flight bookkeeping alone."""
+        supervisor = self.fault_supervisor
+        if name != self.STANDALONE_POOL or supervisor is None:
+            return False
+        return supervisor.issued_member_convicted()
 
     async def pool_fault_tolerance(self, name: str) -> bool:
         """Whether the pool runs rollout.fault_tolerance, in which case a weight
