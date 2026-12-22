@@ -205,6 +205,27 @@ def test_cpu_sender_ack_timeout_raises():
     assert not sender._receiver_gone
 
 
+@pytest.mark.parametrize("path", ["buffer", "oversized"])
+def test_cpu_sender_completes_ipc_event_before_sending_handle(path):
+    """The receiver's stream waits on the event reduce_tensor records, so the sender completes it before
+    blocking on ZMQ; otherwise the receiver can hang (seen on WSL)."""
+    module = _transfer_module()
+    calls = []
+    module.get_torch_device = lambda: types.SimpleNamespace(synchronize=lambda: calls.append("sync"))
+    module.get_device_name = lambda: "cpu"
+    module.get_device_id = lambda: 0
+    module.reduce_tensor = lambda _tensor: calls.append("export") or (None, ())
+    sender = module.BucketedWeightSender("ipc:///tmp/test-bwt-unused.sock", bucket_size_mb=1)
+    sender._request = lambda _message, _phase: calls.append("send")
+
+    if path == "buffer":
+        sender._init_buffer()
+    else:
+        sender._direct_send_large_weight("large", torch.ones(4))
+
+    assert calls[calls.index("export") :] == ["export", "sync", "send"]
+
+
 def test_cpu_receiver_preserves_decode_failure(monkeypatch):
     receiver = _transfer_module().BucketedWeightReceiver("ipc:///tmp/unused.sock", torch.device("cpu"), use_shm=True)
     socket = _ReceiveFailureSocket()

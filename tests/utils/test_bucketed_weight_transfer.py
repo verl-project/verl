@@ -90,12 +90,12 @@ class _BucketReplyFails:
         self.last = message
         return self.socket.send_pyobj(message, **kwargs)
 
-    def recv(self, *args):
+    def recv(self, *args, **kwargs):
         is_target = isinstance(self.last, dict) and "bucket_meta" in self.last and self.last["is_last"] is self.on_last
         if is_target and not self.failed:
             self.failed = True
             raise ValueError("producer failed")
-        return self.socket.recv(*args)
+        return self.socket.recv(*args, **kwargs)
 
 
 def test_sender_accepts_strided_tensor(monkeypatch):

@@ -72,6 +72,14 @@ def _raise_on_receiver_error(response: bytes) -> None:
         raise RuntimeError(f"weight receiver failed: {detail}")
 
 
+def _export_ipc_handle(tensor: torch.Tensor) -> tuple:
+    """Export a CUDA IPC handle and complete the event it records. The receiver's stream waits on that event
+    before opening the handle; on WSL the event can stay unsubmitted while this process blocks on ZMQ."""
+    handle = reduce_tensor(tensor)
+    get_torch_device().synchronize()
+    return handle
+
+
 class TensorMetadata(TypedDict):
     name: str
     shape: torch.Size
@@ -260,7 +268,7 @@ class BucketedWeightSender:
         buffer, shm = None, None
         if not self.use_shm:
             buffer = torch.empty(self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}")
-            comm_metadata = reduce_tensor(buffer)
+            comm_metadata = _export_ipc_handle(buffer)
         else:
             import uuid
 
@@ -336,7 +344,7 @@ class BucketedWeightSender:
             # rebuild_ipc receives an accelerator IPC handle instead of a 5-tuple CPU handle.
             weight = weight.to(f"{get_device_name()}:{get_device_id()}")
         get_torch_device().synchronize()
-        handle = reduce_tensor(weight)
+        handle = _export_ipc_handle(weight)
         bucket_meta: dict[str, TensorMetadata] = {}
         bucket_meta[name] = {
             "name": name,
