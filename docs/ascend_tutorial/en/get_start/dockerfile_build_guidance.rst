@@ -7,7 +7,11 @@ Last updated: 12/22/2026.
 Obtaining Images and Public Image Addresses
 -------------------------------------------
 
-Ascend hosts the daily-built A2/A3/950 images in `quay.io/ascend/verl <https://quay.io/repository/ascend/verl?tab=tags&tag=latest>`_, built using the `Dockerfile <https://github.com/verl-project/verl/tree/main/docker/ascend>`_.
+Ascend builds images for A2, A3, and 950 daily using the `Ascend Dockerfiles <https://github.com/verl-project/verl/tree/main/docker/ascend>`_ and publishes them to ``quay.io/ascend/verl``.
+
+* `Latest daily builds <https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:latest->`_ (e.g., ``latest-vllm-a3-ubuntu``)
+* `Nightly builds by date <https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:nightly->`_ (e.g., ``nightly-YYYYMMDD-vllm-a3-ubuntu``, kept for 30 days)
+* `All tags, including releases <https://quay.io/repository/ascend/verl?tab=tags>`_
 
 The latest build image name format is: latest-{inference backend}-{applicable product information}-{operating system}-{other fields}
 
