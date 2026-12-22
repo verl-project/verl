@@ -997,7 +997,7 @@ class AgentLoopWorker:
         images = multi_modal_data.get("images")
         videos = multi_modal_data.get("videos")
         audios = multi_modal_data.get("audios")
-        qwen3_video = bool(videos) and type(self.processor).__name__ == "Qwen3VLProcessor"
+        qwen3_video = bool(videos) and any(cls.__name__ == "Qwen3VLProcessor" for cls in type(self.processor).__mro__)
         if qwen3_video:
             # Qwen3-VL expands each video into timestamped temporal blocks, which
             # cannot be fed back as separate videos. Only rebuild media features:

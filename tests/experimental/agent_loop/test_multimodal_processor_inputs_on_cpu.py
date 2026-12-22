@@ -33,6 +33,10 @@ from verl.experimental.agent_loop import agent_loop
 from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
 
 
+class CustomVideoProcessor(Qwen3VLProcessor):
+    """A checkpoint-defined subclass that inherits Qwen3-VL's timestamped video blocks."""
+
+
 @pytest.fixture(params=[Qwen2VLProcessor, Qwen2_5_VLProcessor, Qwen3VLProcessor], ids=lambda cls: cls.__name__)
 def processor(request):
     return _make_processor(request.param)
@@ -62,7 +66,7 @@ def _make_processor(processor_cls, *, special_vision_tokens=True):
         image_processor=Qwen2VLImageProcessor(size={"shortest_edge": 56 * 56, "longest_edge": 112 * 112}),
         tokenizer=tokenizer,
         video_processor=Qwen3VLVideoProcessor(cap_pixels_per_frame=True)
-        if processor_cls is Qwen3VLProcessor
+        if issubclass(processor_cls, Qwen3VLProcessor)
         else Qwen2VLVideoProcessor(),
     )
 
@@ -91,12 +95,15 @@ def test_recompute_image_inputs_preserves_special_placeholders(processor, num_im
     assert "attention_mask" not in actual
 
 
-@pytest.mark.parametrize("processor_cls", [Qwen2VLProcessor, Qwen2_5_VLProcessor], ids=lambda cls: cls.__name__)
-def test_recompute_video_inputs_preserves_special_placeholders(processor_cls):
+@pytest.mark.parametrize(
+    ("processor_cls", "frames"),
+    [(Qwen2VLProcessor, 2), (Qwen2_5_VLProcessor, 2), (CustomVideoProcessor, 2), (CustomVideoProcessor, 4)],
+)
+def test_recompute_video_inputs_preserves_special_placeholders(processor_cls, frames):
     processor = _make_processor(processor_cls)
-    videos = [np.zeros((2, 56, 56, 3), dtype=np.uint8)]
+    videos = [np.zeros((frames, 56, 56, 3), dtype=np.uint8)]
     text = "<|im_start|>user describe <|vision_start|><|video_pad|><|vision_end|><|im_end|>"
-    kwargs = {"do_sample_frames": False, "size": {"shortest_edge": 56 * 56, "longest_edge": 56 * 56}}
+    kwargs = {"do_sample_frames": False, "size": {"shortest_edge": 56 * 56, "longest_edge": 112 * 112}}
     original = processor(text=[text], videos=videos, return_tensors="pt", **kwargs)
     input_ids = original["input_ids"].clone()
     assert (input_ids == processor.video_token_id).sum() > len(videos)
@@ -107,6 +114,7 @@ def test_recompute_video_inputs_preserves_special_placeholders(processor_cls):
 
     torch.testing.assert_close(actual["pixel_values_videos"], original["pixel_values_videos"])
     torch.testing.assert_close(actual["video_grid_thw"], original["video_grid_thw"])
+    torch.testing.assert_close(actual["mm_token_type_ids"], original["mm_token_type_ids"])
     torch.testing.assert_close(input_ids, original["input_ids"])
 
 
