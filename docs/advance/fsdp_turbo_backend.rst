@@ -290,12 +290,12 @@ safetensors checkpoint under ``HF_MODEL_PATH``. Each BF16 table can be stored
 as one weight or as consecutive ``shard_0.weight``, ``shard_1.weight``, ... parts.
 The loader uses their actual row counts to copy each rank's local interval.
 
-Set ``VP`` to a divisor of the world size greater than one
-(default: the number of devices per node). The example uses ``host_by_cpu=true``,
-``prefetch=true`` and vocabulary FSDP size 1. Turbo owns the CPU shards and
-routes lookups by all-to-all. At VP 8 the 35B table takes about 4.77 GiB of
-pinned host memory per rank per model, excluding other buffers. Each replica
-group stores one copy. Allow space for the reference model when enabled.
+Set ``VP`` to a positive divisor of the world size. It defaults to the number
+of devices per node (8 by default). The example uses ``host_by_cpu=true``,
+``prefetch=true`` and vocabulary FSDP size 1. At ``VP=8``, each rank holds about
+4.77 GiB of the 35B model's table in pinned host memory and lookups use all-to-all.
+With ``VP=1``, each rank loads the entire table (about 38.15 GiB) and looks up
+rows locally. Allow space for each model, including the reference when enabled.
 
 The rollout model must also support restoring the omitted Engram/PLE weights.
 The rollout worker loads frozen rows from the original checkpoint on first

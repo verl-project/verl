@@ -71,8 +71,8 @@ for key in NNODES NDEVICES_PER_NODE FSDP EP VP GEN_TP GEN_PP; do
     [[ ${!key} =~ ^[1-9][0-9]*$ ]] || { echo "$key must be a positive integer" >&2; exit 2; }
 done
 world_size=$((NNODES * NDEVICES_PER_NODE))
-if (( world_size % FSDP || world_size % EP || VP < 2 || world_size % VP || world_size % (GEN_TP * GEN_PP) )); then
-    echo "FSDP, EP, Host VP (>1) and rollout TP x PP must each divide world size $world_size" >&2
+if (( world_size % FSDP || world_size % EP || world_size % VP || world_size % (GEN_TP * GEN_PP) )); then
+    echo "FSDP, EP, Host VP and rollout TP x PP must each divide world size $world_size" >&2
     exit 2
 fi
 
