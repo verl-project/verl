@@ -54,8 +54,6 @@ actor_rollout_ref.actor.<engine>.router_replay.mode="R2"
 
 ### Enabling R3 Mode
 
-For a VeOmni actor on Ascend, see the [Qwen4-35B-A3B GRPO example](../../docs/ascend_tutorial/en/model_support/examples/qwen4_35b_veomni.md) for frozen PLE tables and matching rollout settings.
-
 #### Configuration File Method
 Configure both actor and rollout settings:
 

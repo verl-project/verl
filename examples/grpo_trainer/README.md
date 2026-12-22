@@ -87,6 +87,7 @@ bash examples/grpo_trainer/run_qwen3_8b_fsdp.sh
 | Qwen3.5-35B (dense)   | ✓      |          |          | FSDP2, Megatron | nvidia, npu |
 | Qwen3.5-35B-A3B (MoE) |        | ✓        |          | VeOmni          | nvidia    |
 | Qwen3.5-122B-A10B     | ✓      |          |          | Megatron        | nvidia    |
+| Qwen4-35B-A3B (MoE)   | ✓      |          |          | VeOmni          | npu (Ascend A3) |
 | DeepSeek-V3 671B      | ✓      |          |          | Megatron        | nvidia    |
 | DeepSeek-V4-Flash     | ✓      |          |          | Megatron        | nvidia, amd    |
 | GLM-4.1V-9B           | ✓      |          |          | FSDP            | nvidia    |
@@ -99,6 +100,27 @@ bash examples/grpo_trainer/run_qwen3_8b_fsdp.sh
 
 LoRA variants live in `examples/tuning/lora/`, profiling variants in `examples/profile/`.
 Scale / hardware-specific demos (e.g. `run_qwen3_8b_fsdp_gb200.sh`, FP8 variants, VeOmni) keep a trailing suffix to stay discoverable.
+
+## Qwen4-35B-A3B on Ascend A3
+
+The [VeOmni launcher](../ascend_extras/grpo_trainer/run_qwen4_35b_veomni.sh) runs 10 GRPO steps on one node with 16 logical NPUs. It uses frozen BF16 PLE tables, [R3](../router_replay/README.md#enabling-r3-mode) and four TP4 rollout replicas.
+Each step samples five responses per prompt for 16 prompts. Input and output are capped at 1024 and 2048 tokens.
+
+Tested with Transformers 5.26.0, [VeOmni 7780f636](https://github.com/ByteDance-Seed/VeOmni/pull/1616/commits/7780f63605e7d2a9caf47abef73ca730b2bb6b3c), [vLLM 99330f37](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871) and [vLLM-Ascend 60eefc2a](https://github.com/vllm-project/vllm-ascend/commit/60eefc2ac81d8a907aa4bee3c2fc4047f2082037).
+
+From the verl root, set the paths to the indexed [checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B) and the [DAPO-Math](../../docs/data/dapo_math_variants.md) and [AIME](../../docs/data/aime_variants.md) datasets.
+The validation loader needs `TEST_FILE` even though this example skips evaluation.
+
+```bash
+export MODEL_PATH=/path/to/Qwen4-35B-A3B
+export TRAIN_FILE=/path/to/dapo-math-17k.parquet
+export TEST_FILE=/path/to/aime2025.parquet
+# Enable only after reviewing the checkpoint's Python files.
+export TRUST_REMOTE_CODE=True
+bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_veomni.sh
+```
+
+Append `--cfg job` to inspect the configuration without training. For the 10-step check, verify `training/rollout_probs_diff_valid=1`, `training/rollout_logprobs_diff_mean < 0.01` and `actor/old_logprobs_mismatch_count=0` at every step.
 
 ## Reference
 

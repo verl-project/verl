@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Single-node Qwen4-35B-A3B GRPO on 16 logical Ascend A3 devices.
-# See docs/ascend_tutorial/en/model_support/examples/qwen4_35b_veomni.md.
+# See examples/grpo_trainer/README.md for inputs and tested versions.
 set -euo pipefail
 
 data_home=${RAY_DATA_HOME:-"$HOME/verl"}

@@ -1,6 +1,6 @@
 # NPU Model and Algorithm Support
 
-Last updated: 12/22/2026.
+Last updated: 09/21/2026.
 
 ## Table 1 RL Algorithms
 
@@ -51,7 +51,6 @@ Last updated: 12/22/2026.
 | 45 | DeepSeek-V4-Flash | GRPO | [284B](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash ) | FSDPTurbo | vllm | [`link`](https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_deepseek_v4_flash_fsdp_turbo.sh) | - | - | Atlas A3 training products |
 | 46 | Qwen3.8-27B | GRPO | [27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Megatron | vllm | [`link`](https://github.com/verl-project/verl/blob/main/examples/grpo_trainer/run_qwen3_8_27b_megatron.sh) | - | - | Atlas A3 training products |
 | 47 | GLM-5.2 | GRPO | [753B](https://huggingface.co/zai-org/GLM-5.2) | Megatron | vllm | [`link`](https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_glm5_2_megatron.sh) | - | - | Atlas A3 training products |
-| 48 | Qwen4-35B-A3B | GRPO | [35B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | VeOmni | vllm | [`link`](https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen4_35b_veomni.sh) | [`link`](examples/qwen4_35b_veomni.md) | - | Atlas A3 training products |
 
 ## Table 2 SFT Algorithms
 
