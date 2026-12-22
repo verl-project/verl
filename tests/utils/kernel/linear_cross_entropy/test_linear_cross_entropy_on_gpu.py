@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import ctypes
 import math
 import tempfile
 from unittest.mock import patch
@@ -1590,3 +1591,75 @@ def test_triton_tp_confident_labels_non_positive_logprobs():
             nprocs=world_size,
             join=True,
         )
+
+
+def test_triton_does_not_grow_cuda_stack_limit():
+    """Triton LCE kernels must stay within the default 1024 B CUDA per-thread stack limit."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda" or torch.version.hip:
+        pytest.skip("CUDA driver stack limit check requires NVIDIA CUDA")
+
+    try:
+        libcuda = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        pytest.skip("libcuda.so.1 is not available")
+
+    cu_limit_stack_size = 0
+    default_stack_limit = 1024
+
+    def _get_stack_limit() -> int:
+        val = ctypes.c_size_t()
+        rc = libcuda.cuCtxGetLimit(ctypes.byref(val), cu_limit_stack_size)
+        assert rc == 0, f"cuCtxGetLimit failed with error code {rc}"
+        return val.value
+
+    # Ensure the primary CUDA context is active before querying or setting limits.
+    torch.empty(1, device="cuda")
+    torch.cuda.synchronize()
+    prev_limit = _get_stack_limit()
+    if prev_limit != default_stack_limit:
+        rc = libcuda.cuCtxSetLimit(cu_limit_stack_size, ctypes.c_size_t(default_stack_limit))
+        assert rc == 0, f"cuCtxSetLimit failed with error code {rc}"
+
+    try:
+        torch.manual_seed(0)
+        num_tokens, vocab_size, hidden_size = 512, 4096, 512
+        cases = [
+            (torch.bfloat16, 1, False, None),
+            (torch.bfloat16, 1, True, 30.0),
+            (torch.bfloat16, 32, True, 30.0),
+            (torch.float32, 1, True, 30.0),
+        ]
+        for dtype, topk, use_bias, softcap in cases:
+            hidden = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype, requires_grad=True)
+            weight = (
+                torch.randn(vocab_size, hidden_size, device="cuda", dtype=dtype) / math.sqrt(hidden_size)
+            ).requires_grad_()
+            bias = torch.randn(vocab_size, device="cuda", dtype=dtype, requires_grad=True) if use_bias else None
+            labels = (
+                torch.randint(vocab_size, (num_tokens,), device="cuda")
+                if topk == 1
+                else torch.randint(vocab_size, (num_tokens, topk), device="cuda")
+            )
+
+            logprobs, entropy = linear_cross_entropy(
+                hidden,
+                weight,
+                labels,
+                temperature=1.0,
+                bias=bias,
+                softcap=softcap,
+                impl_backend="triton",
+            )
+            (logprobs.sum() + entropy.sum()).backward()
+            torch.cuda.synchronize()
+
+            after_limit = _get_stack_limit()
+            assert after_limit <= default_stack_limit, (
+                f"CUDA stack limit grew to {after_limit} B (> {default_stack_limit} B) "
+                f"for dtype={dtype}, topk={topk}, use_bias={use_bias}, softcap={softcap}"
+            )
+    finally:
+        if prev_limit > default_stack_limit:
+            torch.cuda.synchronize()
+            libcuda.cuCtxSetLimit(cu_limit_stack_size, ctypes.c_size_t(prev_limit))
