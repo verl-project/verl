@@ -26,7 +26,7 @@ from verl.checkpoint_engine import delta_checkpoint_engine as delta
 from verl.workers.engine.spec import ShardSpec
 from verl.workers.engine.utils import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
 from verl.workers.rollout.sglang.utils.delta_loader import apply_delta
-from verl.workers.rollout.sglang.utils.sglang_utils import apply_delta_flushes
+from verl.workers.rollout.sglang.utils.sglang_utils import DeltaFlushError, apply_delta_flushes, gather_delta_handles
 
 
 @pytest.mark.parametrize("fail_step, retry_step", [(0, 0), (1, 1), (1, 2)])
@@ -163,6 +163,68 @@ async def test_delta_session_drains_collectives_without_further_writes(failure):
         assert server.update_weights_from_tensor.await_count == {"begin": 0, "apply": 1, "end": 3}[failure]
         assert server.end_weight_update.await_count == int(failure != "begin")
     assert [call.kwargs["flush_cache"] for call in gather.call_args_list] == [False, False, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["leader", "peer", "request"])
+async def test_delta_serialization_failure_keeps_one_gather_per_flush(monkeypatch, fault):
+    server = AsyncMock()
+    flushes = [(i, i == 2) for i in range(3)]
+    payloads = [[], []]
+    mesh = Mock(mesh=torch.tensor([2, 3]))
+
+    def gather(obj, object_gather_list, dst, group):
+        assert dst == 2
+        rank = mesh.get_local_rank()
+        payloads[rank].append(obj)
+        if rank == 0:
+            object_gather_list[:] = [obj, payloads[1][len(payloads[0]) - 1]]
+
+    def serialize(i):
+        rank = mesh.get_local_rank()
+        if i == 1 and fault == ("peer" if rank else "leader"):
+            raise ValueError("bad IPC handle")
+        return [("w", i)]
+
+    def gather_flush(i, flush_cache):
+        parts = gather_delta_handles(mesh, i, serialize)
+        if parts is not None and i == 1 and fault == "request":
+            raise DeltaFlushError("bad request")
+        return parts
+
+    monkeypatch.setattr(torch.distributed, "gather_object", gather)
+    mesh.get_local_rank.return_value = 1
+    await apply_delta_flushes(flushes, gather_flush, None)
+    mesh.get_local_rank.return_value = 0
+    with pytest.raises(DeltaFlushError, match={"peer": "rank 1", "leader": "rank 0", "request": "bad request"}[fault]):
+        await apply_delta_flushes(flushes, gather_flush, server)
+    for messages in payloads:
+        assert len(messages) == 3 and messages[-1] == [("w", 2)]
+    server.update_weights_from_tensor.assert_awaited_once_with([[("w", 0)], [("w", 0)]])
+    server.end_weight_update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delta_collective_error_is_not_retried():
+    server = AsyncMock()
+    gather = Mock(side_effect=RuntimeError("collective failed"))
+    with pytest.raises(RuntimeError, match="collective failed"):
+        await apply_delta_flushes([(0, False), (1, True)], gather, server)
+    gather.assert_called_once()
+    server.update_weights_from_tensor.assert_not_awaited()
+    server.end_weight_update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delta_session_preserves_first_error_when_cleanup_fails(caplog):
+    server = AsyncMock()
+    failure = RuntimeError("apply failed")
+    server.update_weights_from_tensor.side_effect = failure
+    server.end_weight_update.side_effect = RuntimeError("cleanup failed")
+    with pytest.raises(RuntimeError) as caught:
+        await apply_delta_flushes([(1, True)], Mock(), server)
+    assert caught.value is failure
+    assert "cleanup failed" in caplog.text
 
 
 @pytest.mark.asyncio

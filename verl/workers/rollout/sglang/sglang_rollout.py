@@ -39,7 +39,9 @@ from verl.workers.rollout.sglang.utils.quant_utils import (
 from verl.workers.rollout.sglang.utils.sglang_utils import (
     DEEPSEEK_V4_FUSION_GROUPS,
     SGLANG_LORA_NAME,
+    DeltaFlushError,
     apply_delta_flushes,
+    gather_delta_handles,
     get_named_tensor_buckets,
     lora_base_kept_on_sleep,
     normalize_peft_config_for_sglang,
@@ -364,38 +366,34 @@ class ServerAdapter(BaseRollout):
         so the radix cache is flushed only on the stream's last flush instead of on
         every bucket. Checksum is re-verified inside each SGLang worker (fail loud).
         """
-        import torch.distributed as dist
-        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
-        from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
-        from sglang.srt.utils import MultiprocessingSerializer
-        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
-        from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
+        def serialize(batch):
+            from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
-        monkey_patch_torch_reductions()
-        mesh = self.device_mesh["infer_tp"]
-        tp_size = mesh.mesh.size()[0]
-        serialized = [(name, MultiprocessingSerializer.serialize(t.detach())) for name, t in params_batch]
+            monkey_patch_torch_reductions()
+            return [(name, MultiprocessingSerializer.serialize(t.detach())) for name, t in batch]
 
-        gathered = [None for _ in range(tp_size)] if mesh.get_local_rank() == 0 else None
-        dist.gather_object(
-            obj=serialized,
-            object_gather_list=gathered,
-            dst=mesh.mesh.tolist()[0],
-            group=mesh.get_group(),
-        )
-        if mesh.get_local_rank() != 0:
-            return
+        gathered = gather_delta_handles(self.device_mesh["infer_tp"], params_batch, serialize)
+        if gathered is None:
+            return None
 
-        named_tensors = [
-            (group[0][0], LocalSerializedTensor(values=[part[1] for part in group]))
-            for group in zip(*gathered, strict=True)
-        ]
-        return UpdateWeightsFromTensorReqInput(
-            serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in range(tp_size)],
-            load_format=LOADER_FQN,
-            flush_cache=flush_cache,
-        )
+        try:
+            from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+            from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
+
+            from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
+
+            named_tensors = [
+                (group[0][0], LocalSerializedTensor(values=[part[1] for part in group]))
+                for group in zip(*gathered, strict=True)
+            ]
+            return UpdateWeightsFromTensorReqInput(
+                serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in gathered],
+                load_format=LOADER_FQN,
+                flush_cache=flush_cache,
+            )
+        except Exception as exc:
+            raise DeltaFlushError("Failed to build SGLang delta request on TP0") from exc
 
     def wrap_lora_params(self, peft_config: dict, weights: Generator[tuple[str, torch.Tensor]]):
         # peft config

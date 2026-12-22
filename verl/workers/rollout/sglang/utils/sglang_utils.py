@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import base64
+import logging
 import pickle
 from collections.abc import Mapping, Sequence
 from itertools import groupby
@@ -36,6 +37,8 @@ from verl.workers.rollout.utils import (
     validate_topk_token_ids,
     validate_topk_unit_mass,
 )
+
+logger = logging.getLogger(__name__)
 
 SGLANG_LORA_NAME = "verl_actor_lora_name"
 
@@ -526,8 +529,31 @@ def broadcast_pyobj(
         return data
 
 
+class DeltaFlushError(RuntimeError):
+    """A local preparation failure reported only *after* this flush's TP gather completed."""
+
+
+def gather_delta_handles(mesh, params_batch, serialize):
+    """Gather one payload per TP rank, even if a local IPC handle cannot be serialized."""
+    rank = mesh.get_local_rank()
+    gathered = [None] * mesh.mesh.size(0) if rank == 0 else None
+    try:
+        payload = serialize(params_batch)
+    except Exception as exc:
+        # Send a string instead of the exception: the exception itself need not be picklable.
+        payload = f"TP rank {rank} failed to serialize delta weights: {exc}"
+
+    # Never retry or swallow a failed collective. Only local preparation errors are recoverable here.
+    dist.gather_object(payload, object_gather_list=gathered, dst=mesh.mesh.tolist()[0], group=mesh.get_group())
+    if gathered is not None:
+        for part in gathered:
+            if isinstance(part, str):
+                raise DeltaFlushError(part)
+    return gathered
+
+
 async def apply_delta_flushes(flushes, gather_flush, engine) -> int:
-    """Keep receiving and gathering after a TP leader's HTTP failure, without applying more weights.
+    """Keep receiving and gathering after a TP leader's failure, without applying more weights.
 
     Exiting early would leave peers blocked in the next broadcast or TP gather.
     Non-leaders pass no engine and only participate in the collectives.
@@ -548,7 +574,12 @@ async def apply_delta_flushes(flushes, gather_flush, engine) -> int:
     started = engine is not None and error is None
     try:
         for named, is_last in flushes:
-            request = gather_flush(named, flush_cache=is_last)
+            try:
+                request = gather_flush(named, flush_cache=is_last)
+            except DeltaFlushError as exc:
+                if error is None:
+                    error = exc
+                continue
             if engine is not None and error is None:
                 try:
                     await checked(engine.update_weights_from_tensor(request))
@@ -558,9 +589,15 @@ async def apply_delta_flushes(flushes, gather_flush, engine) -> int:
             applied += 1
         if error is not None:
             raise error
-    finally:
+    except BaseException:
         if started:
-            await checked(engine.end_weight_update())
+            try:
+                await checked(engine.end_weight_update())
+            except Exception:
+                logger.exception("Failed to end SGLang weight update after a delta failure")
+        raise
+    if started:
+        await checked(engine.end_weight_update())
     return applied
 
 
