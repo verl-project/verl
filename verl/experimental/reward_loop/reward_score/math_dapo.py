@@ -307,6 +307,10 @@ def _boxed_answer(pred: str) -> Optional[str]:
     # around the entire tail window (which may also contain reasoning).
     for opening, closing in ((r"\[", r"\]"), (r"\(", r"\)"), ("$$", "$$"), ("$", "$")):
         if prefix.endswith(opening):
+            # Display math often puts sentence punctuation inside its delimiters.
+            # Only consume it if the matching closing delimiter follows.
+            if trailing.startswith((".", ",")):
+                trailing = trailing[1:].lstrip()
             if not trailing.startswith(closing):
                 return None
             if opening == "$" and trailing.startswith("$$"):
