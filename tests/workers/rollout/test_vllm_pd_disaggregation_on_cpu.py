@@ -423,9 +423,13 @@ def test_pd_replica_init_requires_disaggregation_enabled(patched_replica_cls):
 class _DispatchStub:
     """Minimal vLLMHttpServer-like instance for unbound-method tests."""
 
-    def __init__(self, decode_peers, role="prefill", connector="NixlConnector"):
+    def __init__(self, decode_peers, role="prefill", connector="NixlConnector", router=None):
         self._disaggregation_role = role
         self._pd_decode_peers = list(decode_peers)
+        self._pd_decode_peer_ids = list(decode_peers)
+        self._pd_router = router
+        self._pd_router_acquire_fields = ["prompt_ids"]
+        self._pd_router_release_fields = ["request_id"]
         self._pd_peer_idx = 0
         # Used by _pd_dispatch to branch between NIXL (read kv_transfer_params
         # back from prefill) and Mooncake (construct it locally from prefill
@@ -436,9 +440,10 @@ class _DispatchStub:
         self._pd_prefill_side_channel_port = 5559
 
     def _select_decode_peer(self):
-        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+        return _import_http_server()._select_decode_peer(self)
 
-        return vLLMHttpServer._select_decode_peer(self)
+    async def _select_decode_peer_for_dispatch(self, routing_key, params):
+        return await _import_http_server()._select_decode_peer_for_dispatch(self, routing_key, params)
 
     def _build_pd_decode_kv_params(self, prefill_out, connector, transfer_id, request_id):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
@@ -459,10 +464,14 @@ def _import_http_server():
     return vLLMHttpServer
 
 
+def _select_peer(server_cls, stub):
+    return server_cls._select_decode_peer(stub)
+
+
 def test_select_decode_peer_round_robin_cycles():
     server_cls = _import_http_server()
     stub = _DispatchStub(decode_peers=["peer0", "peer1", "peer2"])
-    picks = [server_cls._select_decode_peer(stub) for _ in range(7)]
+    picks = [_select_peer(server_cls, stub) for _ in range(7)]
     assert picks == ["peer0", "peer1", "peer2", "peer0", "peer1", "peer2", "peer0"]
     # Internal counter advances exactly once per call.
     assert stub._pd_peer_idx == 7
@@ -471,7 +480,7 @@ def test_select_decode_peer_round_robin_cycles():
 def test_select_decode_peer_single_peer_returns_same():
     server_cls = _import_http_server()
     stub = _DispatchStub(decode_peers=["only_peer"])
-    assert all(server_cls._select_decode_peer(stub) == "only_peer" for _ in range(5))
+    assert all(_select_peer(server_cls, stub) == "only_peer" for _ in range(5))
 
 
 def test_select_decode_peer_distribution_balanced_at_32_with_3_peers():
@@ -481,11 +490,29 @@ def test_select_decode_peer_distribution_balanced_at_32_with_3_peers():
     future change that randomizes for cache-locality but loses balance)."""
     server_cls = _import_http_server()
     stub = _DispatchStub(decode_peers=["peer0", "peer1", "peer2"])
-    counts = Counter(server_cls._select_decode_peer(stub) for _ in range(32))
+    counts = Counter(_select_peer(server_cls, stub) for _ in range(32))
     assert sorted(counts.values()) == [10, 11, 11], (
         f"expected (10, 11, 11) hit counts under strict round-robin, got {dict(counts)}"
     )
     assert max(counts.values()) - min(counts.values()) <= 1
+
+
+def test_router_selection_acquires_and_releases_peer():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    server_cls = _import_http_server()
+    router = MagicMock()
+    peer = SimpleNamespace(generate=SimpleNamespace(remote=AsyncMock(return_value="generated")))
+    router.acquire_server.remote = AsyncMock(return_value=("peer1", peer))
+    router.release_server.remote = AsyncMock()
+    stub = _DispatchStub(decode_peers=["peer0", "peer1"], router=router)
+    stub.generate = AsyncMock(return_value=SimpleNamespace(extra_fields={"kv_transfer_params": {}}))
+
+    result = asyncio.run(server_cls._pd_dispatch(stub, [1, 2, 3], {}, "turn", session_id="session-1"))
+    assert result == "generated"
+    router.acquire_server.remote.assert_awaited_once_with(request_id="session-1", prompt_ids=[1, 2, 3])
+    router.release_server.remote.assert_awaited_once_with(server_id="peer1", request_id="session-1")
 
 
 def test_pd_dispatch_routes_prefill_leg_then_decode_peer():

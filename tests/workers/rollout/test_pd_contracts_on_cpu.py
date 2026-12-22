@@ -26,7 +26,10 @@ import os
 import socket
 import types
 import uuid
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from ipaddress import ip_address
+from operator import attrgetter
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -47,10 +50,18 @@ def _load_functions(path, names, owner=None, **namespace):
     nodes = [n for n in body if getattr(n, "name", None) in names]
     assert len(nodes) == len(names)
     for node in nodes:
-        node.decorator_list = []
+        node.decorator_list = [
+            dec for dec in node.decorator_list if ast.unparse(dec) in {"asynccontextmanager", "_pd_dispatch_scope()"}
+        ]
     # Postpone annotations, as the optional runtime types are not imported here.
     module = ast.Module(body=[*ast.parse("from __future__ import annotations").body, *nodes], type_ignores=[])
-    scope = {"asyncio": asyncio, "uuid": uuid, "logger": logging.getLogger(__name__), **namespace}
+    scope = {
+        "asyncio": asyncio,
+        "asynccontextmanager": asynccontextmanager,
+        "uuid": uuid,
+        "logger": logging.getLogger(__name__),
+        **namespace,
+    }
     exec(compile(ast.fix_missing_locations(module), str(ROOT / path), "exec"), scope)
     return types.SimpleNamespace(**{name: scope[name] for name in names})
 
@@ -527,57 +538,270 @@ def test_manager_registers_metrics_separately_from_request_routing(
         update_prometheus.assert_not_called()
 
 
-@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector", "MooncakeConnectorV1"])
-@pytest.mark.parametrize("outcome", ["success", "prefill_error", "decode_error", "cancelled"])
-def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
-    helper = _load_functions(SERVER, ["_build_mooncake_decode_kv_params"])
+def _bind_pd_dispatch(stub):
+    release = ContextVar("pd_release")
+    helpers = _load_functions(SERVER, ["_build_mooncake_decode_kv_params", "_pd_dispatch_scope"], _pd_release=release)
     methods = _load_functions(
         SERVER,
-        ["_pd_dispatch", "_build_pd_decode_kv_params"],
+        ["_pd_dispatch", "_select_decode_peer", "_select_decode_peer_for_dispatch", "_build_pd_decode_kv_params"],
         "vLLMHttpServer",
-        _build_mooncake_decode_kv_params=helper._build_mooncake_decode_kv_params,
+        _pd_release=release,
+        **vars(helpers),
     )
+    for name, method in vars(methods).items():
+        if not hasattr(stub, name):
+            setattr(stub, name, types.MethodType(method, stub))
+
+
+def _router_handle():
+    router = Mock()
+    router.acquire_server.remote = AsyncMock()
+    router.release_server.remote = AsyncMock()
+    router.clear_sticky_cache.remote = AsyncMock()
+    return router
+
+
+def _routed_server(peer):
+    router = _router_handle()
+    router.acquire_server.remote.return_value = ("d", peer)
+    server = types.SimpleNamespace(
+        _pd_router=router,
+        _pd_router_acquire_fields=("prompt_ids", "reservation_id"),
+        _pd_router_release_fields=("request_id", "reservation_id"),
+        _pd_decode_peer_ids={"d"},
+        _pd_decode_peers=[peer],
+        _pd_peer_idx=0,
+        _disaggregation_kv_transfer_config={"kv_connector": "NixlConnector"},
+        generate=AsyncMock(return_value=types.SimpleNamespace(extra_fields={"kv_transfer_params": {}})),
+    )
+    _bind_pd_dispatch(server)
+    return server
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector", "MooncakeConnectorV1"])
+@pytest.mark.parametrize("outcome", ["success", "prefill_error", "decode_error", "cancelled"])
+@pytest.mark.parametrize("routed", [False, True])
+def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome, routed):
     decode = AsyncMock(return_value="generated")
     if outcome == "decode_error":
         decode.side_effect = RuntimeError("decode failed")
     peer = types.SimpleNamespace(generate=types.SimpleNamespace(remote=decode))
+    stub = _routed_server(peer)
+    if not routed:
+        stub._pd_router = None
+    stub._disaggregation_kv_transfer_config = {"kv_connector": connector}
+    stub._pd_prefill_engine_id = "fallback"
+    stub._pd_prefill_side_channel_port = 30000
     metadata = {"remote_block_ids": [[0, 2]], "remote_engine_id": "P0"}
-    generate = AsyncMock(return_value=types.SimpleNamespace(extra_fields={"kv_transfer_params": metadata}))
+    generate = stub.generate
+    generate.return_value = types.SimpleNamespace(extra_fields={"kv_transfer_params": metadata})
     if outcome == "prefill_error":
         generate.side_effect = RuntimeError("prefill failed")
     elif outcome == "cancelled":
         generate.side_effect = asyncio.CancelledError()
-    stub = types.SimpleNamespace(
-        _select_decode_peer=Mock(return_value=peer),
-        _disaggregation_kv_transfer_config={"kv_connector": connector},
-        _pd_prefill_engine_id="P0",
-        _pd_prefill_side_channel_port=30000,
-        generate=generate,
-    )
-    stub._build_pd_decode_kv_params = types.MethodType(methods._build_pd_decode_kv_params, stub)
     sampling = {"max_tokens": 20, "ignore_eos": False}
+    generation = {
+        "session_id": "session",
+        "priority": 7,
+        "image_data": ["image"],
+        "video_data": ["video"],
+        "audio_data": ["audio"],
+        "mm_processor_kwargs": {"fps": 2},
+    }
 
     async def run():
-        return await methods._pd_dispatch(stub, [1, 2], sampling, "req", session_id="session")
+        return await stub._pd_dispatch([1, 2], sampling, "req", **generation)
 
     if outcome == "success":
         assert asyncio.run(run()) == "generated"
         assert decode.await_args.args == ([1, 2], sampling, "req_D")
+        assert generate.await_args.args[2] == "req_P"
+        for call in (generate.await_args, decode.await_args):
+            assert {key: value for key, value in call.kwargs.items() if key != "kv_transfer_params"} == generation
         params = decode.await_args.kwargs["kv_transfer_params"]
         if connector != "NixlConnector":
             assert params["do_remote_prefill"] is True
             assert params["do_remote_decode"] is False
         if connector != "MooncakeConnector":
             assert params["remote_block_ids"] == [[0, 2]]
+            assert params["remote_engine_id"] == "P0"
+        assert metadata == {"remote_block_ids": [[0, 2]], "remote_engine_id": "P0"}
     else:
         error = asyncio.CancelledError if outcome == "cancelled" else RuntimeError
         with pytest.raises(error):
             asyncio.run(run())
         if outcome != "decode_error":
             decode.assert_not_awaited()
-    stub._select_decode_peer.assert_called_once()
+    if routed:
+        acquire = stub._pd_router.acquire_server.remote
+        reservation_id = acquire.await_args.kwargs["reservation_id"]
+        acquire.assert_awaited_once_with(request_id="session", prompt_ids=[1, 2], reservation_id=reservation_id)
+        stub._pd_router.release_server.remote.assert_awaited_once_with(
+            server_id="d", request_id="session", reservation_id=reservation_id
+        )
+    assert stub._pd_peer_idx == (0 if routed else 1)
     assert generate.await_args.args[1] == {"max_tokens": 1, "ignore_eos": True}
     assert sampling == {"max_tokens": 20, "ignore_eos": False}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        [],
+        ["prompt_ids"],
+        ["prompt_ids", "reservation_id"],
+        ["sampling_params", "priority", "session_id"],
+        ["image_data", "video_data", "audio_data", "mm_processor_kwargs"],
+    ],
+)
+def test_decode_router_only_receives_declared_fields(fields):
+    peer = types.SimpleNamespace(generate=types.SimpleNamespace(remote=AsyncMock(return_value="generated")))
+    server = _routed_server(peer)
+    # Even a misconfigured plugin must not receive the server object or override the routing key.
+    server._pd_router_acquire_fields = [*fields, "self", "request_id"]
+    server._pd_router_release_fields = []
+    generation = {
+        "sampling_params": {"max_tokens": 20},
+        "priority": 7,
+        "session_id": "session",
+        "image_data": ["image"],
+        "video_data": ["video"],
+        "audio_data": ["audio"],
+        "mm_processor_kwargs": {"fps": 1},
+    }
+    assert asyncio.run(server._pd_dispatch([1, 2], request_id="turn", **generation)) == "generated"
+    sent = server._pd_router.acquire_server.remote.await_args.kwargs
+    assert set(sent) == {"request_id", *fields}
+    assert sent["request_id"] == "session"
+    for key, value in {**generation, "prompt_ids": [1, 2]}.items():
+        if key in fields:
+            assert sent[key] == value
+    server._pd_router.release_server.remote.assert_awaited_once_with(server_id="d")
+
+
+@pytest.mark.parametrize("repeat_cancel", [None, "acquire", "release"])
+def test_pending_acquire_cancellation_releases_after_reply(repeat_cancel):
+    async def run():
+        recorded, reply, releasing, release_reply = [asyncio.Event() for _ in range(4)]
+        reservations = {}
+        remote_tasks = []
+        peer = object()
+
+        async def acquire(request_id, prompt_ids, reservation_id):
+            assert prompt_ids == [1]
+            reservations[reservation_id] = "d"
+            recorded.set()
+            await reply.wait()
+            return "d", peer
+
+        def remote_acquire(**kwargs):
+            task = asyncio.create_task(acquire(**kwargs))
+            remote_tasks.append(task)
+            # Like a Ray ObjectRef: cancelling the waiter does not stop remote work.
+            return asyncio.shield(task)
+
+        async def release(server_id, request_id, reservation_id):
+            releasing.set()
+            await release_reply.wait()
+            assert request_id == "session"
+            assert reservations.pop(reservation_id) == server_id
+
+        release_call = AsyncMock(side_effect=release)
+        stub = types.SimpleNamespace(
+            _pd_router=types.SimpleNamespace(
+                acquire_server=types.SimpleNamespace(remote=remote_acquire),
+                release_server=types.SimpleNamespace(remote=release_call),
+            ),
+            _pd_router_acquire_fields=["prompt_ids", "reservation_id"],
+            _pd_router_release_fields=["request_id", "reservation_id"],
+            _pd_decode_peer_ids=["d"],
+            _select_decode_peer=Mock(side_effect=AssertionError("unexpected fallback")),
+            generate=AsyncMock(side_effect=AssertionError("cancelled request must not run prefill")),
+        )
+        _bind_pd_dispatch(stub)
+        dispatch = asyncio.create_task(stub._pd_dispatch([1], {"max_tokens": 20}, "turn", session_id="session"))
+        await asyncio.wait_for(recorded.wait(), 1)
+        dispatch.cancel("request cancelled")
+        # Let the first cancellation enter cleanup before issuing another.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        if repeat_cancel == "acquire":
+            dispatch.cancel()
+        assert not remote_tasks[0].cancelled()
+        reply.set()
+        await asyncio.wait_for(releasing.wait(), 1)
+        if repeat_cancel == "release":
+            dispatch.cancel()
+        release_reply.set()
+        with pytest.raises(asyncio.CancelledError, match="request cancelled"):
+            await asyncio.wait_for(dispatch, 1)
+        await asyncio.gather(*remote_tasks)
+        assert reservations == {}
+        assert release_call.await_count == 1
+        stub.generate.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("leg", ["prefill", "decode", "release"])
+def test_dispatch_cancellation_releases_once(leg):
+    async def run():
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def block(*args, **kwargs):
+            started.set()
+            await finish.wait()
+
+        decode = AsyncMock()
+        server = _routed_server(types.SimpleNamespace(generate=types.SimpleNamespace(remote=decode)))
+        release = server._pd_router.release_server.remote
+        pending = {"prefill": server.generate, "decode": decode, "release": release}[leg]
+        pending.side_effect = block
+        task = asyncio.create_task(server._pd_dispatch([1], {}, "turn", session_id="session"))
+        await asyncio.wait_for(started.wait(), 1)
+        if leg != "release":
+            release.assert_not_awaited()
+        task.cancel("first cancellation")
+        await asyncio.sleep(0)
+        task.cancel()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError, match="first cancellation"):
+            await asyncio.wait_for(task, 1)
+        release.assert_awaited_once()
+        if leg == "prefill":
+            decode.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_failed_acquire_uses_round_robin_only_for_that_call():
+    peer = types.SimpleNamespace(generate=types.SimpleNamespace(remote=AsyncMock(return_value="generated")))
+    server = _routed_server(peer)
+    router = server._pd_router
+    router.acquire_server.remote.side_effect = [RuntimeError("busy"), ("d", peer)]
+    assert asyncio.run(server._pd_dispatch([], {}, "first")) == "generated"
+    router.release_server.remote.assert_not_awaited()
+    assert asyncio.run(server._pd_dispatch([], {}, "second")) == "generated"
+    assert server._pd_peer_idx == 1
+    router.release_server.remote.assert_awaited_once()
+
+
+def test_release_failure_preserves_prefill_error(caplog):
+    server = _routed_server(object())
+    server.generate.side_effect = ValueError("prefill failed")
+    server._pd_router.release_server.remote.side_effect = RuntimeError("release failed")
+    with pytest.raises(ValueError, match="prefill failed"):
+        asyncio.run(server._pd_dispatch([], {}, "turn"))
+    assert "release failed" in caplog.text
+
+
+def test_unknown_server_is_released_before_prefill():
+    server = _routed_server(object())
+    server._pd_router.acquire_server.remote.return_value = ("unregistered", object())
+    with pytest.raises(RuntimeError, match="unknown server"):
+        asyncio.run(server._pd_dispatch([], {}, "turn"))
+    server._pd_router.release_server.remote.assert_awaited_once()
+    server.generate.assert_not_awaited()
 
 
 @pytest.mark.parametrize("blocks", [None, [], (), [[]], [[], []], ([], [])])
@@ -709,11 +933,100 @@ def test_sleep_propagates_worker_failure():
     failure.assert_awaited_once()
 
 
-def test_round_robin_still_visits_every_decode():
-    select = _load_functions(SERVER, ["_select_decode_peer"], "vLLMHttpServer")._select_decode_peer
+def test_no_router_keeps_round_robin():
     peers = [object(), object()]
-    stub = types.SimpleNamespace(_pd_decode_peers=peers, _pd_peer_idx=0)
-    assert [select(stub) for _ in range(5)] == [peers[0], peers[1], peers[0], peers[1], peers[0]]
+    stub = types.SimpleNamespace(_pd_router=None, _pd_decode_peers=peers, _pd_peer_idx=0)
+    _bind_pd_dispatch(stub)
+    for index in (0, 1, 0, 1, 0):
+        assert stub._select_decode_peer() is peers[index]
+
+
+@pytest.fixture
+def pd_cache_server():
+    modes = types.SimpleNamespace(HYBRID="hybrid", COLOCATED="colocated", STANDALONE="standalone")
+    methods = _load_functions(
+        SERVER,
+        ["sleep", "wake_up", "clear_kv_cache", "_clear_pd_router_cache"],
+        "vLLMHttpServer",
+        RolloutMode=modes,
+    )
+    server = types.SimpleNamespace(
+        node_rank=0,
+        rollout_mode=modes.HYBRID,
+        config=types.SimpleNamespace(free_cache_engine=True),
+        engine=AsyncMock(),
+        _get_wake_up_tags=lambda: ["weights"],
+        _sleep_hybrid=AsyncMock(),
+        _engine_sleep=AsyncMock(),
+        _reset_prefix_cache=AsyncMock(),
+        _pd_router=_router_handle(),
+        _pd_router_acquire_fields=("reservation_id",),
+        _pd_router_release_fields=("reservation_id",),
+        _pd_peer_idx=0,
+        _pd_decode_peers=["d0", "d1"],
+        _pd_decode_peer_ids={"d0", "d1"},
+    )
+    for name, method in vars(methods).items():
+        setattr(server, name, types.MethodType(method, server))
+    return server
+
+
+@pytest.mark.parametrize("operation", ["sleep", "wake_up", "clear_kv_cache"])
+def test_router_cache_error_falls_back_and_releases_existing_reservation(pd_cache_server, operation, caplog):
+    server = pd_cache_server
+    router = server._pd_router
+    _bind_pd_dispatch(server)
+    server._disaggregation_kv_transfer_config = {}
+    peer = types.SimpleNamespace(generate=types.SimpleNamespace(remote=AsyncMock(return_value="generated")))
+    router.acquire_server.remote.return_value = ("d1", peer)
+    router.clear_sticky_cache.remote.side_effect = RuntimeError("router unavailable")
+
+    async def prefill(*args, **kwargs):
+        await getattr(server, operation)()
+        await server._clear_pd_router_cache()
+        assert server._pd_router is None
+        assert server._select_decode_peer() == "d0"
+        assert server._select_decode_peer() == "d1"
+        router.release_server.remote.assert_not_awaited()
+        return types.SimpleNamespace(extra_fields={"kv_transfer_params": {}})
+
+    server.generate = prefill
+    assert asyncio.run(server._pd_dispatch([], {}, "turn")) == "generated"
+    router.clear_sticky_cache.remote.assert_awaited_once()
+    reservation_id = router.acquire_server.remote.await_args.kwargs["reservation_id"]
+    router.release_server.remote.assert_awaited_once_with(server_id="d1", reservation_id=reservation_id)
+    assert "router unavailable" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("operation", "mode", "last_engine_call"),
+    [
+        ("sleep", "hybrid", "_sleep_hybrid"),
+        ("sleep", "colocated", "_engine_sleep"),
+        ("wake_up", "hybrid", "_reset_prefix_cache"),
+        ("wake_up", "colocated", "_reset_prefix_cache"),
+        ("clear_kv_cache", "hybrid", "engine.reset_encoder_cache"),
+    ],
+)
+def test_pd_cache_notification_follows_engine_success(pd_cache_server, operation, mode, last_engine_call):
+    server = pd_cache_server
+    server.rollout_mode = mode
+    engine_call = attrgetter(last_engine_call)(server)
+    engine_call.side_effect = RuntimeError("engine failed")
+    with pytest.raises(RuntimeError, match="engine failed"):
+        asyncio.run(getattr(server, operation)())
+    server._pd_router.clear_sticky_cache.remote.assert_not_awaited()
+
+    engine_call.side_effect = None
+    asyncio.run(getattr(server, operation)())
+    server._pd_router.clear_sticky_cache.remote.assert_awaited_once()
+
+
+@pytest.mark.parametrize("operation", ["sleep", "wake_up"])
+def test_standalone_sleep_and_wake_skip_router_notification(pd_cache_server, operation):
+    pd_cache_server.rollout_mode = "standalone"
+    asyncio.run(getattr(pd_cache_server, operation)())
+    pd_cache_server._pd_router.clear_sticky_cache.remote.assert_not_awaited()
 
 
 @pytest.mark.parametrize("connector,remote", [("MooncakeConnector", True), ("MooncakeConnectorV1", False)])
@@ -773,11 +1086,74 @@ def test_metrics_endpoints_cover_both_roles():
     ]
 
 
-def test_peer_setup_needs_no_router_or_http_discovery():
-    setup = _load_functions(SERVER, ["set_pd_peer"], "vLLMHttpServer").set_pd_peer
-    stub = types.SimpleNamespace(_disaggregation_role="prefill")
+@pytest.mark.parametrize(("device", "custom"), [("npu", {}), ("cuda", {"pd_router_config_path": "/router.yaml"})])
+def test_peer_setup_without_an_enabled_router_needs_no_http_discovery(device, custom):
+    setup = _load_functions(SERVER, ["set_pd_peer"], "vLLMHttpServer", get_device_name=lambda: device).set_pd_peer
+    stub = types.SimpleNamespace(_disaggregation_role="prefill", config=types.SimpleNamespace(custom=custom))
     peers = [object(), object()]
     asyncio.run(setup(stub, peers, 30000, "P0"))
     assert stub._pd_decode_peers == peers
     assert stub._pd_prefill_side_channel_port == 30000
     assert stub._pd_prefill_engine_id == "P0"
+    assert stub._pd_router is None
+
+
+@pytest.mark.parametrize("fail_setup", [False, True])
+def test_peer_setup_creates_router_actor_with_local_decode_addresses(fail_setup):
+    factory = Mock()
+    router = factory.return_value
+    router.require_acquire_fields.remote = AsyncMock(return_value=["prompt_ids", "reservation_id"])
+    router.require_release_fields.remote = AsyncMock(return_value=["request_id", "reservation_id"])
+    if fail_setup:
+        router.require_release_fields.remote.side_effect = RuntimeError("unavailable")
+    setup = _load_functions(
+        SERVER,
+        ["set_pd_peer"],
+        "vLLMHttpServer",
+        get_device_name=lambda: "npu",
+        is_valid_ipv6_address=lambda host: ip_address(host).version == 6,
+        get_router_handle=factory,
+    ).set_pd_peer
+    config = types.SimpleNamespace(custom={"pd_router_config_path": "router.yaml"})
+    server = types.SimpleNamespace(_disaggregation_role="prefill", config=config)
+    peers = [
+        types.SimpleNamespace(get_server_address=_remote(lambda: ("127.0.0.1", 8000))),
+        types.SimpleNamespace(get_server_address=_remote(lambda: ("::1", 8001))),
+    ]
+    asyncio.run(setup(server, peers, 30000, "P0"))
+    servers = {"http://127.0.0.1:8000": peers[0], "http://[::1]:8001": peers[1]}
+    factory.assert_called_once_with(servers, router_config_path="router.yaml", full_determinism=False)
+    if fail_setup:
+        assert server._pd_router is None
+    else:
+        assert server._pd_router is router
+        assert server._pd_decode_peer_ids == set(servers)
+        assert server._pd_router_acquire_fields == ("prompt_ids", "reservation_id")
+        assert server._pd_router_release_fields == ("request_id", "reservation_id")
+
+
+def test_concurrent_same_session_dispatches_release_their_own_reservations():
+    async def run():
+        first_started = asyncio.Event()
+        finish_first = asyncio.Event()
+
+        async def decode(prompt_ids, *args, **kwargs):
+            if len(prompt_ids) == 2:
+                first_started.set()
+                await finish_first.wait()
+            return "generated"
+
+        server = _routed_server(types.SimpleNamespace(generate=types.SimpleNamespace(remote=decode)))
+        router = server._pd_router
+        first = asyncio.create_task(server._pd_dispatch([1, 2], {}, "same-request-id", session_id="session"))
+        await asyncio.wait_for(first_started.wait(), 1)
+        assert await server._pd_dispatch([1], {}, "same-request-id", session_id="session") == "generated"
+        acquired = [call.kwargs["reservation_id"] for call in router.acquire_server.remote.await_args_list]
+        assert len(set(acquired)) == 2
+        release = router.release_server.remote
+        release.assert_awaited_once_with(server_id="d", request_id="session", reservation_id=acquired[1])
+        finish_first.set()
+        assert await first == "generated"
+        assert [call.kwargs["reservation_id"] for call in release.await_args_list] == acquired[::-1]
+
+    asyncio.run(run())

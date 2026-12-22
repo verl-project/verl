@@ -122,6 +122,7 @@ def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server._resume_event.set()
     server._rejecting = False
     server._disaggregation_role = "null"
+    server._pd_router = None
     return server
 
 
