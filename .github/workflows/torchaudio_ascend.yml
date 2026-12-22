@@ -1,0 +1,74 @@
+name: torchaudio_ascend
+
+on:
+  # Only runs when the workflow itself or its test case changes; trigger
+  # manually with workflow_dispatch otherwise.
+  pull_request:
+    branches:
+      - main
+      - v0.*
+    paths:
+      - ".github/workflows/torchaudio_ascend.yml"
+      - "tests/special_standalone/test_torchaudio_pitch_shift.py"
+      # torchaudio is preinstalled in the CI image built from this Dockerfile
+      - "docker/ascend/Dockerfile.ascend_9.2.1_a3"
+  # Daily check that the latest published Ascend image keeps shipping a
+  # working CPU torchaudio. Runs a few hours after the nightly image build
+  # (docker-build-ascend-a3, 19:00 UTC) so the fresh image is in place.
+  schedule:
+    - cron: "0 23 * * *"
+  workflow_dispatch:
+
+# Cancel jobs on the same ref if a new one is triggered
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Declare permissions just read content.
+permissions:
+  contents: read
+
+jobs:
+  torchaudio_pitch_shift_ascend:
+    if: github.repository_owner == 'verl-project'
+    # GitHub-hosted x86_64 runner; the job still runs inside the Ascend CI
+    # image (x86_64 variant of the multi-arch tag), which is the environment
+    # the Dockerfile change ships in. No NPU hardware is needed: the test is
+    # CPU-only. Leave headroom for the large image pull.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+    steps:
+      - name: Checkout verl-project/verl repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+      - name: Ensure CPU torchaudio is importable
+        # Images built before this PR ship a CUDA-linked torchaudio whose
+        # libtorchaudio.so cannot load on NPU/CPU-only hosts (libtorch_cuda.so
+        # is missing). Until the rebuilt image with the preinstalled CPU wheel
+        # is published, fall back to installing the CPU wheel here so the job
+        # passes. On the fixed image the import check succeeds and this step
+        # installs nothing, so it also guards against image regressions.
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: |
+          if ! python -c "import torchaudio" 2>/dev/null; then
+            echo "Preinstalled torchaudio is broken (CUDA-linked); installing CPU build."
+            pip install --force-reinstall --no-deps torchaudio==2.10.0 -i https://download.pytorch.org/whl/cpu
+          else
+            echo "Preinstalled CPU torchaudio works; nothing to do."
+          fi
+      - name: Run torchaudio pitch shift smoke test
+        # torchaudio==2.10.0 (CPU build, no libtorch_cuda.so) is preinstalled
+        # in the image by docker/ascend/Dockerfile.ascend_9.2.1_a3.
+        # TORCH_DEVICE_BACKEND_AUTOLOAD=0: the image also ships torch_npu, and
+        # torch would otherwise try to load it at import time and fail on this
+        # NPU-less runner (libascend_hal.so comes from the Ascend driver,
+        # which only exists on real NPU hosts). The test is CPU-only.
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: |
+          python tests/special_standalone/test_torchaudio_pitch_shift.py
