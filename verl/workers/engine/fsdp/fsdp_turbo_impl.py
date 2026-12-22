@@ -23,8 +23,6 @@ from .transformer_impl import FSDPEngineWithLMHead
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
-    _driver_batch_plan_builder = FSDPEngineWithLMHead._driver_batch_plan_builder
-
     def _init_device_mesh(self):
         super()._init_device_mesh()
         self._init_turbo_config()

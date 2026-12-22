@@ -31,7 +31,6 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.batch_plan import MINI_PLAN_KEY
 from verl.workers.engine_workers import TrainingWorker
 
 
@@ -114,7 +113,7 @@ def _run_updates(worker, data, count):
     return batches
 
 
-@pytest.mark.parametrize("layout", ["fixed", "variable", "planned"])
+@pytest.mark.parametrize("layout", ["fixed", "variable", "legacy_count"])
 def test_token_counts_describe_each_optimizer_minibatch(layout, monkeypatch):
     dp_group = object()
     worker = _worker(_engine(get_data_parallel_size=lambda: 2, get_data_parallel_group=lambda: dp_group))
@@ -131,15 +130,7 @@ def test_token_counts_describe_each_optimizer_minibatch(layout, monkeypatch):
         if layout == "fixed":
             tu.assign_non_tensor(data, mini_batch_size=4)
         else:
-            minis = [
-                {
-                    "indices": list(range(start, start + 2)),
-                    "micro_plan": {"spec": {}, "indices": [[0, 1]]},
-                    "global_token_num": tokens,
-                }
-                for start, tokens in zip((0, 2), expected, strict=True)
-            ]
-            tu.assign_non_tensor_data(data, MINI_PLAN_KEY, {"mini_batches": minis})
+            tu.assign_non_tensor(data, num_mini_batch=2)
 
     def gather(output, local_tokens, group):
         assert group is dp_group
@@ -151,113 +142,19 @@ def test_token_counts_describe_each_optimizer_minibatch(layout, monkeypatch):
 
     batches = _run_updates(worker, data, count=2)
     assert [tu.get(batch, "global_token_num") for batch in batches] == expected
-    assert all_gather.call_count == (0 if layout == "planned" else 2)
+    assert all_gather.call_count == 2
 
 
-@pytest.mark.parametrize("planned", [False, True])
-def test_controller_layout_excludes_padding_from_loss_normalization(planned):
+def test_controller_layout_excludes_padding_from_loss_normalization():
     worker = _worker(_engine(get_data_parallel_size=lambda: 2))
     data = TensorDict({"row": torch.arange(5)}, batch_size=[5])
     tu.assign_non_tensor(data, epochs=2)
     tu.assign_non_tensor_data(data, "global_mini_batch_sizes", [4, 6])
     tu.assign_non_tensor_data(data, "global_mini_batch_padding_counts", [1, 1])
-    if planned:
-        tu.assign_non_tensor_data(
-            data,
-            MINI_PLAN_KEY,
-            {
-                "mini_batches": [
-                    {
-                        "indices": indices,
-                        "micro_plan": {"spec": {}, "indices": [list(range(len(indices)))]},
-                        "global_batch_size": size,
-                        "global_token_num": [1] * total,
-                    }
-                    for _ in range(2)
-                    for indices, size, total in (([0, 1], 3, 4), ([2, 3, 4], 5, 6))
-                ]
-            },
-        )
-
     batches = _run_updates(worker, data, count=4)
     expected = [[0, 1], [2, 3, 4]]
     assert [batch["row"].tolist() for batch in batches] == expected * 2
     assert [tu.get(batch, "global_batch_size") for batch in batches] == [3, 5] * 2
-
-
-@pytest.mark.parametrize("legacy_mask", [False, True])
-def test_unpadded_shuffle_uses_fixed_global_size_without_count_collectives(monkeypatch, legacy_mask):
-    def unexpected(*args, **kwargs):
-        pytest.fail("an unpadded shuffle must not communicate row counts")
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", unexpected)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", unexpected)
-    worker = _worker(_engine(get_data_parallel_size=lambda: 2, get_data_parallel_group=unexpected))
-    data = TensorDict({"row": torch.arange(4)}, batch_size=[4])
-    tu.assign_non_tensor(data, mini_batch_size=4, epochs=2, dataloader_kwargs={"shuffle": True})
-    if legacy_mask:
-        tu.assign_non_tensor_data(data, tu.PADDING_MASK_KEY, [False] * 8)
-    else:
-        tu.assign_non_tensor_data(data, "global_batch_size", 4)
-
-    batches, count = worker._make_mini_batches(data)
-    batches = list(batches)
-    assert len(batches) == count == 4
-    for batch in batches:
-        assert len(batch) == 2
-        assert tu.get(batch, "global_batch_size") == 4
-        assert tu.PADDING_MASK_KEY not in batch
-
-
-@pytest.mark.parametrize("dp_group", [object(), None])
-@pytest.mark.parametrize("dp_rank", [0, 1])
-def test_worker_layout_counts_shuffled_non_padding_rows_across_dp(monkeypatch, dp_group, dp_rank):
-    # Only rank 0 has padding. Rank 1 must still enter every count reduction.
-    other_counts = [2, 2] if dp_rank == 0 else [1, 2]
-    reduced = []
-
-    def all_reduce(value, op, group):
-        assert group is dp_group and op == torch.distributed.ReduceOp.SUM
-        assert value.ndim == 0 and value.dtype == torch.int64 and value.device.type == "cpu"
-        value.add_(other_counts[len(reduced) % 2])
-        reduced.append(value.item())
-
-    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "gloo")
-    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda *args: pytest.fail("unexpected object gather"))
-    worker = _worker(
-        _engine(
-            get_data_parallel_size=lambda: 2,
-            get_data_parallel_rank=lambda: dp_rank,
-            get_data_parallel_group=lambda: dp_group,
-        )
-    )
-    data = TensorDict({"row": torch.arange(4)}, batch_size=[4])
-    tu.assign_non_tensor(
-        data,
-        mini_batch_size=4,
-        epochs=2,
-        dataloader_kwargs={"shuffle": True},
-    )
-    tu.assign_non_tensor_data(data, tu.PADDING_MASK_KEY, [False, True, False, False] + [False] * 4)
-
-    batches = _run_updates(worker, data, count=4)
-    assert len(reduced) == 4
-    assert sum(reduced[:2]) == sum(reduced[2:]) == 7
-    for i, batch in enumerate(batches):
-        rows = batch["row"].tolist()
-        local_count = sum(row != 1 for row in rows) if dp_rank == 0 else len(rows)
-        assert tu.get(batch, "global_batch_size") == local_count + other_counts[i % 2]
-
-
-def test_worker_layout_rejects_non_global_padding_mask():
-    worker = _worker(_engine(get_data_parallel_size=lambda: 2))
-    data = TensorDict({"row": torch.arange(4)}, batch_size=[4])
-    tu.assign_non_tensor(data, mini_batch_size=4)
-    tu.assign_non_tensor_data(data, tu.PADDING_MASK_KEY, [False, True, False, False])
-
-    with pytest.raises(ValueError, match="must describe the global batch"):
-        TrainingWorker.train_mini_batch(worker, data)
 
 
 def test_forward_only_stage_is_not_a_profiler_step():

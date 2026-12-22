@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Model estimator parity with the historical KK workload and token-bounded plans."""
+"""Model estimator parity with the historical KK workload for DP balancing."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -21,12 +21,6 @@ import pytest
 import torch
 
 from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
-from verl.utils.tensor.batch_plan import (
-    BatchPlanSpec,
-    compile_batch_plan,
-    get_whole_balanced_layout,
-    plan_micro_batches,
-)
 from verl.utils.tensor.seqlen_balancing import calculate_workload, get_window_balanced_layout
 
 
@@ -118,35 +112,12 @@ def test_incomplete_estimator_and_hybrid_fallback():
     assert calculate_workload(torch.tensor([], dtype=torch.int64), hf_config=incomplete).numel() == 0
 
 
-@pytest.mark.parametrize("explicit_windows", [False, True])
-def test_model_flops_changes_dp_assignment_within_the_same_window(qwen35_config, explicit_windows):
-    lengths = [57000, 32000, 74000, 123000, 7000, 138000, 93000, 82000]
-    spec = BatchPlanSpec(max_token_len=200000)
-    plans_by_model = []
+def test_model_flops_changes_dp_assignment_within_the_same_window(qwen35_config):
+    lengths = torch.tensor([57000, 32000, 74000, 123000, 7000, 138000, 93000, 82000])
+    partitions = []
     for hf_config in (qwen35_config, None):
-        costs = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
-        if explicit_windows:
-            layout = get_window_balanced_layout(costs, [list(range(8))], 2)
-        else:
-            layout = get_whole_balanced_layout(costs, [list(range(4)), list(range(4, 8))], mini_batch_size=8)
-        plans_by_model.append(compile_batch_plan(lengths, layout, spec, hf_config=hf_config))
-    plans, legacy = plans_by_model
-    assert {tuple(sorted(p["sample_indices"])) for p in plans} == {(0, 4, 5, 6), (1, 2, 3, 7)}
-    assert {tuple(sorted(p["sample_indices"])) for p in legacy} == {(0, 1, 5, 7), (2, 3, 4, 6)}
-    assert sorted(i for p in plans for i in p["sample_indices"]) == list(range(8))
-    for plan in plans:
-        mini = plan["mini_batches"][0]
-        assert mini["global_batch_size"] == 8
-        assert len(mini["indices"]) == 4
-        for micro in mini["micro_plan"]["indices"]:
-            assert sum(lengths[plan["sample_indices"][mini["indices"][i]]] for i in micro) <= spec.max_token_len
+        costs = calculate_workload(lengths, hf_config=hf_config)
+        [step] = get_window_balanced_layout(costs, [list(range(len(lengths)))], 2)
+        partitions.append({tuple(sorted(rows)) for rows in step})
 
-
-def test_model_flops_changes_micro_kk_without_relaxing_the_token_limit(qwen35_config):
-    lengths = [59000, 15000, 8000, 39000, 54000, 58000, 19000, 31000]
-    spec = BatchPlanSpec(max_token_len=100000)
-    planned = plan_micro_batches([lengths], spec, hf_config=qwen35_config)[0]
-    assert planned == [[0, 1, 6], [2, 5, 7], [3, 4]]
-    assert len(plan_micro_batches([lengths], spec)[0]) == 4
-    assert sorted(i for micro in planned for i in micro) == list(range(8))
-    assert all(sum(lengths[i] for i in micro) <= 100000 for micro in planned)
+    assert partitions == [{(0, 4, 5, 6), (1, 2, 3, 7)}, {(0, 1, 5, 7), (2, 3, 4, 6)}]

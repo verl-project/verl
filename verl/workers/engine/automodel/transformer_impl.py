@@ -48,7 +48,7 @@ from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import AutomodelEngineConfig, AutomodelOptimizerConfig, CheckpointConfig, HFModelConfig
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import build_batch_plan_spec, detach_tree, postprocess_batch_func, prepare_micro_batches
+from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 from .utils import (
     build_automodel_model,
     build_distributed_config_from_engine_config,
@@ -474,9 +474,6 @@ class AutomodelTrainModeCtx(BaseEngineCtx):
 @EngineRegistry.register(model_type="language_model", backend=["automodel"], device=["cuda"])
 class AutomodelEngineWithLMHead(AutomodelEngine):
     """Automodel engine for language model with LM head training."""
-
-    def _driver_batch_plan_builder(self, *, forward_only):
-        return build_batch_plan_spec(self.engine_config, forward_only=forward_only), None
 
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)

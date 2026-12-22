@@ -1235,42 +1235,6 @@ class BatchData:
         Returns a tuple/list of the **original data types** (not BatchData).
         """
         data = self._data
-        from verl.utils.tensor import tensordict_utils as tu
-        from verl.utils.tensor.batch_plan import DISPATCH_PLAN_KEY, MICRO_PLAN_KEY, MINI_PLAN_KEY
-
-        plans = (
-            tu.get(data, DISPATCH_PLAN_KEY, default=None)
-            if isinstance(data, TensorDict)
-            else (getattr(data, "extra_info", None) or {}).get(DISPATCH_PLAN_KEY)
-        )
-        if plans is not None:
-            if len(plans) != chunks:
-                raise ValueError("Driver batch plan DP size does not match dispatch")
-            if isinstance(data, KVBatchMeta):
-                from verl.utils.misc.transferqueue_utils import kv_batch_meta2batch_meta
-
-                data = kv_batch_meta2batch_meta(data)
-            outputs = []
-            for plan in plans:
-                indices = plan["sample_indices"]
-                if not indices or min(indices) < 0 or max(indices) >= len(data):
-                    raise ValueError("Driver dispatch plan indexes outside the global batch")
-                local_key = MINI_PLAN_KEY if "mini_batches" in plan else MICRO_PLAN_KEY
-                local_plan = {"mini_batches": plan["mini_batches"]} if "mini_batches" in plan else plan["micro_plan"]
-                if isinstance(data, TensorDict):
-                    shard = tu.index_select_tensor_dict(data, indices)
-                    tu.pop(shard, DISPATCH_PLAN_KEY)
-                    tu.assign_non_tensor_data(shard, local_key, local_plan)
-                    shard = shard.consolidate().unlock_()
-                elif isinstance(data, BatchMeta):
-                    shard = data.select_samples(indices)
-                    shard.extra_info = dict(data.extra_info)
-                    shard.extra_info.pop(DISPATCH_PLAN_KEY)
-                    shard.extra_info[local_key] = local_plan
-                else:
-                    raise TypeError("Driver batch plans require TensorDict or TransferQueue metadata")
-                outputs.append(shard)
-            return tuple(outputs)
         if isinstance(data, TensorDict):
             from verl.utils.tensor.tensordict_utils import chunk_tensordict
 

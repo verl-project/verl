@@ -111,8 +111,8 @@ def need_critic(config: DictConfig) -> bool:
         return False
 
 
-def validate_minibatching_config(config: DictConfig, use_critic: bool) -> None:
-    """Validate PPO mini-batch mode, static batch sizing, and shuffle constraints."""
+def validate_minibatching_config(config: DictConfig) -> None:
+    """Validate PPO mini-batch mode and static batch sizing."""
     v1_config = config.trainer.get("v1") or {}
     mode = v1_config.get("mini_batch_mode", MINI_BATCH_MODE_FIXED_TRAJECTORY)
     if mode not in MINI_BATCH_MODES:
@@ -139,20 +139,6 @@ def validate_minibatching_config(config: DictConfig, use_critic: bool) -> None:
             assert real_train_batch_size % minimal_bsz == 0, (
                 f"real_train_batch_size ({real_train_batch_size}) must be divisible by minimal possible batch size "
                 f"({minimal_bsz})"
-            )
-
-    if mode == MINI_BATCH_MODE_FIXED_TRAJECTORY:
-        return
-
-    models = [("actor", actor)]
-    if use_critic:
-        models.append(("critic", config.critic))
-    for name, model in models:
-        if model.shuffle and model.ppo_epochs > 1:
-            raise ValueError(
-                f"fixed_sample mini-batching does not support {name}.shuffle=true with "
-                f"{name}.ppo_epochs={model.ppo_epochs}. Multi-epoch row shuffling would split UID groups "
-                "and invalidate per-mini-batch DP balancing. Set shuffle=false or ppo_epochs=1."
             )
 
 

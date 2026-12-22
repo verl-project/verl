@@ -116,7 +116,7 @@ def validate_config(
     """
     from verl.trainer.ppo.utils import validate_minibatching_config
 
-    validate_minibatching_config(config, use_critic)
+    validate_minibatching_config(config)
     n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
 
     # A helper function to check "micro_batch_size" vs "micro_batch_size_per_gpu"

@@ -12,16 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections.abc
 import logging
-from collections.abc import Iterator, Sequence
 from typing import Any, Iterable
 
 import numpy as np
 import torch
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorData, NonTensorStack
-
-PADDING_MASK_KEY = "_verl_is_padding"
 
 
 def assign_non_tensor_data(tensor_dict: TensorDict, key, val):
@@ -590,15 +588,15 @@ def make_iterator(tensordict: TensorDict, mini_batch_size, epochs, seed=None, da
 
 def make_variable_batch_iterator(
     tensordict: TensorDict,
-    mini_batch_sizes: Sequence[int],
+    mini_batch_sizes: collections.abc.Sequence[int],
     epochs: int,
-    global_batch_sizes: Sequence[int] | None = None,
-) -> Iterator[TensorDict]:
+    global_batch_sizes: collections.abc.Sequence[int],
+) -> collections.abc.Iterator[TensorDict]:
     """Yield consecutive mini-batches whose row counts may differ.
 
     The boundaries are established by the controller and must be preserved by
     the worker so UID groups and per-mini-batch DP balancing remain intact.
-    When ``global_batch_sizes`` is provided, each yielded mini-batch carries
+    Each yielded mini-batch carries
     its corresponding unpadded ``global_batch_size`` non-tensor metadata.
     """
     if not mini_batch_sizes or any(size <= 0 for size in mini_batch_sizes):
@@ -608,7 +606,7 @@ def make_variable_batch_iterator(
             f"sum(mini_batch_sizes) must equal the local batch size, got "
             f"{sum(mini_batch_sizes)} and {tensordict.batch_size[0]}"
         )
-    if global_batch_sizes is not None and len(global_batch_sizes) != len(mini_batch_sizes):
+    if len(global_batch_sizes) != len(mini_batch_sizes):
         raise ValueError(
             f"global_batch_sizes must match mini_batch_sizes in length, got "
             f"{len(global_batch_sizes)} and {len(mini_batch_sizes)}"
@@ -616,16 +614,15 @@ def make_variable_batch_iterator(
 
     boundaries = []
     start = 0
-    for size in mini_batch_sizes:
-        boundaries.append((start, start + size))
+    for size, global_size in zip(mini_batch_sizes, global_batch_sizes, strict=True):
+        boundaries.append((start, start + size, global_size))
         start += size
 
-    def get_data() -> Iterator[TensorDict]:
+    def get_data() -> collections.abc.Iterator[TensorDict]:
         for _ in range(epochs):
-            for step_idx, (start, end) in enumerate(boundaries):
+            for start, end, global_size in boundaries:
                 mini_batch = index_select_tensor_dict(tensordict, list(range(start, end)))
-                if global_batch_sizes is not None:
-                    assign_non_tensor_data(mini_batch, "global_batch_size", global_batch_sizes[step_idx])
+                assign_non_tensor_data(mini_batch, "global_batch_size", global_size)
                 yield mini_batch
 
     return iter(get_data())

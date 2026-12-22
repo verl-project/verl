@@ -362,11 +362,9 @@ sample groups intact for variable-output rollouts.
   issue. if ``actor_rollout_ref.actor.shuffle`` is not null, this must be set.
 
 - ``actor_rollout_ref.actor.shuffle``: Whether to shuffle training data.
-  ``fixed_sample`` shuffles UID groups once on the trainer and rejects
-  ``shuffle=true`` with ``ppo_epochs > 1`` because trajectory reshuffling would split
-  UID groups. For ``fixed_trajectory`` with multiple shuffled epochs, the driver
-  reproduces the original rank-seeded DataLoader order, then KK-balances each
-  global optimizer mini-batch and plans its micro-batches before dispatch.
+  V1 ``fixed_sample`` shuffles whole UID groups independently each epoch.
+  With multiple shuffled ``fixed_trajectory`` epochs, V1 preserves the rank-seeded
+  DataLoader membership and balances each optimizer mini-batch across DP ranks.
 
 - ``actor_rollout_ref.actor.optim``: Actor's optimizer parameters
 

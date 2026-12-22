@@ -41,58 +41,37 @@ Choose how optimizer mini-batches are formed with `trainer.v1.mini_batch_mode`:
   `ceil(R / ppo_mini_batch_size)` optimizer updates per PPO epoch.
 
 The controller keeps the original trajectory keys for advantage computation, KL control
-and metrics. Each inference call plans the full batch against its own mesh. Each update
-plans its own optimizer windows, so actor and critic may use different DP sizes, token
-budgets, mini-batch sizes and shuffle settings. Synthetic rows are temporary to that
-dispatch and excluded from sequence-level loss normalization.
+and metrics. It balances each inference batch for its own DP mesh and each update
+window independently using equal-size Karmarkar–Karp (KK) partitions. Actor and
+critic can use different DP sizes, mini-batch sizes and shuffle settings.
 
-Both modes establish optimizer mini-batch membership before applying equal-size
-Karmarkar–Karp (KK) balancing across data-parallel ranks. `fixed_sample` supports
-trainer-side UID shuffle for one PPO epoch; `shuffle=true` with `ppo_epochs > 1`
-is rejected. For multiple shuffled `fixed_trajectory` epochs, the driver reproduces
-the original rank-seeded DataLoader order and balances each resulting global
-optimizer mini-batch. Its sample membership and optimizer update count are preserved.
+The driver estimates each trajectory's cost from the executing model's FLOPs
+estimator in the `FlopsCounter` registry. Actor and reference share the actor
+model config; critic uses its own. The driver evaluates each distinct length
+once without querying accelerator throughput. Unregistered or incomplete models
+use the hidden-size/full-attention-ratio fallback; callers without a model config
+retain the legacy workload formula.
 
-The driver uses the executing model's FLOPs estimator from the `FlopsCounter`
-registry for both per-window DP balancing and dynamic micro-batch KK. Actor and
-reference share the actor model configuration; critic uses its own configuration.
-Costs are analytical per-sequence FLOPs, evaluated once per distinct length,
-without accelerator throughput queries. Sequence alignment is applied before
-estimating micro-batch costs, while token limits remain token-based. Unregistered
-or incomplete models use the experimental hidden-size/full-attention-ratio
-fallback; calls without a model configuration retain the legacy workload formula.
+`fixed_sample` shuffles whole UID groups independently each epoch. For multiple
+shuffled `fixed_trajectory` epochs, the driver reproduces the rank-seeded
+DataLoader membership, then redistributes each resulting optimizer mini-batch.
+Only multiple shuffled epochs require a separate dispatch per epoch.
 
-The driver plans mini-batches and micro-batches for inference and update calls
-(`old_log_prob`, `ref_log_prob`, `values`, `update_critic`, and `update_actor`).
-Workers query the initialized engine for its batching constraints. Each concrete
-engine class must explicitly opt into driver planning; reusing a strategy name
-or inheriting from a built-in engine does not enable it. Engines without opt-in
-continue using their worker-side splitter.
-Dynamic micro-batches use the existing KK algorithm with a common DP count, token
-limits, sequence alignment, and PP/VPP divisibility. For static micro-batches, the
-engine validates the plan and uses the ordinary contiguous fixed-size split. The
-general-purpose TensorDict chunk helper does not interpret execution metadata.
+All engines receive ordinary equal DP shards. Each worker consumes consecutive
+windows with the driver's row counts, then its engine splits the local rows into
+micro-batches using its existing token budget, alignment and ordering logic.
 
-Inference and `fixed_sample` windows receive independent zero-loss padding to fit
-the executing role's DP and micro-batch constraints. In static `fixed_sample` mode,
-the configured prompt count need not be divisible by the physical row multiple.
-`fixed_trajectory` pads only its final window and requires its configured window
-size to fit those constraints.
-For static batching, every window must be divisible by
-`DP * micro_batch_size_per_gpu * force_group_size * VPP_micro_batch_divisor`.
-The VPP divisor defaults to 1 without virtual pipeline constraints. Thus 10
-trajectories with DP=2, static micro-batch size=2 and VPP divisor=2 pad to 16,
-giving four micro-batches per rank. An incompatible `fixed_trajectory` window is
-rejected before dispatch; static plan errors do not retry the same rows through
-the legacy worker splitter.
-Plans carry real global trajectory counts for loss normalization and token counts
-for metrics. Megatron DCP and dynamic FP8/FP4 packing retain their worker splitter.
-With dynamic FP8/FP4 and VPP, workers still publish token alignment and the VPP
-divisor. The driver pads inference and `fixed_sample` windows to a multiple of
-`DP * force_group_size * VPP_micro_batch_divisor` and checks the aligned token
-budget. It checks `fixed_trajectory` windows before dispatch without changing the
-configured size. Static FP8/FP4 batching with DCP disabled uses the same row-count
-and VPP constraints as other static Megatron batches.
+Inference and `fixed_sample` windows get temporary zero-loss padding for their
+role's row constraints. Static batching requires a multiple of
+`DP * force_group_size * micro_batch_size_per_gpu * VPP_micro_batch_divisor`.
+For example, 10 rows with DP=2, static micro-batch size=2, and VPP divisor=2 pad
+to 16, giving four micro-batches per rank. The divisor is 1 without virtual
+pipelining. Dynamic Megatron VPP rounds variable-sized windows to a multiple of
+`DP * force_group_size * VPP_micro_batch_divisor`; the engine checks token
+budgets and actual micro-batch counts. `fixed_trajectory` preserves its configured
+window size, rejects incompatible row constraints, and pads only the tail
+(before shuffle, if enabled). Sequence-normalized losses use real global
+trajectory counts for each optimizer update.
 
 KK balancing is independent of the loss function. As with existing dynamic
 batching, losses using local means, token selection, or importance-weight

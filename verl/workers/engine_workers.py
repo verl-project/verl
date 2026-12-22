@@ -226,12 +226,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
         """
         self.engine.initialize()
 
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def get_batch_plan_spec(self, *, forward_only=False):
-        """Expose the batching constraints published by the initialized engine."""
-        spec, reason = self.engine.get_batch_plan_spec(forward_only=forward_only)
-        return {"spec": spec, "reason": reason}
-
     def _postprocess_output(self, output, *, global_token_num, delta_time, forward_only, images_seqlens):
         """
 
@@ -295,101 +289,49 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     def _make_mini_batches(self, data: TensorDict) -> tuple[Iterator[TensorDict], int]:
         """Build the mini-batch iterator and total optimizer update count for one local shard."""
-        from verl.utils.tensor.batch_plan import MINI_PLAN_KEY, iterate_batch_plan
-
-        execution_plan = tu.pop(data, key=MINI_PLAN_KEY, default=None)
-        if execution_plan is not None:
-            for key in (
-                "mini_batch_size",
-                "global_mini_batch_sizes",
-                "global_mini_batch_padding_counts",
-                tu.PADDING_MASK_KEY,
-                "epochs",
-                "seed",
-                "dataloader_kwargs",
-            ):
-                tu.pop(data, key=key, default=None)
-            if not execution_plan["mini_batches"]:
-                raise ValueError("Driver plan must contain optimizer mini-batches")
-            return iterate_batch_plan(data, execution_plan), len(execution_plan["mini_batches"])
-
-        # Whole-batch token counts would otherwise be inherited by every fallback mini-batch.
-        tu.pop(data, key="global_token_num", default=None)
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
+        num_mini_batch = tu.pop(data, key="num_mini_batch", default=None)
         global_sizes = tu.pop(data, key="global_mini_batch_sizes", default=None)
         padding_counts = tu.pop(data, key="global_mini_batch_padding_counts", default=None)
-        padding_mask = tu.pop(data, key=tu.PADDING_MASK_KEY, default=None)
         epochs = tu.pop(data, key="epochs", default=1)
         seed = tu.pop(data, key="seed", default=42)
         dataloader_kwargs = tu.pop(data, key="dataloader_kwargs", default={})
         dp_size = self.engine.get_data_parallel_size()
 
         if global_sizes is not None:
-            assert mini_batch_size is None and padding_mask is None
-            assert padding_counts is not None and len(padding_counts) == len(global_sizes)
-            assert all(size % dp_size == 0 for size in global_sizes), (
-                f"Every global mini-batch size must be divisible by dp_size={dp_size}, got {global_sizes}"
-            )
-            local_sizes = [size // dp_size for size in global_sizes]
-            real_global_sizes = [max(1, size - pad) for size, pad in zip(global_sizes, padding_counts, strict=True)]
+            if padding_counts is None or len(padding_counts) != len(global_sizes):
+                raise ValueError("Each global mini-batch must have a padding count")
+            if any(
+                size % dp_size or not 0 <= pad < size for size, pad in zip(global_sizes, padding_counts, strict=True)
+            ):
+                raise ValueError(f"Invalid global mini-batch sizes or padding counts for dp_size={dp_size}")
             return (
                 tu.make_variable_batch_iterator(
                     data,
-                    mini_batch_sizes=local_sizes,
+                    mini_batch_sizes=[size // dp_size for size in global_sizes],
                     epochs=epochs,
-                    global_batch_sizes=real_global_sizes,
+                    global_batch_sizes=[size - pad for size, pad in zip(global_sizes, padding_counts, strict=True)],
                 ),
                 len(global_sizes) * epochs,
             )
 
-        assert mini_batch_size is not None and mini_batch_size % dp_size == 0, (
-            f"mini_batch_size={mini_batch_size} must be divisible by dp_size={dp_size}"
+        # Keep the fixed-size TrainingWorker RPC contract for callers outside the V1 trainer.
+        if mini_batch_size is None:
+            assert num_mini_batch and data.shape[0] % num_mini_batch == 0, f"Invalid {num_mini_batch=}"
+            local_size = data.shape[0] // num_mini_batch
+        else:
+            assert mini_batch_size % dp_size == 0, f"{mini_batch_size=} must be divisible by {dp_size=}"
+            local_size = mini_batch_size // dp_size
+        return (
+            tu.make_iterator(
+                data,
+                mini_batch_size=local_size,
+                epochs=epochs,
+                seed=seed + self.engine.get_data_parallel_rank(),
+                dataloader_kwargs=dataloader_kwargs,
+            ),
+            data.shape[0] // local_size * epochs,
         )
-        local_mini_batch_size = mini_batch_size // dp_size
-        dp_rank = self.engine.get_data_parallel_rank()
-        if padding_mask is not None:
-            local_batch_size = data.shape[0]
-            if len(padding_mask) != local_batch_size * dp_size:
-                raise ValueError(
-                    f"{tu.PADDING_MASK_KEY} must describe the global batch, got "
-                    f"{len(padding_mask)} rows for local_batch_size={local_batch_size} and dp_size={dp_size}"
-                )
-            # Only the global mask can decide whether all DP ranks skip the collective.
-            if any(padding_mask):
-                start = dp_rank * local_batch_size
-                data[tu.PADDING_MASK_KEY] = torch.as_tensor(
-                    padding_mask[start : start + local_batch_size], dtype=torch.bool
-                )
-            else:
-                tu.assign_non_tensor_data(data, "global_batch_size", mini_batch_size)
-                padding_mask = None
-
-        mini_batches = tu.make_iterator(
-            data,
-            mini_batch_size=local_mini_batch_size,
-            epochs=epochs,
-            seed=seed + dp_rank,
-            dataloader_kwargs=dataloader_kwargs,
-        )
-        num_optimizer_updates = data.shape[0] // local_mini_batch_size * epochs
-        if padding_mask is None:
-            return mini_batches, num_optimizer_updates
-
-        dp_group = self.engine.get_data_parallel_group() if dp_size > 1 else None
-        count_device = "cpu"
-        if dp_size > 1 and torch.distributed.get_backend(dp_group) != "gloo":
-            count_device = get_device_name()
-
-        def with_valid_global_sizes() -> Iterator[TensorDict]:
-            for mini_batch in mini_batches:
-                valid_rows = (~mini_batch.pop(tu.PADDING_MASK_KEY)).sum()
-                if dp_size > 1:
-                    valid_rows = valid_rows.to(count_device)
-                    torch.distributed.all_reduce(valid_rows, op=torch.distributed.ReduceOp.SUM, group=dp_group)
-                tu.assign_non_tensor_data(mini_batch, "global_batch_size", max(1, int(valid_rows.item())))
-                yield mini_batch
-
-        return with_valid_global_sizes(), num_optimizer_updates
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     def train_mini_batch(self, data: TensorDict) -> TensorDict:
@@ -408,18 +350,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
             update_outputs = []
 
             for update_index, mini_batch in enumerate(mini_batches):
-                if "global_token_num" not in mini_batch:
-                    global_token_num = None
-                    if "input_ids" in mini_batch:
-                        local_token_counts = mini_batch["input_ids"].offsets().diff().tolist()
-                        token_counts_by_rank = [None] * torch.distributed.get_world_size(
-                            self.engine.get_data_parallel_group()
-                        )
-                        torch.distributed.all_gather_object(
-                            token_counts_by_rank, local_token_counts, self.engine.get_data_parallel_group()
-                        )
-                        global_token_num = [count for counts in token_counts_by_rank for count in counts]
-                    tu.assign_non_tensor_data(mini_batch, "global_token_num", global_token_num)
+                global_token_num = None
+                if "input_ids" in mini_batch:
+                    local_token_counts = mini_batch["input_ids"].offsets().diff().tolist()
+                    dp_group = self.engine.get_data_parallel_group()
+                    token_counts_by_rank = [None] * torch.distributed.get_world_size(dp_group)
+                    torch.distributed.all_gather_object(token_counts_by_rank, local_token_counts, dp_group)
+                    global_token_num = list(chain.from_iterable(token_counts_by_rank))
+                tu.assign_non_tensor_data(mini_batch, "global_token_num", global_token_num)
                 tu.assign_non_tensor(
                     mini_batch,
                     update_lr_scheduler=update_index == num_optimizer_updates - 1,
@@ -644,11 +582,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def set_loss_fn(self, loss_fn):
         self.actor.set_loss_fn(loss_fn=loss_fn)
-
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def get_batch_plan_spec(self, role="actor", forward_only=False):
-        """Query the actual actor/reference mesh independently of rollout parallelism."""
-        return getattr(self, role).get_batch_plan_spec(forward_only=forward_only)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):

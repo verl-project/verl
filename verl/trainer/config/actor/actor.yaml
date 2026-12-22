@@ -118,10 +118,9 @@ kl_loss_type: low_var_kl
 ppo_epochs: 1
 
 # Shuffle training data before PPO updates.
-# fixed_sample shuffles UID groups on the trainer and requires ppo_epochs = 1.
-# For multi-epoch fixed_trajectory, the driver reproduces rank-seeded shuffle
-# and rebalances each optimizer mini-batch across DP ranks when a plan is available.
-# Otherwise, workers shuffle and split their own rank shards.
+# V1 fixed_sample shuffles whole UID groups independently each epoch.
+# With multiple shuffled fixed_trajectory epochs, V1 preserves rank-seeded optimizer
+# membership and rebalances each mini-batch across DP ranks before dispatch.
 shuffle: false
 
 # The seed used to construct mini-batch

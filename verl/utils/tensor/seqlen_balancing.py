@@ -398,22 +398,6 @@ def roundup_divisible(a: int, b: int) -> int:
     return ((a + b - 1) // b) * b
 
 
-def partition_micro_batch_groups(workloads, token_lengths, count: int, capacity: int):
-    """Return one local KK candidate and whether its atomic groups fit the token budget."""
-    partitions = get_seqlen_balanced_partitions(workloads, count, equal_size=False)
-    within_limit = all(sum(token_lengths[i] for i in part) <= capacity for part in partitions)
-    return partitions, within_limit
-
-
-def order_micro_batch_groups(partitions, workloads, group_size: int = 1, balance: bool = True):
-    """Order local micro-batches, then expand forced-group indices into sample indices."""
-    if balance:
-        partitions = sorted(partitions, key=lambda part: (sum(workloads[i] for i in part), part[0]), reverse=True)
-        # Smaller micro-batches at both ends reduce warm-up and cool-down bubbles.
-        partitions = partitions[::2][::-1] + partitions[1::2]
-    return [list(chain.from_iterable(range(i * group_size, (i + 1) * group_size) for i in part)) for part in partitions]
-
-
 def rearrange_micro_batches(
     batch,
     max_token_len,
@@ -445,23 +429,6 @@ def rearrange_micro_batches(
         List[TensorDict]: the micro-batches.
         List[List[int]]: index lists mapping each micro-batch back to original positions.
     """
-    from verl.utils.tensor.batch_plan import BatchPlanSpec, consume_micro_batch_plan
-
-    planned_indices = consume_micro_batch_plan(
-        batch,
-        BatchPlanSpec(
-            max_token_len=max_token_len,
-            num_batches_divided_by=num_batches_divided_by,
-            sequence_length_alignment=sequence_length_alignment,
-            batch_length_alignment=batch_length_alignment,
-            force_group_size=force_group_size,
-        ),
-    )
-    if planned_indices is not None:
-        if not same_micro_num_in_dp or min_num_micro_batch is not None or not use_dynamic_bsz_balance:
-            raise ValueError("Driver plans require the standard synchronized KK splitter options")
-        return [tu.index_select_tensor_dict(batch, indices) for indices in planned_indices], planned_indices
-
     # this is per local micro_bsz
     input_ids = batch["input_ids"]
     if input_ids.is_nested:
@@ -547,8 +514,9 @@ def rearrange_micro_batches(
                 f"Requested {num_micro_batches} non-empty micro-batches, but a rank has only "
                 f"{min_num_groups} forced groups."
             )
-        micro_bsz_group_idx, within_limit = partition_micro_batch_groups(
-            workloads, group_token_lens, num_micro_batches, max_token_len
+        micro_bsz_group_idx = get_seqlen_balanced_partitions(workloads, num_micro_batches, equal_size=False)
+        within_limit = all(
+            sum(group_token_lens[idx] for idx in partition) <= max_token_len for partition in micro_bsz_group_idx
         )
         if sync_micro_batch_count:
             within_limit_tensor = torch.tensor([int(within_limit)], device=get_device_name())
@@ -558,9 +526,39 @@ def rearrange_micro_batches(
             break
         num_micro_batches += step
 
-    micro_bsz_idx = order_micro_batch_groups(
-        micro_bsz_group_idx, workloads, force_group_size, balance=use_dynamic_bsz_balance
-    )
+    if force_group_size > 1:
+        # Convert group indices back to sample indices.
+        micro_bsz_idx = []
+        for group_partition in micro_bsz_group_idx:
+            sample_partition = []
+            for group_idx in group_partition:
+                start_idx = group_idx * force_group_size
+                sample_partition.extend(range(start_idx, start_idx + force_group_size))
+            micro_bsz_idx.append(sample_partition)
+    else:
+        micro_bsz_idx = micro_bsz_group_idx
+
+    if use_dynamic_bsz_balance:
+        # Use the sum of squared sequence lengths to approximate attention computation workload
+        if force_group_size > 1:
+            # For grouped samples, use group workloads for sorting
+            micro_bsz_idx.sort(
+                key=lambda partition: (
+                    sum(workloads[idx // force_group_size] for idx in partition[::force_group_size]),
+                    partition[0] if partition else 0,
+                ),
+                reverse=True,
+            )
+        else:
+            micro_bsz_idx.sort(
+                key=lambda partition: (
+                    sum(workloads[idx] for idx in partition),
+                    partition[0] if partition else 0,
+                ),
+                reverse=True,
+            )
+        # Place smaller micro-batches at both ends to reduce the bubbles exposed during the warm-up and cool-down.
+        micro_bsz_idx = micro_bsz_idx[::2][::-1] + micro_bsz_idx[1::2]
 
     micro_batches = []
 

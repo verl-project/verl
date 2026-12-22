@@ -24,7 +24,6 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils.distributed.device import get_device_name, get_vendor
-from verl.utils.tensor.batch_plan import BatchPlanSpec
 
 
 class BaseEngine:
@@ -42,19 +41,6 @@ class BaseEngine:
         Should prepare all components necessary for training or evaluation.
         """
         raise NotImplementedError
-
-    def get_batch_plan_spec(self, *, forward_only: bool = False) -> tuple[BatchPlanSpec | None, str | None]:
-        """Publish execution constraints and whether to keep splitting on the worker.
-
-        Set `_driver_batch_plan_builder` on the concrete class to a method that accepts
-        `forward_only` and returns (spec, fallback reason). A reason disables driver
-        planning even if a spec is present for padding and validation. Inheriting a
-        splitter does not opt a subclass in: it may customize the splitter or its inputs.
-        """
-        builder = vars(type(self)).get("_driver_batch_plan_builder")
-        if builder is None:
-            return None, f"{type(self).__name__} has not opted into driver batch planning"
-        return builder(self, forward_only=forward_only)
 
     @property
     @abstractmethod
