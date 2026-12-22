@@ -15,6 +15,7 @@ import asyncio
 import concurrent.futures
 import threading
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
 
@@ -392,16 +393,17 @@ class CheckpointEngineWorker(Worker):
         # The adapter can fail or return early while the receiver is suspended at a yield.
         # Close that stream before the next prepare() can cancel the caller. Some backends
         # return plain synchronous iterators without an async close method.
-        try:
-            await self.server_adapter.update_weights(
-                weights,
-                global_steps=global_steps,
-                wire_format=getattr(self.checkpoint_engine, "wire_format", "named_tensors"),
-            )
-        finally:
-            aclose = getattr(weights, "aclose", None)
-            if aclose is not None:
-                await aclose()
+        with getattr(self.checkpoint_engine, "adapter_update_scope", nullcontext)():
+            try:
+                await self.server_adapter.update_weights(
+                    weights,
+                    global_steps=global_steps,
+                    wire_format=getattr(self.checkpoint_engine, "wire_format", "named_tensors"),
+                )
+            finally:
+                aclose = getattr(weights, "aclose", None)
+                if aclose is not None:
+                    await aclose()
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):

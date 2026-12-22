@@ -393,8 +393,8 @@ def test_sharded_p2p_write_failure_does_not_send_snx(monkeypatch):
             e.close()
 
 
-@pytest.mark.parametrize("outcome", ["error", "cancel", "early_return"])
-def test_worker_closes_partial_receive_before_retry(outcome):
+@pytest.mark.parametrize("outcome", ["error", "cancel", "early_return", "pending_commit"])
+def test_worker_cancels_only_unfinished_updates_on_retry(outcome):
     from verl.checkpoint_engine.base import CheckpointEngineWorker
 
     trainers, gens = _make_engines(1, 1)
@@ -402,11 +402,16 @@ def test_worker_closes_partial_receive_before_retry(outcome):
     value = torch.ones(8, 8, dtype=torch.bfloat16)
     model = _FakeFSDPTrainer({"w": value}, 0, 1)
     streams = []
+    consumed = asyncio.Event()
 
     async def consume(weights, **kwargs):
         streams.append(weights)  # Hold a reference so GC cannot hide a leaked receive task.
         name, actual = await anext(weights)
         assert name == "w" and torch.equal(actual, value)
+        if outcome == "pending_commit":
+            assert [item async for item in weights] == []
+            consumed.set()
+            await asyncio.Future()  # IPC finished, server update still pending.
         if outcome == "error":
             raise RuntimeError("downstream failure")
         if outcome == "cancel":
@@ -420,7 +425,14 @@ def test_worker_closes_partial_receive_before_retry(outcome):
         sender = asyncio.create_task(tx.send_weights(model, global_steps=1))
         try:
             update = inspect.unwrap(CheckpointEngineWorker.update_weights)
-            if outcome == "error":
+            if outcome == "pending_commit":
+                task = asyncio.create_task(update(worker, global_steps=1))
+                await consumed.wait()
+                await sender  # Isolate adapter cancellation from in-flight ZMQ traffic.
+                rx.prepare()
+                await asyncio.sleep(0)
+                assert task.cancelled()
+            elif outcome == "error":
                 with pytest.raises(RuntimeError, match="downstream failure"):
                     await update(worker, global_steps=1)
             elif outcome == "cancel":
@@ -489,12 +501,13 @@ def test_sharded_p2p_reuse_calling_task():
         gen.close()
 
 
-def test_failed_bucket_drains_another_bucket_before_returning(monkeypatch):
-    """One transfer per bucket. Per-bucket cleanup alone cannot stop the second WRITE."""
+@pytest.mark.parametrize(("replicas", "rows"), [(1, 16), (2, 8)])
+def test_failed_write_drains_siblings_before_returning(monkeypatch, replicas, rows):
+    """Exercise both a second bucket and a second destination in the failing bucket."""
     from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
 
-    trainers, gens = _make_engines(1, 1, bucket_size=256)
-    models = [_FakeFSDPTrainer({"w": torch.randn(16, 16, dtype=torch.bfloat16)}, 0, 1)]
+    trainers, gens = _make_engines(1, replicas, bucket_size=256)
+    models = [_FakeFSDPTrainer({"w": torch.randn(rows, 16, dtype=torch.bfloat16)}, 0, 1)]
     entered, stopped = asyncio.Event(), asyncio.Event()
     calls = 0
 
@@ -688,6 +701,36 @@ def test_disconnect_failure_retries_unchanged_peer(monkeypatch, growth):
         else:
             trainer.init_process_group("trainer", 0, 1, [meta], 1)
         assert meta.peer_id in transport._peers
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+
+
+def test_reduced_roster_waits_for_unconfirmed_link_retirement(monkeypatch):
+    trainers, gens = _make_engines(1, 2)
+    trainer = trainers[0]
+    try:
+        trainer.prepare()
+        healthy, removed = [gen.prepare() for gen in gens]
+        trainer.init_process_group("trainer", 0, 1, [healthy, removed], 1)
+        invalidate = trainer.p2p.invalidate_peer
+
+        def fail_disconnect(peer):
+            assert peer == removed.peer_id
+            invalidate(peer)
+            raise RuntimeError("unconfirmed disconnect")
+
+        with monkeypatch.context() as faults:
+            faults.setattr(trainer.p2p, "invalidate_peer", fail_disconnect)
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="unconfirmed disconnect"):
+                    trainer.init_process_group("trainer", 0, 1, [healthy], 1)
+                assert healthy.peer_id in trainer.p2p._peers
+                assert removed.peer_id not in trainer.p2p._peers
+
+        trainer.init_process_group("trainer", 0, 1, [healthy], 1)
+        assert trainer.peer_order == [healthy.peer_id]
+        assert not trainer._pending_peer_restore
     finally:
         for engine in trainers + gens:
             engine.close()

@@ -374,6 +374,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self._named_need: Optional[int] = None
         self.active_wire_format = NAMED
         # per sync
+        self._adapter_task: Optional[asyncio.Task] = None
+        self._sync_task: Optional[asyncio.Task] = None  # the running send_weights / receive
         self._inflight: dict[int, list[asyncio.Task]] = {}  # bucket -> in-flight WRITE+SNX tasks
         self._notifs: dict[tuple, bytes] = {}  # (peer, kind, sync, bucket) -> parked notification
 
@@ -428,6 +430,17 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             if self._sync_task is task:
                 self._sync_task = None
 
+    @contextmanager
+    def adapter_update_scope(self):
+        """Keep the rollout update cancellable after IPC drains the stream and before server commit."""
+        task = asyncio.current_task()
+        self._adapter_task = task
+        try:
+            yield
+        finally:
+            if self._adapter_task is task:
+                self._adapter_task = None
+
     def _drop_stale_traffic(self) -> None:
         """Quiesce leftover transfers and drop stale messages/notifications from a failed sync.
 
@@ -438,8 +451,9 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         the new sync.
         """
         # prepare runs on the actor's event loop, so the old task cannot poll again before it unwinds
-        if self._sync_task is not None and not self._sync_task.done():
-            self._sync_task.cancel()
+        for task in {self._sync_task, self._adapter_task}:
+            if task is not None and not task.done():
+                task.cancel()
         self.finalize()
         if self.channel is not None:
             self.channel.drop_all()
@@ -493,7 +507,10 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             self._register_buffers(nbytes)
         except BaseException:
             # prepare() must never publish a partially registered staging ring on retry.
-            self._free_buffers()
+            try:
+                self._free_buffers()
+            except Exception:
+                logger.exception("Staging rollback failed, retained registrations will be retried on prepare")
             raise
 
     def _register_buffers(self, nbytes: int) -> None:

@@ -760,7 +760,7 @@ def test_hixl_rejects_invalid_read_poll_interval(hixl_env, interval):
 
 
 @pytest.mark.parametrize("failure", ["status", "exception"])
-def test_hixl_failed_staging_rollback_keeps_buffer_until_retry(hixl_env, monkeypatch, failure):
+def test_hixl_failed_staging_rollback_keeps_buffer_until_retry(hixl_env, monkeypatch, failure, caplog):
     from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
 
     fake, HixlEngine = hixl_env
@@ -791,9 +791,9 @@ def test_hixl_failed_staging_rollback_keeps_buffer_until_retry(hixl_env, monkeyp
     monkeypatch.setattr(native, "register_mem", register_mem)
     monkeypatch.setattr(native, "deregister_mem", deregister_mem)
     try:
-        with pytest.raises(RuntimeError, match="deregister_mem") as error:
+        with pytest.raises(RuntimeError, match="HIXL register_mem"):
             trainer.prepare()
-        assert "register_mem" in str(error.value.__context__)
+        assert "HIXL deregister_mem" in caplog.text
         [handle] = retained
         [mem] = transport.mems
         assert mem.handle == handle and not mem._unregistered
