@@ -13,8 +13,10 @@
 # limitations under the License.
 """Utils for tokenization."""
 
+import inspect
 import types
 import warnings
+from functools import lru_cache
 
 import numpy as np
 
@@ -66,6 +68,22 @@ def normalize_token_ids(tokenized_output) -> list[int]:
         except (TypeError, ValueError) as e:
             raise TypeError(f"token_id must be int-convertible, got {type(token_id).__name__}: {token_id!r}") from e
     return normalized_ids
+
+
+@lru_cache
+def _accepts_input_ids(processor_type: type) -> bool:
+    """Only pass trajectory IDs to processors with an explicit keyword for them."""
+    try:
+        params = inspect.signature(processor_type.__call__).parameters
+    except (TypeError, ValueError):
+        return False
+    ids = params.get("input_ids")
+    text = params.get("text")
+    return (
+        ids is not None
+        and ids.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        and (text is None or text.default is not inspect.Parameter.empty)
+    )
 
 
 def uses_vision_token_expansion(processor) -> bool:
@@ -135,18 +153,22 @@ def _split_videos_and_metadata(videos):
 def build_multimodal_processor_inputs(
     processor,
     *,
-    text,
+    text=None,
+    input_ids=None,
+    tokenizer=None,
     images=None,
     videos=None,
     audio=None,
     mm_processor_kwargs=None,
     return_tensors: str = "pt",
 ):
-    """Build kwargs for multimodal processor calls.
+    """Process text or trajectory IDs together with the associated media.
 
-    This keeps the existing VL flow intact while extending it with audio-aware
-    paths for processors that accept audio inputs.
+    Preserve special tokens when decoding IDs for text-only processor interfaces.
     """
+    if text is not None and input_ids is not None:
+        raise ValueError("Pass either text or input_ids to the processor, not both")
+
     processor_kwargs = dict(mm_processor_kwargs or {})
     if audio is not None and "sampling_rate" not in processor_kwargs:
         sampling_rate = getattr(getattr(processor, "feature_extractor", None), "sampling_rate", None)
@@ -160,7 +182,12 @@ def build_multimodal_processor_inputs(
         processor_kwargs.setdefault("video_metadata", video_metadata)
         processor_kwargs.setdefault("do_sample_frames", False)
 
-    processor_inputs = {"text": text, "images": images, "videos": videos, **processor_kwargs}
+    if input_ids is not None and not _accepts_input_ids(type(processor)):
+        decoder = tokenizer if tokenizer is not None else processor.tokenizer
+        text = [decoder.decode(input_ids, skip_special_tokens=False)]
+        input_ids = None
+    sequence_input = {"text": text} if input_ids is None else {"input_ids": input_ids}
+    processor_inputs = {**sequence_input, "images": images, "videos": videos, **processor_kwargs}
     if audio is not None:
         processor_inputs["audio"] = audio
 

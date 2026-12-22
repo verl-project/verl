@@ -997,20 +997,23 @@ class AgentLoopWorker:
         images = multi_modal_data.get("images")
         videos = multi_modal_data.get("videos")
         audios = multi_modal_data.get("audios")
-        qwen3_video = bool(videos) and type(self.processor).__name__ == "Qwen3VLProcessor"
+        qwen3_video = bool(videos) and any(cls.__name__ == "Qwen3VLProcessor" for cls in type(self.processor).__mro__)
         if qwen3_video:
             # Qwen3-VL expands each video into timestamped temporal blocks, which
             # cannot be fed back as separate videos. Only rebuild media features:
             # use one placeholder per media item and keep the trajectory IDs.
             current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
+            sequence_input = {"text": [current_text]}
         else:
             # Only compact the temporary processor input. The training trajectory stays expanded.
-            collapsed_ids = collapse_vision_tokens(input_ids.reshape(-1).tolist(), self.processor)
-            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)
+            sequence_input = {
+                "input_ids": collapse_vision_tokens(input_ids.reshape(-1).tolist(), self.processor),
+                "tokenizer": self.tokenizer,
+            }
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
-            text=[current_text],
+            **sequence_input,
             images=images,
             videos=videos,
             audio=audios,
