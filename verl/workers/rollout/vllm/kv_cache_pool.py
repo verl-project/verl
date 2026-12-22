@@ -329,10 +329,7 @@ def materialize_mooncake_config(config, environ) -> None:
         raise ValueError("kv_cache_pool.mooncake_master.address must be set before launching vLLM")
     payload = build_mooncake_json(mooncake_store=pool.mooncake_store, master_address=address, is_npu=is_npu)
     _reject_incompatible_gpu_sleep(config, pool, payload)
-    out = Path(
-        environ.get("MOONCAKE_CONFIG_PATH")
-        or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0"), payload)
-    )
+    out = Path(environ.get("MOONCAKE_CONFIG_PATH") or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0"), payload))
     _atomic_write_text(out, json.dumps(payload, indent=2))
 
 

@@ -17,8 +17,8 @@ import asyncio
 import copy
 import os
 import socket
-from dataclasses import dataclass, field, replace
 import types
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 

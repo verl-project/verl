@@ -25,14 +25,14 @@ from verl.workers.config.kv_cache_pool import KVCachePoolConfig, MooncakeMasterC
 from verl.workers.rollout.vllm.kv_cache_pool import (
     MooncakeMasterActor,
     MooncakeMasterProcess,
+    _set_death_signal,
+    _stop_master_on_exit,
     build_kv_transfer_config,
     build_mooncake_json,
     build_mooncake_master_cmd,
     build_pd_kv_transfer_config,
     build_pd_store_connector_config,
     materialize_mooncake_config,
-    _set_death_signal,
-    _stop_master_on_exit,
     mooncake_json_path,
     mooncake_json_path_for_pool,
     probe_tcp,
@@ -962,9 +962,7 @@ def test_prepare_kv_transfer_config_gpu_injects_store_and_env():
     replica = _make_unified_replica()
     kv_cfg, env_vars = _prepare_kv_transfer_config(replica)
     assert kv_cfg["kv_connector"] == "MooncakeStoreConnector"
-    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path_for_pool(
-        "job-1", replica.config.kv_cache_pool, False
-    )
+    assert env_vars["MOONCAKE_CONFIG_PATH"] == mooncake_json_path_for_pool("job-1", replica.config.kv_cache_pool, False)
     assert env_vars["VERL_RAY_JOB_ID"] == "job-1"
 
 

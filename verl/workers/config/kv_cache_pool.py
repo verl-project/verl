@@ -104,6 +104,4 @@ class KVCachePoolConfig(BaseConfig):
             )
         protocol = self.mooncake_store.protocol
         if protocol is not None and protocol not in ("rdma", "tcp"):
-            raise ValueError(
-                f"kv_cache_pool.mooncake_store.protocol={protocol!r} must be null, 'rdma', or 'tcp'"
-            )
+            raise ValueError(f"kv_cache_pool.mooncake_store.protocol={protocol!r} must be null, 'rdma', or 'tcp'")
