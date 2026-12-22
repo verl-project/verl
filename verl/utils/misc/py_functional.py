@@ -107,8 +107,15 @@ def timeout_limit(seconds: float, use_signals: bool = False):
             # --- Multiprocessing based timeout (existing logic) ---
             @wraps(func)
             def wrapper_mp(*args, **kwargs):
-                q = multiprocessing.Queue(maxsize=1)
-                process = multiprocessing.Process(target=_mp_target_wrapper, args=(func, q, args, kwargs))
+                # Prefer "fork" when available so local/nested callables work across
+                # Python 3.14+ (where Linux defaults to "forkserver") and older versions.
+                ctx = (
+                    multiprocessing.get_context("fork")
+                    if "fork" in multiprocessing.get_all_start_methods()
+                    else multiprocessing.get_context()
+                )
+                q = ctx.Queue(maxsize=1)
+                process = ctx.Process(target=_mp_target_wrapper, args=(func, q, args, kwargs))
                 process.start()
                 process.join(timeout=seconds)
 
