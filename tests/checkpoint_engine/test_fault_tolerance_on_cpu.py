@@ -18,8 +18,10 @@ Long-term guards only: the pool decides whether an update is fault tolerant,
 a wedged preparation and an exhausted retry budget fail closed instead of
 hanging, a group rebuild waits out the backend's collective timeout, a fatal
 rollout state stops the sync, a failed commit leaves the weights marked dirty,
-the fencing state is the one the pool reports, the engine joins a fresh group
-for a new fence, and with fault tolerance disabled the sync keeps failing fast.
+a target replica convicted mid-commit abandons the attempt once the trainer
+has published and the next attempt completes, the fencing state is the one
+the pool reports, the engine joins a fresh group for a new fence, and with
+fault tolerance disabled the sync keeps failing fast.
 """
 
 import asyncio
@@ -57,9 +59,12 @@ class _FakePool:
         self.asked = 0
         self.notified = []
         self.resumed = []
+        self.convicted = False  # whether the pool convicted a replica the sync in flight was issued to
+        self.conviction_asks = 0
         manager = SimpleNamespace(
             get_pool_weight_transfer_targets=SimpleNamespace(remote=self._targets),
             pool_fault_tolerance=SimpleNamespace(remote=self._fault_tolerance),
+            issued_member_convicted=SimpleNamespace(remote=self._convicted),
             abort_pool=SimpleNamespace(remote=self._record("abort")),
             release_kv_cache_pool=SimpleNamespace(remote=self._record("release_kv_cache")),
             resume_kv_cache_pool=SimpleNamespace(remote=self._record("resume_kv_cache")),
@@ -77,6 +82,10 @@ class _FakePool:
     async def _fault_tolerance(self, name):
         self.asked += 1
         return self.fault_tolerance
+
+    async def _convicted(self, name):
+        self.conviction_asks += 1
+        return self.convicted and self.conviction_asks > 1  # reported on a later poll: the replica dies mid-sync
 
     def _record(self, what):
         async def _call(name, **kwargs):
@@ -229,10 +238,31 @@ class TestManagerWaitAndRetry:
 
 class _FakeBackend:
     support_publish_weights = False
+    needs_group_generation = True
 
     @staticmethod
     def build_topology(actor_world_size, rollout_world_size, metadata):
         return {}, {}
+
+    def init_process_group(self, rank, world_size, group_generation=None):
+        pass
+
+
+class _FakePeerBackend(_FakeBackend):
+    """An engine that rebuilds its peers every round (sharded_p2p, nixl, mooncake)."""
+
+    needs_group_generation = False
+
+    def init_process_group(self, role, rank, world_size, peers, num_trainers, attempt=0):
+        pass
+
+
+class _FakeForwardingBackend(_FakeBackend):
+    """An engine that only forwards init_process_group to its base, as a subclass of nccl that
+    logs around it would; it inherits the base's need for the fence."""
+
+    def init_process_group(self, *args, **kwargs):
+        return super().init_process_group(*args, **kwargs)
 
 
 def _make_actor_worker_group():
@@ -256,8 +286,7 @@ def make_manager(monkeypatch):
     monkeypatch.setattr(base_mod, "_SYNC_PREPARE_TIMEOUT_S", 0.05)
     managers = []
 
-    def _make(*, fault_tolerant=True, replicas=1):
-        backend_cls = _FakeBackend
+    def _make(*, fault_tolerant=True, replicas=1, backend_cls=_FakeBackend):
         monkeypatch.setattr(base_mod.CheckpointEngineRegistry, "get", lambda backend: backend_cls)
         pool = _FakePool(_targets(replicas=replicas), fault_tolerance=fault_tolerant)
         manager = CheckpointEngineManager(
@@ -364,20 +393,22 @@ def test_group_build_passes_the_fence_to_every_worker(make_manager):
     """The fencing generation reaches every worker on both sides as ``group_generation``: the
     engines rename their group to it, so a survivor never reuses a group built for another set of
     replicas. Without fault tolerance, or at fence zero (no conviction, no failed attempt), the
-    engines get no extra argument."""
+    engines get no extra argument; an engine that does not need it never does."""
 
     def _execute(*args, **kwargs):
         sent.append(kwargs)
         return []
 
-    # (fault tolerant, group generation, retry epoch) -> the fence every worker receives, or none
-    for fault_tolerant, generation, retry_epoch, fence in (
-        (True, 3, 1, 4),
-        (False, 3, 1, None),
-        (True, 0, 0, None),
-        (True, 0, 1, 1),
+    # (fault tolerant, group generation, retry epoch, engine) -> the fence every worker receives
+    for fault_tolerant, generation, retry_epoch, backend_cls, fence in (
+        (True, 3, 1, _FakeBackend, 4),
+        (False, 3, 1, _FakeBackend, None),
+        (True, 0, 0, _FakeBackend, None),
+        (True, 0, 1, _FakeBackend, 1),
+        (True, 3, 1, _FakePeerBackend, None),
+        (True, 3, 1, _FakeForwardingBackend, 4),
     ):
-        manager = make_manager(fault_tolerant=fault_tolerant)
+        manager = make_manager(fault_tolerant=fault_tolerant, backend_cls=backend_cls)
         sent = []
         manager.actor_wg.execute_checkpoint_engine = _execute
         rollout = SimpleNamespace(world_size=2, execute_checkpoint_engine=_execute)
@@ -405,6 +436,53 @@ def test_a_stalled_fault_tolerant_commit_fails_at_the_commit_bound(make_manager,
         asyncio.run(manager._commit_update(rollout=rollout, trainer_published=[_resolved({})], global_steps=7))
 
     assert manager.pool.notified == []  # a version was never fully installed
+
+
+def test_a_convicted_target_ends_the_commit_wait_once_the_trainer_published(make_manager, monkeypatch):
+    """A target replica convicted while the sync is in flight never answers, so once every
+    trainer worker has published the commit is abandoned at once instead of sitting out the
+    commit bound, and the retry loop runs the next attempt. Before the publish is complete
+    the conviction does not cut the wait: the survivors may still be inside a collective
+    with the dead member."""
+
+    async def _never(*args, **kwargs):
+        await asyncio.sleep(60)
+
+    manager, rollout = _commit_stub_manager(make_manager, install=lambda global_steps: [_never(global_steps)])
+    monkeypatch.setattr(base_mod, "CONVICTED_MEMBER_POLL_S", 0.01)
+    manager.pool.convicted = True  # the pool reports it on its second answer, as for a replica that dies mid-sync
+
+    # The trainer has published: the wait ends at the poll that hears of the conviction. The
+    # bound is left wide, so that a slow machine cannot reach it first.
+    monkeypatch.setattr(base_mod, "_BOUNDED_ABORT_S", 1.0)
+    with pytest.raises(RuntimeError, match="commit abandoned: a target replica was convicted"):
+        asyncio.run(manager._commit_update(rollout=rollout, trainer_published=[_resolved({})], global_steps=7))
+    assert manager.pool.conviction_asks == 2  # asked again until it reports the conviction
+    assert manager._weights_dirty is True and manager.pool.notified == []  # the retry loop owns the follow-up
+
+    # The trainer has not published: the conviction does not cut the wait, which ends at the bound.
+    monkeypatch.setattr(base_mod, "_BOUNDED_ABORT_S", 0.05)
+    with pytest.raises(RuntimeError, match="stalled within 0.05s"):
+        asyncio.run(manager._commit_update(rollout=rollout, trainer_published=[_never({})], global_steps=7))
+    assert manager.pool.conviction_asks == 2  # the pool was not asked before the publish
+
+    # The retry loop runs the next attempt, which the pool issues without the replica.
+    monkeypatch.setattr(base_mod, "_PROBE_GRACE_S", 0.0)
+    monkeypatch.setattr(base_mod, "_BOUNDED_ABORT_S", 1.0)
+    attempts = []
+
+    async def _commit(global_steps):
+        return await manager._commit_update(
+            rollout=rollout, trainer_published=[_resolved({})], global_steps=global_steps
+        )
+
+    async def _pipeline(global_steps, pool_targets):
+        attempts.append(1)
+        manager.pool.convicted = len(attempts) == 1
+        return "synced" if len(attempts) > 1 else await _commit(global_steps)
+
+    monkeypatch.setattr(manager, "_update_weights_pipeline", _pipeline)
+    assert asyncio.run(manager._update_weights_with_retry(7)) == "synced" and attempts == [1, 1]
 
 
 def test_fault_tolerant_update_weights_runs_end_to_end(make_manager, monkeypatch):
@@ -455,6 +533,13 @@ def test_the_engine_joins_a_fresh_group_for_a_new_fence(monkeypatch):
     group it had, so no communicator leaks under the renamed group, and joins a fresh one;
     the same generation keeps reusing its group."""
     from verl.checkpoint_engine import nccl_checkpoint_engine as nccl_module
+    from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
+
+    # An engine that renames its group by the generation asks the manager for it; one that
+    # rebuilds its peers every round takes the default and does not. The hccl engine, which
+    # needs vllm to import, makes the same declaration as nccl.
+    assert nccl_module.NCCLCheckpointEngine.needs_group_generation
+    assert not ShardedP2PCheckpointEngine.needs_group_generation
 
     groups = SimpleNamespace(initialized=set(), destroyed=[])
 

@@ -34,7 +34,9 @@ path that predates this module). Rules for any change to this module:
   loops; what a weight update needs from it (the syncable replicas, the fencing
   generation, the fatal flag) travels with the pool's weight-transfer targets, and what
   a trainer waiting for samples needs (``LLMServerManager.sample_wait_verdict``: the
-  fatal flag, or the unavailable window) is read back through the manager. Reading a
+  fatal flag, or the unavailable window) is read back through the manager, as is whether
+  a replica a weight sync was issued to has been convicted since
+  (``LLMServerManager.issued_member_convicted``). Reading a
   documented trainer config key is fine: the cold start takes its checkpoint directory
   from ``trainer.default_local_dir``.
 """
@@ -138,6 +140,20 @@ _WEIGHT_SYNC_IN_FLIGHT_CAP_S = 3000.0
 # there is deliberately no disable switch). The replay count is the user knob
 # ``max_request_replays``; the recovery window is internal.
 ENGINE_RECOVERY_TIMEOUT_S = 300.0
+
+# Checkpoint engines rollout fault tolerance refuses, each with its reason: an update under fault
+# tolerance has to reach a changed set of replicas, and these engines cannot. Every other engine
+# is admitted as it is; the vLLM-native transfers are refused by their class attribute
+# (``is_vllm_native``) instead, and only nccl (the name the hccl engine registers under on Ascend)
+# is fault-injection verified.
+FT_UNSUPPORTED_BACKENDS = {
+    "naive": "it transfers weights in process between a colocated trainer and rollout, "
+    "so it has no transfer for a standalone pool",
+    "delta_sharded": "it sends sparse deltas after the first full sync, "
+    "so a rebuilt replica would silently install wrong weights",
+    "kimi_ckpt_engine": "it does not rebuild its process group after a failed sync (rebuild_group "
+    "does so only after a completed one), so a retry never rendezvouses with a changed membership",
+}
 
 
 # ── Error taxonomy ────────────────────────────────────────────────────────────
@@ -561,6 +577,12 @@ def _locate_cold_start_checkpoint(root: str) -> tuple[str, int]:
 
 
 _SYNCABLE_STATES = (ReplicaRuntimeState.SERVING, ReplicaRuntimeState.COLD_START)
+# A replica in one of these states was convicted: nothing still waiting on it can complete.
+_CONVICTED_STATES = (ReplicaRuntimeState.ISOLATED, ReplicaRuntimeState.DEAD)
+
+# How often a weight sync checks whether a replica it is still waiting on has been convicted
+# meanwhile: the trainer's commit wait and the pool's calls on the replicas.
+CONVICTED_MEMBER_POLL_S = 1.0
 
 
 def _query_actor_state(handle) -> tuple[bool, Optional[dict]]:
@@ -1179,6 +1201,18 @@ class ReplicaFaultSupervisor:
         rebuilt and waits for the update to install its weights."""
         return self._state_of(replica) in _SYNCABLE_STATES
 
+    def is_convicted(self, replica) -> bool:
+        """Whether the replica was convicted since (ISOLATED, or DEAD): a pool call that is
+        still waiting on it is dropped, because its engine is gone and it will not answer."""
+        return self._state_of(replica) in _CONVICTED_STATES
+
+    def issued_member_convicted(self) -> bool:
+        """Whether a replica the last weight sync was issued to has been convicted since: it can
+        no longer answer that sync. Read-only, for the trainer's commit wait: unlike
+        ``syncable_replicas`` it runs no detection round, re-fences nothing and leaves the
+        in-flight bookkeeping alone."""
+        return any(self._states.get(key) in _CONVICTED_STATES for key in (self._last_issued_syncable_keys or ()))
+
     def syncable_replicas(self) -> list:
         """The replicas the next weight sync has to reach: those in SERVING or
         COLD_START. Every other replica is fenced out of the weight-sync group.
@@ -1296,16 +1330,15 @@ class ReplicaFaultSupervisor:
             )
         engine_cfg = getattr(rollout_cfg, "checkpoint_engine", None)
         backend = str(getattr(engine_cfg, "backend", "") or "")
-        from verl.checkpoint_engine.base import GROUP_GENERATION_BACKENDS, CheckpointEngineRegistry
+        from verl.checkpoint_engine.base import CheckpointEngineRegistry
 
-        if backend not in GROUP_GENERATION_BACKENDS:
-            # Only the nccl engine is verified to rebuild its communication group after a membership
-            # change, and the hccl engine registers under the same name on Ascend; every other
-            # backend name, plugins included, is refused here.
+        if backend in FT_UNSUPPORTED_BACKENDS:
+            # An update under fault tolerance has to reach a changed set of replicas. Every other
+            # engine is admitted as it is: only nccl (the name the hccl engine registers under on
+            # Ascend) is fault-injection verified.
             raise NotImplementedError(
-                "rollout.fault_tolerance supports only checkpoint_engine.backend in "
-                f"{sorted(GROUP_GENERATION_BACKENDS)} for now (got {backend!r}); on Ascend the "
-                "hccl engine registers under this name as well"
+                f"rollout.fault_tolerance does not support checkpoint_engine.backend={backend!r}: "
+                f"{FT_UNSUPPORTED_BACKENDS[backend]}"
             )
         from verl.utils.misc.import_utils import import_external_libs
 
@@ -1321,12 +1354,22 @@ class ReplicaFaultSupervisor:
                 f"rollout.fault_tolerance does not support the vLLM-native weight-transfer backends yet "
                 f"(checkpoint_engine.backend={backend})"
             )
-        if "group_generation" not in inspect.signature(engine_cls.init_process_group).parameters:
-            # Every sync after a conviction passes the fencing generation; an engine that does not
-            # declare the parameter would ignore it, and fail only at the first such sync.
+        # An engine asks for the fencing generation with needs_group_generation, and the manager
+        # sends it only from the first build after a conviction or a failed attempt. An engine that
+        # asks without a way to take it, or takes it without asking, would show that only there.
+        parameters = inspect.signature(engine_cls.init_process_group).parameters
+        takes_generation = "group_generation" in parameters
+        takes_any_keyword = any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values())
+        needs_generation = bool(getattr(engine_cls, "needs_group_generation", False))
+        if needs_generation and not (takes_generation or takes_any_keyword):
             raise NotImplementedError(
-                "rollout.fault_tolerance requires a checkpoint engine whose init_process_group declares "
-                f"group_generation (checkpoint_engine.backend={backend} does not)"
+                f"rollout.fault_tolerance does not support checkpoint_engine.backend={backend!r}: it asks "
+                "for the fencing generation (needs_group_generation) but its init_process_group takes none"
+            )
+        if takes_generation and not needs_generation:
+            raise NotImplementedError(
+                f"rollout.fault_tolerance does not support checkpoint_engine.backend={backend!r}: its "
+                "init_process_group takes group_generation but it does not set needs_group_generation"
             )
         vllm_engine_kwargs = getattr(getattr(rollout_cfg, "engine_kwargs", None), "get", lambda *_: None)("vllm") or {}
         underscore_executor = vllm_engine_kwargs.get("distributed_executor_backend")

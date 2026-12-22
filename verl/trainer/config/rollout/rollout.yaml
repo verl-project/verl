@@ -381,8 +381,12 @@ fault_tolerance:
   # each fit on one node, started by the separate_async trainer with
   # trainer.v1.separate_async.hybrid_rollout.enable_switch=False. Hybrid and
   # PD-disaggregated replicas, other inference engines, quantized rollout
-  # weights and checkpoint engines other than nccl (the name the hccl engine
-  # registers under on Ascend) are refused when the pool is created. While
+  # weights and the checkpoint engines that cannot reach a changed set of
+  # replicas (naive, delta_sharded, kimi_ckpt_engine) or that bypass the
+  # fenced weight sync (the vLLM-native transfers) are refused before any
+  # engine launches (the trainer at its construction, the pool again when it
+  # is created); every other engine is admitted, fault-injection verified
+  # only for nccl (the name the hccl engine registers under on Ascend). While
   # enabled: enable_pool / disable_pool are refused for the managed pool;
   # request replay is always on; teacher-model clients share this switch; a
   # client subclass that overrides _release_server receives one extra keyword

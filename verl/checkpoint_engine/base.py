@@ -32,6 +32,7 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
+from verl.workers.rollout.fault_tolerance import CONVICTED_MEMBER_POLL_S
 from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,8 @@ logger = logging.getLogger(__name__)
 # max attempts, finalize bound.
 # The commit wait only backstops a transfer that hangs: it sits well above any healthy
 # transfer, because a collective whose member died times out in the backend itself.
+# It is not sat out when a target replica is convicted after the trainer side has published
+# (see CheckpointEngineManager._await_commit).
 _BOUNDED_ABORT_S = 1800.0
 _PROBE_GRACE_S = 30.0
 _MAX_SYNC_ATTEMPTS = 3
@@ -66,6 +69,12 @@ class WeightSyncWedgedError(RuntimeError):
     — the manager cannot un-wedge a worker."""
 
 
+class _SyncMemberConvicted(RuntimeError):
+    """A replica the pool issued for this weight sync was convicted while the sync was in
+    flight. It can no longer take part, so the attempt is ended at once instead of
+    waiting out its bound; the retry loop then runs the next attempt without it."""
+
+
 @dataclass
 class TensorMeta:
     name: str
@@ -80,12 +89,6 @@ class TensorMeta:
     """The chunk size of the weight tensor."""
     offset: int
     """The offset of the weight tensor in the bucket."""
-
-
-# Backend names whose engine is verified to rebuild its communication group when the weight-sync
-# group generation changes; rollout fault tolerance admits only these. The hccl engine registers
-# under the "nccl" name on Ascend.
-GROUP_GENERATION_BACKENDS = frozenset({"nccl"})
 
 
 class CheckpointEngineRegistry:
@@ -188,6 +191,13 @@ class CheckpointEngine(ABC):
     # True: ``CheckpointEngineWorker.fetch_rollout_layout`` passes the rollout worker's
     # ``RolloutLayout`` to ``set_rollout_layout`` once, before its first receive.
     needs_rollout_layout: bool = False
+
+    # True: the engine keeps its communication group across syncs, so ``init_process_group`` takes
+    # ``group_generation`` and rebuilds or renames its group by it. Rollout fault tolerance sends a
+    # new one after a membership change or a failed attempt, and refuses an engine whose declaration
+    # and signature disagree. An engine that rebuilds its peers every round keeps this False and
+    # takes no such argument.
+    needs_group_generation: bool = False
 
     def set_rollout_layout(self, layout) -> None:  # noqa: B027
         """Receive this worker's :class:`~verl.workers.rollout.base.RolloutLayout` (or ``None``)."""
@@ -504,6 +514,11 @@ class RolloutPoolHandle:
     async def weight_transfer_targets(self) -> RolloutPoolTargets:
         return await self._manager.get_pool_weight_transfer_targets.remote(self.name)
 
+    async def issued_member_convicted(self) -> bool:
+        """Whether the pool convicted a replica it issued for the weight sync in flight,
+        so that the sync can stop waiting on it (see ``CheckpointEngineManager._await_commit``)."""
+        return await self._manager.issued_member_convicted.remote(self.name)
+
     async def runs_fault_tolerance(self) -> bool:
         """Whether the pool runs rollout fault tolerance. Its mode is fixed when it
         is created, so a weight update asks once and reads no rollout config."""
@@ -652,9 +667,10 @@ class CheckpointEngineManager:
         # Membership fencing: generation = manager conviction count + retry
         # epoch, so a membership change or a failed attempt builds under a
         # never-used name (each worker destroys its previous group on the
-        # rename). Zero (or fault tolerance disabled) sends no extra kwargs.
+        # rename). An engine that rebuilds its peers every round takes no such
+        # argument, so it is sent only to one that asks for it.
         fence = self._group_generation + self._retry_epoch
-        if self._fault_tolerant and fence > 0:
+        if self._fault_tolerant and fence > 0 and self.backend_cls.needs_group_generation:
             actor_wg_kwargs["group_generation"] = [fence] * actor_world_size
             rollout_kwargs["group_generation"] = [fence] * rollout_world_size
         return actor_wg_kwargs, rollout_kwargs
@@ -1202,14 +1218,14 @@ class CheckpointEngineManager:
         installed version (and keeps the weights marked dirty)."""
         futures = [asyncio.ensure_future(ref) for ref in (*trainer_published, *rollout_committed)]
         try:
-            results = await asyncio.wait_for(asyncio.gather(*futures), timeout=_BOUNDED_ABORT_S)
+            results = await self._await_commit(futures, published=len(trainer_published))
         except Exception as exc:
             # A worker raised or stalled (a dead peer's collective holds the
-            # survivors): fail the attempt — the retry renames the group and
-            # each worker destroys its previous group on the rename. The
-            # siblings stop being awaited here.
-            for future in futures:
-                future.cancel()
+            # survivors), or a target replica was convicted meanwhile: fail the
+            # attempt — the retry renames the group and each worker destroys its
+            # previous group on the rename. The siblings stop being awaited here.
+            if isinstance(exc, _SyncMemberConvicted):
+                raise RuntimeError(f"weight sync commit abandoned: {exc}") from exc
             raise RuntimeError(
                 f"weight sync commit failed or stalled within {_BOUNDED_ABORT_S}s ({type(exc).__name__}: {exc})"
             ) from exc
@@ -1248,6 +1264,49 @@ class CheckpointEngineManager:
             ) from exc
         self._rollout_pool.notify_weight_sync_succeeded(global_steps)
         return self._merge_sync_metrics(results[: len(trainer_published)])
+
+    async def _await_commit(self, futures: list, published: int) -> list:
+        """Gather a fault-tolerant commit within ``_BOUNDED_ABORT_S``, failing at the first
+        worker that raises.
+
+        Once every trainer worker has published (the first ``published`` futures), a target
+        replica that the pool convicts meanwhile ends the wait at once: the replica's rollout
+        worker is left waiting on its dead engine and never answers, and waiting for it holds
+        the attempt, and through it the replica's own restart, until the bound. Before the
+        publish is complete the wait is left alone: with a coupled transport the survivors are
+        inside a collective with the dead member, and a retry issued now would only queue its
+        group build behind that. The pool is asked through a request of its own, which is read
+        on a later pass: a slow answer holds up neither the commit nor the bound."""
+        deadline = time.monotonic() + _BOUNDED_ABORT_S
+        convicted = None  # the pool's answer in flight to "was a replica of this sync convicted?"
+        try:
+            while True:
+                done, _ = await asyncio.wait(
+                    futures,
+                    timeout=min(CONVICTED_MEMBER_POLL_S, max(0.0, deadline - time.monotonic())),
+                    return_when=asyncio.FIRST_EXCEPTION,
+                )
+                for future in done:
+                    if future.exception() is not None:
+                        raise future.exception()
+                if len(done) == len(futures):
+                    return [future.result() for future in futures]
+                if time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError
+                if not all(future.done() for future in futures[:published]):
+                    continue
+                if convicted is None:
+                    convicted = asyncio.ensure_future(self._rollout_pool.issued_member_convicted())
+                elif convicted.done():
+                    answered, convicted = convicted.result(), None
+                    if answered:
+                        raise _SyncMemberConvicted("a target replica was convicted while the sync was in flight")
+        finally:
+            # Nothing keeps waiting on the workers, or on the pool, once this wait has ended.
+            for future in futures:
+                future.cancel()
+            if convicted is not None:
+                convicted.cancel()
 
     async def _resume_replicas(self) -> None:
         await self.resume_kv_cache_replicas()
