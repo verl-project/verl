@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib.util
-
 import pytest
 import torch
 
@@ -28,20 +26,12 @@ _ROWS, _VOCAB = 2100, 4096
 
 
 def _sampler_logprobs(logits, sampled, temperature):
-    """What the installed vLLM's sampler reports as ``processed_logprobs`` with top-k and top-p off."""
-    temperatures = torch.full((_ROWS,), temperature, device=logits.device)
-    if importlib.util.find_spec("vllm.v1.sample.sampler") is not None:
-        from vllm.v1.sample.sampler import Sampler
-
-        logits = logits.to(torch.float32)
-        if temperature != 0.0:
-            logits = Sampler.apply_temperature(logits, temperatures, all_random=True)
-        return Sampler.compute_logprobs(logits).gather(-1, sampled.unsqueeze(-1)).squeeze(-1)
-
+    """What vLLM's V2 sampler reports as ``processed_logprobs`` with top-k and top-p off."""
     from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
     from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 
     if temperature not in (0.0, 1.0):
+        temperatures = torch.full((_ROWS,), temperature, device=logits.device)
         logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
         apply_temperature(logits, torch.arange(_ROWS, device=logits.device, dtype=torch.int32), temperatures)
     return compute_topk_scores(logits, 0, sampled).logprobs[:, 0]
@@ -56,7 +46,7 @@ def _logits_and_sampled(temperature):
 
 
 @pytest.mark.parametrize("temperature", [1.0, 0.0, 0.7, 1.3])
-def test_log_probs_equal_the_installed_vllm_sampler_bitwise(temperature):
+def test_log_probs_equal_the_vllm_v2_sampler_bitwise(temperature):
     logits, sampled = _logits_and_sampled(temperature)
     temperatures = torch.full((_ROWS,), temperature, device="cuda")
     out = logprobs_from_logits(logits, sampled, batch_invariant=True, temperature=temperatures)
@@ -64,7 +54,7 @@ def test_log_probs_equal_the_installed_vllm_sampler_bitwise(temperature):
     assert torch.equal(out, _sampler_logprobs(logits, sampled, temperature))
 
 
-def test_unit_temperature_passed_as_none_equals_the_installed_vllm_sampler_bitwise():
+def test_unit_temperature_passed_as_none_equals_the_vllm_v2_sampler_bitwise():
     logits, sampled = _logits_and_sampled(1.0)
     out = logprobs_from_logits(logits, sampled, batch_invariant=True)
     assert torch.equal(out, _sampler_logprobs(logits, sampled, 1.0))

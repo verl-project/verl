@@ -15,8 +15,6 @@
 Contain small torch utilities
 """
 
-import functools
-import importlib.util
 import math
 import os
 from contextlib import contextmanager
@@ -88,8 +86,8 @@ def logprobs_from_logits(logits, labels, inplace_backward=True, batch_invariant=
         inplace_backward (bool): If True and Flash-Attn is available, perform backward in-place.
         batch_invariant (bool): If True, compute the log-probabilities the way the vLLM sampler reports them:
             fp32 logits divided by the fp32 per-row ``temperature`` (unscaled when ``None`` or below 1e-5),
-            fp32 log_softmax over the full vocabulary, then gather. On a GPU, with a vLLM that ships only the
-            V2 sampler (0.34 and later), the sampler's own temperature and log-prob kernels compute them.
+            fp32 log_softmax over the full vocabulary, then gather. On a GPU the temperature and log-prob
+            kernels of vLLM's V2 sampler, the only sampler since vLLM 0.34, compute them.
             Returns float32 regardless of the logits dtype, and ``inplace_backward`` is unused.
         temperature (Tensor, optional): Per-row temperature for the ``batch_invariant`` path, which takes
             unscaled logits. The other paths expect logits that are already scaled.
@@ -236,7 +234,7 @@ def _sampler_chunk_logprobs(
     if chunk_temperature is not None:
         # vLLM samples greedily below this temperature and reports the log-probs of the unscaled logits
         chunk_temperature = torch.where(chunk_temperature < 1e-5, 1.0, chunk_temperature.float())
-    if chunk_logits.is_cuda and _vllm_sampler_is_v2():
+    if chunk_logits.is_cuda:
         if chunk_temperature is not None and bool((chunk_temperature == 1).all()):
             chunk_temperature = None
         return _SamplerV2LogProbs.apply(chunk_logits, chunk_labels, chunk_temperature)
@@ -245,11 +243,6 @@ def _sampler_chunk_logprobs(
         chunk_logits = chunk_logits / chunk_temperature.unsqueeze(-1)
     chunk_logprobs = F.log_softmax(chunk_logits, dim=-1)
     return chunk_logprobs.gather(dim=-1, index=chunk_labels.unsqueeze(-1)).squeeze(-1)
-
-
-@functools.cache
-def _vllm_sampler_is_v2() -> bool:
-    return importlib.util.find_spec("vllm.v1.sample.sampler") is None
 
 
 class _SamplerV2LogProbs(torch.autograd.Function):
