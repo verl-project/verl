@@ -192,9 +192,7 @@ def _normalize_presentation_nodes(answer: str) -> str:
         right = answer[close + 1] if close + 1 < len(answer) else " "
         # Require real token boundaries on both sides. In particular 4\\text{2}
         # and \\text{4}\\text{2} must not become 42.
-        if (left.isspace() or left in "{(+-*/^_") and (
-            right.isspace() or right in "})+-*/^_,.;:!?"
-        ):
+        if (left.isspace() or left in "{(+-*/^_") and (right.isspace() or right in "})+-*/^_,.;:!?"):
             remove.update(range(start, opening + 1))
             remove.add(close)
     return "".join(ch for pos, ch in enumerate(answer) if pos not in remove)
@@ -290,33 +288,59 @@ def is_correct_minerva(
 _NUMBER_RE = re.compile(r"\d")
 
 
-def _boxed_answer(pred: str) -> Optional[str]:
+_MATH_DELIMITERS = {r"\[": r"\]", r"\(": r"\)", "$$": "$$", "$": "$"}
+_MATH_TOKEN = re.compile(r"\\[$\\]|\\[\[\]()]|\${1,2}")
+
+
+def _enclosing_math_close(prefix: str) -> Optional[str]:
+    """Distinguish an enclosing equation from completed math before a plain box."""
+    # Unrelated reasoning may contain currency signs or incomplete TeX.
+    # Treat a blank line as a paragraph boundary.
+    prefix = prefix.rsplit("\n\n", 1)[-1]
+    last_dollar = prefix.rfind("$")
+    expected = None
+    for match in _MATH_TOKEN.finditer(prefix):
+        token = match.group()
+        if token in (r"\$", "\\\\"):
+            continue
+        if token == "$" and expected is None and prefix[match.end() : match.end() + 1].isdigit():
+            # An unpaired currency amount, e.g. "costs $50. Thus ...".
+            if match.start() == last_dollar and "=" not in prefix[match.end() :]:
+                continue
+        if token == expected:
+            expected = None
+        elif expected is None and token in _MATH_DELIMITERS:
+            expected = _MATH_DELIMITERS[token]
+        else:
+            raise ValueError("unmatched math delimiter")
+    return expected
+
+
+def _boxed_answer(pred: str, context: str = "") -> Optional[str]:
     """Return a boxed answer only when it closes the completion.
 
     A later explanation, confirmation, or correction is not part of a committed
     boxed answer; only whitespace and terminal punctuation may follow it.
     """
-    pred = pred.strip()
+    pred = pred.rstrip()
     boxed = last_boxed_only_string(pred)
     if boxed is None:
         return None
     index = pred.rfind("\\boxed{")
-    prefix = pred[:index].rstrip()
+    prefix = pred[:index]
     trailing = pred[index + len(boxed) :].lstrip()
-    # Recognize the terminal box's own math delimiters, not delimiters
-    # around the entire tail window (which may also contain reasoning).
-    for opening, closing in ((r"\[", r"\]"), (r"\(", r"\)"), ("$$", "$$"), ("$", "$")):
-        if prefix.endswith(opening):
-            # Display math often puts sentence punctuation inside its delimiters.
-            # Only consume it if the matching closing delimiter follows.
-            if trailing.startswith((".", ",")):
-                trailing = trailing[1:].lstrip()
-            if not trailing.startswith(closing):
-                return None
-            if opening == "$" and trailing.startswith("$$"):
-                return None
-            trailing = trailing[len(closing):]
-            break
+    # Keep the box search bounded while resolving delimiter pairs across
+    # the window boundary, including an equation such as $x = \boxed{42}$.
+    try:
+        closing = _enclosing_math_close(context + prefix)
+    except ValueError:
+        return None
+    if closing is not None:
+        if trailing.startswith((".", ",")):
+            trailing = trailing[1:].lstrip()
+        if not trailing.startswith(closing):
+            return None
+        trailing = trailing[len(closing) :]
     # A boxed answer is committed only when it closes the completion. Permit
     # whitespace and terminal punctuation, but not a later confirmation,
     # correction, or competing numeric statement.
@@ -338,6 +362,7 @@ def is_correct_strict_box(
     Returns:
         Tuple of (score, extracted_prediction)
     """
+    full_pred = pred
     # Extract the relevant part of the prediction
     if pause_tokens_index is not None:
         assert len(pause_tokens_index) == 4
@@ -346,7 +371,7 @@ def is_correct_strict_box(
         pred = pred[-100:]
 
     # Extract and check the boxed answer
-    extracted_pred = _boxed_answer(pred)
+    extracted_pred = _boxed_answer(pred, full_pred[: len(full_pred) - len(pred)])
 
     return 1 if (extracted_pred == gt) else -1, extracted_pred
 
