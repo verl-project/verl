@@ -16,6 +16,7 @@
 """Shared Nsight configuration, rank selection, capture counting, and output rendering."""
 
 import copy
+import re
 
 from omegaconf import OmegaConf
 
@@ -50,8 +51,10 @@ def render_nsight_output_name(output, *, rank: int, role: str) -> str:
     if output is None:
         return f"{role}_rank_{rank}_%h_pid%p"
     output = str(output).replace("%q{RANK}", str(rank))
-    if "{role}" in output or "{rank}" in output:
-        return output.replace("{role}", role).replace("{rank}", str(rank))
+    fields = {"role": role, "rank": str(rank)}
+    output, count = re.subn(r"(?<!%q)\{(role|rank)\}", lambda match: fields[match[1]], output)
+    if count:
+        return output
     return f"{role}_rank_{rank}_{output}"
 
 

@@ -246,9 +246,22 @@ def test_build_controller_nsight_launch_options():
         ("rank_{rank}_%p", "rank_2_%p"),
         ("rank_%q{RANK}_%p", "reward_loop_rank_2_rank_2_%p"),
         ("{role}_%q{RANK}_%p", "reward_loop_2_%p"),
+        ("%q{role}_%q{rank}_%p", "reward_loop_rank_2_%q{role}_%q{rank}_%p"),
+        ("{role}_%q{role}_{rank}_%q{rank}", "reward_loop_%q{role}_2_%q{rank}"),
         ("worker.run-1.rank_%q{RANK}_%h_pid%p", "reward_loop_rank_2_worker.run-1.rank_2_%h_pid%p"),
     ],
-    ids=["default", "prefix", "role-and-rank", "role-only", "rank-only", "rank-env", "role-and-rank-env", "run-field"],
+    ids=[
+        "default",
+        "prefix",
+        "role-and-rank",
+        "role-only",
+        "rank-only",
+        "rank-env",
+        "role-and-rank-env",
+        "nsight-env",
+        "mixed-env",
+        "run-field",
+    ],
 )
 def test_render_nsight_output_name(output, expected):
     assert render_nsight_output_name(output, rank=2, role="reward_loop") == expected
