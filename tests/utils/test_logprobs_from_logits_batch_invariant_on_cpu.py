@@ -37,13 +37,14 @@ def test_batch_invariant_formula_is_fp32_log_softmax_gather():
     assert torch.equal(out, _reference(logits, labels))
 
 
-def test_batch_invariant_formula_differs_from_bf16_path():
+def test_bf16_fallback_matches_fp32_reference():
     torch.manual_seed(0)
     logits = torch.randn(4, 64, dtype=torch.bfloat16) * 8
     labels = torch.randint(0, 64, (4,))
     native = logprobs_from_logits_v2(logits, labels)
-    assert native.dtype == torch.bfloat16
-    assert not torch.equal(native.float(), logprobs_from_logits(logits, labels, batch_invariant=True))
+    assert native.dtype == torch.float32
+    assert torch.equal(native, _reference(logits, labels))
+    assert torch.equal(native, logprobs_from_logits(logits, labels, batch_invariant=True))
 
 
 def test_chunked_rows_match_whole_tensor_bitwise():
