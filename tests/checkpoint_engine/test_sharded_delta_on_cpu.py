@@ -68,6 +68,120 @@ def test_mixed_width_delta_flush_roundtrip():
     assert small[0].isnan() and small[1] == 2
 
 
+def test_mixed_dtype_seed_preserves_integer_buffer():
+    from types import SimpleNamespace
+
+    from verl.checkpoint_engine.delta_checkpoint_engine import DeltaShardedCheckpointEngine
+    from verl.workers.rollout.sglang.utils.delta_loader import _apply_dense
+
+    loaded = {}
+    flushes = []
+
+    def publish(params, values, is_last, verify):
+        _apply_dense(SimpleNamespace(load_weights=loaded.update), [vars(p) for p in params], values)
+        flushes.append((values.dtype, is_last))
+
+    engine = object.__new__(DeltaShardedCheckpointEngine)
+    engine.is_master = True
+    engine.rollout_dtype = torch.bfloat16
+    engine.bucket_size = 1024
+    engine._publish_values_flush = publish
+    engine._release_staging_pool = lambda phase: None
+    weight = torch.tensor([1.5, -2], dtype=torch.bfloat16)
+    ids = torch.tensor([1001, 123456, 1048583, 9999999], dtype=torch.int64)
+    engine._send_full_seed(iter([("weight", weight), ("ids", ids)]))
+
+    assert loaded["ids"].dtype == torch.int64 and torch.equal(loaded["ids"], ids)
+    assert torch.equal(loaded["weight"], weight)
+    assert flushes == [(torch.bfloat16, False), (torch.int64, True)]
+
+
+@pytest.mark.parametrize("first, second", [("float8_e4m3fn", "bfloat16"), ("bfloat16", "float32")])
+def test_mixed_dtype_delta_flushes(first, second):
+    from verl.checkpoint_engine import delta_checkpoint_engine as delta
+    from verl.checkpoint_engine.delta_sync.encode import checksum
+
+    engine = object.__new__(delta.DeltaShardedCheckpointEngine)
+    engine.encoding = "indices"
+    flushes = []
+    bucket = delta._FlushBucket(1024, engine._assemble_flush, lambda flush, last: flushes.append((flush, last)))
+    idx = torch.tensor([0, 2], dtype=torch.int32)
+    for name, dtype in (("a", first), ("b", second)):
+        val = torch.tensor([1.5, -2], dtype=getattr(torch, dtype))
+        delta._bucket_sliced(bucket, name, dtype, (3,), idx, val)
+    bucket.seal()
+    bucket.emit(is_last=True)
+
+    assert [last for _, last in flushes] == [False, True]
+    for (flush, _), dtype in zip(flushes, (first, second), strict=True):
+        assert [p.dtype for p in flush.params] == [dtype]
+        assert flush.values_gpu.dtype == getattr(torch, dtype)
+        assert flush.values_gpu.tolist() == [1.5, -2]
+        assert flush.wire_bytes == idx.nbytes + 2 * getattr(torch, dtype).itemsize
+        assert flush.checksum == checksum(idx.view(torch.uint8), flush.values_gpu.double())
+
+
+def test_delta_flush_rejects_mislabeled_values():
+    from verl.checkpoint_engine.delta_checkpoint_engine import DeltaShardedCheckpointEngine, _FlushPiece
+
+    engine = object.__new__(DeltaShardedCheckpointEngine)
+    engine.encoding = "indices"
+    piece = _FlushPiece("w", "bfloat16", [1], torch.tensor([0]), torch.tensor([1001]))
+    with pytest.raises(ValueError, match="w: expected bfloat16"):
+        engine._assemble_flush([piece])
+
+
+@pytest.mark.parametrize(
+    "first, second", [("bfloat16", "float32"), ("bfloat16", "int64"), ("float8_e4m3fn", "bfloat16")]
+)
+def test_mixed_dtype_gather_queue(monkeypatch, first, second):
+    from verl.checkpoint_engine import delta_checkpoint_engine as delta
+
+    def gather(idx, val, counts, **kwargs):
+        sizes = counts.tolist()
+        return list(zip(idx.split(sizes), val.split(sizes), strict=True))
+
+    monkeypatch.setattr(delta, "gather_slot_entries_to_rank0", gather)
+    got = {}
+
+    def consume(name, dtype_str, shape, numel, idx, val):
+        got[name] = (dtype_str, val)
+
+    queue = delta._GatherQueue(batch_k=2, max_round_bytes=1024, is_r0=True, consume=consume)
+    pg = object()  # pg=None bypasses concatenation
+    expected = {}
+    for name, dtype in (("a", first), ("b", second)):
+        val = torch.tensor([1001, 123456] if dtype == "int64" else [1.5, -2], dtype=getattr(torch, dtype))
+        expected[name] = val
+        queue.put(pg, [(name, (2,))], dtype, torch.tensor([2]), torch.arange(2, dtype=torch.int32), val)
+    queue.flush_all()
+
+    for name, val in expected.items():
+        dtype_str, actual = got[name]
+        assert getattr(torch, dtype_str) == actual.dtype == val.dtype
+        assert torch.equal(actual.view(torch.uint8), val.view(torch.uint8))
+
+
+def test_gather_queue_empty_rank_matches_converter_dtypes(monkeypatch):
+    """An untouched rank skips the converter, which may widen nonempty values."""
+    from verl.checkpoint_engine import delta_checkpoint_engine as delta
+
+    def gather(idx, val, counts, **kwargs):
+        rounds.append((idx.dtype, val.dtype, counts.numel()))
+
+    monkeypatch.setattr(delta, "gather_slot_entries_to_rank0", gather)
+    for n in (0, 1):
+        rounds = []
+        pg = object()
+        queue = delta._GatherQueue(batch_k=2, max_round_bytes=1024, is_r0=False, consume=None)
+        for name, size in [("small", 2), ("wide", 2**31), ("other", 2)]:
+            idx = torch.arange(n, dtype=torch.int64 if size >= 2**31 else torch.int32)
+            val = torch.ones(n, dtype=torch.float32 if n and name == "small" else torch.bfloat16)
+            queue.put(pg, [(name, (size,))], "bfloat16", torch.tensor([n]), idx, val)
+        queue.flush_all()
+        assert rounds == [(torch.int32, torch.bfloat16, 2), (torch.int64, torch.bfloat16, 1)]
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_shard_delta_indices_matches_bytewise_diff(dtype):
     torch.manual_seed(0)
