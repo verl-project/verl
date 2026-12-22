@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections.abc
 import json
 import logging
 import math
@@ -19,7 +20,6 @@ import os
 import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, replace
@@ -1759,7 +1759,7 @@ class PPOTrainer(ABC):
         logging_prefix: str,
         extra_info: dict[str, Any],
         model_config: DictConfig | None = None,
-    ) -> Iterator[KVBatchMeta]:
+    ) -> collections.abc.Iterator[KVBatchMeta]:
         """Plan one role's inference (whole batch) or update (one window per optimizer step).
 
         Padding indices are virtual until planning finishes. Dispatch selects each DP
