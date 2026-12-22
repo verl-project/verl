@@ -386,6 +386,8 @@ class HttpServerAdapter(EngineBase):
                 Defaults to None.
             flush_cache (bool, optional): Whether to flush cache after updating weights.
                 Defaults to False.
+            abort_all_requests (bool, optional): Whether to abort requests before updating weights.
+                Defaults to False.
 
         Returns:
             Dict[str, Any]: Server response containing update status
@@ -399,6 +401,7 @@ class HttpServerAdapter(EngineBase):
         named_tensors = req.serialized_named_tensors
         load_format = req.load_format
         flush_cache = req.flush_cache
+        abort_all_requests = req.abort_all_requests
 
         if named_tensors:
             serialized_named_tensors = [
@@ -413,6 +416,7 @@ class HttpServerAdapter(EngineBase):
                 "serialized_named_tensors": serialized_named_tensors,
                 "load_format": load_format,
                 "flush_cache": flush_cache,
+                "abort_all_requests": abort_all_requests,
             },
         )
 
@@ -804,6 +808,8 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
                 Defaults to None.
             flush_cache (bool, optional): Whether to flush cache after updating weights.
                 Defaults to True.
+            abort_all_requests (bool, optional): Whether to abort requests before updating weights.
+                Defaults to False.
 
         Returns:
             Dict[str, Any]: Server response containing update status
@@ -813,6 +819,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         named_tensors = req.serialized_named_tensors
         load_format = req.load_format
         flush_cache = req.flush_cache
+        abort_all_requests = req.abort_all_requests
 
         serialized_named_tensors = [base64.b64encode(named_tensor).decode("utf-8") for named_tensor in named_tensors]
         return await self._make_async_request(
@@ -821,6 +828,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
                 "serialized_named_tensors": serialized_named_tensors,
                 "load_format": load_format,
                 "flush_cache": flush_cache,
+                "abort_all_requests": abort_all_requests,
             },
         )
 

@@ -15,8 +15,10 @@
 # limitations under the License.
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+from collections.abc import Mapping
 from typing import Generator
 
 import ray
@@ -251,6 +253,7 @@ class ServerAdapter(BaseRollout):
         weights: Generator[tuple[str, torch.Tensor], None, None],
         global_steps: int = None,
         wire_format: str = "named_tensors",
+        preserve_kv_cache: bool = False,
         **kwargs,
     ):
         """
@@ -265,7 +268,12 @@ class ServerAdapter(BaseRollout):
             - Main logic: https://github.com/THUDM/slime/blob/fb7605cc5fb09af0f9369d37f7192f12bddee577/slime/ray/ppo_actor.py#L452
             - runtime envs: https://github.com/THUDM/slime/blob/fb7605cc5fb09af0f9369d37f7192f12bddee577/slime/ray/ppo_actor.py#L39
         """
+        if preserve_kv_cache:
+            self._validate_preserved_weight_update(wire_format, kwargs.get("peft_config"))
         await self._init_server_adapter()
+        if preserve_kv_cache:
+            await self._update_weights_preserving_cache(weights, global_steps)
+            return
         use_quantized_refit = _uses_quantized_refit(self.config, self.model_config)
 
         # Delta checkpoint-engine wire (standalone replicas): the generator yields
@@ -334,6 +342,163 @@ class ServerAdapter(BaseRollout):
             await self._engine.flush_cache()
             if global_steps is not None:
                 await self.server_actor.set_global_steps.remote(global_steps)
+
+    def _validate_preserved_weight_update(self, wire_format: str, peft_config) -> None:
+        """Reject unsupported modes before initializing or consuming the weight stream."""
+
+        def value(obj, key, default=None):
+            return obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
+
+        quantization = value(self.config, "quantization")
+        engine_config = value(value(self.config, "engine_kwargs", {}), "sglang", {}) or {}
+        lora = value(self.model_config, "lora", {}) or {}
+        if wire_format != "named_tensors":
+            raise ValueError("preserve_kv_cache requires a complete named_tensors weight update")
+        if peft_config is not None or value(self.model_config, "lora_rank", 0) or value(lora, "rank", 0):
+            raise ValueError("preserve_kv_cache does not support LoRA weight updates")
+        if (
+            value(quantization, "enabled", False)
+            or any(value(quantization, field) for field in ("linear", "moe", "config_file"))
+            or value(value(self.model_config, "hf_config"), "quantization_config")
+            or value(engine_config, "quantization")
+        ):
+            raise ValueError("preserve_kv_cache does not support quantized weight updates")
+        if (
+            value(self.config, "data_parallel_size", 1) != 1
+            or value(self.config, "pipeline_model_parallel_size", 1) != 1
+            or value(value(self.config, "disaggregation"), "enabled", False)
+        ):
+            raise ValueError("preserve_kv_cache requires DP1/PP1 without PD disaggregation")
+        mtp = value(self.config, "mtp")
+        if (
+            value(engine_config, "speculative_algorithm")
+            or any(str(key).startswith("speculative") and value for key, value in engine_config.items())
+            or value(mtp, "enable", False)
+        ):
+            raise ValueError("preserve_kv_cache does not support speculative or MTP decoding")
+        if "delta" in str(value(value(self.config, "checkpoint_engine"), "backend", "")):
+            raise ValueError("preserve_kv_cache does not support delta weight updates")
+
+    async def _preserved_weight_update_rpc(self, operation: str, call=None) -> None:
+        """Keep all TP participants on the same control path after a leader RPC."""
+        mesh = self.device_mesh["infer_tp"]
+        outcome = [True, None]
+        if mesh.get_local_rank() == 0:
+            try:
+                response = await call()
+                if not isinstance(response, dict) or response.get("success") is not True:
+                    raise RuntimeError(f"SGLang {operation} rejected the preserved weight update")
+            except (Exception, asyncio.CancelledError) as exc:
+                outcome = [False, f"{type(exc).__name__}: {exc}"]
+        torch.distributed.broadcast_object_list(outcome, src=mesh.mesh.tolist()[0], group=mesh.get_group())
+        if not outcome[0]:
+            raise RuntimeError(f"SGLang {operation} failed during preserved weight update: {outcome[1]}")
+
+    async def _update_weights_preserving_cache(self, weights, global_steps: int = None) -> None:
+        """Load complete full weights while the caller keeps generation paused in place."""
+
+        async def begin_weight_update():
+            if self._engine is None:
+                raise RuntimeError("Missing TP leader SGLang server adapter")
+            return await self._engine.begin_weight_update()
+
+        async def end_weight_update():
+            if self._engine is None:
+                raise RuntimeError("Missing TP leader SGLang server adapter")
+            return await self._engine.end_weight_update()
+
+        session_open = False
+        first_error: BaseException | None = None
+        try:
+            await self._preserved_weight_update_rpc("begin_weight_update", begin_weight_update)
+            session_open = True
+        except BaseException as exc:
+            first_error = exc
+
+        bucket_bytes = int(self.config.checkpoint_engine.update_weights_bucket_megabytes) << 20
+        fusion_groups = (
+            DEEPSEEK_V4_FUSION_GROUPS
+            if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
+            else ()
+        )
+        applied = 0
+        try:
+            # Always drain the weight stream even after an earlier failure so coupled
+            # transports (e.g. NCCL) do not leave the sender blocked on remaining buckets.
+            async for params_batch in get_named_tensor_buckets(weights, bucket_bytes, fusion_groups=fusion_groups):
+                if first_error is not None:
+                    continue
+                try:
+                    await self._update_weights_preserved_bucket(params_batch)
+                    applied += 1
+                except BaseException as exc:
+                    first_error = exc
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+
+        if first_error is None and not applied:
+            first_error = ValueError("preserve_kv_cache requires a nonempty complete weight update")
+
+        if session_open:
+            try:
+                await self._preserved_weight_update_rpc("end_weight_update", end_weight_update)
+                session_open = False
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+                else:
+                    logger.warning("Failed to close SGLang weight-update session after failure", exc_info=True)
+
+        if first_error is not None:
+            raise first_error
+
+        if global_steps is not None:
+
+            async def set_global_steps():
+                await self.server_actor.set_global_steps.remote(global_steps)
+                return {"success": True}
+
+            await self._preserved_weight_update_rpc("set_global_steps", set_global_steps)
+
+    async def _update_weights_preserved_bucket(self, params_batch) -> None:
+        """Send one full-weight bucket with explicit no-flush/no-abort semantics."""
+        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+        from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
+        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+
+        monkey_patch_torch_reductions()
+        mesh = self.device_mesh["infer_tp"]
+        tp_size = mesh.mesh.size()[0]
+        serialized = [
+            (
+                _strip_lora_base_layer(name),
+                MultiprocessingSerializer.serialize(_to_ipc_device(_preprocess_tensor_for_update_weights(t.detach()))),
+            )
+            for name, t in params_batch
+        ]
+        gathered = [None for _ in range(tp_size)] if mesh.get_local_rank() == 0 else None
+        torch.distributed.gather_object(
+            obj=serialized,
+            object_gather_list=gathered,
+            dst=mesh.mesh.tolist()[0],
+            group=mesh.get_group(),
+        )
+
+        async def send_bucket():
+            named_tensors = [
+                (group[0][0], LocalSerializedTensor(values=[part[1] for part in group]))
+                for group in zip(*gathered, strict=True)
+            ]
+            req = UpdateWeightsFromTensorReqInput(
+                serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in range(tp_size)],
+                load_format=None,
+                flush_cache=False,
+                abort_all_requests=False,
+            )
+            return await self._engine.update_weights_from_tensor(req)
+
+        await self._preserved_weight_update_rpc("update_weights_from_tensor", send_bucket)
 
     async def _update_weights_delta(self, flushes, global_steps: int = None) -> None:
         """Apply the delta engine's sparse flushes in place.
