@@ -20,7 +20,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from verl.workers.engine.megatron.utils.real_mxfp4.config import pop_real_mxfp4_overrides
+from verl.workers.engine.megatron.utils.real_mxfp4.config import pop_real_mxfp4_overrides, real_mxfp4_backward
 from verl.workers.qat.low_precision import fp4_training_recipe, real_mxfp4_enabled, real_nvfp4_enabled
 
 _MXFP4 = {"fp4": "e2m1", "fp4_recipe": "mxfp4"}
@@ -37,14 +37,16 @@ def test_fp4_recipe_selects_nvfp4_or_mxfp4():
 
 
 def test_recipe_keys_stay_out_of_megatron():
-    overrides = {**_MXFP4, "moe_router_dtype": "fp32"}
-    pop_real_mxfp4_overrides(overrides)
+    overrides = {**_MXFP4, "fp4_backward": "mxfp4", "moe_router_dtype": "fp32"}
+    assert pop_real_mxfp4_overrides(overrides) == "mxfp4"
     assert overrides == {"moe_router_dtype": "fp32"}
+    assert pop_real_mxfp4_overrides(dict(_MXFP4)) == "dequantized"
 
 
 @pytest.mark.parametrize(
     "extra, message",
     [
+        ({"fp4_backward": "high_precision"}, "fp4_backward must be one of"),
         ({"fp8": "e4m3"}, "cannot be combined with fp8"),
         ({"first_last_layers_bf16": True}, "covers every routed expert"),
         ({"fp4_param": True}, "keeps BF16 parameters"),
@@ -55,6 +57,11 @@ def test_unsupported_overrides_are_rejected(extra, message):
         pop_real_mxfp4_overrides({**_MXFP4, **extra})
     with pytest.raises(ValueError, match="fp4_recipe=mxfp4"):
         pop_real_mxfp4_overrides({"fp4": "e2m1"})
+
+
+def test_backward_defaults_to_dequantized():
+    assert real_mxfp4_backward(_MXFP4) == "dequantized"
+    assert real_mxfp4_backward({**_MXFP4, "fp4_backward": "mxfp4"}) == "mxfp4"
 
 
 def test_w4a4_rollout_config_quantizes_expert_inputs_to_mxfp4():
@@ -131,10 +138,12 @@ def test_routed_experts_switch_to_mxfp4():
     from verl.workers.engine.megatron.utils.real_mxfp4.megatron import MXFP4GroupedMLP, convert_routed_experts
 
     model = torch.nn.ModuleDict({"experts": _experts()})
-    assert convert_routed_experts([model]) == 1
-    assert type(model["experts"]) is MXFP4GroupedMLP
+    assert convert_routed_experts([model], "mxfp4") == 1
+    assert type(model["experts"]) is MXFP4GroupedMLP and model["experts"].real_mxfp4_backward == "mxfp4"
     with pytest.raises(ValueError, match="no routed experts"):
-        convert_routed_experts([torch.nn.Linear(4, 4)])
+        convert_routed_experts([torch.nn.Linear(4, 4)], "dequantized")
+    with pytest.raises(ValueError, match="must be one of"):
+        convert_routed_experts([torch.nn.ModuleDict({"experts": _experts()})], "bf16")
 
 
 @pytest.mark.parametrize(
@@ -152,4 +161,4 @@ def test_unsupported_experts_are_rejected(change, problem):
     from verl.workers.engine.megatron.utils.real_mxfp4.megatron import convert_routed_experts
 
     with pytest.raises(ValueError, match=problem):
-        convert_routed_experts([torch.nn.ModuleDict({"experts": _experts(**change)})])
+        convert_routed_experts([torch.nn.ModuleDict({"experts": _experts(**change)})], "dequantized")

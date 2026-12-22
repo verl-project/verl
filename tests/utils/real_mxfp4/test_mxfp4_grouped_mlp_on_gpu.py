@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """W4A4 MXFP4 routed-expert MLP on gfx950: forward against an FP32 emulation and AITER's a4w4 fused MoE, and the
-gradients of the dequantized backward."""
+gradients of both backward modes."""
 
 import pytest
 import torch
@@ -65,7 +65,7 @@ def test_forward_matches_fp32_emulation(tokens):
     x, w13, w2, topk_w, _, order, lens, offs = _problem(tokens)
     x_perm, probs = x[order // TOPK], topk_w.flatten()[order]
     with torch.no_grad():
-        out = mxfp4_grouped_mlp(x_perm, probs, lens, offs, list(w13.unbind(0)), list(w2.unbind(0)))
+        out = mxfp4_grouped_mlp(x_perm, probs, lens, offs, list(w13.unbind(0)), list(w2.unbind(0)), "dequantized")
     torch.testing.assert_close(out, _emulate(x_perm, probs, lens, w13, w2), rtol=0, atol=0)
 
 
@@ -82,7 +82,7 @@ def test_forward_matches_aiter_a4w4_fused_moe():
     offs = F.pad(lens.cumsum(0), (1, 0)).long()
     ones = torch.ones(x.shape[0], device="cuda")
     with torch.no_grad():
-        ours = mxfp4_grouped_mlp(x[order], ones, lens.long(), offs, list(w13.unbind(0)), list(w2.unbind(0)))
+        ours = mxfp4_grouped_mlp(x[order], ones, lens.long(), offs, list(w13.unbind(0)), list(w2.unbind(0)), "mxfp4")
     ours = torch.empty_like(ours).index_copy_(0, order, ours)
 
     def rollout_weights(w):
@@ -101,14 +101,15 @@ def test_forward_matches_aiter_a4w4_fused_moe():
     torch.testing.assert_close(ours, theirs, rtol=0, atol=0)
 
 
-def _grads(x_perm, probs, lens, offs, w13, w2, grad_out):
+def _grads(backward, x_perm, probs, lens, offs, w13, w2, grad_out):
     x_perm = x_perm.detach().requires_grad_()
     probs = probs.detach().requires_grad_()
     fc1 = [w.detach().requires_grad_() for w in w13.unbind(0)]
     fc2 = [w.detach().requires_grad_() for w in w2.unbind(0)]
-    out = mxfp4_grouped_mlp(x_perm, probs, lens, offs, fc1, fc2)
+    out = mxfp4_grouped_mlp(x_perm, probs, lens, offs, fc1, fc2, backward)
     out.backward(grad_out)
-    return x_perm.grad, probs.grad, torch.stack([w.grad for w in fc1]), torch.stack([w.grad for w in fc2])
+    grads = x_perm.grad, probs.grad, torch.stack([w.grad for w in fc1]), torch.stack([w.grad for w in fc2])
+    return out, grads
 
 
 def _reference_grads(x_perm, probs, lens, w13, w2, grad_out):
@@ -134,37 +135,74 @@ def _reference_grads(x_perm, probs, lens, w13, w2, grad_out):
     return x_perm.grad, probs.grad, w13.grad, w2.grad
 
 
-def test_dequantized_backward_against_fp32_reference():
+@pytest.mark.parametrize("backward, tolerance", [("dequantized", 0.02), ("mxfp4", 0.35)])
+def test_backward_against_fp32_reference(backward, tolerance):
     x, w13, w2, topk_w, _, order, lens, offs = _problem(1000)
     x_perm, probs = x[order // TOPK], topk_w.flatten()[order]
     grad_out = torch.randn(x_perm.shape[0], HIDDEN, device="cuda").bfloat16()
-    got = _grads(x_perm, probs, lens, offs, w13, w2, grad_out)
+    _, got = _grads(backward, x_perm, probs, lens, offs, w13, w2, grad_out)
     want = _reference_grads(x_perm, probs, lens, w13, w2, grad_out)
     for name, a, b in zip(("x", "probs", "fc1", "fc2"), got, want, strict=True):
         error = ((a.float() - b).norm() / b.norm()).item()
-        # probs only depend on the forward, which is computed exactly
-        limit = 1e-5 if name == "probs" else 0.02
-        assert error < limit, f"grad {name}: relative error {error:.3e}"
+        # probs only depend on the forward, which both modes compute exactly
+        limit = 1e-5 if name == "probs" else tolerance
+        assert error < limit, f"{backward} grad {name}: relative error {error:.3e}"
     assert torch.equal(got[2][3], torch.zeros_like(got[2][3]))
 
 
-def test_forward_does_not_depend_on_grad_mode():
+def test_backward_modes_share_the_forward():
+    x, w13, w2, topk_w, _, order, lens, offs = _problem(1000)
+    x_perm, probs = x[order // TOPK], topk_w.flatten()[order]
+    grad_out = torch.randn(x_perm.shape[0], HIDDEN, device="cuda").bfloat16()
+    dequantized, _ = _grads("dequantized", x_perm, probs, lens, offs, w13, w2, grad_out)
+    mxfp4, _ = _grads("mxfp4", x_perm, probs, lens, offs, w13, w2, grad_out)
+    torch.testing.assert_close(mxfp4, dequantized, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backward", ["dequantized", "mxfp4"])
+def test_forward_does_not_depend_on_grad_mode(backward):
     x, w13, w2, topk_w, _, order, lens, offs = _problem(64)
     x_perm, probs = x[order // TOPK], topk_w.flatten()[order]
     fc1 = [w.detach().requires_grad_() for w in w13.unbind(0)]
     fc2 = [w.detach().requires_grad_() for w in w2.unbind(0)]
     with torch.no_grad():
-        no_grad = mxfp4_grouped_mlp(x_perm, probs, lens, offs, fc1, fc2)
+        no_grad = mxfp4_grouped_mlp(x_perm, probs, lens, offs, fc1, fc2, backward)
     assert no_grad.grad_fn is None
-    torch.testing.assert_close(no_grad, mxfp4_grouped_mlp(x_perm, probs, lens, offs, fc1, fc2), rtol=0, atol=0)
+    out = mxfp4_grouped_mlp(x_perm, probs, lens, offs, fc1, fc2, backward)
+    torch.testing.assert_close(no_grad, out, rtol=0, atol=0)
 
 
-def test_no_tokens():
+def test_mxfp4_backward_quantizes_its_operands_only_for_a_backward(monkeypatch):
+    from primus_turbo.pytorch.core import QuantizedTensor
+
+    calls = []
+    quantize = QuantizedTensor.quantize.__func__
+
+    def counting_quantize(cls, *args, **kwargs):
+        calls.append(kwargs.get("group_lens") is not None)
+        return quantize(cls, *args, **kwargs)
+
+    monkeypatch.setattr(QuantizedTensor, "quantize", classmethod(counting_quantize))
+    x, w13, w2, topk_w, _, order, lens, offs = _problem(64)
+    x_perm, probs = x[order // TOPK], topk_w.flatten()[order]
+    fc1 = [w.detach().requires_grad_() for w in w13.unbind(0)]
+    fc2 = [w.detach().requires_grad_() for w in w2.unbind(0)]
+    with torch.no_grad():
+        mxfp4_grouped_mlp(x_perm, probs, lens, offs, fc1, fc2, "mxfp4")
+    assert calls == []
+    # with a backward, the column-wise copies of both GEMMs' activations and weights, and nothing that
+    # grouped_gemm_fp4 would derive itself
+    mxfp4_grouped_mlp(x_perm, probs, lens, offs, fc1, fc2, "mxfp4").sum().backward()
+    assert sorted(calls) == [False, False, True, True]
+
+
+@pytest.mark.parametrize("backward", ["dequantized", "mxfp4"])
+def test_no_tokens(backward):
     _, w13, w2, *_ = _problem(4)
     lens = torch.zeros(NUM_EXPERTS, dtype=torch.long, device="cuda")
     x = torch.empty(0, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     probs = torch.empty(0, device="cuda", requires_grad=True)
     fc1 = [w.detach().requires_grad_() for w in w13.unbind(0)]
-    out = mxfp4_grouped_mlp(x, probs, lens, F.pad(lens.cumsum(0), (1, 0)), fc1, list(w2.unbind(0)))
+    out = mxfp4_grouped_mlp(x, probs, lens, F.pad(lens.cumsum(0), (1, 0)), fc1, list(w2.unbind(0)), backward)
     out.sum().backward()
     assert out.shape == (0, HIDDEN) and torch.count_nonzero(fc1[0].grad) == 0

@@ -35,7 +35,10 @@ on Blackwell, see [NVFP4 RL on Blackwell](nvfp4.md).
     elsewhere with 1x32 blocks as they are, here verl's, and skips its backward-only quantization when no gradient is
     needed;
   - [Primus-Turbo#964](https://github.com/AMD-AGI/Primus-Turbo/pull/964): `grouped_gemm_variable_k`, the per-group
-    `a.T @ b` of the BF16 grouped GEMM, is a public op.
+    `a.T @ b` of the BF16 grouped GEMM, is a public op;
+  - for `fp4_backward: mxfp4`, [Primus-Turbo#961](https://github.com/AMD-AGI/Primus-Turbo/pull/961): the grouped MXFP4
+    quantizer compiles once for every token count rather than for each new one (the experts see a new token count in
+    almost every call).
 - Megatron backend with grouped-GEMM experts (`moe_grouped_gemm=True`), SwiGLU experts without biases, hidden and
   expert FFN sizes that are multiples of 128, expert tensor parallelism 1, dtype BF16, no ModelOpt QAT; vLLM rollout
   with `VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1`.
@@ -49,16 +52,25 @@ actor_rollout_ref:
       override_transformer_config:
         fp4: e2m1
         fp4_recipe: mxfp4
+        fp4_backward: dequantized   # or mxfp4
   rollout:
     quantization:
       moe: MXFP4
       moe_activation: mxfp4         # MXFP4 expert inputs (W4A4)
 ```
 
-- `fp4` and `fp4_recipe` select verl's implementation and are not passed to Megatron-Core. Every routed expert of
-  the model is converted; the trainer rejects a rollout that does not serve all of them in W4A4.
-- The backward runs Primus-Turbo's BF16 grouped GEMMs on the dequantized forward operands: the quantization is
-  straight-through, as in NVFP4 training with Transformer Engine's `NVTE_BACKWARD_OVERRIDE=dequantized`.
+- `fp4`, `fp4_recipe` and `fp4_backward` select verl's implementation and are not passed to Megatron-Core. Every
+  routed expert of the model is converted; the trainer rejects a rollout that does not serve all of them in W4A4.
+- `fp4_backward: dequantized` (the default) runs Primus-Turbo's BF16 grouped GEMMs on the dequantized forward
+  operands: the quantization is straight-through, as in NVFP4 training with Transformer Engine's
+  `NVTE_BACKWARD_OVERRIDE=dequantized`.
+- `fp4_backward: mxfp4` runs `grouped_gemm_fp4`'s own MXFP4 backward, Primus-Turbo's MXFP4 training recipe: dgrad
+  on the output gradient and the weight quantized along the output features, wgrad on the output gradient and the
+  input quantized along each expert's tokens, both after a deterministic 16-point Hadamard transform that cancels in
+  the contraction. It differs from that recipe in one way: the forward weight must be the 1x32-block weight the
+  rollout serves, so the weight for dgrad is quantized again with 1x32 blocks along the output features, where
+  Primus-Turbo quantizes a weight once in 32x32 blocks for both directions. Stochastic rounding of the gradients, an
+  option of that recipe, stays off, so runs are reproducible.
 - The experts keep their MXFP4 operands for the backward rather than the BF16 activation, so the `moe_act`
   selective recompute does not apply to them; `core_attn` and full recompute work as usual.
 
@@ -79,10 +91,11 @@ the rounding of AITER's top-k sum (`tests/utils/real_mxfp4/test_mxfp4_grouped_ml
 [`examples/real_mxfp4/run_qwen3_30b_a3b_megatron.sh`](https://github.com/verl-project/verl/blob/main/examples/real_mxfp4/run_qwen3_30b_a3b_megatron.sh)
 runs GRPO on Qwen3-30B-A3B with DAPO-Math-17k on one 4-GPU node, with the defaults of the ROCm MXFP8 example
 ([`examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh`](https://github.com/verl-project/verl/blob/main/examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh));
-`PRECISION=bf16` is the BF16 baseline. The reference model runs the same W4A4 forward as the actor.
+`PRECISION=bf16` is the BF16 baseline and `FP4_BACKWARD` picks the backward. The reference model runs the same W4A4
+forward as the actor.
 
 ```bash
 MODEL_PATH=/models/Qwen3-30B-A3B TRAIN_FILE=/data/dapo-math-17k.parquet \
-PRECISION=real_mxfp4 \
+PRECISION=real_mxfp4 FP4_BACKWARD=dequantized \
   bash examples/real_mxfp4/run_qwen3_30b_a3b_megatron.sh
 ```

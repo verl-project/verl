@@ -231,7 +231,11 @@ class MegatronEngine(BaseEngine):
         self._real_nvfp4_bf16_layers = bf16_layers_at_start_end(overrides)
         if self._real_nvfp4_enabled:
             logger.info("NVFP4 routed-expert training: BF16 layers at start/end=%d/%d", *self._real_nvfp4_bf16_layers)
-        self._real_mxfp4_enabled = real_mxfp4_enabled(overrides)
+        self._real_mxfp4_backward = None
+        if real_mxfp4_enabled(overrides):
+            from verl.workers.engine.megatron.utils.real_mxfp4.config import real_mxfp4_backward
+
+            self._real_mxfp4_backward = real_mxfp4_backward(overrides)
 
         # Router replay configuration for MoE models
         self.enable_routing_replay = self.engine_config.router_replay.mode != "disabled"
@@ -323,7 +327,7 @@ class MegatronEngine(BaseEngine):
                 pipeline_size=self.engine_config.pipeline_model_parallel_size,
                 virtual_pipeline_size=self.engine_config.virtual_pipeline_model_parallel_size,
             )
-        if self._real_mxfp4_enabled:
+        if self._real_mxfp4_backward is not None:
             from verl.workers.engine.megatron.utils.real_mxfp4.config import pop_real_mxfp4_overrides
 
             pop_real_mxfp4_overrides(override_transformer_config)
@@ -598,11 +602,13 @@ class MegatronEngine(BaseEngine):
                 *self._real_nvfp4_bf16_layers,
             )
 
-        if self._real_mxfp4_enabled:
+        if self._real_mxfp4_backward is not None:
             from verl.workers.engine.megatron.utils.real_mxfp4.megatron import convert_routed_experts
 
-            converted = convert_routed_experts([unwrap_model(m) for m in self.module])
-            logger.info("MXFP4 routed-expert training: %d expert MLPs", converted)
+            converted = convert_routed_experts([unwrap_model(m) for m in self.module], self._real_mxfp4_backward)
+            logger.info(
+                "MXFP4 routed-expert training: %d expert MLPs, backward=%s", converted, self._real_mxfp4_backward
+            )
 
         if self._qat_enabled and not self.engine_config.forward_only:
             from verl.workers.qat.modelopt import apply_qat_to_modules

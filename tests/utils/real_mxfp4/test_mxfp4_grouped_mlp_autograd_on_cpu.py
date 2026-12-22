@@ -16,7 +16,8 @@
 
 With the quantization as the identity, the dequantized backward is the gradient of the BF16 MLP, so these tests check
 how the pieces are wired: the operands of each GEMM, SwiGLU on the FP32 gate/up output, the router probabilities on
-the down projection's output, and a gradient for every expert weight.
+the down projection's output, and a gradient for every expert weight. The MXFP4 backward runs inside Primus-Turbo's
+grouped_gemm_fp4 and is tested on gfx950 (test_mxfp4_grouped_mlp_on_gpu.py).
 """
 
 from types import SimpleNamespace
@@ -96,7 +97,7 @@ def _relative_error(a, b):
 
 def test_dequantized_backward_is_the_gradient_of_the_mlp(exact_kernels):
     x, probs, group_lens, group_offs, fc1, fc2 = _inputs(LENS)
-    out = grouped_mlp.mxfp4_grouped_mlp(x, probs, group_lens, group_offs, fc1, fc2)
+    out = grouped_mlp.mxfp4_grouped_mlp(x, probs, group_lens, group_offs, fc1, fc2, "dequantized")
     grad = torch.randn_like(out)
     out.backward(grad)
     ref, (ref_x, ref_probs, ref_fc1, ref_fc2) = _reference(x, probs, group_offs, fc1, fc2)
@@ -115,17 +116,23 @@ def test_dequantized_backward_is_the_gradient_of_the_mlp(exact_kernels):
 def test_no_grad_forward_matches_and_keeps_no_graph(exact_kernels):
     x, probs, group_lens, group_offs, fc1, fc2 = _inputs(LENS)
     with torch.no_grad():
-        no_grad = grouped_mlp.mxfp4_grouped_mlp(x, probs, group_lens, group_offs, fc1, fc2)
+        no_grad = grouped_mlp.mxfp4_grouped_mlp(x, probs, group_lens, group_offs, fc1, fc2, "dequantized")
     assert no_grad.grad_fn is None
-    out = grouped_mlp.mxfp4_grouped_mlp(x, probs, group_lens, group_offs, fc1, fc2)
+    out = grouped_mlp.mxfp4_grouped_mlp(x, probs, group_lens, group_offs, fc1, fc2, "dequantized")
     torch.testing.assert_close(no_grad, out, rtol=0, atol=0)
 
 
-def test_no_tokens_give_zero_gradients(exact_kernels):
+@pytest.mark.parametrize("backward", ["dequantized", "mxfp4"])
+def test_no_tokens_give_zero_gradients(exact_kernels, backward):
     x, probs, group_lens, group_offs, fc1, fc2 = _inputs([0] * NUM_EXPERTS)
-    out = grouped_mlp.mxfp4_grouped_mlp(x, probs, group_lens, group_offs, fc1, fc2)
+    out = grouped_mlp.mxfp4_grouped_mlp(x, probs, group_lens, group_offs, fc1, fc2, backward)
     assert out.shape == (0, HIDDEN)
     out.sum().backward()
     assert x.grad.shape == x.shape and probs.grad.shape == probs.shape
     for w in (*fc1, *fc2):
         assert w.grad.shape == w.shape and torch.count_nonzero(w.grad) == 0
+
+
+def test_unknown_backward_is_rejected(exact_kernels):
+    with pytest.raises(ValueError, match="must be one of"):
+        grouped_mlp.mxfp4_grouped_mlp(*_inputs(LENS), "bf16")

@@ -20,13 +20,26 @@ from verl.workers.qat.low_precision import real_mxfp4_enabled
 
 # verl implements the recipe itself, so these keys select it and never reach Megatron-Core, whose FP4 recipes are
 # Transformer Engine's.
-_RECIPE_KEYS = ("fp4", "fp4_recipe")
+FP4_BACKWARD_KEY = "fp4_backward"
+# dequantized: BF16 GEMMs on the dequantized forward operands; mxfp4: MXFP4 GEMMs
+BACKWARD_MODES = ("dequantized", "mxfp4")
+DEFAULT_BACKWARD = "dequantized"
+_RECIPE_KEYS = ("fp4", "fp4_recipe", FP4_BACKWARD_KEY)
 # Megatron-Core FP4 options that select layers or parameters for its own FP4 autocast.
 _UNSUPPORTED_KEYS = ("fp4_param", "first_last_layers_bf16", "num_layers_at_start_in_bf16", "num_layers_at_end_in_bf16")
 
 
-def pop_real_mxfp4_overrides(override_transformer_config: MutableMapping[str, Any]) -> None:
-    """Validate and remove the MXFP4 recipe keys from a Megatron override dict."""
+def real_mxfp4_backward(override_transformer_config: MutableMapping[str, Any]) -> str:
+    backward = override_transformer_config.get(FP4_BACKWARD_KEY) or DEFAULT_BACKWARD
+    if backward not in BACKWARD_MODES:
+        raise ValueError(
+            f"override_transformer_config.{FP4_BACKWARD_KEY} must be one of {BACKWARD_MODES}, got {backward!r}"
+        )
+    return backward
+
+
+def pop_real_mxfp4_overrides(override_transformer_config: MutableMapping[str, Any]) -> str:
+    """Validate and remove the MXFP4 recipe keys from a Megatron override dict; returns the backward mode."""
     if not real_mxfp4_enabled(override_transformer_config):
         raise ValueError("override_transformer_config does not select fp4=e2m1 with fp4_recipe=mxfp4")
     if override_transformer_config.get("fp8") not in (None, False):
@@ -36,5 +49,7 @@ def pop_real_mxfp4_overrides(override_transformer_config: MutableMapping[str, An
     unsupported = [key for key in _UNSUPPORTED_KEYS if override_transformer_config.get(key)]
     if unsupported:
         raise ValueError(f"MXFP4 training covers every routed expert and keeps BF16 parameters; unset {unsupported}")
+    backward = real_mxfp4_backward(override_transformer_config)
     for key in _RECIPE_KEYS:
         override_transformer_config.pop(key, None)
+    return backward

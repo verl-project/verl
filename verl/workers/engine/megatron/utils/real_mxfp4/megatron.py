@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 
+from .config import BACKWARD_MODES
 from .grouped_mlp import mxfp4_grouped_mlp
 
 # verl's MXFP4 operands are not padded along the contraction, which Primus-Turbo's MXFP4 GEMMs run in steps of 128.
@@ -33,6 +34,8 @@ class MXFP4GroupedMLP(TEGroupedMLP):
     The router probabilities scale the down projection's output instead of its input, as at inference, so the
     MLP needs none of the parent's activation recompute or quantization padding.
     """
+
+    real_mxfp4_backward: str
 
     def forward(
         self,
@@ -54,6 +57,7 @@ class MXFP4GroupedMLP(TEGroupedMLP):
             group_offs,
             _expert_weights(self.linear_fc1),
             _expert_weights(self.linear_fc2),
+            self.real_mxfp4_backward,
         )
         return output, None
 
@@ -88,8 +92,10 @@ def _check_expert_mlp(name: str, module: TEGroupedMLP) -> None:
         raise ValueError(f"MXFP4 training cannot run {name}: {', '.join(sorted(set(problems)))}")
 
 
-def convert_routed_experts(models: Iterable[torch.nn.Module]) -> int:
+def convert_routed_experts(models: Iterable[torch.nn.Module], backward: str) -> int:
     """Switch every routed-expert ``TEGroupedMLP`` of the (unwrapped) model chunks to MXFP4; returns how many."""
+    if backward not in BACKWARD_MODES:
+        raise ValueError(f"MXFP4 backward must be one of {BACKWARD_MODES}, got {backward!r}")
     converted = 0
     for model in models:
         for name, module in model.named_modules():
@@ -99,6 +105,7 @@ def convert_routed_experts(models: Iterable[torch.nn.Module]) -> int:
                 continue
             _check_expert_mlp(name, module)
             module.__class__ = MXFP4GroupedMLP
+            module.real_mxfp4_backward = backward
             converted += 1
     if converted == 0:
         raise ValueError("MXFP4 training found no routed experts to train")

@@ -5,9 +5,11 @@
 # PRECISION=real_mxfp4 runs the routed experts' forward in W4A4 MXFP4 in training (verl's MXFP4 quantization and
 # Primus-Turbo's MXFP4 grouped GEMM, override_transformer_config.fp4=e2m1 with fp4_recipe=mxfp4) and in the rollout
 # (vLLM on AITER's a4w4 fused MoE, rollout.quantization.moe=MXFP4 with moe_activation=mxfp4); both quantize the
-# weights and activations the same way, so their expert outputs agree to the rounding of AITER's top-k sum. The
-# training backward runs BF16 GEMMs on the dequantized forward operands. PRECISION=bf16 is the same script's BF16
-# baseline. MXFP4 covers the routed experts only: attention, routers, norms, embeddings and lm_head stay in BF16.
+# weights and activations the same way, so their expert outputs agree to the rounding of AITER's top-k sum.
+# FP4_BACKWARD picks the training backward: dequantized (BF16 GEMMs on the dequantized forward operands) or mxfp4
+# (Primus-Turbo's MXFP4 backward GEMMs, wgrad operands with a deterministic 16-point Hadamard transform). PRECISION=bf16
+# is the same script's BF16 baseline. MXFP4 covers the routed experts only: attention, routers, norms, embeddings and
+# lm_head stay in BF16.
 # See docs/low_precision/mxfp4_rocm_training.md for the requirements. Run from the verl repo root.
 #
 # The reference model runs the same W4A4 forward as the actor, so the KL loss has no systematic quantization gap. It
@@ -28,6 +30,8 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 ########################### user-adjustable ###########################
 INFER_BACKEND=${INFER_BACKEND:-vllm}
 PRECISION=${PRECISION:-real_mxfp4}
+# backward of the MXFP4 experts: dequantized | mxfp4
+fp4_backward=${FP4_BACKWARD:-dequantized}
 
 MODEL_PATH=${MODEL_PATH:-Qwen/Qwen3-30B-A3B}
 TRAIN_FILE=${TRAIN_FILE:-$HOME/data/dapo-math-17k/train.parquet}
@@ -98,6 +102,7 @@ case "${PRECISION}" in
             # the actor's and the reference's routed experts compute the same W4A4 forward
             ++${TF}.fp4=e2m1
             ++${TF}.fp4_recipe=mxfp4
+            ++${TF}.fp4_backward=${fp4_backward}
             ++${REF_TF}.fp4=e2m1
             ++${REF_TF}.fp4_recipe=mxfp4
         )
