@@ -267,11 +267,11 @@ Qwen4 MoE with frozen n-gram tables on Ascend
 
 The Qwen4-35B-A3B GRPO example uses the Qwen4 MoE implementation in FSDP-Turbo,
 Transformers 5.26.0 and a Qwen4-capable vLLM and vLLM-Ascend installation.
-It sets ``fsdp_config.freeze_ple_embeddings=true`` for the actor and reference
-model. Only the BF16 lookup tables are frozen. The projections, gates and
-convolutions stay trainable. Use this mode without LoRA and with a version
-of FSDP-Turbo that supports frozen Host VP embeddings
-(`Ascend/FSDPTurbo #579 <https://gitcode.com/Ascend/FSDPTurbo/pull/579>`_).
+Both the actor and reference set ``fsdp_config.turbo_config.distributed.vp_plan.freeze=true``.
+Use a version of FSDP-Turbo that provides ``load_frozen_vocab_model`` and
+``export_hf_weights(..., include_frozen_vocab=True)``. The example freezes only
+the BF16 lookup tables selected by ``vp_plan.apply_modules``. Projections, gates
+and convolutions stay trainable on the actor. This mode requires LoRA to be disabled.
 
 The example enables Rollout Routing Replay (R3) for the actor by default.
 It requires FSDP-Turbo replay support in verl, a Qwen4 MoE router that calls
@@ -301,7 +301,8 @@ The rollout model must also support restoring the omitted Engram/PLE weights.
 The rollout worker loads frozen rows from the original checkpoint on first
 weight sync and restores them after sleep if needed. Training checkpoints
 omit the tables and require the same original model on resume. Standalone
-``hf_model`` exports stream the original BF16 shards from ``HF_MODEL_PATH``.
+``hf_model`` exports stream the original BF16 shards from ``HF_MODEL_PATH``
+on rank 0 after all ranks have participated in gathering the ordinary weights.
 Use a fresh ``CHECKPOINT_DIR`` when switching from a trainable embedding run.
 
 Before launching, activate the Python environment and source CANN on each node.

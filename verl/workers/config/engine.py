@@ -328,8 +328,6 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length: bool = False
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
-    # Load frozen n-gram tables on the host with FSDP-Turbo.
-    freeze_ple_embeddings: bool = False
     turbo_config: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):

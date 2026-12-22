@@ -84,9 +84,6 @@ strategy: fsdp
 # Mixed precision training param dtype
 dtype: bfloat16 # ["bfloat16", "float16"]
 
-# Shard frozen PLE lookup tables across CPUs with FSDP-Turbo Host VP.
-freeze_ple_embeddings: false
-
 turbo_config:
   distributed:
     fully_shard_parallel_size: 16

@@ -118,7 +118,6 @@ for role in actor ref; do
 
     TURBO+=(
         "$worker.strategy=fsdp_turbo"
-        "$worker.fsdp_config.freeze_ple_embeddings=True"
         "$turbo.distributed.fully_shard_parallel_size=$FSDP"
         "$turbo.distributed.expert_parallel_size=$EP"
         "+$turbo.distributed.fsdp_plan.apply_modules=$fsdp_modules"
@@ -142,6 +141,7 @@ for role in actor ref; do
         "+$turbo.distributed.vocab_fully_shard_parallel_size=1"
         "+$turbo.distributed.vp_plan.apply_modules=['${layers}.ple.ple_embedding.ngram_embedding']"
         "+$turbo.distributed.vp_plan.host_by_cpu=True"
+        "+$turbo.distributed.vp_plan.freeze=True"
         "+$turbo.distributed.vp_plan.prefetch=True"
     )
 done

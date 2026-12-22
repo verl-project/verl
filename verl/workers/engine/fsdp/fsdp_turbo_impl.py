@@ -71,6 +71,7 @@ def _enable_fp32_projection(module):
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     _fp32_head = False
+    _freeze_vocab = False
 
     def _init_device_mesh(self):
         super()._init_device_mesh()
@@ -83,6 +84,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         set_accelerator_compatible()
         self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
+        plan = getattr(self.fsdp_turbo_config.distributed, "vp_plan", None)
+        self._freeze_vocab = getattr(plan, "freeze", False)
+        # Older Turbo parsers silently ignore unknown fields.
+        distributed = self.engine_config.turbo_config.get("distributed") or {}
+        if (distributed.get("vp_plan") or {}).get("freeze") and not self._freeze_vocab:
+            raise RuntimeError("Frozen vocabulary requires FSDP-Turbo with distributed.vp_plan.freeze support.")
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
@@ -124,18 +131,19 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._process_cp_config()
 
     def _init_language_model(self, model_cls, torch_dtype):
-        if not getattr(self.engine_config, "freeze_ple_embeddings", False):
+        if not self._freeze_vocab:
             return super()._init_language_model(model_cls, torch_dtype)
 
-        from .utils.host_vp import init_host_vp_model
+        from fsdp_turbo.distributed.vocab_parallel import load_frozen_vocab_model
 
         if model_cls is None or self._is_lora:
-            raise ValueError("freeze_ple_embeddings requires a registered FSDP-Turbo model without LoRA")
-        plan = self.fsdp_turbo_config.distributed.vp_plan
-        if plan is None or not plan.host_by_cpu or not plan.prefetch:
-            raise ValueError("freeze_ple_embeddings requires Host VP with prefetch and vocab_parallel_size > 1")
-        return init_host_vp_model(
-            model_cls, self.model_config.hf_config, self.model_config.local_path, torch_dtype, plan
+            raise ValueError("Frozen vocabulary requires a registered FSDP-Turbo model without LoRA")
+        return load_frozen_vocab_model(
+            model_cls,
+            self.model_config.hf_config,
+            self.model_config.local_path,
+            torch_dtype,
+            self.fsdp_turbo_config.distributed.vp_plan,
         )
 
     def _build_module(self, model_cls=None):
@@ -166,11 +174,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
         full_state = module.state_dict()
-        tables = {}
-        if getattr(self.engine_config, "freeze_ple_embeddings", False):
-            from .utils.host_vp import prepare_host_vp_tables
-
-            tables = prepare_host_vp_tables(module, full_state)
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -182,10 +185,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        if tables:
-            from .utils.host_vp import load_host_vp_tables
-
-            load_host_vp_tables(tables, self.model_config.local_path)
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
         return module
 
@@ -258,18 +257,15 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         return weights, peft_config
 
     def _get_hf_export_per_tensor_param(self):
+        if self._freeze_vocab:
+            # Only standalone HF checkpoints include the immutable source tensors.
+            weights, peft_config = super()._get_per_tensor_param()
+            return self._turbo.export_hf_weights(weights, include_frozen_vocab=True), peft_config
         weights, peft_config = super()._get_hf_export_per_tensor_param()
         if getattr(self, "_is_lora", False):
             export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
             if callable(export_weights):
                 weights = export_weights(weights)
-        elif getattr(getattr(self, "engine_config", None), "freeze_ple_embeddings", False):
-            from itertools import chain
-
-            from .utils.host_vp import iter_frozen_weights
-
-            # Only standalone HF exports need the frozen rows omitted from rollout sync.
-            weights = chain(weights, iter_frozen_weights(self.model_config.local_path))
         return weights, peft_config
 
     def _is_cp_enabled(self):

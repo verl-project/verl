@@ -146,10 +146,9 @@ class FSDPEngine(BaseEngine):
 
         self.rank = torch.distributed.get_rank()
 
-        if getattr(self.engine_config, "strategy", None) != "fsdp_turbo":
-            if getattr(self.engine_config, "freeze_ple_embeddings", False):
-                raise ValueError("freeze_ple_embeddings requires strategy=fsdp_turbo")
-
+        # Apply NPU patches for FSDP backend
+        skip_npu_patches = getattr(self.engine_config, "strategy", None) == "fsdp_turbo"
+        if not skip_npu_patches:
             from .utils.fsdp_utils import apply_npu_fsdp_patches
 
             apply_npu_fsdp_patches(self.model_config)
