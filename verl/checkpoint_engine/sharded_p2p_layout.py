@@ -905,6 +905,7 @@ def plan_rank_local_indexed_writes(
     local_slots: BucketLayout | dict[str, list[ChunkSlot]],
     boxes: dict[str, tuple[tuple[int, ...], Box]],
     owns=None,
+    max_groups_per_entry: int = 4096,
 ) -> dict[str, list[BoxWriteSlice]]:
     """:func:`plan_rank_local_writes` for HF-indexed exports (Megatron): ``runs_by_src`` holds each
     source's :func:`index_runs`, so segment offsets index the rank's compact values. Runs that land
@@ -929,6 +930,12 @@ def plan_rank_local_indexed_writes(
                     groups[-1][2].extend(segs)
                 else:
                     groups.append([run.dst_offset, run.length, segs])
+                    if max_groups_per_entry > 0 and len(groups) > max_groups_per_entry:
+                        raise ValueError(
+                            f"rank-local indexed plan for {e.name!r} fragmented into >{max_groups_per_entry} "
+                            "disjoint box groups (typically caused by Trainer TP > Rollout TP on RowParallel "
+                            "weights); ensure Trainer TP <= Rollout TP or disable rank-local slices."
+                        )
             for dst, length, segs in groups:
                 ws.extend(split_box_run(BoxRun(dst, length, _coalesce(segs)), slots_by_name[e.name], e.name, box))
         if ws:

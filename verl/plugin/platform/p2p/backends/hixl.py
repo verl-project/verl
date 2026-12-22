@@ -46,6 +46,7 @@ import concurrent.futures
 import json
 import logging
 import os
+import random
 import socket
 import threading
 import time
@@ -65,6 +66,8 @@ __all__ = ["HixlEngine"]
 
 _TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
 _CANN_HIXL_PARAM_INVALID = 103900
+_CANN_HIXL_INIT_PORT_CONFLICT = 503900
+_HIXL_AUTO_PORT_MAX_RETRIES = 5
 _DEFAULT_HOST_ROCE_NET_INSTANCE_ID = "cluster_0"
 
 
@@ -126,6 +129,18 @@ def _is_param_invalid(ret: Any) -> bool:
     if param_invalid is not None and ret == param_invalid:
         return True
     return ret == _CANN_HIXL_PARAM_INVALID
+
+
+def _is_auto_lcr_fallback_ret(ret: Any) -> bool:
+    """True when auto-injected LocalCommRes failed and Host RoCE fallback should be attempted.
+
+    CANN 9.2.0 returns ``PARAM_INVALID`` (103900) on non-SuperPod Ascend 950 servers without UB
+    topology; CANN 9.2.1 returns ``FAILED`` (503900) from ``ResolveMeshDieIdFromTopo``.
+    """
+    if _is_param_invalid(ret):
+        return True
+    failed = getattr(hixl, "FAILED", _CANN_HIXL_INIT_PORT_CONFLICT)
+    return ret == failed or ret == _CANN_HIXL_INIT_PORT_CONFLICT
 
 
 def _host_roce_local_comm_res(roce_ip: str, net_instance_id: Optional[str] = None) -> str:
@@ -353,40 +368,34 @@ class HixlEngine(P2PEngine):
             torch.zeros(1, device=f"npu:{self._acl_device}")
 
         init_opts, auto_lcr_injected = _prepare_hixl_options(hixl_options, comm_mode=comm_mode)
-        # Pick ephemeral port right before initialize() to minimize TOCTOU races with ACL/option setup.
-        self.port = _pick_free_port(self.host) if auto_port else explicit_port
-        self.endpoint = _format_endpoint(self.host, self.port)
-        self.engine = hixl.Hixl()
-        ret = self.engine.initialize(self.endpoint, init_opts)
+        self.engine, self.port, self.endpoint, ret = self._init_with_auto_port_retry(
+            init_opts, auto_port=auto_port, explicit_port=explicit_port
+        )
         self._host_roce_only = _is_host_roce_only_options(init_opts)
-        if ret != hixl.SUCCESS and auto_lcr_injected and _is_param_invalid(ret):
+        if ret != hixl.SUCCESS and auto_lcr_injected and _is_auto_lcr_fallback_ret(ret):
             lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
             nic_name, roce_ip = _select_npu_roce_nic_and_ip()
             chosen_ip = roce_ip or self.host
             fallback_opts = dict(init_opts)
             fallback_opts[lcr_key] = _host_roce_local_comm_res(chosen_ip)
             failed_endpoint = self.endpoint
-            if auto_port:
-                # Re-pick a fresh free port after NIC discovery (npu-smi) to avoid EADDRINUSE races.
-                self.port = _pick_free_port(self.host)
-                self.endpoint = _format_endpoint(self.host, self.port)
             logger.warning(
-                "HIXL initialize(%s) with auto LocalCommRes failed (code=%s); retrying as %s with Host RoCE "
+                "HIXL initialize(%s) with auto LocalCommRes failed (code=%s); retrying with Host RoCE "
                 "(nic=%s, comm_id=%s)",
                 failed_endpoint,
                 ret,
-                self.endpoint,
                 nic_name or "fallback-host",
                 chosen_ip,
             )
-            fallback_engine = hixl.Hixl()
-            retry_ret = fallback_engine.initialize(self.endpoint, fallback_opts)
+            fallback_engine, fb_port, fb_endpoint, retry_ret = self._init_with_auto_port_retry(
+                fallback_opts, auto_port=auto_port, explicit_port=explicit_port
+            )
             if retry_ret != hixl.SUCCESS:
                 raise RuntimeError(
                     f"HIXL initialize({failed_endpoint}, {init_opts}) failed: code={ret}; "
-                    f"Host RoCE fallback ({self.endpoint}, {fallback_opts}) also failed: code={retry_ret}"
+                    f"Host RoCE fallback ({fb_endpoint}, {fallback_opts}) also failed: code={retry_ret}"
                 )
-            self.engine = fallback_engine
+            self.engine, self.port, self.endpoint = fallback_engine, fb_port, fb_endpoint
             self._host_roce_only = True
         elif ret != hixl.SUCCESS:
             raise RuntimeError(f"HIXL initialize({self.endpoint}, {init_opts}) failed: code={ret}")
@@ -402,6 +411,39 @@ class HixlEngine(P2PEngine):
         self._reaped_results: dict[int, tuple[str, Any]] = {}
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._closed = False
+
+    def _init_with_auto_port_retry(
+        self,
+        init_opts: dict[str, str],
+        *,
+        auto_port: bool,
+        explicit_port: int,
+    ) -> tuple[Any, int, str, int]:
+        """Initialize ``hixl.Hixl``, retrying with a fresh ephemeral port on 503900 under auto_port."""
+        max_attempts = _HIXL_AUTO_PORT_MAX_RETRIES if auto_port else 1
+        engine = None
+        port = explicit_port
+        endpoint = ""
+        ret = -1
+        for attempt in range(max_attempts):
+            port = _pick_free_port(self.host) if auto_port else explicit_port
+            endpoint = _format_endpoint(self.host, port)
+            engine = hixl.Hixl()
+            ret = engine.initialize(endpoint, init_opts)
+            if ret == hixl.SUCCESS or not (auto_port and ret == _CANN_HIXL_INIT_PORT_CONFLICT):
+                break
+            if attempt + 1 < max_attempts:
+                delay = random.uniform(0.02, 0.05)
+                logger.warning(
+                    "HIXL initialize(%s) failed with code=%s (attempt %d/%d); retrying with a new port in %.0fms",
+                    endpoint,
+                    ret,
+                    attempt + 1,
+                    max_attempts,
+                    delay * 1000,
+                )
+                time.sleep(delay)
+        return engine, port, endpoint, ret
 
     # -- memory ------------------------------------------------------------------------------
 

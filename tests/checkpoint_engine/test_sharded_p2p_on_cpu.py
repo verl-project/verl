@@ -630,3 +630,85 @@ def test_sharded_p2p_auto_device_switches_to_host_for_host_roce_only(monkeypatch
         assert host_alloc_calls == []
     finally:
         eng_explicit.close()
+
+
+def test_resolve_zmq_bind_ip_falls_back_to_p2p_host(monkeypatch):
+    from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import _resolve_zmq_bind_ip
+
+    monkeypatch.delenv("VERL_ZMQ_IP", raising=False)
+    monkeypatch.setenv("VERL_P2P_HOST", "[10.20.30.40]")
+    assert _resolve_zmq_bind_ip() == "10.20.30.40"
+
+    monkeypatch.setenv("VERL_ZMQ_IP", "10.99.0.1")
+    assert _resolve_zmq_bind_ip() == "10.99.0.1"
+
+
+def test_wait_xfers_done_cancels_sibling_tasks_on_error():
+    ce = ShardedP2PCheckpointEngine(bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback")
+
+    async def _run():
+        sibling_cancelled = False
+
+        async def _slow_sibling():
+            nonlocal sibling_cancelled
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+
+        async def _failing_peer():
+            await asyncio.sleep(0.01)
+            raise RuntimeError("peer write failed")
+
+        ce._inflight[0] = [asyncio.create_task(_slow_sibling()), asyncio.create_task(_failing_peer())]
+        with pytest.raises(RuntimeError, match="peer write failed"):
+            await ce._wait_xfers_done(0, timeout=5.0)
+        assert sibling_cancelled is True
+        assert 0 not in ce._inflight
+
+    asyncio.run(_run())
+
+
+def test_ephemeral_buffers_release_and_reallocate_across_steps():
+    torch.manual_seed(99)
+    full = {"model.w": torch.randn(16, 16, dtype=torch.bfloat16)}
+    trainers = [
+        ShardedP2PCheckpointEngine(
+            bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+        )
+    ]
+    gens = [
+        ShardedP2PCheckpointEngine(
+            bucket_size=1024, is_master=False, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+        )
+    ]
+    try:
+        for step in (1, 2):
+            _t_res, g_res = asyncio.run(_run_sync_round(trainers, [_FakeFSDPTrainer(full, 0, 1)], gens, step=step))
+            assert torch.equal(g_res[0]["model.w"], full["model.w"])
+            for e in (*trainers, *gens):
+                e.finalize()
+                assert e.bufs == [] and e.reg_mems == [] and e.regions == []
+    finally:
+        for e in (*trainers, *gens):
+            e.close()
+
+
+def test_init_process_group_reregisters_peer_after_transport_invalidation():
+    """Calling init_process_group again re-adds a peer dropped internally by transport failure."""
+    torch.manual_seed(101)
+    full = {"model.w": torch.randn(8, 8, dtype=torch.bfloat16)}
+    t = ShardedP2PCheckpointEngine(bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback")
+    g = ShardedP2PCheckpointEngine(bucket_size=1024, is_master=False, device="cpu", p2p_backend="loopback")
+    try:
+        _t_res, g_res = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=1))
+        assert torch.equal(g_res[0]["model.w"], full["model.w"])
+        # Simulate transport-level peer invalidation while ShardedP2PCheckpointEngine keeps peer metadata.
+        g_name = g.p2p.name
+        t.p2p.invalidate_peer(g_name)
+        _t_res2, g_res2 = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=2))
+        assert torch.equal(g_res2[0]["model.w"], full["model.w"])
+    finally:
+        t.close()
+        g.close()

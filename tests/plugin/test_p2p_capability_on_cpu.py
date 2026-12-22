@@ -1549,3 +1549,81 @@ def test_hixl_isolated_visible_devices_keeps_acl_logical_and_selects_physical_ni
         ]
     finally:
         eng.close()
+
+
+def test_hixl_auto_port_retries_on_503900_port_conflict(hixl_env, monkeypatch):
+    """Auto-selected HIXL ports retry with a fresh port when initialize() returns 503900."""
+    fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    ports = iter([41001, 41002, 41003])
+    monkeypatch.setattr(hixl_mod, "_pick_free_port", lambda host: next(ports))
+    monkeypatch.setattr(hixl_mod.time, "sleep", lambda _s: None)
+
+    seen_endpoints: list[str] = []
+    orig_init = fake.Hixl.initialize
+
+    def _flaky_init(self, eid, opts):
+        seen_endpoints.append(eid)
+        if len(seen_endpoints) < 3:
+            return 503900
+        return orig_init(self, eid, opts)
+
+    monkeypatch.setattr(fake.Hixl, "initialize", _flaky_init)
+
+    eng = HixlEngine(role="target", device="cpu", host="127.0.0.1", port=0)
+    try:
+        assert seen_endpoints == ["127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003"]
+        assert eng.port == 41003
+    finally:
+        eng.close()
+
+    # Explicit port must NOT retry on 503900 (use comm_mode="comm" to isolate port-retry without Host-RoCE fallback).
+    seen_endpoints.clear()
+    monkeypatch.setattr(fake.Hixl, "initialize", lambda self, eid, opts: (seen_endpoints.append(eid), 503900)[1])
+    with pytest.raises(RuntimeError, match="code=503900"):
+        HixlEngine(role="target", device="cpu", host="127.0.0.1", port=42000, comm_mode="comm")
+    assert seen_endpoints == ["127.0.0.1:42000"]
+
+    # Host-RoCE fallback (103900 -> 503900 -> SUCCESS) must also retry auto_port on 503900.
+    seen_endpoints.clear()
+    ports2 = iter([43001, 43002, 43003])
+    monkeypatch.setattr(hixl_mod, "_pick_free_port", lambda host: next(ports2))
+    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda: ("xscale_0", "28.42.1.5"))
+
+    def _fallback_flaky_init(self, eid, opts):
+        seen_endpoints.append(eid)
+        if "endpoint_list" not in opts.get("LocalCommRes", ""):
+            return fake.PARAM_INVALID
+        if len(seen_endpoints) == 2:
+            return 503900
+        return orig_init(self, eid, opts)
+
+    monkeypatch.setattr(fake.Hixl, "initialize", _fallback_flaky_init)
+    eng2 = HixlEngine(role="target", device="cpu", host="127.0.0.1", port=0)
+    try:
+        assert seen_endpoints == ["127.0.0.1:43001", "127.0.0.1:43002", "127.0.0.1:43003"]
+        assert eng2._host_roce_only is True
+        assert eng2.port == 43003
+    finally:
+        eng2.close()
+
+    # CANN 9.2.1 Ascend 950DT returns 503900 (FAILED) on auto LocalCommRes when no UB fullmesh topo exists;
+    # after auto_port retries exhaust, HixlEngine must fall back to Host RoCE.
+    seen_endpoints.clear()
+    ports3 = iter([44001, 44002, 44003, 44004, 44005, 44006])
+    monkeypatch.setattr(hixl_mod, "_pick_free_port", lambda host: next(ports3))
+
+    def _a5_503900_fallback(self, eid, opts):
+        seen_endpoints.append(eid)
+        if "endpoint_list" not in opts.get("LocalCommRes", ""):
+            return 503900
+        return orig_init(self, eid, opts)
+
+    monkeypatch.setattr(fake.Hixl, "initialize", _a5_503900_fallback)
+    eng3 = HixlEngine(role="target", device="cpu", host="127.0.0.1", port=0)
+    try:
+        assert seen_endpoints == [f"127.0.0.1:{p}" for p in range(44001, 44007)]
+        assert eng3._host_roce_only is True
+        assert eng3.port == 44006
+    finally:
+        eng3.close()
