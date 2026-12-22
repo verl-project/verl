@@ -19,7 +19,7 @@ import torch.nn.functional as F
 
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.torch_dtypes import PrecisionType
-from verl.workers.config.model import get_head_dtype_override
+from verl.workers.config.model import get_hf_head_dtype
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
@@ -157,7 +157,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
-        self._fp32_head = PrecisionType.is_fp32(get_head_dtype_override(self.model_config.override_config))
+        self._fp32_head = PrecisionType.is_fp32(get_hf_head_dtype(self.model_config.hf_config))
         if self._fp32_head:
             if self.model_config.use_fused_kernels:
                 raise ValueError("FP32 projection requires model.use_fused_kernels=False")

@@ -148,7 +148,8 @@ def test_backward_compat_without_callable_export_hf_weights(monkeypatch, turbo):
     assert [name for name, _ in weights] == ["w"]
 
 
-def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
+@pytest.mark.parametrize(("head_dtype", "expected"), [(None, torch.bfloat16), ("float32", torch.float32)])
+def test_build_fsdp_module_retains_turbo_instance_and_head_dtype(monkeypatch, head_dtype, expected):
     created = []
 
     class _FakeFSDPTurbo:
@@ -167,15 +168,21 @@ def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
     monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", lambda *a, **kw: None)
 
     engine = object.__new__(FSDPTurboEngineWithLMHead)
-    engine.fsdp_turbo_config = object()
-    engine.model_config = SimpleNamespace(override_config={})
+    plan = SimpleNamespace(output_dtype="bf16")
+    engine.fsdp_turbo_config = SimpleNamespace(distributed=SimpleNamespace(fsdp_plan=plan))
+    engine.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(head_dtype=head_dtype), override_config={}, use_fused_kernels=False
+    )
     engine.engine_config = SimpleNamespace(offload_policy=False, forward_only=False)
-    module = torch.nn.Linear(2, 2)
+    module = torch.nn.Module()
+    module.lm_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
 
     out = engine._build_fsdp_module(module)
     assert out is module
     assert len(created) == 1
     assert engine._turbo is created[0]
+    assert out.lm_head(torch.ones(1, 2, dtype=torch.bfloat16)).dtype == expected
+    assert plan.output_dtype == (None if expected == torch.float32 else "bf16")
 
 
 def test_fp32_projection_preserves_custom_head_and_weight():

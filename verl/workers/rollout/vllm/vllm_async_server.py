@@ -601,7 +601,7 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
-        validate_vllm_head_dtype(self.model_config.override_config, vllm_config.model_config)
+        validate_vllm_head_dtype(self.model_config.hf_config, vllm_config.model_config)
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group

@@ -25,7 +25,7 @@ from verl.base_config import BaseConfig
 from verl.utils.profiler import ProfilerConfig
 from verl.utils.tensor.torch_dtypes import PrecisionType
 from verl.workers.config.disaggregation import DisaggregationConfig
-from verl.workers.config.model import MtpConfig, get_head_dtype_override
+from verl.workers.config.model import MtpConfig, get_hf_head_dtype
 
 __all__ = [
     "SamplingConfig",
@@ -187,9 +187,9 @@ class RolloutQuantizationConfig(BaseConfig):
         )
 
 
-def validate_vllm_head_dtype(override_config: Mapping[str, Any], vllm_model_config: Any) -> None:
-    """Check an explicit actor head dtype against vLLM's resolved projection dtype."""
-    requested = get_head_dtype_override(override_config)
+def validate_vllm_head_dtype(hf_config: Any, vllm_model_config: Any) -> None:
+    """Check the actor's configured LM head precision against vLLM's resolved projection dtype."""
+    requested = get_hf_head_dtype(hf_config)
     if requested is None:
         return
 

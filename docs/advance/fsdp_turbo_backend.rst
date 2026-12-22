@@ -278,6 +278,12 @@ It requires FSDP-Turbo replay support in verl, a Qwen4 MoE router that calls
 ``resolve_router_replay`` in FSDP-Turbo, and a vLLM build that returns routed
 expert IDs. The reference model retains its native routing.
 
+FSDP-Turbo reads ``head_dtype`` from the checkpoint unless
+``actor_rollout_ref.model.override_config.head_dtype`` overrides it.
+The example sets this and ``actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.head_dtype``
+to ``float32`` for matching LM head projections. If the checkpoint already sets
+``head_dtype`` to ``float32``, both overrides can be omitted.
+
 Frozen Host VP requires a registered Turbo model whose VP plan matches the
 frozen embeddings exactly. All workers must see the same immutable, indexed
 safetensors checkpoint under ``HF_MODEL_PATH``. Each BF16 table can be stored

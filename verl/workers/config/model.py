@@ -14,7 +14,6 @@
 import importlib.machinery
 import importlib.util
 import sys
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -28,15 +27,15 @@ from verl.utils.misc.fs import copy_to_local
 from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.tensor.model import get_generation_config, update_model_config
 
-__all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "get_head_dtype_override", "resolve_fused_kernel_backend"]
+__all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "get_hf_head_dtype", "resolve_fused_kernel_backend"]
 
 _AUTO_FUSED_KERNEL_BACKEND = "auto"
 _ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
 
 
-def get_head_dtype_override(override_config: Mapping[str, Any]) -> Any:
-    """Read the explicit LM head precision shared by training and rollout."""
-    requested = override_config.get("model_config", override_config).get("head_dtype")
+def get_hf_head_dtype(hf_config: Any) -> Any:
+    """Read LM head precision after HFModelConfig has applied overrides to the checkpoint config."""
+    requested = getattr(hf_config, "head_dtype", None)
     if isinstance(requested, str):
         requested = requested.lower()
         return {"half": "fp16", "float": "fp32"}.get(requested, requested)
