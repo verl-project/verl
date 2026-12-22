@@ -89,9 +89,12 @@ def init_host_vp_model(model_cls, config, model_dir, dtype, vp_plan):
 
 
 def iter_frozen_weights(model_dir):
-    """Stream immutable HF rows from the original checkpoint, leaving hash buffers to FSDP."""
-    for batch in iter_indexed_safetensors_batches(model_dir, include=is_engram_table_param):
-        yield from batch
+    """Stream the frozen tables on the HF writer after all ranks drain the collective weights."""
+    # All ranks must learn about a failed read before the checkpoint completion barrier.
+    with _check_ranks("HF export"):
+        if dist.get_rank() == 0:
+            for batch in iter_indexed_safetensors_batches(model_dir, include=is_engram_table_param):
+                yield from batch
 
 
 def prepare_host_vp_tables(model, full_state):

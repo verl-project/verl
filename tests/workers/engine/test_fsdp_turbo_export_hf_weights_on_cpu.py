@@ -278,6 +278,13 @@ def test_frozen_host_vp_shard_is_excluded_from_sync_and_restored_for_hf(tmp_path
         lambda *args, **kwargs: (iter([(buffer, torch.tensor([0, 6]))]), None),
     )
     assert [key for key, _ in engine.get_per_tensor_param()[0]] == [buffer]
+
+    # Non-writers still drain collective weights, even without access to the source checkpoint.
+    engine.model_config.local_path = tmp_path / "unavailable"
+    assert [key for key, _ in engine._get_hf_export_per_tensor_param()[0]] == [buffer]
+
+    monkeypatch.setattr(host_vp.dist, "get_rank", lambda: 0)
+    engine.model_config.local_path = tmp_path
     exported = list(engine._get_hf_export_per_tensor_param()[0])
     assert len(exported) == len(files)
     weights = dict(exported)
