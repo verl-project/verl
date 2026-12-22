@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib
 import importlib.machinery
 import importlib.util
 import sys
@@ -31,6 +32,20 @@ __all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "resolve_fused_kerne
 
 _AUTO_FUSED_KERNEL_BACKEND = "auto"
 _ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
+
+
+def _load_model_external_lib(spec):
+    """Import model libraries or invoke a registration function before each HF load."""
+    if not isinstance(spec, str) or ":" not in spec:
+        return import_external_libs(spec)
+
+    module, name = spec.split(":", 1)
+    if not module or not name.isidentifier():
+        raise ValueError(f"Invalid model registration entry point {spec!r}")
+    register = getattr(importlib.import_module(module), name)
+    if not callable(register):
+        raise TypeError(f"Model registration entry point {spec!r} is not callable")
+    register()
 
 
 def _is_tilelang_available(vendor_name: str) -> bool:
@@ -234,7 +249,7 @@ class HFModelConfig(BaseConfig):
     mtp: MtpConfig = field(default_factory=MtpConfig)
 
     def __post_init__(self):
-        import_external_libs(self.external_lib)
+        _load_model_external_lib(self.external_lib)
 
         if self.fused_kernel_options is not None:
             impl_backend = self.fused_kernel_options.get("impl_backend", _AUTO_FUSED_KERNEL_BACKEND)
