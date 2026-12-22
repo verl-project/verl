@@ -76,6 +76,8 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
     pip install -e Megatron-Bridge --no-build-isolation --no-deps && \
     # Restore the vLLM 0.34.0 runtime versions after installing training dependencies
     pip install torch_npu==2.13.0.post1 transformers==5.19.0 "xgrammar==0.2.8" && \
+    # TorchAudio 2.11 supports torch >= 2.11. Keep the NPU torch installation intact.
+    pip install --no-deps torchaudio==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge
