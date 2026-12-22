@@ -343,7 +343,8 @@ class TestIsIPCSupported(unittest.TestCase):
 
     @patch("verl.utils.distributed.device.check_ipc_version_support", return_value=True)
     @patch("verl.utils.distributed.device.get_npu_versions")
-    def test_non_a5_delegates_to_version_check_true(self, mock_get_versions, mock_check):
+    @patch("verl.utils.distributed.device.get_npu_hardware_version", return_value=AscendHardwareVersion.A3)
+    def test_non_a5_delegates_to_version_check_true(self, mock_hardware, mock_get_versions, mock_check):
         mock_get_versions.return_value = (AscendHardwareVersion.A3, "25.5.0", "8.3.0")
         from verl.plugin.platform.platform_npu import PlatformNPU
 
@@ -353,7 +354,8 @@ class TestIsIPCSupported(unittest.TestCase):
 
     @patch("verl.utils.distributed.device.check_ipc_version_support", return_value=False)
     @patch("verl.utils.distributed.device.get_npu_versions")
-    def test_non_a5_delegates_to_version_check_false(self, mock_get_versions, mock_check):
+    @patch("verl.utils.distributed.device.get_npu_hardware_version", return_value=AscendHardwareVersion.A3)
+    def test_non_a5_delegates_to_version_check_false(self, mock_hardware, mock_get_versions, mock_check):
         mock_get_versions.return_value = (AscendHardwareVersion.A3, "24.0.0", "7.0.0")
         from verl.plugin.platform.platform_npu import PlatformNPU
 
