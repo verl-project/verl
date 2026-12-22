@@ -162,8 +162,11 @@ If a restored queue still exceeds the limit, check the scorer and raise the limi
 more replacements; restarting with the same limit does not grant a fresh budget.
 
 This policy requires the registered ``rate_limited`` manager and scoring during rollout,
-with ``reward.reward_model.enable=False``. Disable ``skip.rollout_tq`` when using this policy:
-cached samples bypass live filtering and may lack failure markers.
+with ``reward.reward_model.enable=False``. Use the built-in ``AgentLoopManagerTQ``:
+custom managers (including subclasses) can replace the worker that writes the
+``reward_failed`` marker and are rejected when filtering is enabled.
+Disable ``skip.rollout_tq`` when using this policy: cached samples bypass live filtering
+and may lack failure markers.
 Validation and successful scores of zero are unchanged. Let the scorer raise on service
 failure: if it catches the exception and returns zero itself, the score is considered valid.
 

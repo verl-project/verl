@@ -137,14 +137,6 @@ class StreamingDataloader:
 
         self._build_train_dataloader(tokenizer, processor)
 
-        self.agent_loop_manager = None
-        if llm_client is not None:
-            self.init_agent_loop_manager(
-                llm_client=llm_client,
-                teacher_client=teacher_client,
-                reward_loop_worker_handles=reward_loop_worker_handles,
-            )
-
         sampler_cfg = config.trainer.v1.sampler
         self._init_replay_state(
             max_off_policy_threshold=sampler_cfg.max_off_policy_threshold,
@@ -155,6 +147,14 @@ class StreamingDataloader:
             max_reward_failure_groups=sampler_cfg.get("max_reward_failure_groups", 0),
         )
         self._init_refill_policy()
+
+        self.agent_loop_manager = None
+        if llm_client is not None:
+            self.init_agent_loop_manager(
+                llm_client=llm_client,
+                teacher_client=teacher_client,
+                reward_loop_worker_handles=reward_loop_worker_handles,
+            )
 
     def _build_train_dataloader(self, tokenizer, processor) -> None:
         config = self.config
@@ -287,6 +287,12 @@ class StreamingDataloader:
         """Attach rollout, teacher, and reward clients after trainer/engine initialization."""
         manager_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
         manager_cls = load_class_from_fqn(manager_fqn, "AgentLoopManager") if manager_fqn else AgentLoopManagerTQ
+        # Even a subclass can replace the worker that publishes reward_failed to TransferQueue.
+        if self.max_reward_failure_groups and manager_cls is not AgentLoopManagerTQ:
+            raise ValueError(
+                "max_reward_failure_groups requires the built-in AgentLoopManagerTQ; "
+                "unset actor_rollout_ref.rollout.agent.agent_loop_manager_class or disable filtering"
+            )
         self.agent_loop_manager = manager_cls.create(
             config=self.config,
             llm_client=llm_client,
