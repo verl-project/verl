@@ -226,6 +226,13 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             self.actor_rollout_wg.clear_cpu_model(0)
             self._has_pi_old_snapshot = False
 
+    def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
+        """Run one parameter_sync_step cycle and guarantee slot 0 is released on exit."""
+        try:
+            return super().step(metrics, timing_raw)
+        finally:
+            self._release_pi_old_snapshot()
+
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Version-aware old_log_probs computation for Decoupled PPO.
 
