@@ -29,7 +29,7 @@ extra_parallel_stream_load: true
 
 enable_async_activation_offload: false
 activation_offload_modules: []
-activation_offload_host_cache_limit_gb: 32.0
+activation_offload_host_cache_limit_gb: 4.0
 
 pad_to_length: false
 pad_to_length_bucket: 1024

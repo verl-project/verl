@@ -58,7 +58,7 @@ from verl.workers.engine.fused_lm_head import (
 )
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import postprocess_batch_func, prepare_micro_batches
+from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 from .utils.router_replay import RouterReplayAction, VeOmniRouterReplay
 from .utils.veomni_utils import (
     load_veomni_model_to_gpu,
@@ -133,6 +133,10 @@ class VeOmniOmniEngine(BaseEngine):
         self._for_inference = bool(engine_config.forward_only)
         role_tag = "ref" if self._for_inference else "actor"
         self._parallel_state_prefix = f"verl_omni_{role_tag}_{id(self)}"
+        self.args = self._build_omni_arguments()
+        self._base_parallel_state = init_parallel_state_from_config(
+            self.args.model.accelerator, name=f"{self._parallel_state_prefix}:base"
+        )
 
     # ------------------------------------------------------------------
     # BaseEngine lifecycle
@@ -241,9 +245,7 @@ class VeOmniOmniEngine(BaseEngine):
         )
 
     def initialize(self) -> None:
-        self.args = self._build_omni_arguments()
         self.device = torch.device(f"{get_device_name()}:{get_device_id()}")
-        init_parallel_state_from_config(self.args.model.accelerator, name=f"{self._parallel_state_prefix}:base")
 
         self.model = build_omni_model_runtime(
             build_omni_model_runtime_args(self.args),
@@ -283,7 +285,9 @@ class VeOmniOmniEngine(BaseEngine):
 
     @property
     def primary_parallel_state(self):
-        return self.model.module_runtimes[self._primary_backbone_name].parallel_state
+        if self.model is not None:
+            return self.model.module_runtimes[self._primary_backbone_name].parallel_state
+        return self._base_parallel_state
 
     @property
     def is_param_offload_enabled(self) -> bool:
@@ -745,6 +749,7 @@ class VeOmniOmniEngineWithLMHead(VeOmniOmniEngine):
 
         try:
             for micro_step, micro_batch in enumerate(micro_batches):
+                micro_batch = micro_batch.to(self.device)
                 if not forward_only:
                     self._cascade_module_reshard(micro_step, num_micro_steps)
 
@@ -792,8 +797,10 @@ class VeOmniOmniEngineWithLMHead(VeOmniOmniEngine):
                     loss.backward()
 
                 meta_info: dict[str, Any] = {"metrics": metrics}
+                if loss is not None:
+                    meta_info["loss"] = loss.detach().item()
                 if forward_only or return_model_output:
-                    meta_info["model_output"] = model_output
+                    meta_info["model_output"] = detach_tree(model_output)
                 output_lst.append(meta_info)
 
             return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)

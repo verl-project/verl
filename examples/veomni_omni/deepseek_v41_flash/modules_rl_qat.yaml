@@ -60,7 +60,9 @@ deepseek_v41_llm:
       name: qat
       kwargs: {block_size: 32, dtype: fp8}
     kv_round_implementation: triton
-    mhc_implementation: tilelang
+    # Use eager mHC by default so the recipe runs without the optional `tile_kernels` package;
+    # override to `tilelang` via `module_overrides` when `tile_kernels` is installed.
+    mhc_implementation: eager
     dsa_attention_implementation: tilelang
     dsa_indexer_implementation: tilelang
     rotary_pos_emb_implementation: triton
@@ -76,6 +78,7 @@ deepseek_v41_llm:
     fsdp_config:
       fsdp_mode: fsdp2
       offload: true
+      offload_pin_memory: false
       mixed_precision:
         enable: true
         param_dtype: bfloat16

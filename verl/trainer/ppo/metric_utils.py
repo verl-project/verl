@@ -23,7 +23,6 @@ from typing import Any, Callable
 import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
-from transformers import AutoConfig
 
 import verl.utils.tensor.torch_functional as verl_F
 from verl import DataProto
@@ -162,8 +161,10 @@ def infer_rollout_moe_num_experts(model_config: Any) -> int | None:
     if hf_config_path is None:
         return None
 
+    from verl.utils.tensor.model import load_hf_config
+
     local_hf_config_path = copy_to_local(hf_config_path, use_shm=_get_config_value(model_config, "use_shm", False))
-    hf_config = AutoConfig.from_pretrained(
+    hf_config = load_hf_config(
         local_hf_config_path,
         trust_remote_code=_get_config_value(model_config, "trust_remote_code", False),
     )
