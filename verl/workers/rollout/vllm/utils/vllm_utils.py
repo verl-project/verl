@@ -77,8 +77,27 @@ ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {
         "DeepseekV41ForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
     }
 )
+
+
+def _zero_qwen4_hc_padding_shards(model: torch.nn.Module) -> None:
+    """Zero the unstored 3rd alignment-padding shard on Qwen4 hyper-connection projections."""
+    for name, module in model.named_modules():
+        output_sizes = getattr(module, "output_sizes", None)
+        weight = getattr(module, "weight", None)
+        if (
+            name.endswith("input_mix_weight_down_block_inject")
+            and weight is not None
+            and output_sizes is not None
+            and len(output_sizes) == 3
+            and output_sizes[2] > 0
+            and not weight.is_meta
+        ):
+            with torch.no_grad():
+                weight.data[-output_sizes[2] :].zero_()
 
 
 def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config: Any) -> int:
@@ -371,7 +390,23 @@ class vLLMColocateWorkerExtension:
             return
 
         self._restore_rocm_moe_expert_maps()
-        from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+        use_direct_vllm_reload = getattr(self, "_is_engram_model", False) and not is_quantized_model(
+            self.model_runner.vllm_config
+        )
+        if not use_direct_vllm_reload:
+            try:
+                from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+            except ImportError:
+                use_direct_vllm_reload = True
+
+        if use_direct_vllm_reload:
+            yield
+            from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+            for model, model_config in self._iter_all_models_with_config():
+                _zero_qwen4_hc_padding_shards(model)
+                process_weights_after_loading(model, model_config, device)
+            return
 
         for model in self._iter_all_models():
             start_reload(model)
