@@ -2077,7 +2077,8 @@ def efficient_entropy_backward(
         if accumulate_chunks_fp32:
             # Release the last workspace view before allocating the low-precision output.
             del _d_logits, workspace
-            d_hidden = d_hidden.to(hidden.dtype)
+            if not should_return_fp32_grad:
+                d_hidden = d_hidden.to(hidden.dtype)
 
     elif _config._backward == BackwardEnum._Split_Dlogits_M:
         raise NotImplementedError("BackwardEnum._Split_Dlogits_M is not implemented yet")

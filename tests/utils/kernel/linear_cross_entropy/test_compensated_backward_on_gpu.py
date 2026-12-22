@@ -104,6 +104,42 @@ def test_fused_gradients_preserve_bf16_rounding(vocab):
     assert all(fraction >= 0.99 for fraction in agreement.values()), agreement
 
 
+@pytest.mark.parametrize("vocab", [512, 9777])
+@pytest.mark.parametrize("return_fp32", [False, True])
+def test_split_backward_honors_requested_gradient_dtype(vocab, return_fp32, monkeypatch):
+    from verl.workers.kernel.linear_cross_entropy.triton import lce_cuda
+
+    monkeypatch.setattr(lce_cuda._config, "_backward", lce_cuda.BackwardEnum._Split_Dlogits_N)
+    generator = torch.Generator().manual_seed(1)
+    hidden = torch.randn(67, 128, generator=generator).bfloat16().cuda()
+    weight = (torch.randn(vocab, 128, generator=generator) * 0.02).bfloat16().cuda()
+    labels = torch.randint(vocab, (67, 1), generator=generator).cuda()
+    reduction = lce_cuda.get_entropy_reduction_enum_number("none")
+    _, _, maximum, accumulate, entropy_b = lce_cuda.efficient_entropy_forward(hidden, weight, labels, reduction)
+    upstream = -torch.linspace(0.5, 1.5, 67, device="cuda")[:, None] / 67
+    d_hidden, d_weight, d_bias = lce_cuda.efficient_entropy_backward(
+        upstream,
+        torch.zeros(67, device="cuda"),
+        hidden,
+        weight,
+        labels,
+        maximum,
+        accumulate,
+        entropy_b,
+        reduction,
+        should_return_fp32_grad=return_fp32,
+    )
+
+    expected_dtype = torch.float32 if return_fp32 else torch.bfloat16
+    assert d_hidden.dtype == d_weight.dtype == expected_dtype
+    assert d_bias is None
+    h, w = hidden.double(), weight.double()
+    derivative = -(h @ w.T).softmax(-1) * upstream.double()
+    derivative.scatter_add_(1, labels, upstream.double())
+    _assert_gradient(d_hidden, (derivative @ w).to(expected_dtype))
+    _assert_gradient(d_weight, (derivative.T @ h).to(expected_dtype))
+
+
 @pytest.mark.parametrize("transpose", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_compensated_matmul_tails_strides_and_accumulation(transpose, dtype):
