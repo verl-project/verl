@@ -102,6 +102,23 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         raise ValueError("score centering cannot be combined with distillation.")
 
 
+def _validate_triage_config(config: DictConfig) -> None:
+    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "triage":
+        return
+    if not config.actor_rollout_ref.rollout.get("calculate_log_probs", False):
+        raise ValueError("policy_loss.loss_mode='triage' requires actor_rollout_ref.rollout.calculate_log_probs=True.")
+    rc = config.algorithm.get("rollout_correction") or {}
+    if not rc.get("bypass_mode", False):
+        return
+    # In bypass mode the trainer supplies rollout log-probs as old_log_probs and skips rejection sampling.
+    actor_rc = config.actor_rollout_ref.actor.policy_loss.get("rollout_correction") or {}
+    for correction in (rc, actor_rc):
+        if correction.get("loss_type", "ppo_clip") != "ppo_clip":
+            raise ValueError("TRIAGE in bypass mode requires loss_type=ppo_clip.")
+        if correction.get("rollout_rs") is not None:
+            raise ValueError("TRIAGE in bypass mode requires rollout_rs=null.")
+
+
 def validate_config(
     config: DictConfig,
     use_reference_policy: bool,
@@ -169,6 +186,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
+    _validate_triage_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:
@@ -212,9 +230,10 @@ def validate_config(
     lora_rank = lora_config.get("rank", 0)
     if lora_rank <= 0:
         lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
-    if lora_rank > 0 and config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend") == "sharded_nixl":
+    ce_backend = config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend")
+    if lora_rank > 0 and ce_backend == "sharded_p2p":
         raise NotImplementedError(
-            "checkpoint_engine.backend='sharded_nixl' does not support LoRA: its shard export bypasses the "
+            f"checkpoint_engine.backend={ce_backend!r} does not support LoRA: its shard export bypasses the "
             "trainer-side LoRA merge and adapter export"
         )
     if lora_config.get("merge", False):

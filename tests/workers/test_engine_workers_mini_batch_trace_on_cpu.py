@@ -96,6 +96,27 @@ def test_update_loop_names_each_mini_batch(monkeypatch):
     assert worker.profiler.step.call_count == len(mini_batches)
 
 
+def test_train_batch_prepares_loss_arguments_before_engine_split():
+    def train_batch(batch, loss_function):
+        assert loss_function is worker.loss_fn
+        assert tu.get_non_tensor_data(batch, "loss_batch_info", None) == {"count": 3}
+        return {}
+
+    group = object()
+    engine = _engine(train_batch=MagicMock(side_effect=train_batch), get_data_parallel_group=lambda: group)
+    worker = _worker(engine)
+    worker.profiler.check_enable.return_value = False
+    prepare = MagicMock(return_value={"count": 3})
+    data = TensorDict({}, batch_size=[2])
+    tu.assign_non_tensor_data(data, "global_token_num", [4, 5])
+    TrainingWorker.set_loss_fn(worker, worker.loss_fn, prepare_batch_fn=prepare)
+    TrainingWorker.train_batch(worker, data)
+    prepare.assert_called_once_with(data, dp_group=group, dp_size=1)
+    engine.train_batch.assert_called_once()
+    TrainingWorker.set_loss_fn(worker, worker.loss_fn)
+    assert worker.prepare_batch_fn is None
+
+
 def test_forward_only_stage_is_not_a_profiler_step():
     data = TensorDict({}, batch_size=[])
     tu.assign_non_tensor(data, global_token_num=[4])

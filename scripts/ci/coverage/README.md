@@ -6,7 +6,7 @@
 flowchart TD
   subgraph daily["Daily collection · learn what each workflow exercises"]
     trigger["Daily at 15:00 UTC or manual run"]
-    trigger --> workloads["Run workloads with coverage on<br/>3 pilot workflows"]
+    trigger --> workloads["Run workloads with coverage on<br/>14 workflows"]
     workloads --> plan["Each job reads its YAML to find marked test steps"]
     plan --> trace["Run each marked step and record the verl code<br/>executed by instrumented Python processes"]
     trace --> pack["Package per-step coverage and status for each job<br/>Keep available data even after a failure"]
@@ -36,9 +36,20 @@ flowchart TD
 
 | Reusable workflow | Daily collection call | PR path rules | PR workflow call |
 | --- | --- | --- | --- |
+| [e2e_ascend.yml](../../../.github/workflows/e2e_ascend.yml) | Configured | Yes | Yes |
+| [e2e_ppo_trainer_megatron_sglang_2_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_megatron_sglang_2_ascend.yml) | Configured | Yes | Yes |
+| [e2e_ppo_trainer_megatron_sglang_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_megatron_sglang_ascend.yml) | Configured | Yes | Yes |
+| [e2e_ppo_trainer_megatron_vllm_2_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_megatron_vllm_2_ascend.yml) | Configured | Yes | Yes |
 | [e2e_ppo_trainer_megatron_vllm_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_megatron_vllm_ascend.yml) | Configured | Yes | Yes |
+| [e2e_ppo_trainer_veomni_vllm_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_veomni_vllm_ascend.yml) | Configured | Yes | Yes |
 | [e2e_sft_llm_ascend.yml](../../../.github/workflows/e2e_sft_llm_ascend.yml) | Configured | Yes | Yes |
+| [e2e_v1_separate_async_ascend.yml](../../../.github/workflows/e2e_v1_separate_async_ascend.yml) | Configured | Yes | Yes |
+| [model_ascend.yml](../../../.github/workflows/model_ascend.yml) | Configured | Yes | Yes |
+| [npu_unit_tests.yml](../../../.github/workflows/npu_unit_tests.yml) | Configured | Yes | Yes |
+| [reward_model_sglang_ascend.yml](../../../.github/workflows/reward_model_sglang_ascend.yml) | Configured | Yes | Yes |
 | [reward_model_vllm_ascend.yml](../../../.github/workflows/reward_model_vllm_ascend.yml) | Configured | Yes | Yes |
+| [sgl_ascend.yml](../../../.github/workflows/sgl_ascend.yml) | Configured | Yes | Yes |
+| [vllm_ascend.yml](../../../.github/workflows/vllm_ascend.yml) | Configured | Yes | Yes |
 
 </details>
 
@@ -46,7 +57,7 @@ flowchart TD
 
 ## How selection works
 
-The daily run answers “Which parts of verl did each workflow exercise?” The PR run asks “Which workflows exercised code this PR changes, and which workflows do our path rules require?” Only the three workflows listed above participate in this pilot. Other Ascend workflows use their existing triggers. The unit of selection is a whole GitHub Actions workflow. A selected workflow runs its usual jobs and tests.
+The daily run answers “Which parts of verl did each workflow exercise?” The PR run asks “Which workflows exercised code this PR changes, and which workflows do our path rules require?” The unit of selection is a whole GitHub Actions workflow. A selected workflow runs its usual jobs and tests.
 
 The daily collector calls the original Ascend workflows with `coverage_mode: true`. Each reusable workflow owns its jobs, environments, and commands, so editing a workload updates both daily collection and normal PR runs. The collector uses the verl adapter in `lb-actions/precision-test` to build the map once per collection and publishes it as `ascend-precision-map-<run-attempt>`.
 
@@ -68,7 +79,7 @@ Workload steps use a shared shell wrapper
 shell: python scripts/ci/coverage/collect.py run step-06 {0}
 ```
 
-Each reusable workflow sets `VERL_COVERAGE_ENABLED` from `inputs.coverage_mode`. In normal mode the wrapper immediately executes `sh -e` without importing coverage or PyYAML or stopping Ray. Expressions are kept out of the step-level `shell` field.
+Each reusable workflow sets `VERL_COVERAGE_ENABLED` from `inputs.coverage_mode`. In normal mode the wrapper executes `sh -e` without importing coverage or PyYAML or stopping Ray. For steps that originally used `shell: bash`, append `--bash` after `{0}` to preserve Bash and `pipefail` in normal mode. Coverage mode always uses Bash. Keep expressions out of the step-level `shell` field.
 
 When adding a workload step, use this shell with a unique step ID in that job. The command itself stays in the step's single `run` block. Data preparation, setup and cleanup steps must not use the coverage shell. Existing commands, environments and parameters can be edited normally without changing the collector. A new job needs the optional setup/package/upload steps and coverage shells; a completely new workflow also needs one `uses` entry in the caller.
 
