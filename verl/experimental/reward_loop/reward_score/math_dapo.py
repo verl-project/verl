@@ -73,7 +73,6 @@ SUBSTITUTIONS = [
     ("mbox", "text"),
     (",\\text{and}", ","),
     ("\\text{and}", ","),
-    ("\\text{m}", "\\text{}"),
 ]
 
 # Only LaTeX typesetting noise is removed; unit words ("km", "dollars", ...) are kept.
@@ -116,7 +115,7 @@ def _answers_match(prediction: str, ground_truth: str) -> bool:
         return (
             _NUMBER_ONLY_RE.fullmatch(prediction_value) is not None
             and _NUMBER_ONLY_RE.fullmatch(ground_truth_value) is not None
-            and prediction_value == ground_truth_value
+            and prediction_value.replace(",", "") == ground_truth_value.replace(",", "")
         )
     return False
 
@@ -159,6 +158,48 @@ def _unwrap_complete_wrappers(answer: str) -> str:
     return answer
 
 
+_PRESENTATION_NODE_RE = re.compile(r"(?<!\\)\\(?:textbf|overline|text)\{")
+
+
+def _normalize_presentation_nodes(answer: str) -> str:
+    """Remove balanced presentation nodes without concatenating adjacent tokens.
+
+    For example, a text node occupying an argument of frac/sqrt is harmless.
+    Do not rewrite partial braces or splice distinct numeric fragments.
+    """
+    starts = {m.end() - 1: m.start() for m in _PRESENTATION_NODE_RE.finditer(answer)}
+    stack = []
+    pairs = []
+    i = 0
+    while i < len(answer):
+        if answer[i] == "\\" and i + 1 < len(answer) and answer[i + 1] in r"{}\\":
+            i += 2
+            continue
+        if answer[i] == "{":
+            stack.append(i)
+        elif answer[i] == "}":
+            if not stack:
+                return answer
+            opening = stack.pop()
+            if opening in starts:
+                pairs.append((starts[opening], opening, i))
+        i += 1
+    if stack:
+        return answer
+    remove = set()
+    for start, opening, close in pairs:
+        left = answer[start - 1] if start else " "
+        right = answer[close + 1] if close + 1 < len(answer) else " "
+        # Require real token boundaries on both sides. In particular 4\\text{2}
+        # and \\text{4}\\text{2} must not become 42.
+        if (left.isspace() or left in "{(+-*/^_") and (
+            right.isspace() or right in "})+-*/^_,.;:!?"
+        ):
+            remove.update(range(start, opening + 1))
+            remove.add(close)
+    return "".join(ch for pos, ch in enumerate(answer) if pos not in remove)
+
+
 def normalize_final_answer(final_answer: str) -> str:
     """Normalize a final answer to a quantitative reasoning question.
 
@@ -189,10 +230,11 @@ def normalize_final_answer(final_answer: str) -> str:
     # Unwrap complete presentation-only wrappers with bounded linear scans.
     # Malformed or partial delimiters stay in the string so they cannot splice
     # separate numeric fragments (for example, `$4$$2$` or `4$2$`) into 42.
-    while True:
+    for _ in range(256):
         previous = final_answer
         final_answer = _unwrap_complete_math(final_answer)
         final_answer = _unwrap_complete_wrappers(final_answer)
+        final_answer = _normalize_presentation_nodes(final_answer)
         if final_answer == previous:
             break
 
@@ -254,16 +296,23 @@ def _boxed_answer(pred: str) -> Optional[str]:
     A later explanation, confirmation, or correction is not part of a committed
     boxed answer; only whitespace and terminal punctuation may follow it.
     """
-    # Accept a balanced math delimiter around the entire boxed expression.
     pred = pred.strip()
-    if pred.startswith("$") and pred.endswith("$") and pred.count("$") == 2:
-        pred = pred[1:-1].strip()
-    elif pred.startswith(r"\[") and pred.endswith(r"\]"):
-        pred = pred[2:-2].strip()
     boxed = last_boxed_only_string(pred)
     if boxed is None:
         return None
-    trailing = pred[pred.rfind("\\boxed{") + len(boxed) :]
+    index = pred.rfind("\\boxed{")
+    prefix = pred[:index].rstrip()
+    trailing = pred[index + len(boxed) :].lstrip()
+    # Recognize the terminal box's own math delimiters, not delimiters
+    # around the entire tail window (which may also contain reasoning).
+    for opening, closing in ((r"\[", r"\]"), (r"\(", r"\)"), ("$$", "$$"), ("$", "$")):
+        if prefix.endswith(opening):
+            if not trailing.startswith(closing):
+                return None
+            if opening == "$" and trailing.startswith("$$"):
+                return None
+            trailing = trailing[len(closing):]
+            break
     # A boxed answer is committed only when it closes the completion. Permit
     # whitespace and terminal punctuation, but not a later confirmation,
     # correction, or competing numeric statement.
