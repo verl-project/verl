@@ -47,6 +47,17 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
     params["temperature"] = 0
 
 
+def check_validation_agents(config, batch: TensorDict) -> None:
+    """Check the complete validation batch, including the fallback for datasets without agent names."""
+    if config.val_kwargs.get("max_context_length") is None:
+        return
+    names = batch["agent_name"] if "agent_name" in batch else config.agent.default_agent_loop
+    if isinstance(names, str):
+        names = [names]
+    if config.agent.get("agent_loop_config_path") or any(name != "single_turn_agent" for name in names):
+        raise ValueError("val_kwargs.max_context_length requires the built-in single_turn_agent")
+
+
 async def _settle_session_tasks(tasks: list[asyncio.Task[Any]]) -> list[BaseException]:
     results = await asyncio.gather(*tasks, return_exceptions=True)
     return [result for result in results if isinstance(result, BaseException)]
@@ -87,11 +98,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             batch["agent_name"] = NonTensorData(default_agent_loop)
 
         if validate and (context_length := config.val_kwargs.get("max_context_length")) is not None:
-            # Check every dataset-selected agent before dispatching any background tasks.
-            names = batch["agent_name"]
-            names = [names] if isinstance(names, str) else names
-            if config.agent.get("agent_loop_config_path") or any(name != "single_turn_agent" for name in names):
-                raise ValueError("val_kwargs.max_context_length requires the built-in single_turn_agent")
+            check_validation_agents(config, batch)
             # A private loop option, consumed after rendering and never forwarded to the backend.
             sampling_params["_val_context_length"] = context_length
 
@@ -311,6 +318,8 @@ class AgentLoopManagerTQ(AgentLoopManager):
         Args:
             prompts (TensorDict): Input batch from train or validation dataset.
         """
+        if "validate" in prompts and prompts["validate"]:
+            check_validation_agents(self.rollout_config, prompts)
         num_workers = len(self.agent_loop_workers)
         chunks = prompts.chunk(num_workers)
         start = self._next_worker

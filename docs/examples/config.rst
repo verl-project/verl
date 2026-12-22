@@ -457,9 +457,10 @@ Reference model will be enabled when ``actor.use_kl_loss`` or/and ``algorithm.us
        actor_rollout_ref.rollout.val_kwargs.max_context_length=32768
 
     The shared engine must be sized explicitly for the larger context. SGLang reserves one
-    additional token, so its ``max_model_len`` must exceed the validation budget. This option
-    does not create a second engine or support custom agent configurations, multi-turn validation
-    or TensorRT-LLM.
+    additional token, so its ``max_model_len`` must exceed the validation budget. If you also
+    set ``rollout.engine_kwargs.vllm.max_model_len`` or ``rollout.engine_kwargs.sglang.context_length``,
+    the active backend's override must meet the same requirement. This option does not create a
+    second engine or support custom agent configurations, multi-turn validation or TensorRT-LLM.
 
     The validation budget does not change reward settings. In particular, the DAPO overlong
     penalty still uses ``reward.reward_kwargs.max_resp_len``. A longer validation response may

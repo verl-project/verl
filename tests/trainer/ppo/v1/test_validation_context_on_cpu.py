@@ -17,6 +17,7 @@ import asyncio
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -25,7 +26,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
 import verl.experimental.agent_loop.agent_loop as loops
-from verl.trainer.ppo.v1 import agent_loop_tq
+from verl.trainer.ppo.v1 import agent_loop_tq, streaming_dataloader
 from verl.utils.dataset.rl_dataset import RLHFDataset
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.tensor import tensordict_utils as tu
@@ -47,6 +48,39 @@ def test_validation_context_requires_sufficient_shared_engine_capacity(name, cap
         RolloutConfig(
             name=name, prompt_length=4, max_model_len=capacity, val_kwargs=SamplingConfig(max_context_length=10)
         )
+
+
+@pytest.mark.parametrize(
+    "name,key,override",
+    [
+        ("vllm", "max_model_len", 8192),
+        ("vllm", "max-model-len", 8192),
+        ("sglang", "context_length", 8192),
+        ("sglang", "context_length", 32768),
+        ("sglang", "context_length", None),
+    ],
+)
+def test_validation_rejects_insufficient_backend_override(name, key, override):
+    with pytest.raises(ValueError, match=rf"engine_kwargs\.{name}\.{key}"):
+        RolloutConfig(
+            name=name,
+            max_model_len=65536,
+            val_kwargs=SamplingConfig(max_context_length=32768),
+            engine_kwargs={name: {key: override}},
+        )
+
+
+@pytest.mark.parametrize(
+    "name,key,override",
+    [("vllm", "max_model_len", 32768), ("vllm", "max_model_len", None), ("sglang", "context_length", 32769)],
+)
+def test_validation_accepts_compatible_backend_overrides(name, key, override):
+    kwargs = {"vllm": {"max_model_len": 1}, "sglang": {"context_length": 1}}
+    kwargs[name] = {key: override}
+    RolloutConfig(
+        name=name, max_model_len=65536, val_kwargs=SamplingConfig(max_context_length=32768), engine_kwargs=kwargs
+    )
+    RolloutConfig(name=name, max_model_len=65536, engine_kwargs={name: {key: 8192}})
 
 
 @pytest.mark.parametrize("name,capacity", [("vllm", 32768), ("sglang", 32769)])
@@ -168,6 +202,62 @@ async def test_concurrent_train_and_validation_keep_prompt_specific_budgets(monk
                 assert row["responses"].shape == row["response_mask"].shape == row["rollout_log_probs"].shape == (1, n)
                 assert row["routed_experts"].size(1) == row["input_ids"].size(1) == prompt_size + n
     assert worker.config.actor_rollout_ref.rollout.response_length == 4
+
+
+@pytest.mark.parametrize("unsupported", ["mixed", "default", "custom_config"])
+def test_manager_rejects_whole_validation_batch_before_worker_fanout(monkeypatch, unsupported):
+    manager = object.__new__(agent_loop_tq.AgentLoopManagerTQ)
+    manager.rollout_config = make_worker(16).config.actor_rollout_ref.rollout
+    manager._next_worker = 0
+    manager.agent_loop_workers = [Mock(), Mock()]
+    monkeypatch.setattr(agent_loop_tq.ray, "get", Mock())
+    batch = prompts(True)
+    if unsupported == "mixed":
+        tu.assign_non_tensor_stack(batch, "agent_name", ["single_turn_agent", "tool_agent"])
+    elif unsupported == "default":
+        manager.rollout_config.agent.default_agent_loop = "tool_agent"
+    else:
+        manager.rollout_config.agent.agent_loop_config_path = "custom.yaml"
+    with pytest.raises(ValueError, match="single_turn_agent"):
+        manager.generate_sequences(batch)
+    for worker in manager.agent_loop_workers:
+        worker.generate_sequences.remote.assert_not_called()
+
+
+@pytest.mark.parametrize("validate,limit", [(False, 16), (True, None)])
+def test_manager_allows_mixed_agents_outside_budgeted_validation(monkeypatch, validate, limit):
+    manager = object.__new__(agent_loop_tq.AgentLoopManagerTQ)
+    manager.rollout_config = make_worker(limit).config.actor_rollout_ref.rollout
+    manager._next_worker = 0
+    manager.agent_loop_workers = [Mock(), Mock()]
+    monkeypatch.setattr(agent_loop_tq.ray, "get", Mock())
+    batch = prompts(validate)
+    tu.assign_non_tensor_stack(batch, "agent_name", ["single_turn_agent", "tool_agent"])
+    manager.generate_sequences(batch)
+    for worker in manager.agent_loop_workers:
+        worker.generate_sequences.remote.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "loader_cls", [streaming_dataloader.StreamingDataloader, streaming_dataloader.StreamingDataloaderAsync]
+)
+async def test_invalid_validation_batch_does_not_register_or_pause_refill(loader_cls):
+    loader = object.__new__(loader_cls)
+    loader.config = make_worker(16).config
+    loader._validation_active = False
+    loader._pending_sample = None
+    loader._ensure_coordinator = Mock()
+    loader._register_prompts = Mock()
+    loader.agent_loop_manager = Mock()
+    loader.agent_loop_manager.generate_sequences.side_effect = AssertionError("unexpected dispatch")
+    batch = prompts(True)
+    tu.assign_non_tensor_stack(batch, "agent_name", ["single_turn_agent", "tool_agent"])
+    with pytest.raises(ValueError, match="single_turn_agent"):
+        await loader.sample(global_steps=1, batch_size=2, partition_id="val", prompts=batch)
+    loader._register_prompts.assert_not_called()
+    loader.agent_loop_manager.generate_sequences.assert_not_called()
+    assert not loader._validation_active and loader._pending_sample is None
 
 
 @pytest.mark.asyncio
