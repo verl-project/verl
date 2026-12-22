@@ -373,6 +373,9 @@ class VeOmniOmniEngine(BaseEngine):
             self.model.optimizer.zero_grad()
 
     def optimizer_step(self) -> float:
+        # Release idle cached activation blocks back to the CUDA driver before
+        # clip_grad_norm's NCCL all_reduce (which allocates via cudaMallocAsync).
+        get_torch_device().empty_cache()
         grad_norm = float(self.model.clip_grad_norm())
         if math.isfinite(grad_norm):
             self.model.optimizer.step()
