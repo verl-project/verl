@@ -143,6 +143,26 @@ def test_untagged_or_disabled_z_loss(monkeypatch, engine):
     assert not engine._supports_synthetic_padding_mask()
 
 
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize(
+    "balancing_type, coeff, supported",
+    [
+        ("none", 0.01, True),
+        ("aux_loss", 0.0, True),
+        ("aux_loss", 0.01, False),
+        ("seq_aux_loss", 0.01, False),
+        ("global_aux_loss", 0.01, False),
+        (["aux_loss", "seq_aux_loss"], [0.0, 0.01], False),
+        (["none", "aux_loss"], [0.01, 0.0], True),
+    ],
+)
+def test_synthetic_mask_requires_inactive_aux_losses(engine, replay, balancing_type, coeff, supported):
+    engine.enable_routing_replay = replay
+    engine.tf_config.moe_router_load_balancing_type = balancing_type
+    engine.tf_config.moe_aux_loss_coeff = coeff
+    assert engine._supports_synthetic_padding_mask() is supported
+
+
 def test_replay_forwards_flattened_padding_mask_to_z_loss():
     router = SimpleNamespace(
         config=SimpleNamespace(num_moe_experts=2, moe_expert_capacity_factor=None),

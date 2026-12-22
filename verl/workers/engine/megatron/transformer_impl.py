@@ -856,8 +856,18 @@ class MegatronEngine(BaseEngine):
 
     def _supports_synthetic_padding_mask(self) -> bool:
         """Restrict V1 masking to text MoE z-loss paths that accept a THD router mask."""
-        # MCore 0.19 cannot roll SP-sharded MTP masks or broadcast flattened masks in expert-bias updates.
         config = self.tf_config
+        # Legacy replay ignores the mask for balancing losses. Native MCore 0.19 can
+        # divide by zero when a balancing group contains only synthetic samples.
+        balancing_types = getattr(config, "moe_router_load_balancing_type", "none")
+        coeffs = getattr(config, "moe_aux_loss_coeff", 0.0)
+        if isinstance(balancing_types, str):
+            balancing_types, coeffs = [balancing_types], [coeffs]
+        has_aux_loss = any(
+            kind in ("aux_loss", "seq_aux_loss", "global_aux_loss") and coeff > 0
+            for kind, coeff in zip(balancing_types, coeffs, strict=True)
+        )
+        # MCore 0.19 cannot roll SP-sharded MTP masks or broadcast flattened masks in expert-bias updates.
         return (
             self.model_config.model_type != "value_model"
             and not self.model_config.mtp.enable
@@ -865,7 +875,8 @@ class MegatronEngine(BaseEngine):
             and bool(getattr(config, "num_moe_experts", None))
             and bool(getattr(config, "moe_z_loss_coeff", None))
             and not getattr(config, "moe_router_enable_expert_bias", False)
-            and getattr(config, "moe_router_load_balancing_type", None) != "quantile_balancing"
+            and "quantile_balancing" not in balancing_types
+            and not has_aux_loss
         )
 
     def _routed_num_tokens(self, data: TensorDict) -> torch.Tensor:

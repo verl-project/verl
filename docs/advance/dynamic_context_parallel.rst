@@ -69,10 +69,17 @@ implementation.
 
 When V1 pads a training batch with whole synthetic samples, the scheduler
 keeps their full lengths for placement. For text MoE actors with
-``moe_z_loss_coeff`` enabled, static and dynamic CP use the V1 padding tag
-to exclude those samples from router z-loss and routed-token counts.
-Real prompts and fully masked real responses still count. This handling
-does not cover MTP, expert-bias updates or quantile balancing.
+``moe_z_loss_coeff`` enabled and no active load-balancing loss, static and
+dynamic CP use the V1 padding tag to exclude those samples from router
+z-loss and routed-token counts. Real prompts and fully masked real
+responses still count. This handling does not cover MTP, expert-bias
+updates or quantile balancing.
+
+With a positive coefficient for ``aux_loss``, ``seq_aux_loss`` or
+``global_aux_loss``, both native routing and replay keep synthetic samples
+in router losses and routed-token counts. Setting
+``moe_router_load_balancing_type`` to ``"none"`` disables these losses
+even if ``moe_aux_loss_coeff`` is positive.
 
 Current limitations
 -------------------
