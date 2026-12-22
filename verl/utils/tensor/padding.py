@@ -20,6 +20,7 @@ from einops import rearrange as _einops_rearrange
 from einops import repeat as _einops_repeat
 from tensordict import TensorDict
 
+from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.tensor import tensordict_utils as tu
 
 
@@ -411,3 +412,139 @@ def response_to_nested(tensor: torch.Tensor, response_mask: torch.Tensor) -> tor
         response_list.append(tensor[i, : response_lens[i]])
 
     return torch.nested.as_nested_tensor(response_list, layout=torch.jagged)
+
+
+def _has_compatible_jagged_layout(lhs: torch.Tensor, rhs: torch.Tensor) -> bool:
+    return (
+        lhs.is_nested
+        and rhs.is_nested
+        and lhs.layout == torch.jagged
+        and rhs.layout == torch.jagged
+        and lhs.values().shape == rhs.values().shape
+        and torch.equal(lhs.offsets(), rhs.offsets())
+    )
+
+
+def _resolve_dp_reduction(device: torch.device, dp_group) -> tuple[torch.device, bool]:
+    """Return ``(reduce_device, use_fp32_reduction)`` for ``dp_group`` all-reduce."""
+    reduce_device = device
+    backend = ""
+    if torch.distributed.is_initialized() and hasattr(torch.distributed, "get_backend"):
+        try:
+            backend = str(torch.distributed.get_backend(dp_group)).lower()
+        except Exception:
+            backend = "gloo"
+        if reduce_device.type == "cpu" and "gloo" not in backend:
+            device_name = get_device_name()
+            if device_name != "cpu":
+                device_id = get_device_id()
+                reduce_device = (
+                    torch.device(device_name, device_id) if isinstance(device_id, int) else torch.device(device_id)
+                )
+    # Ascend A2/A3 HCCL all_reduce does not support float64 (only int8/16/32/64 and fp16/bf16/fp32).
+    use_fp32_reduction = reduce_device.type in ("npu", "mps") or ("hccl" in backend and "gloo" not in backend)
+    return reduce_device, use_fp32_reduction
+
+
+def whiten_advantages(data: TensorDict, dp_group=None, eps: float = 1e-8) -> TensorDict:
+    """Whiten ``data["advantages"]`` over valid tokens selected by ``data["response_mask"]``."""
+    if "advantages" not in data or "response_mask" not in data:
+        return data
+
+    advantages = data["advantages"]
+    response_mask = data["response_mask"]
+    adv_is_nested = advantages.is_nested
+    use_packed_nested = _has_compatible_jagged_layout(advantages, response_mask)
+
+    if use_packed_nested:
+        adv_work = advantages.values()
+        mask_work = response_mask.values().to(device=adv_work.device, dtype=torch.bool)
+    else:
+        adv_work = advantages.to_padded_tensor(0.0) if adv_is_nested else advantages
+        mask_work = (response_mask.to_padded_tensor(0) if response_mask.is_nested else response_mask).to(
+            device=adv_work.device, dtype=torch.bool
+        )
+        if mask_work.shape[-1] > adv_work.shape[-1]:
+            mask_work = mask_work[..., : adv_work.shape[-1]]
+        elif mask_work.shape[-1] < adv_work.shape[-1]:
+            mask_work = F.pad(mask_work, (0, adv_work.shape[-1] - mask_work.shape[-1]), value=False)
+
+    stats_dtype = torch.float32 if adv_work.device.type == "mps" else torch.float64
+    adv_f = adv_work.to(dtype=stats_dtype)
+    valid_values = torch.where(mask_work, adv_f, 0.0)
+
+    if dp_group is None:
+        total_count = mask_work.sum(dtype=torch.int64)
+        if int(total_count.item()) <= 1:
+            whitened = torch.zeros_like(adv_work)
+        else:
+            count_f = total_count.to(dtype=stats_dtype)
+            mean = valid_values.sum() / count_f
+            centered = torch.where(mask_work, adv_f - mean, 0.0)
+            var = torch.clamp(centered.square().sum() / (count_f - 1.0), min=0.0)
+            whitened_f = (adv_f - mean) * torch.rsqrt(var + eps)
+            whitened = torch.where(mask_work, whitened_f, 0.0).to(dtype=adv_work.dtype)
+    else:
+        reduce_device, use_fp32_reduction = _resolve_dp_reduction(adv_work.device, dp_group)
+        if use_fp32_reduction:
+            # Two-pass reduction with HCCL-supported dtypes (int64 count + float32 moments):
+            # int64 keeps large token counts exact (> 2^24) and centering before squaring
+            # avoids catastrophic cancellation in float32 variance.
+            local_count = mask_work.sum(dtype=torch.int64).reshape(1).to(device=reduce_device)
+            torch.distributed.all_reduce(local_count, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+            total_count_val = int(local_count.item())
+            if total_count_val <= 1:
+                whitened = torch.zeros_like(adv_work)
+            else:
+                local_sum = valid_values.sum().reshape(1).to(device=reduce_device, dtype=torch.float32)
+                torch.distributed.all_reduce(local_sum, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+                count_f = torch.tensor(total_count_val, device=adv_work.device, dtype=stats_dtype)
+                mean = local_sum.squeeze(0).to(device=adv_work.device, dtype=stats_dtype) / count_f
+                centered = torch.where(mask_work, adv_f - mean, 0.0)
+                local_sq_diff = centered.square().sum().reshape(1).to(device=reduce_device, dtype=torch.float32)
+                torch.distributed.all_reduce(local_sq_diff, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+                var = torch.clamp(
+                    local_sq_diff.squeeze(0).to(device=adv_work.device, dtype=stats_dtype) / (count_f - 1.0),
+                    min=0.0,
+                )
+                whitened_f = (adv_f - mean) * torch.rsqrt(var + eps)
+                whitened = torch.where(mask_work, whitened_f, 0.0).to(dtype=adv_work.dtype)
+        else:
+            local_sum = valid_values.sum()
+            local_sumsq = valid_values.square().sum()
+            local_count = mask_work.sum(dtype=stats_dtype)
+            stats = torch.stack([local_sum, local_sumsq, local_count]).to(device=reduce_device)
+            torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+            stats = stats.to(device=adv_work.device)
+            total_sum, total_sumsq, total_count = stats[0], stats[1], stats[2]
+            if float(total_count.item()) <= 1.0:
+                whitened = torch.zeros_like(adv_work)
+            else:
+                mean = total_sum / total_count
+                var = torch.clamp((total_sumsq - total_sum * mean) / (total_count - 1.0), min=0.0)
+                whitened_f = (adv_f - mean) * torch.rsqrt(var + eps)
+                whitened = torch.where(mask_work, whitened_f, 0.0).to(dtype=adv_work.dtype)
+
+    if use_packed_nested:
+        offsets = advantages.offsets()
+        min_seqlen = getattr(advantages, "_min_seqlen", None)
+        max_seqlen = getattr(advantages, "_max_seqlen", None)
+        if max_seqlen is None and offsets.numel() > 1:
+            seq_lens = offsets.diff()
+            min_seqlen = int(seq_lens.min().item())
+            max_seqlen = int(seq_lens.max().item())
+        whitened = torch.nested.nested_tensor_from_jagged(
+            whitened,
+            offsets=offsets,
+            min_seqlen=min_seqlen,
+            max_seqlen=max_seqlen,
+        )
+    elif adv_is_nested:
+        lengths = advantages.offsets().diff().tolist()
+        whitened = torch.nested.as_nested_tensor(
+            [whitened[i, :length] for i, length in enumerate(lengths)],
+            layout=torch.jagged,
+        )
+
+    data["advantages"] = whitened
+    return data
