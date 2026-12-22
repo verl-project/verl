@@ -25,6 +25,8 @@ import logging
 import types
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[3]
 BASE = "verl/workers/rollout/sglang/async_sglang_server.py"
 PD = "verl/workers/rollout/sglang/sglang_pd_replica.py"
@@ -50,10 +52,20 @@ def _remote(function):
     return types.SimpleNamespace(remote=invoke)
 
 
-def _server(name, events):
+def _server(name, events, *, abort_error=None, resume_error=None):
+    def abort():
+        events.append(("abort", name))
+        if abort_error is not None:
+            raise abort_error
+
+    def resume():
+        events.append(("resume", name))
+        if resume_error is not None:
+            raise resume_error
+
     return types.SimpleNamespace(
-        abort_all_requests=_remote(lambda: events.append(("abort", name))),
-        resume_generation=_remote(lambda: events.append(("resume", name))),
+        abort_all_requests=_remote(abort),
+        resume_generation=_remote(resume),
     )
 
 
@@ -98,5 +110,29 @@ def test_pd_resume_reaches_prefill_and_every_decode():
     events = []
 
     asyncio.run(methods.resume_generation(_replica(events)))
+
+    assert set(events) == {("resume", "prefill"), ("resume", "decode-0"), ("resume", "decode-1")}
+
+
+def test_pd_abort_dispatches_decodes_when_prefill_fails():
+    methods = _pd_lifecycle(_base_lifecycle())
+    events = []
+    replica = _replica(events)
+    replica.servers[0] = _server("prefill", events, abort_error=RuntimeError("prefill abort failed"))
+
+    with pytest.raises(RuntimeError, match="prefill abort failed"):
+        asyncio.run(methods.abort_all_requests(replica))
+
+    assert set(events) == {("abort", "prefill"), ("abort", "decode-0"), ("abort", "decode-1")}
+
+
+def test_pd_resume_dispatches_decodes_when_prefill_fails():
+    methods = _pd_lifecycle(_base_lifecycle())
+    events = []
+    replica = _replica(events)
+    replica.servers[0] = _server("prefill", events, resume_error=RuntimeError("prefill resume failed"))
+
+    with pytest.raises(RuntimeError, match="prefill resume failed"):
+        asyncio.run(methods.resume_generation(replica))
 
     assert set(events) == {("resume", "prefill"), ("resume", "decode-0"), ("resume", "decode-1")}

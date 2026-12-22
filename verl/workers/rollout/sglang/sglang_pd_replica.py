@@ -263,10 +263,22 @@ class SGLangPDReplica(SGLangReplica):
 
     async def abort_all_requests(self, reject_request: bool = False):
         """Abort generation on prefill and every decode server, not only on ``servers[0]``."""
-        await SGLangReplica.abort_all_requests(self, reject_request)
-        await asyncio.gather(*[server.abort_all_requests.remote() for server in self._decode_servers])
+        results = await asyncio.gather(
+            SGLangReplica.abort_all_requests(self, reject_request),
+            *[server.abort_all_requests.remote() for server in self._decode_servers],
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def resume_generation(self):
         """Resume generation on prefill and every decode server."""
-        await SGLangReplica.resume_generation(self)
-        await asyncio.gather(*[server.resume_generation.remote() for server in self._decode_servers])
+        results = await asyncio.gather(
+            SGLangReplica.resume_generation(self),
+            *[server.resume_generation.remote() for server in self._decode_servers],
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
