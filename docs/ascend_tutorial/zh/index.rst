@@ -1,7 +1,7 @@
 Ascend (NPU) 教程
 =====================
 
-Last updated: 06/05/2026.
+Last updated: 12/22/2026.
 
 .. toctree::
    :maxdepth: 1
@@ -32,6 +32,7 @@ Last updated: 06/05/2026.
    model_support/examples/gspo_optimization_practice
    model_support/examples/multi-machine_task_startup_practice
    model_support/examples/qwen3_5_megatron_npu
+   model_support/examples/qwen4_35b_veomni
 
 .. toctree::
    :maxdepth: 1
