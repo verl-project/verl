@@ -37,7 +37,7 @@ def test_resume_kv_cache_skips_when_free_cache_engine_is_disabled():
 
     asyncio.run(server.resume_kv_cache())
 
-    server.llm.resume.assert_not_awaited()
+    server.llm.resume.assert_not_called()
 
 
 def test_resume_kv_cache_restores_when_free_cache_engine_is_enabled():
