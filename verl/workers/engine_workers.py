@@ -476,6 +476,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         # for sft training, we need to compute loss in eval
         loss_function = self.loss_fn if compute_loss else None
+        if not compute_loss and tu.get(data, key="score_centering", default=False):
+            # the old-log-prob pass has no loss; it returns the sampling support's log-mass for rollout correction
+            loss_function = partial(score_centering_ppo_loss, config=None)
 
         with (
             self.engine.eval_mode(disable_auto_offload=disable_auto_offload),

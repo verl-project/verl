@@ -381,6 +381,67 @@ def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_in
     assert loss.item() == pytest.approx(2.0)
 
 
+def test_rejection_sampling_keeps_on_policy_truncated_rollout(tq_init, partition_id):
+    """The sampler renormalizes over its support S: an unchanged actor scores every token log p(S) lower."""
+    keys = ["a_0_0", "a_1_0"]
+    log_support_mass = torch.tensor([-0.5, -0.25])
+    samples = [_rollout_sample([-1.0, -2.0], [reward, reward]) for reward in (1.0, 0.0)]
+    for sample in samples:
+        sample["rollout_log_probs"] = sample.pop("old_log_probs") - log_support_mass
+        sample["responses"] = torch.tensor([5, 6])
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(samples))
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": {
+                    "bypass_mode": False,
+                    "rollout_rs": "seq_mean_k1",
+                    "rollout_rs_threshold": "0.999_1.001",
+                },
+            },
+            "actor_rollout_ref": {
+                "actor": {"strategy": "fsdp", "loss_agg_mode": "token-mean", "loss_scale_factor": None},
+                "rollout": {
+                    "n": 1,
+                    "topk_log_probs": 4,
+                    "calculate_log_probs": True,
+                    "log_prob_use_dynamic_bsz": True,
+                    "temperature": 1.0,
+                },
+            },
+        }
+    )
+    trainer.use_critic = False
+    trainer.actor_rollout_wg = MagicMock()
+    trainer.actor_rollout_wg._dispatch_info = {"actor": [DispatchInfo(dp_rank=0, is_mp_src=True)]}
+
+    def compute_log_prob(batch):
+        # one prompt token; row t of a model output scores token t + 1
+        output = {"log_probs": torch.tensor([-1.0, -2.0, 0.0]), "entropy": torch.zeros(3)}
+        if batch.extra_info.get("score_centering"):
+            output["sc_log_support_mass"] = torch.tensor([*log_support_mass, 0.0])
+            output["sc_support_aligned"] = torch.tensor([1.0, 1.0, 0.0])
+        return tq.kv_batch_put(
+            keys=batch.keys, partition_id=batch.partition_id, fields=list_of_dict_to_tensordict([output] * 2)
+        )
+
+    trainer.actor_rollout_wg.compute_log_prob.side_effect = compute_log_prob
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{"seq_len": 3}] * 2)
+
+    metrics = {}
+    trainer._compute_advantage(trainer._compute_old_log_prob(batch, metrics), metrics)
+
+    response_mask = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask"])
+    assert response_mask["response_mask"].values().tolist() == [1, 1, 1, 1]
+    assert metrics["actor/sc_support_aligned"] == 1.0
+
+
 @pytest.mark.parametrize("trainer_cls", [PPOTrainerSync, PPOTrainerColocateAsync, PPOTrainerSeparateAsync])
 @pytest.mark.parametrize("layout", ["nested_metadata", "top_level_components"])
 def test_custom_advantage_reads_extra_fields_in_queue_order(tq_init, partition_id, monkeypatch, trainer_cls, layout):

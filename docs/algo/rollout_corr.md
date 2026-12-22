@@ -189,7 +189,7 @@ algorithm:
 actor_rollout_ref:
   rollout:
     calculate_log_probs: true
-    topk_log_probs: 128 # Sampler top-k log-probs per token, required by score_centering
+    topk_log_probs: 128 # Sampler top-k log-probs per token, required by score_centering; also aligns decoupled mode
 ```
 
 ## Files
@@ -1381,6 +1381,23 @@ rollout_correction:
 1. Verify `calculate_log_probs=True` is set
 2. Check rollout_log_probs are correctly passed
 3. Check for systematic distribution shift
+
+### Issue: Rejection sampling drops every sequence under top-k / top-p sampling
+
+**Symptoms:** `rollout_rs_masked_fraction` close to 1.0 in decoupled mode with `top_k`, `top_p`, or `min_p` enabled
+
+**Cause:** The rollout log-probs are normalized over the sampling support S, while `old_log_probs` cover the full
+vocabulary. Every token ratio then carries the trainer's `log p(S) < 0`, which pushes sequences out of the band.
+
+**Solution:** Set `actor_rollout_ref.rollout.topk_log_probs` above the size of S (above `top_k` when it is set). The
+old-log-prob pass then adds `log p(S)` to `rollout_log_probs` on the tokens whose recorded head is verified to cover S.
+`actor/sc_support_aligned` reports the fraction of such tokens; the other tokens keep the offset. The recording
+requirements are those of [score centering](#score_centering-bool): V1 trainer, single-turn agent loop, and an FSDP or
+VeOmni actor (Megatron is not covered here).
+
+The ratio then compares both policies renormalized over S. With rollout weights older than the trainer's, a change in the
+probability of S itself is not counted. Later readers of `rollout_log_probs`, such as the `training/rollout_*`
+diagnostics and the [TRIAGE](triage.md) loss, also see the adjusted values.
 
 ### Debugging: Visualizing Metrics
 
