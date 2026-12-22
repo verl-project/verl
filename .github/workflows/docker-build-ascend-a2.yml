@@ -7,6 +7,7 @@ on:
     paths:
       - "docker/ascend/Dockerfile.ascend_9.2.1_a2"
       - "docker/ascend/Dockerfile.ascend_9.2.1_a2_v0.10.0"
+      - ".github/scripts/push_ascend_image.sh"
       - ".github/workflows/docker-build-ascend-a2.yml"
 
   schedule:
@@ -100,7 +101,7 @@ jobs:
           platforms: ${{ matrix.arch }}
           file: ./docker/ascend/Dockerfile.ascend_9.2.1_a2
           push: true
-          outputs: type=image,name=${{ env.QUAY_TEMP_REPO }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ env.QUAY_TEMP_REPO }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
           provenance: false
           cache-from: type=gha,scope=ascend-a2-${{ matrix.tag }}
           cache-to: type=gha,mode=max,scope=ascend-a2-${{ matrix.tag }}
@@ -191,7 +192,7 @@ jobs:
           platforms: ${{ matrix.arch }}
           file: ./docker/ascend/Dockerfile.ascend_9.2.1_a2_v0.10.0
           push: true
-          outputs: type=image,name=${{ env.QUAY_TEMP_REPO }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ env.QUAY_TEMP_REPO }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
           provenance: false
           cache-from: type=gha,scope=ascend-a2-v0100-${{ matrix.tag }}
           cache-to: type=gha,mode=max,scope=ascend-a2-v0100-${{ matrix.tag }}
@@ -226,6 +227,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-push-digest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Download digests (main image)
         uses: actions/download-artifact@v4
         with:
@@ -246,15 +252,8 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Merge and push multi-arch image (main)
-        env:
-          SOURCE_IMAGE: ${{ env.QUAY_TEMP_REPO }}
-          TARGET_IMAGE: ${{ env.QUAY_REPO }}
         run: |
-          DIGESTS=$(printf "$SOURCE_IMAGE@sha256:%s " $(ls ${{ runner.temp }}/digests-main | sed 's/^main-//'))
-          echo "Main image digests: $DIGESTS"
-          docker buildx imagetools create \
-            -t "$TARGET_IMAGE:${{ needs.build-push-digest.outputs.tag }}" \
-            $DIGESTS
+          bash .github/scripts/push_ascend_image.sh "${{ needs.build-push-digest.outputs.tag }}" "${{ runner.temp }}/digests-main"
 
       # Cleanup 阶段单独登录临时仓库，不影响前面的 imagetools create
       - name: Login to Quay Temp for cleanup
@@ -280,6 +279,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-push-digest-v0100
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Download digests (v0.10.0 image)
         uses: actions/download-artifact@v4
         with:
@@ -298,15 +302,8 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Merge and push multi-arch image (v0.10.0)
-        env:
-          SOURCE_IMAGE: ${{ env.QUAY_TEMP_REPO }}
-          TARGET_IMAGE: ${{ env.QUAY_REPO }}
         run: |
-          DIGESTS=$(printf "$SOURCE_IMAGE@sha256:%s " $(ls ${{ runner.temp }}/digests-v0100 | sed 's/^v0100-//'))
-          echo "v0.10.0 image digests: $DIGESTS"
-          docker buildx imagetools create \
-            -t "$TARGET_IMAGE:v0.10.0-cann9.2.1-torch_npu2.10.0.post7-910b-ubuntu22.04-py3.12-vllm" \
-            $DIGESTS
+          bash .github/scripts/push_ascend_image.sh "v0.10.0-cann9.2.1-torch_npu2.10.0.post7-910b-ubuntu22.04-py3.12-vllm" "${{ runner.temp }}/digests-v0100"
 
       - name: Login to Quay Temp for cleanup
         uses: docker/login-action@v3
