@@ -227,10 +227,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine.initialize()
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def get_batch_plan_spec(self, role=None, forward_only=False):
+    def get_batch_plan_spec(self, *, forward_only=False):
         """Expose the batching constraints published by the initialized engine."""
         spec, reason = self.engine.get_batch_plan_spec(forward_only=forward_only)
-        return {"dp_rank": self.engine.get_data_parallel_rank(), "spec": spec, "reason": reason}
+        return {"spec": spec, "reason": reason}
 
     def _postprocess_output(self, output, *, global_token_num, delta_time, forward_only, images_seqlens):
         """
@@ -313,6 +313,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 raise ValueError("Driver plan must contain optimizer mini-batches")
             return iterate_batch_plan(data, execution_plan), len(execution_plan["mini_batches"])
 
+        # Whole-batch token counts would otherwise be inherited by every fallback mini-batch.
+        tu.pop(data, key="global_token_num", default=None)
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
         global_sizes = tu.pop(data, key="global_mini_batch_sizes", default=None)
         padding_counts = tu.pop(data, key="global_mini_batch_padding_counts", default=None)

@@ -114,6 +114,46 @@ def _run_updates(worker, data, count):
     return batches
 
 
+@pytest.mark.parametrize("layout", ["fixed", "variable", "planned"])
+def test_token_counts_describe_each_optimizer_minibatch(layout, monkeypatch):
+    dp_group = object()
+    worker = _worker(_engine(get_data_parallel_size=lambda: 2, get_data_parallel_group=lambda: dp_group))
+    lengths = [2, 3, 4, 5]
+    input_ids = tu.nested_tensor_from_tensor_list([torch.arange(n) for n in lengths])
+    data = TensorDict({"input_ids": input_ids}, batch_size=[4])
+    tu.assign_non_tensor_data(data, "global_token_num", lengths + [12, 13, 14, 15])
+    if layout == "variable":
+        tu.assign_non_tensor_data(data, "global_mini_batch_sizes", [2, 6])
+        tu.assign_non_tensor_data(data, "global_mini_batch_padding_counts", [0, 0])
+        expected = [[2, 12], [3, 4, 5, 13, 14, 15]]
+    else:
+        expected = [[2, 3, 12, 13], [4, 5, 14, 15]]
+        if layout == "fixed":
+            tu.assign_non_tensor(data, mini_batch_size=4)
+        else:
+            minis = [
+                {
+                    "indices": list(range(start, start + 2)),
+                    "micro_plan": {"spec": {}, "indices": [[0, 1]]},
+                    "global_token_num": tokens,
+                }
+                for start, tokens in zip((0, 2), expected, strict=True)
+            ]
+            tu.assign_non_tensor_data(data, MINI_PLAN_KEY, {"mini_batches": minis})
+
+    def gather(output, local_tokens, group):
+        assert group is dp_group
+        output[:] = [local_tokens, [n + 10 for n in local_tokens]]
+
+    all_gather = MagicMock(side_effect=gather)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather)
+
+    batches = _run_updates(worker, data, count=2)
+    assert [tu.get(batch, "global_token_num") for batch in batches] == expected
+    assert all_gather.call_count == (0 if layout == "planned" else 2)
+
+
 @pytest.mark.parametrize("planned", [False, True])
 def test_controller_layout_excludes_padding_from_loss_normalization(planned):
     worker = _worker(_engine(get_data_parallel_size=lambda: 2))

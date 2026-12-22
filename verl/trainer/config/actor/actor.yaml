@@ -119,8 +119,9 @@ ppo_epochs: 1
 
 # Shuffle training data before PPO updates.
 # fixed_sample shuffles UID groups on the trainer and requires ppo_epochs = 1.
-# fixed_trajectory with multiple epochs falls back to whole-batch DP balancing and
-# reshuffles trajectories independently within each DP rank for every epoch.
+# For multi-epoch fixed_trajectory, the driver reproduces rank-seeded shuffle
+# and rebalances each optimizer mini-batch across DP ranks when a plan is available.
+# Otherwise, workers shuffle and split their own rank shards.
 shuffle: false
 
 # The seed used to construct mini-batch

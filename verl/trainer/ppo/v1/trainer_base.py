@@ -176,7 +176,6 @@ class PPOTrainer(ABC):
         self._rollout_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator(
             model_config=self.config.actor_rollout_ref.model
         )
-        self._pack_warned_keys: set[str] = set()
         # track mini-batch index within a parameter_sync_step cycle for Decoupled PPO
         self.local_trigger_step = 0
 
@@ -1683,7 +1682,7 @@ class PPOTrainer(ABC):
         return build_mini_batch_windows(list(by_uid.values()), size, seed), None
 
     def _static_micro_batch_size(self, mesh_name: str, model_config: DictConfig | None) -> int | None:
-        """Mirror the executing worker's per-GPU row constraint; dynamic batching has none."""
+        """Resolve the per-GPU row constraint from config when the worker publishes no spec."""
         if model_config is not None:
             dynamic = model_config.use_dynamic_bsz
             size = model_config.get("ppo_micro_batch_size_per_gpu")
@@ -1730,9 +1729,8 @@ class PPOTrainer(ABC):
         if key not in cache:
             if not hasattr(worker_group, "get_batch_plan_spec"):
                 return None, False
-            replies = worker_group.get_batch_plan_spec(
-                role=None if mesh_name == "train" else mesh_name, forward_only=forward_only
-            )
+            role_kwargs = {} if mesh_name == "train" else {"role": mesh_name}
+            replies = worker_group.get_batch_plan_spec(forward_only=forward_only, **role_kwargs)
             specs = [reply["spec"] for reply in replies]
             spec = specs[0] if specs and all(s == specs[0] for s in specs) else None
             use_driver_plan = spec is not None and all(reply.get("reason") is None for reply in replies)
@@ -1795,9 +1793,13 @@ class PPOTrainer(ABC):
                 window.extend(range(len(lengths), len(lengths) + count))
                 lengths.extend([SYNTHETIC_PADDING_SEQ_LEN] * count)
 
-        static_size = self._static_micro_batch_size(mesh_name, model_config)
         spec, use_driver_plan = self._get_batch_plan_spec(worker_group, mesh_name, forward_only=not is_update)
-        if spec is not None:
+        if spec is None:
+            static_size = self._static_micro_batch_size(mesh_name, model_config)
+        else:
+            static_size = None if spec.use_dynamic_bsz else spec.micro_batch_size
+            if not spec.use_dynamic_bsz and (type(static_size) is not int or static_size < 1):
+                raise ValueError(f"Worker on {mesh_name} reported an invalid static micro-batch size: {static_size!r}")
             spec = replace(spec, force_group_size=group_size)
         vpp_divisor = (spec.num_batches_divided_by or 1) if spec else 1
         if vpp_divisor < 1:

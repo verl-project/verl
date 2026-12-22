@@ -104,8 +104,7 @@ def _minibatching_config(*, mode="fixed_sample", dynamic=True, shuffle=False, ep
 
 def _dispatch_infos(dp_size: int, spec=None, *, fallback_reason=None):
     return [
-        SimpleNamespace(dp_rank=rank, is_mp_src=True, batch_plan_spec=spec, fallback_reason=fallback_reason)
-        for rank in range(dp_size)
+        SimpleNamespace(dp_rank=rank, batch_plan_spec=spec, fallback_reason=fallback_reason) for rank in range(dp_size)
     ]
 
 
@@ -121,10 +120,8 @@ def _trainer(config, *, use_critic=True):
     trainer.ref_policy_wg = SimpleNamespace(_dispatch_info={"ref": _dispatch_infos(4)})
     trainer.critic_wg = SimpleNamespace(_dispatch_info={"train": _dispatch_infos(2)})
     for group in (trainer.actor_rollout_wg, trainer.ref_policy_wg, trainer.critic_wg):
-        group.get_batch_plan_spec = lambda role=None, forward_only=False, group=group: [
-            {"dp_rank": info.dp_rank, "spec": info.batch_plan_spec, "reason": info.fallback_reason}
-            for infos in group._dispatch_info.values()
-            for info in infos
+        group.get_batch_plan_spec = lambda role="train", forward_only=False, group=group: [
+            {"spec": info.batch_plan_spec, "reason": info.fallback_reason} for info in group._dispatch_info[role]
         ]
     return trainer
 
@@ -217,6 +214,37 @@ def test_inference_uses_only_its_own_static_size_and_mesh(mesh, expected, stub_p
         stub_padding.assert_not_called()
     assert len(batch) == 5 and batch.extra_info == {}
     stub_padding.assert_called_once_with(keys=[f"pad{i}_0_0" for i in range(expected - 5)], partition_id="test")
+
+
+@pytest.mark.parametrize(
+    "configured_forward_size,spec,fallback_reason,expected_rows",
+    [
+        (None, BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=1), None, 2),
+        (1, BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=4), None, 8),
+        (1, BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=4), "worker splitter", 8),
+        (4, BatchPlanSpec(max_token_len=1024), None, 2),
+    ],
+    ids=["critic-default", "larger-worker-size", "worker-split", "worker-dynamic"],
+)
+def test_critic_inference_pads_to_published_worker_size(
+    configured_forward_size, spec, fallback_reason, expected_rows, stub_padding
+):
+    config = _minibatching_config(dynamic=False)
+    config.critic.ppo_micro_batch_size_per_gpu = 4
+    if configured_forward_size is None:
+        # The raw config omits the field; an initialized FSDPCriticConfig defaults to 1.
+        del config.critic.forward_micro_batch_size_per_gpu
+    else:
+        config.critic.forward_micro_batch_size_per_gpu = configured_forward_size
+    trainer = _trainer(config)
+    trainer.critic_wg._dispatch_info["train"] = _dispatch_infos(2, spec, fallback_reason=fallback_reason)
+    batch = _batch(["p0_0_0", "p1_0_0"])
+
+    with _plan(trainer, batch, "train", update=False) as view:
+        assert len(view) == expected_rows
+        assert (DISPATCH_PLAN_KEY in view.extra_info) == (fallback_reason is None)
+        assert sum(not tag.get("is_padding", False) for tag in view.tags) == 2
+    assert stub_padding.call_count == int(expected_rows > len(batch))
 
 
 def test_fixed_sample_multi_epoch_shuffle_is_rejected():

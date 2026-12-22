@@ -37,14 +37,13 @@ def test_external_engine_registered_under_megatron_defaults_to_legacy(monkeypatc
 
     @EngineRegistry.register(model_type="external_model", backend="megatron", device="cpu", vendor="custom")
     class ExternalEngine(BaseEngine):
-        def get_data_parallel_rank(self):
-            return 0
+        pass
 
     worker = TrainingWorker.__new__(TrainingWorker)
     worker.engine = EngineRegistry.get_engine_cls("external_model", "megatron")()
     worker.engine_config = SimpleNamespace(strategy="megatron", dynamic_context_parallel=False)
     reply = worker.get_batch_plan_spec()
-    assert reply["dp_rank"] == 0 and reply["spec"] is None
+    assert reply["spec"] is None
     assert "ExternalEngine" in reply["reason"]
 
 
