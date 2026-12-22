@@ -1,5 +1,11 @@
 # verl documentations
 
+## Ascend images
+
+The SGLang 1.0.0 images support Ascend A3 and A5 (950) only.
+On A2 (910B), use `latest-vllm-910b-ubuntu` or, if you need SGLang, the
+[verl v0.9.1 release image](../docker/ascend/supported_tags.md#verl-release-images) with SGLang 0.5.10.
+
 ## Build the docs
 
 ```bash

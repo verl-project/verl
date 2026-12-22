@@ -1,7 +1,7 @@
 Ascend Image Description
 ===================================
 
-Last updated: 12/01/2026.
+Last updated: 12/22/2026.
 
 
 Obtaining Images and Public Image Addresses
@@ -24,14 +24,26 @@ The vLLM image for verl v0.9.1 uses CANN 9.1.0, Python 3.12, and vLLM 0.23.0, an
 Image hardware support
 -----------------------------------
 
+.. important::
+
+   The SGLang 1.0.0 images support A3 and A5 (950) only. On A2 (910B), use
+   ``latest-vllm-910b-ubuntu`` for vLLM. If you need SGLang on A2, pull the
+   verl v0.9.1 release image with SGLang 0.5.10:
+
+   .. code-block:: bash
+
+      docker pull quay.io/ascend/verl:verl-sglang-8.5.0-910b-ubuntu22.04-py3.11-v0.9.1
+
 Atlas A2 training products
   Corresponds to ``Dockerfile.ascend_9.2.1_a2`` / ``latest-vllm-910b-ubuntu``
 
 Atlas A3 training products
-  This corresponds to ``Dockerfile.ascend_9.2.1_a3`` / ``latest-vllm-a3-ubuntu``
+  * ``Dockerfile.ascend_9.2.1_a3`` / ``latest-vllm-a3-ubuntu``
+  * ``Dockerfile.ascend.sglang_9.1.0_a3`` / ``latest-sglang-a3-ubuntu``
 
 Ascend 950PR&950DT products
-  This corresponds to ``Dockerfile.ascend_9.2.1_a5`` / ``latest-vllm-950-ubuntu``
+  * ``Dockerfile.ascend_9.2.1_a5`` / ``latest-vllm-950-ubuntu``
+  * ``Dockerfile.ascend.sglang_9.1.0_a5`` / ``latest-sglang-950-ubuntu``
 
 Before building, check the minimum driver and firmware version requirements according to the corresponding CANN version.
 
@@ -86,11 +98,14 @@ flash-linear-attention-npu   26.10.0               26.10.0
 ============================ ===================== =============================
 
 
-The A2/A3 SGLang image uses CANN ``8.5.0``, Python ``3.11``, torch ``2.8.0``,
-torch_npu ``2.8.0.post2``, SGLang ``v0.5.10``, and sgl-kernel-npu ``2026.02.01``.
-The training components of this SGLang image retain the original Dockerfile and are not included in this upgrade; transformers uses version ``5.10.4``.
+SGLang image versions
+----------------------
 
+The latest A3 and A5 images use SGLang ``1.0.0``, CANN ``9.1.0``, Python ``3.12``,
+torch ``2.10.0``, torch_npu ``2.10.0.post7``, and sgl-kernel-npu ``2026.11.0.post8``.
 
+The verl v0.9.1 release images for A2 and A3 use SGLang ``0.5.10``, CANN ``8.5.0``,
+Python ``3.11``, torch ``2.8.0``, torch_npu ``2.8.0.post2``, and sgl-kernel-npu ``2026.02.01``.
 
 
 .. _ascend-dockerfile-list:
@@ -109,10 +124,10 @@ A3            9.2.1                     vLLM                `Dockerfile.ascend_9
 A2            9.1.0                     vLLM                `Dockerfile.ascend_9.1.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a2>`_                    
 A3            9.1.0                     vLLM                `Dockerfile.ascend_9.1.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a3>`_                    
 950PR&950DT   9.1.0                     vLLM                `Dockerfile.ascend_9.1.0_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5>`_                    
+A3            9.1.0                     SGLang              `Dockerfile.ascend.sglang_9.1.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a3>`_
+950PR&950DT   9.1.0                     SGLang              `Dockerfile.ascend.sglang_9.1.0_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a5>`_
 A2            8.5.0                     vLLM                `Dockerfile.ascend_8.5.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2>`_                    
 A3            8.5.0                     vLLM                `Dockerfile.ascend_8.5.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a3>`_                    
-A2            8.5.0                     SGLang              `Dockerfile.ascend.sglang_8.5.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2>`_      
-A3            8.5.0                     SGLang              `Dockerfile.ascend.sglang_8.5.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3>`_      
 A2            8.3.RC1                   vLLM                `Dockerfile.ascend_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a2>`_                
 A3            8.3.RC1                   vLLM                `Dockerfile.ascend_8.3.rc1_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a3>`_                
 A2            8.3.RC1                   SGLang              `Dockerfile.ascend.sglang_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a2>`_  

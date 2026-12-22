@@ -50,10 +50,14 @@ Release image names follow this pattern:
 
 ### Latest Images
 
+The SGLang 1.0.0 images do not support A2 (910B). For SGLang on A2, use the
+verl v0.9.1 release image with SGLang 0.5.10 listed below.
+
 **Device / CANN Base Image / Inference Backend / Image Tag / Dockerfile**
 
 - A2 — 9.2.1 — vLLM — `latest-vllm-910b-ubuntu` — [Dockerfile.ascend_9.2.1_a2](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a2)
 - A3 — 9.2.1 — vLLM — `latest-vllm-a3-ubuntu` — [Dockerfile.ascend_9.2.1_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a3)
+- A3 — 9.1.0 — SGLang — `latest-sglang-a3-ubuntu` — [Dockerfile.ascend.sglang_9.1.0_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a3)
 - A5 — 9.1.0 — SGLang — `latest-sglang-950-ubuntu` — [Dockerfile.ascend.sglang_9.1.0_a5](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a5)
 
 ### verl Latest  Release Images

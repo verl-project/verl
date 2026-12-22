@@ -1,7 +1,7 @@
 昇腾镜像说明
 ===================================
 
-Last updated: 12/01/2026.
+Last updated: 12/22/2026.
 
 
 镜像获取与公开镜像地址
@@ -24,14 +24,26 @@ verl v0.9.1 的 vLLM 镜像使用 CANN 9.1.0、Python 3.12 和 vLLM 0.23.0，支
 镜像硬件支持
 -----------------------------------
 
+.. important::
+
+   SGLang 1.0.0 镜像仅支持 A3 和 A5（950），不支持 A2（910B）。
+   A2 使用 vLLM 时请选择 ``latest-vllm-910b-ubuntu``。如需 SGLang，
+   请拉取包含 SGLang 0.5.10 的 verl v0.9.1 发布镜像：
+
+   .. code-block:: bash
+
+      docker pull quay.io/ascend/verl:verl-sglang-8.5.0-910b-ubuntu22.04-py3.11-v0.9.1
+
 Atlas A2训练系列产品
   对应 ``Dockerfile.ascend_9.2.1_a2`` / ``latest-vllm-910b-ubuntu``
 
 Atlas A3训练系列产品
-  对应 ``Dockerfile.ascend_9.2.1_a3`` / ``latest-vllm-a3-ubuntu``
+  * ``Dockerfile.ascend_9.2.1_a3`` / ``latest-vllm-a3-ubuntu``
+  * ``Dockerfile.ascend.sglang_9.1.0_a3`` / ``latest-sglang-a3-ubuntu``
 
 Ascend 950PR&950DT系列产品
-  对应 ``Dockerfile.ascend_9.2.1_a5`` / ``latest-vllm-950-ubuntu``
+  * ``Dockerfile.ascend_9.2.1_a5`` / ``latest-vllm-950-ubuntu``
+  * ``Dockerfile.ascend.sglang_9.1.0_a5`` / ``latest-sglang-950-ubuntu``
 
 构建前需按对应的 CANN 版本核对最低驱动/固件版本要求。
 
@@ -84,11 +96,14 @@ flash-linear-attention-npu 26.10.0              26.10.0
 ========================== ==================== ======================================
 
 
-A2/A3 SGLang 镜像使用 CANN ``8.5.0``、Python ``3.11``、torch ``2.8.0``、
-torch_npu ``2.8.0.post2``、SGLang ``v0.5.10`` 和 sgl-kernel-npu ``2026.02.01``。
-该 SGLang 镜像的训练组件沿用原 Dockerfile，未参与本次升级；transformers 使用 ``5.10.4``。
+SGLang 镜像版本
+----------------------
 
+A3 和 A5 的最新镜像使用 SGLang ``1.0.0``、CANN ``9.1.0``、Python ``3.12``、
+torch ``2.10.0``、torch_npu ``2.10.0.post7`` 和 sgl-kernel-npu ``2026.11.0.post8``。
 
+A2 和 A3 的 verl v0.9.1 发布镜像使用 SGLang ``0.5.10``、CANN ``8.5.0``、Python ``3.11``、
+torch ``2.8.0``、torch_npu ``2.8.0.post2`` 和 sgl-kernel-npu ``2026.02.01``。
 
 
 .. _ascend-dockerfile-list:
@@ -107,10 +122,10 @@ A3              9.2.1                  vLLM            `Dockerfile.ascend_9.2.1_
 A2              9.1.0                  vLLM            `Dockerfile.ascend_9.1.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a2>`_
 A3              9.1.0                  vLLM            `Dockerfile.ascend_9.1.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a3>`_
 950PR&950DT     9.1.0                  vLLM            `Dockerfile.ascend_9.1.0_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5>`_
+A3              9.1.0                  SGLang          `Dockerfile.ascend.sglang_9.1.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a3>`_
+950PR&950DT     9.1.0                  SGLang          `Dockerfile.ascend.sglang_9.1.0_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a5>`_
 A2              8.5.0                  vLLM            `Dockerfile.ascend_8.5.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2>`_
 A3              8.5.0                  vLLM            `Dockerfile.ascend_8.5.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a3>`_
-A2              8.5.0                  SGLang          `Dockerfile.ascend.sglang_8.5.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2>`_
-A3              8.5.0                  SGLang          `Dockerfile.ascend.sglang_8.5.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3>`_
 A2              8.3.RC1                vLLM            `Dockerfile.ascend_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a2>`_
 A3              8.3.RC1                vLLM            `Dockerfile.ascend_8.3.rc1_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a3>`_
 A2              8.3.RC1                SGLang          `Dockerfile.ascend.sglang_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a2>`_

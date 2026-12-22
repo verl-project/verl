@@ -1,7 +1,7 @@
 Ascend Installation Guide
 =========================
 
-Last updated: 11/17/2026.
+Last updated: 12/22/2026.
 
 .. contents:: Contents
    :local:
@@ -100,7 +100,10 @@ We recommend using the existing image provided by `quay.io/ascend/verl <https://
 If you need a custom environment, you can also build the image yourself based on the Dockerfile. For methods to obtain, build, and use the image, refer to
 `Ascend Image Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/dockerfile_build_guidance.html>`_\ .
 
-If you are an A2 user, use the 910b tag in the image guide. For example, the verl v0.9.1 image for A3 contains CANN 9.1.0 and vLLM 0.23.0:
+The SGLang 1.0.0 images do not support A2 (910B). On A2, use ``latest-vllm-910b-ubuntu``
+for vLLM or the verl v0.9.1 release image with SGLang 0.5.10.
+
+The following example pulls the verl v0.9.1 image for A3 with CANN 9.1.0 and vLLM 0.23.0:
 
 .. code-block:: bash
 
@@ -222,7 +225,7 @@ When using transformers, if a large number of deprecation alias warnings appear,
    export TRANSFORMERS_VERBOSITY=error
 
 3. Custom installation - SGLang + FSDP/Megatron
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Key Version Support and Dependencies
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -246,7 +249,7 @@ MindSpeed       ``core_r0.18.0``                     Adaptation and optimization
 The Ascend Megatron dependency combination is based on ``install_sglang_mcore_npu.sh``:
 Megatron-LM, MindSpeed, and MegatronAdaptor use ``core_r0.18.0``,
 Megatron-Bridge uses ``v0.5.0``; MindSpeed-Bridge uses the default branch of the repository,
-and currently does not use a fixed tag or commit. The SGLang installation script and the current CI image build file use the same combination.
+and currently does not use a fixed tag or commit. This script installs SGLang 0.5.10 and uses different dependencies from the SGLang 1.0.0 images.
 
 
 Pre-installation Preparation (HDK & CANN)
@@ -286,7 +289,7 @@ We provide a conda-based one-click deployment `installation script <https://gith
    torch 2.8.0, and CANN 8.5.0, and the download URL defaults to A3 (``-a3-${ARCH}.zip``).
    Before running the script, A2 users need to select from
    `2026.02.01 release <https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.02.01>`_
-   the corresponding ``910b`` package (``-910b-${ARCH}.zip``), or use the A2 SGLang image.
+   the corresponding ``910b`` package (``-910b-${ARCH}.zip``), or use the verl v0.9.1 SGLang image for A2.
    For other Python configurations (for example, 3.12), you need to separately select or compile a wheel that matches the interpreter, torch, and CANN.
    This path installs ``triton-ascend==3.2.2`` through ``requirements-npu.txt``,
    and you should not directly replace it with the vLLM path dependency version.
