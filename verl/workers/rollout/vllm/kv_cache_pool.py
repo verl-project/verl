@@ -462,6 +462,8 @@ class MooncakeMasterActor:
         self._address: str | None = None
 
     def start(self, master_cfg: dict | MooncakeMasterConfig) -> str:
+        if self._address is not None:
+            return self._address
         mooncake_master = MooncakeMasterConfig(**dict(master_cfg))
         ip = ray.util.get_node_ip_address().strip("[]")
         pick_port = mooncake_master.port in (None, 0)
@@ -514,6 +516,7 @@ class MooncakeMasterActor:
         proc = getattr(self, "_proc", None)
         if proc is not None:
             proc.stop()
+        self._address = None
 
     def __del__(self) -> None:
         try:
@@ -529,27 +532,19 @@ def setup_kv_cache_pool(rollout_cfg) -> None:
         return
 
     name = f"verl_mooncake_master_{ray.get_runtime_context().get_job_id()}"
-    try:
-        actor = ray.get_actor(name)
-    except ValueError:
-        driver_node = ray.get_runtime_context().get_node_id()
-        actor = (
-            ray.remote(MooncakeMasterActor)
-            .options(
-                name=name,
-                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=driver_node, soft=False),
-            )
-            .remote()
+    driver_node = ray.get_runtime_context().get_node_id()
+    actor = (
+        ray.remote(MooncakeMasterActor)
+        .options(
+            name=name,
+            get_if_exists=True,
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=driver_node, soft=False),
         )
-        try:
-            master_cfg = OmegaConf.to_container(pool.mooncake_master, resolve=True)
-            address = ray.get(actor.start.remote(master_cfg))
-        except Exception:
-            ray.kill(actor)
-            raise
-        atexit.register(_stop_master_on_exit, actor)
-    else:
-        address = ray.get(actor.get_address.remote())
+        .remote()
+    )
+    master_cfg = OmegaConf.to_container(pool.mooncake_master, resolve=True)
+    address = ray.get(actor.start.remote(master_cfg))
     if not address:
         raise RuntimeError(f"mooncake_master actor {name!r} has no address")
+    atexit.register(_stop_master_on_exit, actor)
     OmegaConf.update(rollout_cfg, "kv_cache_pool.mooncake_master.address", address, force_add=True)

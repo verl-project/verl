@@ -122,11 +122,20 @@ Or as a Hydra CLI override:
 
 verl does not set `PYTHONHASHSEED` on this path. Start the rollout server and its
 vLLM workers with `PYTHONHASHSEED=0`. `main_ppo` forwards `PYTHONHASHSEED` to Ray
-actors only when the driver process already has it. A `ray job submit` runtime
-env does not inherit the submit shell, so put the variable in that runtime env:
+actors only when the driver process already has it. For a direct driver launch,
+export the variable in the shell that starts `main_ppo`:
 
 ```bash
 export PYTHONHASHSEED=0
+```
+
+A `ray job submit` runtime env does not inherit the submit shell. Put the
+variable in the runtime environment file passed to that job, typically
+`verl/trainer/runtime_env.yaml`:
+
+```yaml
+env_vars:
+  PYTHONHASHSEED: "0"
 ```
 
 ## RL correctness: hard reset on every weight update

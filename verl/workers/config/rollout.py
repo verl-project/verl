@@ -218,14 +218,18 @@ _SALTED_VLLM_KV_CONNECTORS = (
 
 
 def _last_cli_bool(mapping, name: str) -> bool | None:
-    """Return the last boolean CLI value for ``name``, accepting hyphen or underscore keys."""
+    """Return the boolean CLI value for ``name``, preferring the hyphen key over the underscore key."""
     if not mapping:
         return None
-    found = None
+    underscore_value = None
+    hyphen_value = None
     for key, value in mapping.items():
         if isinstance(value, bool) and str(key).replace("-", "_") == name:
-            found = value
-    return found
+            if "-" in str(key):
+                hyphen_value = value
+            else:
+                underscore_value = value
+    return hyphen_value if hyphen_value is not None else underscore_value
 
 
 def _has_kv_transfer_payload(mapping) -> bool:

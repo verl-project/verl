@@ -501,6 +501,21 @@ def test_actor_start_formats_ipv6_address():
     actor.stop()
 
 
+def test_actor_start_returns_existing_address():
+    actor = _make_actor()
+    fake = _fake_popen()
+    with (
+        patch("ray.util.get_node_ip_address", return_value="10.0.0.1"),
+        patch("subprocess.Popen", return_value=fake) as popen,
+        patch("verl.workers.rollout.vllm.kv_cache_pool.probe_tcp"),
+    ):
+        first = actor.start({"port": 50051})
+        second = actor.start({"port": 50051})
+    assert first == second == "10.0.0.1:50051"
+    popen.assert_called_once()
+    actor.stop()
+
+
 _DRIVER_NODE_ID = "a" * 56
 _MASTER_ADDRESS = "10.0.0.1:50051"
 
@@ -517,24 +532,17 @@ def _rollout_cfg(*, enabled=True, auto_start=True):
 
 
 @contextmanager
-def _patch_setup_ray(*, get_actor_side_effect="missing"):
+def _patch_setup_ray():
     runtime = MagicMock()
     runtime.get_job_id.return_value = "job-1"
     runtime.get_node_id.return_value = _DRIVER_NODE_ID
     actor = MagicMock()
-    actor.get_address.remote.return_value = "addr-ref"
     actor.start.remote.return_value = "start-ref"
     options_handle = MagicMock()
     options_handle.remote.return_value = actor
     actor_cls = MagicMock()
     actor_cls.options.return_value = options_handle
-    get_actor_kwargs = {"return_value": actor}
-    if get_actor_side_effect == "missing":
-        get_actor_kwargs["side_effect"] = ValueError("not found")
-    elif get_actor_side_effect is not None:
-        get_actor_kwargs["side_effect"] = get_actor_side_effect
     with (
-        patch("ray.get_actor", **get_actor_kwargs) as get_actor,
         patch("ray.get", return_value=_MASTER_ADDRESS) as ray_get,
         patch("ray.get_runtime_context", return_value=runtime) as runtime_ctx,
         patch("ray.kill") as kill,
@@ -542,7 +550,6 @@ def _patch_setup_ray(*, get_actor_side_effect="missing"):
         patch("verl.workers.rollout.vllm.kv_cache_pool.ray.remote", return_value=actor_cls),
     ):
         yield SimpleNamespace(
-            get_actor=get_actor,
             ray_get=ray_get,
             runtime=runtime_ctx,
             kill=kill,
@@ -560,13 +567,14 @@ def test_setup_kv_cache_pool_disabled_skips_ray():
     p.runtime.assert_not_called()
 
 
-def test_setup_kv_cache_pool_creates_named_actor_on_miss():
+def test_setup_kv_cache_pool_gets_or_creates_named_actor():
     cfg = _rollout_cfg()
     with _patch_setup_ray() as p:
         setup_kv_cache_pool(cfg)
     p.options.assert_called_once()
     kwargs = p.options.call_args.kwargs
     assert kwargs["name"] == "verl_mooncake_master_job-1"
+    assert kwargs["get_if_exists"] is True
     strategy = kwargs["scheduling_strategy"]
     assert isinstance(strategy, NodeAffinitySchedulingStrategy)
     assert strategy.node_id == _DRIVER_NODE_ID
@@ -574,19 +582,6 @@ def test_setup_kv_cache_pool_creates_named_actor_on_miss():
     p.actor.start.remote.assert_called_once()
     assert cfg.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
     p.atexit_reg.assert_called_once_with(_stop_master_on_exit, p.actor)
-    p.kill.assert_not_called()
-
-
-def test_setup_kv_cache_pool_reuses_existing_actor():
-    cfg = _rollout_cfg()
-    with _patch_setup_ray(get_actor_side_effect=None) as p:
-        setup_kv_cache_pool(cfg)
-    p.get_actor.assert_called_once_with("verl_mooncake_master_job-1")
-    p.options.assert_not_called()
-    p.actor.get_address.remote.assert_called_once()
-    p.actor.start.remote.assert_not_called()
-    assert cfg.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
-    p.atexit_reg.assert_not_called()
 
 
 def test_stop_master_on_exit_is_best_effort():
@@ -606,9 +601,9 @@ def test_stop_master_on_exit_is_best_effort():
     ray_get.assert_called_once_with("stop-ref", timeout=10)
 
 
-def test_setup_kv_cache_pool_rejects_reused_actor_without_address():
+def test_setup_kv_cache_pool_rejects_actor_without_address():
     cfg = _rollout_cfg()
-    with _patch_setup_ray(get_actor_side_effect=None) as p:
+    with _patch_setup_ray() as p:
         p.ray_get.return_value = None
         with pytest.raises(RuntimeError, match="has no address"):
             setup_kv_cache_pool(cfg)
@@ -621,13 +616,13 @@ def test_setup_kv_cache_pool_auto_start_false_skips_actor():
     assert cfg.kv_cache_pool.mooncake_master.address is None
 
 
-def test_setup_kv_cache_pool_kills_actor_if_start_fails():
+def test_setup_kv_cache_pool_keeps_actor_if_start_fails():
     cfg = _rollout_cfg()
     with _patch_setup_ray() as p:
         p.ray_get.side_effect = RuntimeError("start failed")
         with pytest.raises(RuntimeError, match="start failed"):
             setup_kv_cache_pool(cfg)
-    p.kill.assert_called_once_with(p.actor)
+    p.kill.assert_not_called()
     p.atexit_reg.assert_not_called()
     assert cfg.kv_cache_pool.mooncake_master.address is None
 
