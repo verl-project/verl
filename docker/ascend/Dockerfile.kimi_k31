@@ -1,18 +1,20 @@
 # Build context: repository root. Public sources and validation: kimi_k31/README.md.
-ARG BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.30.0.post2-a5
+ARG BASE_IMAGE=quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
 FROM ${BASE_IMAGE}
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 WORKDIR /opt
-ARG VLLM_REF=v0.30.0
-ARG VLLM_ASCEND_REF=v0.30.0.post2
-ARG FSDPTURBO_REF=1d37d213074f0e140137be3abdeb807e732cf05b
+ARG VLLM_REF=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
+ARG VLLM_ASCEND_REF=f76408ca5744871adfe43a15a31a458d973b45fd
+ARG FSDPTURBO_REF=f904bd85a54be5c6f2b1e83b0acd15e8719020a8
 ARG FLA_NPU_REF=3ecae21d8a69f3a88ec657fc295a028b211b9da5
-ARG SOC_VERSION=ascend950dt_9582
+ARG KIMI_SOC_VERSION=ascend950dt_9581
 ARG MAX_JOBS=16
+ARG GITHUB_ARCHIVE_BASE=https://codeload.github.com
+ARG PIP_INDEX_URL=https://repo.huaweicloud.com/repository/pypi/simple
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake git ninja-build libnuma-dev pkg-config && \
+        build-essential cmake gawk git ninja-build libnuma-dev pkg-config && \
     rm -rf /var/lib/apt/lists/* && \
-    python -m pip install --no-cache-dir build packaging wheel 'setuptools==80.10.2' setuptools-scm
+    python3 -m pip install --no-cache-dir build packaging wheel 'setuptools==83.0.0' setuptools-scm
 
 # Resolve public refs and retain exact source commits in the resulting image.
 RUN for spec in \
@@ -21,61 +23,79 @@ RUN for spec in \
         "FSDPTurbo https://gitcode.com/Ascend/FSDPTurbo.git ${FSDPTURBO_REF}" \
         "fla-npu https://github.com/flashserve/flash-linear-attention-npu.git ${FLA_NPU_REF}"; do \
         read -r name url ref <<< "$spec"; \
-        git init "/opt/$name"; \
-        git -C "/opt/$name" remote add origin "$url"; \
-        git -C "/opt/$name" fetch --depth 1 origin "$ref"; \
-        git -C "/opt/$name" checkout --detach FETCH_HEAD; \
-        git -C "/opt/$name" submodule update --init --recursive --depth 1; \
-        printf '%s %s\n' "$url" "$(git -C "/opt/$name" rev-parse HEAD)" >> /opt/kimi-source-refs.txt; \
-    done
+        case "$url" in \
+            https://github.com/*.git) \
+                repo_path="${url#https://github.com/}"; repo_path="${repo_path%.git}"; \
+                curl --ipv4 --fail --location --retry 3 --connect-timeout 20 --max-time 900 \
+                    "${GITHUB_ARCHIVE_BASE}/$repo_path/tar.gz/$ref" --output "/tmp/$name.tar.gz"; \
+                mkdir -p "/opt/$name"; \
+                tar -xzf "/tmp/$name.tar.gz" -C "/opt/$name" --strip-components=1; \
+                sha256sum "/tmp/$name.tar.gz" >> /opt/kimi-source-archives.txt; \
+                rm "/tmp/$name.tar.gz" ;; \
+            *) \
+                git init "/opt/$name"; \
+                git -C "/opt/$name" remote add origin "$url"; \
+                git -C "/opt/$name" fetch --depth 1 origin "$ref"; \
+                git -C "/opt/$name" checkout --detach FETCH_HEAD; \
+                git -C "/opt/$name" submodule update --init --recursive --depth 1 ;; \
+        esac; \
+        printf '%s %s\n' "$url" "$ref" >> /opt/kimi-source-refs.txt; \
+    done && \
+    catlass_path=/opt/vllm-ascend/csrc/third_party/catlass && \
+    catlass_url=$(git config -f /opt/vllm-ascend/.gitmodules --get submodule.csrc/third_party/catlass.url) && \
+    catlass_ref=$(git config -f /opt/vllm-ascend/.gitmodules --get submodule.csrc/third_party/catlass.commit) && \
+    git init "$catlass_path" && \
+    git -C "$catlass_path" remote add origin "$catlass_url" && \
+    git -C "$catlass_path" fetch --depth 1 origin "$catlass_ref" && \
+    git -C "$catlass_path" checkout --detach FETCH_HEAD && \
+    test -d "$catlass_path/include" && \
+    printf '%s %s\n' "$catlass_url" "$catlass_ref" >> /opt/kimi-source-refs.txt
 
 # Keep the official image's matching Torch/TorchNPU/CANN stack.
-RUN python -m pip freeze | \
-        sed -n -E '/^(torch|torch-npu|torch_npu|torchvision|triton-ascend|triton_ascend)==/p' \
+RUN python3 -m pip freeze | \
+        sed -n -E '/^(torch|torch-npu|torch_npu|torchvision|numpy|triton-ascend|triton_ascend)==/p' \
         > /opt/kimi-stack-constraints.txt && \
-    python -m pip install --no-cache-dir -c /opt/kimi-stack-constraints.txt \
-        'transformers==5.16.1' accelerate datasets pillow safetensors tiktoken einops pyyaml psutil ninja
+    python3 -m pip install --no-cache-dir -c /opt/kimi-stack-constraints.txt \
+        'transformers==5.19.0' 'pyarrow>=19.0.0,<=24.0.0' accelerate datasets pillow safetensors tiktoken einops pyyaml psutil ninja
 
 # Rebuild the rollout backends and their Ascend kernels from public source.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     cd /opt/vllm && \
-    VLLM_TARGET_DEVICE=empty MAX_JOBS=${MAX_JOBS} \
-        python -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/kimi-wheels . && \
-    python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/kimi-wheels/vllm-*.whl && \
+    VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.34.0 MAX_JOBS=${MAX_JOBS} \
+        python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/kimi-wheels . && \
+    python3 -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/kimi-wheels/vllm-*.whl && \
     cd /opt/vllm-ascend && \
-    python -m pip install --no-cache-dir -c /opt/kimi-stack-constraints.txt -r requirements.txt && \
-    COMPILE_CUSTOM_KERNELS=1 SOC_VERSION=${SOC_VERSION} MAX_JOBS=${MAX_JOBS} \
-        python -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/kimi-wheels . && \
-    python -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/kimi-wheels/vllm_ascend-*.whl
+    python3 -m pip install --no-cache-dir -c /opt/kimi-stack-constraints.txt -r requirements.txt && \
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.34.0rc1 COMPILE_CUSTOM_KERNELS=1 SOC_VERSION=${KIMI_SOC_VERSION} MAX_JOBS=${MAX_JOBS} \
+        python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/kimi-wheels . && \
+    python3 -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/kimi-wheels/vllm_ascend-*.whl
 
 # Compile the A5 KDA/short-convolution backend, rather than copying installed kernels.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     cd /opt/fla-npu && \
-    python -m pip install --no-cache-dir -c /opt/kimi-stack-constraints.txt -r requirements.txt && \
-    FLA_NPU_SOC=ascend950 MAX_JOBS=${MAX_JOBS} python scripts/build_wheel.py && \
-    python -m pip install --no-cache-dir --force-reinstall --no-deps dist/*.whl && \
-    python -c 'import importlib.util,pathlib; p=pathlib.Path(importlib.util.find_spec("fla_npu").origin).parent/"opp/vendors/fla_npu_transformer"; assert p.is_dir(), p; pathlib.Path("/opt/fla-npu-opp").symlink_to(p)'
+    python3 -m pip install --no-cache-dir -c /opt/kimi-stack-constraints.txt -r requirements.txt && \
+    FLA_NPU_SOC=ascend950 MAX_JOBS=${MAX_JOBS} python3 scripts/build_wheel.py && \
+    python3 -m pip install --no-cache-dir --force-reinstall --no-deps dist/*.whl && \
+    python3 -c 'import importlib.util,pathlib; p=pathlib.Path(importlib.util.find_spec("fla_npu").origin).parent/"opp/vendors/fla_npu_transformer"; assert p.is_dir(), p; pathlib.Path("/opt/fla-npu-opp").symlink_to(p)'
 
-# Make the former server-only native-indexer dtype fix explicit and reviewable.
-COPY docker/ascend/kimi_k31/fsdpturbo-indexer-dtype.patch /tmp/
+# Install the native backend without carrying dependency patches in verl.
 RUN cd /opt/FSDPTurbo && \
-    git apply --check /tmp/fsdpturbo-indexer-dtype.patch && \
-    git apply /tmp/fsdpturbo-indexer-dtype.patch && \
-    python -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/kimi-wheels . && \
-    python -m pip install --no-cache-dir --no-deps /tmp/kimi-wheels/fsdp_turbo-*.whl
+    python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/kimi-wheels . && \
+    python3 -m pip install --no-cache-dir --force-reinstall --no-deps /tmp/kimi-wheels/fsdp_turbo-*.whl
 
 # Build the checked-out PR. Do not replace it with a remote default branch.
 COPY . /opt/verl
-RUN sed '/^triton-ascend==/d' /opt/verl/requirements-npu.txt > /tmp/verl-requirements.txt && \
-    python -m pip install --no-cache-dir -c /opt/kimi-stack-constraints.txt -r /tmp/verl-requirements.txt && \
-    python -m pip install --no-cache-dir --no-deps /opt/verl && \
+RUN sed -E '/^(triton-ascend==|numpy<)/d' /opt/verl/requirements-npu.txt > /tmp/verl-requirements.txt && \
+    python3 -m pip install --no-cache-dir -c /opt/kimi-stack-constraints.txt -r /tmp/verl-requirements.txt && \
+    python3 -m pip install --no-cache-dir --no-deps /opt/verl && \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    python /opt/verl/docker/ascend/kimi_k31/check_runtime.py && \
-    python -m pip freeze > /opt/kimi-python-packages.txt && \
-    rm -rf /tmp/kimi-wheels /tmp/fsdpturbo-indexer-dtype.patch /tmp/verl-requirements.txt
+    python3 /opt/verl/docker/ascend/kimi_k31/check_runtime.py && \
+    python3 -m pip freeze > /opt/kimi-python-packages.txt && \
+    rm -rf /tmp/kimi-wheels /tmp/verl-requirements.txt
 
 ENV PYTHONUNBUFFERED=1 \
     PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
 WORKDIR /opt/verl
-ENTRYPOINT ["/bin/bash", "/opt/verl/docker/ascend/kimi_k31/entrypoint.sh"]
+# Environment initialization belongs to the training launcher.
+ENTRYPOINT []
 CMD ["/bin/bash"]

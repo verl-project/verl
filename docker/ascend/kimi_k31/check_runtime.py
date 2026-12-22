@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the source-built Python/operator interface without allocating an NPU."""
 
+import ast
 import importlib
 import importlib.metadata
 import inspect
 import json
+from pathlib import Path
 
 import fla_npu  # noqa: F401
 import torch_npu
@@ -15,18 +17,34 @@ from vllm.plugins import load_general_plugins
 
 load_general_plugins()
 supported = set(ModelRegistry.get_supported_archs())
-kimi_architectures = supported.intersection(
-    {"KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration", "KimiK31ProForConditionalGeneration"}
-)
-if not kimi_architectures:
-    raise RuntimeError("The selected public vLLM/vLLM-Ascend refs do not register a Kimi K3.1 rollout architecture")
+rollout_architecture = "KimiK31ForConditionalGeneration"
+if rollout_architecture not in supported:
+    raise RuntimeError(f"The selected public vLLM/vLLM-Ascend refs do not register {rollout_architecture}")
+
+# A K3 registry entry alone also passes on older MLA-only backends. Verify the
+# public K3.1 DSA implementation and decoder dispatch without allocating an NPU.
+model_spec = importlib.util.find_spec("vllm_ascend.models.kimi_k3.kimi_k3")
+if model_spec is None:
+    raise RuntimeError("The selected public Ascend source has no Kimi K3.1 DSA implementation")
+tree = ast.parse(Path(model_spec.origin).read_text())
+classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+decoder = classes.get("AscendKimiDecoderLayer")
+if (
+    "AscendKimiDSAAttention" not in classes
+    or decoder is None
+    or not any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "AscendKimiDSAAttention"
+        for node in ast.walk(decoder)
+    )
+):
+    raise RuntimeError("Kimi K3.1 requires DSA decoder dispatch; an MLA-only K3 backend is insufficient")
 
 for operation in ("npu_lightning_indexer", "npu_sparse_flash_attention", "npu_sparse_flash_attention_grad"):
     if not callable(getattr(torch_npu, operation, None)):
         raise RuntimeError(f"The official image's TorchNPU is missing {operation}")
 
 print("K31_NATIVE_MODEL", inspect.getfile(KimiK31ProForConditionalGeneration))
-print("K31_ROLLOUT_ARCHITECTURES", sorted(kimi_architectures))
+print("K31_ROLLOUT_ARCHITECTURE", rollout_architecture)
 versions = {}
 for package in ("torch", "torch-npu", "transformers", "vllm", "vllm-ascend", "fsdp-turbo"):
     versions[package] = importlib.metadata.version(package)
