@@ -444,6 +444,11 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         # three collectives per parameter).
         self.batch_gather = int(batch_gather)
 
+    def invalidate_delta_baseline(self) -> None:
+        """Force the next send_weights to re-establish a dense baseline."""
+        self._shard_seeded = False
+        self._steady_count = 0
+
     def _verify_due(self) -> bool:
         """True on every K-th steady sync when constructed with ``verify_every=K``."""
         if self.verify_every <= 0:

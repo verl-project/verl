@@ -195,3 +195,108 @@ async def test_d2h_snapshot_is_published_before_rollout_consumes_it():
         torch.testing.assert_close(received["weight"], expected)
     finally:
         ray.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_delta_sharded_retry_after_failed_commit_reseeds_densely():
+    """When _commit_update fails with _weights_dirty=True, the next update_weights
+    call must invalidate the trainer's delta baseline so the rollout receives a full seed."""
+    from collections import deque
+    from types import SimpleNamespace as NS
+
+    from verl.checkpoint_engine import delta_checkpoint_engine as delta
+    from verl.workers.engine.spec import ShardSpec
+    from verl.workers.engine.utils import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
+    from verl.workers.rollout.sglang.utils.delta_loader import apply_delta
+
+    Delta = delta.DeltaShardedCheckpointEngine
+    orig_dev = delta.get_device_name
+    delta.get_device_name = lambda: "cpu"
+    try:
+        w = torch.zeros(4, dtype=torch.bfloat16)
+        live = torch.full_like(w, -1)
+        snaps = {}
+
+        def shards():
+            yield "proj.weight", w, ShardSpec(full_shape=w.shape)
+
+        actor = NS(
+            get_per_tensor_param=lambda: (iter([("proj.weight", w)]), None),
+            prime_delta_snapshots=lambda: prime_delta_snapshots(shards(), snaps, pin=False),
+            get_per_tensor_param_delta_shard=lambda: (hf_delta_export(shards(), snaps, _hf_entry_identity), None),
+        )
+        meta, data = deque(), deque()
+        tx, rx = object.__new__(Delta), object.__new__(Delta)
+        tx.rank, tx.is_master, tx._shard_seeded = 0, True, False
+        tx.batch_gather, tx.bucket_size, tx.verify_every = 1, 1024, 0
+        tx.topic, tx.encoding, tx.rollout_dtype = "cpu", "indices", w.dtype
+        tx.socket = NS(send_string=lambda *a, **kw: None, send_pyobj=meta.append)
+        tx._bcast_send = lambda t: data.append(t.clone())
+        tx._release_staging_pool = lambda *_: None
+        rx.rank = 1
+        rx.socket = NS(recv_string=lambda: tx.topic, recv_pyobj=meta.popleft)
+        rx._bcast_recv = lambda t: t.copy_(data.popleft())
+
+        fail = False
+        resumes = []
+
+        def load_weights(pairs):
+            for name, tensor in pairs:
+                assert name == "proj.weight"
+                if fail:
+                    raise RuntimeError("injected apply failure")
+                live.copy_(tensor)
+
+        async def receive(step):
+            for named, _ in rx.receive_weights(step):
+                apply_delta(NS(load_weights=load_weights), named)
+
+        async def resume():
+            resumes.append(live.clone())
+
+        async def noop():
+            pass
+
+        def execute_checkpoint_engine(methods):
+            if methods == ["invalidate_delta_baseline"]:
+                tx.invalidate_delta_baseline()
+                f = asyncio.get_running_loop().create_future()
+                f.set_result(None)
+                return [f]
+            return []
+
+        group = NS(
+            world_size=1,
+            execute_checkpoint_engine=execute_checkpoint_engine,
+            update_weights=lambda global_steps: [receive(global_steps)],
+            resume_generation=resume,
+            resume_kv_cache=noop,
+        )
+        m = object.__new__(CheckpointEngineManager)
+        m.backend, m.backend_cls, m._update_ticket = "delta_sharded", Delta, None
+        m.replicas, m.actor_wg = [group], group
+        m._weights_dirty, m._applied_global_steps = False, None
+
+        async def submit(global_steps):
+            sent = asyncio.get_running_loop().create_future()
+            sent.set_result(await tx.send_weights(actor, global_steps=global_steps))
+            task = asyncio.create_task(m._commit_update(group, [sent], global_steps))
+            return NS(wait_committed=lambda: task)
+
+        m.submit_update = submit
+        await m.update_weights(global_steps=0)
+        assert torch.equal(live, w) and len(resumes) == 1
+
+        w[1], fail = 7, True
+        with pytest.raises(RuntimeError, match="injected apply failure"):
+            await m.update_weights(global_steps=1)
+        assert m._weights_dirty and m._applied_global_steps == 0
+
+        fail = False
+        metrics = await m.update_weights(global_steps=1)
+        assert metrics["checkpoint_engine/flushes"] >= 1
+        assert not m._weights_dirty
+        assert m._applied_global_steps == 1
+        assert len(resumes) == 2 and torch.equal(resumes[-1], w)
+    finally:
+        delta.get_device_name = orig_dev

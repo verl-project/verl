@@ -153,6 +153,9 @@ class CheckpointEngine(ABC):
     def set_rollout_layout(self, layout) -> None:  # noqa: B027
         """Receive this worker's :class:`~verl.workers.rollout.base.RolloutLayout` (or ``None``)."""
 
+    def invalidate_delta_baseline(self) -> None:  # noqa: B027
+        """Invalidate any cached sender delta baseline so the next sync reseeds densely."""
+
     @abstractmethod
     def prepare(self) -> dict[str, Any]:
         """Prepare checkpoint engine before each step send_weights/receive_weights.
@@ -753,6 +756,12 @@ class CheckpointEngineManager:
         if self._update_ticket is not None:
             await self._update_ticket.wait_committed()
 
+        if getattr(self, "_weights_dirty", False) and getattr(self, "actor_wg", None) is not None:
+            n = self.actor_wg.world_size
+            await asyncio.gather(
+                *self.actor_wg.execute_checkpoint_engine(["invalidate_delta_baseline"] * n)
+            )
+
         self._update_ticket = await self.submit_update(global_steps=global_steps)
         if self.backend_cls.support_publish_weights:
             published = await self._update_ticket.wait_published()
@@ -787,6 +796,10 @@ class CheckpointEngineManager:
             await self.release_kv_cache_replicas()
 
         n = self.actor_wg.world_size
+        if getattr(self, "_weights_dirty", False):
+            await asyncio.gather(
+                *self.actor_wg.execute_checkpoint_engine(["invalidate_delta_baseline"] * n)
+            )
         await asyncio.gather(
             *self.actor_wg.execute_checkpoint_engine(
                 ["configure_targets"] * n,
