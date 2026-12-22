@@ -18,7 +18,7 @@ flowchart TD
     opened["Pull request targeting main, v0.*"]
     opened --> lookup["Check target-branch maps from the past 14 days<br/>Prefer the latest complete map, then the broadest partial map"]
     lookup --> usable{"Usable baseline found?"}
-    usable -->|Yes| select["Compare the PR changes with the saved map and source"]
+    usable -->|Yes| select["Match verl/ changes against the saved map<br/>and tests/, scripts/, examples/ paths against workflow commands"]
     select -->|Success| covered["Keep recommended names listed in the path rules"]
     usable -->|No| fallback["Use path matches alone"]
     select -->|Selector fails| fallback
@@ -60,6 +60,10 @@ flowchart TD
 The daily run answers “Which parts of verl did each workflow exercise?” The PR run asks “Which workflows exercised code this PR changes, and which workflows do our path rules require?” The unit of selection is a whole GitHub Actions workflow. A selected workflow runs its usual jobs and tests.
 
 The daily collector calls the original Ascend workflows with `coverage_mode: true`. Each reusable workflow owns its jobs, environments, and commands, so editing a workload updates both daily collection and normal PR runs. The collector uses the verl adapter in `lb-actions/precision-test` to build the map once per collection and publishes it as `ascend-precision-map-<run-attempt>`.
+
+**Which changes can the selector find?** With a usable baseline, the selector matches changes in existing `verl/` files against recorded coverage. A new module can trigger recommendations indirectly when the PR changes a covered function to call it. The selector does not trace Python imports or calls, so changes confined to new files and new functions can still depend on path rules.
+
+The selector also scans workflow `run` blocks for paths under `tests/`, `scripts/` and `examples/`, then follows references in shell and Python scripts. Keep all three directories and `.github/workflows/` in the PR sparse checkout. For example, `python -m scripts.ascend_pytest` matches `scripts/ascend_pytest.py`, and a workflow that runs `tests/special_e2e/run_ppo_trainer_megatron.sh` can be recommended when `scripts/converter_hf_to_mcore.py` changes. A newly added test can match a directory named in a workflow, subject to that step's exclusions.
 
 **What crosses from one run to the next?** The baseline artifact contains the workflow-to-code map (`test_case_map.json`), the corresponding committed source tree (`covstub/verl/`), and an index recording the commit and available jobs. Before publishing, the collector validates the map and source snapshot and records `baseline_quality` in the map artifact's index. A complete baseline has mapped files for every enabled collection workflow and a complete archive for every expected job in those workflow definitions. The index lists missing map entries, missing archives and incomplete jobs. Explicitly paused jobs are excluded. A partial map can still be published if it covers an enabled workflow. [Collection workflow](../../../.github/workflows/coverage-collection-npu.yml)
 
