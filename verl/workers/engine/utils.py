@@ -21,6 +21,29 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
 
 
+def reduce_global_batch_counts(loss_mask: torch.Tensor, device, dp_group=None, all_reduce=True):
+    """Reduce valid token and sequence counts once, before splitting an optimizer window.
+
+    Packing/padding rows with no valid response tokens do not count as sequences.
+    ``all_reduce=False`` preserves logical DP=1 for replicated DCP batches.
+    """
+    dtype = torch.float64 if loss_mask.is_floating_point() else torch.int64
+    if loss_mask.is_nested:
+        values = loss_mask.values()
+        prefix = torch.nn.functional.pad((values > 0).to(torch.int64).cumsum(0), (1, 0))
+        num_tokens = values.sum(dtype=dtype)
+        num_seqs = (prefix[loss_mask.offsets()].diff() > 0).sum(dtype=dtype)
+    else:
+        seq_sums = loss_mask.sum(dim=-1, dtype=dtype)
+        num_tokens = seq_sums.sum()
+        num_seqs = (seq_sums > 0).sum(dtype=dtype)
+    counts = torch.stack([num_tokens, num_seqs]).to(device)
+    if all_reduce:
+        torch.distributed.all_reduce(counts, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+    num_tokens, num_seqs = counts.tolist()
+    return num_tokens, int(num_seqs)
+
+
 def pad_packed_inputs(
     input_ids_rmpad: torch.Tensor,
     position_ids_rmpad: torch.Tensor | None,

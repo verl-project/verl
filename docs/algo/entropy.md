@@ -1,6 +1,6 @@
 # Recipe: Entropy Mechanism
 
-Last updated: 06/27/2025.
+Last updated: 12/18/2026.
 
 
 <div align="center">
@@ -67,6 +67,31 @@ This paper addresses the entropy collapse issue in scaling reinforcement learnin
 
 Theoretically, we find entropy changes are driven by the covariance between action probability and logit updates, which correlates with advantage in Policy Gradient methods. High-probability, high-advantage actions reduce entropy, while rare, high-advantage actions increase it. Empirically, the covariance term remains positive, explaining entropy’s monotonic decline. To mitigate this, we propose ​​Clip-Cov​​ and ​​KL-Cov​​, which restrict updates for high-covariance tokens. These methods effectively prevent entropy collapse, and improve performance. 
 
+### Implementation tradeoff: micro-batch statistics
+
+The current `clip_cov` and `kl_cov` losses use the valid tokens in the current
+micro-batch to estimate the advantage and current-policy log-probability means.
+Clip-Cov computes its selection quota from that micro-batch's valid-token count
+and randomly selects eligible tokens within the configured covariance bounds,
+excluding tokens already clipped by PPO. KL-Cov selects the highest covariance
+scores using a quota computed from that same local token count.
+
+This deliberately substitutes partial statistics for statistics over the complete
+optimizer-update mini-batch across its DP group. It retains the existing training
+forward and avoids adding a no-grad current-policy forward to prepare global
+means and token selections. The selected tokens can differ from those selected
+with complete mini-batch statistics, so changing micro-batch sizes, membership or
+order can change the accumulated loss and gradients, including Clip-Cov's random
+selection. This implementation therefore differs from a formulation requiring
+full mini-batch Cov statistics and selection; it does not guarantee partition
+invariance for these losses.
+
+Shared valid-token/sequence loss denominators and the fixed Dr.GRPO horizon remain
+independent of micro-batch padding. Those data-only quantities do not make the
+local Cov selections equivalent to complete mini-batch selections. Avoiding the
+additional forward is an implementation cost tradeoff; no throughput improvement
+is claimed here without measurement.
+
 ## 📃Evaluation
 
 <div align="left">
@@ -112,4 +137,3 @@ For questions, discussion, or collaboration opportunities, feel free to contact:
 - Yuchen Zhang: yuchen.zhang2003@gmail.com
 - Jiacheng Chen: jackchan9345@gmail.com
 - Ning Ding: ningding.cs@gmail.com
-

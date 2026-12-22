@@ -1,7 +1,7 @@
 # Mathematical Formulations of Rollout Correction Methods in `verl`
 
 **Author:** [Yingru Li](https://richardli.xyz)
-**Last updated:** 2025-11-04
+**Last updated:** 2026-12-18
 
 ---
 
@@ -641,7 +641,32 @@ where $\bar{w}_j = \frac{1}{T_j}\sum_{t=1}^{T_j} w_{j,t} \cdot m_{j,t}$ is the p
 **Metrics:**
 - `rollout_is_batch_norm_factor`: The normalization factor applied (batch mean before normalization)
 
-**Implementation:** [rollout_corr_helper.py](../../verl/trainer/ppo/rollout_corr_helper.py#L401-L421)
+**Implementation scope:** The index set in the formulas above is the batch
+passed to the normalization helper, with sums and counts reduced over its
+supplied DP group. Sequence means count only sequences with at least one valid
+token; the mask is the original valid mask before rejection sampling.
+
+For a complete optimizer-update mini-batch $W$ split into micro-steps $M_j$, a
+mini-batch formulation would use the same detached factor $c_W$ for every step.
+The current bypass implementation instead uses $c_{M_j}$ from the current
+micro-step's DP-group tokens or sequences. In general,
+
+$$
+\sum_j \frac{U_j}{c_{M_j}} \ne \frac{\sum_j U_j}{c_W},
+$$
+
+where $U_j$ is the unnormalized partial IS loss with the shared loss denominator.
+Thus the current-policy IS coefficients, loss and gradients can depend on how
+$W$ is partitioned. This is a deliberate partial-statistics approximation to
+avoid adding a no-grad current-policy forward for complete mini-batch
+statistics. It differs from the complete mini-batch algorithm, and its
+performance benefit has not been measured here. A separate forward is not a
+mathematical necessity for scalar IS normalization: streaming raw IS gradients
+and weight sums/counts could recover the shared factor, but would require
+scaling only IS gradients while preserving entropy, reference-KL and
+score-centering contributions. That alternative is not implemented here.
+
+**Implementation:** [rollout_corr_helper.py](../../verl/trainer/ppo/rollout_corr_helper.py)
 
 ---
 

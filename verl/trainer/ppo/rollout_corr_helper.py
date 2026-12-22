@@ -260,6 +260,8 @@ def compute_rollout_rejection_mask(
             seen.add(opt)
 
     threshold_specs = _parse_rollout_rs_thresholds(normalized_options, rollout_rs_threshold)
+    if not response_mask.any():
+        return response_mask.clone(), {}
 
     log_ratio_safe: torch.Tensor = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
     token_k1: torch.Tensor = -log_ratio_safe
@@ -438,7 +440,7 @@ def compute_rs_metrics(
         apply_lower_threshold: Whether to mask/log metrics for values below the lower threshold.
     """
     if not response_mask.any():
-        raise ValueError("response_mask must contain at least one valid token (1).")
+        return {}
 
     metrics: dict[str, float] = {}
     prefix = f"rollout_rs_{option_name}"
@@ -535,6 +537,9 @@ def compute_rollout_correction_weights(
     rollout_is_threshold: str | float = 2.0,
     rollout_is_batch_normalize: bool = False,
     seq_valid_mask: Optional[torch.Tensor] = None,
+    *,
+    dp_group=None,
+    dp_size: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute importance sampling weights to correct for off-policy distribution shifts.
 
@@ -562,6 +567,9 @@ def compute_rollout_correction_weights(
             default False.
         seq_valid_mask: Boolean mask of the sequences with at least one valid token, shape (batch_size,),
             passed to compute_is_metrics. Computed from ``response_mask`` if not given.
+        dp_group: Process group used for distributed IS normalization.
+        dp_size: Logical DP size. An explicit 1 normalizes locally even with None/WORLD as the group;
+            None preserves the supplied/default process-group behavior.
 
     Returns:
         Tuple containing:
@@ -626,7 +634,8 @@ def compute_rollout_correction_weights(
         rollout_is_threshold_lower=rollout_is_threshold_lower,
         seq_valid_mask=seq_valid_mask,
     )
-    if use_icepop:
+    # Empty masks have no local observations, but still join normalization below.
+    if use_icepop and metrics:
         assert rollout_is_threshold_lower is not None
         oob_mask = (raw_rollout_is_weights < rollout_is_threshold_lower) | (
             raw_rollout_is_weights > rollout_is_threshold_upper
@@ -642,23 +651,16 @@ def compute_rollout_correction_weights(
         # Compute mean based on aggregation level
         mask_float = response_mask.to(dtype=rollout_is_weights.dtype)
         if rollout_is == "token":
-            # Token-level: normalize over all token weights
-            if torch.distributed.is_available() and torch.distributed.is_initialized():
-                weights_mean = verl_F.distributed_masked_mean(rollout_is_weights, mask_float)
-            else:
-                weights_mean = verl_F.masked_mean(rollout_is_weights, response_mask)
-        elif rollout_is == "sequence":
-            # Sequence-level: normalize over sequence weights (one weight per sequence)
-            # For each sequence, compute mean over valid tokens (they all have the same weight)
-            # then average across sequences
-            seq_weights = verl_F.masked_mean(rollout_is_weights, response_mask, axis=-1)  # (batch_size,)
-            seq_mask = (response_mask.sum(dim=-1) > 0).to(dtype=rollout_is_weights.dtype)
-            if torch.distributed.is_available() and torch.distributed.is_initialized():
-                weights_mean = verl_F.distributed_masked_mean(seq_weights, seq_mask)
-            else:
-                weights_mean = (seq_weights * seq_mask).sum() / seq_mask.sum().clamp_min(1e-8)
+            total = (rollout_is_weights * mask_float).sum()
+            count = mask_float.sum()
         else:
-            raise ValueError(f"Unsupported rollout_is: {rollout_is}")
+            seq_weights = verl_F.masked_mean(rollout_is_weights, response_mask, axis=-1)
+            seq_mask = (response_mask.sum(dim=-1) > 0).to(rollout_is_weights.dtype)
+            total, count = (seq_weights * seq_mask).sum(), seq_mask.sum()
+        stats = torch.stack([total, count])
+        if dp_size != 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(stats, group=dp_group)
+        weights_mean = stats[0] / stats[1].clamp_min(1e-8)
 
         # Normalize to mean=1.0 (avoid division by zero)
         if weights_mean > 1e-8:
@@ -703,7 +705,7 @@ def compute_is_metrics(
         Dictionary of IS weight metrics (all scalars).
     """
     if not response_mask.any():
-        raise ValueError("response_mask must contain at least one valid token (1).")
+        return {}
 
     metrics: dict[str, float] = {}
     device: torch.device = rollout_is_weights.device
@@ -779,9 +781,9 @@ def compute_is_metrics(
     weights_for_ess: torch.Tensor = rollout_is_weights.clamp(min=0.0, max=rollout_is_threshold)
     mean_for_ess: torch.Tensor = verl_F.masked_mean(weights_for_ess, response_mask)
     is_weights_normalized: torch.Tensor = weights_for_ess / (mean_for_ess + 1e-8)  # Avoid division by zero
-    metrics["rollout_is_eff_sample_size"] = (
-        1.0 / verl_F.masked_mean(is_weights_normalized.square(), response_mask).item()
-    )
+    ess_denominator = verl_F.masked_mean(is_weights_normalized.square(), response_mask).item()
+    # IcePop can reject every valid token, leaving no effective samples.
+    metrics["rollout_is_eff_sample_size"] = 1.0 / ess_denominator if ess_denominator > 0.0 else 0.0
 
     # Add sequence-level metrics if weights have batch dimension
     if rollout_is_weights.dim() > 1:
@@ -821,6 +823,9 @@ def compute_rollout_correction_and_rejection_mask(
     rollout_is_batch_normalize: bool = False,
     rollout_rs: Optional[str] = None,
     rollout_rs_threshold: Optional[str | float] = None,
+    *,
+    dp_group=None,
+    dp_size: int | None = None,
 ) -> tuple[Optional[DataProto], torch.Tensor, dict[str, float]]:
     """Unified interface for computing IS weights and rejection masks.
 
@@ -850,6 +855,8 @@ def compute_rollout_correction_and_rejection_mask(
             ``lower_upper`` to denote the lower/upper ratio bounds.
         rollout_is_batch_normalize: Whether to normalize IS weights to have mean=1.0 per batch.
             Default: False.
+        dp_group: Process group used for distributed IS normalization.
+        dp_size: Logical DP size; an explicit 1 keeps normalization local.
 
     Returns:
         Tuple containing:
@@ -862,9 +869,7 @@ def compute_rollout_correction_and_rejection_mask(
                 - Rejection sampling rates
                 - Policy mismatch metrics (KL, PPL, etc.)
     """
-    # Validate input masks
-    if not response_mask.any():
-        raise ValueError("response_mask must contain at least one valid token (1).")
+    # Empty local micro-batches still join DP-group IS normalization collectives.
     if old_log_prob.shape != rollout_log_prob.shape:
         raise ValueError(
             f"old_log_prob shape {old_log_prob.shape} does not match rollout_log_prob shape {rollout_log_prob.shape}."
@@ -892,6 +897,8 @@ def compute_rollout_correction_and_rejection_mask(
             rollout_is_threshold=rollout_is_threshold,
             rollout_is_batch_normalize=rollout_is_batch_normalize,
             seq_valid_mask=seq_valid_mask,
+            dp_group=dp_group,
+            dp_size=dp_size,
         )
         metrics.update(is_metrics)
 
@@ -975,9 +982,8 @@ def compute_offpolicy_metrics(
     Returns:
         Dictionary of off-policy metrics (without prefix)
     """
-    # Validate that we have at least one valid token
-    assert response_mask.any(), "Expected at least one valid token in response_mask"
-
+    if not response_mask.any():
+        return {}
     metrics = {}
 
     # Rows with no valid response tokens (e.g. padding rows appended by

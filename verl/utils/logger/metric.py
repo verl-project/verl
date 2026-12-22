@@ -136,24 +136,21 @@ class Metric:
                 return np.max(values)
 
     @classmethod
-    def aggregate_dp(cls, metric_lists: list["Metric"]) -> float:
+    def aggregate_dp(cls, metric_lists: list["Metric"], dp_size: Optional[int] = None) -> float:
+        """Reduce available observations, allowing ranks to skip metrics for empty micro-batches.
+
+        SUM averages accumulated contributions over the full DP size, including ranks without this key.
+        Other aggregations use only observed values. By default, every supplied metric represents one rank.
+        """
         if not metric_lists:
             raise ValueError("Cannot aggregate an empty list of metrics.")
-        value_lists = [ml.values for ml in metric_lists]
-        if not all(len(ls) == len(value_lists[0]) for ls in value_lists):
-            raise ValueError(
-                f"All Metric instances must have the same number of values "
-                f"for dp aggregation: {[len(ls) for ls in value_lists]}"
-            )
-        value_arrays = np.array(value_lists)  # [num_dp, num_grad_accumulation]
+        value_arrays = [np.asarray(metric.values) for metric in metric_lists if metric.values]
+        values = np.concatenate(value_arrays) if value_arrays else np.array([])
         aggregation = metric_lists[0].aggregation
-        match aggregation:
-            case AggregationType.SUM | AggregationType.MEAN:
-                return cls._aggregate(
-                    values=np.mean(value_arrays, axis=0), aggregation=aggregation
-                )  # mean over dp ranks
-            case AggregationType.MIN | AggregationType.MAX:
-                return cls._aggregate(values=value_arrays.flatten(), aggregation=aggregation)  # min/max over all values
+        result = cls._aggregate(values=values, aggregation=aggregation)
+        if aggregation == AggregationType.SUM:
+            result /= dp_size if dp_size is not None else len(metric_lists)
+        return result
 
     @classmethod
     def from_dict(
