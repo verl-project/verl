@@ -16,12 +16,18 @@
 import types
 import warnings
 
+import numpy as np
+
+_VISION_PAD_PROCESSORS = frozenset({"Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor"})
+
 __all__ = [
     "hf_tokenizer",
     "hf_processor",
     "normalize_token_ids",
     "build_multimodal_processor_inputs",
     "get_processor_token_id",
+    "collapse_vision_tokens",
+    "uses_vision_token_expansion",
 ]
 
 
@@ -62,6 +68,20 @@ def normalize_token_ids(tokenized_output) -> list[int]:
     return normalized_ids
 
 
+def uses_vision_token_expansion(processor) -> bool:
+    """Recognize Qwen VL processors whose visual pads can be compacted by run length."""
+    if any(cls.__name__ in _VISION_PAD_PROCESSORS for cls in type(processor).__mro__):
+        return True
+    # A checkpoint may supply a custom processor for a known HF processor family.
+    model_type = getattr(getattr(processor, "config", None), "model_type", None)
+    if not isinstance(model_type, str):
+        return False
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+
+    family = PROCESSOR_MAPPING_NAMES.get(model_type)
+    return isinstance(family, str) and family in _VISION_PAD_PROCESSORS
+
+
 def get_processor_token_id(processor, token_name: str) -> int | None:
     """Resolve a multimodal special token id from a processor.
 
@@ -87,6 +107,19 @@ def get_processor_token_id(processor, token_name: str) -> int | None:
             return int(converted)
 
     return None
+
+
+def collapse_vision_tokens(token_ids: list[int], processor) -> list[int]:
+    """Collapse adjacent identical image or video pads without merging different modalities."""
+    image_id = get_processor_token_id(processor, "image")
+    video_id = get_processor_token_id(processor, "video")
+    if image_id is None and video_id is None:
+        return token_ids
+    ids = np.asarray(token_ids)
+    visual = (ids == image_id) | (ids == video_id)
+    keep = np.ones(len(ids), dtype=bool)
+    keep[1:] = ~(visual[1:] & (ids[1:] == ids[:-1]))
+    return ids[keep].tolist()
 
 
 def _split_videos_and_metadata(videos):

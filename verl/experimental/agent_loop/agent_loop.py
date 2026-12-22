@@ -60,6 +60,7 @@ from verl.utils.profiler import simple_timer
 from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
+    collapse_vision_tokens,
     get_processor_token_id,
 )
 from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
@@ -1003,20 +1004,8 @@ class AgentLoopWorker:
             # use one placeholder per media item and keep the trajectory IDs.
             current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
         else:
-            # Collapse expanded vision placeholder runs back to a single placeholder
-            # per media item before decoding, so the processor re-expands cleanly.
-            # Collapse at the token-id level regardless of whether placeholders are
-            # registered as special tokens. Preserve them and their boundaries when
-            # decoding, so the processor can match each placeholder to its media.
-            image_token_id = get_processor_token_id(self.processor, "image")
-            video_token_id = get_processor_token_id(self.processor, "video")
-            collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
-            collapsed_ids, prev_id = [], None
-            for token_id in input_ids.reshape(-1).tolist():
-                if token_id in collapse_ids and token_id == prev_id:
-                    continue
-                collapsed_ids.append(token_id)
-                prev_id = token_id
+            # Only compact the temporary processor input. The training trajectory stays expanded.
+            collapsed_ids = collapse_vision_tokens(input_ids.reshape(-1).tolist(), self.processor)
             current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)
 
         multi_modal_inputs = build_multimodal_processor_inputs(
