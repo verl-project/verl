@@ -14,8 +14,10 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from verl.utils.tokenizer import collapse_vision_tokens
-from verl.workers.rollout.utils import dedup_image_tokens
+from verl.workers.rollout.utils import dedup_image_tokens, prepare_rollout_prompt_ids
 
 START, END, IMAGE_PAD, VIDEO_PAD = 151652, 151653, 151655, 151656
 BOI, IMAGE, EOI = 255999, 258880, 258882
@@ -88,6 +90,30 @@ def test_sglang_preserves_gemma4_boundaries_for_each_image():
     widths = iter([3, 2])
     expanded = [token for token in compact for _ in range(next(widths) if token == IMAGE else 1)]
     assert expanded == trajectory
+
+
+def test_processor_hook_receives_expanded_prompt_and_preserves_adjacent_images():
+    expanded = [START, IMAGE_PAD, IMAGE_PAD, END] * 2
+
+    def prepare(ids):
+        assert ids == expanded
+        return [IMAGE_PAD, IMAGE_PAD]
+
+    processor = Qwen2_5_VLProcessor(
+        image_token_id=IMAGE_PAD, video_token_id=VIDEO_PAD, prepare_rollout_prompt_ids=prepare
+    )
+    assert prepare_rollout_prompt_ids(expanded, processor, has_media=True) == [IMAGE_PAD, IMAGE_PAD]
+
+
+def test_invalid_media_block_is_not_silently_reinterpreted():
+    def prepare(ids):
+        raise ValueError("Incomplete media block")
+
+    processor = SimpleNamespace(prepare_rollout_prompt_ids=prepare)
+    ids = [START, IMAGE_PAD, IMAGE_PAD]
+    with pytest.raises(ValueError, match="Incomplete media block"):
+        prepare_rollout_prompt_ids(ids, processor, has_media=True)
+    assert prepare_rollout_prompt_ids(ids, processor, has_media=False) == ids
 
 
 def test_other_processors_are_untouched():

@@ -95,6 +95,18 @@ async def run_uvicorn(app: FastAPI, server_args, server_address) -> tuple[int, a
     return server_port, server_task
 
 
+def prepare_rollout_prompt_ids(prompt_ids: list[int], processor, *, has_media: bool) -> list[int]:
+    """Restore placeholders for an engine that expands media on submission.
+
+    A processor hook consumes the full expanded prompt and returns the final
+    engine input. Adjacent placeholders in its output may be distinct images.
+    """
+    prepare = getattr(processor, "prepare_rollout_prompt_ids", None)
+    if has_media and callable(prepare):
+        return prepare(prompt_ids)
+    return dedup_image_tokens(prompt_ids, processor)
+
+
 def dedup_image_tokens(prompt_ids: list[int], processor, *, preserve_image_boundaries: bool = False):
     """Compact image placeholders before the inference engine expands them.
 
