@@ -670,45 +670,62 @@ def test_wait_xfers_done_cancels_sibling_tasks_on_error():
     asyncio.run(_run())
 
 
-def test_ephemeral_buffers_release_and_reallocate_across_steps():
+def test_ephemeral_buffers_and_peer_reregistration_across_steps():
+    """ephemeral_buffers releases on finalize(), reallocates on prepare(), and re-adds invalidated peers."""
     torch.manual_seed(99)
     full = {"model.w": torch.randn(16, 16, dtype=torch.bfloat16)}
-    trainers = [
-        ShardedP2PCheckpointEngine(
-            bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
-        )
-    ]
-    gens = [
-        ShardedP2PCheckpointEngine(
-            bucket_size=1024, is_master=False, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
-        )
-    ]
+    t = ShardedP2PCheckpointEngine(
+        bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+    )
+    g = ShardedP2PCheckpointEngine(
+        bucket_size=1024, is_master=False, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+    )
     try:
         for step in (1, 2):
-            _t_res, g_res = asyncio.run(_run_sync_round(trainers, [_FakeFSDPTrainer(full, 0, 1)], gens, step=step))
+            _, g_res = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=step))
             assert torch.equal(g_res[0]["model.w"], full["model.w"])
-            for e in (*trainers, *gens):
+            for e in (t, g):
                 e.finalize()
                 assert e.bufs == [] and e.reg_mems == [] and e.regions == []
-    finally:
-        for e in (*trainers, *gens):
-            e.close()
-
-
-def test_init_process_group_reregisters_peer_after_transport_invalidation():
-    """Calling init_process_group again re-adds a peer dropped internally by transport failure."""
-    torch.manual_seed(101)
-    full = {"model.w": torch.randn(8, 8, dtype=torch.bfloat16)}
-    t = ShardedP2PCheckpointEngine(bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback")
-    g = ShardedP2PCheckpointEngine(bucket_size=1024, is_master=False, device="cpu", p2p_backend="loopback")
-    try:
-        _t_res, g_res = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=1))
-        assert torch.equal(g_res[0]["model.w"], full["model.w"])
-        # Simulate transport-level peer invalidation while ShardedP2PCheckpointEngine keeps peer metadata.
-        g_name = g.p2p.name
-        t.p2p.invalidate_peer(g_name)
-        _t_res2, g_res2 = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=2))
-        assert torch.equal(g_res2[0]["model.w"], full["model.w"])
+            if step == 1:
+                t.p2p.invalidate_peer(g.p2p.name)
     finally:
         t.close()
         g.close()
+
+
+def test_finalize_cancels_active_sync_task_and_respects_supports_reregister():
+    """finalize() cancels an active sync task, honors supports_reregister=False, and remembers grown capacity."""
+    ce = ShardedP2PCheckpointEngine(
+        bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+    )
+    try:
+        ce.prepare()
+        ce._ensure_send_capacity(2 << 20)
+        grown_size = ce.bufs[0].numel()
+        assert grown_size >= (2 << 20)
+
+        # Transport without reregister support keeps buffers allocated on finalize().
+        ce.p2p.supports_reregister = False
+        ce.finalize()
+        assert len(ce.bufs) == ce.num_buffers
+
+        # Transport with reregister support releases buffers and remembers grown capacity on next prepare().
+        ce.p2p.supports_reregister = True
+
+        async def _run_cancel():
+            async def _hanging_send():
+                await asyncio.sleep(60)
+
+            task = asyncio.create_task(_hanging_send())
+            ce._sync_task = task
+            ce.finalize()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_run_cancel())
+        assert ce.bufs == []
+        ce.prepare()
+        assert ce.bufs[0].numel() == grown_size
+    finally:
+        ce.close()

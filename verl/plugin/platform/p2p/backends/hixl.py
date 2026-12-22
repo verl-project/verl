@@ -66,7 +66,9 @@ __all__ = ["HixlEngine"]
 
 _TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
 _CANN_HIXL_PARAM_INVALID = 103900
-_CANN_HIXL_INIT_PORT_CONFLICT = 503900
+# CANN HIXL returns 503900 (FAILED) both for transient ephemeral-port bind races and for
+# missing UB fullmesh topology (ResolveMeshDieIdFromTopo on CANN 9.2.1 Ascend 950DT).
+_CANN_HIXL_FAILED = 503900
 _HIXL_AUTO_PORT_MAX_RETRIES = 5
 _DEFAULT_HOST_ROCE_NET_INSTANCE_ID = "cluster_0"
 
@@ -131,16 +133,20 @@ def _is_param_invalid(ret: Any) -> bool:
     return ret == _CANN_HIXL_PARAM_INVALID
 
 
+def _is_hixl_failed(ret: Any) -> bool:
+    failed = getattr(hixl, "FAILED", None)
+    if failed is not None and ret == failed:
+        return True
+    return ret == _CANN_HIXL_FAILED
+
+
 def _is_auto_lcr_fallback_ret(ret: Any) -> bool:
     """True when auto-injected LocalCommRes failed and Host RoCE fallback should be attempted.
 
     CANN 9.2.0 returns ``PARAM_INVALID`` (103900) on non-SuperPod Ascend 950 servers without UB
     topology; CANN 9.2.1 returns ``FAILED`` (503900) from ``ResolveMeshDieIdFromTopo``.
     """
-    if _is_param_invalid(ret):
-        return True
-    failed = getattr(hixl, "FAILED", _CANN_HIXL_INIT_PORT_CONFLICT)
-    return ret == failed or ret == _CANN_HIXL_INIT_PORT_CONFLICT
+    return _is_param_invalid(ret) or _is_hixl_failed(ret)
 
 
 def _host_roce_local_comm_res(roce_ip: str, net_instance_id: Optional[str] = None) -> str:
@@ -337,6 +343,10 @@ class HixlEngine(P2PEngine):
             (defaults to ``VERL_P2P_HIXL_ORPHAN_DRAIN`` or ``5.0``).
     """
 
+    # HIXL exchanges its registered memory table at connect time, so buffers cannot be
+    # freed and re-registered across persistent peer connections.
+    supports_reregister: bool = False
+
     def __init__(
         self,
         role: Role = "initiator",
@@ -419,7 +429,7 @@ class HixlEngine(P2PEngine):
         auto_port: bool,
         explicit_port: int,
     ) -> tuple[Any, int, str, int]:
-        """Initialize ``hixl.Hixl``, retrying with a fresh ephemeral port on 503900 under auto_port."""
+        """Initialize ``hixl.Hixl``, retrying with a fresh ephemeral port on generic FAILED (503900) under auto_port."""
         max_attempts = _HIXL_AUTO_PORT_MAX_RETRIES if auto_port else 1
         engine = None
         port = explicit_port
@@ -430,12 +440,13 @@ class HixlEngine(P2PEngine):
             endpoint = _format_endpoint(self.host, port)
             engine = hixl.Hixl()
             ret = engine.initialize(endpoint, init_opts)
-            if ret == hixl.SUCCESS or not (auto_port and ret == _CANN_HIXL_INIT_PORT_CONFLICT):
+            if ret == hixl.SUCCESS or not (auto_port and _is_hixl_failed(ret)):
                 break
             if attempt + 1 < max_attempts:
                 delay = random.uniform(0.02, 0.05)
                 logger.warning(
-                    "HIXL initialize(%s) failed with code=%s (attempt %d/%d); retrying with a new port in %.0fms",
+                    "HIXL initialize(%s) returned FAILED (code=%s, attempt %d/%d); "
+                    "retrying with a new ephemeral port in %.0fms",
                     endpoint,
                     ret,
                     attempt + 1,

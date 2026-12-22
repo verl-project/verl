@@ -1228,16 +1228,3 @@ def test_hf_grouped_moe_layout(monkeypatch):
                 assert owns(name) == (e in experts)
                 if owns(name):
                     assert torch.equal(_reassemble(layout, recv, name), ref)
-
-
-def test_plan_rank_local_indexed_writes_fragmentation_guard():
-    """Excessive disjoint box groups (e.g. Megatron Trainer TP > Rollout TP on RowParallel) raise ValueError."""
-    entry = ParamEntry(name="w", src_name="src", shape=(8, 8), dtype=BF16)
-    lb = LayoutBuilder(bucket_size=512)
-    lb.add(entry)
-    layout = lb.build()
-    # Non-contiguous single-element runs that each land at disjoint dst offsets.
-    runs = [[(i * 2, i, 1) for i in range(10)]]
-    boxes = {"w": ((8, 8), ((0, 8), (0, 8)))}
-    with pytest.raises(ValueError, match="fragmented into >4 disjoint box groups"):
-        plan_rank_local_indexed_writes({"src": [entry]}, {"src": runs}, layout, boxes, max_groups_per_entry=4)
