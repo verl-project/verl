@@ -606,7 +606,7 @@ class VeOmniOmniEngineConfig(EngineConfig):
 
     enable_async_activation_offload: bool = False
     activation_offload_modules: list[str] = field(default_factory=list)
-    activation_offload_host_cache_limit_gb: float = 32.0
+    activation_offload_host_cache_limit_gb: float = 4.0
 
     pad_to_length: bool = False
     pad_to_length_bucket: int = 1024

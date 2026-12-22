@@ -19,6 +19,13 @@ GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 MODULES_CONFIG=${MODULES_CONFIG:-"${RECIPE_DIR}/modules_rl_qat.yaml"}
 TRAIN_GRAPH=${TRAIN_GRAPH:-"${RECIPE_DIR}/graph_rl_text.yaml"}
 
+# DeepGEMM's MXFP8 linear and MXFP4 MoE kernels require Blackwell (SM100+).
+# On Hopper (H100/SM90), override verl's default `deep_gemm` backend with `auto`
+# so vLLM selects its SM90 MXFP8/MXFP4 kernels (Humming/Marlin/Emulation).
+# Override to `deep_gemm` when running on Blackwell (SM100+).
+ROLLOUT_LINEAR_BACKEND=${ROLLOUT_LINEAR_BACKEND:-"auto"}
+ROLLOUT_MOE_BACKEND=${ROLLOUT_MOE_BACKEND:-"auto"}
+
 python3 -m verl.trainer.main_ppo \
     model_engine=veomni_omni \
     algorithm.adv_estimator=grpo \
@@ -45,6 +52,8 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.veomni_omni.train_graph="${TRAIN_GRAPH}" \
     actor_rollout_ref.actor.veomni_omni.enable_fsdp_offload=True \
     actor_rollout_ref.actor.veomni_omni.enable_async_activation_offload=True \
+    actor_rollout_ref.actor.veomni_omni.activation_offload_host_cache_limit_gb=4.0 \
+    actor_rollout_ref.actor.veomni_omni.pad_to_length_bucket=32768 \
     actor_rollout_ref.actor.veomni_omni.enable_full_shard=True \
     actor_rollout_ref.actor.veomni_omni.param_offload=True \
     actor_rollout_ref.actor.veomni_omni.optimizer_offload=True \
@@ -58,6 +67,8 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.data_parallel_size=1 \
     actor_rollout_ref.rollout.expert_parallel_size=8 \
     actor_rollout_ref.rollout.kv_cache_dtype=fp8 \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.linear_backend="${ROLLOUT_LINEAR_BACKEND}" \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.moe_backend="${ROLLOUT_MOE_BACKEND}" \
     actor_rollout_ref.rollout.enable_rollout_routing_replay=True \
     actor_rollout_ref.rollout.n=8 \
     trainer.n_gpus_per_node="${GPUS_PER_NODE}" \

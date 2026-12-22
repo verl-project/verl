@@ -102,6 +102,22 @@ def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config
     return int(dp_local_rank) * tp_size + tp_rank
 
 
+def _vllm_config_context(vllm_config: Any):
+    """Bind ``vllm_config`` as vLLM's active config during worker RPC weight updates.
+
+    ``collective_rpc`` invokes extension methods outside ``set_current_vllm_config``,
+    whereas reload / post-load hooks (e.g. Humming MXFP4 ``finish_reload``) read
+    ``get_current_vllm_config()``.
+    """
+    if vllm_config is None:
+        return nullcontext()
+    try:
+        from vllm.config import set_current_vllm_config
+    except ImportError:
+        return nullcontext()
+    return set_current_vllm_config(vllm_config)
+
+
 def set_death_signal():
     """Kill the current process when the parent process exits."""
     if platform.system() != "Linux":
@@ -336,6 +352,7 @@ class vLLMColocateWorkerExtension:
         """Share vLLM's native lifecycle across IPC and in-worker pulls."""
         from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
+<<<<<<< HEAD
         for model, _ in models:
             start_reload(model)
 
@@ -346,6 +363,19 @@ class vLLMColocateWorkerExtension:
         if is_quantized_model(self.model_runner.vllm_config):
             for model, _ in models:
                 reset_uncalibrated_kv_cache_scales(model)
+=======
+        vllm_config = getattr(self.model_runner, "vllm_config", None)
+        with _vllm_config_context(vllm_config):
+            for model in self._iter_all_models():
+                start_reload(model)
+            yield
+            for model, model_config in self._iter_all_models_with_config():
+                finish_reload(model, model_config, device)
+            if is_quantized_model(vllm_config):
+                for model in self._iter_all_models():
+                    reset_uncalibrated_kv_cache_scales(model)
+                    refresh_rocm_attention_weight_caches(model)
+>>>>>>> b5ea7fc8f1 ([veomni, tokenizer, vllm] fix: stabilize VeOmniOmniEngine RL lifecycle, DeepSeek-V4.1 tokenizer/tool parser, and vLLM reload context)
 
     def update_weights_from_ipc(
         self,

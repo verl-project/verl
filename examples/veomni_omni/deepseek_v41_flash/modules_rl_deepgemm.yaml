@@ -72,6 +72,7 @@ deepseek_v41_llm:
     fsdp_config:
       fsdp_mode: fsdp2
       offload: true
+      offload_pin_memory: false
       mixed_precision:
         enable: true
         param_dtype: bfloat16
