@@ -11,16 +11,21 @@ These tests execute commands from the public [source installation](../../../docs
 | A3 vLLM Docker build (ARM64 CPU) | Build the image using the checkout's Dockerfile and patches, then check installed package metadata. The Dockerfile clones verl and its submodules from upstream. |
 | New A3 vLLM image (manual workflow, 8 NPUs) | Pull the ARM64 job's image by its SWR digest and run one GRPO step per backend (FSDP2 and Megatron) from the image's installed source at `/verl`. |
 | Published A3 vLLM image (8 NPUs) | Run one GRPO step from the installed source at `/verl` with FSDP2 and Megatron. |
-| CANN source installation (16-NPU runner) | Create the documented Conda environment, install the PR commit, check imports and run one GRPO step on 8 NPUs for each FSDP2/Megatron × vLLM/SGLang combination. |
+| CANN source installation (16-NPU runner) | Create the documented Conda environment, install the checked-out commit, check imports and run one GRPO step on 8 NPUs for each FSDP2/Megatron × vLLM/SGLang combination. |
 
-Pull requests that match the [workflow's path filters](../../../.github/workflows/doctest_ascend.yml)
-trigger the doctests. CI reads the image tags from the guides and runs NPU cases one at a time.
-A manual workflow run can select `fsdp2_vllm`, `megatron_vllm`, `fsdp2_sglang`,
-`megatron_sglang`, or `all`. A vLLM selection also runs the Docker build and
-the corresponding published-image case.
+[Ascend nightly CI](../../../.github/workflows/nightly_ascend.yml) schedules the doctests
+on upstream `main` every Sunday at 04:30 Beijing time (Saturday 20:30 UTC).
+The weekly run checks the docs, builds and inspects the Docker image, and runs
+two published-image cases followed by four source installations, one NPU case at a time.
+Pull requests and the three daily schedules skip these doctests.
 
-To test a newly built image after merge, open **Actions → ascend documentation doctests → Run workflow**
-in `verl-project/verl`. Select the `main` branch and the `built_vllm_image` case.
+For a manual run, open **Actions → nightly_ci_ascend → Run workflow** in
+`verl-project/verl`, select `main`, and choose a `doctest_case`. Use `all` for the
+weekly suite or select `fsdp2_vllm`, `megatron_vllm`, `fsdp2_sglang`, or
+`megatron_sglang` for a single source installation. A vLLM selection also runs the
+Docker build and the corresponding published-image case.
+
+Only the manual `built_vllm_image` case publishes to SWR.
 This runs the CPU checks, builds the image once, and runs its two Quick Starts
 one at a time. The build job uses the upstream `SWR_USERNAME` and
 `SWR_PASSWORD` secrets to push a unique `doctest-*` tag to
