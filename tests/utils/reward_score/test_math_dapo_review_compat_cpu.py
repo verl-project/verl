@@ -31,3 +31,37 @@ def test_review_positive(prediction,gold):
 ])
 def test_review_negative(prediction,gold):
     assert compute_score(prediction,gold)["score"] == -1
+
+
+@pytest.mark.parametrize(
+    "prediction",
+    [
+        r"Thus \[\boxed{42}.\]",
+        "Thus \\[\n\\boxed{42}.\n\\]",
+        r"Thus \(\boxed{42},\).",
+        r"Thus $\boxed{42}.$",
+        r"Thus $$\boxed{42}.$$",
+    ],
+)
+def test_sentence_punctuation_before_matching_math_close(prediction):
+    assert compute_score(prediction, "42")["score"] == 1
+
+
+@pytest.mark.parametrize(
+    "prediction",
+    [
+        r"\[\boxed{42}.1\]",
+        r"\[\boxed{42}!\]",
+        r"\[\boxed{42}?\]",
+        r"\[\boxed{42}..\]",
+        r"\[\boxed{42}. or 43\]",
+        r"\[\boxed{42}.\)",
+        r"\[\boxed{42}.\] Correction: 43",
+        r"\[\boxed{42}.",
+        r"\boxed{42}.\]",
+        r"$\boxed{42}.$$",
+        r"$$\boxed{42}.$",
+    ],
+)
+def test_punctuation_does_not_hide_suffix_or_mismatched_delimiter(prediction):
+    assert compute_score(prediction, "42")["score"] == -1
