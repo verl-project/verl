@@ -1568,14 +1568,18 @@ def compute_policy_loss_dppo_kl(
     truncated_ratio = torch.clamp(ratio, max=clip_ratio_c)
     truncated_ratio = truncated_ratio.detach()
 
-    # Compute valid mask for DPPO-Binary-KL
-    prob = torch.exp(log_prob)
-    old_prob = torch.exp(old_log_prob)
-    binary_kl = old_prob * (old_log_prob - log_prob) + (1 - old_prob) * torch.log(
-        (1.0 - old_prob + 1e-8) / (1.0 - prob + 1e-8)
+    # Near probability one, 1 - exp(log_p) can round to zero even in fp32.
+    # Compute the complements directly and keep the 1e-8 guard representable in fp16 runs.
+    kl_dtype = torch.promote_types(torch.result_type(old_log_prob, log_prob), torch.float32)
+    old_log_p = old_log_prob.detach().to(kl_dtype)
+    log_p = log_prob.detach().to(kl_dtype)
+    old_complement = -torch.expm1(old_log_p)
+    complement = -torch.expm1(log_p)
+    binary_kl = old_log_p.exp() * (old_log_p - log_p) + old_complement * torch.log(
+        (old_complement + 1e-8) / (complement + 1e-8)
     )
-    valid_positive_mask = (binary_kl <= clip_divergence_high) | (prob <= old_prob)
-    valid_negative_mask = (binary_kl <= clip_divergence_low) | (prob >= old_prob)
+    valid_positive_mask = (binary_kl <= clip_divergence_high) | (log_p <= old_log_p)
+    valid_negative_mask = (binary_kl <= clip_divergence_low) | (log_p >= old_log_p)
     valid_mask = torch.where(advantages > 0, valid_positive_mask, valid_negative_mask)
     valid_mask = valid_mask.detach().float()
 
