@@ -1804,6 +1804,7 @@ class PPOTrainer(ABC):
             if model_config is not None:
                 dispatch_info.update(
                     epochs=epochs if dispatch_count == 1 else 1,
+                    is_last_epoch_dispatch=epoch == dispatch_count - 1,
                     global_mini_batch_sizes=[len(window) for window in windows],
                     global_mini_batch_padding_counts=[sum(i >= num_rows for i in window) for window in windows],
                 )

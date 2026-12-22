@@ -342,6 +342,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
         """
         mini_batches, num_optimizer_updates = self._make_mini_batches(data)
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
+        # Older callers dispatch all their PPO epochs in one RPC.
+        is_last_epoch_dispatch = tu.pop(data, key="is_last_epoch_dispatch", default=True)
 
         with (
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
@@ -360,7 +362,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 tu.assign_non_tensor_data(mini_batch, "global_token_num", global_token_num)
                 tu.assign_non_tensor(
                     mini_batch,
-                    update_lr_scheduler=update_index == num_optimizer_updates - 1,
+                    update_lr_scheduler=is_last_epoch_dispatch and update_index == num_optimizer_updates - 1,
                     disable_auto_offload=True,
                 )
                 with torch.profiler.record_function(f"mini_batch{update_index}"):

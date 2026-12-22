@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -20,6 +20,7 @@ import pytest
 import torch
 from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
+from tensordict import TensorDict
 from torch.utils.data import DataLoader
 from transfer_queue import KVBatchMeta
 
@@ -29,7 +30,9 @@ from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.utils.config import validate_config
 from verl.utils.logger.metric import Metric
 from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
+from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.seqlen_balancing import build_mini_batch_windows, calculate_workload, get_window_balanced_layout
+from verl.workers.engine_workers import TrainingWorker
 
 
 class _StubTrainer(PPOTrainer):
@@ -346,6 +349,31 @@ def test_multiple_unshuffled_epochs_use_one_dispatch(stub_padding):
     assert view.extra_info["epochs"] == 3
     assert view.extra_info["global_mini_batch_sizes"] == [4]
     assert view.extra_info["global_mini_batch_padding_counts"] == [1]
+
+
+@pytest.mark.parametrize("mode", ["fixed_sample", "fixed_trajectory"])
+@pytest.mark.parametrize(("shuffle", "epochs"), [(True, 3), (False, 3), (True, 1)])
+def test_lr_scheduler_advances_once_after_all_ppo_epochs(mode, shuffle, epochs):
+    config = _minibatching_config(mode=mode, shuffle=shuffle, epochs=epochs)
+    trainer = _trainer(config)
+    batch = _batch([f"p{i // 2}_0_{i % 2}" for i in range(16)])
+    scheduler_flags = []
+    worker = TrainingWorker.__new__(TrainingWorker)
+    worker.engine = SimpleNamespace(
+        get_data_parallel_size=lambda: 2,
+        is_mp_src_rank_with_outputs=lambda: False,
+        train_mode=lambda **kwargs: nullcontext(),
+    )
+    worker.profiler = MagicMock()
+    worker.train_batch = lambda mini: scheduler_flags.append(tu.get(mini, "update_lr_scheduler"))
+
+    for view in _batches(trainer, batch):
+        local_batch = TensorDict({}, batch_size=[len(view) // 2])
+        for key, value in view.extra_info.items():
+            tu.assign_non_tensor_data(local_batch, key, value)
+        worker.train_mini_batch(local_batch)
+
+    assert scheduler_flags == [False] * (2 * epochs - 1) + [True]
 
 
 def test_metrics_are_reduced_over_updates_not_epoch_means(stub_padding):
