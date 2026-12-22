@@ -702,15 +702,32 @@ def test_port_ranges_are_contiguous_and_disjoint():
         reserve("127.0.0.1", 0)
 
 
-@pytest.mark.parametrize("ascend", [False, True])
-def test_sleep_uses_worker_lifecycle_without_peer_disconnect_rpc(ascend):
-    sleep = _load_functions(SERVER, ["sleep"], "vLLMReplica").sleep
+def _bind_replica_lifecycle(stub, path, owner):
+    names = ["drain_requests", "disconnect_kv_transfer_peers", "sleep", "release_kv_cache"]
+    loaded = _load_functions(path, names, owner)
+    for name in names:
+        setattr(stub, name, types.MethodType(getattr(loaded, name), stub))
+    base = _load_functions(
+        BASE_REPLICA,
+        ["sleep_engines", "release_kv_cache_engines"],
+        "RolloutReplica",
+    )
+    for name in ("sleep_engines", "release_kv_cache_engines"):
+        setattr(stub, name, types.MethodType(getattr(base, name), stub))
+    return stub
+
+
+@pytest.mark.parametrize(
+    "ascend,pool_enabled",
+    [(False, False), (True, False), (True, True)],
+)
+def test_sleep_drains_then_disconnects_ascend_peers_before_engine_sleep(ascend, pool_enabled):
     events = []
 
     def server(name):
-        # A strict interface: never invent collective_rpc or a disconnect API.
         return types.SimpleNamespace(
             wait_for_requests_to_drain=_remote(lambda: events.append(("drain", name))),
+            collective_rpc=_remote(lambda *args, **kwargs: events.append(("disconnect", name))),
             sleep=_remote(lambda: events.append(("sleep", name))),
         )
 
@@ -718,32 +735,32 @@ def test_sleep_uses_worker_lifecycle_without_peer_disconnect_rpc(ascend):
     stub = types.SimpleNamespace(
         servers=[prefill, decode],
         _is_ascend_platform=lambda: ascend,
+        config=types.SimpleNamespace(kv_cache_pool=types.SimpleNamespace(enabled=pool_enabled)),
     )
-    # Exercise any inherited/overridden hook still present in the source. This
-    # regression must fail on the old PD hook, rather than omitting it in a stub.
-    for path, owner in ((SERVER, "vLLMReplica"), (REPLICA, "vLLMPDReplica")):
-        tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
-        owner_node = next(node for node in tree.body if getattr(node, "name", None) == owner)
-        if any(getattr(node, "name", None) == "_before_server_sleep" for node in owner_node.body):
-            hook = _load_functions(path, ["_before_server_sleep"], owner)._before_server_sleep
-            stub._before_server_sleep = types.MethodType(hook, stub)
-    asyncio.run(sleep(stub))
-    assert events == [
-        ("drain", "p"),
-        ("sleep", "p"),
-        ("sleep", "d"),
-    ]
+    _bind_replica_lifecycle(stub, SERVER, "vLLMReplica")
+    asyncio.run(stub.sleep())
+    expected = [("drain", "p")]
+    if ascend and pool_enabled:
+        expected.append(("disconnect", "p"))
+    expected += [("sleep", "p"), ("sleep", "d")]
+    assert events == expected
 
 
 def test_sleep_propagates_worker_failure():
-    sleep = _load_functions(SERVER, ["sleep"], "vLLMReplica").sleep
     failure = AsyncMock(side_effect=RuntimeError("worker memory unregistration failed"))
     server = types.SimpleNamespace(
         wait_for_requests_to_drain=types.SimpleNamespace(remote=AsyncMock()),
+        collective_rpc=types.SimpleNamespace(remote=AsyncMock()),
         sleep=types.SimpleNamespace(remote=failure),
     )
+    stub = types.SimpleNamespace(
+        servers=[server],
+        _is_ascend_platform=lambda: False,
+        config=types.SimpleNamespace(kv_cache_pool=types.SimpleNamespace(enabled=False)),
+    )
+    _bind_replica_lifecycle(stub, SERVER, "vLLMReplica")
     with pytest.raises(RuntimeError, match="worker memory unregistration failed"):
-        asyncio.run(sleep(types.SimpleNamespace(servers=[server])))
+        asyncio.run(stub.sleep())
     failure.assert_awaited_once()
 
 

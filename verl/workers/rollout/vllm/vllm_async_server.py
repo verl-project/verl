@@ -1910,11 +1910,25 @@ class vLLMReplica(RolloutReplica):
             else f"{server_address}:{server_port}"
         )
 
-    async def sleep(self):
-        """Sleep each rollout server."""
-        # Drain DP engines for safe sleep.
+    @staticmethod
+    def _is_ascend_platform() -> bool:
+        return get_device_name() == "npu"
+
+    async def drain_requests(self):
+        """Drain DP engines for safe sleep or KV-cache release."""
         await self.servers[0].wait_for_requests_to_drain.remote()
-        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+
+    async def disconnect_kv_transfer_peers(self):
+        """On Ascend with kv_cache_pool, drain Store sends and drop Mooncake peers before unregister."""
+        if not self._is_ascend_platform() or not self.config.kv_cache_pool.enabled:
+            return
+        await self.servers[0].collective_rpc.remote(method="disconnect_kv_transfer_peers")
+
+    async def sleep(self):
+        """Drain, disconnect Ascend pool peers, then sleep each engine."""
+        await self.drain_requests()
+        await self.disconnect_kv_transfer_peers()
+        await self.sleep_engines()
 
     async def abort_all_requests(
         self,
@@ -1988,10 +2002,10 @@ class vLLMReplica(RolloutReplica):
         return await self.servers[0].snapshot.remote()
 
     async def release_kv_cache(self):
-        # Drain all in-flight requests so that vLLM worker threads go idle
-        # before we touch engine.release_kv_cache()
-        await self.servers[0].wait_for_requests_to_drain.remote()
-        await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
+        """Drain, disconnect Ascend pool peers, then release KV cache on each engine."""
+        await self.drain_requests()
+        await self.disconnect_kv_transfer_peers()
+        await self.release_kv_cache_engines()
 
     # -----------------------------------------------------------------------
     # Hook methods for subclass overrides

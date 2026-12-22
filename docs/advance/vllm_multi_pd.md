@@ -58,9 +58,9 @@ Agent / Gateway -> LLMServerClient -> existing global request router
 
 One-P configurations preserve existing actor names. Multi-P names include the P engine index; D actor names keep the existing convention. The bucketed weight-transfer protocol is unchanged.
 
-Before `sleep()`, the trainer must quiesce new generation. The PD override drains every P and every D. On Ascend it then calls `disconnect_kv_transfer_peers` on every engine so Store send queues drain and Mooncake peers drop before weights change. With Mooncake (including Ascend's MooncakeConnectorV2), all D sleep calls complete before any P sleep begins; a D failure prevents P sleep. Native NIXL sleeps all engines after the drains. Resume keeps the existing barrier: resume every engine, then open admission gates.
+Before `sleep()` or `release_kv_cache()`, the trainer must quiesce new generation. The PD override drains every P and every D. On Ascend with `kv_cache_pool.enabled=true`, it then calls `disconnect_kv_transfer_peers` on every engine so Store send queues drain and Mooncake peers drop before weights change. With Mooncake (including Ascend's MooncakeConnectorV2), all D sleep or release calls complete before any P sleep or release begins; a D failure prevents the P call. Native NIXL sleeps or releases all engines after the drains. When a pool holds several replicas, `LLMServerManager` drains every replica, then disconnects every replica that supports `disconnect_kv_transfer_peers`, and only then sleeps or releases them. Resume keeps the existing barrier: resume every engine, then open admission gates.
 
-`abort_all_requests` finishes every prefill server before starting any decode server, including when several prefills share the replica. An aborted prefill output returns to the caller and does not start decode. `release_kv_cache()` still drains and releases every engine. Cancellation, cache release, weight updates and transport lifetime still require target-device validation.
+`abort_all_requests` finishes every prefill server before starting any decode server, including when several prefills share the replica. An aborted prefill output returns to the caller and does not start decode. Cancellation, cache release, weight updates and transport lifetime still require target-device validation.
 
 ## Per-role tuning and metrics
 

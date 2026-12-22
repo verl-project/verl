@@ -29,7 +29,10 @@ the driver and writes `kv_cache_pool.mooncake_master.address`.
 ## Enable `kv_cache_pool`
 
 Requirements: `rollout.name=vllm`, `enable_prefix_caching=true`, and no
-`engine_kwargs.vllm.kv_transfer_config`.
+`engine_kwargs.vllm.kv_transfer_config`. `trainer.v1.trainer_mode=separate_async`
+does not support `kv_cache_pool` yet: startup rejects
+`kv_cache_pool.enabled=true` in that mode. Use `sync` or `colocate_async`, or
+leave the pool off.
 
 ```yaml
 actor_rollout_ref:
@@ -82,6 +85,11 @@ decode gets a `MultiConnector`: the P2P connector first, then the Store connecto
 GPU P2P stays `MooncakeConnector`. Ascend P2P is `MooncakeConnectorV2`. GPU still
 defaults to `enable_sleep_mode: true`, so `mooncake_store.device_name` is required
 there as well. Field comments live in `verl/trainer/config/rollout/rollout.yaml`.
+
+On Ascend with `kv_cache_pool.enabled=true`, vLLM `sleep()` and
+`release_kv_cache()` disconnect Mooncake peers before the engine unregisters
+KV memory. A pool drains every replica, then disconnects every replica that
+supports it, and only then sleeps or releases them.
 
 ## Manual `kv_transfer_config`
 

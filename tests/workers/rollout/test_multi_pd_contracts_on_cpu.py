@@ -18,6 +18,7 @@ import copy
 import os
 import socket
 from dataclasses import dataclass, field, replace
+import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -261,9 +262,33 @@ def test_role_overrides_cannot_change_the_planned_topology(role, key, dashed, va
             validate(config)
 
 
-@pytest.mark.parametrize("device,backend", [("npu", "mooncake"), ("cuda", "mooncake"), ("cuda", "nixl")])
-def test_sleep_drains_every_engine_and_orders_mooncake_consumers_first(device, backend):
-    sleep = _load_functions(REPLICA, ["sleep"], "vLLMPDReplica").sleep
+def _bind_pd_lifecycle(replica):
+    names = [
+        "drain_requests",
+        "disconnect_kv_transfer_peers",
+        "_release_consumers_first",
+        "sleep_engines",
+        "release_kv_cache_engines",
+    ]
+    loaded = _load_functions(REPLICA, names, "vLLMPDReplica")
+    for name in names:
+        setattr(replica, name, types.MethodType(getattr(loaded, name), replica))
+    vllm = _load_functions(SERVER, ["sleep", "release_kv_cache"], "vLLMReplica")
+    replica.sleep = types.MethodType(vllm.sleep, replica)
+    replica.release_kv_cache = types.MethodType(vllm.release_kv_cache, replica)
+    return replica
+
+
+@pytest.mark.parametrize(
+    "device,backend,pool_enabled",
+    [
+        ("npu", "mooncake", True),
+        ("npu", "mooncake", False),
+        ("cuda", "mooncake", False),
+        ("cuda", "nixl", False),
+    ],
+)
+def test_sleep_drains_every_engine_and_orders_mooncake_consumers_first(device, backend, pool_enabled):
     events = []
 
     def server(name):
@@ -280,13 +305,17 @@ def test_sleep_drains_every_engine_and_orders_mooncake_consumers_first(device, b
         _decode_servers=decodes,
         servers=prefills + decodes,
         _is_ascend_platform=lambda: device == "npu",
-        config=SimpleNamespace(disaggregation=SimpleNamespace(transfer_backend=backend)),
+        config=SimpleNamespace(
+            disaggregation=SimpleNamespace(transfer_backend=backend),
+            kv_cache_pool=SimpleNamespace(enabled=pool_enabled),
+        ),
     )
-    asyncio.run(sleep(replica))
+    _bind_pd_lifecycle(replica)
+    asyncio.run(replica.sleep())
     order = ["d0", "d1", "p0", "p1"] if device == "npu" or backend == "mooncake" else ["p0", "p1", "d0", "d1"]
     names = ("p0", "p1", "d0", "d1")
     expected = [("drain", name) for name in names]
-    if device == "npu":
+    if device == "npu" and pool_enabled:
         expected += [("disconnect", name) for name in names]
     expected += [("sleep", name) for name in order]
     assert events == expected
@@ -332,7 +361,6 @@ def test_gpu_port_width_stays_one_range_per_rank():
 
 
 def test_decode_sleep_failure_does_not_release_prefill():
-    sleep = _load_functions(REPLICA, ["sleep"], "vLLMPDReplica").sleep
     p_sleep = AsyncMock()
     p = SimpleNamespace(
         wait_for_requests_to_drain=SimpleNamespace(remote=AsyncMock()),
@@ -345,10 +373,18 @@ def test_decode_sleep_failure_does_not_release_prefill():
         sleep=SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("unregister failed"))),
     )
     replica = SimpleNamespace(
-        _prefill_servers=[p], _decode_servers=[d], servers=[p, d], _is_ascend_platform=lambda: True
+        _prefill_servers=[p],
+        _decode_servers=[d],
+        servers=[p, d],
+        _is_ascend_platform=lambda: True,
+        config=SimpleNamespace(
+            disaggregation=SimpleNamespace(transfer_backend="mooncake"),
+            kv_cache_pool=SimpleNamespace(enabled=False),
+        ),
     )
+    _bind_pd_lifecycle(replica)
     with pytest.raises(RuntimeError, match="unregister failed"):
-        asyncio.run(sleep(replica))
+        asyncio.run(replica.sleep())
     p_sleep.assert_not_awaited()
 
 

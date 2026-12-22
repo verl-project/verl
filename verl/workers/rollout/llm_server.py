@@ -40,6 +40,7 @@ from verl.workers.rollout.replica import (
     RolloutReplica,
     TokenOutput,
     collect_rollout_pool_targets,
+    finish_replicas_after_drain,
     get_rollout_replica_class,
 )
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config  # noqa: F401
@@ -1037,7 +1038,7 @@ class LLMServerManager:
             pool = self._pool(name)
             self.global_load_balancer.remove_servers(pool.server_addresses)
             await asyncio.gather(*[replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
-            await asyncio.gather(*[replica.sleep() for replica in pool.replicas])
+            await finish_replicas_after_drain(pool.replicas, "sleep_engines")
 
     async def _call_pool(self, name: str, method: str, **kwargs) -> None:
         """Run an async replica method on every replica of a pool."""
@@ -1045,7 +1046,7 @@ class LLMServerManager:
 
     async def sleep_pool(self, name: str) -> None:
         """Sleep the engines of a pool: free weight and KV cache device memory."""
-        await self._call_pool(name, "sleep")
+        await finish_replicas_after_drain(self._pool(name).replicas, "sleep_engines")
 
     async def wake_up_pool(self, name: str) -> None:
         """Wake the engines of a pool: recover KV cache and weights device memory."""
@@ -1066,7 +1067,7 @@ class LLMServerManager:
 
     async def release_kv_cache_pool(self, name: str) -> None:
         """Release only the KV cache memory of a pool, keeping its model weights in place."""
-        await self._call_pool(name, "release_kv_cache")
+        await finish_replicas_after_drain(self._pool(name).replicas, "release_kv_cache_engines")
 
     async def resume_kv_cache_pool(self, name: str) -> None:
         """Restore the KV cache memory of a pool after a weight sync."""

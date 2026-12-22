@@ -397,22 +397,35 @@ class vLLMPDReplica(vLLMReplica):
             "server_results": results,
         }
 
-    async def sleep(self):
-        """Drain every engine, disconnect Ascend Mooncake peers, then sleep consumers first."""
+    async def drain_requests(self):
+        """Drain every prefill and decode engine."""
         await asyncio.gather(*[server.wait_for_requests_to_drain.remote() for server in self.servers])
-        if self._is_ascend_platform():
-            await asyncio.gather(
-                *[server.collective_rpc.remote(method="disconnect_kv_transfer_peers") for server in self.servers]
-            )
-        if self._is_ascend_platform() or self.config.disaggregation.transfer_backend == "mooncake":
+
+    async def disconnect_kv_transfer_peers(self):
+        """On Ascend with kv_cache_pool, disconnect Mooncake peers on every prefill and decode engine."""
+        if not self._is_ascend_platform() or not self.config.kv_cache_pool.enabled:
+            return
+        await asyncio.gather(
+            *[server.collective_rpc.remote(method="disconnect_kv_transfer_peers") for server in self.servers]
+        )
+
+    def _release_consumers_first(self) -> bool:
+        return self._is_ascend_platform() or self.config.disaggregation.transfer_backend == "mooncake"
+
+    async def sleep_engines(self):
+        """Sleep consumers first when Mooncake peers share KV memory."""
+        if self._release_consumers_first():
             await asyncio.gather(*[server.sleep.remote() for server in self._decode_servers])
             await asyncio.gather(*[server.sleep.remote() for server in self._prefill_servers])
-        else:
-            await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+            return
+        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
 
-    async def release_kv_cache(self):
-        """Drain and release KV caches on prefill and every decode server."""
-        await asyncio.gather(*[server.wait_for_requests_to_drain.remote() for server in self.servers])
+    async def release_kv_cache_engines(self):
+        """Release decode KV caches before prefill when Mooncake peers share memory."""
+        if self._release_consumers_first():
+            await asyncio.gather(*[server.release_kv_cache.remote() for server in self._decode_servers])
+            await asyncio.gather(*[server.release_kv_cache.remote() for server in self._prefill_servers])
+            return
         await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
 
     def _spawn_pd_server(

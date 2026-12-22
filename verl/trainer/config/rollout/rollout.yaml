@@ -560,6 +560,7 @@ disaggregation:
 kv_cache_pool:
 
   # Master switch. Requires rollout.name=vllm and enable_prefix_caching=true.
+  # trainer.v1.trainer_mode=separate_async does not support enabled=true yet.
   enabled: False
 
   # Merged into the Store connector extra after first-class fields.
