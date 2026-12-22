@@ -39,7 +39,7 @@ from verl.utils.distributed.device import auto_set_device, get_device_name
 from verl.utils.logger import log_with_rank
 from verl.utils.logger.tracking import Tracking
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions
+from verl.utils.tensor.seqlen_balancing import calculate_workload_as_list, get_seqlen_balanced_partitions
 from verl.workers.engine_workers import TrainingWorker
 
 logger = logging.getLogger(__file__)
@@ -310,16 +310,16 @@ class SFTTrainer:
 
                 if self.config.trainer.balance_batch:
                     global_seqlen_lst = torch.Tensor([item.size()[0] for item in data["input_ids"]])
-                    global_seqlen_lst = calculate_workload(global_seqlen_lst)
+                    workload_lst = calculate_workload_as_list(global_seqlen_lst)
                     dispatch_infos = self.training_client._query_dispatch_info("train")
                     dp_size = max(info.dp_rank for info in dispatch_infos) + 1
 
                     global_partition_lst = get_seqlen_balanced_partitions(
-                        global_seqlen_lst, k_partitions=dp_size, equal_size=True
+                        workload_lst, k_partitions=dp_size, equal_size=True
                     )
                     # Place smaller micro-batches at both ends to reduce the bubbles in pipeline parallel.
                     for idx, partition in enumerate(global_partition_lst):
-                        partition.sort(key=lambda x: (global_seqlen_lst[x], x))
+                        partition.sort(key=lambda x: (workload_lst[x], x))
                         ordered_partition = partition[::2] + partition[1::2][::-1]
                         global_partition_lst[idx] = ordered_partition
 
