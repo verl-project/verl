@@ -58,7 +58,7 @@ from verl.workers.config import (
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fused_lm_head import resolve_and_validate_fused_backend
 from verl.workers.qat import dispatch_rollout_weight_quantizer
-from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
+from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_mxfp4_enabled, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
 from verl.workers.utils.losses import get_ppo_batch_prepare_fn, ppo_loss
 
@@ -798,6 +798,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 rollout_config=self.config.rollout,
                 qat_config=getattr(engine_config, "qat", None),
                 real_nvfp4_bf16_layers=bf16_layers_at_start_end(overrides) if real_nvfp4_enabled(overrides) else None,
+                real_mxfp4=real_mxfp4_enabled(overrides),
             )
             if weight_quantizer is not None:
                 self.actor.engine.set_rollout_weight_quantizer(weight_quantizer)

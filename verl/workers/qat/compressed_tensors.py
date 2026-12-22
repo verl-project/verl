@@ -474,6 +474,7 @@ def dispatch_rollout_weight_quantizer(
     rollout_config: Any,
     qat_config: Any = None,
     real_nvfp4_bf16_layers: Optional[tuple[int, int]] = None,
+    real_mxfp4: bool = False,
 ) -> Optional[Any]:
     """Select the trainer-side exporter for native or overridden rollout quantization.
 
@@ -485,7 +486,8 @@ def dispatch_rollout_weight_quantizer(
     FP8/FP4 layout already produced by Megatron-Bridge.
     Per-token NVFP4 routed experts use :class:`NVFP4PerTokenWeightQuantizer`. NVFP4 training
     (``real_nvfp4_bf16_layers`` set) and NVFP4 QAT require them; NVFP4 training also requires the
-    same BF16 layers.
+    same BF16 layers. W4A4 MXFP4 training (``real_mxfp4``) requires every routed expert in W4A4 MXFP4
+    (``moe=MXFP4, moe_activation=mxfp4``).
     """
     rollout_quantization = getattr(rollout_config, "quantization", None)
     linear = getattr(rollout_quantization, "linear", None)
@@ -523,6 +525,12 @@ def dispatch_rollout_weight_quantizer(
 
     qat_mode = qat_config.mode if qat_config is not None and qat_config.enable else None
     real_nvfp4 = real_nvfp4_bf16_layers is not None
+    w4a4_mxfp4_rollout = (moe or "").upper() == "MXFP4" and moe_activation == "mxfp4" and not config_file
+    if real_mxfp4 and not (w4a4_mxfp4_rollout and not ignore):
+        raise ValueError(
+            "override_transformer_config.fp4_recipe=mxfp4 trains every routed expert in W4A4 MXFP4; set "
+            "rollout.quantization.moe=MXFP4 and moe_activation=mxfp4, with no extra ignore patterns"
+        )
     if quantization_config is None:
         if real_nvfp4:
             raise ValueError("override_transformer_config.fp4 needs rollout.quantization.moe=NVFP4")

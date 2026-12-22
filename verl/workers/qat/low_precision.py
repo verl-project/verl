@@ -14,7 +14,7 @@
 
 """Layer selection shared by Megatron low-precision training recipes."""
 
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 
 def hf_config_get(hf_config: Any, name: str, default: Any = None) -> Any:
@@ -56,16 +56,32 @@ def bf16_layer_indices(num_layers: int, num_layers_at_start: int, num_layers_at_
     return list(range(num_layers_at_start)) + list(range(num_layers - num_layers_at_end, num_layers))
 
 
-def real_nvfp4_enabled(override_transformer_config: Mapping[str, Any]) -> bool:
-    """Whether ``override_transformer_config.fp4`` trains the routed experts in NVFP4.
+FP4_RECIPES = ("nvfp4", "mxfp4")
 
-    NVFP4 training is switched on by ``fp4``, as FP8 training is by ``fp8``; it applies
-    to routed-expert GEMMs only.
+
+def fp4_training_recipe(override_transformer_config: Mapping[str, Any]) -> Optional[str]:
+    """The recipe ``override_transformer_config.fp4`` trains the routed experts with, or None.
+
+    FP4 training is switched on by ``fp4``, as FP8 training is by ``fp8``; it applies to
+    routed-expert GEMMs only. ``fp4_recipe`` picks Transformer Engine's NVFP4 (the default)
+    or W4A4 MXFP4 on gfx950.
     """
     fp4 = override_transformer_config.get("fp4")
     if not fp4:
-        return False
+        return None
     fp4_recipe = override_transformer_config.get("fp4_recipe") or "nvfp4"
-    if fp4 != "e2m1" or fp4_recipe != "nvfp4":
-        raise ValueError(f"FP4 training supports fp4='e2m1' with fp4_recipe='nvfp4', got {fp4!r}/{fp4_recipe!r}")
-    return True
+    if fp4 != "e2m1" or fp4_recipe not in FP4_RECIPES:
+        raise ValueError(
+            f"FP4 training supports fp4='e2m1' with fp4_recipe in {FP4_RECIPES}, got {fp4!r}/{fp4_recipe!r}"
+        )
+    return fp4_recipe
+
+
+def real_nvfp4_enabled(override_transformer_config: Mapping[str, Any]) -> bool:
+    """Whether ``override_transformer_config.fp4`` trains the routed experts in NVFP4."""
+    return fp4_training_recipe(override_transformer_config) == "nvfp4"
+
+
+def real_mxfp4_enabled(override_transformer_config: Mapping[str, Any]) -> bool:
+    """Whether ``override_transformer_config.fp4`` trains the routed experts in W4A4 MXFP4."""
+    return fp4_training_recipe(override_transformer_config) == "mxfp4"

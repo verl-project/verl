@@ -222,15 +222,16 @@ class MegatronEngine(BaseEngine):
             logger.info(f"QAT enabled in MegatronEngine: mode={self._qat_config.mode}")
         self._rollout_weight_quantizer = None
 
-        # override_transformer_config.fp4 trains the routed experts in NVFP4.
+        # override_transformer_config.fp4 trains the routed experts in NVFP4 or, with fp4_recipe=mxfp4, W4A4 MXFP4.
         from verl.workers.engine.megatron.utils.real_nvfp4 import real_nvfp4_enabled
-        from verl.workers.qat.low_precision import bf16_layers_at_start_end
+        from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_mxfp4_enabled
 
         overrides = self.engine_config.override_transformer_config
         self._real_nvfp4_enabled = real_nvfp4_enabled(overrides)
         self._real_nvfp4_bf16_layers = bf16_layers_at_start_end(overrides)
         if self._real_nvfp4_enabled:
             logger.info("NVFP4 routed-expert training: BF16 layers at start/end=%d/%d", *self._real_nvfp4_bf16_layers)
+        self._real_mxfp4_enabled = real_mxfp4_enabled(overrides)
 
         # Router replay configuration for MoE models
         self.enable_routing_replay = self.engine_config.router_replay.mode != "disabled"
@@ -322,6 +323,10 @@ class MegatronEngine(BaseEngine):
                 pipeline_size=self.engine_config.pipeline_model_parallel_size,
                 virtual_pipeline_size=self.engine_config.virtual_pipeline_model_parallel_size,
             )
+        if self._real_mxfp4_enabled:
+            from verl.workers.engine.megatron.utils.real_mxfp4.config import pop_real_mxfp4_overrides
+
+            pop_real_mxfp4_overrides(override_transformer_config)
         if self.is_value_model:
             # A value head cannot share weights with the vocabulary embedding. Force the HF
             # flag off and record it for the checkpoint manager. Apply the
@@ -592,6 +597,12 @@ class MegatronEngine(BaseEngine):
                 self.model_config.hf_config,
                 *self._real_nvfp4_bf16_layers,
             )
+
+        if self._real_mxfp4_enabled:
+            from verl.workers.engine.megatron.utils.real_mxfp4.megatron import convert_routed_experts
+
+            converted = convert_routed_experts([unwrap_model(m) for m in self.module])
+            logger.info("MXFP4 routed-expert training: %d expert MLPs", converted)
 
         if self._qat_enabled and not self.engine_config.forward_only:
             from verl.workers.qat.modelopt import apply_qat_to_modules
