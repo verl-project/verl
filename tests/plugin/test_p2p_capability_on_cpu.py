@@ -759,6 +759,166 @@ def test_hixl_rejects_invalid_read_poll_interval(hixl_env, interval):
         engine(host="127.0.0.1", read_poll_interval=interval)
 
 
+@pytest.mark.parametrize("failure", ["status", "exception"])
+def test_hixl_failed_staging_rollback_keeps_buffer_until_retry(hixl_env, monkeypatch, failure):
+    from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
+
+    fake, HixlEngine = hixl_env
+    transport = HixlEngine(role="target", host="127.0.0.1")
+    trainer = ShardedP2PCheckpointEngine(bucket_size=256, device="cpu", p2p_backend="loopback")
+    trainer.p2p = transport
+    native = transport.engine
+    original_register, original_remove = native.register_mem, native.deregister_mem
+    retained = []
+    fail_registration = True
+    fail_deregister = True
+
+    def register_mem(desc, kind):
+        if fail_registration and retained:
+            return fake.FAILED, 0
+        result = original_register(desc, kind)
+        if not retained:
+            retained.append(result[1])
+        return result
+
+    def deregister_mem(handle):
+        if fail_deregister:
+            if failure == "exception":
+                raise OSError("injected deregister")
+            return fake.FAILED
+        return original_remove(handle)
+
+    monkeypatch.setattr(native, "register_mem", register_mem)
+    monkeypatch.setattr(native, "deregister_mem", deregister_mem)
+    try:
+        with pytest.raises(RuntimeError, match="deregister_mem") as error:
+            trainer.prepare()
+        assert "register_mem" in str(error.value.__context__)
+        [handle] = retained
+        [mem] = transport.mems
+        assert mem.handle == handle and not mem._unregistered
+        assert handle in native.mems
+        assert not trainer.bufs and not trainer.regions
+        assert trainer.reg_mems == [mem]
+
+        fail_registration = False
+        with pytest.raises(RuntimeError, match="deregister_mem"):
+            trainer.prepare()
+        assert set(native.mems) == {handle}
+        assert trainer.reg_mems == [mem]
+        assert not trainer.bufs
+
+        fail_deregister = False
+        trainer.prepare()
+        assert mem._unregistered and handle not in native.mems
+        assert len(native.mems) == len(trainer.bufs) == trainer.num_buffers
+    finally:
+        fail_deregister = False
+        trainer.close()
+    assert not native.mems
+
+
+@pytest.mark.parametrize("failure", ["status", "exception"])
+def test_hixl_failed_disconnect_blocks_growth_until_link_retires(hixl_env, monkeypatch, failure):
+    from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
+
+    fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    transport = HixlEngine(role="target", host="127.0.0.1")
+    trainer = ShardedP2PCheckpointEngine(bucket_size=256, device="cpu", p2p_backend="loopback")
+    trainer.p2p = transport
+    native = transport.engine
+    native_disconnect = native.disconnect
+    fail_disconnect = True
+
+    def disconnect(peer, timeout_in_millis=1000):
+        if fail_disconnect:
+            if failure == "exception":
+                raise OSError("injected disconnect")
+            return fake.FAILED
+        result = native_disconnect(peer, timeout_in_millis)
+        # Once the last link has been retired the stub permits new registrations.
+        native.connected_called = bool(native.peers)
+        return result
+
+    try:
+        trainer.prepare()
+        region = target.register(torch.zeros(32, dtype=torch.uint8)).remote_region
+        info = target.connect_info()
+        peer = transport.add_peer(info)
+        trainer.peers[peer] = SimpleNamespace(name=peer, meta=SimpleNamespace(p2p_info=info))
+        _write(transport, trainer.reg_mems[0], region, [(0, 0, 32)])
+        old_handles = set(native.mems)
+        connect_count = len(native.connect_calls)
+        transfers = Mock(wraps=native.transfer_async)
+        monkeypatch.setattr(native, "transfer_async", transfers)
+        monkeypatch.setattr(native, "disconnect", disconnect)
+
+        with pytest.raises(RuntimeError, match="disconnect"):
+            trainer._ensure_send_capacity(1 << 20)
+        assert set(native.mems) == old_handles
+        assert peer in native.peers
+        # A new registration cannot turn the unconfirmed link into a usable link.
+        with pytest.raises(RuntimeError, match="disconnect"):
+            transport.add_peer(info)
+        with pytest.raises(RuntimeError, match="disconnect|unknown"):
+            _write(transport, trainer.reg_mems[0], region, [(0, 0, 32)])
+        assert len(native.connect_calls) == connect_count
+        transfers.assert_not_called()
+
+        fail_disconnect = False
+        trainer._ensure_send_capacity(1 << 20)
+        assert not old_handles.intersection(native.mems)
+        trainer.bufs[0][:32].fill_(19)
+        _write(transport, trainer.reg_mems[0], region, [(0, 0, 32)])
+        assert len(native.connect_calls) == connect_count + 1
+        assert torch.all(target.mems[0].tensor == 19)
+    finally:
+        fail_disconnect = False
+        trainer.close()
+        target.close()
+
+
+def test_hixl_close_retries_unconfirmed_deregistration(hixl_env, monkeypatch):
+    fake, HixlEngine = hixl_env
+    transport = HixlEngine(role="target", host="127.0.0.1")
+    mem = transport.register(torch.zeros(64, dtype=torch.uint8))
+    handle = mem.handle
+    original = transport.engine.deregister_mem
+    finalize = Mock(wraps=transport.engine.finalize)
+    with monkeypatch.context() as faults:
+        faults.setattr(transport.engine, "deregister_mem", lambda handle: fake.FAILED)
+        faults.setattr(transport.engine, "finalize", finalize)
+        with pytest.raises(RuntimeError, match="deregister_mem"):
+            transport.close()
+        assert transport.mems == [mem] and not mem._unregistered
+        assert handle in transport.engine.mems
+        finalize.assert_not_called()
+        faults.setattr(transport.engine, "deregister_mem", original)
+        transport.close()
+        finalize.assert_called_once()
+        assert not transport.mems and mem._unregistered
+
+
+def test_hixl_disconnect_not_connected_retires_link(hixl_env, monkeypatch):
+    fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    try:
+        region = target.register(torch.zeros(32, dtype=torch.uint8)).remote_region
+        mem = initiator.register(torch.ones(32, dtype=torch.uint8))
+        peer = initiator.add_peer(target.connect_info())
+        _write(initiator, mem, region, [(0, 0, 32)])
+        initiator.engine.peers.clear()
+        with monkeypatch.context() as faults:
+            faults.setattr(initiator.engine, "disconnect", lambda *args, **kwargs: fake.NOT_CONNECTED)
+            initiator.invalidate_peer(peer)
+        assert peer not in initiator._connected
+    finally:
+        initiator.close()
+        target.close()
+
+
 def test_hixl_unknown_peer_and_restarted_peer_same_port(hixl_env):
     _fake, HixlEngine = hixl_env
     target1 = HixlEngine(role="target", host="127.0.0.1")

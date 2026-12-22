@@ -487,15 +487,17 @@ class HixlEngine(P2PEngine):
         return mem
 
     def unregister(self, mem: _HixlMem) -> None:
+        if mem._unregistered:
+            return
         try:
             ret = self.engine.deregister_mem(mem.handle)
-            if ret != hixl.SUCCESS:
-                logger.warning("HIXL deregister_mem(%s) returned code=%s, continuing", mem.handle, ret)
-        except Exception as e:
-            logger.warning("HIXL deregister_mem failed, continuing: %s", e)
+        except Exception as exc:
+            raise RuntimeError(f"HIXL deregister_mem({mem.handle}) raised: {exc}") from exc
+        if ret != hixl.SUCCESS:
+            raise RuntimeError(f"HIXL deregister_mem({mem.handle}) failed: code={ret}")
+        # The tensor and its pool must stay alive until native deregistration succeeds.
         mem._invalidate()
-        if mem in self.mems:
-            self.mems.remove(mem)
+        self.mems.remove(mem)
 
     # -- peers & link management -------------------------------------------------------------
 
@@ -521,11 +523,17 @@ class HixlEngine(P2PEngine):
                 )
             return self._executor
 
-    def _disconnect_raw(self, peer: str) -> None:
+    def _retire_link(self, peer: str) -> None:
+        """Disconnect under the peer lock and retain the native link record on failure."""
         try:
-            self.engine.disconnect(peer, timeout_in_millis=self.connect_timeout_ms)
-        except Exception as e:
-            logger.warning("HIXL disconnect(%s) failed, continuing: %s", peer, e)
+            ret = self.engine.disconnect(peer, timeout_in_millis=self.connect_timeout_ms)
+        except Exception as exc:
+            raise RuntimeError(f"HIXL disconnect({peer}) raised: {exc}") from exc
+        not_connected = getattr(hixl, "NOT_CONNECTED", None)
+        if ret != hixl.SUCCESS and (not_connected is None or ret != not_connected):
+            raise RuntimeError(f"HIXL disconnect({peer}) failed: code={ret}")
+        with self._state_lock:
+            self._connected.pop(peer, None)
 
     def connect_info(self) -> bytes:
         # Include a per-instance nonce so a restarted target reusing the same ip:port still
@@ -552,13 +560,13 @@ class HixlEngine(P2PEngine):
         peer, instance_id = unpacked["endpoint"], unpacked["instance_id"]
         with self._peer_lock(peer):
             with self._state_lock:
-                previous = self._known_peers.get(peer)
-                if previous is not None and previous.instance_id == instance_id:
-                    return peer
-                self._known_peers[peer] = _PeerRegistration(instance_id)
-                had_stale_link = previous is not None and self._connected.pop(peer, None) is not None
-            if had_stale_link and not self._closed:
-                self._disconnect_raw(peer)
+                registration = self._known_peers.get(peer)
+                if registration is None or registration.instance_id != instance_id:
+                    registration = _PeerRegistration(instance_id)
+                    self._known_peers[peer] = registration
+                connected = self._connected.get(peer)
+            if connected is not None and connected is not registration:
+                self._retire_link(peer)
         return peer
 
     def refresh_peers_after_local_registration(self) -> bool:
@@ -568,9 +576,9 @@ class HixlEngine(P2PEngine):
         with self._peer_lock(peer):
             with self._state_lock:
                 self._known_peers.pop(peer, None)
-                had_link = self._connected.pop(peer, None) is not None
-            if had_link and not self._closed:
-                self._disconnect_raw(peer)
+                had_link = peer in self._connected
+            if had_link:
+                self._retire_link(peer)
 
     def _invalidate_registration(self, peer: str, registration: _PeerRegistration) -> None:
         with self._peer_lock(peer):
@@ -578,10 +586,12 @@ class HixlEngine(P2PEngine):
                 if self._known_peers.get(peer) is registration:
                     del self._known_peers[peer]
                 should_disconnect = self._connected.get(peer) is registration
-                if should_disconnect:
-                    del self._connected[peer]
             if should_disconnect and not self._closed:
-                self._disconnect_raw(peer)
+                try:
+                    self._retire_link(peer)
+                except RuntimeError as exc:
+                    # Preserve the transfer error and retry retirement on the next use.
+                    logger.warning("%s", exc)
 
     async def _invalidate_registration_async(self, peer: str, registration: _PeerRegistration) -> None:
         with self._state_lock:
@@ -630,13 +640,13 @@ class HixlEngine(P2PEngine):
                     raise RuntimeError(f"HIXL: registration for peer {peer} changed; obtain a fresh remote region")
                 if self._connected.get(peer) is registration:
                     return
-                stale = self._connected.pop(peer, None)
-            if stale is not None and not self._closed:
-                self._disconnect_raw(peer)
+                stale = self._connected.get(peer)
             host_part, _, port_part = peer.rpartition(":")
             if not host_part or not port_part.isdigit() or int(port_part) <= 0:
                 raise RuntimeError(f"HIXL peer {peer!r} has no listening port; build the target with role='target'")
             try:
+                if stale is not None:
+                    self._retire_link(peer)
                 ret = self.engine.connect(peer, timeout_in_millis=self.connect_timeout_ms)
                 already = getattr(hixl, "ALREADY_CONNECTED", None)
                 if ret != hixl.SUCCESS and (already is None or ret != already):
@@ -651,17 +661,13 @@ class HixlEngine(P2PEngine):
                         self._known_peers[peer] = _PeerRegistration(registration.instance_id)
                 raise
             with self._state_lock:
-                if self._known_peers.get(peer) is registration and not self._closed:
-                    self._connected[peer] = registration
-                    return
-            if not self._closed:
-                self._disconnect_raw(peer)
-            raise RuntimeError(f"HIXL: registration for peer {peer} changed; obtain a fresh remote region")
+                # Retain the native link even if close started while connect was in progress.
+                self._connected[peer] = registration
 
     async def _ensure_connected_async(self, region: RemoteRegion, registration: _PeerRegistration) -> None:
         peer = region.peer
         with self._state_lock:
-            if self._connected.get(peer) is registration:
+            if self._known_peers.get(peer) is registration and self._connected.get(peer) is registration:
                 return
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(self._get_executor(), self._ensure_connected, region, registration)
@@ -774,7 +780,11 @@ class HixlEngine(P2PEngine):
         ]
 
         await self._ensure_connected_async(region, registration)
-        ret, req = self.engine.transfer_async(peer, hixl_op, descs)
+        # A failed transfer on another worker may have invalidated this link during the await.
+        with self._state_lock:
+            if self._known_peers.get(peer) is not registration or self._connected.get(peer) is not registration:
+                raise RuntimeError(f"HIXL: registration for peer {peer} changed; obtain a fresh remote region")
+            ret, req = self.engine.transfer_async(peer, hixl_op, descs)
         if ret != hixl.SUCCESS:
             await self._invalidate_registration_async(peer, registration)
             raise RuntimeError(
@@ -881,12 +891,19 @@ class HixlEngine(P2PEngine):
             self._executor = None
         with self._state_lock:
             connected_peers = list(self._connected)
-            self._connected.clear()
             self._known_peers.clear()
+        disconnect_error = None
         for peer in connected_peers:
-            self._disconnect_raw(peer)
+            with self._peer_lock(peer):
+                try:
+                    self._retire_link(peer)
+                except RuntimeError as exc:
+                    if disconnect_error is None:
+                        disconnect_error = exc
         if self._orphan_handles or self._active_handles:
             self.quiesce(timeout=self.orphan_drain_timeout)
+        if disconnect_error is not None:
+            raise disconnect_error
         for mem in list(self.mems):
             self.unregister(mem)
         self._closed = True

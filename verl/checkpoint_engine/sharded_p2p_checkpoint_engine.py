@@ -485,6 +485,9 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         )
 
     def _alloc_buffers(self, nbytes: int) -> None:
+        if self.reg_mems:
+            # A prior rollback may still own registrations that did not deregister.
+            self._free_buffers()
         try:
             self._register_buffers(nbytes)
         except BaseException:
@@ -525,6 +528,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             platform.synchronize()
 
     def _free_buffers(self) -> None:
+        failed = []
+        first_error = None
         if self.p2p is not None:
             while self.reg_mems:
                 mem = self.reg_mems.pop()
@@ -532,13 +537,22 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     self.p2p.unregister(mem)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("sharded_p2p: unregister staging buffer failed: %s", exc)
-                del mem
-        self.reg_mems, self.bufs, self.regions, self._buf_keepalive = [], [], [], []
-        if self._cupy_pool is not None:
+                    failed.append(mem)
+                    if first_error is None:
+                        first_error = exc
+                else:
+                    del mem
+        self.reg_mems, self.bufs, self.regions = failed, [], []
+        if self._cupy_pool is not None and first_error is None:
             try:
                 self._cupy_pool.free_all_blocks()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("sharded_p2p: private cupy pool cleanup failed: %s", exc)
+        if first_error is None:
+            self._buf_keepalive.clear()
+        if first_error is not None:
+            # Withdraw the entire ring while keeping failed handles and allocator references.
+            raise first_error
 
     def _ensure_send_capacity(self, nbytes: int) -> None:
         """Trainer only: grow the staging buffers to ``nbytes``.
