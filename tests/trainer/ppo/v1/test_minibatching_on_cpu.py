@@ -556,6 +556,34 @@ def test_critic_padding_lives_until_async_update_finishes(monkeypatch):
     assert not pending and len(batch) == 6
 
 
+def test_critic_warmup_reports_seqlen_when_old_log_probs_are_bypassed(monkeypatch):
+    config = _minibatching_config()
+    config.trainer.critic_warmup = 2
+    config.algorithm = {"rollout_correction": {"bypass_mode": True}}
+    config.actor_rollout_ref.rollout.temperature = 1.0
+    trainer = _trainer(config)
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
+    batch = _batch([f"p{i}_0_0" for i in range(4)])
+    batch.tags = [{"seq_len": length} for length in (10, 10, 20, 20)]
+    trainer._sample_replay = lambda **kwargs: (batch, {}, None)
+    trainer._compute_values = lambda batch, metrics: batch
+    trainer._compute_advantage = lambda batch, metrics: batch
+    trainer._update_actor = MagicMock()
+    trainer.critic_wg.train_mini_batch = MagicMock(return_value=SimpleNamespace(get=lambda: {"metrics": {"mfu": 0.5}}))
+    rollout_data = TensorDict({"rollout_log_probs": torch.ones(4, 1)}, batch_size=[4])
+    monkeypatch.setattr("transfer_queue.kv_batch_get", lambda **kwargs: rollout_data)
+    monkeypatch.setattr("transfer_queue.kv_batch_put", MagicMock())
+
+    metrics = {}
+    assert trainer._step_once(metrics=metrics, timing_raw={}, sample_batch_size=4) is batch
+
+    trainer._update_actor.assert_not_called()
+    trainer.critic_wg.train_mini_batch.assert_called_once()
+    assert metrics["global_seqlen/minmax_diff"] == 20
+    assert metrics["global_seqlen/balanced_min"] == metrics["global_seqlen/balanced_max"] == 30
+    assert metrics["global_seqlen/mean"] == 30
+
+
 def test_step_keeps_only_real_keys_across_metadata_rebuilds(stub_padding):
     trainer = _trainer(_minibatching_config(dynamic=True), use_critic=False)
     trainer.config.actor_rollout_ref.rollout.temperature = 1.0

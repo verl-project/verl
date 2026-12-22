@@ -2047,12 +2047,15 @@ class PPOTrainer(ABC):
 
     def _update_critic(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Update the critic network."""
+        # During warmup, bypassing old log-prob inference leaves no actor layout to report.
+        report_seqlen = self.global_steps < self.config.trainer.critic_warmup and "global_seqlen/mean" not in metrics
         output = self._run_role_updates(
             batch,
             lambda view: self.critic_wg.train_mini_batch(view).get(),
             model_config=self.config.critic,
             worker_group=self.critic_wg,
             mesh_name="train",
+            metrics=metrics if report_seqlen else None,
             extra_info={"temperature": self.config.actor_rollout_ref.rollout.temperature},
         )
         output = rename_dict(output, "critic/")

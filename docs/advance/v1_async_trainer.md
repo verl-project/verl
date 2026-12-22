@@ -44,6 +44,8 @@ The controller keeps the original trajectory keys for advantage computation, KL 
 and metrics. It balances each inference batch for its own DP mesh and each update
 window independently using equal-size Karmarkar–Karp (KK) partitions. Actor and
 critic can use different DP sizes, mini-batch sizes and shuffle settings.
+When old log-prob inference is bypassed during critic warmup, `global_seqlen/*`
+reports the critic's dispatch layout.
 
 The driver estimates each trajectory's cost from the executing model's FLOPs
 estimator in the `FlopsCounter` registry. Actor and reference share the actor
