@@ -18,6 +18,7 @@ from tensordict import TensorDict
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.batch_plan import BatchPlanSpec, consume_micro_batch_plan
 from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
 
 
@@ -45,6 +46,32 @@ def pad_packed_inputs(
             pad_position_ids = pad_position_ids.unsqueeze(0).repeat(position_ids_rmpad.size(0), 1, 1)
         position_ids_rmpad = torch.cat((position_ids_rmpad, pad_position_ids), dim=-1)
     return input_ids_rmpad, position_ids_rmpad
+
+
+def build_batch_plan_spec(
+    config,
+    *,
+    forward_only: bool,
+    sp_size: int = 1,
+    num_batches_divided_by: int | None = None,
+    sequence_length_alignment: int = 1,
+    batch_length_alignment: int = 1,
+) -> BatchPlanSpec:
+    """Combine backend splitter constraints with the training or inference limits."""
+    max_token_len = micro_batch_size = None
+    if config.use_dynamic_bsz:
+        per_gpu = config.infer_max_token_len_per_gpu if forward_only else config.max_token_len_per_gpu
+        max_token_len = per_gpu * sp_size
+    else:
+        micro_batch_size = config.infer_micro_batch_size_per_gpu if forward_only else config.micro_batch_size_per_gpu
+    return BatchPlanSpec(
+        use_dynamic_bsz=config.use_dynamic_bsz,
+        max_token_len=max_token_len,
+        micro_batch_size=micro_batch_size,
+        num_batches_divided_by=num_batches_divided_by,
+        sequence_length_alignment=sequence_length_alignment,
+        batch_length_alignment=batch_length_alignment,
+    )
 
 
 def prepare_micro_batches(
@@ -84,10 +111,26 @@ def prepare_micro_batches(
     else:
         total_data_size = len(data)
         micro_batch_size_per_gpu = data["micro_batch_size_per_gpu"]
-        assert total_data_size % (force_group_size * micro_batch_size_per_gpu) == 0, (
+        rows_per_micro_batch = force_group_size * micro_batch_size_per_gpu
+        assert total_data_size % rows_per_micro_batch == 0, (
             "data size must be divisible by force_group_size * micro_batch_size_per_gpu"
         )
-        micro_batches = tu.chunk_tensordict(data, total_data_size // (micro_batch_size_per_gpu * force_group_size))
+        num_micro_batches = total_data_size // rows_per_micro_batch
+        planned_indices = consume_micro_batch_plan(
+            data,
+            BatchPlanSpec(
+                use_dynamic_bsz=False, micro_batch_size=micro_batch_size_per_gpu, force_group_size=force_group_size
+            ),
+        )
+        if planned_indices is not None and (
+            len(planned_indices) != num_micro_batches
+            or any(
+                part != list(range(start, start + rows_per_micro_batch))
+                for start, part in zip(range(0, total_data_size, rows_per_micro_batch), planned_indices, strict=True)
+            )
+        ):
+            raise ValueError("Static driver plans must preserve contiguous fixed-size chunk order")
+        micro_batches = tu.chunk_tensordict(data, num_micro_batches)
         batch_idx_list = None
     return micro_batches, batch_idx_list
 

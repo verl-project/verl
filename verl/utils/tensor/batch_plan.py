@@ -14,7 +14,7 @@
 
 """CPU execution plans using the same KK partitions as the legacy splitter."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from itertools import chain
 
@@ -132,23 +132,16 @@ def plan_micro_batches(
     return _plan_micro_batches(aligned_by_rank, costs_by_rank if costs is not None else None, spec)
 
 
-def get_whole_balanced_layout(
-    workload_list: Sequence[float] | torch.Tensor,
+def iter_rank_minibatches(
     samples_by_rank: list[list[int]],
     mini_batch_size: int,
     epochs: int = 1,
     seed: int = 42,
     dataloader_kwargs: dict | None = None,
     group_size: int = 1,
-) -> list[list[list[int]]]:
-    """Build optimizer-step layouts from the whole batch's initial DP shards.
-
-    Reproduce rank-seeded DataLoader membership across epochs, then balance each
-    optimizer step in global sample coordinates.
-    """
+) -> Iterator[list[list[int]]]:
+    """Reproduce the worker's rank-seeded DataLoader membership across epochs."""
     from torch.utils.data import DataLoader
-
-    from verl.utils.tensor.seqlen_balancing import get_seqlen_balanced_partitions
 
     dp_size = len(samples_by_rank)
     if dp_size <= 0 or epochs <= 0 or mini_batch_size <= 0:
@@ -180,16 +173,34 @@ def get_whole_balanced_layout(
         )
         for rank in range(dp_size)
     ]
-    all_costs = workload_list.tolist() if isinstance(workload_list, torch.Tensor) else list(workload_list)
-    layout = []
     for _ in range(epochs):
         for rank_minis in zip(*loaders, strict=True):
-            global_indices = [samples_by_rank[rank][int(i)] for rank, mini in enumerate(rank_minis) for i in mini]
-            groups = [global_indices[start : start + group_size] for start in range(0, len(global_indices), group_size)]
-            costs = [sum(all_costs[i] for i in group) for group in groups]
-            dp_partitions = get_seqlen_balanced_partitions(costs, dp_size, equal_size=True)
-            # Preserve the shuffled path's ascending KK group order, unlike explicit window ordering.
-            layout.append([list(chain.from_iterable(groups[i] for i in part)) for part in dp_partitions])
+            yield [[samples_by_rank[rank][int(i)] for i in mini] for rank, mini in enumerate(rank_minis)]
+
+
+def get_whole_balanced_layout(
+    workload_list: Sequence[float] | torch.Tensor,
+    samples_by_rank: list[list[int]],
+    mini_batch_size: int,
+    epochs: int = 1,
+    seed: int = 42,
+    dataloader_kwargs: dict | None = None,
+    group_size: int = 1,
+) -> list[list[list[int]]]:
+    """Balance each rank-seeded optimizer step in global sample coordinates."""
+    from verl.utils.tensor.seqlen_balancing import get_seqlen_balanced_partitions
+
+    all_costs = workload_list.tolist() if isinstance(workload_list, torch.Tensor) else list(workload_list)
+    layout = []
+    for rank_minis in iter_rank_minibatches(
+        samples_by_rank, mini_batch_size, epochs, seed, dataloader_kwargs, group_size
+    ):
+        global_indices = list(chain.from_iterable(rank_minis))
+        groups = [global_indices[start : start + group_size] for start in range(0, len(global_indices), group_size)]
+        costs = [sum(all_costs[i] for i in group) for group in groups]
+        dp_partitions = get_seqlen_balanced_partitions(costs, len(samples_by_rank), equal_size=True)
+        # Preserve the shuffled path's ascending KK group order, unlike explicit window ordering.
+        layout.append([list(chain.from_iterable(groups[i] for i in part)) for part in dp_partitions])
     return layout
 
 

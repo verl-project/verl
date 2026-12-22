@@ -64,11 +64,14 @@ fallback; calls without a model configuration retain the legacy workload formula
 
 The driver plans mini-batches and micro-batches for inference and update calls
 (`old_log_prob`, `ref_log_prob`, `values`, `update_critic`, and `update_actor`).
-Workers publish their existing batching constraints through a worker adapter.
+Workers query the initialized engine for its batching constraints. Each concrete
+engine class must explicitly opt into driver planning; reusing a strategy name
+or inheriting from a built-in engine does not enable it. Engines without opt-in
+continue using their worker-side splitter.
 Dynamic micro-batches use the existing KK algorithm with a common DP count, token
-limits, sequence alignment, and PP/VPP divisibility. Static micro-batches retain
-contiguous fixed-size chunks. Workers consume the execution plan through shared
-tensor utilities; engine implementations and APIs are unchanged.
+limits, sequence alignment, and PP/VPP divisibility. For static micro-batches, the
+engine validates the plan and uses the ordinary contiguous fixed-size split. The
+general-purpose TensorDict chunk helper does not interpret execution metadata.
 
 Inference and `fixed_sample` windows receive independent zero-loss padding to fit
 the executing role's DP and micro-batch constraints. In static `fixed_sample` mode,
@@ -83,9 +86,13 @@ giving four micro-batches per rank. An incompatible `fixed_trajectory` window is
 rejected before dispatch; static plan errors do not retry the same rows through
 the legacy worker splitter.
 Plans carry real global trajectory counts for loss normalization and token counts
-for metrics. Megatron DCP and dynamic FP8/FP4 packing retain their original worker
-splitter. Static FP8/FP4 batching with DCP disabled uses the same row-count and VPP
-constraints as other static Megatron batches.
+for metrics. Megatron DCP and dynamic FP8/FP4 packing retain their worker splitter.
+With dynamic FP8/FP4 and VPP, workers still publish token alignment and the VPP
+divisor. The driver pads inference and `fixed_sample` windows to a multiple of
+`DP * force_group_size * VPP_micro_batch_divisor` and checks the aligned token
+budget. It checks `fixed_trajectory` windows before dispatch without changing the
+configured size. Static FP8/FP4 batching with DCP disabled uses the same row-count
+and VPP constraints as other static Megatron batches.
 
 KK balancing is independent of the loss function. As with existing dynamic
 batching, losses using local means, token selection, or importance-weight

@@ -79,6 +79,7 @@ from verl.workers.engine.fsdp.utils.ulysses import (
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (
+    build_batch_plan_spec,
     detach_tree,
     pad_packed_inputs,
     postprocess_batch_func,
@@ -678,6 +679,13 @@ class FSDPEngine(BaseEngine):
         else:
             yield
 
+    def _build_batch_plan_spec(self, *, forward_only):
+        # This is also the effective CP size for FSDP Turbo.
+        spec = build_batch_plan_spec(
+            self.engine_config, forward_only=forward_only, sp_size=self.ulysses_sequence_parallel_size
+        )
+        return spec, None
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
         # note that the global_batch_size should include data on all the dp
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
@@ -1128,6 +1136,8 @@ class EngineTrainModeCtx(BaseEngineCtx):
 
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
 class FSDPEngineWithLMHead(FSDPEngine):
+    _driver_batch_plan_builder = FSDPEngine._build_batch_plan_spec
+
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:
@@ -1472,6 +1482,8 @@ class FSDPEngineWithValueHead(FSDPEngineWithLMHead):
     """
     The only difference between critic and actor is how the raw model output is processed
     """
+
+    _driver_batch_plan_builder = FSDPEngine._build_batch_plan_spec
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)

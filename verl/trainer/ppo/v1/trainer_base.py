@@ -104,6 +104,7 @@ from verl.utils.tensor.batch_plan import (
     BatchPlanSpec,
     compile_batch_plan,
     get_whole_balanced_layout,
+    iter_rank_minibatches,
     plan_micro_batches,
 )
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
@@ -112,6 +113,7 @@ from verl.utils.tensor.seqlen_balancing import (
     calculate_workload,
     get_window_balanced_layout,
     log_seqlen_unbalance,
+    roundup_divisible,
 )
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
@@ -1719,24 +1721,33 @@ class PPOTrainer(ABC):
             warned.add(key)
             logger.warning(message)
 
-    def _get_batch_plan_spec(self, worker_group, mesh_name: str, *, forward_only: bool) -> BatchPlanSpec | None:
-        """Cache the executing mesh's constraints; engines keep their original interface."""
+    def _get_batch_plan_spec(
+        self, worker_group, mesh_name: str, *, forward_only: bool
+    ) -> tuple[BatchPlanSpec | None, bool]:
+        """Cache the executing mesh's constraints and whether the driver may plan."""
         cache = self.__dict__.setdefault("_batch_plan_specs", {})
         key = (id(worker_group), mesh_name, forward_only)
         if key not in cache:
             if not hasattr(worker_group, "get_batch_plan_spec"):
-                return None
+                return None, False
             replies = worker_group.get_batch_plan_spec(
                 role=None if mesh_name == "train" else mesh_name, forward_only=forward_only
             )
             specs = [reply["spec"] for reply in replies]
-            cache[key] = specs[0] if specs and specs[0] is not None and all(s == specs[0] for s in specs) else None
-            if cache[key] is None:
+            spec = specs[0] if specs and all(s == specs[0] for s in specs) else None
+            use_driver_plan = spec is not None and all(reply.get("reason") is None for reply in replies)
+            if not use_driver_plan:
                 reasons = sorted({reply.get("reason") or "inconsistent worker constraints" for reply in replies})
+                if spec is None and any(
+                    s is not None and (s.num_batches_divided_by or 1) > 1 and reply.get("reason") is not None
+                    for s, reply in zip(specs, replies, strict=True)
+                ):
+                    raise ValueError(f"Inconsistent worker-side VPP constraints for {mesh_name}")
                 self._warn_batch_plan_once(
                     f"batch_plan_{mesh_name}_{forward_only}",
                     f"Using the legacy worker splitter for {mesh_name}: {', '.join(reasons)}",
                 )
+            cache[key] = spec, use_driver_plan
         return cache[key]
 
     @contextmanager
@@ -1785,15 +1796,18 @@ class PPOTrainer(ABC):
                 lengths.extend([SYNTHETIC_PADDING_SEQ_LEN] * count)
 
         static_size = self._static_micro_batch_size(mesh_name, model_config)
-        spec = self._get_batch_plan_spec(worker_group, mesh_name, forward_only=not is_update)
+        spec, use_driver_plan = self._get_batch_plan_spec(worker_group, mesh_name, forward_only=not is_update)
         if spec is not None:
             spec = replace(spec, force_group_size=group_size)
         vpp_divisor = (spec.num_batches_divided_by or 1) if spec else 1
         if vpp_divisor < 1:
             raise ValueError("The virtual pipeline micro-batch divisor must be positive")
+        worker_dynamic_vpp = spec is not None and spec.use_dynamic_bsz and not use_driver_plan and vpp_divisor > 1
         multiple = dp_size * (static_size or 1) * group_size
-        if static_size is not None:
-            # Static row counts fix the micro count, so VPP must divide every window, not just its minimum.
+        minimum_dynamic_rows = dp_size * group_size * vpp_divisor
+        if static_size is not None or (worker_dynamic_vpp and fixed_size is None):
+            # Static splits fix the count. For dynamic worker splits, round variable windows
+            # so one non-empty micro-batch per forced group is always a VPP-compatible limit.
             multiple *= vpp_divisor
         if fixed_size is not None and fixed_size % multiple:
             raise ValueError(
@@ -1803,17 +1817,52 @@ class PPOTrainer(ABC):
         if group_size > 1 and (worker_shuffle or any(n % group_size for n in real_sizes)):
             raise ValueError(f"Window boundaries or shuffle would split force_group_size={group_size} groups")
         if fixed_size is not None:
+            if worker_dynamic_vpp and fixed_size < minimum_dynamic_rows:
+                raise ValueError(
+                    f"{mesh_name} fixed_trajectory window size {fixed_size} needs at least {minimum_dynamic_rows} "
+                    f"rows for worker-side VPP divisor {vpp_divisor}"
+                )
             # Preserve configured optimizer membership; only the final partial window is filled.
             pad_windows(fixed_size)
         else:
-            minimum = multiple if static_size is not None else dp_size * group_size * vpp_divisor
+            minimum = multiple if static_size is not None else minimum_dynamic_rows
             pad_windows(multiple, minimum=minimum)
+        if worker_dynamic_vpp:
+            capacity = (spec.max_token_len or 0) // spec.batch_length_alignment * spec.batch_length_alignment
+            aligned = [roundup_divisible(length, spec.sequence_length_alignment) for length in lengths]
+            if capacity <= 0 or any(
+                sum(aligned[i] for i in window[start : start + group_size]) > capacity
+                for window in windows
+                for start in range(0, len(window), group_size)
+            ):
+                raise ValueError(f"{mesh_name} worker-side VPP: a forced group exceeds the aligned token budget")
         workloads = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
         layout = get_window_balanced_layout(workloads, windows, dp_size, group_size)
         partitions = [list(chain.from_iterable(step[rank] for step in layout)) for rank in range(dp_size)]
 
+        if worker_dynamic_vpp and fixed_size is not None and fixed_size % minimum_dynamic_rows:
+            # A fixed window can still fit with fewer than one micro-batch per group.
+            # Check the actual fallback membership, without emitting a driver plan.
+            worker_layout = layout
+            if worker_shuffle:
+                worker_layout = iter_rank_minibatches(
+                    partitions,
+                    fixed_size,
+                    epochs=model_config.ppo_epochs,
+                    seed=model_config.data_loader_seed,
+                    dataloader_kwargs={"shuffle": True},
+                )
+            for step, step_layout in enumerate(worker_layout, start=1):
+                try:
+                    plan_micro_batches([[lengths[i] for i in part] for part in step_layout], spec)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{mesh_name} fixed_trajectory window size {fixed_size} cannot satisfy worker-side "
+                        f"VPP divisor {vpp_divisor} at optimizer step {step}: {exc}"
+                    ) from exc
+
         plans = None
-        if spec is not None:
+        if use_driver_plan:
             try:
                 if worker_shuffle:
                     layout = get_whole_balanced_layout(

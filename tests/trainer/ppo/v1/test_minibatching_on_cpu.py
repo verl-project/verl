@@ -32,9 +32,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.batch_plan import DISPATCH_PLAN_KEY, MICRO_PLAN_KEY, BatchPlanSpec
 from verl.utils.tensor.seqlen_balancing import build_mini_batch_windows, get_window_balanced_layout
 from verl.utils.tensor.tensordict_utils import PADDING_MASK_KEY
-from verl.workers.config.engine import McoreEngineConfig
 from verl.workers.engine.utils import prepare_micro_batches
-from verl.workers.utils.batch_plan import get_batch_plan_spec
 
 
 class _StubTrainer(PPOTrainer):
@@ -104,8 +102,11 @@ def _minibatching_config(*, mode="fixed_sample", dynamic=True, shuffle=False, ep
     )
 
 
-def _dispatch_infos(dp_size: int, spec=None):
-    return [SimpleNamespace(dp_rank=rank, is_mp_src=True, batch_plan_spec=spec) for rank in range(dp_size)]
+def _dispatch_infos(dp_size: int, spec=None, *, fallback_reason=None):
+    return [
+        SimpleNamespace(dp_rank=rank, is_mp_src=True, batch_plan_spec=spec, fallback_reason=fallback_reason)
+        for rank in range(dp_size)
+    ]
 
 
 def _trainer(config, *, use_critic=True):
@@ -121,7 +122,7 @@ def _trainer(config, *, use_critic=True):
     trainer.critic_wg = SimpleNamespace(_dispatch_info={"train": _dispatch_infos(2)})
     for group in (trainer.actor_rollout_wg, trainer.ref_policy_wg, trainer.critic_wg):
         group.get_batch_plan_spec = lambda role=None, forward_only=False, group=group: [
-            {"dp_rank": info.dp_rank, "spec": info.batch_plan_spec, "reason": "test legacy fallback"}
+            {"dp_rank": info.dp_rank, "spec": info.batch_plan_spec, "reason": info.fallback_reason}
             for infos in group._dispatch_info.values()
             for info in infos
         ]
@@ -497,11 +498,11 @@ def test_static_fixed_sample_preflight_and_partial_window(stub_padding):
     "mesh,update", [("actor", False), ("ref", False), ("train", False), ("actor", True), ("train", True)]
 )
 @pytest.mark.parametrize(
-    "rows,group_size,expected,precision",
-    [(10, 1, 16, {"fp8": "hybrid"}), (10, 1, 16, {"fp4": "e2m1"}), (2, 1, 8, {}), (18, 2, 32, {})],
+    "rows,group_size,expected",
+    [(10, 1, 16), (2, 1, 8), (18, 2, 32)],
 )
 def test_static_vpp_padding_makes_each_rank_micro_count_divisible(
-    mesh, update, rows, group_size, expected, precision, stub_padding
+    mesh, update, rows, group_size, expected, stub_padding
 ):
     config = _minibatching_config(dynamic=False)
     config.actor_rollout_ref.actor.ppo_mini_batch_size = rows
@@ -511,19 +512,7 @@ def test_static_vpp_padding_makes_each_rank_micro_count_divisible(
     config.critic.ppo_micro_batch_size_per_gpu = 2
     config.critic.forward_micro_batch_size_per_gpu = 2
     trainer = _trainer(config)
-    engine = SimpleNamespace(tf_config=SimpleNamespace(microbatch_group_size_per_vp_stage=2, **precision))
-    spec, _ = get_batch_plan_spec(
-        engine,
-        McoreEngineConfig(
-            use_dynamic_bsz=False,
-            tensor_model_parallel_size=2,
-            pipeline_model_parallel_size=2,
-            virtual_pipeline_model_parallel_size=2,
-            micro_batch_size_per_gpu=2,
-            infer_micro_batch_size_per_gpu=2,
-        ),
-        forward_only=not update,
-    )
+    spec = BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=2, num_batches_divided_by=2)
     group = {"actor": trainer.actor_rollout_wg, "ref": trainer.ref_policy_wg, "train": trainer.critic_wg}[mesh]
     group._dispatch_info[mesh] = _dispatch_infos(2, spec)
     batch = _batch([f"p{i}_0_0" for i in range(rows)])
@@ -548,6 +537,96 @@ def test_static_vpp_padding_makes_each_rank_micro_count_divisible(
             assert indices is None
             assert torch.cat([micro["sample_id"] for micro in micros]).tolist() == list(range(expected // 2))
     assert len(batch) == rows
+
+
+def _use_worker_vpp(trainer):
+    spec = BatchPlanSpec(
+        max_token_len=512, num_batches_divided_by=2, sequence_length_alignment=16, batch_length_alignment=128
+    )
+    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, spec, fallback_reason="quantized packing")
+    return spec
+
+
+@pytest.mark.parametrize("update", [False, True])
+@pytest.mark.parametrize(
+    "rows,group_size,length,padded_rows,expected_micro_count",
+    [(2, 1, 32, 4, 2), (6, 1, 400, 8, 4), (4, 2, 32, 8, 2)],
+)
+def test_dynamic_vpp_worker_fallback_pads_variable_windows(
+    update, rows, group_size, length, padded_rows, expected_micro_count, stub_padding
+):
+    config = _minibatching_config()
+    config.actor_rollout_ref.actor.ppo_mini_batch_size = rows
+    trainer = _trainer(config)
+    spec = _use_worker_vpp(trainer)
+    batch = _batch([f"p{i}_0_0" for i in range(rows)])
+    batch.tags = [{"seq_len": length} for _ in batch.keys]
+    batch.extra_info["force_group_size"] = group_size
+
+    with _plan(trainer, batch, update=update) as view:
+        assert len(view) == padded_rows
+        assert DISPATCH_PLAN_KEY not in view.extra_info
+        assert sum(not tag.get("is_padding", False) for tag in view.tags) == rows
+        if update:
+            assert view.extra_info["global_mini_batch_sizes"] == [padded_rows]
+            assert view.extra_info["global_mini_batch_padding_counts"] == [padded_rows - rows]
+        for tags in (view.tags[: padded_rows // 2], view.tags[padded_rows // 2 :]):
+            ids = tu.nested_tensor_from_tensor_list([torch.arange(tag["seq_len"]) for tag in tags])
+            local = TensorDict({"input_ids": ids}, batch_size=[len(tags)])
+            tu.assign_non_tensor(local, use_dynamic_bsz=True, max_token_len_per_gpu=512, force_group_size=group_size)
+            micros, _ = prepare_micro_batches(
+                local,
+                num_batches_divided_by=spec.num_batches_divided_by,
+                sequence_length_alignment=spec.sequence_length_alignment,
+                batch_length_alignment=spec.batch_length_alignment,
+            )
+            assert len(micros) == expected_micro_count
+    stub_padding.assert_called_once()
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+@pytest.mark.parametrize("length,valid", [(32, True), (400, False)])
+def test_fixed_trajectory_checks_worker_vpp_without_changing_window_size(shuffle, length, valid, stub_padding):
+    config = _minibatching_config(mode="fixed_trajectory", shuffle=shuffle, epochs=2)
+    config.actor_rollout_ref.actor.ppo_mini_batch_size = 3
+    trainer = _trainer(config)  # DP=2 and rollout.n=2: six rows per optimizer step.
+    _use_worker_vpp(trainer)
+    batch = _batch([f"p{i}_0_0" for i in range(12)])
+    batch.tags = [{"seq_len": length} for _ in batch.keys]
+    if valid:
+        with _plan(trainer, batch) as view:
+            assert len(view) == 12 and DISPATCH_PLAN_KEY not in view.extra_info
+            metadata = view.extra_info
+            assert metadata["epochs"] == 2
+            assert metadata["mini_batch_size"] == 6 if shuffle else metadata["global_mini_batch_sizes"] == [6, 6]
+    else:
+        with pytest.raises(ValueError, match="window size 6 cannot satisfy worker-side VPP divisor 2"):
+            with _plan(trainer, batch):
+                pytest.fail("must not dispatch a fixed window that needs four micro-batches for three rows per rank")
+    stub_padding.assert_not_called()
+
+
+def test_fixed_trajectory_rejects_window_smaller_than_worker_vpp_minimum(stub_padding):
+    config = _minibatching_config(mode="fixed_trajectory")
+    config.actor_rollout_ref.actor.ppo_mini_batch_size = 1
+    trainer = _trainer(config)
+    _use_worker_vpp(trainer)
+    with pytest.raises(ValueError, match="window size 2 needs at least 4 rows"):
+        with _plan(trainer, _batch(["p0_0_0", "p1_0_0"])):
+            pytest.fail("must not dispatch a fixed window that cannot supply two micro-batches per rank")
+    stub_padding.assert_not_called()
+
+
+def test_worker_vpp_rejects_forced_group_over_aligned_token_budget(stub_padding):
+    trainer = _trainer(_minibatching_config())
+    _use_worker_vpp(trainer)
+    batch = _batch(["p0_0_0", "p1_0_0"])
+    batch.tags = [{"seq_len": 257} for _ in batch.keys]  # Each row fits; the two aligned rows together do not.
+    batch.extra_info["force_group_size"] = 2
+    with pytest.raises(ValueError, match="forced group exceeds the aligned token budget"):
+        with _plan(trainer, batch):
+            pytest.fail("must not dispatch an oversized forced group")
+    stub_padding.assert_not_called()
 
 
 @pytest.mark.parametrize("shuffle", [False, True])

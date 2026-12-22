@@ -86,7 +86,7 @@ from verl.workers.engine.megatron.utils.tensor_parallel import (
 )
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
+from ..utils import build_batch_plan_spec, detach_tree, postprocess_batch_func, prepare_micro_batches
 from .utils.megatron_utils import set_random_seed
 
 logger = logging.getLogger(__file__)
@@ -862,6 +862,55 @@ class MegatronEngine(BaseEngine):
             return input_ids.offsets()[-1]
         return torch.tensor(input_ids.numel(), device=input_ids.device)
 
+    def _micro_batch_vpp_divisor(self):
+        vpp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
+        if vpp_size is not None and vpp_size > 1:
+            return self.tf_config.microbatch_group_size_per_vp_stage
+        return None
+
+    def _micro_batch_thd_alignment(self, max_token_len_per_gpu):
+        config = self.engine_config
+        cp_layout = self._get_context_parallel_layout(unwrap_model(self.module[0]))
+        cp_size = mpu.get_context_parallel_world_size()
+        sequence_alignment, batch_alignment = get_thd_padding_alignment(
+            mpu.get_tensor_model_parallel_world_size(),
+            cp_size,
+            get_thd_quant_align_size(self.tf_config),
+            config.pad_to_length_bucket if config.pad_to_length else None,
+            cp_layout,
+        )
+        if cp_layout == "contiguous" and config.use_fused_kernels:
+            padded_min_rows = self.tf_config.csa_window_size * cp_size
+            if config.pad_to_length:
+                padded_min_rows = roundup_divisible(padded_min_rows, batch_alignment)
+            if padded_min_rows > max_token_len_per_gpu * cp_size:
+                raise ValueError("max_token_len_per_gpu cannot accommodate the minimum THD rows")
+        return sequence_alignment, batch_alignment
+
+    def _build_batch_plan_spec(self, *, forward_only):
+        config = self.engine_config
+        if config.dynamic_context_parallel:
+            return None, "Megatron DCP uses its own scheduler"
+        divisor = self._micro_batch_vpp_divisor()
+        fallback_reason = None
+        if config.use_dynamic_bsz and (getattr(self.tf_config, "fp8", None) or getattr(self.tf_config, "fp4", None)):
+            fallback_reason = "Megatron low-precision THD packing stays on the worker"
+            if (divisor or 1) == 1:
+                return None, fallback_reason
+        sequence_alignment, batch_alignment = 1, 1
+        if config.use_remove_padding and config.use_dynamic_bsz:
+            per_gpu = config.infer_max_token_len_per_gpu if forward_only else config.max_token_len_per_gpu
+            sequence_alignment, batch_alignment = self._micro_batch_thd_alignment(per_gpu)
+        spec = build_batch_plan_spec(
+            config,
+            forward_only=forward_only,
+            sp_size=config.context_parallel_size,
+            num_batches_divided_by=divisor,
+            sequence_length_alignment=sequence_alignment,
+            batch_length_alignment=batch_alignment,
+        )
+        return spec, fallback_reason
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         if not tu.get_non_tensor_data(data, key="use_remove_padding", default=True):
             raise ValueError("MegatronEngine only supports `use_remove_padding=True`.")
@@ -893,11 +942,7 @@ class MegatronEngine(BaseEngine):
                 )
             tu.assign_non_tensor(data, routed_num_tokens=routed_num_tokens.item())
 
-        vpp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
-        if vpp_size is not None and vpp_size > 1:
-            num_batches_divided_by = self.tf_config.microbatch_group_size_per_vp_stage
-        else:
-            num_batches_divided_by = None
+        num_batches_divided_by = self._micro_batch_vpp_divisor()
 
         dcp_group = None
         if self.engine_config.dynamic_context_parallel:
@@ -928,22 +973,9 @@ class MegatronEngine(BaseEngine):
         else:
             sequence_alignment, batch_alignment = 1, 1
             if self.engine_config.use_remove_padding and tu.get_non_tensor_data(data, "use_dynamic_bsz", default=True):
-                cp_layout = self._get_context_parallel_layout(unwrap_model(self.module[0]))
-                cp_size = mpu.get_context_parallel_world_size()
-                sequence_alignment, batch_alignment = get_thd_padding_alignment(
-                    mpu.get_tensor_model_parallel_world_size(),
-                    cp_size,
-                    get_thd_quant_align_size(self.tf_config),
-                    self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None,
-                    cp_layout,
+                sequence_alignment, batch_alignment = self._micro_batch_thd_alignment(
+                    tu.get_non_tensor_data(data, "max_token_len_per_gpu", default=None)
                 )
-                if cp_layout == "contiguous" and self.engine_config.use_fused_kernels:
-                    token_budget = tu.get_non_tensor_data(data, "max_token_len_per_gpu", default=None) * cp_size
-                    padded_min_rows = self.tf_config.csa_window_size * cp_size
-                    if self.engine_config.pad_to_length:
-                        padded_min_rows = roundup_divisible(padded_min_rows, batch_alignment)
-                    if padded_min_rows > token_budget:
-                        raise ValueError("max_token_len_per_gpu cannot accommodate the minimum THD rows")
             micro_batches, indices = prepare_micro_batches(
                 data=data,
                 dp_group=self.get_data_parallel_group(),
@@ -1239,6 +1271,8 @@ class EngineTrainModeCtx(BaseEngineCtx):
 
 @EngineRegistry.register(model_type="language_model", backend="megatron")
 class MegatronEngineWithLMHead(MegatronEngine):
+    _driver_batch_plan_builder = MegatronEngine._build_batch_plan_spec
+
     def prepare_model_inputs(self, batch: TensorDict):
         input_ids = batch["input_ids"]
         loss_mask = batch["loss_mask"].to(bool)
@@ -1605,6 +1639,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
 @EngineRegistry.register(model_type="value_model", backend="megatron")
 class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
+    _driver_batch_plan_builder = MegatronEngine._build_batch_plan_spec
+
     # for value head
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         batch: TensorDict = next(batch_iter)

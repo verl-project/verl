@@ -66,6 +66,7 @@ from verl.workers.engine.torchtitan.utils import (
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (
+    build_batch_plan_spec,
     detach_tree,
     pad_packed_inputs,
     postprocess_batch_func,
@@ -396,6 +397,12 @@ class TorchTitanEngine(BaseEngine):
         if load_balancer is not None:
             gathered = gathered[load_balancer._generate_indices(restore=True)[0]]
         return gathered
+
+    def _build_batch_plan_spec(self, *, forward_only):
+        spec = build_batch_plan_spec(
+            self.engine_config, forward_only=forward_only, sp_size=self.engine_config.tensor_parallel_size
+        )
+        return spec, None
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False):
         """Perform forward and optionally backward pass on a batch."""
@@ -764,6 +771,8 @@ class EngineTrainModeCtx(BaseEngineCtx):
 @EngineRegistry.register(model_type="language_model", backend=["torchtitan"], device=["cuda", "npu"])
 class TorchTitanEngineWithLMHead(TorchTitanEngine):
     """TorchTitan engine implementation for language models with LM head."""
+
+    _driver_batch_plan_builder = TorchTitanEngine._build_batch_plan_spec
 
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)

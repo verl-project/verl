@@ -50,7 +50,7 @@ from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_w
 
 from ..base import BaseEngineCtx, EngineRegistry
 from ..fsdp.transformer_impl import FSDPEngine, FSDPEngineWithLMHead, FSDPEngineWithValueHead
-from ..utils import postprocess_batch_func, prepare_micro_batches
+from ..utils import build_batch_plan_spec, postprocess_batch_func, prepare_micro_batches
 from .utils.router_replay import RouterReplayAction, VeOmniRouterReplay
 from .utils.veomni_utils import (
     VL_TYPE2INDEX,
@@ -546,6 +546,10 @@ class VeOmniEngine(FSDPEngine):
             self.optimizer.step()
         return grad_norm.item()
 
+    def _build_batch_plan_spec(self, *, forward_only):
+        sp_size = parallel_state.get_parallel_state().ulysses_size
+        return build_batch_plan_spec(self.engine_config, forward_only=forward_only, sp_size=sp_size), None
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         """
         Perform a forward pass and optionally a backward pass on a batch of data.
@@ -977,6 +981,8 @@ def _prepare_veomni_flash_attention_kwargs(position_ids: torch.Tensor) -> dict[s
 
 @EngineRegistry.register(model_type="language_model", backend=["veomni"], device=["cuda", "npu"])
 class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
+    _driver_batch_plan_builder = VeOmniEngine._build_batch_plan_spec
+
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
@@ -1063,6 +1069,8 @@ class VeOmniEngineWithValueHead(VeOmniEngine, FSDPEngineWithValueHead):
     Combines VeOmniEngine (model init, parallel state, activation offloading)
     with FSDPEngineWithValueHead (TokenClassification output -> per-token values).
     """
+
+    _driver_batch_plan_builder = VeOmniEngine._build_batch_plan_spec
 
     def _get_model_config_path(self):
         """Return a modified HF config that loads ForTokenClassification(num_labels=1).

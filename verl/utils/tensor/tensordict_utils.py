@@ -14,7 +14,6 @@
 
 import logging
 from collections.abc import Iterator, Sequence
-from itertools import chain
 from typing import Any, Iterable
 
 import numpy as np
@@ -329,25 +328,6 @@ def chunk_tensordict(td: TensorDict, chunks: int) -> list[TensorDict]:
         AssertionError: If td is not a TensorDict or if its length is not
             evenly divisible by chunks.
     """
-    from verl.utils.tensor.batch_plan import BatchPlanSpec, consume_micro_batch_plan
-
-    planned_indices = consume_micro_batch_plan(
-        td,
-        BatchPlanSpec(
-            use_dynamic_bsz=False,
-            micro_batch_size=get(td, "micro_batch_size_per_gpu", default=None),
-            force_group_size=get(td, "force_group_size", default=1),
-        ),
-    )
-    if planned_indices is not None:
-        if (
-            len(planned_indices) != chunks
-            or any(len(part) != len(td) // chunks for part in planned_indices)
-            or list(chain.from_iterable(planned_indices)) != list(range(len(td)))
-        ):
-            raise ValueError("Static driver plans must preserve contiguous fixed-size chunk order")
-        return [index_select_tensor_dict(td, indices) for indices in planned_indices]
-
     assert isinstance(td, TensorDict) and len(td) % chunks == 0, (
         f"expecting td with length divisible by chunks, but got {len(td)} and {chunks}"
     )

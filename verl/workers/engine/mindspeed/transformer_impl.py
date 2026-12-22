@@ -55,6 +55,8 @@ def _mindspeed_repatch(engine_config):
 
 @EngineRegistry.register(model_type="language_model", backend="megatron", device="npu")
 class MindspeedEngineWithLMHead(MegatronEngineWithLMHead):
+    _driver_batch_plan_builder = MegatronEngineWithLMHead._driver_batch_plan_builder
+
     def __init__(
         self,
         model_config: HFModelConfig,
@@ -89,6 +91,8 @@ class MindspeedEngineWithLMHead(MegatronEngineWithLMHead):
 
 @EngineRegistry.register(model_type="value_model", backend="megatron", device="npu")
 class MindspeedEngineWithValueHead(MegatronEngineWithValueHead):
+    _driver_batch_plan_builder = MegatronEngineWithValueHead._driver_batch_plan_builder
+
     def __init__(
         self,
         model_config: HFModelConfig,

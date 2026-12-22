@@ -68,9 +68,6 @@ CROSS_UTILS_WHITELIST: list[tuple[str, str]] = []
 
 # 3. Direct access to concrete engine/rollout backends from outside that backend
 BACKEND_ENCAPSULATION_WHITELIST: list[tuple[str, str]] = [
-    # The worker batching adapter reads the Megatron THD alignment helper only for Megatron configs;
-    # reusing this pure packing rule avoids duplicating it or extending the abstract engine API.
-    ("verl/workers/utils/batch_plan.py", "verl.workers.engine.megatron.models.util"),
     # Forward-fused distillation & score-centering losses execute inside sharded engine forwards
     ("verl/trainer/distillation/fsdp/losses.py", "verl.workers.engine.fsdp.utils.ulysses"),
     ("verl/trainer/distillation/megatron/losses.py", "verl.workers.engine.megatron.models.util"),

@@ -228,10 +228,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def get_batch_plan_spec(self, role=None, forward_only=False):
-        """Expose initialized role-local batching constraints without extending the engine."""
-        from verl.workers.utils.batch_plan import get_batch_plan_spec
-
-        spec, reason = get_batch_plan_spec(self.engine, self.engine_config, forward_only=forward_only)
+        """Expose the batching constraints published by the initialized engine."""
+        spec, reason = self.engine.get_batch_plan_spec(forward_only=forward_only)
         return {"dp_rank": self.engine.get_data_parallel_rank(), "spec": spec, "reason": reason}
 
     def _postprocess_output(self, output, *, global_token_num, delta_time, forward_only, images_seqlens):

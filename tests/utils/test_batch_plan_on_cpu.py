@@ -237,6 +237,37 @@ def test_static_plan_keeps_original_order_and_none_restore_indices():
             assert indices is None
             assert [len(micro) for micro in micros] == [2, 2]
             torch.testing.assert_close(torch.cat([micro["sample_id"] for micro in micros]), expected)
+            assert MICRO_PLAN_KEY not in mini
+            assert all(MICRO_PLAN_KEY not in micro for micro in micros)
+            storage_ptr = mini["sample_id"].untyped_storage().data_ptr()
+            assert all(micro["sample_id"].untyped_storage().data_ptr() == storage_ptr for micro in micros)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [BatchPlanSpec(max_token_len=8), BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=2)],
+    ids=["dynamic", "static"],
+)
+def test_generic_chunk_ignores_micro_plan(spec):
+    data = _batch([2, 3, 4, 5])
+    tu.assign_non_tensor(data, micro_batch_size_per_gpu=2)
+    plan = {"spec": asdict(spec), "indices": [[0, 1], [2, 3]]}
+    tu.assign_non_tensor_data(data, MICRO_PLAN_KEY, plan)
+
+    chunks = tu.chunk_tensordict(data, 4)
+
+    assert [chunk["sample_id"].tolist() for chunk in chunks] == [[0], [1], [2], [3]]
+    assert [int(chunk["input_ids"].offsets().diff().item()) for chunk in chunks] == [2, 3, 4, 5]
+    assert tu.get(data, MICRO_PLAN_KEY) == plan
+
+
+def test_static_engine_rejects_reordered_micro_plan():
+    data = _batch([2, 3, 4, 5])
+    spec = BatchPlanSpec(use_dynamic_bsz=False, micro_batch_size=2)
+    tu.assign_non_tensor(data, use_dynamic_bsz=False, micro_batch_size_per_gpu=2)
+    tu.assign_non_tensor_data(data, MICRO_PLAN_KEY, {"spec": asdict(spec), "indices": [[2, 3], [0, 1]]})
+    with pytest.raises(ValueError, match="contiguous fixed-size chunk order"):
+        prepare_micro_batches(data)
 
 
 @pytest.mark.parametrize(
