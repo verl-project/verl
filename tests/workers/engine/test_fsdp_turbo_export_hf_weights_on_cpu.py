@@ -14,10 +14,13 @@
 
 import sys
 import types
+from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from verl.workers.engine.fsdp import fsdp_turbo_impl, transformer_impl
 from verl.workers.engine.fsdp.fsdp_turbo_impl import FSDPTurboEngineWithLMHead
@@ -263,7 +266,7 @@ def test_frozen_host_vp_shard_is_excluded_from_sync_and_restored_for_hf(tmp_path
     embedding.vp_prefetch = lambda ids: None
     local = embedding.weight.detach()[6:]
     monkeypatch.setattr(embedding.weight, "to_local", lambda: local, raising=False)
-    monkeypatch.setattr(host_vp, "_check_ranks", lambda stage: nullcontext())
+    monkeypatch.setattr(host_vp, "sync_checkpoint_errors", lambda stage: nullcontext())
     monkeypatch.setattr(host_vp.dist, "get_rank", lambda: 1)
     host_vp.load_host_vp_tables({f"{table}.weight": embedding}, tmp_path)
     torch.testing.assert_close(local, full[6:])
@@ -289,3 +292,40 @@ def test_frozen_host_vp_shard_is_excluded_from_sync_and_restored_for_hf(tmp_path
     assert len(exported) == len(files)
     weights = dict(exported)
     torch.testing.assert_close(torch.cat([weights[f"{table}.shard_{i}.weight"] for i in range(3)]), full)
+
+
+def _hf_write_failure_worker(rank, tmp_path):
+    from verl.workers.engine.fsdp.utils import checkpoint_manager, host_vp
+
+    def weights():
+        for i in range(3):
+            tensor = torch.ones(1)
+            dist.all_reduce(tensor)
+            yield f"layer_{i}.weight", tensor
+        yield from host_vp.iter_frozen_weights(tmp_path)
+
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=2, init_method=(tmp_path / "rdzv").as_uri(), timeout=timedelta(seconds=30)
+    )
+    try:
+        model = torch.nn.Module()
+        model.get_expanded_tied_weights_keys = lambda **kwargs: {}
+        manager = checkpoint_manager.FSDPCheckpointManager(
+            model=model, optimizer=None, per_tensor_param_fn=lambda: (weights(), None)
+        )
+        frozen = [[("ngram_embedding.weight", torch.ones(1))]]
+        with (
+            patch.object(host_vp, "iter_indexed_safetensors_batches", return_value=frozen),
+            patch.object(checkpoint_manager, "save_file", side_effect=OSError("disk full")),
+        ):
+            # Fail before the last all-reduce, while consuming the frozen table, and on the final flush.
+            for shard_bytes in (4, 12, 16):
+                with pytest.raises(RuntimeError, match="disk full"):
+                    manager._save_hf_weights_from_per_tensor_param(str(tmp_path), max_shard_bytes=shard_bytes)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_hf_writer_failure_reaches_both_ranks(tmp_path):
+    torch.multiprocessing.spawn(_hf_write_failure_worker, args=(tmp_path,), nprocs=2)

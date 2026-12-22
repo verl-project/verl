@@ -15,7 +15,6 @@
 """Checkpoint bridge for immutable embeddings sharded by Turbo Host VP."""
 
 import logging
-from contextlib import contextmanager
 from copy import deepcopy
 
 import torch
@@ -26,23 +25,10 @@ from verl.utils.tensor.engram import (
     iter_indexed_safetensors_batches,
     load_engram_table_rows,
 )
+from verl.workers.engine.fsdp.utils.checkpoint_manager import sync_checkpoint_errors
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
-
-
-@contextmanager
-def _check_ranks(stage):
-    """Propagate a local I/O error before peers enter the next collective."""
-    error = None
-    try:
-        yield
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-    errors = [None] * dist.get_world_size()
-    dist.all_gather_object(errors, error)
-    if any(errors):
-        raise RuntimeError(f"Frozen Host VP {stage} failed: {errors}")
 
 
 def _frozen_embeddings(model):
@@ -60,7 +46,7 @@ def init_host_vp_model(model_cls, config, model_dir, dtype, vp_plan):
     """Use the public HF loader for ordinary weights and defer the large lookup tables."""
     from fsdp_turbo.distributed.vocab_parallel import get_vp_modules
 
-    with _check_ranks("initialization"):
+    with sync_checkpoint_errors("Frozen Host VP initialization"):
         with torch.device("meta"):
             model = model_cls(deepcopy(config)).eval()
         tables = _frozen_embeddings(model)
@@ -90,11 +76,9 @@ def init_host_vp_model(model_cls, config, model_dir, dtype, vp_plan):
 
 def iter_frozen_weights(model_dir):
     """Stream the frozen tables on the HF writer after all ranks drain the collective weights."""
-    # All ranks must learn about a failed read before the checkpoint completion barrier.
-    with _check_ranks("HF export"):
-        if dist.get_rank() == 0:
-            for batch in iter_indexed_safetensors_batches(model_dir, include=is_engram_table_param):
-                yield from batch
+    if dist.get_rank() == 0:
+        for batch in iter_indexed_safetensors_batches(model_dir, include=is_engram_table_param):
+            yield from batch
 
 
 def prepare_host_vp_tables(model, full_state):
@@ -110,7 +94,7 @@ def prepare_host_vp_tables(model, full_state):
 @torch.no_grad()
 def load_host_vp_tables(tables, model_dir):
     """Copy only file rows owned by the current Host VP rank into Turbo's CPU shards."""
-    with _check_ranks("loading"):
+    with sync_checkpoint_errors("Frozen Host VP loading"):
         targets = {}
         for key, embedding in tables.items():
             weight = embedding.weight
