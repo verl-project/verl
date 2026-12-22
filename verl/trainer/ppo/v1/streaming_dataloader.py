@@ -48,7 +48,7 @@ from transfer_queue import KVBatchMeta
 
 from verl.trainer.ppo.utils import create_rl_dataset, create_rl_sampler
 from verl.trainer.ppo.v1 import tq_schema
-from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ
+from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ, check_validation_agents
 from verl.trainer.utils.skip import SkipManager
 from verl.utils.dataset.dataloader import (
     DataLoaderExhausted,
@@ -310,6 +310,9 @@ class StreamingDataloader:
 
         ``prompts`` are dispatched before waiting, e.g. for a validation batch.
         """
+        # Reject before registering pending prompts or pausing async training refill.
+        if partition_id == "val" and prompts is not None:
+            check_validation_agents(self.config.actor_rollout_ref.rollout, prompts)
         return await self._execute_sample(global_steps, batch_size, partition_id, prompts)
 
     async def _execute_sample(

@@ -442,6 +442,21 @@ class RolloutConfig(BaseConfig):
             if self.name == "sglang" and self.max_model_len == val_context:
                 raise ValueError("SGLang requires rollout.max_model_len > val_kwargs.max_context_length by one token")
 
+            # The server merges backend arguments after max_model_len. vLLM drops nulls
+            # and accepts either CLI spelling; SGLang reserves one extra token.
+            overrides = (self.engine_kwargs or {}).get(self.name) or {}
+            keys = ("max_model_len", "max-model-len") if self.name == "vllm" else ("context_length",)
+            required = val_context + (1 if self.name == "sglang" else 0)
+            for key in keys:
+                if key not in overrides or (self.name == "vllm" and overrides[key] is None):
+                    continue
+                capacity = overrides[key]
+                if type(capacity) is not int or capacity < required:
+                    raise ValueError(
+                        f"rollout.engine_kwargs.{self.name}.{key} must be an integer >= {required} "
+                        f"for val_kwargs.max_context_length={val_context}; got {capacity!r}"
+                    )
+
         if self.name != "trtllm" and self.expert_parallel_size > 1:
             assert self.expert_parallel_size == (self.tensor_model_parallel_size * self.data_parallel_size), (
                 "expert_parallel_size must be equal to tensor_model_parallel_size * data_parallel_size"
