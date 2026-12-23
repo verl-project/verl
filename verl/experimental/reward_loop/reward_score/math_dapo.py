@@ -301,7 +301,6 @@ def _enclosing_math_close(prefix: str) -> Optional[str]:
     # Unrelated reasoning may contain currency signs or incomplete TeX.
     # Treat a blank line as a paragraph boundary.
     prefix = prefix.rsplit("\n\n", 1)[-1]
-    last_dollar = prefix.rfind("$")
     expected = None
     for match in _MATH_TOKEN.finditer(prefix):
         token = match.group()
@@ -317,7 +316,7 @@ def _enclosing_math_close(prefix: str) -> Optional[str]:
                 later.group() == "$" for later in _MATH_TOKEN.finditer(prefix, match.end())
             )
             after = prefix[match.end() :]
-            literal_symbol = re.match(r"\\s*(?:sign|symbol)\\b", after, re.IGNORECASE)
+            literal_symbol = re.match(r"\s*(?:sign|symbol)\b", after, re.IGNORECASE)
             if not has_closing_dollar and (
                 after[:1].isdigit() or literal_symbol is not None
             ):
