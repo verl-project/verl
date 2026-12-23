@@ -317,9 +317,10 @@ However, this approach comes with trade-offs:
 1. Long reasoning contents can easily exceed the model's context window, especially in multi-turn rollout.
 2. There's a mismatch between rollout and production environment now—models will not have reasoning content from past turns if you use the default chat template in production.
 
-We are still evaluating the impact of these issues. If you experience context length problems or prefer rollouts that match production (i.e., exclude reasoning), you can enable:
-
-``actor_rollout_ref.rollout.multi_turn.use_inference_chat_template = True``
+We are still evaluating the impact of these issues. The
+``actor_rollout_ref.rollout.multi_turn.use_inference_chat_template`` option is
+deprecated and currently has no effect in the agent-loop rollout path; it will
+be removed in a future release.
 
 GSM8K Multi-turn Training Performance  
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
