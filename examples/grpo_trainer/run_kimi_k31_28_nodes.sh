@@ -24,6 +24,7 @@ ROLLOUT_MAX_BATCHED_TOKENS=${ROLLOUT_MAX_BATCHED_TOKENS:-2500}
 ROLLOUT_MEMORY=${ROLLOUT_MEMORY:-0.65}
 ROLLOUT_KV_CACHE_BYTES=${ROLLOUT_KV_CACHE_BYTES:-2147483648}
 OUTPUT=${OUTPUT:-$PWD/outputs/kimi-k31-28nodes-$(date +%Y%m%d_%H%M%S)}
+OUTPUT=$(realpath -m -- "$OUTPUT")
 : "${MODEL_PATH:?Set MODEL_PATH to the full Kimi K3.1 BF16 checkpoint}"
 : "${TRAIN_FILE:?Set TRAIN_FILE to the training parquet}"
 : "${TEST_FILE:?Set TEST_FILE to the validation parquet}"
@@ -46,8 +47,6 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
 export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ASCEND_ENABLE_NZ=0
 export KIMI_INFER_FUSED_SITU=1
 export HCCL_OP_EXPANSION_MODE=AIV HCCL_CONNECT_TIMEOUT=1800 HCCL_EXEC_TIMEOUT=1800
-ulimit -n 65536
-ulimit -l unlimited
 
 CMD=(
     python3
@@ -208,6 +207,7 @@ CMD=(
     trainer.balance_batch=True
     trainer.resume_mode=disable
     trainer.save_freq=-1
+    "trainer.default_local_dir=$OUTPUT/checkpoints"
     trainer.test_freq=-1
     trainer.val_before_train=False
     trainer.total_epochs=100
@@ -241,6 +241,8 @@ if [[ ${1:-} == --dry-run ]]; then
     printf '%q ' "${CMD[@]}"; printf '\n'
     exit 0
 fi
+ulimit -n 65536
+ulimit -l unlimited 2>/dev/null || true
 mkdir -p "$OUTPUT"
 cd "$VERL_REPO_ROOT"
 "${CMD[@]}" "$@" 2>&1 | tee "$OUTPUT/train.log"

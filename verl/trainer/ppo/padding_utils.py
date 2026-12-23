@@ -146,6 +146,7 @@ def construct_minimal_padding_template(
         prompt_len=SYNTHETIC_PADDING_SEQ_LEN - 1,
         response_len=1,
         seq_len=SYNTHETIC_PADDING_SEQ_LEN,
+        compute_seq_len=SYNTHETIC_PADDING_SEQ_LEN,
     )
     return template_sample, template_tag
 

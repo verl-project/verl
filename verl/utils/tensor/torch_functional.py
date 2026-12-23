@@ -99,7 +99,7 @@ def logprobs_from_logits(
     Returns:
         Tensor: Log-probabilities of the target labels, shape logits.shape[:-1].
     """
-    if force_fp32:
+    if force_fp32 and not batch_invariant:
         if NPU_CROSS_ENTROPY_LOSS_AVAILABLE and logits.device.type == "npu":
             return logprobs_from_logits_torch_npu(logits, labels, force_fp32=True)
         # Keep the fallback numerically consistent when running outside NPU.

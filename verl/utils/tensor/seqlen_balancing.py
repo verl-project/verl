@@ -396,9 +396,12 @@ def rearrange_micro_batches(
         # Partition against the largest aligned length within the hard budget.
         max_token_len = (max_token_len // padding_multiple) * padding_multiple
 
-    assert max_token_len >= max_seq_len, (
-        f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
-    )
+    if compute_lengths is None:
+        assert max_token_len >= max_seq_len, (
+            f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
+        )
+    elif max_token_len <= 0:
+        raise ValueError("max_token_len must fit at least one compute padding bucket")
 
     # Validate force_group_size
     batch_size = len(seq_len_effective)

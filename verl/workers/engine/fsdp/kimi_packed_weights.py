@@ -10,8 +10,22 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
-KIMI_PACKED_LOCAL_MARKER = ".__verl_packed_local__."
 _RESHARD_BUFFER_BYTES = 64 * 1024 * 1024
+
+
+def unpack_kimi_expert_weights(name: str, tensor: torch.Tensor, expert_start: int = 0):
+    """Yield HF expert keys from input-major packed weights and their global offset."""
+    prefix, projection = name.rsplit(".", 1)
+    for index, expert in enumerate(tensor):
+        expert_id = expert_start + index
+        if projection == "gate_up_proj":
+            gate, up = expert.chunk(2, dim=-1)
+            yield f"{prefix}.{expert_id}.w1.weight", gate.t().contiguous()
+            yield f"{prefix}.{expert_id}.w3.weight", up.t().contiguous()
+        elif projection == "down_proj":
+            yield f"{prefix}.{expert_id}.w2.weight", expert.t().contiguous()
+        else:
+            raise ValueError(f"Unsupported Kimi expert projection: {projection}")
 
 
 @lru_cache(maxsize=32)
@@ -149,7 +163,7 @@ def _exchange_expert_shards(param, device, target_ep):
 
 
 def export_kimi_packed_local_param(name: str, param: DTensor, device, rollout_layout: dict):
-    """Keep the direct export for matching layouts; otherwise exchange shards."""
+    """Return the global expert offset and local weights in the rollout layout."""
     if not isinstance(param, DTensor) or param.ndim != 3:
         raise TypeError(f"Kimi packed export requires a 3-D DTensor: {name}")
     if rollout_layout is None:
@@ -177,13 +191,13 @@ def export_kimi_packed_local_param(name: str, param: DTensor, device, rollout_la
         raise ValueError(f"Kimi experts must be divisible by EP: experts={param.shape[0]}, EP={ep}")
     if mesh.shape[expert_dim] != ep:
         local = _exchange_expert_shards(param, device, ep)
-        return f"{name}{KIMI_PACKED_LOCAL_MARKER}{(dist.get_rank() % ep) * local.shape[0]}", local
+        return (dist.get_rank() % ep) * local.shape[0], local
     coordinate_shape = [1] * mesh.ndim
     coordinate_shape[expert_dim] = ep
     expected_ranks = torch.arange(ep).reshape(coordinate_shape).expand(mesh.shape)
     if not torch.equal(mesh.remainder(ep), expected_ranks):
         local = _exchange_expert_shards(param, device, ep)
-        return f"{name}{KIMI_PACKED_LOCAL_MARKER}{(dist.get_rank() % ep) * local.shape[0]}", local
+        return (dist.get_rank() % ep) * local.shape[0], local
 
     export_placements = tuple(
         placement if index == expert_dim else Replicate() for index, placement in enumerate(placements)
@@ -196,4 +210,4 @@ def export_kimi_packed_local_param(name: str, param: DTensor, device, rollout_la
     expected_start = (dist.get_rank() % ep) * (param.shape[0] // ep)
     if offset[0] != expected_start or local.shape[0] != param.shape[0] // ep:
         raise RuntimeError(f"Unexpected Kimi local expert interval: {name}, offset={offset}, shape={local.shape}")
-    return f"{name}{KIMI_PACKED_LOCAL_MARKER}{expected_start}", local
+    return expected_start, local

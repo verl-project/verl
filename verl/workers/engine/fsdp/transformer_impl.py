@@ -87,7 +87,7 @@ from ..utils import (
     postprocess_batch_func,
     prepare_micro_batches,
 )
-from .kimi_packed_weights import export_kimi_packed_local_param
+from .kimi_packed_weights import export_kimi_packed_local_param, unpack_kimi_expert_weights
 from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
 
 logger = logging.getLogger(__file__)
@@ -918,7 +918,8 @@ class FSDPEngine(BaseEngine):
         """
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
 
-        if self.engine_config.forward_only:
+        kimi_model = self.model_config.hf_config.model_type == "kimi_k31"
+        if self.engine_config.forward_only and (not kimi_model or self._uses_fsdp2_cpu_offload_policy):
             # FSDP1's CPUOffload handles forward-only parameters itself, but
             # FSDP2/FSDP-Turbo's CPUOffloadPolicy does not move the initial
             # materialized shard when an explicit to("cpu") is requested.
@@ -1157,7 +1158,7 @@ class FSDPEngine(BaseEngine):
             # would all-gather every expert before rollout can select its owners.
             params = (
                 _get_fsdp2_parameter_export(self.module)
-                if kimi_model and fsdp_version(self.module) == 2
+                if kimi_model and fsdp_version(self.module) == 2 and rollout_layout is not None
                 else self.module.state_dict()
             )
 
@@ -1180,8 +1181,12 @@ class FSDPEngine(BaseEngine):
                     if vocab_export_dtype is not None and name.endswith(("embed_tokens.weight", "lm_head.weight")):
                         param = param.to(dtype=vocab_export_dtype)
                     if kimi_model and _is_kimi_packed_expert_param(name, param):
-                        marked_name, local = export_kimi_packed_local_param(name, param, device, rollout_layout)
-                        yield marked_name, local.detach()
+                        if rollout_layout is None:
+                            expert_start = 0
+                            local = param.to(device, non_blocking=True).full_tensor()
+                        else:
+                            expert_start, local = export_kimi_packed_local_param(name, param, device, rollout_layout)
+                        yield from unpack_kimi_expert_weights(name, local.detach(), expert_start)
                     else:
                         value = (
                             param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
@@ -1822,6 +1827,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         # through prepare_model_inputs. Without the optimization metadata, fall
         # back to the original out-of-place scaling path.
         temperature_is_one = output_args.get("temperature_is_one", False)
+        batch_invariant = self.engine_config.batch_invariant
 
         input_ids = micro_batch["input_ids"]
 
@@ -1860,6 +1866,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     )
                     raw_positions = raw_indices.squeeze(0)
                     logits_rmpad = logits.squeeze(0)
+                    unscaled_logits_rmpad = logits_rmpad
+                    expanded_temperature = None
                     if not temperature_is_one:
                         # Different documents may use different temperatures. Expand
                         # only this scalar field; dummy image positions are discarded.
@@ -1888,8 +1896,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     log_probs = None
                     if not distillation_only:
                         expanded_log_probs = logprobs_from_logits(
-                            logits=logits_rmpad,
+                            logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                             labels=expanded_labels.squeeze(0),
+                            batch_invariant=batch_invariant,
+                            temperature=expanded_temperature,
                             inplace_backward=not (calculate_entropy or calculate_sum_pi_squared),
                             force_fp32=logits_processor_func is None,
                         )
@@ -1899,6 +1909,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 else:
                     logits = _select_raw_token_logits(logits, output_args.get("logits_to_input_indices"))
                     logits_rmpad = logits.squeeze(0)  # (total_nnz, vocab_size)
+                    unscaled_logits_rmpad = logits_rmpad
                     logits_rmpad = _scale_logits_by_temperature(
                         logits_rmpad,
                         temperature_rmpad.unsqueeze(-1),
@@ -1941,8 +1952,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         # entropy and the score centering hook reuse the logits in their backward
                         inplace_backward = not (calculate_entropy or score_centering)
                         log_probs = logprobs_from_logits(
-                            logits=logits_rmpad,
+                            logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                             labels=input_ids_rmpad_rolled,
+                            batch_invariant=batch_invariant,
+                            temperature=None if temperature_is_one or not batch_invariant else temperature_rmpad,
                             inplace_backward=inplace_backward,
                             force_fp32=logits_processor_func is None,
                         )
@@ -2006,6 +2019,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     expanded_labels, raw_indices, raw_mask = _kimi_expanded_next_token_labels(
                         logits, raw_indices, output_args["input_ids_rmpad_rolled"], cu_seqlens
                     )
+                    unscaled_logits = logits
                     logits = _scale_logits_by_temperature(logits, temperature, is_unit_temperature=temperature_is_one)
                     if calculate_entropy:
                         if self.engine_config.entropy_checkpointing:
@@ -2022,8 +2036,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         )
                     if not distillation_only:
                         expanded_log_probs = logprobs_from_logits(
-                            logits=logits,
+                            logits=unscaled_logits if batch_invariant else logits,
                             labels=expanded_labels,
+                            batch_invariant=batch_invariant,
+                            temperature=None if temperature_is_one else temperature.squeeze(-1),
                             inplace_backward=not (calculate_entropy or calculate_sum_pi_squared),
                             force_fp32=logits_processor_func is None,
                         )
@@ -2034,6 +2050,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 # Top-k distillation still consumes full vocabulary distributions.
                 logits = _select_raw_token_logits(logits, raw_indices)
+                unscaled_logits = logits
                 logits = _scale_logits_by_temperature(
                     logits,
                     temperature,
@@ -2055,6 +2072,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
                     logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
                     logits_rmpad = torch.cat([t for t in logits.unbind()])
+                    if batch_invariant:
+                        unscaled_logits = torch.nested.narrow(
+                            unscaled_logits, 1, starts, seq_lengths, layout=torch.jagged
+                        )
+                        unscaled_logits_rmpad = torch.cat(list(unscaled_logits.unbind()))
+                        temperature_rmpad = torch.repeat_interleave(temperature.flatten(), seq_lengths)
                     input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
 
                     # Mirror the use_remove_padding=True branch (see verl#6293).
@@ -2074,8 +2097,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     log_probs = None
                     if not distillation_only:
                         log_probs = logprobs_from_logits(
-                            logits=logits_rmpad,
+                            logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                             labels=input_ids_rmpad_rolled,
+                            batch_invariant=batch_invariant,
+                            temperature=None if temperature_is_one or not batch_invariant else temperature_rmpad,
                             inplace_backward=not score_centering,
                             force_fp32=logits_processor_func is None,
                         )

@@ -26,6 +26,14 @@ class ProcessorAdapter:
         """Decode model inputs for another multimodal processor pass."""
         return tokenizer.decode(token_ids, skip_special_tokens=True)
 
+    @property
+    def chat_template(self):
+        return self._processor.chat_template
+
+    @chat_template.setter
+    def chat_template(self, value):
+        self._processor.chat_template = value
+
     def __getattr__(self, name):
         try:
             processor = object.__getattribute__(self, "_processor")

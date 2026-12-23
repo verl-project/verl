@@ -1322,9 +1322,6 @@ def get_sharding_strategy(device_mesh, zero3_enable=True):
     return sharding_strategy
 
 
-KIMI_PACKED_LOCAL_MARKER = ".__verl_packed_local__."
-
-
 def unfuse_moe_params(weights, model_type: str | None = None):
     """Expand Transformers 5 packed MoE expert tensors to vLLM checkpoint keys.
 
@@ -1337,36 +1334,6 @@ def unfuse_moe_params(weights, model_type: str | None = None):
     weight sync, so stream those keys without materializing a full dict.
     """
     for name, tensor in weights:
-        if KIMI_PACKED_LOCAL_MARKER in name:
-            _, _, offset_text = name.rpartition(KIMI_PACKED_LOCAL_MARKER)
-            try:
-                int(offset_text)
-            except ValueError as exc:
-                raise ValueError(f"Invalid Kimi packed-local expert offset in parameter name: {name}") from exc
-
-            if tensor.dim() != 3:
-                raise ValueError(f"Kimi packed-local parameter must be 3-D: {name}, shape={tuple(tensor.shape)}")
-
-            if model_type != "kimi_k31":
-                raise ValueError(
-                    "Kimi packed-local transport is valid only for the Kimi K3.1 "
-                    f"rollout loader, got model_type={model_type!r}"
-                )
-            base, _, offset_text = name.rpartition(KIMI_PACKED_LOCAL_MARKER)
-            expert_start = int(offset_text)
-            prefix, projection = base.rsplit(".", 1)
-            for index, expert in enumerate(tensor):
-                expert_id = expert_start + index
-                if projection == "gate_up_proj":
-                    gate, up = expert.chunk(2, dim=-1)
-                    yield f"{prefix}.{expert_id}.w1.weight", gate.t().contiguous()
-                    yield f"{prefix}.{expert_id}.w3.weight", up.t().contiguous()
-                elif projection == "down_proj":
-                    yield f"{prefix}.{expert_id}.w2.weight", expert.t().contiguous()
-                else:
-                    raise ValueError(f"Unsupported Kimi expert projection: {projection}")
-            continue
-
         # GPT-OSS checkpoint weights use packed 3D expert tensors directly.
         # Splitting them into per-expert 2D tensors makes vLLM's GPT-OSS loader
         # index a 2D tensor as 3D during TP slicing.

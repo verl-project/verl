@@ -712,7 +712,10 @@ def test_padding_template_uses_dummy_heads():
         },
         batch_size=[],
     )
-    template, _ = construct_minimal_padding_template(sample, {}, eos_token_id=0)
+    source_tag = {"seq_len": 6, "compute_seq_len": 4096}
+    template, tag = construct_minimal_padding_template(sample, source_tag, eos_token_id=0)
+    assert tag["compute_seq_len"] == tag["seq_len"] == template["input_ids"].numel()
+    assert source_tag["compute_seq_len"] == 4096
     seq_len = template["input_ids"].shape[0]
     assert template["rollout_topk_ids"].shape == (seq_len, k)
     torch.testing.assert_close(template["rollout_topk_log_probs"].exp().sum(-1), torch.ones(seq_len))

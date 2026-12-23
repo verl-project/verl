@@ -747,6 +747,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 worker = getattr(self, role, None)
                 if worker is not None and getattr(worker.engine, "_uses_fsdp2_cpu_offload_policy", False):
                     worker.to(device="cpu", model=True, optimizer=(role == "actor"), grad=True)
+                    _restore_module_buffers_to_device(worker.engine.module)
             aggressive_empty_cache(force_sync=True)
 
         # 3. build rollout engine
@@ -998,6 +999,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 4. resume kv_cache
         if self.config.rollout.free_cache_engine:
+            await asyncio.to_thread(torch.distributed.barrier)
             await self.rollout.resume(tags=["kv_cache"])
         log_gpu_memory_usage("After resume kv_cache", logger=logger)
 

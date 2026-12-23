@@ -143,6 +143,10 @@ def _constraint_error_worker(rank, world_size, init_method, scenario):
         seq_lens = [6, 6, 1, 1] if rank == 0 else [4, 4, 1, 1]
         force_group_size = 2
         expected_error = "forced group exceeds max_token_len"
+    elif scenario == "expanded_oversized":
+        seq_lens = [3, 3]
+        force_group_size = 1
+        expected_error = "forced group exceeds max_token_len"
     else:
         seq_lens = [1, 1] if rank == 0 else [6, 6, 6]
         force_group_size = 1
@@ -155,6 +159,9 @@ def _constraint_error_worker(rank, world_size, init_method, scenario):
     batch = DataProto.from_single_dict(
         {"input_ids": torch.zeros_like(attention_mask), "attention_mask": attention_mask}
     ).batch
+
+    if scenario == "expanded_oversized":
+        batch["compute_seq_lengths"] = torch.tensor([12, 3] if rank == 0 else [4, 3])
 
     try:
         seqlen_balancing.rearrange_micro_batches(
@@ -252,12 +259,12 @@ def test_seqlen_balancing_distributed_params(tmp_path):
 
 def test_seqlen_balancing_distributed_constraint_errors(tmp_path):
     world_size = 2
-    for scenario in ("oversized_group", "insufficient_groups"):
+    for scenario in ("oversized_group", "insufficient_groups", "expanded_oversized"):
         init_file = tmp_path / f"dist_init_{scenario}"
         init_file.write_text("")
         mp.spawn(
             _constraint_error_worker,
-            args=(world_size, f"file://{init_file}", scenario),
+            args=(world_size, init_file.as_uri(), scenario),
             nprocs=world_size,
             join=True,
         )

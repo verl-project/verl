@@ -55,7 +55,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             if fsdp_plan["cpu_offload"] and get_device_name() == "npu":
                 fsdp_plan.setdefault("pin_memory", False)
             reshard_after_forward = self.engine_config.reshard_after_forward
-            fsdp_plan["reshard_after_forward"] = True if reshard_after_forward is None else reshard_after_forward
+            if reshard_after_forward is not None:
+                fsdp_plan["reshard_after_forward"] = reshard_after_forward
+            else:
+                fsdp_plan.setdefault("reshard_after_forward", True)
         self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, turbo_config)
         if kimi_model:
             attn_implementation = self.fsdp_turbo_config.model.attn_implementation
@@ -69,6 +72,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
     def _build_module(self):
         if self.model_config.hf_config.model_type == "kimi_k31":
+            if self._is_lora or self.model_config.lora_adapter_path:
+                raise NotImplementedError("Kimi K3.1 FSDP-Turbo currently supports full-parameter training only")
             from accelerate import init_empty_weights
             from fsdp_turbo.models.kimi.kimi_k31_pro.configuration_kimi_k31_pro import (
                 KimiK31ProConfig,
