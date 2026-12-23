@@ -1089,6 +1089,53 @@ def test_linear_cross_entropy_tp_bias_and_softcap(impl_backend: str):
         )
 
 
+def test_triton_long_backward_peak_memory():
+    """The backward workspace must stay smaller than one local logits matrix."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton allocation test")
+
+    rows, width, vocab = 16384, 128, 8192
+    hidden = torch.randn(rows, width, dtype=torch.bfloat16, device=DEVICE_NAME, requires_grad=True)
+    weight = torch.randn(vocab, width, dtype=torch.bfloat16, device=DEVICE_NAME, requires_grad=True)
+    labels = torch.randint(vocab, (rows,), device=DEVICE_NAME)
+    logp, entropy = linear_cross_entropy(hidden, weight, labels, impl_backend="triton")
+    loss = logp.mean() + entropy.mean()
+
+    device = get_torch_device()
+    device.reset_peak_memory_stats()
+    before = device.memory_allocated()
+    loss.backward()
+    # Include both gradients and allow for GEMM workspace and allocator rounding.
+    assert device.max_memory_allocated() - before < rows * vocab * hidden.element_size()
+
+
+@pytest.mark.parametrize("topk", [1, 33])
+def test_triton_long_token_splits(ieee_matmul, topk):
+    """Compare three token chunks, including a short tail, with dense autograd."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton split backward test")
+
+    torch.manual_seed(42)
+    rows, width, vocab = 9505, 128, 257
+    hidden = torch.randn(rows, width, dtype=torch.bfloat16, device=DEVICE_NAME)
+    weight = torch.randn(vocab, width, dtype=torch.bfloat16, device=DEVICE_NAME) / math.sqrt(width)
+    bias = torch.randn(vocab, device=DEVICE_NAME)
+    labels = torch.randint(vocab, (rows, topk), device=DEVICE_NAME)
+    labels[-1] = vocab - 1
+    if topk == 1:
+        labels = labels.squeeze(1)
+    inputs = tuple(t.requires_grad_() for t in (hidden, weight, bias))
+    actual = linear_cross_entropy(hidden, weight, labels, 1.3, bias=bias, softcap=30.0, impl_backend="triton")
+    expected = _reference_linear_cross_entropy(hidden, weight, labels, 1.3, bias=bias, softcap=30.0)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    grads = tuple(torch.randn_like(t) / math.sqrt(rows) for t in expected)
+    actual_grads = torch.autograd.grad(actual, inputs, grads)
+    expected_grads = torch.autograd.grad(expected, inputs, grads)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=1e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("topk", [33, 34, 129])
 def test_triton_wide_query_gradients(ieee_matmul, topk):
     """Check repeated actions, incomplete query groups and the last token/vocab tiles."""

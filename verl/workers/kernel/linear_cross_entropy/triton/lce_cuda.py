@@ -1785,10 +1785,22 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         tl.atomic_add(d_bias_ptr + offs_bn, _d_bias, mask=offs_bn < vocab_right_bound)
 
 
-def _iter_d_logits_splits(hidden: torch.Tensor, vocab_size: int) -> typing.Iterator[tuple[int, torch.Tensor]]:
-    """Yield each vocabulary offset and a contiguous output view reused by the next split."""
+_VOCAB_SPLIT_SIZE = 9504
+_TOKEN_SPLIT_SIZE = 4096
+
+
+def _iter_d_logits_splits(
+    hidden: torch.Tensor, vocab_size: int, *, split_tokens: bool = False
+) -> typing.Iterator[tuple[int, torch.Tensor]]:
+    """Yield the offset along the split axis and a contiguous view into one workspace."""
     num_tokens = hidden.size(0)
-    split_size = min(9504, vocab_size)
+    if split_tokens:
+        workspace = hidden.new_empty((min(num_tokens, _TOKEN_SPLIT_SIZE), vocab_size))
+        for start in range(0, num_tokens, _TOKEN_SPLIT_SIZE):
+            yield start, workspace[: num_tokens - start]
+        return
+
+    split_size = min(_VOCAB_SPLIT_SIZE, vocab_size)
     workspace = hidden.new_empty(num_tokens * split_size)
     for start in range(0, vocab_size, split_size):
         width = min(split_size, vocab_size - start)
@@ -1857,13 +1869,25 @@ def efficient_entropy_backward(
     assert dlogprobs.device == hidden.device and dlogprobs.device == dentropy.device
     assert dentropy.shape == (num_tokens,)
 
-    # Accumulate vocabulary-chunk contributions before rounding dHidden to the input dtype.
+    # Round only after accumulating all partial products of the split dimension.
     accumulate_chunks_fp32 = (
         _config._backward == BackwardEnum._Split_Dlogits_N
         and hidden.dtype in (torch.float16, torch.bfloat16)
         and hidden.is_cuda
     )
-    if _config._backward == BackwardEnum._Total_Fuse_MN or should_return_fp32_grad:
+    # On long sequences, split rows instead. This bounds the workspace by the
+    # local vocabulary and keeps the smaller dWeight, not dHidden, in FP32.
+    # Scalar reductions need the full token count for mean normalization.
+    split_tokens = (
+        accumulate_chunks_fp32
+        and not should_return_fp32_grad
+        and REDUCTION == EntropyReductionEnum._None
+        and num_tokens > max(_VOCAB_SPLIT_SIZE, vocab_size)
+    )
+    if split_tokens:
+        d_hidden = torch.empty_like(hidden)
+        d_weight = torch.zeros_like(weight, dtype=torch.float32)
+    elif _config._backward == BackwardEnum._Total_Fuse_MN or should_return_fp32_grad:
         d_hidden = torch.zeros_like(hidden, dtype=torch.float32, device=hidden.device)
         d_weight = torch.zeros_like(weight, dtype=torch.float32, device=weight.device)
     else:
@@ -1990,40 +2014,43 @@ def efficient_entropy_backward(
     elif _config._backward == BackwardEnum._Split_Dlogits_N:
 
         def d_logits_grid(meta):
-            rows = triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"])
+            rows = triton.cdiv(meta["num_tokens"], meta["BLOCK_SIZE_M"])
             cols = triton.cdiv(meta["split_width"], meta["BLOCK_SIZE_N"])
             return (rows * cols,)
 
         use_tma = SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1
         block_size_k = _select_block_size_k(hidden, use_tma)
-        for vocab_start, _d_logits in _iter_d_logits_splits(hidden, vocab_size):
-            split_width = _d_logits.size(1)
+        for start, _d_logits in _iter_d_logits_splits(hidden, vocab_size, split_tokens=split_tokens):
+            split_rows, split_width = _d_logits.shape
+            rows = slice(start, start + split_rows) if split_tokens else slice(None)
+            vocab_start = 0 if split_tokens else start
+            hidden_slice = hidden[rows] if split_tokens else hidden
             efficient_entropy_backward_kernel_general_d_logits_split_N[d_logits_grid](
                 vocab_start,
-                num_tokens,
+                split_rows,
                 hidden_size,
                 vocab_size,
                 split_width,
                 _rank,
-                hidden,
+                hidden_slice,
                 hidden.stride(0),
                 hidden.stride(1),
                 weight,
                 weight.stride(0),
                 weight.stride(1),
-                labels,
+                labels[rows] if split_tokens else labels,
                 labels.stride(0),
                 bias_arg,
-                maximum,
+                maximum[rows] if split_tokens else maximum,
                 maximum.stride(0),
-                acc,
+                acc[rows] if split_tokens else acc,
                 acc.stride(0),
-                dentropy,
+                dentropy[rows] if split_tokens else dentropy,
                 dentropy.stride(0),
-                dlogprobs,
+                dlogprobs[rows] if split_tokens else dlogprobs,
                 dlogprobs.stride(0) if REDUCTION == EntropyReductionEnum._None else 0,
                 REDUCTION,
-                entropy_b,
+                entropy_b[rows] if split_tokens else entropy_b,
                 entropy_b.stride(0),
                 _d_logits,
                 _d_logits.stride(0),
@@ -2042,6 +2069,12 @@ def efficient_entropy_backward(
                 HAS_SOFTCAP=has_softcap,
             )
 
+            if split_tokens:
+                # Each row sees its entire local vocabulary. Only dWeight spans splits.
+                torch.mm(_d_logits, weight, out=d_hidden[rows])
+                torch.addmm(d_weight, _d_logits.T, hidden_slice, out_dtype=torch.float32, out=d_weight)
+                continue
+
             weight_slice = slice(vocab_start, vocab_start + split_width)
             if accumulate_chunks_fp32:
                 torch.addmm(d_hidden, _d_logits, weight[weight_slice], out_dtype=torch.float32, out=d_hidden)
@@ -2053,7 +2086,10 @@ def efficient_entropy_backward(
         if accumulate_chunks_fp32:
             # Release the last workspace view before allocating the low-precision output.
             del _d_logits
-            d_hidden = d_hidden.to(hidden.dtype)
+            if split_tokens:
+                d_weight = d_weight.to(hidden.dtype)
+            else:
+                d_hidden = d_hidden.to(hidden.dtype)
 
     elif _config._backward == BackwardEnum._Split_Dlogits_M:
         raise NotImplementedError("BackwardEnum._Split_Dlogits_M is not implemented yet")

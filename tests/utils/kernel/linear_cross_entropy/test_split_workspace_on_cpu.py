@@ -34,3 +34,18 @@ def test_split_d_logits_reuses_one_contiguous_workspace(vocab_size):
         assert block.data_ptr() == workspace.data_ptr()
         offset += block.size(1)
     assert offset == vocab_size
+
+
+def test_long_sequence_reuses_one_token_workspace():
+    hidden = torch.empty(16385, 128, dtype=torch.bfloat16)
+    splits = list(lce_cuda._iter_d_logits_splits(hidden, 257, split_tokens=True))
+    workspace = splits[0][1]
+    assert workspace.numel() == 4096 * 257
+    assert workspace.untyped_storage().nbytes() == workspace.numel() * hidden.element_size()
+    offset = 0
+    for start, block in splits:
+        assert start == offset
+        assert block.shape == (min(4096, hidden.size(0) - start), 257)
+        assert block.is_contiguous() and block.data_ptr() == workspace.data_ptr()
+        offset += block.size(0)
+    assert offset == hidden.size(0)
