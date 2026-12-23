@@ -13,9 +13,9 @@ The SGLang 1.0.0 images do not support A2 (910B). For SGLang on A2, use the
 
 | Device | CANN Base Image | Inference Backend | Image Tag | Dockerfile |
 |--------|-----------------|-------------------|-----------|------------|
-| 910b | 9.2.1 | vLLM | `latest-vllm-910b-ubuntu` | [Dockerfile.ascend_9.2.1_a2](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a2) |
-| A3 | 9.2.1 | vLLM | `latest-vllm-a3-ubuntu` | [Dockerfile.ascend_9.2.1_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a3) |
-| A5 | 9.2.1 | vLLM | `latest-vllm-950-ubuntu` | [Dockerfile.ascend_9.2.1_a5](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a5) |
+| 910b | 9.3.0 | vLLM | `latest-vllm-910b-ubuntu` | [Dockerfile.ascend_9.3.0_a2](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.3.0_a2) |
+| A3 | 9.3.0 | vLLM | `latest-vllm-a3-ubuntu` | [Dockerfile.ascend_9.3.0_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.3.0_a3) |
+| A5 | 9.3.0 | vLLM | `latest-vllm-950-ubuntu` | [Dockerfile.ascend_9.3.0_a5](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.3.0_a5) |
 | A3 | 9.1.0 | SGLang | `latest-sglang-a3-ubuntu` | [Dockerfile.ascend.sglang_9.1.0_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a3) |
 | A5 | 9.1.0 | SGLang | `latest-sglang-950-ubuntu` | [Dockerfile.ascend.sglang_9.1.0_a5](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a5) |
 
@@ -24,7 +24,8 @@ The SGLang 1.0.0 images do not support A2 (910B). For SGLang on A2, use the
 ## verl Release Images
 
 The v0.9.1 Dockerfiles and image tags retain their original dependencies.
-The vLLM/vLLM-Ascend 0.30.0 dependency update applies to the latest and v0.10.0 image builds.
+The latest vLLM images use vLLM/vLLM-Ascend 0.34.0 and CANN 9.3.0.
+The v0.10.0 Dockerfiles and image tags retain the vLLM/vLLM-Ascend 0.30.0 stack.
 
 | Device | CANN Base Image | Inference Backend | verl release version | Image Tag | Dockerfile |
 |--------|-----------------|-------------------|----------------------|-----------|------------|
