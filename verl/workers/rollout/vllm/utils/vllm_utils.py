@@ -367,15 +367,14 @@ class vLLMColocateWorkerExtension:
         use_shm: bool = False,
     ):
         """Update the weights of the rollout model."""
-        if error := getattr(self.model_runner, "_verl_reload_error", None):
-            # The sender waits for the IPC handshake before it can observe the worker RPC error.
-            BucketedWeightReceiver.reject(self._get_zmq_handle(), error)
-            raise RuntimeError(error)
         device = self._ensure_device()
 
         # =========================== step 1: prepare for weight loading ===========================
         lora_sync = bool(peft_config and base_sync_done)
         if lora_sync:
+            if error := getattr(self.model_runner, "_verl_reload_error", None):
+                BucketedWeightReceiver.reject(self._get_zmq_handle(), error)
+                raise RuntimeError(error)
             # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
             logger.info("LoRA adapter sync: remove old lora and prepare new lora")
@@ -445,18 +444,24 @@ class vLLMColocateWorkerExtension:
             else:
                 mtp_load_context = disable_mtp_completeness_check
 
-        reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
-        with reload_context as copy_bucket_views:
-            receiver = BucketedWeightReceiver(
-                zmq_handle=self._get_zmq_handle(),
-                device=device,
-                use_shm=use_shm,
-                copy_bucket_views=copy_bucket_views,
-            )
-            with mtp_load_context():
-                receiver.receive_weights(on_bucket_received=on_bucket_received)
-            if lora_weights is None:
-                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
+        zmq_handle = self._get_zmq_handle()
+        receiving = False
+        try:
+            reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
+            with reload_context as copy_bucket_views:
+                receiver = BucketedWeightReceiver(
+                    zmq_handle=zmq_handle, device=device, use_shm=use_shm, copy_bucket_views=copy_bucket_views
+                )
+                with mtp_load_context():
+                    receiving = True
+                    receiver.receive_weights(on_bucket_received=on_bucket_received)
+                if lora_weights is None:
+                    self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
+        except Exception as exc:
+            # The sender cannot observe the RPC failure until its initial request gets a reply.
+            if not receiving:
+                BucketedWeightReceiver.reject(zmq_handle, str(exc) or type(exc).__name__)
+            raise
 
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")

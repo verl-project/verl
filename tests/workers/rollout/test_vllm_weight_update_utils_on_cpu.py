@@ -348,6 +348,7 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     if fail_receive:
         with pytest.raises(RuntimeError, match="transfer failed"):
             worker.update_weights_from_ipc()
+        Receiver.reject.assert_not_called()
         if is_npu:
             with pytest.raises(RuntimeError, match="Restart the rollout workers"):
                 worker.update_weights_from_ipc()
@@ -356,6 +357,24 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     else:
         worker.update_weights_from_ipc()
         assert events == ["start_reload", "bucket", "bucket", "finish_reload"]
+
+
+def test_ascend_rejects_ipc_if_reload_cannot_start(monkeypatch):
+    _install_fake_reload(monkeypatch, [], is_npu=True)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(_ToyModel())
+    worker.model_runner.vllm_config.model_config = object()
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+    receiver = Mock()
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", receiver)
+    reload = sys.modules["vllm.model_executor.model_loader.reload"]
+    monkeypatch.setattr(reload, "start_reload", Mock(side_effect=RuntimeError("start failed")))
+
+    with pytest.raises(RuntimeError, match="start failed"):
+        worker.update_weights_from_ipc()
+    receiver.reject.assert_called_once_with("unused", "start failed")
+    receiver.assert_not_called()
 
 
 @pytest.mark.parametrize("direct", [False, True])
@@ -528,8 +547,8 @@ def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized, redunda
     assert "rearrange" in events
 
 
-@pytest.mark.parametrize("local_failure", [True, False])
-def test_ascend_eplb_aborts_on_any_rank_failure(monkeypatch, local_failure):
+@pytest.mark.parametrize("failure", ["finish", "move", "peer"])
+def test_ascend_eplb_aborts_on_any_rank_failure(monkeypatch, failure):
     events = []
     _install_fake_reload(monkeypatch, events, is_npu=True)
     worker = object.__new__(vLLMColocateWorkerExtension)
@@ -537,29 +556,41 @@ def test_ascend_eplb_aborts_on_any_rank_failure(monkeypatch, local_failure):
     runner = worker.model_runner = _FakeModelRunner(_ToyModel())
     runner.vllm_config.model_config = object()
     runner.eplb_state = types.SimpleNamespace(drain_async=lambda: None, model_states={})
-    group = types.SimpleNamespace(cpu_group=object(), world_size=2)
+    group = types.SimpleNamespace(cpu_group=object(), device_group=object(), world_size=2)
 
     def vote(ready, **kwargs):
         events.append(("vote", ready.item()))
-        ready.zero_()
+        if failure == "peer":
+            ready.zero_()
 
     monkeypatch.setattr(torch.distributed, "all_reduce", vote)
     monkeypatch.setitem(sys.modules, "vllm.config.utils", types.SimpleNamespace(hash_config_cached=lambda cfg: cfg))
     monkeypatch.setitem(sys.modules, "vllm.distributed", types.SimpleNamespace(get_ep_group=lambda: group))
+    move = Mock(side_effect=RuntimeError("local failure"))
     monkeypatch.setitem(
         sys.modules,
         "vllm.distributed.eplb.rebalance_execute",
-        types.SimpleNamespace(rearrange_expert_weights_inplace=None),
+        types.SimpleNamespace(rearrange_expert_weights_inplace=move),
     )
-    if local_failure:
+    if failure == "finish":
         reload = sys.modules["vllm.model_executor.model_loader.reload"]
         monkeypatch.setattr(reload, "finish_reload", Mock(side_effect=RuntimeError("local failure")))
+    elif failure == "move":
+        runner.eplb_state.build_initial_global_physical_to_logical_map = lambda n, extra: [0, 1]
+        runner.eplb_state.model_states[runner.vllm_config.model_config] = types.SimpleNamespace(
+            model=types.SimpleNamespace(num_routed_experts=2, num_redundant_experts=0, expert_weights=[]),
+            physical_to_logical_map=torch.tensor([[1, 0]]),
+            communicator=Mock(),
+            expert_buffer=[],
+        )
+        monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     with (
-        pytest.raises(RuntimeError, match="local failure" if local_failure else "EP peer"),
+        pytest.raises(RuntimeError, match="EP peer" if failure == "peer" else "local failure"),
         worker._weight_reload_context(),
     ):
         pass
-    assert events[-1] == ("vote", int(not local_failure))
+    assert move.call_count == int(failure == "move")
+    assert events[-1] == ("vote", int(failure == "peer"))
     with pytest.raises(RuntimeError, match="Restart the rollout workers"), worker._weight_reload_context():
         pytest.fail("a failed reload must not be retried on the same runner")
 
