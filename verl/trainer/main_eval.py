@@ -35,9 +35,12 @@ def _score_value(result):
     return result["score"] if isinstance(result, dict) else result
 
 
-async def _score_async_row(reward_fn, data_source, responses, ground_truth):
-    # Ray parallelizes rows; keep scoring sequential within each row.
-    return [_score_value(await reward_fn(data_source, response, ground_truth)) for response in responses]
+async def _finish_async_row(first, remaining):
+    # Consume the lazy iterator in order, without re-invoking the scorer or creating a loop per response.
+    scores = [_score_value(await first)]
+    for result in remaining:
+        scores.append(_score_value(await result if inspect.isawaitable(result) else result))
+    return scores
 
 
 def score_responses(config, data_source, response_lst, reward_data):
@@ -48,10 +51,13 @@ def score_responses(config, data_source, response_lst, reward_data):
 
     reward_fn = get_custom_reward_fn(config) or default_compute_score
     ground_truth = reward_data["ground_truth"]
-    if inspect.iscoroutinefunction(reward_fn):
-        scores = asyncio.run(_score_async_row(reward_fn, data_source, response_lst, ground_truth))
-    else:
-        scores = [_score_value(reward_fn(data_source, response, ground_truth)) for response in response_lst]
+    results = (reward_fn(data_source, response, ground_truth) for response in response_lst)
+    scores = []
+    for result in results:
+        if inspect.isawaitable(result):
+            scores.extend(asyncio.run(_finish_async_row(result, results)))
+            break
+        scores.append(_score_value(result))
     return data_source, np.mean(scores)
 
 
