@@ -27,6 +27,7 @@ from tests.checkpoint_engine.test_vllm_weight_transfer_on_cpu import _install_fa
 from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry
 from verl.checkpoint_engine.delta_checkpoint_engine import DeltaShardedCheckpointEngine
 from verl.checkpoint_engine.vllm_weight_transfer import VerlRayVLLMWeightSyncClient
+from verl.workers.config import CheckpointEngineConfig
 from verl.workers.engine.spec import ShardSpec
 from verl.workers.engine.utils import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
 
@@ -269,3 +270,156 @@ def test_failed_native_initialization_refuses_reset_and_reinitialization(monkeyp
     with pytest.raises(RuntimeError, match="initialization or cleanup failed.*Recreate"):
         sender._ensure_trainer_engine(object())
     assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("failure", ["start", "export", "flush", "finish"])
+def test_incomplete_native_session_refuses_reuse_before_teardown(monkeypatch, failure):
+    _install_fake_vllm_weight_transfer(monkeypatch)
+    monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer._dist_rank_world", lambda: (0, 1))
+    sender = CheckpointEngineRegistry.new("vllm_sparse_nccl", bucket_size=4, rebuild_group=True)
+    calls = []
+    active = False
+
+    def step(name):
+        nonlocal active
+        calls.append(name)
+        if name == "start":
+            # A partial fanout can open one replica's session before another fails.
+            active = True
+        if name == failure:
+            raise RuntimeError(f"injected {failure} failure")
+        if name == "finish":
+            active = False
+
+    def receiver_shutdown():
+        calls.append("receiver_shutdown")
+        # vLLM 0.35.0 Worker.shutdown_weight_transfer_engine has this guard.
+        if active:
+            raise RuntimeError("Cannot release a trainer connection during a weight update")
+
+    trainer = SimpleNamespace(
+        send_weight_chunk=lambda patches: step("flush"),
+        shutdown=lambda: step("trainer_shutdown"),
+    )
+    sender._trainer_engine = trainer
+    sender._client = SimpleNamespace(
+        start_weight_update=lambda: step("start"),
+        finish_weight_update=lambda: step("finish"),
+        shutdown_weight_transfer_engine=receiver_shutdown,
+    )
+    handle = object()
+    sender._target_sig = ((id(handle), 1),)
+
+    def weights():
+        yield "w0", torch.ones(1)
+        step("export")
+
+    engine = SimpleNamespace(
+        get_per_tensor_param=lambda **kwargs: (weights(), None),
+        prime_delta_snapshots=lambda: None,
+    )
+    with pytest.raises(RuntimeError, match=f"injected {failure} failure"):
+        asyncio.run(sender.send_weights(engine))
+    attempted = list(calls)
+    for operation in [
+        sender.reset_delta_state,
+        sender.finalize,
+        lambda: sender.configure_targets([handle], [1]),
+        lambda: sender.configure_targets([object()], [1]),
+        lambda: sender._ensure_trainer_engine(engine),
+    ]:
+        with pytest.raises(RuntimeError, match="update session.*Recreate"):
+            operation()
+    assert calls == attempted
+    assert sender._trainer_engine is trainer
+
+
+def test_trainer_failure_bounds_wait_for_unreleased_metadata_reader(metadata_stream, caplog):
+    sender, receiver = metadata_stream
+    receiver.socket.setsockopt(zmq.RCVTIMEO, -1)  # Match production's unbounded recv.
+    manager = object.__new__(CheckpointEngineManager)
+    manager.backend_cls = DeltaShardedCheckpointEngine
+    manager.config = SimpleNamespace(delta_settle_timeout_s=0.05)
+    manager._delta_transfer_cancelled = False
+    manager._delta_cleanup_failed = False
+    entered, exited = Event(), Event()
+
+    def read():
+        entered.set()
+        try:
+            return list(receiver.receive_weights())
+        finally:
+            exited.set()
+
+    async def run():
+        reader = asyncio.get_running_loop().run_in_executor(None, read)
+
+        async def failed_before_send():
+            assert await asyncio.to_thread(entered.wait, 1)
+            raise ValueError("trainer failed before send_weights")
+
+        try:
+            with pytest.raises(ValueError, match="trainer failed before send_weights"):
+                await asyncio.wait_for(manager._wait_for_transfer(failed_before_send(), reader), timeout=0.75)
+            assert not exited.is_set(), "returning an error does not stop the remote reader"
+            assert manager._delta_transfer_cancelled
+            with pytest.raises(RuntimeError, match="remote workers.*Recreate"):
+                await manager._reset_delta_state_on_retry()
+            assert "trainer failed before send_weights" in caplog.text
+            assert "did not settle" in caplog.text
+        finally:
+            sender.socket.send_string(sender.topic, flags=zmq.SNDMORE)
+            sender.socket.send_pyobj({"is_last": True, "terminal_empty": True})
+            assert await asyncio.to_thread(exited.wait, 1)
+            await asyncio.gather(reader, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_delta_settlement_preserves_first_observed_error(caplog):
+    manager = object.__new__(CheckpointEngineManager)
+    manager.backend_cls = DeltaShardedCheckpointEngine
+    manager.config = SimpleNamespace(delta_settle_timeout_s=1)
+    manager._delta_transfer_cancelled = False
+
+    async def run():
+        failed = asyncio.Event()
+
+        async def trainer():
+            await failed.wait()
+            await asyncio.sleep(0)
+            raise RuntimeError("secondary trainer error")
+
+        async def receiver():
+            failed.set()
+            raise ValueError("receiver root cause")
+
+        with pytest.raises(ValueError, match="receiver root cause"):
+            await manager._wait_for_transfer(trainer(), receiver())
+        assert not manager._delta_transfer_cancelled
+        assert "receiver root cause" in caplog.text
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_delta_settlement_timeout_cannot_disable_the_bound(timeout):
+    with pytest.raises(ValueError, match="finite and positive"):
+        CheckpointEngineConfig(delta_settle_timeout_s=timeout)
+
+
+def test_delta_success_has_no_failure_settlement_deadline():
+    manager = object.__new__(CheckpointEngineManager)
+    manager.backend_cls = DeltaShardedCheckpointEngine
+    manager.config = CheckpointEngineConfig(delta_settle_timeout_s=0.01)
+    manager._delta_transfer_cancelled = False
+
+    async def run():
+        async def successful():
+            await asyncio.sleep(0.03)
+            return {"weights": "complete"}
+
+        assert await manager._wait_for_transfer(successful()) == [{"weights": "complete"}]
+        assert not manager._delta_transfer_cancelled
+
+    asyncio.run(run())

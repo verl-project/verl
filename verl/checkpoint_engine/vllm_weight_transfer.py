@@ -385,6 +385,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         self._target_sig: tuple[tuple[Any, int], ...] | None = None
         self._trainer_engine: Any = None
         self._native_state_error: Exception | None = None
+        self._sparse_update_active = False
         self._weight_source: VerlEngineWeightSource | None = None
         self._shard_seeded = False
 
@@ -400,6 +401,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
 
     def configure_targets(self, server_handles: list[Any], replica_world_sizes: list[int]) -> None:
         """Bind target vLLM server actors; re-initializes if the replica set changed."""
+        self._check_native_state()
         sig = tuple(
             (h._ray_actor_id.hex() if hasattr(getattr(h, "_ray_actor_id", None), "hex") else id(h), int(w))
             for h, w in zip(server_handles, replica_world_sizes, strict=True)
@@ -411,6 +413,11 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         self._target_sig = sig
 
     def _check_native_state(self) -> None:
+        if self._sparse_update_active:
+            raise RuntimeError(
+                "Native sparse update session did not finish. "
+                "Recreate the workers and checkpoint manager before syncing."
+            )
         if self._native_state_error is not None:
             raise RuntimeError(
                 "Native weight-transfer initialization or cleanup failed. "
@@ -509,6 +516,10 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                 e = min(s + _SPARSE_MAX_ENTRY_ELEMS, n)
                 pb = (e - s) * eb
                 if not started:
+                    # A failed start fanout can already have opened a session
+                    # on some workers. vLLM exposes no abort here, and shutdown
+                    # refuses an active update; finish would commit partial data.
+                    self._sparse_update_active = True
                     self._client.start_weight_update()
                     started = True
                 if pending and pending_bytes + pb > self.bucket_size:
@@ -581,6 +592,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
             flushes += 1
         if started:
             self._client.finish_weight_update()
+            self._sparse_update_active = False
         if not total_elems:
             return None
         return {

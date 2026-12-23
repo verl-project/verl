@@ -103,8 +103,9 @@ checkpoint engine (including the V1 ``separate_async`` trainer).
 Snapshots advance during export, before delivery is acknowledged. For
 ``delta_sharded`` and ``vllm_sparse_nccl``, ``CheckpointEngineManager`` waits for
 the trainer and receiver calls in a failed attempt to settle and keeps generation
-blocked. The next ``update_weights`` call resets the delta state on **every trainer
-rank** and sends the full current weights before sparse updates resume. This also
+blocked. When the transport remains reusable, the next ``update_weights`` call
+resets the delta state on **every trainer rank** and sends the full current weights
+before sparse updates resume. This also
 repairs partially applied updates when a weight returns to its earlier value.
 The recovery seed is required even with ``vllm_sparse_nccl``'s ``skip_seed=True``.
 
@@ -113,16 +114,40 @@ an abort marker so ``delta_sharded`` receivers waiting for metadata can exit.
 This does not interrupt a receiver already inside a device collective. The
 native vLLM client waits for every launched server RPC, even if another RPC or
 its submission fails, before reporting that failure to the trainer.
+After a settled ``delta_sharded`` failure, the manager finalizes both trainers
+and receivers, including destroying groups when ``rebuild_group=True``, before
+reporting the error. A failed or cancelled finalization requires worker and
+manager recreation; generation remains blocked.
+
+The first observed call failure is logged immediately. Remaining calls have up to
+``checkpoint_engine.delta_settle_timeout_s`` (default 30 seconds, finite and
+positive) to settle; cleanup after a settled failure has a separate window of the
+same length. The original failure is preserved if a later peer or cleanup fails.
+If peers or cleanup do not settle, the manager returns the error and refuses
+further updates until workers and manager are recreated. Cancelling local
+waiters does not stop remote work. Successful transfers have no new deadline.
+The timer starts only when the manager observes a failed call; a transport that
+hangs without reporting any failure retains its existing timeout behavior.
+This also bounds failures outside the master's send handler, where no metadata
+abort can be published and a receiver's metadata socket has no timeout.
+
+For ``vllm_sparse_nccl``, recovery on the same workers is limited to failures
+before the native update session starts, or after it finishes successfully.
+A failed start fanout, export, chunk send or finish can leave a session open
+on some vLLM workers. This integration has no native abort operation, and
+``finish_weight_update`` would commit partial weights. Such failures therefore
+refuse reset, teardown and further updates: recreate the workers and manager.
 
 The manager does not automatically retry or repair failed communicators or dead
-workers. Waiting for an attempt to settle still depends on the transport's
-timeouts; this adds no deadline. Cancelling the transfer wait does not stop remote
+workers. The failure-settlement deadline bounds the manager's wait, not the
+underlying remote operation. Cancelling the transfer wait does not stop remote
 workers, so the manager refuses subsequent delta updates: recreate the workers
 and manager before syncing again. A failed native transfer-engine initialization
 or teardown also requires worker and manager recreation; another reset cannot
 establish that partly closed local or remote state is safe to reuse. Direct
-checkpoint-engine callers must settle the failed attempt and call
-``reset_delta_state`` on every trainer before retrying.
+checkpoint-engine callers must settle the failed attempt, finalize the transport
+on both sides, and call ``reset_delta_state`` on every trainer before retrying.
+The same native-session and failed-cleanup restrictions apply to direct callers.
 
 ## Backend
 

@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import concurrent.futures
+import logging
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -31,6 +32,8 @@ from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
 from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -549,6 +552,7 @@ class CheckpointEngineManager:
         self._weights_dirty = False
         self._applied_global_steps = None
         self._delta_transfer_cancelled = False
+        self._delta_cleanup_failed = False
 
         self._update_ticket = None
         self._background_loop = asyncio.new_event_loop()
@@ -737,28 +741,67 @@ class CheckpointEngineManager:
     async def _wait_for_transfer(self, *updates) -> list[Any]:
         if not getattr(self.backend_cls, "uses_delta_snapshots", False):
             return await asyncio.gather(*updates)
-        # Do not return an ordinary transfer error while another worker can still
-        # advance its snapshot or apply weights from this attempt during a retry.
+        # Settlement permits retry, but a metadata reader has no timeout and may
+        # never get an abort (e.g. a trainer dies before entering send_weights).
+        failed = asyncio.Event()
+        first_error: BaseException | None = None
+        deadline: float | None = None
+        loop = asyncio.get_running_loop()
+
+        def observe(task):
+            nonlocal first_error, deadline
+            error = asyncio.CancelledError() if task.cancelled() else task.exception()
+            if isinstance(error, asyncio.CancelledError):
+                self._delta_transfer_cancelled = True
+            if error is not None and first_error is None:
+                first_error = error
+                deadline = loop.time() + self.config.delta_settle_timeout_s
+                logger.error(
+                    "Delta transfer call failed; allowing up to %s seconds for peers to settle.",
+                    self.config.delta_settle_timeout_s,
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+                failed.set()
+
+        tasks = [asyncio.ensure_future(update) for update in updates]
+        for task in tasks:
+            task.add_done_callback(observe)
+        settled = asyncio.gather(*tasks, return_exceptions=True)
+        failure_signal = asyncio.create_task(failed.wait())
         try:
-            results = await asyncio.gather(*updates, return_exceptions=True)
+            await asyncio.wait([settled, failure_signal], return_when=asyncio.FIRST_COMPLETED)
+            if not settled.done():
+                assert deadline is not None
+                done, _ = await asyncio.wait([settled], timeout=max(0, deadline - loop.time()))
+                if not done:
+                    self._delta_transfer_cancelled = True
+                    logger.error("Delta transfer peers did not settle; recreate the workers and checkpoint manager.")
+            if first_error is not None:
+                raise first_error
+            return settled.result()
         except asyncio.CancelledError:
             # Cancelling the local wait does not stop a remote Ray worker.
             self._delta_transfer_cancelled = True
             raise
-        if any(isinstance(result, asyncio.CancelledError) for result in results):
-            self._delta_transfer_cancelled = True
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
-        return results
+        finally:
+            failure_signal.cancel()
+            if not settled.done():
+                # Release local waiters only; remote work may still be running.
+                # Do not await cancellation of a task that may itself be stuck.
+                settled.cancel()
+                settled.add_done_callback(lambda result: None if result.cancelled() else result.exception())
 
     async def _reset_delta_state_on_retry(self):
         if not getattr(self.backend_cls, "uses_delta_snapshots", False):
             return
         if self._delta_transfer_cancelled:
             raise RuntimeError(
-                "A delta weight update was cancelled while remote workers could still be active. "
+                "A delta weight update was cancelled or did not settle while remote workers could still be active. "
                 "Recreate the workers and checkpoint manager before syncing again."
+            )
+        if self._delta_cleanup_failed:
+            raise RuntimeError(
+                "Delta transfer cleanup failed. Recreate the workers and checkpoint manager before syncing again."
             )
         if self._weights_dirty:
             await self._wait_for_transfer(
@@ -920,18 +963,43 @@ class CheckpointEngineManager:
 
         self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
-        results = await self._wait_for_transfer(*trainer_published, *rollout_committed)
+        try:
+            results = await self._wait_for_transfer(*trainer_published, *rollout_committed)
+        except Exception as transfer_error:
+            if getattr(self.backend_cls, "uses_delta_snapshots", False) and not self._delta_transfer_cancelled:
+                # Every transfer call settled. Retire the old groups on both
+                # sides before a retry can rebuild them under the same names.
+                try:
+                    await self._finalize_transfer(rollout, after_failure=True)
+                except Exception as cleanup_error:
+                    logger.exception("Delta transfer cleanup failed; workers and checkpoint manager must be recreated.")
+                    raise transfer_error from cleanup_error
+            raise
+        await self._finalize_transfer(rollout)
         self._weights_dirty = False
         self._applied_global_steps = global_steps
-
-        await asyncio.gather(
-            *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),
-            *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
-        )
 
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()
         return self._merge_sync_metrics(results[: self.actor_wg.world_size])
+
+    async def _finalize_transfer(self, rollout: RayWorkerGroup, *, after_failure: bool = False):
+        try:
+            finalize = self._wait_for_transfer(
+                *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),
+                *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
+            )
+            if after_failure:
+                # The original transfer error has already settled. Cleanup must
+                # not replace its bounded failure path with another silent wait.
+                await asyncio.wait_for(finalize, timeout=self.config.delta_settle_timeout_s)
+            else:
+                await finalize
+        except BaseException:
+            # Cleanup may have partly destroyed a group. Retrying cleanup is
+            # not proof that every participant is safe to initialize again.
+            self._delta_cleanup_failed = True
+            raise
 
 
 async def split_weight_chunks(

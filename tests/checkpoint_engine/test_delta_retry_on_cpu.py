@@ -28,6 +28,7 @@ from tests.checkpoint_engine.test_vllm_weight_transfer_on_cpu import (
     _install_fake_vllm_weight_transfer,
 )
 from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry
+from verl.checkpoint_engine import base as checkpoint_base
 from verl.checkpoint_engine.delta_checkpoint_engine import DeltaShardedCheckpointEngine
 from verl.workers.config import CheckpointEngineConfig
 from verl.workers.engine.spec import ShardSpec
@@ -55,6 +56,8 @@ class _TensorEngine:
 
     def get_per_tensor_param_delta_shard(self):
         def entry(name, *args):
+            if self.rank == 0 and name == "w0":
+                self.fault.raise_at("export_before_start")
             if self.rank == 0 and name == "w1":
                 self.fault.raise_at("export")
             return _hf_entry_identity(name, *args)
@@ -238,9 +241,7 @@ def retry_runtime(monkeypatch):
         ("delta_sharded", "export"),
         ("delta_sharded", "flush"),
         ("delta_sharded", "receiver"),
-        ("vllm_sparse_nccl", "export"),
-        ("vllm_sparse_nccl", "flush"),
-        ("vllm_sparse_nccl", "finish"),
+        ("vllm_sparse_nccl", "export_before_start"),
     ],
 )
 @pytest.mark.parametrize("revert", [False, True])
@@ -270,9 +271,8 @@ def test_failed_delta_update_resends_full_weights_on_every_rank(retry_runtime, b
     assert [engine.primes for engine in runtime.engines] == [2, 2]
 
 
-@pytest.mark.parametrize("backend", ["delta_sharded", "vllm_sparse_nccl"])
-def test_failed_seed_is_repeated_on_every_rank(retry_runtime, backend):
-    runtime = retry_runtime(backend)
+def test_failed_sharded_seed_is_repeated_on_every_rank(retry_runtime):
+    runtime = retry_runtime("delta_sharded")
     for engine in runtime.engines:
         for value in engine.weights.values():
             value.add_(10)
@@ -283,6 +283,115 @@ def test_failed_seed_is_repeated_on_every_rank(retry_runtime, backend):
     for name, expected in runtime.engines[0].weights.items():
         torch.testing.assert_close(runtime.received[name], expected, rtol=0, atol=0)
     assert runtime.engines[1].primes == 2
+
+
+@pytest.mark.parametrize("failure", ["export", "receiver"])
+def test_settled_delta_failure_finalizes_both_sides_before_rebuilding(retry_runtime, monkeypatch, failure):
+    runtime = retry_runtime("delta_sharded")
+    registered = set()
+    events = []
+    attempts = 0
+    rollout_type = checkpoint_base.RayWorkerGroup
+
+    def build(rollout):
+        nonlocal attempts
+        attempts += 1
+        # Ray rejects a duplicate group name; emulate its registry on each worker.
+        assert not registered, "collective group is already initialized"
+        registered.update(["trainer0", "trainer1", "receiver"])
+        events.append("build")
+
+    for rank, sender in enumerate(runtime.actors.senders):
+
+        def finalize(rank=rank):
+            events.append(f"trainer{rank}")
+            registered.remove(f"trainer{rank}")
+
+        sender.finalize = finalize
+
+    def receiver_finalize(self, methods):
+        async def finalize():
+            events.append("receiver")
+            registered.remove("receiver")
+
+        return [finalize()]
+
+    monkeypatch.setattr(rollout_type, "execute_checkpoint_engine", receiver_finalize)
+    runtime.manager.build_process_group = build
+    runtime.manager.update_weights(global_steps=0)
+    for engine in runtime.engines:
+        for value in engine.weights.values():
+            value.add_(10)
+    runtime.fault.stage = failure
+    with pytest.raises(RuntimeError, match=f"injected {failure} failure"):
+        runtime.manager.update_weights(global_steps=1)
+    assert not registered, "failed transfer left the old collective registered"
+    assert runtime.manager._weights_dirty
+    runtime.manager.update_weights(global_steps=1)
+    assert attempts == 3
+    assert len(events) == 12
+    for name, expected in runtime.engines[0].weights.items():
+        torch.testing.assert_close(runtime.received[name], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("transfer_failed", [False, True])
+def test_failed_delta_finalization_refuses_retry_and_generation(retry_runtime, transfer_failed):
+    runtime = retry_runtime("delta_sharded")
+    runtime.manager.update_weights(global_steps=0)
+    for engine in runtime.engines:
+        for value in engine.weights.values():
+            value.add_(10)
+    if transfer_failed:
+        runtime.fault.stage = "export"
+    finalized = []
+
+    for rank, sender in enumerate(runtime.actors.senders):
+
+        def finalize(rank=rank):
+            finalized.append(rank)
+            if rank == 0:
+                raise RuntimeError("injected finalization failure")
+
+        sender.finalize = finalize
+
+    expected_error = "injected export failure" if transfer_failed else "injected finalization failure"
+    with pytest.raises(RuntimeError, match=expected_error) as error:
+        runtime.manager.update_weights(global_steps=1)
+    if transfer_failed:
+        assert str(error.value.__cause__) == "injected finalization failure"
+    assert sorted(finalized) == [0, 1]
+    with pytest.raises(RuntimeError, match="weights are mixed"):
+        runtime.manager.resume_generation_replicas()
+    with pytest.raises(RuntimeError, match="cleanup failed.*Recreate"):
+        runtime.manager.update_weights(global_steps=1)
+    assert sorted(finalized) == [0, 1]
+
+
+def test_failed_attempt_cleanup_also_has_a_deadline(retry_runtime, monkeypatch):
+    runtime = retry_runtime("delta_sharded")
+    runtime.manager.config = SimpleNamespace(delta_settle_timeout_s=0.05)
+    execute = runtime.actors.execute_checkpoint_engine
+
+    def execute_with_stuck_cleanup(methods, **kwargs):
+        if methods[0] != "finalize":
+            return execute(methods, **kwargs)
+
+        async def stuck():
+            await asyncio.Event().wait()
+
+        return [stuck() for _ in methods]
+
+    monkeypatch.setattr(runtime.actors, "execute_checkpoint_engine", execute_with_stuck_cleanup)
+    runtime.fault.stage = "receiver"
+
+    async def run():
+        with pytest.raises(RuntimeError, match="injected receiver failure"):
+            await asyncio.wait_for(runtime.manager.update_weights(global_steps=0), timeout=0.75)
+        assert runtime.manager._delta_transfer_cancelled
+        assert runtime.manager._delta_cleanup_failed
+        assert runtime.manager._weights_dirty
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("backend", ["delta_sharded", "vllm_sparse_nccl"])
@@ -331,7 +440,7 @@ def test_cancelled_delta_wait_refuses_unsafe_retry(retry_runtime, backend):
         transfer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await transfer
-        with pytest.raises(RuntimeError, match="cancelled while remote workers"):
+        with pytest.raises(RuntimeError, match="remote workers.*Recreate"):
             await runtime.manager.update_weights(global_steps=1)
 
     asyncio.run(run())
@@ -350,7 +459,7 @@ def test_cancelled_worker_refuses_retry_even_when_another_worker_failed(retry_ru
 
         with pytest.raises(RuntimeError, match="first worker failed"):
             await runtime.manager._wait_for_transfer(failed(), cancelled())
-        with pytest.raises(RuntimeError, match="cancelled while remote workers"):
+        with pytest.raises(RuntimeError, match="remote workers.*Recreate"):
             await runtime.manager.update_weights(global_steps=1)
 
     asyncio.run(run())

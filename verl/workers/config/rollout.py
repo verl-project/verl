@@ -140,12 +140,19 @@ class CheckpointEngineConfig(BaseConfig):
     backend: Optional[str] = "naive"
     # Bucket size in MB to transfer multiple weights at one time
     update_weights_bucket_megabytes: int = 2048
+    # After a delta call fails, maximum seconds to wait for its peers (and for
+    # cleanup after a settled failure). Expiry requires worker recreation.
+    delta_settle_timeout_s: float = 30.0
     # Additional keyword arguments for checkpoint engine
     engine_kwargs: dict = field(default_factory=dict)
     # If set, this Python module is imported on every worker process before the
     # backend is instantiated, allowing custom backends to register themselves
     # in CheckpointEngineRegistry.
     custom_backend_module: Optional[str] = None
+
+    def __post_init__(self):
+        if not math.isfinite(self.delta_settle_timeout_s) or self.delta_settle_timeout_s <= 0:
+            raise ValueError("delta_settle_timeout_s must be finite and positive")
 
 
 @dataclass

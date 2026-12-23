@@ -316,6 +316,10 @@ checkpoint_engine:
   # when using Tensor Parallelism (TP) >= 8.
   update_weights_bucket_megabytes: 2048
 
+  # After a delta failure, bound each peer-settlement and failed-cleanup phase.
+  # Expiry requires worker and manager recreation; it does not stop remote work.
+  delta_settle_timeout_s: 30.0
+
   # Additional keyword arguments to pass to the checkpoint engine constructor
   engine_kwargs: {}
 
