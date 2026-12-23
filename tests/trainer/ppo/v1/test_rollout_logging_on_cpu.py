@@ -17,6 +17,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 import transfer_queue as tq
@@ -223,6 +224,31 @@ def test_colocated_reward_keys_exclude_padding_and_include_later_workers(monkeyp
     assert result.batch["rm_scores"].flatten().tolist() == [1, 2, 3]
 
 
+@pytest.mark.parametrize(
+    "values",
+    [([1], [2, 3]), (0, [1, 2]), ([], [1]), (None, [[1, 2]]), (np.ones((2, 1)), np.ones((2, 2)))],
+)
+def test_colocated_ragged_details_keep_one_object_per_row(monkeypatch, values):
+    manager = _colocated_manager(
+        monkeypatch, [{"reward_score": 1, "reward_extra_info": {"detail": value}} for value in values]
+    )
+    result = manager.compute_rm_score(DataProto.from_dict(tensors={"responses": torch.ones(2, 1)}))
+    column = result.non_tensor_batch["detail"]
+    assert column.shape == (2,) and column.dtype == object
+    for actual, expected in zip(column, values, strict=True):
+        np.testing.assert_equal(actual, expected)
+
+
+def test_colocated_uniform_details_keep_numpy_shape_and_dtype(monkeypatch):
+    manager = _colocated_manager(
+        monkeypatch,
+        [{"reward_score": 1, "reward_extra_info": {"count": i, "pair": [i, i + 1]}} for i in range(2)],
+    )
+    result = manager.compute_rm_score(DataProto.from_dict(tensors={"responses": torch.ones(2, 1)}))
+    np.testing.assert_array_equal(result.non_tensor_batch["count"], np.array([0, 1]), strict=True)
+    np.testing.assert_array_equal(result.non_tensor_batch["pair"], np.array([[0, 1], [1, 2]]), strict=True)
+
+
 def test_colocated_reward_columns_follow_reordered_trajectories(trainer, monkeypatch):
     hook = trainer.custom_rollout_log_function = Mock(return_value=True)
     keys = ["a_0_0", "b_0_0"]
@@ -240,8 +266,8 @@ def test_colocated_reward_columns_follow_reordered_trajectories(trainer, monkeyp
     trainer.reward_loop_manager = _colocated_manager(
         monkeypatch,
         [
-            {"reward_score": 0.5, "reward_extra_info": {"judge": "A", "early": 0}},
-            {"reward_score": 0.25, "reward_extra_info": {"judge": "B", "late": False}},
+            {"reward_score": 0.5, "reward_extra_info": {"judge": "A", "early": 0, "steps": [1]}},
+            {"reward_score": 0.25, "reward_extra_info": {"judge": "B", "late": False, "steps": [2, 3]}},
         ],
     )
     batch = trainer._compute_reward_colocate(batch)
@@ -252,6 +278,7 @@ def test_colocated_reward_columns_follow_reordered_trajectories(trainer, monkeyp
         "judge": ["B", "A"],
         "early": [None, 0],
         "late": [False, None],
+        "steps": [[2, 3], [1]],
     }
 
 
