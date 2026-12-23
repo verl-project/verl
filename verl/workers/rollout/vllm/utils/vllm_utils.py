@@ -314,9 +314,13 @@ class vLLMColocateWorkerExtension:
             self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
         return self.device
 
-    def _reload_backend_context(self, models):
+    def _weight_reload_context(self):
+        """Bracket a base-weight update and report whether IPC bucket views must be copied."""
+        device = self._ensure_device()
+        models = tuple(self._iter_all_models_with_config())
+        reload_context = self._native_weight_reload(models, device)
         if is_npu_available:
-            return ascend_weight_reload(self.model_runner, models)
+            return ascend_weight_reload(self.model_runner, models, reload_context)
 
         # The engine came up on dummy weights, whose init zeroes integer buffers on
         # ROCm -- including the expert-parallel routing maps, which no weight stream
@@ -324,7 +328,7 @@ class vLLMColocateWorkerExtension:
         if torch.version.hip is not None:
             for model in self._iter_all_models():
                 restore_moe_expert_maps(model)
-        return nullcontext()
+        return reload_context
 
     @staticmethod
     def _should_copy_bucket_views(models) -> bool:
@@ -341,24 +345,18 @@ class vLLMColocateWorkerExtension:
                 refresh_rocm_attention_weight_caches(model)
 
     @contextmanager
-    def _weight_reload_context(self):
-        """Bracket a full base-weight reload across IPC or in-worker pull paths.
-
-        Yield whether the receiver must copy views into a reusable IPC bucket.
-        """
+    def _native_weight_reload(self, models, device):
+        """Share vLLM's native lifecycle across IPC and in-worker pulls."""
         from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
-        device = self._ensure_device()
-        models = tuple(self._iter_all_models_with_config())
-        with self._reload_backend_context(models):
-            for model, _ in models:
-                start_reload(model)
+        for model, _ in models:
+            start_reload(model)
 
-            yield self._should_copy_bucket_views(models)
+        yield self._should_copy_bucket_views(models)
 
-            for model, model_config in models:
-                finish_reload(model, model_config, device)
-            self._refresh_quantized_caches(models)
+        for model, model_config in models:
+            finish_reload(model, model_config, device)
+        self._refresh_quantized_caches(models)
 
     def update_weights_from_ipc(
         self,

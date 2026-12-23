@@ -508,7 +508,7 @@ def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized, redunda
         if quantized:
             assert not model._mxfp8_transformed
         model.expert_weights.copy_(initial)
-    assert events == ["drain", "start_reload", "finish_reload", ("vote", 1)]
+    assert events == ["drain", "start_reload", ("vote", 1), "finish_reload", ("vote", 1)]
 
     current[1] = initial[1].flip(0)
     for offset in (10, 20):
@@ -518,6 +518,7 @@ def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized, redunda
         assert events == [
             "drain",
             "start_reload",
+            ("vote", 1),
             "finish_reload",
             "sync",
             ("vote", 1),
@@ -547,7 +548,7 @@ def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized, redunda
     assert "rearrange" in events
 
 
-@pytest.mark.parametrize("failure", ["finish", "move", "peer"])
+@pytest.mark.parametrize("failure", ["start", "finish", "move", "peer_start", "peer_finish"])
 def test_ascend_eplb_aborts_on_any_rank_failure(monkeypatch, failure):
     events = []
     _install_fake_reload(monkeypatch, events, is_npu=True)
@@ -560,7 +561,9 @@ def test_ascend_eplb_aborts_on_any_rank_failure(monkeypatch, failure):
 
     def vote(ready, **kwargs):
         events.append(("vote", ready.item()))
-        if failure == "peer":
+        if (failure == "peer_start" and "finish_reload" not in events) or (
+            failure == "peer_finish" and "finish_reload" in events
+        ):
             ready.zero_()
 
     monkeypatch.setattr(torch.distributed, "all_reduce", vote)
@@ -572,9 +575,9 @@ def test_ascend_eplb_aborts_on_any_rank_failure(monkeypatch, failure):
         "vllm.distributed.eplb.rebalance_execute",
         types.SimpleNamespace(rearrange_expert_weights_inplace=move),
     )
-    if failure == "finish":
+    if failure in ("start", "finish"):
         reload = sys.modules["vllm.model_executor.model_loader.reload"]
-        monkeypatch.setattr(reload, "finish_reload", Mock(side_effect=RuntimeError("local failure")))
+        monkeypatch.setattr(reload, f"{failure}_reload", Mock(side_effect=RuntimeError("local failure")))
     elif failure == "move":
         runner.eplb_state.build_initial_global_physical_to_logical_map = lambda n, extra: [0, 1]
         runner.eplb_state.model_states[runner.vllm_config.model_config] = types.SimpleNamespace(
@@ -585,12 +588,13 @@ def test_ascend_eplb_aborts_on_any_rank_failure(monkeypatch, failure):
         )
         monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     with (
-        pytest.raises(RuntimeError, match="EP peer" if failure == "peer" else "local failure"),
+        pytest.raises(RuntimeError, match="EP peer" if failure.startswith("peer") else "local failure"),
         worker._weight_reload_context(),
     ):
-        pass
+        events.append("receive")
+    assert ("receive" in events) == (failure not in ("start", "peer_start"))
     assert move.call_count == int(failure == "move")
-    assert events[-1] == ("vote", int(failure == "peer"))
+    assert events[-1] == ("vote", int(failure.startswith("peer")))
     with pytest.raises(RuntimeError, match="Restart the rollout workers"), worker._weight_reload_context():
         pytest.fail("a failed reload must not be retried on the same runner")
 

@@ -70,6 +70,10 @@ def rebuild_shared_memory(name: str, size: int, dtype=torch.uint8):
     return tensor, shm
 
 
+class _HandshakeRejected(RuntimeError):
+    """The receiver refused the initial buffer before any buckets were sent."""
+
+
 class BucketedWeightSender:
     """
     Send model weights via bucketed IPC transfer over ZMQ.
@@ -114,7 +118,14 @@ class BucketedWeightSender:
         self._sent_last = False
         try:
             self._init_socket()
-            self._init_buffer()
+            try:
+                self._init_buffer()
+            except _HandshakeRejected:
+                # Lazy sources can drive a checkpoint broadcast or an FSDP all-gather.
+                # Keep participating until peers finish, without sending a bucket.
+                async for _ in ensure_async_iterator(weights):
+                    pass
+                raise
 
             # send bucket weights
             offset = 0
@@ -225,7 +236,7 @@ class BucketedWeightSender:
         if reply:
             # The receiver rejected the handshake and will not wait for an abort.
             self._sent_last = True
-            raise RuntimeError(reply.decode())
+            raise _HandshakeRejected(reply.decode())
 
     def _cleanup(self):
         """clean up"""

@@ -162,15 +162,19 @@ def test_receiver_rejects_handshake_before_sending_weights(monkeypatch):
         target=transfer.BucketedWeightReceiver.reject, args=(handle, "restart required"), daemon=True
     )
 
-    def weights():
-        pytest.fail("a rejected handshake must not consume weights")
-        yield
+    consumed = []
+
+    async def weights():
+        for i in range(2):
+            consumed.append(i)
+            yield str(i), torch.ones(1)
 
     receiver.start()
     with pytest.raises(RuntimeError, match="restart required"):
         asyncio.run(sender.async_send_weights(weights()))
     receiver.join(timeout=PROCESS_TIMEOUT)
     assert not receiver.is_alive()
+    assert consumed == [0, 1]  # Other ranks may depend on collectives in the source.
     assert sender.shm is None
 
 

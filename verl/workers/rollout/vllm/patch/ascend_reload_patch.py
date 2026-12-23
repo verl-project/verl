@@ -13,7 +13,7 @@
 # limitations under the License.
 """Ascend compatibility for vLLM's native Direct and Layerwise weight reloads."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from inspect import signature
 
 import torch
@@ -85,23 +85,30 @@ def _check_ep_success(group):
 
 
 @contextmanager
-def _preserve_eplb_placement(eplb, models):
+def _preserve_eplb_placement(eplb, models, reload_context):
     # Static EPLB already loads checkpoint experts into their configured slots.
     if eplb is None or getattr(eplb, "static_mode", False):
-        yield
+        with reload_context as copy_views:
+            yield copy_views
         return
 
     from vllm.distributed import get_ep_group
     from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 
     group = get_ep_group()
-    with _check_ep_success(group):
-        eplb.drain_async()
-        yield
-        moves = list(_expert_moves(eplb, models, group.world_size))
-        # HIXL reads peers' buffers directly. Finish repacking before advertising readiness.
-        if moves:
-            torch.accelerator.synchronize()
+    with ExitStack() as loading:
+        # Decide before any IPC handshake can release a sender into a trainer collective.
+        with _check_ep_success(group):
+            eplb.drain_async()
+            copy_views = loading.enter_context(reload_context)
+        with _check_ep_success(group):
+            # Finish native loading inside the second vote, including on local failure.
+            with loading.pop_all():
+                yield copy_views
+            moves = list(_expert_moves(eplb, models, group.world_size))
+            # HIXL reads peers' buffers directly. Finish repacking before advertising readiness.
+            if moves:
+                torch.accelerator.synchronize()
 
     for state, initial in moves:
         with _check_ep_success(group):
@@ -119,18 +126,25 @@ def _preserve_eplb_placement(eplb, models):
 
 
 @contextmanager
-def ascend_weight_reload(runner, models):
-    """Apply Ascend quantization and EPLB workarounds around vLLM reload."""
+def _prepare_ascend_reload(runner, models, reload_context):
     if error := getattr(runner, "_verl_reload_error", None):
         raise RuntimeError(error)
+    with _quant_config_context(runner.vllm_config) as quant:
+        if quant is not None and quant.get_name() == "compressed-tensors":
+            for model, _ in models:
+                _prepare_mxfp8_reload(model)
+        with reload_context as copy_views:
+            yield copy_views
 
+
+@contextmanager
+def ascend_weight_reload(runner, models, reload_context):
+    """Apply Ascend quantization and EPLB workarounds around vLLM reload."""
     eplb = getattr(runner, "eplb_state", None)
+    prepared = _prepare_ascend_reload(runner, models, reload_context)
     try:
-        with _preserve_eplb_placement(eplb, models), _quant_config_context(runner.vllm_config) as quant:
-            if quant is not None and quant.get_name() == "compressed-tensors":
-                for model, _ in models:
-                    _prepare_mxfp8_reload(model)
-            yield
+        with _preserve_eplb_placement(eplb, models, prepared) as copy_views:
+            yield copy_views
     except BaseException:
         # vLLM has no abort API to undo a partially started or finished reload.
         runner._verl_reload_error = "Previous weight reload failed. Restart the rollout workers before retrying."
