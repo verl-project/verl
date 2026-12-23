@@ -25,8 +25,10 @@ from typing import Callable, TypedDict
 import torch
 import zmq
 from torch.multiprocessing.reductions import reduce_tensor
+from typing_extensions import NotRequired
 
 from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device, is_support_ipc
+from verl.utils.expert_weight_shards import ExpertWeightFragment, fragment_from_wire
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -38,6 +40,7 @@ class TensorMetadata(TypedDict):
     dtype: torch.dtype
     offset: int
     handle: tuple
+    expert_fragment: NotRequired[dict]
 
 
 # copy from https://github.com/vllm-project/vllm/blob/main/examples/offline_inference/rlhf_utils.py
@@ -81,6 +84,7 @@ class BucketedWeightSender:
         zmq_handle: ZMQ IPC socket path (e.g., "ipc:///tmp/rl-colocate-zmq-<uuid>.sock")
         bucket_size_mb: Communication buffer size in MB
         use_shm: Use shared memory instead of CUDA IPC (for NPU compatibility)
+        expert_fragments: Synchronize receiver failures across the WORLD fragment broadcast group.
     """
 
     def __init__(
@@ -88,8 +92,10 @@ class BucketedWeightSender:
         zmq_handle: str,
         bucket_size_mb: int = 512,
         use_shm: bool = False,
+        expert_fragments: bool = False,
     ):
         self.zmq_handle = zmq_handle
+        self.expert_fragments = expert_fragments
         self.bucket_size_mb = bucket_size_mb
         self.bucket_size = int(bucket_size_mb) << 20
         self.use_shm = use_shm
@@ -121,6 +127,12 @@ class BucketedWeightSender:
             bucket_meta: dict[str, TensorMetadata] = {}
             # dtype = PrecisionType.to_dtype(self.config.dtype)
             async for name, weight in ensure_async_iterator(weights):
+                fragment = weight if isinstance(weight, ExpertWeightFragment) else None
+                wire_key = fragment.wire_key if fragment is not None else name
+                if fragment is not None:
+                    if name != fragment.name:
+                        raise ValueError("Expert fragment name does not match its weight stream entry")
+                    weight = fragment.data
                 # model parameters are in fp32 full precision
                 # (vermouth1992) we should not force cast weight here because some parameters
                 # (such as moe gate) have to keep fp32 precision. If a weight is bf16 in the rollout side,
@@ -141,6 +153,8 @@ class BucketedWeightSender:
                     offset = 0
 
                 if offset + weight.nbytes > self.bucket_size:
+                    if fragment is not None:
+                        raise ValueError("Expert fragment exceeds the weight bucket; use a bucket of at least 4 MiB")
                     assert not self.use_shm, (
                         f"Weight {name}({weight.shape}, {weight.dtype}) is too large to fit in the bucket."
                         f"Please increase rollout.update_weights_bucket_megabytes({self.bucket_size_mb} MB)."
@@ -148,20 +162,24 @@ class BucketedWeightSender:
                     self._direct_send_large_weight(name, weight)
                     continue
 
-                bucket_meta[name] = {
+                if fragment is not None and wire_key in bucket_meta:
+                    raise ValueError(f"Duplicate weight bucket key: {wire_key}")
+                bucket_meta[wire_key] = {
                     "name": name,
                     "shape": weight.shape,
                     "dtype": weight.dtype,
                     "offset": offset,
                     "handle": None,
                 }
+                if fragment is not None:
+                    bucket_meta[wire_key]["expert_fragment"] = fragment.wire_metadata()
                 self.buffer[offset : offset + weight.nbytes].view(dtype=weight.dtype).view(weight.shape).copy_(
                     weight, non_blocking=True
                 )
                 offset += weight.nbytes
 
             # send the last bucket
-            name = weight = None
+            name = weight = fragment = None
             get_torch_device().synchronize()
             self._request({"bucket_meta": bucket_meta, "is_last": True}, is_last=True)
         except BaseException:
@@ -204,15 +222,16 @@ class BucketedWeightSender:
             import uuid
 
             # Create unique name for shared memory
-            shm_name = f"verl_weights_{uuid.uuid4().hex}"
+            # Stay below macOS's 31-byte POSIX SHM name limit (including "/").
+            shm_name = f"verl_{uuid.uuid4().hex[:24]}"
             shm = create_shared_memory(self.bucket_size, shm_name)
             buffer = torch.frombuffer(shm.buf, dtype=torch.uint8)
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
 
-        self._request(comm_metadata)
         self.buffer = buffer
         self.shm = shm
+        self._request(comm_metadata)
 
     def _request(self, message, *, is_last: bool = False):
         """Send one message and wait for its reply; ``_reply_pending`` tells the abort path a reply is owed."""
@@ -220,8 +239,19 @@ class BucketedWeightSender:
         self._reply_pending = True
         if is_last:
             self._sent_last = True
-        self.socket.recv()
+        response = self.socket.recv()
         self._reply_pending = False
+        if response:
+            # The receiver has already closed this round. Do not send it an abort.
+            self._sent_last = True
+        if self.expert_fragments and torch.distributed.is_initialized():
+            # All ranks send the same stream. Agree on each ACK before any rank enters the next broadcast.
+            failed = torch.tensor(int(bool(response)), dtype=torch.int32, device=get_device_name())
+            torch.distributed.all_reduce(failed, op=torch.distributed.ReduceOp.MAX)
+            if not response and failed.item():
+                raise RuntimeError("Weight receiver rejected a bucket on another rank")
+        if response:
+            raise RuntimeError(f"Weight receiver rejected a bucket: {response.decode(errors='replace')}")
 
     def _cleanup(self):
         """clean up"""
@@ -295,6 +325,7 @@ class BucketedWeightReceiver:
         self.buffer = None
         self.shm = None
         self._ack_pending = False
+        self._ack_error = b""
 
     def receive_weights(self, on_bucket_received: callable):
         """
@@ -314,6 +345,7 @@ class BucketedWeightReceiver:
             # receive bucket and update weights
             while True:
                 metadata = self.socket.recv_pyobj()
+                self._ack_pending = True
                 self._raise_if_aborted(metadata)
                 weights, tensor = [], None
                 for name, meta in metadata["bucket_meta"].items():
@@ -325,17 +357,27 @@ class BucketedWeightReceiver:
                     size = dtype.itemsize * shape.numel()
                     tensor = self.buffer[offset : offset + size].view(dtype=dtype).view(shape)
                     if self.use_shm:
-                        tensor = tensor.to(self.device)
-                    weights.append((name, tensor))
+                        # Own CPU payloads too: callback tracebacks must not
+                        # retain exported SHM views while cleanup closes SHM.
+                        tensor = tensor.to(self.device, copy=True)
+                    if "expert_fragment" in meta:
+                        fragment = fragment_from_wire(meta["expert_fragment"], tensor)
+                        weights.append((fragment.name, fragment))
+                        del fragment
+                    else:
+                        weights.append((name, tensor))
                 is_last = metadata["is_last"]
                 on_bucket_received(weights, is_last)
                 get_torch_device().synchronize()
                 del weights, tensor
                 if not is_last:
                     self.socket.send(b"")
+                    self._ack_pending = False
                 else:
-                    self._ack_pending = True
                     break
+        except Exception as error:
+            self._ack_error = str(error).encode() or b"Weight loading failed"
+            raise
         finally:
             self._cleanup()
 
@@ -353,6 +395,7 @@ class BucketedWeightReceiver:
     def _init_buffer(self):
         """Receive and rebuild communication buffer from sender."""
         comm_metadata = self.socket.recv_pyobj()
+        self._ack_pending = True
         self._raise_if_aborted(comm_metadata)
         buffer, shm = None, None
         if not self.use_shm:
@@ -364,6 +407,7 @@ class BucketedWeightReceiver:
             shm_size = comm_metadata["size"]
             buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
         self.socket.send(b"")
+        self._ack_pending = False
         self.buffer = buffer
         self.shm = shm
 
@@ -388,6 +432,6 @@ class BucketedWeightReceiver:
         # The guard keeps the REP socket's strict recv/send alternation valid.
         if self.socket is not None:
             if self._ack_pending:
-                self.socket.send(b"")
+                self.socket.send(self._ack_error)
             self.socket.close()
             self.socket = None

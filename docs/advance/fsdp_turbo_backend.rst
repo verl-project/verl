@@ -1,7 +1,7 @@
 FSDP-Turbo backend
 ==================
 
-Last updated: 11/02/2026.
+Last updated: 12/08/2026.
 
 FSDP-Turbo (``fsdp_turbo``) is a high-performance FSDP training backend built
 on top of the `fsdp-turbo <https://gitcode.com/Ascend/FSDPTurbo.git>`_ library.
@@ -218,6 +218,14 @@ FSDP-Turbo patches ``torch.nn.utils.clip_grad._get_total_norm`` and
 The patch is applied automatically when ``expert_parallel_size > 1`` and is
 idempotent.  It delegates to the original PyTorch implementation when no
 DTensor gradients are present, so non-Turbo code paths are unaffected.
+
+Expert weight synchronization
+-----------------------------
+
+Unquantized DeepSeek-V4 EP actors can stream bounded expert fragments through
+the naive colocated vLLM weight-sync path, avoiding full expert tensor
+reconstruction. See :doc:`fsdp_turbo_ep_weight_sync` for supported placements,
+receiver layout constraints, CPU checks, and the remaining NPU validation.
 
 Example scripts
 ---------------

@@ -12,8 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import torch
+from itertools import groupby
 
+import torch
+from torch.distributed.tensor import DTensor
+
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.expert_weight_shards import ExpertWeightFragment, iter_expert_weight_fragments
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
@@ -24,6 +29,39 @@ from .transformer_impl import FSDPEngineWithLMHead
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+    def supports_expert_weight_fragments(self):
+        """Whether this actor can export every packed expert using the fragment protocol."""
+        peft_model = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        if (
+            self.model_config.hf_config.model_type != "deepseek_v4"
+            or get_device_name() != "npu"
+            or hasattr(peft_model, "peft_config")
+            or self._rollout_weight_quantizer is not None
+        ):
+            return False
+        experts = [
+            param
+            for name, param in self.module.named_parameters()
+            if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))
+        ]
+        return bool(experts) and all(
+            isinstance(param, DTensor) and "ep" in (param.device_mesh.mesh_dim_names or ()) for param in experts
+        )
+
+    def _iter_rollout_parameters(self, params, *, expert_fragments=False):
+        """Stream EP/E-FSDP shards without reconstructing packed expert tensors."""
+        if not expert_fragments:
+            yield from super()._iter_rollout_parameters(params)
+            return
+        if not self.supports_expert_weight_fragments():
+            raise ValueError("Expert fragments require unquantized NPU DeepSeek-V4 EP experts without PEFT")
+        for name, param in params.items():
+            if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
+                for fragment in iter_expert_weight_fragments(name, param, device=get_device_id()):
+                    yield fragment.name, fragment
+            else:
+                yield from super()._iter_rollout_parameters({name: param})
+
     def _init_device_mesh(self):
         super()._init_device_mesh()
         self._init_turbo_config()
@@ -177,8 +215,20 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         )
         export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
         if callable(export_weights) and (peft_config is None or not base_sync_done):
-            weights = export_weights(weights)
+            if kwargs.get("expert_fragments"):
+                weights = self._export_fragment_stream(weights, export_weights)
+            else:
+                weights = export_weights(weights)
         return weights, peft_config
+
+    @staticmethod
+    def _export_fragment_stream(weights, export_weights):
+        """Only ordinary tensors need Turbo conversion. Fragments already have HF names and coordinates."""
+        for fragmented, group in groupby(weights, key=lambda item: isinstance(item[1], ExpertWeightFragment)):
+            if fragmented:
+                yield from group
+            else:
+                yield from export_weights(group)
 
     def _get_hf_export_per_tensor_param(self):
         weights, peft_config = super()._get_hf_export_per_tensor_param()
