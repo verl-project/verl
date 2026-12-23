@@ -3,6 +3,8 @@ set -euo pipefail
 
 # Qwen4-35B-A3B GRPO with FSDP-Turbo, frozen Host VP tables and R3.
 # Run from the verl root after setting up Python, CANN and the custom operators.
+# On hosts with multiple NUMA nodes, try this if actor update times vary widely.
+# numactl --interleave=all bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh
 
 ########################### Environment ###########################
 

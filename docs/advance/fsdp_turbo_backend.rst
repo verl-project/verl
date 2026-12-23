@@ -1,7 +1,7 @@
 FSDP-Turbo backend
 ==================
 
-Last updated: 11/02/2026.
+Last updated: 12/23/2026.
 
 FSDP-Turbo (``fsdp_turbo``) is a high-performance FSDP training backend built
 on top of the `fsdp-turbo <https://gitcode.com/Ascend/FSDPTurbo.git>`_ library.
@@ -330,6 +330,18 @@ default to ``ascendc``.
 .. code-block:: bash
 
    bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh
+
+.. tip::
+
+   If actor update times vary widely on a host with multiple NUMA nodes,
+   try interleaving host memory allocations across the available nodes.
+   Compare the results with the default memory policy on your system.
+
+   .. code-block:: bash
+
+      numactl --interleave=all bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh
+
+   This command does not change the memory policy of existing Ray workers.
 
 The system test saves at step 2 and resumes in a fresh process for step 3.
 At each step it checks that the mean absolute difference between rollout and
