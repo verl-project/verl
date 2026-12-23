@@ -59,6 +59,9 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
         --extra-index-url https://download.pytorch.org/whl/cpu/ \
         --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly && \
     export COMPILE_CUSTOM_KERNELS=1 && pip install --no-build-isolation --no-deps -v -e . && cd .. && \
+    # Install CANNBot operators for vLLM-Ascend on A5
+    python3 -m pip install "cannbotdsl===0.8.2" "cannbot-arena-net-ops===0.3.0" \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly && \
     # Install Megatron & MindSpeed
     pip install -e Megatron-LM && \
     # Install Ascend adapters and bridges for Megatron-LM core_v0.18.2
