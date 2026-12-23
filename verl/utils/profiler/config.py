@@ -19,7 +19,7 @@ import shutil
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, TypedDict
 
 import torch
 from omegaconf import MISSING
@@ -50,6 +50,14 @@ class NsightToolConfig(BaseConfig):
 
     def __post_init__(self) -> None:
         pass
+
+
+@dataclass
+class GlobalNsightToolConfig(NsightToolConfig):
+    """Nsight launch options shared by the controller and worker groups."""
+
+    controller_nsight_options: dict[str, Any] | None = None
+    worker_nsight_options: dict[str, Any] | None = None
 
 
 @dataclass
@@ -264,8 +272,45 @@ class NPUToolConfig(NsightToolConfig):
             assert stop > start, f"profile_token_end must be > profile_token_start, got start={start}, stop={stop}"
 
 
-@dataclass
-class ProfilerConfig(BaseConfig):
+class GlobalToolConfig(TypedDict, total=False):
+    """Tool-specific entries in the trainer's global profiler configuration."""
+
+    nsys: GlobalNsightToolConfig
+    torch_memory: dict[str, Any]
+    precision_debugger: PrecisionDebuggerToolConfig
+
+
+@dataclass(kw_only=True)
+class _BaseProfilerConfig(BaseConfig):
+    """Tool selection, output location, and finish hooks shared by profilers."""
+
+    tool: str | None = MISSING
+    save_path: str | None = MISSING
+    relocate_results: bool = False
+    finish_hook_cmd: str | None = None
+    finish_hook_all_ranks: bool = False
+    finish_hook_ranks: list[int] = field(default_factory=list)
+
+
+@dataclass(kw_only=True)
+class GlobalProfilerConfig(_BaseProfilerConfig):
+    """Trainer-wide profiling schedule and tool settings."""
+
+    tool: str | None = None
+    save_path: str = "outputs/profile"
+    steps: list[int] | None = None
+    profile_continuous_steps: bool = False
+    global_tool_config: GlobalToolConfig = field(default_factory=GlobalToolConfig)
+
+    def __post_init__(self) -> None:
+        if self.tool == "nsys" and self.steps is not None:
+            nsight = self.global_tool_config.get("nsys")
+            if nsight is None or nsight.worker_nsight_options is None:
+                raise ValueError("worker_nsight_options must be set when using nsys with profile_steps")
+
+
+@dataclass(kw_only=True)
+class ProfilerConfig(_BaseProfilerConfig):
     """Worker profiler config.
 
     The inheritance from BaseConfig provides omegaconf.DictConfig-like interface for a dataclass config.
@@ -276,6 +321,8 @@ class ProfilerConfig(BaseConfig):
         all_ranks (bool): Whether to profile all ranks.
         ranks (list[int]): The ranks that will be profiled. Defaults to [].
         global_tool_config (Any): Global tool configuration for all profiling tools.
+        ray_actor_nsight_options (Any): Shared Nsight launch options. The output name remains a template;
+          role/rank placeholders are rendered separately for each actor before launch.
         relocate_results (bool): When profiling finishes, move backend artifacts that a framework writes
           outside the flat layout into ``save_path``: ``nsys`` reports, which Ray hardcodes under
           ``/tmp/ray/session_latest/logs/nsight`` (the directory is not configurable, see
@@ -296,18 +343,13 @@ class ProfilerConfig(BaseConfig):
           is True. When both are unset the hook falls back to the profiled ranks (``all_ranks``/``ranks``).
     """
 
-    tool: Optional[str] = MISSING
     enable: bool = False
     all_ranks: bool = False
     ranks: list[int] = field(default_factory=list)
-    save_path: Optional[str] = MISSING
     tool_config: Any = MISSING  # Just a placeholder, will use configs above directly
     global_tool_config: Optional[Any] = None  # Global tool configuration for all profiling tools
-    # --- Finish hook (runs when profiling stops) ---
-    relocate_results: bool = False
-    finish_hook_cmd: Optional[str] = None
-    finish_hook_all_ranks: bool = False
-    finish_hook_ranks: list[int] = field(default_factory=list)
+    # union/intersect keep the left launch options unless they are None, preserving an explicit empty mapping.
+    ray_actor_nsight_options: Optional[Any] = None
 
     def union(self, other: "ProfilerConfig") -> "ProfilerConfig":
         assert self.tool == other.tool, f"Cannot union ProfilerConfig with different tools: {self.tool} vs {other.tool}"
@@ -319,6 +361,11 @@ class ProfilerConfig(BaseConfig):
             save_path=self.save_path,
             tool_config=self.tool_config,
             global_tool_config=self.global_tool_config or other.global_tool_config,
+            ray_actor_nsight_options=(
+                self.ray_actor_nsight_options
+                if self.ray_actor_nsight_options is not None
+                else other.ray_actor_nsight_options
+            ),
             relocate_results=self.relocate_results or other.relocate_results,
             finish_hook_cmd=self.finish_hook_cmd or other.finish_hook_cmd,
             finish_hook_all_ranks=self.finish_hook_all_ranks or other.finish_hook_all_ranks,
@@ -337,6 +384,11 @@ class ProfilerConfig(BaseConfig):
             save_path=self.save_path,
             tool_config=self.tool_config,
             global_tool_config=self.global_tool_config if self.global_tool_config else other.global_tool_config,
+            ray_actor_nsight_options=(
+                self.ray_actor_nsight_options
+                if self.ray_actor_nsight_options is not None
+                else other.ray_actor_nsight_options
+            ),
             relocate_results=self.relocate_results and other.relocate_results,
             finish_hook_cmd=self.finish_hook_cmd if self.finish_hook_cmd else other.finish_hook_cmd,
             finish_hook_all_ranks=self.finish_hook_all_ranks and other.finish_hook_all_ranks,
@@ -373,7 +425,7 @@ def rollout_profiler_global_ranks(profiler_config: Optional["ProfilerConfig"]) -
     ``tp>1`` engine cannot profile a subset of its tensor-parallel group, it traces every GPU in the
     replica; this returns the ranks the user actually asked for so :func:`relocate_rollout_traces`
     can surface only those (via its ``keep_global_ranks`` argument). ``None`` means "keep all" and is
-    returned when profiling is off, ``all_ranks`` is set, or ``ranks`` is empty (the default).
+    returned when the configuration is absent, ``all_ranks`` is set, or ``ranks`` is empty (the default).
     """
     if profiler_config is None or getattr(profiler_config, "all_ranks", False):
         return None

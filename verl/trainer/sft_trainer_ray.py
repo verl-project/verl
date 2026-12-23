@@ -38,6 +38,9 @@ from verl.utils.dataset.multiturn_sft_dataset import MultiTurnSFTDataset
 from verl.utils.distributed.device import auto_set_device, get_device_name
 from verl.utils.logger import log_with_rank
 from verl.utils.logger.tracking import Tracking
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.profiler.config import GlobalProfilerConfig
+from verl.utils.profiler.nsight import resolve_nsight_capture_options
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions
 from verl.workers.engine_workers import TrainingWorker
@@ -85,13 +88,12 @@ class SFTTrainer:
         )
 
     def _build_config(self):
-        from verl.utils.misc.config import omega_conf_to_dataclass
-
         self.model_config = omega_conf_to_dataclass(self.config.model)
         self.engine_config = omega_conf_to_dataclass(self.config.engine)
         self.optimizer_config = omega_conf_to_dataclass(self.config.optim)
         self.checkpoint_config = omega_conf_to_dataclass(self.config.checkpoint)
         self.profiler_config = omega_conf_to_dataclass(self.config.profiler)
+        self.global_profiler = omega_conf_to_dataclass(self.config.get("global_profiler")) or GlobalProfilerConfig()
 
         # check profile interval
         self.profiler_interval = self.config.trainer.profile_interval
@@ -125,8 +127,12 @@ class SFTTrainer:
             wg_kwargs["profile_steps"] = list(range(self.start_profile_step, self.end_profile_step + 1))
             # Only require nsight worker options when tool is nsys
             if OmegaConf.select(self.config.profiler, "tool") == "nsys":
-                wg_kwargs["worker_nsight_options"] = OmegaConf.to_container(
-                    OmegaConf.select(self.config.global_profiler.global_tool_config.nsys, "worker_nsight_options")
+                # SFT opens one interval; discrete mode captures each train_batch once.
+                discrete = OmegaConf.select(self.config.profiler, "tool_config.nsys.discrete", default=False)
+                wg_kwargs["worker_nsight_options"] = resolve_nsight_capture_options(
+                    self.global_profiler.global_tool_config["nsys"].worker_nsight_options,
+                    wg_kwargs["profile_steps"],
+                    profile_continuous_steps=not discrete,
                 )
 
         # create resource pool and worker group

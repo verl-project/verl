@@ -30,6 +30,7 @@ from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.v1 import PPOTrainerColocateAsync, PPOTrainerSeparateAsync, PPOTrainerSync
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
+from verl.utils.profiler.config import GlobalProfilerConfig
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 
@@ -150,6 +151,7 @@ def test_update_actor_passes_score_centering_flag(score_centering):
 
 def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):
     trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.global_profiler = GlobalProfilerConfig()
     trainer.trainer_mode = "sync"
     trainer.config = OmegaConf.create(
         {
@@ -163,7 +165,6 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
                 "test_freq": -1,
                 "rollout_data_dir": None,
             },
-            "global_profiler": {"steps": None},
         }
     )
     trainer.global_steps = 0
@@ -216,6 +217,7 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
 
 def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
     trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.global_profiler = GlobalProfilerConfig()
     trainer.trainer_mode = "colocate_async"
     trainer.config = OmegaConf.create(
         {
@@ -229,7 +231,6 @@ def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
                 "test_freq": -1,
                 "rollout_data_dir": None,
             },
-            "global_profiler": {"steps": None},
         }
     )
     trainer.global_steps = 2
