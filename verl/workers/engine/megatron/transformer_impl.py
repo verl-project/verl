@@ -339,10 +339,9 @@ class MegatronEngine(BaseEngine):
                 }
             )
         # Flash Vision shares the text model type but its provider has no text CP scheduler.
-        hf_config = self.model_config.hf_config
         if (
-            getattr(hf_config, "model_type", None) == "deepseek_v4"
-            and getattr(hf_config, "vision_dim", None) is None
+            getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
+            and getattr(self.model_config.hf_config, "vision_dim", None) is None
             and (self.engine_config.context_parallel_size > 1 or self.engine_config.dynamic_context_parallel)
         ):
             override_transformer_config.update(

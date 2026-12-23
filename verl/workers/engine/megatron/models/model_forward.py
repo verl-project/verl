@@ -133,10 +133,9 @@ def gptmodel_forward_model_engine(
 
     if data_format != "thd":
         raise ValueError(f"Only data_format='thd' is supported, got {data_format!r}")
-    inner = unwrap_model(model)
-    post_process = inner.post_process
-    quant_align_size = get_thd_quant_align_size(inner.config)
-    prepare_images = getattr(inner, "prepare_packed_images", None)
+    post_process = unwrap_model(model).post_process
+
+    quant_align_size = get_thd_quant_align_size(unwrap_model(model).config)
 
     model_kwargs = {}
     if "pixel_values" in multi_modal_inputs:
@@ -150,19 +149,22 @@ def gptmodel_forward_model_engine(
 
     batch_size = input_ids.shape[0]
     attention_mask = None
+    backend_contiguous_cp = getattr(unwrap_model(model), "packed_cp_layout", None) == "contiguous"
     thd_kwargs = dict(
         quant_align_size=quant_align_size,
         local_cp_size=local_cp_size,
         pad_to_length_bucket=pad_to_length_bucket,
         cp_layout=cp_layout,
-        backend_contiguous_cp=getattr(inner, "packed_cp_layout", None) == "contiguous",
+        backend_contiguous_cp=backend_contiguous_cp,
     )
     # Rank-local THD rows + positions for every model and PP stage: rope LLMs only read positions
     # in MTP; MRoPE positions, when present, are read on every stage.
     input_ids_rmpad, packed_seq_params, position_ids_rmpad = preprocess_thd_engine(
         input_ids, pre_process=True, **thd_kwargs
     )
+    prepare_images = getattr(unwrap_model(model), "prepare_packed_images", None)
     if callable(prepare_images):
+        # A CP shard can cut through an image, so the backend needs the original sequences.
         model_kwargs["images"] = prepare_images(multi_modal_inputs, input_ids, packed_seq_params)
         position_ids_rmpad = None
     elif vision_model:
@@ -192,7 +194,11 @@ def gptmodel_forward_model_engine(
                 v,
                 pre_process=True,
                 need_roll=True,
-                **thd_kwargs,
+                quant_align_size=quant_align_size,
+                local_cp_size=local_cp_size,
+                pad_to_length_bucket=pad_to_length_bucket,
+                cp_layout=cp_layout,
+                backend_contiguous_cp=backend_contiguous_cp,
             )[0]
 
         model_kwargs["labels"] = args["label"].contiguous()
@@ -220,7 +226,11 @@ def gptmodel_forward_model_engine(
                 v,
                 pre_process=True,
                 need_roll=(k == "label"),
-                **thd_kwargs,
+                quant_align_size=quant_align_size,
+                local_cp_size=local_cp_size,
+                pad_to_length_bucket=pad_to_length_bucket,
+                cp_layout=cp_layout,
+                backend_contiguous_cp=backend_contiguous_cp,
             )[0]
             for k, v in logits_processor_args.items()
         }
