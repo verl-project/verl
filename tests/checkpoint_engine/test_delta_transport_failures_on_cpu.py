@@ -188,51 +188,61 @@ def test_native_fanout_error_policy(monkeypatch, caplog, method, args, failed_fi
 
     monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", get)
     refs = [failed, peer] if failed_first else [peer, failed]
-    handles = [SimpleNamespace(**{method: SimpleNamespace(remote=lambda *args, ref=ref: ref)}) for ref in refs]
+    submitted = []
+
+    def submit(ref):
+        submitted.append(ref)
+        return ref
+
+    handles = [SimpleNamespace(**{method: SimpleNamespace(remote=lambda *args, ref=ref: submit(ref))}) for ref in refs]
     sender = CheckpointEngineRegistry.new(backend, bucket_size=4)
     sender.configure_targets(handles, [1, 1])
     client = sender._client
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(getattr(client, method), *args)
         try:
-            if backend == "vllm_sparse_nccl":
-                assert waiting.wait(1), "failure returned before waiting for the sibling RPC"
-                assert not call.done()
-                assert "no deadline" in caplog.text
-            else:
-                with pytest.raises(RuntimeError, match="receiver failed"):
-                    call.result(timeout=1)
-                assert not peer.done(), "non-sparse failure waited for the sibling RPC"
-                assert not waiting.is_set()
-                assert "Recreate" in caplog.text
+            with pytest.raises(RuntimeError, match="receiver failed"):
+                call.result(timeout=1)
+            assert not peer.done(), "failure waited for the sibling RPC"
+            assert not waiting.is_set()
+            assert "Recreate" in caplog.text
             assert "receiver failed" in caplog.text
+            with pytest.raises(RuntimeError, match="RPC failed.*Recreate"):
+                getattr(client, method)(*args)
+            assert submitted == refs
         finally:
             peer.set_result(None)
         with pytest.raises(RuntimeError, match="receiver failed"):
             call.result(timeout=3)
-    if backend != "vllm_sparse_nccl":
-        # Completing the old peer does not establish a consistent native session.
-        with pytest.raises(RuntimeError, match="RPC failed.*Recreate"):
-            client.start_weight_update()
+    # Completing the old peer does not establish a consistent native session.
+    with pytest.raises(RuntimeError, match="RPC failed.*Recreate"):
+        getattr(client, method)(*args)
+    assert submitted == refs
 
 
 @pytest.mark.parametrize("backend", ["vllm_sparse_nccl", "vllm_nccl"])
 def test_native_fanout_submission_error_policy(monkeypatch, caplog, backend):
     peer = Future()
     waiting = Event()
+    submitted = []
 
     def get(refs):
         waiting.set()
         return [ref.result(timeout=3) for ref in refs]
 
     def reject_submission():
+        submitted.append("failed")
         raise RuntimeError("submission failed")
+
+    def submit_peer():
+        submitted.append("peer")
+        return peer
 
     monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", get)
     sender = CheckpointEngineRegistry.new(backend, bucket_size=4)
     sender.configure_targets(
         [
-            SimpleNamespace(start_weight_update=SimpleNamespace(remote=lambda: peer)),
+            SimpleNamespace(start_weight_update=SimpleNamespace(remote=submit_peer)),
             SimpleNamespace(start_weight_update=SimpleNamespace(remote=reject_submission)),
         ],
         [1, 1],
@@ -241,24 +251,22 @@ def test_native_fanout_submission_error_policy(monkeypatch, caplog, backend):
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(client.start_weight_update)
         try:
-            if backend == "vllm_sparse_nccl":
-                assert waiting.wait(1), "submission failure abandoned an already launched RPC"
-                assert not call.done()
-                assert "no deadline" in caplog.text
-            else:
-                with pytest.raises(RuntimeError, match="submission failed"):
-                    call.result(timeout=1)
-                assert not peer.done()
-                assert not waiting.is_set()
-                assert "Recreate" in caplog.text
+            with pytest.raises(RuntimeError, match="submission failed"):
+                call.result(timeout=1)
+            assert not peer.done()
+            assert not waiting.is_set()
+            assert "Recreate" in caplog.text
             assert "submission failed" in caplog.text
+            with pytest.raises(RuntimeError, match="RPC failed.*Recreate"):
+                client.start_weight_update()
+            assert submitted == ["peer", "failed"]
         finally:
             peer.set_result(None)
         with pytest.raises(RuntimeError, match="submission failed"):
             call.result(timeout=3)
-    if backend != "vllm_sparse_nccl":
-        with pytest.raises(RuntimeError, match="RPC failed.*Recreate"):
-            client.start_weight_update()
+    with pytest.raises(RuntimeError, match="RPC failed.*Recreate"):
+        client.start_weight_update()
+    assert submitted == ["peer", "failed"]
 
 
 @pytest.mark.parametrize("backend", ["vllm_ipc", "vllm_nccl", "vllm_sharded_rdt", "vllm_nccl_m2n"])
