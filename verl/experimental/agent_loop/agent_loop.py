@@ -1601,8 +1601,8 @@ class AgentLoopWorker:
             if any(tensor.ndim != 2 or tensor.shape[0] < 2 for tensor in value_tensors):
                 raise ValueError("science_boundary_values must be [segments+1, endpoints]")
             endpoint_dim = value_tensors[0].shape[1]
-            if any(tensor.shape[1] != endpoint_dim or not torch.isfinite(tensor).all() for tensor in value_tensors):
-                raise ValueError("science boundary endpoint vectors must be finite and aligned")
+            if any(tensor.ndim != 2 or tensor.shape[1] != endpoint_dim for tensor in value_tensors):
+                raise ValueError("science boundary endpoint vectors must be aligned")
             max_boundaries = max(tensor.shape[0] for tensor in value_tensors)
             padded_values = []
             padded_segment_masks = []
@@ -1621,6 +1621,12 @@ class AgentLoopWorker:
                 )
                 if endpoint_mask.shape != tensor.shape:
                     raise ValueError("science_endpoint_mask must match boundary values")
+                if torch.any(torch.isinf(tensor)) or torch.any(endpoint_mask & ~torch.isfinite(tensor)):
+                    raise ValueError("science active endpoint values must be finite")
+                if torch.any(
+                    segment_mask[:, None] & ~endpoint_mask[:-1]
+                ) or torch.any(segment_mask[:, None] & ~endpoint_mask[1:]):
+                    raise ValueError("science active boundaries require complete endpoint vectors")
                 pad_rows = max_boundaries - tensor.shape[0]
                 if pad_rows:
                     tensor = torch.cat((tensor, tensor[-1:].expand(pad_rows, -1)), dim=0)
@@ -2395,7 +2401,10 @@ class AgentLoopManager:
         )
         output = DataProto.concat(outputs)
 
-        if self.science_execution_owner == "driver" and not validate:
+        # Some lightweight tests and legacy callers construct the manager via
+        # ``object.__new__``; preserve the historical worker-owned default in
+        # that path instead of requiring a science-only attribute.
+        if getattr(self, "science_execution_owner", "worker") == "driver" and not validate:
             await self._apply_driver_science_rounds(output, prompts=prompts)
 
         # A harness may use the first eligible science round to provide

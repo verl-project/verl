@@ -958,6 +958,11 @@ class SegmentBoundary:
     action_indices: tuple[int, ...]
     boundary_type: str
     duration: int
+    # Causal evidence is optional for replayed fixed-token boundaries, but is
+    # required by the research verifier for event/tool based segmentation.
+    trigger_event_id: str | None = None
+    trigger_timestamp: float | None = None
+    boundary_state_hash: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -985,6 +990,12 @@ class SegmentBoundary:
             raise ValueError("segment action indices must be sorted")
         if min(self.action_indices) < self.start or max(self.action_indices) >= self.end:
             raise ValueError("segment action indices must lie inside the boundary")
+        if self.trigger_event_id is not None and (not isinstance(self.trigger_event_id, str) or not self.trigger_event_id):
+            raise ValueError("trigger_event_id must be a non-empty string when supplied")
+        if self.trigger_timestamp is not None and not _strict_real(self.trigger_timestamp):
+            raise ValueError("trigger_timestamp must be finite when supplied")
+        if self.boundary_state_hash is not None and (not isinstance(self.boundary_state_hash, str) or not self.boundary_state_hash):
+            raise ValueError("boundary_state_hash must be a non-empty string when supplied")
 
 
 class CausalSegmenter:
@@ -1023,6 +1034,9 @@ class CausalSegmenter:
         *,
         tool_return_positions: Sequence[int] | None = None,
         event_positions: Sequence[int] | None = None,
+        event_ids: Sequence[str] | None = None,
+        event_timestamps: Sequence[float] | None = None,
+        event_state_hashes: Sequence[str] | None = None,
     ) -> list[SegmentBoundary]:
         normalized_mask: list[bool] = []
         for value in action_mask:
@@ -1039,6 +1053,7 @@ class CausalSegmenter:
         positions = [i for i, active in enumerate(mask) if active]
         if not positions:
             raise ValueError("causal segmentation requires at least one policy action")
+        cuts: list[tuple[int, int, int | None]] = []
         if self.rule == "fixed_action_tokens":
             if any(position >= self.horizon for position in positions):
                 raise ValueError("action mask contains policy actions beyond the registered horizon")
@@ -1046,7 +1061,6 @@ class CausalSegmenter:
             # inferred from the eventual response length.  This is what keeps
             # boundaries causal when an agent terminates early.
             width = max(1, math.ceil(self.horizon / self.m))
-            cuts = []
             start = 0
             while start < self.horizon:
                 # The bin layout is fixed from the registered horizon, but a
@@ -1059,7 +1073,7 @@ class CausalSegmenter:
                     continue
                 inside = [p for p in positions if start <= p < end]
                 if inside:
-                    cuts.append((start, end))
+                    cuts.append((start, end, None))
                 start = end
         else:
             raw = tool_return_positions if self.rule == "tool_return" else event_positions
@@ -1067,26 +1081,33 @@ class CausalSegmenter:
                 raise ValueError(f"{self.rule} segmentation requires boundary positions")
             if any(isinstance(p, bool) or not isinstance(p, int) or p <= 0 or p > len(mask) for p in raw):
                 raise ValueError("causal boundary positions must be in (0, token_length]")
+            metadata = (event_ids, event_timestamps, event_state_hashes)
+            if any(item is not None and len(item) != len(raw) for item in metadata):
+                raise ValueError("causal boundary metadata must align with boundary positions")
             ordered = list(raw)
             if ordered != sorted(set(ordered)):
                 raise ValueError("causal boundary positions must be strictly increasing")
-            cuts = []
             start = positions[0]
-            for end in ordered:
+            for raw_index, end in enumerate(ordered):
                 inside = [p for p in positions if start <= p < end]
                 if inside:
-                    cuts.append((start, end))
+                    cuts.append((start, end, raw_index))
                     start = end
             if start <= positions[-1]:
                 inside = [p for p in positions if start <= p <= positions[-1]]
                 if inside:
-                    cuts.append((start, positions[-1] + 1))
+                    cuts.append((start, positions[-1] + 1, None))
         result = []
-        for segment_id, (start, end) in enumerate(cuts):
+        for segment_id, (start, end, trigger_index) in enumerate(cuts):
             indices = tuple(p for p in positions if start <= p < end)
             if not indices:
                 continue
-            result.append(SegmentBoundary(segment_id, start, end, indices, self.rule, end - start))
+            result.append(SegmentBoundary(
+                segment_id, start, end, indices, self.rule, end - start,
+                trigger_event_id=(None if trigger_index is None or event_ids is None else str(event_ids[trigger_index])),
+                trigger_timestamp=(None if trigger_index is None or event_timestamps is None else float(event_timestamps[trigger_index])),
+                boundary_state_hash=(None if trigger_index is None or event_state_hashes is None else str(event_state_hashes[trigger_index])),
+            ))
         if not result:
             raise ValueError("causal segmentation produced no segments")
         return result
@@ -1101,12 +1122,41 @@ class FeatureMapContract:
     upper: tuple[float, ...]
     version: str = FEATURE_MAP_VERSION
     clip: bool = True
+    # Hash of the train/prior split used to fit the normalization bounds.
+    # Empty is retained for legacy contracts and is rejected by research
+    # verification when a predictor claims a v6 result.
+    training_split_hash: str = ""
+    normalization: str = "affine"
+    quantile_epsilon: float = 0.01
+    quantile_values: tuple[tuple[float, ...], ...] | None = None
+    quantile_tie_policy: str = "midrank"
+    out_of_support_policy: str = "clip"
 
     def __post_init__(self) -> None:
         if not self.feature_names or len(self.feature_names) != len(self.lower) or len(self.lower) != len(self.upper):
             raise ValueError("feature names and bounds must have equal non-zero length")
         if not isinstance(self.clip, bool):
             raise ValueError("feature map clip must be boolean")
+        if not isinstance(self.training_split_hash, str):
+            raise ValueError("feature map training_split_hash must be a string")
+        if self.normalization not in {"affine", "frozen_quantile_cdf"}:
+            raise ValueError("feature map normalization must be affine or frozen_quantile_cdf")
+        if not _strict_real(self.quantile_epsilon) or not 0 < float(self.quantile_epsilon) < 0.5:
+            raise ValueError("quantile_epsilon must lie in (0, 0.5)")
+        if self.quantile_tie_policy != "midrank":
+            raise ValueError("only the registered midrank quantile tie policy is supported")
+        if self.out_of_support_policy not in {"clip"}:
+            raise ValueError("unsupported quantile out_of_support_policy")
+        if self.normalization == "frozen_quantile_cdf":
+            if self.quantile_values is None or len(self.quantile_values) != len(self.feature_names):
+                raise ValueError("quantile normalization requires one calibration sample per feature")
+            for values in self.quantile_values:
+                if not values or any(not _strict_real(value) for value in values):
+                    raise ValueError("quantile calibration values must be finite and non-empty")
+                if tuple(values) != tuple(sorted(values)):
+                    raise ValueError("quantile calibration values must be sorted")
+        elif self.quantile_values is not None:
+            raise ValueError("quantile_values are only valid for frozen_quantile_cdf")
         if len(set(self.feature_names)) != len(self.feature_names) or any(not str(name) for name in self.feature_names):
             raise ValueError("feature names must be unique and non-empty")
         for lo, hi in zip(self.lower, self.upper, strict=True):
@@ -1122,7 +1172,13 @@ class FeatureMapContract:
         return content_hash(self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
-        return _canonical(asdict(self))
+        payload = asdict(self)
+        if not self.training_split_hash:
+            payload.pop("training_split_hash", None)
+        if self.normalization == "affine":
+            for key in ("normalization", "quantile_epsilon", "quantile_values", "quantile_tie_policy", "out_of_support_policy"):
+                payload.pop(key, None)
+        return _canonical(payload)
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "FeatureMapContract":
@@ -1142,16 +1198,35 @@ class FeatureMapContract:
         clip = payload.get("clip", True)
         if not isinstance(clip, bool):
             raise ValueError("feature map clip must be boolean")
+        quantile_values = payload.get("quantile_values")
+        if quantile_values is not None:
+            quantile_values = tuple(tuple(float(value) for value in row) for row in quantile_values)
         return cls(
             feature_names=tuple(str(name) for name in names),
             lower=tuple(lower),
             upper=tuple(upper),
             version=str(payload.get("version", FEATURE_MAP_VERSION)),
             clip=clip,
+            training_split_hash=str(payload.get("training_split_hash", "")),
+            normalization=str(payload.get("normalization", "affine")),
+            quantile_epsilon=float(payload.get("quantile_epsilon", 0.01)),
+            quantile_values=quantile_values,
+            quantile_tie_policy=str(payload.get("quantile_tie_policy", "midrank")),
+            out_of_support_policy=str(payload.get("out_of_support_policy", "clip")),
         )
 
     @classmethod
-    def fit(cls, features: Sequence[Sequence[float]], names: Sequence[str], *, version: str = FEATURE_MAP_VERSION) -> "FeatureMapContract":
+    def fit(
+        cls,
+        features: Sequence[Sequence[float]],
+        names: Sequence[str],
+        *,
+        version: str = FEATURE_MAP_VERSION,
+        split_ids: Sequence[str] | None = None,
+        training_split_hash: str = "",
+        normalization: str = "affine",
+        quantile_epsilon: float = 0.01,
+    ) -> "FeatureMapContract":
         x = torch.as_tensor(features, dtype=torch.float64)
         if x.ndim != 2 or x.shape[1] != len(names) or x.shape[0] < 1:
             raise ValueError("features must be a non-empty [N,p] matrix")
@@ -1163,7 +1238,23 @@ class FeatureMapContract:
         # the observed value rather than silently dropping the coordinate.
         width = (upper - lower).clamp_min(1.0)
         center = (upper + lower) / 2
-        return cls(tuple(names), tuple((center - width / 2).tolist()), tuple((center + width / 2).tolist()), version)
+        if split_ids is not None:
+            if isinstance(split_ids, (str, bytes)) or len(split_ids) != x.shape[0]:
+                raise ValueError("feature split_ids must align with calibration rows")
+            training_split_hash = content_hash({
+                "split_ids": [str(item) for item in split_ids],
+                "calibration_features": x.tolist(),
+            })
+        if not isinstance(training_split_hash, str):
+            raise ValueError("training_split_hash must be a string")
+        quantiles = None
+        if normalization == "frozen_quantile_cdf":
+            quantiles = tuple(tuple(float(value) for value in torch.sort(x[:, index]).values.tolist()) for index in range(x.shape[1]))
+        return cls(
+            tuple(names), tuple((center - width / 2).tolist()),
+            tuple((center + width / 2).tolist()), version, True, training_split_hash,
+            normalization, float(quantile_epsilon), quantiles, "midrank", "clip",
+        )
 
     def transform(self, features: Sequence[Sequence[float]] | torch.Tensor) -> torch.Tensor:
         x = torch.as_tensor(features, dtype=torch.float32)
@@ -1173,14 +1264,142 @@ class FeatureMapContract:
             raise ValueError("features do not match frozen feature map")
         if not torch.isfinite(x).all():
             raise ValueError("feature transform received non-finite values")
-        lower = torch.tensor(self.lower, dtype=x.dtype, device=x.device)
-        upper = torch.tensor(self.upper, dtype=x.dtype, device=x.device)
-        z = 2 * (x - lower) / (upper - lower) - 1
-        if self.clip:
-            z = z.clamp(-1, 1)
+        if self.normalization == "frozen_quantile_cdf":
+            columns = []
+            for index, calibration in enumerate(self.quantile_values or ()):
+                support = torch.tensor(calibration, dtype=x.dtype, device=x.device)
+                values = x[:, index].contiguous()
+                left = torch.searchsorted(support, values, right=False).to(x.dtype)
+                right = torch.searchsorted(support, values, right=True).to(x.dtype)
+                # Midrank empirical CDF; out-of-support values are clipped by
+                # the registered epsilon policy rather than extrapolated.
+                cdf = ((left + right) / 2) / max(float(support.numel()), 1.0)
+                columns.append(cdf.clamp(float(self.quantile_epsilon), 1.0 - float(self.quantile_epsilon)))
+            z = 2 * torch.stack(columns, dim=1) - 1
+        else:
+            lower = torch.tensor(self.lower, dtype=x.dtype, device=x.device)
+            upper = torch.tensor(self.upper, dtype=x.dtype, device=x.device)
+            z = 2 * (x - lower) / (upper - lower) - 1
+            if self.clip:
+                z = z.clamp(-1, 1)
         if not torch.isfinite(z).all():
             raise ValueError("feature transform produced non-finite values")
         return z
+
+
+class FrozenFeatureProjector:
+    """Deterministic, non-trainable projection of actor hidden states.
+
+    The actor representation is part of the scientific design matrix only as a
+    frozen observable.  This small dependency-light projector records every
+    provenance field needed to reproduce it and deliberately exposes no
+    trainable parameters.  ``__call__`` is wrapped in ``no_grad`` so a caller
+    cannot accidentally backpropagate the predictor loss into the actor.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        projection_dim: int,
+        *,
+        seed: int = 0,
+        source_checkpoint_hash: str,
+        projection: torch.Tensor | None = None,
+        feature_map_fingerprint: str = "",
+        tokenizer_hash: str = "",
+        normalization_contract: Mapping[str, Any] | None = None,
+    ) -> None:
+        if isinstance(hidden_dim, bool) or not isinstance(hidden_dim, int) or hidden_dim < 1:
+            raise ValueError("hidden_dim must be a positive integer")
+        if isinstance(projection_dim, bool) or not isinstance(projection_dim, int) or projection_dim < 1:
+            raise ValueError("projection_dim must be a positive integer")
+        if projection_dim > hidden_dim:
+            raise ValueError("projection_dim must not exceed hidden_dim for an orthogonal projection")
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise ValueError("seed must be a non-negative integer")
+        if not isinstance(source_checkpoint_hash, str) or not source_checkpoint_hash:
+            raise ValueError("source_checkpoint_hash must be a non-empty string")
+        if not isinstance(feature_map_fingerprint, str):
+            raise ValueError("feature_map_fingerprint must be a string")
+        if not isinstance(tokenizer_hash, str):
+            raise ValueError("tokenizer_hash must be a string")
+        if normalization_contract is not None and not isinstance(normalization_contract, Mapping):
+            raise ValueError("normalization_contract must be a mapping")
+        self.hidden_dim = hidden_dim
+        self.projection_dim = projection_dim
+        self.seed = seed
+        self.source_checkpoint_hash = source_checkpoint_hash
+        self.feature_map_fingerprint = feature_map_fingerprint
+        self.tokenizer_hash = tokenizer_hash
+        self.normalization_contract = dict(normalization_contract or {})
+        if projection is None:
+            generator = torch.Generator(device="cpu")
+            generator.manual_seed(seed)
+            raw = torch.randn(hidden_dim, projection_dim, generator=generator, dtype=torch.float64)
+            q, r = torch.linalg.qr(raw, mode="reduced")
+            signs = torch.sign(torch.diagonal(r)).masked_fill(torch.diagonal(r) == 0, 1.0)
+            matrix = (q * signs.unsqueeze(0)).to(dtype=torch.float32)
+        else:
+            matrix = torch.as_tensor(projection, dtype=torch.float32, device="cpu").detach().clone()
+            if matrix.shape != (hidden_dim, projection_dim):
+                raise ValueError("projection must have shape [hidden_dim, projection_dim]")
+            if not torch.isfinite(matrix).all():
+                raise ValueError("projection must contain finite values")
+            gram = matrix.T @ matrix
+            if not torch.allclose(gram, torch.eye(projection_dim), atol=2e-5, rtol=2e-5):
+                raise ValueError("projection must have orthonormal columns")
+        self._projection = matrix
+        self._projection_hash = content_hash(matrix.tolist())
+
+    @property
+    def projection_hash(self) -> str:
+        return self._projection_hash
+
+    @property
+    def projection(self) -> torch.Tensor:
+        return self._projection
+
+    @torch.no_grad()
+    def __call__(self, hidden_states: torch.Tensor | Sequence[Sequence[float]]) -> torch.Tensor:
+        hidden = torch.as_tensor(hidden_states)
+        if hidden.ndim < 1 or hidden.shape[-1] != self.hidden_dim:
+            raise ValueError("hidden_states must end in hidden_dim")
+        if not torch.isfinite(hidden).all():
+            raise ValueError("hidden_states must contain finite values")
+        matrix = self._projection.to(device=hidden.device, dtype=hidden.dtype if hidden.is_floating_point() else torch.float32)
+        return hidden.to(dtype=matrix.dtype) @ matrix
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "hidden_dim": self.hidden_dim,
+            "projection_dim": self.projection_dim,
+            "seed": self.seed,
+            "source_checkpoint_hash": self.source_checkpoint_hash,
+            "feature_map_fingerprint": self.feature_map_fingerprint,
+            "tokenizer_hash": self.tokenizer_hash,
+            "normalization_contract": _canonical(self.normalization_contract),
+            "projection": self._projection.tolist(),
+            "projection_hash": self.projection_hash,
+        }
+
+    @classmethod
+    def from_state_dict(cls, payload: Mapping[str, Any]) -> "FrozenFeatureProjector":
+        if not isinstance(payload, Mapping):
+            raise ValueError("frozen feature projector state must be a mapping")
+        projector = cls(
+            int(payload["hidden_dim"]),
+            int(payload["projection_dim"]),
+            seed=int(payload["seed"]),
+            source_checkpoint_hash=str(payload["source_checkpoint_hash"]),
+            projection=torch.as_tensor(payload["projection"], dtype=torch.float32),
+            feature_map_fingerprint=str(payload.get("feature_map_fingerprint", "")),
+            tokenizer_hash=str(payload.get("tokenizer_hash", "")),
+            normalization_contract=payload.get("normalization_contract", {}),
+        )
+        declared = payload.get("projection_hash")
+        if declared is not None and str(declared) != projector.projection_hash:
+            raise ValueError("frozen feature projector hash mismatch")
+        return projector
 
 
 @dataclass(frozen=True)
@@ -1201,6 +1420,7 @@ class FidelityFeatureMapContract:
     upper: tuple[float, ...]
     version: str = FIDELITY_FEATURE_MAP_VERSION
     clip: bool = True
+    training_split_hash: str = ""
 
     def __post_init__(self) -> None:
         if not self.slot_ids or len(self.slot_ids) != len(self.lower) or len(self.lower) != len(self.upper):
@@ -1209,6 +1429,8 @@ class FidelityFeatureMapContract:
             raise ValueError("fidelity feature slot IDs must be unique non-empty strings")
         if not isinstance(self.clip, bool):
             raise ValueError("fidelity feature map clip must be boolean")
+        if not isinstance(self.training_split_hash, str):
+            raise ValueError("fidelity feature map training_split_hash must be a string")
         for lo, hi in zip(self.lower, self.upper, strict=True):
             if not (_strict_real(lo) and _strict_real(hi) and float(hi) > float(lo)):
                 raise ValueError("fidelity feature bounds must be finite and strictly ordered")
@@ -1227,7 +1449,10 @@ class FidelityFeatureMapContract:
         return content_hash(self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
-        return _canonical(asdict(self))
+        payload = asdict(self)
+        if not self.training_split_hash:
+            payload.pop("training_split_hash", None)
+        return _canonical(payload)
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "FidelityFeatureMapContract":
@@ -1248,6 +1473,7 @@ class FidelityFeatureMapContract:
             upper=tuple(upper),
             version=str(payload.get("version", FIDELITY_FEATURE_MAP_VERSION)),
             clip=payload.get("clip", True),
+            training_split_hash=str(payload.get("training_split_hash", "")),
         )
 
     @classmethod
@@ -1258,6 +1484,8 @@ class FidelityFeatureMapContract:
         slot_ids: Sequence[str],
         *,
         version: str = FIDELITY_FEATURE_MAP_VERSION,
+        split_ids: Sequence[str] | None = None,
+        training_split_hash: str = "",
     ) -> "FidelityFeatureMapContract":
         if isinstance(values, torch.Tensor):
             x = values.to(dtype=torch.float64)
@@ -1289,7 +1517,20 @@ class FidelityFeatureMapContract:
             center = (hi + lo) / 2
             lower.append(float(center - width / 2))
             upper.append(float(center + width / 2))
-        return cls(tuple(str(item) for item in slot_ids), tuple(lower), tuple(upper), version=version)
+        if split_ids is not None:
+            if isinstance(split_ids, (str, bytes)) or len(split_ids) != x.shape[0]:
+                raise ValueError("fidelity split_ids must align with calibration rows")
+            training_split_hash = content_hash({
+                "split_ids": [str(item) for item in split_ids],
+                "calibration_values": x.tolist(),
+                "calibration_mask": observed.tolist(),
+            })
+        if not isinstance(training_split_hash, str):
+            raise ValueError("training_split_hash must be a string")
+        return cls(
+            tuple(str(item) for item in slot_ids), tuple(lower), tuple(upper),
+            version=version, training_split_hash=training_split_hash,
+        )
 
     def transform(
         self,
@@ -1326,6 +1567,128 @@ class FidelityFeatureMapContract:
         if not torch.isfinite(output).all():
             raise ValueError("fidelity feature transform produced non-finite values")
         return output
+
+
+@dataclass(frozen=True)
+class FidelityCalibrationContract:
+    """Frozen paired LF/MF-to-HF calibration used by predictor features."""
+
+    slot_ids: tuple[str, ...]
+    intercept: tuple[float, ...]
+    slope: tuple[float, ...]
+    sample_count: tuple[int, ...]
+    training_split_hash: str = ""
+    version: str = "polyseg-sci-fidelity-calibration-v1"
+
+    def __post_init__(self) -> None:
+        count = len(self.slot_ids)
+        if count < 1 or len(self.intercept) != count or len(self.slope) != count or len(self.sample_count) != count:
+            raise ValueError("fidelity calibration fields must align with slot_ids")
+        if len(set(self.slot_ids)) != count or any(not isinstance(item, str) or not item for item in self.slot_ids):
+            raise ValueError("fidelity calibration slot_ids must be unique and non-empty")
+        if any(not _strict_real(value) for value in (*self.intercept, *self.slope)):
+            raise ValueError("fidelity calibration coefficients must be finite")
+        if any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in self.sample_count):
+            raise ValueError("fidelity calibration sample_count must be positive integers")
+        if not isinstance(self.training_split_hash, str) or not isinstance(self.version, str) or not self.version:
+            raise ValueError("fidelity calibration provenance fields are invalid")
+
+    @property
+    def fingerprint(self) -> str:
+        return content_hash(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        return _canonical(asdict(self))
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "FidelityCalibrationContract":
+        if not isinstance(payload, Mapping):
+            raise ValueError("fidelity calibration contract must be a mapping")
+        return cls(
+            slot_ids=tuple(str(item) for item in payload.get("slot_ids", ())),
+            intercept=tuple(float(value) for value in payload.get("intercept", ())),
+            slope=tuple(float(value) for value in payload.get("slope", ())),
+            sample_count=tuple(int(value) for value in payload.get("sample_count", ())),
+            training_split_hash=str(payload.get("training_split_hash", "")),
+            version=str(payload.get("version", "polyseg-sci-fidelity-calibration-v1")),
+        )
+
+    @classmethod
+    def fit(
+        cls,
+        low_fidelity: Sequence[Sequence[float | None]] | torch.Tensor,
+        high_fidelity: Sequence[Sequence[float | None]] | torch.Tensor,
+        slot_ids: Sequence[str],
+        *,
+        valid_mask: Sequence[Sequence[bool]] | torch.Tensor | None = None,
+        training_split_hash: str = "",
+        ridge_lambda: float = 1e-6,
+    ) -> "FidelityCalibrationContract":
+        def _matrix(value: Any) -> torch.Tensor:
+            if isinstance(value, torch.Tensor):
+                return value.to(dtype=torch.float64)
+            return torch.tensor(
+                [[float(item) if item is not None else float("nan") for item in row] for row in value],
+                dtype=torch.float64,
+            )
+        low = _matrix(low_fidelity)
+        high = _matrix(high_fidelity)
+        if low.ndim == 1:
+            low = low.unsqueeze(1)
+        if high.shape != low.shape or low.ndim != 2 or low.shape[1] != len(slot_ids):
+            raise ValueError("paired fidelity matrices must have shape [N, slot_count]")
+        if valid_mask is None:
+            mask = torch.isfinite(low) & torch.isfinite(high)
+        else:
+            mask = torch.as_tensor(valid_mask, dtype=torch.bool)
+            if mask.shape != low.shape:
+                raise ValueError("fidelity calibration valid_mask must match matrices")
+        if torch.any(mask & (~torch.isfinite(low) | ~torch.isfinite(high))):
+            raise ValueError("observed fidelity calibration values must be finite")
+        if not _strict_real(ridge_lambda) or ridge_lambda <= 0:
+            raise ValueError("fidelity calibration ridge_lambda must be positive")
+        intercept, slope, counts = [], [], []
+        for index in range(low.shape[1]):
+            observed = mask[:, index]
+            if int(observed.sum()) < 2:
+                raise ValueError(f"fidelity calibration slot {slot_ids[index]!r} requires two paired rows")
+            x, y = low[observed, index], high[observed, index]
+            design = torch.stack((torch.ones_like(x), x), dim=1)
+            theta = torch.linalg.solve(
+                design.T @ design + float(ridge_lambda) * torch.eye(2, dtype=design.dtype),
+                design.T @ y,
+            )
+            intercept.append(float(theta[0]))
+            slope.append(float(theta[1]))
+            counts.append(int(observed.sum()))
+        return cls(tuple(str(item) for item in slot_ids), tuple(intercept), tuple(slope), tuple(counts), training_split_hash)
+
+    def transform(
+        self,
+        values: Sequence[Sequence[float | None]] | torch.Tensor,
+        mask: Sequence[Sequence[bool]] | torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(values, torch.Tensor):
+            x = values.to(dtype=torch.float32)
+        else:
+            x = torch.tensor(
+                [[0.0 if value is None else float(value) for value in row] for row in values],
+                dtype=torch.float32,
+            )
+        observed = torch.as_tensor(mask, dtype=torch.bool, device=x.device)
+        if x.ndim == 1:
+            x = x.unsqueeze(0)
+        if observed.ndim == 1:
+            observed = observed.unsqueeze(0)
+        if x.ndim != 2 or x.shape != observed.shape or x.shape[1] != len(self.slot_ids):
+            raise ValueError("fidelity calibration values/mask do not match slot contract")
+        intercept = torch.tensor(self.intercept, dtype=x.dtype, device=x.device)
+        slope = torch.tensor(self.slope, dtype=x.dtype, device=x.device)
+        calibrated = intercept + slope * x
+        calibrated = torch.where(observed, calibrated, torch.zeros_like(calibrated))
+        if torch.any(observed & ~torch.isfinite(calibrated)):
+            raise ValueError("fidelity calibration produced non-finite observed values")
+        return calibrated, observed
 
 
 def _multi_indices(p: int, q: int) -> list[tuple[int, ...]]:
@@ -1384,6 +1747,7 @@ class PolynomialVectorPredictor:
         basis: str = "total",
         ridge_lambda: float | Sequence[float] = 1.0,
         fidelity_feature_map: FidelityFeatureMapContract | None = None,
+        feature_projector: FrozenFeatureProjector | None = None,
     ):
         # ``q`` controls the basis cardinality.  It is a method contract, so
         # accepting ``1.5``/``True`` and then applying ``int`` would silently
@@ -1403,6 +1767,11 @@ class PolynomialVectorPredictor:
         self.schema = schema
         self.feature_map = feature_map
         self.fidelity_feature_map = fidelity_feature_map
+        if feature_projector is not None and not isinstance(feature_projector, FrozenFeatureProjector):
+            raise ValueError("feature_projector must be FrozenFeatureProjector")
+        if feature_projector is not None and feature_projector.projection_dim != feature_map.dimension:
+            raise ValueError("feature projector output dimension must match feature-map dimension")
+        self.feature_projector = feature_projector
         expected_slots = self._schema_fidelity_slots(schema)
         if fidelity_feature_map is not None and fidelity_feature_map.slot_ids != expected_slots:
             raise ValueError(
@@ -1416,6 +1785,7 @@ class PolynomialVectorPredictor:
         self.head_grams: tuple[torch.Tensor, ...] = ()
         self.sample_count = 0
         self.fit_groups: tuple[str, ...] = ()
+        self.oof_fold_manifest: tuple[dict[str, Any], ...] = ()
         self.oof_predictions: torch.Tensor | None = None
         self.oof_mask: torch.Tensor | None = None
         # Output normalization is fitted once on the training observations
@@ -1492,7 +1862,8 @@ class PolynomialVectorPredictor:
         fidelity_values: Sequence[Sequence[float | None]] | torch.Tensor | None = None,
         fidelity_mask: Sequence[Sequence[bool]] | torch.Tensor | None = None,
     ) -> torch.Tensor:
-        z = self.feature_map.transform(features)
+        raw_features = self.feature_projector(features) if self.feature_projector is not None else features
+        z = self.feature_map.transform(raw_features)
         if self.fidelity_feature_map is not None:
             if fidelity_values is None or fidelity_mask is None:
                 raise ValueError("frozen predictor requires LF/MF fidelity values and mask")
@@ -1623,6 +1994,7 @@ class PolynomialVectorPredictor:
         self.fit_groups = tuple(groups or ())
         self.oof_predictions = None
         self.oof_mask = None
+        self.oof_fold_manifest = ()
         if cross_fit:
             if groups is None:
                 raise ValueError("cross_fit requires trajectory/task groups")
@@ -1661,6 +2033,11 @@ class PolynomialVectorPredictor:
                 local_theta, _ = self._fit_matrix(x[train], local_y, mask[train])
                 oof[held] = (x[held] @ local_theta) * local_scale.unsqueeze(0) + local_center.unsqueeze(0)
                 oof_valid[held] = mask[held]
+                self.oof_fold_manifest += ({
+                    "held_out_groups": [held_out],
+                    "training_groups": [group for group in unique if group != held_out],
+                    "held_out_row_indices": [index for index, group in enumerate(groups) if str(group) == held_out],
+                },)
             self.oof_predictions, self.oof_mask = oof.detach(), oof_valid.detach()
         return self
 
@@ -1747,12 +2124,16 @@ class PolynomialVectorPredictor:
             "target_scale": self.target_scale.detach().cpu().tolist() if self.target_scale is not None else None,
             "sample_count": self.sample_count,
             "fit_groups": list(self.fit_groups),
+            "oof_fold_manifest": _canonical(list(self.oof_fold_manifest)),
             "oof_predictions": self.oof_predictions.detach().cpu().tolist() if self.oof_predictions is not None else None,
             "oof_mask": self.oof_mask.detach().cpu().tolist() if self.oof_mask is not None else None,
             "schema": self.schema.to_dict(),
             "feature_map": self.feature_map.to_dict(),
             "fidelity_feature_map": (
                 self.fidelity_feature_map.to_dict() if self.fidelity_feature_map is not None else None
+            ),
+            "feature_projector": (
+                self.feature_projector.state_dict() if self.feature_projector is not None else None
             ),
             "diagnostics": self.diagnostics(),
         }
@@ -1815,6 +2196,12 @@ class PolynomialVectorPredictor:
         schema = schema or stored_schema
         feature_map = feature_map or stored_feature_map
         fidelity_feature_map = fidelity_feature_map or stored_fidelity_map
+        raw_projector = payload.get("feature_projector")
+        feature_projector = (
+            FrozenFeatureProjector.from_state_dict(raw_projector)
+            if raw_projector is not None
+            else None
+        )
         q = payload.get("q")
         basis = payload.get("basis")
         ridge_lambdas = payload.get("ridge_lambdas", payload.get("ridge_lambda"))
@@ -1825,6 +2212,7 @@ class PolynomialVectorPredictor:
             basis=basis,
             ridge_lambda=ridge_lambdas,
             fidelity_feature_map=fidelity_feature_map,
+            feature_projector=feature_projector,
         )
         # FeatureMapContract.transform is intentionally float32 at the
         # rollout boundary; restore into the same dtype so prediction does
@@ -1882,6 +2270,12 @@ class PolynomialVectorPredictor:
             raise ValueError("predictor fit_groups length does not match sample_count")
         predictor.oof_predictions = restored_oof
         predictor.oof_mask = restored_oof_mask
+        raw_manifest = payload.get("oof_fold_manifest", ())
+        if not isinstance(raw_manifest, Sequence) or isinstance(raw_manifest, (str, bytes)):
+            raise ValueError("predictor oof_fold_manifest must be a sequence")
+        predictor.oof_fold_manifest = tuple(dict(item) for item in raw_manifest if isinstance(item, Mapping))
+        if restored_oof is not None and not predictor.oof_fold_manifest:
+            raise ValueError("predictor OOF predictions require a fold manifest")
         return predictor
 
 
@@ -1910,6 +2304,11 @@ class BoundarySnapshot:
     snapshot_id: str
     snapshot_status: str = "captured"
     snapshot_cost: float = 0.0
+    # Immutable evaluator/schema bindings captured with the checkpoint.  They
+    # are optional for legacy engineering replays and required by research
+    # verification when the endpoint contract declares them.
+    endpoint_schema_hash: str = ""
+    evaluator_hashes: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not all(_strict_real(value) for value in (self.execution_budget_initial, self.execution_budget_remaining, self.snapshot_cost)):
@@ -1930,6 +2329,13 @@ class BoundarySnapshot:
             raise ValueError("invalid snapshot status")
         if self.snapshot_cost < 0 or not _finite(self.snapshot_cost):
             raise ValueError("snapshot cost must be finite and non-negative")
+        if not isinstance(self.endpoint_schema_hash, str):
+            raise ValueError("endpoint_schema_hash must be a string")
+        if not isinstance(self.evaluator_hashes, Mapping) or any(
+            not isinstance(key, str) or not key or not isinstance(value, str) or not value
+            for key, value in self.evaluator_hashes.items()
+        ):
+            raise ValueError("evaluator_hashes must map non-empty strings to non-empty strings")
 
     @property
     def digest(self) -> str:
@@ -2012,6 +2418,18 @@ class StateAuditOracle:
                 reasons.append("feature_map_hash_mismatch")
             if restored.get("segment_rule_version") != snapshot.segment_rule_version:
                 reasons.append("segment_rule_version_mismatch")
+            if snapshot.endpoint_schema_hash:
+                if "endpoint_schema_hash" not in restored:
+                    if require_captured_state and evidence_kind == "durable":
+                        reasons.append("endpoint_schema_hash_missing")
+                elif restored.get("endpoint_schema_hash") != snapshot.endpoint_schema_hash:
+                    reasons.append("endpoint_schema_hash_mismatch")
+            if snapshot.evaluator_hashes:
+                if "evaluator_hashes" not in restored:
+                    if require_captured_state and evidence_kind == "durable":
+                        reasons.append("evaluator_hashes_missing")
+                elif restored.get("evaluator_hashes") != snapshot.evaluator_hashes:
+                    reasons.append("evaluator_hashes_mismatch")
             if restored.get("task_id") != snapshot.task_id:
                 reasons.append("task_id_mismatch")
             if restored.get("trajectory_id") != snapshot.trajectory_id:
@@ -2122,6 +2540,7 @@ class TrajectoryRecord:
     # the complete endpoint-level mapping whenever a vector run needs it.
     terminal_evaluator_ids: Mapping[str, str] = field(default_factory=dict)
     terminal_evaluator_versions: Mapping[str, str] = field(default_factory=dict)
+    terminal_evaluator_hashes: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.trajectory_complete, bool) or not isinstance(self.research_eligible, bool):
@@ -2153,6 +2572,11 @@ class TrajectoryRecord:
             value is not None and not _strict_real(value) for value in self.terminal_score
         ):
             raise ValueError("terminal endpoint scores must be finite or null")
+        if not isinstance(self.terminal_evaluator_hashes, Mapping) or any(
+            not isinstance(key, str) or not key or not isinstance(value, str) or not value
+            for key, value in self.terminal_evaluator_hashes.items()
+        ):
+            raise ValueError("terminal_evaluator_hashes must map non-empty strings to non-empty strings")
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -2196,17 +2620,35 @@ class BoundaryRecord:
     # visible in the audit ledger rather than being treated as an unobserved
     # gold label.
     response_probability: Mapping[str, float | None] = field(default_factory=dict)
+    fidelity_features: tuple[float | None, ...] | None = None
+    fidelity_feature_mask: tuple[bool, ...] | None = None
+    # Joint selection probabilities are retained at the boundary sidecar
+    # level instead of being discarded after QueryDecision construction.
+    # Keys use the canonical ``boundary::endpoint::boundary::endpoint`` pair
+    # format from QueryDecision.
+    joint_inclusion_probability: Mapping[str, float] = field(default_factory=dict)
+    effective_inclusion_probability: Mapping[str, float | None] = field(default_factory=dict)
     valid_observation: Mapping[str, bool] = field(default_factory=dict)
     # Explicit references retained in the sidecar so an auditor can connect a
     # row back to the immutable harness state and fresh-branch attestations.
     boundary_state_ref: str | None = None
     evidence_state: Mapping[str, Any] = field(default_factory=dict)
+    evidence_state_ref: str | None = None
     remaining_execution_budget: float | None = None
     branch_policy_version: Mapping[str, str] = field(default_factory=dict)
     branch_rng_id: Mapping[str, str] = field(default_factory=dict)
     # Explicit v6 risk decomposition for each endpoint query.  The record may
     # be empty for legacy sidecars that predate the risk layer.
     gradient_risk: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    # The actual parameter-score row (or a validated low-dimensional sketch)
+    # used for this boundary.  Keeping it in the sidecar prevents a caller
+    # from reporting a risk score without preserving the sensitivity input
+    # that produced it.
+    score_gradient: tuple[float, ...] | None = None
+    sensitivity_metric_version: str = ""
+    safe_prediction: tuple[float | None, ...] | None = None
+    baseline_clip_policy: str = "disabled"
+    baseline_bounds_version: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.boundary_id, str) or not self.boundary_id:
@@ -2227,10 +2669,19 @@ class BoundaryRecord:
             raise ValueError("boundary snapshot must be a BoundarySnapshot")
         for name, values in (
             ("feature_vector", self.feature_vector),
+            ("fidelity_features", self.fidelity_features),
             ("prediction", self.prediction),
             ("oof_residual", self.oof_residual),
+            ("score_gradient", self.score_gradient),
+            ("safe_prediction", self.safe_prediction),
         ):
             if values is None and name == "oof_residual":
+                continue
+            if values is None and name == "fidelity_features":
+                continue
+            if values is None and name == "score_gradient":
+                continue
+            if values is None and name == "safe_prediction":
                 continue
             if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
                 raise ValueError(f"{name} must be a numeric sequence")
@@ -2238,6 +2689,21 @@ class BoundaryRecord:
                 raise ValueError("feature_vector entries must be finite real numbers")
             if any(value is not None and not _strict_real(value) for value in values):
                 raise ValueError(f"{name} entries must be finite real numbers or null")
+        if self.baseline_clip_policy not in {"disabled", "endpoint_schema_clip"}:
+            raise ValueError("unsupported baseline_clip_policy")
+        if not isinstance(self.baseline_bounds_version, str):
+            raise ValueError("baseline_bounds_version must be a string")
+        if self.baseline_clip_policy == "endpoint_schema_clip" and self.safe_prediction is None:
+            raise ValueError("endpoint_schema_clip requires safe_prediction")
+        if self.fidelity_features is not None:
+            if self.fidelity_feature_mask is None or len(self.fidelity_features) != len(self.fidelity_feature_mask):
+                raise ValueError("fidelity features and mask must align")
+            if any(not isinstance(value, bool) for value in self.fidelity_feature_mask):
+                raise ValueError("fidelity feature mask must contain booleans")
+            if any(observed and value is None for value, observed in zip(self.fidelity_features, self.fidelity_feature_mask, strict=True)):
+                raise ValueError("observed fidelity features must be finite values")
+        elif self.fidelity_feature_mask is not None:
+            raise ValueError("fidelity feature mask requires fidelity features")
         for name, values in (("query_selected", self.query_selected), ("valid_observation", self.valid_observation)):
             if not isinstance(values, Mapping) or any(not isinstance(key, str) or not isinstance(value, bool) for key, value in values.items()):
                 raise ValueError(f"{name} must map string keys to booleans")
@@ -2249,6 +2715,17 @@ class BoundaryRecord:
                 for key, value in values.items()
             ):
                 raise ValueError(f"{name} must map string keys to probabilities")
+        if not isinstance(self.joint_inclusion_probability, Mapping) or any(
+            not isinstance(key, str) or not _strict_real(value) or not 0 <= float(value) <= 1
+            for key, value in self.joint_inclusion_probability.items()
+        ):
+            raise ValueError("joint_inclusion_probability must map strings to probabilities")
+        if not isinstance(self.effective_inclusion_probability, Mapping) or any(
+            not isinstance(key, str)
+            or (value is not None and (not _strict_real(value) or not 0 <= float(value) <= 1))
+            for key, value in self.effective_inclusion_probability.items()
+        ):
+            raise ValueError("effective_inclusion_probability must map strings to probabilities or null")
         if not isinstance(self.branch_count, Mapping) or any(
             not isinstance(key, str) or isinstance(value, bool) or not isinstance(value, int) or value < 0
             for key, value in self.branch_count.items()
@@ -2276,6 +2753,10 @@ class BoundaryRecord:
             raise ValueError("failure_reason must map string keys to strings or null")
         if self.snapshot.boundary_id != self.boundary_id or self.snapshot.trajectory_id != self.trajectory_id:
             raise ValueError("boundary snapshot identity mismatch")
+        if self.evidence_state_ref is not None and (not isinstance(self.evidence_state_ref, str) or not self.evidence_state_ref):
+            raise ValueError("evidence_state_ref must be a non-empty string when supplied")
+        if not isinstance(self.sensitivity_metric_version, str):
+            raise ValueError("sensitivity_metric_version must be a string")
         if (
             not _strict_real(self.query_cost)
             or not _strict_real(self.restore_cost)
@@ -2612,6 +3093,174 @@ class BernoulliRiskAllocator:
         )
 
 
+@dataclass(frozen=True)
+class JointAuditDesignCandidate:
+    """One auditable joint ``(q, m, p_b, n_b)`` design candidate.
+
+    ``risks`` are computed from training/prior and OOF quantities only.  The
+    explicit ``heldout_outcome_used`` guard prevents a caller from quietly
+    selecting predictor complexity or boundaries with the terminal outcomes
+    that the audit is supposed to estimate.
+    """
+
+    candidate_id: str
+    q: int
+    m: int
+    partition_id: str
+    risks: Mapping[str, BoundaryRisk]
+    conditioning: float
+    coverage: float
+    branch_counts: Mapping[str, Sequence[int] | int] | Sequence[int] | None = None
+    training_split_hash: str = ""
+    heldout_split_hash: str = ""
+    heldout_outcome_used: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.candidate_id, str) or not self.candidate_id:
+            raise ValueError("joint candidate_id must be non-empty")
+        if isinstance(self.q, bool) or not isinstance(self.q, int) or self.q < 0:
+            raise ValueError("joint candidate q must be a non-negative integer")
+        if isinstance(self.m, bool) or not isinstance(self.m, int) or self.m < 1:
+            raise ValueError("joint candidate m must be a positive integer")
+        if not isinstance(self.partition_id, str) or not self.partition_id:
+            raise ValueError("joint candidate partition_id must be non-empty")
+        if not _strict_real(self.conditioning) or self.conditioning < 0:
+            raise ValueError("joint candidate conditioning must be finite and non-negative")
+        if not _strict_real(self.coverage) or not 0 <= self.coverage <= 1:
+            raise ValueError("joint candidate coverage must be in [0,1]")
+        if not isinstance(self.risks, Mapping) or not self.risks:
+            raise ValueError("joint candidate risks must be a non-empty mapping")
+        if any(not isinstance(key, str) or not key or not isinstance(value, BoundaryRisk) or not value.valid for key, value in self.risks.items()):
+            raise ValueError("joint candidate risks must contain valid BoundaryRisk records")
+        if not isinstance(self.heldout_outcome_used, bool):
+            raise ValueError("heldout_outcome_used must be boolean")
+        for name, value in (("training_split_hash", self.training_split_hash), ("heldout_split_hash", self.heldout_split_hash)):
+            if not isinstance(value, str):
+                raise ValueError(f"{name} must be a string")
+        if not isinstance(self.metadata, Mapping):
+            raise ValueError("joint candidate metadata must be a mapping")
+
+    def to_dict(self) -> dict[str, Any]:
+        return _canonical(asdict(self))
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "JointAuditDesignCandidate":
+        if not isinstance(payload, Mapping):
+            raise ValueError("joint audit candidate checkpoint must be a mapping")
+        values = dict(payload)
+        raw_risks = values.get("risks", {})
+        if not isinstance(raw_risks, Mapping):
+            raise ValueError("joint audit candidate risks checkpoint must be a mapping")
+        values["risks"] = {str(key): BoundaryRisk.from_dict(value) for key, value in raw_risks.items()}
+        return cls(**values)
+
+
+@dataclass(frozen=True)
+class JointAuditDesign:
+    """Result of joint candidate search with a full audit trail."""
+
+    selected_candidate_id: str | None
+    designs: Mapping[str, AuditDesign]
+    candidate_objectives: Mapping[str, float]
+    feasibility: Mapping[str, str]
+    budget: float
+    p_min: float
+    seed: int
+    status: str
+    design_version: str = "polyseg-sci-joint-v1"
+
+    def __post_init__(self) -> None:
+        if self.status not in {"feasible", "infeasible_budget", "invalid"}:
+            raise ValueError("invalid joint audit design status")
+        if self.selected_candidate_id is not None and self.selected_candidate_id not in self.designs:
+            raise ValueError("selected candidate must have a serialized design")
+        if not _strict_real(self.budget) or self.budget < 0 or not _strict_real(self.p_min) or not 0 <= self.p_min <= 1:
+            raise ValueError("invalid joint audit budget or p_min")
+        if not isinstance(self.candidate_objectives, Mapping) or not isinstance(self.feasibility, Mapping):
+            raise ValueError("joint audit candidate records must be mappings")
+
+    def to_dict(self) -> dict[str, Any]:
+        return _canonical(asdict(self))
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "JointAuditDesign":
+        if not isinstance(payload, Mapping):
+            raise ValueError("joint audit design checkpoint must be a mapping")
+        values = dict(payload)
+        raw_designs = values.get("designs", {})
+        if not isinstance(raw_designs, Mapping):
+            raise ValueError("joint audit designs checkpoint must be a mapping")
+        values["designs"] = {str(key): AuditDesign.from_dict(value) for key, value in raw_designs.items()}
+        values["candidate_objectives"] = dict(values.get("candidate_objectives", {}))
+        values["feasibility"] = {str(key): str(value) for key, value in dict(values.get("feasibility", {})).items()}
+        return cls(**values)
+
+
+class JointRiskAllocator:
+    """Search a finite, auditable grid over predictor and segmentation choices."""
+
+    VERSION = "polyseg-sci-joint-v1"
+
+    @classmethod
+    def allocate(
+        cls,
+        candidates: Sequence[JointAuditDesignCandidate],
+        budget: float,
+        p_min: float,
+        *,
+        seed: int = 0,
+        max_conditioning: float | None = None,
+        min_coverage: float | None = None,
+    ) -> JointAuditDesign:
+        if not candidates:
+            raise ValueError("joint allocator requires at least one candidate")
+        if len({candidate.candidate_id for candidate in candidates}) != len(candidates):
+            raise ValueError("joint candidate IDs must be unique")
+        if not _strict_real(budget) or budget < 0 or not _strict_real(p_min) or not 0 <= p_min <= 1:
+            raise ValueError("invalid joint audit budget or p_min")
+        if max_conditioning is not None and (not _strict_real(max_conditioning) or max_conditioning < 0):
+            raise ValueError("max_conditioning must be finite and non-negative")
+        if min_coverage is not None and (not _strict_real(min_coverage) or not 0 <= min_coverage <= 1):
+            raise ValueError("min_coverage must be in [0,1]")
+        designs: dict[str, AuditDesign] = {}
+        objectives: dict[str, float] = {}
+        feasibility: dict[str, str] = {}
+        best_id: str | None = None
+        best_key: tuple[float, float, int, str] | None = None
+        for candidate in candidates:
+            if candidate.heldout_outcome_used:
+                feasibility[candidate.candidate_id] = "heldout_outcome_used"
+                continue
+            if max_conditioning is not None and candidate.conditioning > max_conditioning:
+                feasibility[candidate.candidate_id] = "conditioning_exceeds_limit"
+                continue
+            if min_coverage is not None and candidate.coverage < min_coverage:
+                feasibility[candidate.candidate_id] = "coverage_below_constraint"
+                continue
+            design = BernoulliRiskAllocator.allocate(
+                candidate.risks,
+                budget,
+                p_min,
+                branch_counts=candidate.branch_counts,
+                seed=seed,
+            )
+            designs[candidate.candidate_id] = design
+            if design.status != "feasible":
+                feasibility[candidate.candidate_id] = "infeasible_budget"
+                continue
+            objective = float(sum(design.risk_by_boundary.values()))
+            objectives[candidate.candidate_id] = objective
+            feasibility[candidate.candidate_id] = "feasible"
+            # Deterministic tie-break: risk, conditioning, q, candidate ID.
+            key = (objective, float(candidate.conditioning), int(candidate.q), candidate.candidate_id)
+            if best_key is None or key < best_key:
+                best_key, best_id = key, candidate.candidate_id
+        if best_id is None:
+            return JointAuditDesign(None, designs, objectives, feasibility, float(budget), float(p_min), int(seed), "infeasible_budget")
+        return JointAuditDesign(best_id, designs, objectives, feasibility, float(budget), float(p_min), int(seed), "feasible", cls.VERSION)
+
+
 def _gradient_operator(W_b: torch.Tensor, endpoint_dim: int) -> torch.Tensor:
     """Return ``A_b`` such that ``vec(delta G) = A_b delta v``."""
 
@@ -2749,6 +3398,31 @@ def compute_boundary_risk(
     )
 
 
+def gradient_risk_from_covariance(
+    covariance: torch.Tensor | Sequence[Sequence[float]],
+    gradient_metric: str | torch.Tensor | Sequence[Sequence[float]] = "frobenius",
+) -> float:
+    """Return the metric-weighted scalar risk ``tr(M C_G)``.
+
+    ``compute_gradient_risk_covariance`` intentionally returns covariance in
+    gradient coordinates.  This helper applies the separately registered PSD
+    metric without changing that covariance or discarding cross-boundary
+    off-diagonal blocks.
+    """
+    cov = torch.as_tensor(covariance, dtype=torch.float64)
+    if cov.ndim != 2 or cov.shape[0] != cov.shape[1] or not torch.isfinite(cov).all():
+        raise ValueError("gradient covariance must be a finite square matrix")
+    if not torch.allclose(cov, cov.T, atol=1e-8, rtol=0):
+        raise ValueError("gradient covariance must be symmetric")
+    if torch.any(torch.linalg.eigvalsh(cov) < -1e-8):
+        raise ValueError("gradient covariance must be positive semidefinite")
+    metric = _gradient_metric_matrix(gradient_metric, int(cov.shape[0]))
+    risk = torch.trace(metric @ cov)
+    if not torch.isfinite(risk) or float(risk) < -1e-7:
+        raise ValueError("metric-weighted gradient risk must be finite and non-negative")
+    return max(0.0, float(risk))
+
+
 def compute_gradient_risk_covariance(
     *,
     sensitivities: Sequence[torch.Tensor | Sequence[float] | Sequence[Sequence[float]]],
@@ -2775,7 +3449,10 @@ def compute_gradient_risk_covariance(
     size = operators[0].shape[0]
     if any(operator.shape != (size, dimension) for operator in operators):
         raise ValueError("sensitivity operators must have equal parameter dimensions")
-    metric = _gradient_metric_matrix(gradient_metric, size)
+    # Validate the registered metric here; apply it through
+    # gradient_risk_from_covariance so this function preserves covariance
+    # coordinates and callers can retain all off-diagonal information.
+    _gradient_metric_matrix(gradient_metric, size)
     result = torch.zeros(size, size, dtype=torch.float64)
     cross = {} if cross_boundary_covariances is None else dict(cross_boundary_covariances)
     for left, operator_left in enumerate(operators):
@@ -2798,7 +3475,6 @@ def compute_gradient_risk_covariance(
         raise ValueError("gradient covariance is not finite and symmetric")
     if torch.any(torch.linalg.eigvalsh(result) < -1e-8):
         raise ValueError("gradient covariance is not positive semidefinite")
-    _ = metric
     return result
 
 
@@ -3379,6 +4055,27 @@ class BudgetLedger:
             raise ValueError("budget ledger spent total does not match category totals")
         if expected_remaining is not None and (not _strict_real(expected_remaining) or abs(float(expected_remaining) - ledger.remaining) > 1e-8):
             raise ValueError("budget ledger remaining total does not match category totals")
+        # A serialized balance is only useful as durable evidence when its
+        # event journal can reproduce that balance.  Keep accepting legacy
+        # snapshots with no journal, but never accept a non-empty journal
+        # whose reserve/commit/release arithmetic disagrees with the totals.
+        if events:
+            replay = cls(float(payload.get("budget")))
+            for event in events:
+                category = event.get("category")
+                amount = event.get("amount")
+                reference = event.get("reference", "")
+                if category not in cls.CATEGORIES or not _strict_real(amount) or float(amount) < 0:
+                    raise ValueError("budget ledger event has an invalid category or amount")
+                if event.get("event") == "reserve":
+                    replay.reserve(category, float(amount), reference=str(reference))
+                elif event.get("event") == "commit":
+                    planned = event.get("planned")
+                    replay.commit(category, float(amount), planned=planned, reference=str(reference))
+                else:
+                    replay.release(category, float(amount), reference=str(reference))
+            if replay.consumed != ledger.consumed or replay.reserved != ledger.reserved:
+                raise ValueError("budget ledger event journal does not match category totals")
         return ledger
 
     from_dict = from_state_dict
@@ -3701,6 +4398,8 @@ def run_science_round(
     boundary_intervals: Sequence[tuple[int, int]],
     boundary_features: Sequence[Sequence[float]],
     boundary_predictions: torch.Tensor,
+    boundary_fidelity_features: Sequence[Sequence[float | None]] | torch.Tensor | None = None,
+    boundary_fidelity_mask: Sequence[Sequence[bool]] | torch.Tensor | None = None,
     terminal_values: Sequence[float],
     segment_scores: torch.Tensor,
     candidates: Sequence[QueryCandidate],
@@ -3723,10 +4422,19 @@ def run_science_round(
     terminal_cost: float = 0.0,
     terminal_evaluator_ids: Mapping[str, str] | None = None,
     terminal_evaluator_versions: Mapping[str, str] | None = None,
+    terminal_evaluator_hashes: Mapping[str, str] | None = None,
     response_probabilities: Mapping[str, float] | None = None,
     response_model_validated: bool = False,
     require_continuation_provenance: bool = False,
+    require_research_evidence: bool = False,
+    gradient_metric: str | torch.Tensor | Sequence[Sequence[float]] = "frobenius",
     round_id: str | None = None,
+    predictor: PolynomialVectorPredictor | None = None,
+    clip_baseline_predictor: bool = False,
+    baseline_bounds_version: str = "endpoint_schema",
+    score_sensitivity_mode: str = "caller_supplied_exact",
+    score_sensitivity_provenance: Mapping[str, Any] | None = None,
+    require_admitted_gradient_sketch: bool = False,
 ) -> ScienceRoundResult:
     """Execute one complete frozen-policy science round.
 
@@ -3748,6 +4456,19 @@ def run_science_round(
     # must fail before it can cause billable scientific side effects.
     _strict_bool(response_model_validated, "response_model_validated")
     _strict_bool(require_continuation_provenance, "require_continuation_provenance")
+    _strict_bool(require_research_evidence, "require_research_evidence")
+    _strict_bool(clip_baseline_predictor, "clip_baseline_predictor")
+    _strict_bool(require_admitted_gradient_sketch, "require_admitted_gradient_sketch")
+    if score_sensitivity_mode not in {"caller_supplied_exact", "validated_sketch", "unvalidated_sketch"}:
+        raise ValueError("unsupported score_sensitivity_mode")
+    if require_admitted_gradient_sketch and score_sensitivity_mode != "validated_sketch":
+        raise ValueError("research sketch admission requires score_sensitivity_mode=validated_sketch")
+    if score_sensitivity_provenance is not None and not isinstance(score_sensitivity_provenance, Mapping):
+        raise ValueError("score_sensitivity_provenance must be a mapping")
+    if require_admitted_gradient_sketch and not bool((score_sensitivity_provenance or {}).get("admitted", False)):
+        raise ValueError("research allocation requires an admitted score-sensitivity artifact")
+    if not isinstance(baseline_bounds_version, str) or not baseline_bounds_version.strip():
+        raise ValueError("baseline_bounds_version must be a non-empty string")
     ids = tuple(str(value) for value in boundary_ids)
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("boundary_ids must be unique and non-empty")
@@ -3755,6 +4476,28 @@ def run_science_round(
         raise ValueError("boundary_snapshots must cover exactly the internal boundaries")
     if len(boundary_features) != len(ids):
         raise ValueError("boundary_features must have one row per internal boundary")
+    if (boundary_fidelity_features is None) != (boundary_fidelity_mask is None):
+        raise ValueError("boundary fidelity features and mask must be supplied together")
+    fidelity_rows: list[tuple[float | None, ...]] | None = None
+    fidelity_masks: list[tuple[bool, ...]] | None = None
+    if boundary_fidelity_features is not None:
+        if isinstance(boundary_fidelity_features, torch.Tensor):
+            raw_fidelity = boundary_fidelity_features.to(dtype=torch.float64)
+        else:
+            try:
+                raw_fidelity = torch.tensor(
+                    [[0.0 if value is None else float(value) for value in row] for row in boundary_fidelity_features],
+                    dtype=torch.float64,
+                )
+            except (TypeError, ValueError, RuntimeError) as exc:
+                raise ValueError("boundary fidelity features must be a rectangular numeric/None matrix") from exc
+        raw_mask = torch.as_tensor(boundary_fidelity_mask, dtype=torch.bool)
+        if raw_fidelity.ndim != 2 or raw_mask.shape != raw_fidelity.shape or raw_fidelity.shape[0] != len(ids):
+            raise ValueError("boundary fidelity features/mask must align with internal boundaries")
+        if torch.any(raw_mask & ~torch.isfinite(raw_fidelity)) or torch.any(torch.isinf(raw_fidelity)):
+            raise ValueError("boundary fidelity features must be finite where observed")
+        fidelity_rows = [tuple(None if not bool(mask) else float(value) for value, mask in zip(row, mask_row, strict=True)) for row, mask_row in zip(raw_fidelity, raw_mask, strict=True)]
+        fidelity_masks = [tuple(bool(value) for value in row) for row in raw_mask]
     if len(boundary_intervals) != len(ids):
         raise ValueError("boundary_intervals must have one interval per internal boundary")
     if not policy_version:
@@ -3788,8 +4531,32 @@ def run_science_round(
         raise ValueError("terminal evaluator provenance does not match the endpoint schema")
     if dict(terminal_evaluator_versions) != expected_terminal_versions:
         raise ValueError("terminal evaluator provenance does not match the endpoint schema")
+    if terminal_evaluator_hashes is not None:
+        if set(terminal_evaluator_hashes) != set(schema.endpoint_ids) or any(
+            not isinstance(value, str) or not value for value in terminal_evaluator_hashes.values()
+        ):
+            raise ValueError("terminal evaluator hashes must cover every endpoint with non-empty strings")
+        if require_research_evidence:
+            expected_hashes = {
+                endpoint.endpoint_id: endpoint.evaluator_reference_hash
+                for endpoint in schema.endpoints
+            }
+            if dict(terminal_evaluator_hashes) != expected_hashes:
+                raise ValueError("terminal evaluator hashes do not match the registered endpoint schema")
+    elif require_research_evidence and any(endpoint.evaluator_reference_hash for endpoint in schema.endpoints):
+        raise ValueError("research science rounds require terminal evaluator hashes")
     if not torch.isfinite(predictions).all():
         raise ValueError("boundary_predictions must be finite")
+    raw_predictions = predictions.clone()
+    safe_predictions = predictions.clone()
+    if clip_baseline_predictor:
+        for endpoint_index, endpoint in enumerate(schema.endpoints):
+            if endpoint.valid_range is None:
+                continue
+            lower, upper = endpoint.valid_range
+            safe_predictions[1:-1, endpoint_index] = safe_predictions[1:-1, endpoint_index].clamp(
+                float(lower), float(upper)
+            )
     scores = torch.as_tensor(segment_scores, dtype=torch.float64)
     if scores.ndim == 2:
         scores = scores.unsqueeze(0)
@@ -4118,15 +4885,16 @@ def run_science_round(
                 ledger.release(category, held, reference=f"{reference}:release")
 
     predictions[-1] = terminal
+    safe_predictions[-1] = terminal
     corrected_internal, _, correction_audit = residual_correct(
-        predictions[1:-1],
+        safe_predictions[1:-1],
         decision,
         observations,
         endpoint_ids=schema.endpoint_ids,
         boundary_ids=ids,
         response_model_validated=response_model_validated,
     )
-    corrected = predictions.clone()
+    corrected = safe_predictions.clone()
     corrected[1:-1] = corrected_internal
     gradient = segment_score_gradient(scores, corrected.unsqueeze(0)).squeeze(0)
     dependence_diagnostics = None
@@ -4138,7 +4906,7 @@ def run_science_round(
         residual_rows = (
             torch.as_tensor(oof_residuals, dtype=torch.float64)
             if oof_residuals is not None
-            else predictions[1:-1] - corrected[1:-1]
+            else safe_predictions[1:-1] - corrected[1:-1]
         )
         if residual_rows.shape != (len(ids), schema.dimension):
             raise ValueError("dependence residuals must align with internal boundaries and endpoints")
@@ -4153,6 +4921,20 @@ def run_science_round(
         audit, results = boundary_results[boundary_id]
         selected = {endpoint_id: f"{boundary_id}::{endpoint_id}" in decision.selected_ids for endpoint_id in schema.endpoint_ids}
         probabilities = {endpoint_id: float(decision.inclusion_probabilities.get(f"{boundary_id}::{endpoint_id}", 0.0)) for endpoint_id in schema.endpoint_ids}
+        joint_probabilities = {
+            pair_key: float(decision.pair_inclusion_probabilities[pair_key])
+            for left, right in combinations(schema.endpoint_ids, 2)
+            for pair_key in ("::".join((f"{boundary_id}::{left}", f"{boundary_id}::{right}")),)
+            if pair_key in decision.pair_inclusion_probabilities
+        }
+        effective_probabilities = {
+            endpoint_id: (
+                float(probabilities[endpoint_id]) * float(decision.response_probabilities[f"{boundary_id}::{endpoint_id}"])
+                if f"{boundary_id}::{endpoint_id}" in decision.response_probabilities
+                else None
+            )
+            for endpoint_id in schema.endpoint_ids
+        }
         aggregate_status = (
             "not_selected"
             if not results
@@ -4208,11 +4990,28 @@ def run_science_round(
             for candidate in decision.candidates
             if candidate.boundary_id == boundary_id
         }
+        evidence_state = {
+            "correction_audit": correction_audit,
+            "restore_evidence_kind": audit.evidence_kind,
+            "restore_research_eligible": audit.research_eligible,
+            "continuation_modes": continuation_modes.get(boundary_id, ()),
+            "continuation_research_eligible": continuation_research_eligible.get(boundary_id, False),
+        }
+        boundary_score_gradient = scores[0, index - 1] - scores[0, index]
+        if isinstance(gradient_metric, str):
+            sensitivity_metric_version = f"polyseg-sci-gradient-metric:{gradient_metric}"
+        else:
+            sensitivity_metric_version = f"polyseg-sci-gradient-metric:{content_hash(torch.as_tensor(gradient_metric, dtype=torch.float64).tolist())}"
         records.append(BoundaryRecord(
             boundary_id=boundary_id, trajectory_id=snapshot.trajectory_id, segment_id=index - 1,
             start=start, end=end, duration=end - start, boundary_type="science_round", snapshot=snapshot,
             feature_vector=tuple(float(value) for value in boundary_features[index - 1]),
-            prediction=tuple(float(value) for value in predictions[index]),
+            fidelity_features=None if fidelity_rows is None else fidelity_rows[index - 1],
+            fidelity_feature_mask=None if fidelity_masks is None else fidelity_masks[index - 1],
+            prediction=tuple(float(value) for value in raw_predictions[index]),
+            safe_prediction=tuple(float(value) for value in safe_predictions[index]),
+            baseline_clip_policy=("endpoint_schema_clip" if clip_baseline_predictor else "disabled"),
+            baseline_bounds_version=(baseline_bounds_version if clip_baseline_predictor else ""),
             oof_residual=None if oof_residuals is None else tuple(oof_residuals[index - 1]),
             query_selected=selected, query_inclusion_probability=probabilities,
             branch_count={
@@ -4229,19 +5028,18 @@ def run_science_round(
                 endpoint_id: decision.response_probabilities.get(f"{boundary_id}::{endpoint_id}")
                 for endpoint_id in schema.endpoint_ids
             },
+            joint_inclusion_probability=joint_probabilities,
+            effective_inclusion_probability=effective_probabilities,
             valid_observation={endpoint_id: f"{boundary_id}::{endpoint_id}" in observations for endpoint_id in schema.endpoint_ids},
             boundary_state_ref=snapshot.digest,
-            evidence_state={
-                "correction_audit": correction_audit,
-                "restore_evidence_kind": audit.evidence_kind,
-                "restore_research_eligible": audit.research_eligible,
-                "continuation_modes": continuation_modes.get(boundary_id, ()),
-                "continuation_research_eligible": continuation_research_eligible.get(boundary_id, False),
-            },
+            evidence_state=evidence_state,
+            evidence_state_ref=content_hash(evidence_state),
             remaining_execution_budget=snapshot.execution_budget_remaining,
             branch_policy_version={endpoint_id: policy_version for endpoint_id in schema.endpoint_ids if selected[endpoint_id]},
             branch_rng_id={endpoint_id: ",".join(result.rng_id for result in results) for endpoint_id in schema.endpoint_ids if selected[endpoint_id]},
             gradient_risk=risk_for_boundary,
+            score_gradient=tuple(float(value) for value in boundary_score_gradient.detach().cpu().tolist()),
+            sensitivity_metric_version=sensitivity_metric_version,
         ))
 
     verification = PolySegSciVerifier().verify(
@@ -4250,8 +5048,13 @@ def run_science_round(
         decisions=(decision,),
         observations=observations,
         feature_map=feature_map,
+        predictor=predictor,
         policy_version=policy_version,
         terminal_evaluator_versions=terminal_evaluator_versions,
+        terminal_evaluator_hashes=terminal_evaluator_hashes,
+        boundary_records=tuple(records),
+        gradient_metric=gradient_metric,
+        require_research_evidence=require_research_evidence,
     )
     return ScienceRoundResult(
         corrected_boundary_values=corrected,
@@ -4284,6 +5087,17 @@ def run_science_round(
             },
             "require_continuation_provenance": bool(require_continuation_provenance),
             "dependence": dependence_diagnostics,
+            "baseline_clip_policy": ("endpoint_schema_clip" if clip_baseline_predictor else "disabled"),
+            "baseline_bounds_version": (baseline_bounds_version if clip_baseline_predictor else ""),
+            "score_sensitivity_mode": score_sensitivity_mode,
+            "score_sensitivity_provenance": None if score_sensitivity_provenance is None else dict(score_sensitivity_provenance),
+            "require_admitted_gradient_sketch": require_admitted_gradient_sketch,
+            "sensitivity_metric_version": (
+                f"polyseg-sci-gradient-metric:{gradient_metric}"
+                if isinstance(gradient_metric, str)
+                else f"polyseg-sci-gradient-metric:{content_hash(torch.as_tensor(gradient_metric, dtype=torch.float64).tolist())}"
+            ),
+            "score_gradient_source": "caller_supplied_segment_scores",
         },
         covariance_by_boundary=covariance_by_boundary,
     )
@@ -4793,6 +5607,11 @@ class MultiFidelityCalibrator:
         endpoint_ids: Sequence[str] | None = None,
         valid_mask: Sequence[Sequence[bool]] | torch.Tensor | None = None,
         interval: float = 1.96,
+        heldout_low_fidelity: Sequence[Sequence[float]] | torch.Tensor | None = None,
+        heldout_high_fidelity: Sequence[Sequence[float]] | torch.Tensor | None = None,
+        heldout_valid_mask: Sequence[Sequence[bool]] | torch.Tensor | None = None,
+        domain_labels: Sequence[str] | None = None,
+        heldout_domain_labels: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Report calibration for every endpoint and their residual dependence.
 
@@ -4837,6 +5656,38 @@ class MultiFidelityCalibrator:
             raise ValueError("observed calibration values must be finite")
         if not _strict_real(interval) or not 0 < interval:
             raise ValueError("interval must be finite and positive")
+        heldout_low = heldout_high = heldout_mask = None
+        if heldout_low_fidelity is not None or heldout_high_fidelity is not None:
+            if heldout_low_fidelity is None or heldout_high_fidelity is None:
+                raise ValueError("held-out vector calibration requires both fidelity arrays")
+            heldout_low = torch.as_tensor(heldout_low_fidelity, dtype=torch.float64)
+            heldout_high = torch.as_tensor(heldout_high_fidelity, dtype=torch.float64)
+            if heldout_low.ndim == 1:
+                heldout_low = heldout_low.unsqueeze(1)
+            if heldout_high.ndim == 1:
+                heldout_high = heldout_high.unsqueeze(1)
+            if heldout_low.shape != heldout_high.shape or heldout_low.ndim != 2 or heldout_low.shape[1] != dimension:
+                raise ValueError("held-out vector calibration arrays must have shape [N, R]")
+            if heldout_valid_mask is None:
+                heldout_mask = torch.ones_like(heldout_low, dtype=torch.bool)
+            elif isinstance(heldout_valid_mask, torch.Tensor):
+                if heldout_valid_mask.dtype != torch.bool:
+                    raise ValueError("heldout_valid_mask must contain booleans")
+                heldout_mask = heldout_valid_mask
+            else:
+                raw_heldout_mask = tuple(heldout_valid_mask)
+                if any(not isinstance(value, bool) for row in raw_heldout_mask for value in row):
+                    raise ValueError("heldout_valid_mask must contain booleans")
+                heldout_mask = torch.as_tensor(raw_heldout_mask, dtype=torch.bool)
+            if heldout_mask.shape != heldout_low.shape or torch.any(heldout_mask & (~torch.isfinite(heldout_low) | ~torch.isfinite(heldout_high))):
+                raise ValueError("held-out vector calibration mask/values are invalid")
+        if domain_labels is not None and len(domain_labels) != n_rows:
+            raise ValueError("domain_labels must align with calibration rows")
+        if heldout_domain_labels is not None:
+            if heldout_low is None or len(heldout_domain_labels) != heldout_low.shape[0]:
+                raise ValueError("heldout_domain_labels must align with held-out rows")
+        if (domain_labels is None) != (heldout_domain_labels is None):
+            raise ValueError("domain_labels and heldout_domain_labels must be supplied together")
         endpoint_reports: dict[str, dict[str, float | int]] = {}
         residuals = torch.full_like(high, float("nan"))
         for index, endpoint_id in enumerate(ids):
@@ -4845,6 +5696,11 @@ class MultiFidelityCalibrator:
                 high[:, index],
                 valid_mask=mask[:, index],
                 interval=interval,
+                heldout_low_fidelity=None if heldout_low is None else heldout_low[:, index],
+                heldout_high_fidelity=None if heldout_high is None else heldout_high[:, index],
+                heldout_valid_mask=None if heldout_mask is None else heldout_mask[:, index],
+                domain_labels=domain_labels,
+                heldout_domain_labels=heldout_domain_labels,
             )
             endpoint_reports[endpoint_id] = report
             observed = mask[:, index]
@@ -4890,6 +5746,8 @@ class MultiFidelityCalibrator:
             "pair_counts": pair_counts,
             "residual_covariance": covariance,
             "residual_correlation": correlation,
+            "heldout_row_count": None if heldout_low is None else int(heldout_low.shape[0]),
+            "domain_shift_available": bool(domain_labels is not None),
         }
 
 
@@ -5148,6 +6006,8 @@ class ScoreGradientSketcher:
         self.parameter_dimension: int | None = None
         self._projection: torch.Tensor | None = None
         self._fitted_parameter_names: tuple[str, ...] | None = None
+        self.admission_report: dict[str, Any] | None = None
+        self.admitted: bool = False
 
     def _resolve_names(self, model: torch.nn.Module) -> tuple[str, ...]:
         named = dict(model.named_parameters())
@@ -5262,6 +6122,20 @@ class ScoreGradientSketcher:
             rank_correlation = float(torch.corrcoef(torch.stack((exact_rank, sketch_rank)))[0, 1])
             if not math.isfinite(rank_correlation):
                 rank_correlation = 1.0
+        # Projection quality is reported in the same terms used by the v6
+        # audit design: norm/risk ordering and direction agreement.  The
+        # projected vector lives in a different coordinate space, so cosine
+        # is computed after comparing pairwise boundary sensitivities.
+        exact_pair = exact @ exact.T
+        sketch_pair = projected @ projected.T
+        exact_diag = torch.diag(exact_pair).clamp_min(torch.finfo(torch.float64).eps).sqrt()
+        sketch_diag = torch.diag(sketch_pair).clamp_min(torch.finfo(torch.float64).eps).sqrt()
+        exact_cosine = exact_pair / (exact_diag[:, None] * exact_diag[None, :])
+        sketch_cosine = sketch_pair / (sketch_diag[:, None] * sketch_diag[None, :])
+        direction_error = float(torch.mean((exact_cosine - sketch_cosine).abs()))
+        risk_order_agreement = float(
+            (torch.argsort(exact_norm, descending=True) == torch.argsort(sketch_norm, descending=True)).to(torch.float64).mean()
+        )
         return {
             "version": self.VERSION,
             "validated": True,
@@ -5271,9 +6145,59 @@ class ScoreGradientSketcher:
             "mean_relative_norm_error": float(relative_error.mean()),
             "max_relative_norm_error": float(relative_error.max()),
             "spearman_rank_correlation": rank_correlation,
+            "pairwise_direction_cosine_mae": direction_error,
+            "risk_ranking_exact_match_fraction": risk_order_agreement,
             "seed": self.seed,
             "checkpoint_hash": self.checkpoint_hash,
         }
+
+    def admit(
+        self,
+        exact_scores: torch.Tensor | Sequence[Sequence[float]],
+        *,
+        max_relative_norm_error: float = 0.25,
+        min_rank_correlation: float = 0.8,
+        max_direction_cosine_mae: float = 0.2,
+        min_risk_ranking_agreement: float = 0.8,
+        calibration_batch_hash: str = "",
+    ) -> dict[str, Any]:
+        """Validate and durably admit this sketch for allocation use.
+
+        Admission is intentionally explicit: fitting or calling ``validate``
+        alone does not make a sketch research-eligible.  The report binds the
+        calibration batch and the actor checkpoint carried by this sketch.
+        """
+        if not self.fitted:
+            raise ValueError("score sketcher must be fitted before admission")
+        thresholds = (max_relative_norm_error, min_rank_correlation, max_direction_cosine_mae, min_risk_ranking_agreement)
+        if not all(_strict_real(value) for value in thresholds) or max_relative_norm_error < 0 or max_direction_cosine_mae < 0 or not 0 <= min_rank_correlation <= 1 or not 0 <= min_risk_ranking_agreement <= 1:
+            raise ValueError("invalid score sketch admission thresholds")
+        if not isinstance(calibration_batch_hash, str) or not calibration_batch_hash:
+            raise ValueError("calibration_batch_hash is required for sketch admission")
+        report = self.validate(exact_scores)
+        report.update({
+            "calibration_batch_hash": calibration_batch_hash,
+            "max_relative_norm_error_threshold": float(max_relative_norm_error),
+            "min_rank_correlation_threshold": float(min_rank_correlation),
+            "max_direction_cosine_mae_threshold": float(max_direction_cosine_mae),
+            "min_risk_ranking_agreement_threshold": float(min_risk_ranking_agreement),
+        })
+        admitted = (
+            report["max_relative_norm_error"] <= max_relative_norm_error
+            and report["spearman_rank_correlation"] >= min_rank_correlation
+            and report["pairwise_direction_cosine_mae"] <= max_direction_cosine_mae
+            and report["risk_ranking_exact_match_fraction"] >= min_risk_ranking_agreement
+        )
+        report["admitted"] = bool(admitted)
+        self.admission_report = report
+        self.admitted = bool(admitted)
+        return dict(report)
+
+    def require_admitted(self, *, checkpoint_hash: str | None = None) -> None:
+        if not self.admitted or not isinstance(self.admission_report, Mapping):
+            raise ValueError("score sketch has not been admitted against an exact calibration batch")
+        if checkpoint_hash is not None and str(checkpoint_hash) != self.checkpoint_hash:
+            raise ValueError("score sketch admission checkpoint hash mismatch")
 
     def state_dict(self) -> dict[str, Any]:
         if not self.fitted:
@@ -5288,6 +6212,8 @@ class ScoreGradientSketcher:
             "checkpoint_hash": self.checkpoint_hash,
             "parameter_dimension": self.parameter_dimension,
             "projection": self._projection.tolist() if self._projection is not None else None,
+            "admission_report": None if self.admission_report is None else dict(self.admission_report),
+            "admitted": self.admitted,
         }
 
     @classmethod
@@ -5334,6 +6260,13 @@ class ScoreGradientSketcher:
         sketcher.parameter_dimension = dimension
         sketcher._projection = projection
         sketcher._fitted_parameter_names = selected_names
+        report = payload.get("admission_report")
+        if report is not None and not isinstance(report, Mapping):
+            raise ValueError("invalid score sketch admission report")
+        sketcher.admission_report = None if report is None else dict(report)
+        sketcher.admitted = bool(payload.get("admitted", False))
+        if sketcher.admitted and sketcher.admission_report is None:
+            raise ValueError("admitted score sketch is missing its admission report")
         return sketcher
 
 
@@ -6192,6 +7125,7 @@ class ScienceCheckpointState:
     # retaining it here lets a driver restore an unfitted runtime without
     # silently re-fitting normalization from a later batch.
     fidelity_feature_map: FidelityFeatureMapContract | None = None
+    joint_design: JointAuditDesign | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.schema, EndpointSchema) or not isinstance(self.feature_map, FeatureMapContract):
@@ -6209,6 +7143,8 @@ class ScienceCheckpointState:
             self.fidelity_feature_map = self.predictor.fidelity_feature_map
             if self.fidelity_feature_map is not None and self.fidelity_feature_map.slot_ids != expected_fidelity_slots:
                 raise ValueError("science predictor fidelity feature slots do not match endpoint schema")
+        if self.joint_design is not None and not isinstance(self.joint_design, JointAuditDesign):
+            raise ValueError("science checkpoint joint_design must be JointAuditDesign")
         if self.predictor is not None:
             if self.predictor.schema.fingerprint != self.schema.fingerprint:
                 raise ValueError("science predictor schema does not match checkpoint schema")
@@ -6270,6 +7206,7 @@ class ScienceCheckpointState:
             "sidecar_location": self.sidecar_location,
             "provenance": _canonical(dict(self.provenance)),
             "prior_data": _canonical(dict(self.prior_data)),
+            "joint_design": self.joint_design.to_dict() if self.joint_design is not None else None,
         }
 
     @classmethod
@@ -6331,6 +7268,11 @@ class ScienceCheckpointState:
             sidecar_location=str(payload.get("sidecar_location", "")),
             provenance=dict(payload.get("provenance", {})),
             prior_data=dict(payload.get("prior_data", {})),
+            joint_design=(
+                JointAuditDesign.from_dict(payload["joint_design"])
+                if payload.get("joint_design") is not None
+                else None
+            ),
         )
 
     from_dict = from_state_dict
@@ -6398,6 +7340,7 @@ class PolySegScienceRuntime:
         heldout_manifest: Mapping[str, Any] | None = None,
         evaluator_hashes: Mapping[str, str] | None = None,
         sidecar_location: str = "",
+        feature_projector: FrozenFeatureProjector | None = None,
     ):
         if not isinstance(schema, EndpointSchema) or not isinstance(feature_map, FeatureMapContract):
             raise ValueError("science runtime requires endpoint and feature-map contracts")
@@ -6414,6 +7357,7 @@ class PolySegScienceRuntime:
             basis=basis,
             ridge_lambda=ridge_lambda,
             fidelity_feature_map=fidelity_feature_map,
+            feature_projector=feature_projector,
         )
         self.sampler = BudgetedQuerySampler()
         self.dependence = dependence or ScienceDependenceState(hac_lag=2, block_size=1)
@@ -7117,6 +8061,7 @@ class PolySegScienceRuntime:
             raise ValueError("science round requires boundary_features for runtime prediction")
         prepared["schema"] = self.schema
         prepared["feature_map"] = self.feature_map
+        prepared["predictor"] = self.predictor
         boundary_fidelity_features = prepared.pop("boundary_fidelity_features", None)
         boundary_fidelity_mask = prepared.pop("boundary_fidelity_mask", None)
         if boundary_fidelity_features is None and "fidelity_features" in prepared:
@@ -7128,6 +8073,12 @@ class PolySegScienceRuntime:
             boundary_fidelity_features,
             boundary_fidelity_mask,
         )
+        if boundary_fidelity_features is not None:
+            # Keep the frozen LF/MF rows in the round envelope so the
+            # resulting boundary sidecar records exactly which auxiliary
+            # observations were available at prediction time.
+            prepared["boundary_fidelity_features"] = boundary_fidelity_features
+            prepared["boundary_fidelity_mask"] = boundary_fidelity_mask
         # ``run_science_round`` keeps the initial and terminal rows outside
         # the internal-boundary feature matrix.  A production round must
         # therefore provide both endpoint feature rows explicitly; the
@@ -7227,6 +8178,7 @@ class PolySegScienceRuntime:
             heldout_manifest=state.heldout_manifest,
             evaluator_hashes=state.evaluator_hashes,
             sidecar_location=state.sidecar_location,
+            feature_projector=state.predictor.feature_projector,
         )
         runtime.predictor = state.predictor
         runtime.sampler = state.sampler
@@ -7288,6 +8240,10 @@ class VerificationResult:
     passed: bool
     reasons: tuple[str, ...]
     checked_fields: tuple[str, ...]
+    # Eligibility is intentionally layered: a structurally valid engineering
+    # round may still lack OOF or durable restore evidence required for a
+    # scientific claim.
+    eligibility: Mapping[str, bool] = field(default_factory=dict)
 
 
 class PolySegSciVerifier:
@@ -7303,15 +8259,89 @@ class PolySegSciVerifier:
         feature_map: FeatureMapContract,
         policy_version: str,
         terminal_evaluator_versions: Mapping[str, str] | None = None,
+        terminal_evaluator_hashes: Mapping[str, str] | None = None,
+        boundary_records: Sequence[BoundaryRecord] | None = None,
+        predictor: PolynomialVectorPredictor | None = None,
+        gradient_metric: str | torch.Tensor | Sequence[Sequence[float]] = "frobenius",
+        require_research_evidence: bool = False,
     ) -> VerificationResult:
         reasons: list[str] = []
-        checked = ["endpoint_schema", "budget_ledger", "query_propensity", "observation_status", "feature_map"]
+        checked = [
+            "endpoint_schema", "budget_ledger", "query_propensity", "observation_status",
+            "feature_map", "pair_propensity", "branch_count", "restore_evidence",
+            "branch_provenance", "predictor_oof", "gradient_metric",
+        ]
+        _strict_bool(require_research_evidence, "require_research_evidence")
         if ledger.spent + ledger.reserved_total > ledger.budget + 1e-8:
             reasons.append("budget_exceeded")
         if feature_map.version != FEATURE_MAP_VERSION or not feature_map.fingerprint:
             reasons.append("feature_map_contract_invalid")
+        if require_research_evidence and not feature_map.training_split_hash:
+            reasons.append("feature_map_training_split_hash_missing")
+        if schema.schema_version != ENDPOINT_SCHEMA_VERSION:
+            reasons.append("endpoint_schema_version_invalid")
+        if require_research_evidence:
+            for endpoint in schema.endpoints:
+                if endpoint.proxy_only:
+                    reasons.append(f"proxy_only_endpoint_not_research_gold:{endpoint.endpoint_id}")
+                    continue
+                if not endpoint.evaluator_reference_hash:
+                    reasons.append(f"endpoint_evaluator_hash_missing:{endpoint.endpoint_id}")
+                if any(
+                    fidelity.level in {"LF", "MF"} and fidelity.calibrated_to_hf
+                    for fidelity in endpoint.fidelities
+                ) and not endpoint.calibration_dataset_hash:
+                    reasons.append(f"endpoint_calibration_hash_missing:{endpoint.endpoint_id}")
         if not policy_version:
             reasons.append("missing_policy_version")
+        try:
+            metric_size = 1
+            if isinstance(gradient_metric, str):
+                if gradient_metric not in {"frobenius", "identity", "trace"}:
+                    reasons.append("gradient_metric_invalid")
+            else:
+                metric = torch.as_tensor(gradient_metric, dtype=torch.float64)
+                if metric.ndim != 2 or metric.shape[0] != metric.shape[1] or not torch.isfinite(metric).all():
+                    reasons.append("gradient_metric_invalid")
+                elif not torch.allclose(metric, metric.T, atol=1e-10, rtol=0) or torch.any(torch.linalg.eigvalsh(metric) < -1e-9):
+                    reasons.append("gradient_metric_not_psd")
+                metric_size = int(metric.shape[0])
+        except (TypeError, ValueError, RuntimeError):
+            reasons.append("gradient_metric_invalid")
+        if predictor is not None:
+            if not predictor.frozen:
+                reasons.append("predictor_not_frozen")
+            if predictor.schema.fingerprint != schema.fingerprint or predictor.feature_map.fingerprint != feature_map.fingerprint:
+                reasons.append("predictor_contract_mismatch")
+            if require_research_evidence and predictor.oof_predictions is None:
+                reasons.append("predictor_oof_missing")
+            if predictor.oof_predictions is not None:
+                if not predictor.oof_fold_manifest:
+                    reasons.append("predictor_oof_fold_manifest_missing")
+                elif predictor.fit_groups:
+                    unique_groups = {str(group) for group in predictor.fit_groups}
+                    covered_rows: list[int] = []
+                    for fold in predictor.oof_fold_manifest:
+                        held = {str(group) for group in fold.get("held_out_groups", ())}
+                        training = {str(group) for group in fold.get("training_groups", ())}
+                        rows = fold.get("held_out_row_indices", ())
+                        if not held or held & training or training != unique_groups - held:
+                            reasons.append("predictor_oof_fold_leakage")
+                            continue
+                        if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+                            reasons.append("predictor_oof_fold_manifest_invalid")
+                            continue
+                        for row in rows:
+                            if isinstance(row, bool) or not isinstance(row, int) or not 0 <= row < len(predictor.fit_groups):
+                                reasons.append("predictor_oof_fold_manifest_invalid")
+                                continue
+                            if str(predictor.fit_groups[row]) not in held:
+                                reasons.append("predictor_oof_fold_manifest_invalid")
+                            covered_rows.append(row)
+                    if sorted(covered_rows) != list(range(len(predictor.fit_groups))):
+                        reasons.append("predictor_oof_fold_coverage")
+        elif require_research_evidence:
+            reasons.append("predictor_missing")
         all_candidates: dict[str, QueryCandidate] = {}
         for decision in decisions:
             decision_keys = [self._candidate_key(candidate) for candidate in decision.candidates]
@@ -7386,6 +8416,117 @@ class PolySegSciVerifier:
         for key in observations:
             if key not in all_candidates:
                 reasons.append(f"observation_not_in_query_candidates:{key}")
+        if boundary_records is not None:
+            record_ids = [record.boundary_id for record in boundary_records if isinstance(record, BoundaryRecord)]
+            if len(record_ids) != len(set(record_ids)):
+                reasons.append("duplicate_boundary_record")
+            intervals_by_trajectory: dict[str, list[tuple[int, int, str]]] = {}
+            for record in boundary_records:
+                if not isinstance(record, BoundaryRecord):
+                    reasons.append("boundary_record_invalid")
+                    continue
+                if len(record.feature_vector) != feature_map.dimension or len(record.prediction) != schema.dimension:
+                    reasons.append(f"boundary_shape_mismatch:{record.boundary_id}")
+                if record.score_gradient is not None and (
+                    not record.score_gradient or any(not _strict_real(value) for value in record.score_gradient)
+                ):
+                    reasons.append(f"boundary_score_gradient_invalid:{record.boundary_id}")
+                if require_research_evidence and (
+                    record.score_gradient is None or not record.sensitivity_metric_version
+                ):
+                    reasons.append(f"boundary_sensitivity_provenance_missing:{record.boundary_id}")
+                if record.oof_residual is not None and len(record.oof_residual) != schema.dimension:
+                    reasons.append(f"boundary_oof_shape_mismatch:{record.boundary_id}")
+                if record.boundary_state_ref != record.snapshot.digest:
+                    reasons.append(f"boundary_state_ref_mismatch:{record.boundary_id}")
+                if record.evidence_state_ref is not None:
+                    try:
+                        if record.evidence_state_ref != content_hash(record.evidence_state):
+                            reasons.append(f"evidence_state_ref_mismatch:{record.boundary_id}")
+                    except (TypeError, ValueError):
+                        reasons.append(f"evidence_state_unhashable:{record.boundary_id}")
+                if require_research_evidence and (
+                    record.snapshot.feature_map_hash != feature_map.fingerprint
+                    or record.snapshot.feature_map_version != feature_map.version
+                ):
+                    reasons.append(f"boundary_feature_contract_mismatch:{record.boundary_id}")
+                if require_research_evidence and not record.evidence_state_ref:
+                    reasons.append(f"boundary_evidence_state_ref_missing:{record.boundary_id}")
+                intervals_by_trajectory.setdefault(record.trajectory_id, []).append((record.start, record.end, record.boundary_id))
+                endpoint_set = set(schema.endpoint_ids)
+                for name, mapping in (
+                    ("query_selected", record.query_selected),
+                    ("query_inclusion_probability", record.query_inclusion_probability),
+                    ("branch_count", record.branch_count),
+                    ("branch_status", record.branch_status),
+                    ("gold_or_proxy", record.gold_or_proxy),
+                    ("gold_score", record.gold_score),
+                    ("failure_reason", record.failure_reason),
+                    ("response_probability", record.response_probability),
+                    ("valid_observation", record.valid_observation),
+                    ("effective_inclusion_probability", record.effective_inclusion_probability),
+                ):
+                    if name != "effective_inclusion_probability" and set(mapping) != endpoint_set:
+                        reasons.append(f"boundary_{name}_coverage:{record.boundary_id}")
+                for endpoint_id, selected in record.query_selected.items():
+                    key = f"{record.boundary_id}::{endpoint_id}"
+                    p = float(record.query_inclusion_probability.get(endpoint_id, 0.0))
+                    if selected and p <= 0:
+                        reasons.append(f"boundary_selected_nonpositive_propensity:{key}")
+                    n = int(record.branch_count.get(endpoint_id, 0))
+                    status = record.branch_status.get(endpoint_id, "")
+                    if selected and status == "completed" and n < 1:
+                        reasons.append(f"boundary_completed_without_branch_count:{key}")
+                    if selected and record.branch_policy_version.get(endpoint_id) not in {None, policy_version}:
+                        reasons.append(f"boundary_policy_version_mismatch:{key}")
+                    if selected and status == "completed" and not record.branch_rng_id.get(endpoint_id):
+                        reasons.append(f"boundary_rng_missing:{key}")
+                    response_probability = record.response_probability.get(endpoint_id)
+                    expected_effective = None if response_probability is None else p * float(response_probability)
+                    actual_effective = record.effective_inclusion_probability.get(endpoint_id)
+                    if actual_effective is None:
+                        if expected_effective is not None:
+                            reasons.append(f"boundary_effective_propensity_missing:{key}")
+                    elif expected_effective is None or abs(float(actual_effective) - expected_effective) > 1e-8:
+                        reasons.append(f"boundary_effective_propensity_mismatch:{key}")
+                    evidence = record.evidence_state if isinstance(record.evidence_state, Mapping) else {}
+                    evidence_kind = evidence.get("restore_evidence_kind", "unspecified")
+                    if require_research_evidence and selected and evidence_kind != "durable":
+                        reasons.append(f"boundary_restore_not_durable:{record.boundary_id}")
+                    if require_research_evidence and selected and evidence.get("restore_research_eligible") is not True:
+                        reasons.append(f"boundary_restore_attestation_missing:{record.boundary_id}")
+                if record.remaining_execution_budget is not None and record.remaining_execution_budget > record.snapshot.execution_budget_remaining + 1e-9:
+                    reasons.append(f"boundary_budget_increased:{record.boundary_id}")
+            for trajectory_id, intervals in intervals_by_trajectory.items():
+                ordered = sorted(intervals)
+                if any(left[1] > right[0] for left, right in zip(ordered, ordered[1:])):
+                    reasons.append(f"boundary_interval_overlap:{trajectory_id}")
+            for record in boundary_records:
+                if not isinstance(record, BoundaryRecord):
+                    continue
+                for pair_key in record.joint_inclusion_probability:
+                    parts = pair_key.split("::")
+                    if (
+                        len(parts) != 4
+                        or parts[0] != record.boundary_id
+                        or parts[2] != record.boundary_id
+                        or parts[1] not in schema.endpoint_ids
+                        or parts[3] not in schema.endpoint_ids
+                        or parts[1] == parts[3]
+                    ):
+                        reasons.append(f"boundary_joint_propensity_key_invalid:{record.boundary_id}")
+            if require_research_evidence and not boundary_records:
+                reasons.append("boundary_records_missing")
+        if require_research_evidence:
+            if not ledger.events:
+                reasons.append("ledger_journal_missing")
+            else:
+                try:
+                    replayed = BudgetLedger.from_state_dict(ledger.to_dict())
+                    if replayed.consumed != ledger.consumed or replayed.reserved != ledger.reserved:
+                        reasons.append("ledger_journal_mismatch")
+                except (TypeError, ValueError, KeyError):
+                    reasons.append("ledger_journal_invalid")
         if terminal_evaluator_versions is not None:
             for endpoint in schema.endpoints:
                 if endpoint.proxy_only:
@@ -7394,7 +8535,35 @@ class PolySegSciVerifier:
                 hf = next(f for f in endpoint.fidelities if f.fidelity_id == endpoint.hf_fidelity_id)
                 if terminal_evaluator_versions.get(endpoint.endpoint_id) != hf.evaluator_version:
                     reasons.append(f"terminal_evaluator_version_mismatch:{endpoint.endpoint_id}")
-        return VerificationResult(not reasons, tuple(sorted(set(reasons))), tuple(checked))
+        if terminal_evaluator_hashes is not None:
+            for endpoint in schema.endpoints:
+                declared = endpoint.evaluator_reference_hash
+                if declared and terminal_evaluator_hashes.get(endpoint.endpoint_id) != declared:
+                    reasons.append(f"terminal_evaluator_hash_mismatch:{endpoint.endpoint_id}")
+        elif require_research_evidence and any(endpoint.evaluator_reference_hash for endpoint in schema.endpoints):
+            reasons.append("terminal_evaluator_hashes_missing")
+        unique_reasons = tuple(sorted(set(reasons)))
+        engineering_valid = not any(reason in {"budget_exceeded", "endpoint_schema_invalid", "feature_map_contract_invalid"} for reason in unique_reasons)
+        estimator_valid = engineering_valid and not any(
+            reason.startswith(("selected_propensity", "invalid_propensity", "planned_query", "predictor_oof", "predictor_contract"))
+            for reason in unique_reasons
+        )
+        restore_valid = estimator_valid and not any(
+            reason.startswith(("boundary_restore", "boundary_rng", "boundary_policy", "boundary_budget"))
+            for reason in unique_reasons
+        )
+        research_eligible = restore_valid and not unique_reasons
+        return VerificationResult(
+            not unique_reasons,
+            unique_reasons,
+            tuple(checked),
+            {
+                "engineering_valid": engineering_valid,
+                "estimator_valid": estimator_valid,
+                "restore_valid": restore_valid,
+                "research_eligible": research_eligible,
+            },
+        )
 
     @staticmethod
     def _candidate_key(candidate: QueryCandidate) -> str:
@@ -7425,6 +8594,7 @@ __all__ = [
     "SegmentBoundary",
     "CausalSegmenter",
     "FeatureMapContract",
+    "FrozenFeatureProjector",
     "FidelityFeatureMapContract",
     "PolynomialVectorPredictor",
     "BoundarySnapshot",
@@ -7437,8 +8607,12 @@ __all__ = [
     "estimate_boundary_error_covariance",
     "compute_boundary_risk",
     "compute_gradient_risk_covariance",
+    "gradient_risk_from_covariance",
     "AuditDesign",
     "BernoulliRiskAllocator",
+    "JointAuditDesignCandidate",
+    "JointAuditDesign",
+    "JointRiskAllocator",
     "QueryCandidate",
     "QueryDecision",
     "BudgetedQuerySampler",

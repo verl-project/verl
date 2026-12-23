@@ -338,6 +338,9 @@ class OpenAI4STrajectoryAdapter:
         token_count: int,
         tool_return_positions: Sequence[int] | None = None,
         event_positions: Sequence[int] | None = None,
+        event_ids: Sequence[str] | None = None,
+        event_timestamps: Sequence[float] | None = None,
+        event_state_hashes: Sequence[str] | None = None,
     ) -> tuple[tuple[bool, ...], tuple[SegmentBoundary, ...]]:
         """Derive token-aligned causal boundaries from the ledger records."""
 
@@ -347,6 +350,9 @@ class OpenAI4STrajectoryAdapter:
                 mask,
                 tool_return_positions=tool_return_positions,
                 event_positions=event_positions,
+                event_ids=event_ids,
+                event_timestamps=event_timestamps,
+                event_state_hashes=event_state_hashes,
             )
         )
         return mask, boundaries
@@ -470,6 +476,12 @@ class OpenAI4STrajectoryAdapter:
                     "feature_map_version": self.feature_map.version,
                     "feature_map_hash": self.feature_map.fingerprint,
                     "segment_rule_version": self.segmenter.rule_version,
+                    "endpoint_schema_hash": self.schema.fingerprint,
+                    "evaluator_hashes": {
+                        endpoint.endpoint_id: endpoint.evaluator_reference_hash
+                        for endpoint in self.schema.endpoints
+                        if endpoint.evaluator_reference_hash
+                    },
                 },
             )
         )
@@ -500,6 +512,12 @@ class OpenAI4STrajectoryAdapter:
             segment_rule_version=self.segmenter.rule_version,
             snapshot_id=str(snapshot_id),
             snapshot_cost=snapshot_cost_value,
+            endpoint_schema_hash=self.schema.fingerprint,
+            evaluator_hashes={
+                endpoint.endpoint_id: endpoint.evaluator_reference_hash
+                for endpoint in self.schema.endpoints
+                if endpoint.evaluator_reference_hash
+            },
         )
 
     def restore_audit(
@@ -779,6 +797,21 @@ class OpenAI4STrajectoryAdapter:
                     raise OpenAI4SAdapterError(
                         "terminal observation provenance does not match trajectory evaluator metadata"
                     )
+        declared_hashes = metadata.get("terminal_evaluator_hashes")
+        if declared_hashes is not None:
+            declared_hashes = _mapping(declared_hashes)
+            if set(declared_hashes) != set(self.schema.endpoint_ids) or any(
+                not isinstance(value, str) or not value for value in declared_hashes.values()
+            ):
+                raise OpenAI4SAdapterError(
+                    "terminal evaluator hashes must cover every endpoint with non-empty strings"
+                )
+        elif research_eligible and any(
+            endpoint.evaluator_reference_hash for endpoint in self.schema.endpoints if not endpoint.proxy_only
+        ):
+            raise OpenAI4SAdapterError(
+                "research_eligible trajectories require terminal evaluator hashes"
+            )
         return TrajectoryRecord(
             task_id=str(metadata["task_id"]),
             trajectory_id=str(metadata["trajectory_id"]),
@@ -812,6 +845,12 @@ class OpenAI4STrajectoryAdapter:
             },
             terminal_evaluator_versions={
                 observation.endpoint_id: observation.evaluator_version for observation in observations
+            },
+            terminal_evaluator_hashes={
+                endpoint.endpoint_id: str(metadata["terminal_evaluator_hashes"][endpoint.endpoint_id])
+                for endpoint in self.schema.endpoints
+                if isinstance(metadata.get("terminal_evaluator_hashes"), Mapping)
+                and endpoint.endpoint_id in metadata["terminal_evaluator_hashes"]
             },
         )
 

@@ -519,6 +519,30 @@ def test_padding_template_uses_dummy_heads():
     torch.testing.assert_close(template["rollout_topk_log_probs"].exp().sum(-1), torch.ones(seq_len))
 
 
+def test_padding_template_rebuilds_polyseg_token_metadata():
+    sample = TensorDict(
+        {
+            "prompts": torch.zeros(4, dtype=torch.int64),
+            "responses": torch.zeros(2, dtype=torch.int64),
+            "input_ids": torch.zeros(6, dtype=torch.int64),
+            "attention_mask": torch.ones(6, dtype=torch.int64),
+            "response_mask": torch.ones(2, dtype=torch.int64),
+            "position_ids": torch.arange(6),
+            "segment_ids": torch.tensor([0, 1], dtype=torch.long),
+            "segment_mask": torch.tensor([True, True]),
+            "segment_feedback_mask": torch.tensor([True, True]),
+            "segment_rewards": torch.ones(2),
+        },
+        batch_size=[],
+    )
+    template, _ = construct_minimal_padding_template(sample, {}, eos_token_id=0)
+    assert tuple(template["segment_ids"].shape) == (1,)
+    assert template["segment_ids"].item() == -1
+    assert not template["segment_mask"].any()
+    assert not template["segment_feedback_mask"].any()
+    assert not template["segment_rewards"].any()
+
+
 def _actor_config(rollout_correction, strategy="fsdp"):
     config = ActorConfig(
         strategy=strategy,

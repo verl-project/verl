@@ -119,6 +119,8 @@ algorithm:
       representation_source: frozen_hidden_projection
       projection_dim: 8
       normalize_to_unit_interval: True
+      feature_normalization: affine
+      quantile_epsilon: 0.01
       freeze_before_rl: True
       cross_fit_by: trajectory
       fit_on_prior_batches: True
@@ -129,6 +131,27 @@ algorithm:
       min_inclusion_probability: 0.0
       record_joint_inclusion_probability: True
       response_model: audited
+
+      # Require task/trajectory cross-fitted residuals for research runs.
+      require_oof: False
+
+      # Turn on the independent verifier's research-eligibility checks.
+      require_research_evidence: False
+
+      # Require durable checkpoint evidence whenever eligibility is requested.
+      require_durable_restore: True
+
+      # Registered gradient-risk metric used by audit allocation.
+      gradient_metric: frobenius
+
+      # Optional JSON PSD matrix for a pre-registered gradient metric.
+      gradient_metric_path: ""
+      clip_baseline_predictor: False
+      baseline_bounds_version: endpoint_schema
+      require_admitted_gradient_sketch: False
+      score_sensitivity_mode: caller_supplied_exact
+      gradient_sketch_thresholds_path: ""
+
       train_budget: null
       ledger_path: ""
       predictor_q: 2

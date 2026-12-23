@@ -59,6 +59,9 @@ from verl.trainer.ppo.polyseg_sci import (
     estimate_boundary_error_covariance,
     AuditDesign,
     BernoulliRiskAllocator,
+    FrozenFeatureProjector,
+    JointAuditDesignCandidate,
+    JointRiskAllocator,
 )
 from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 from verl.utils import tensordict_utils as tu
@@ -103,6 +106,51 @@ def test_feature_map_contract_roundtrip_and_hash_guard(tmp_path):
         load_feature_map_contract(path, expected_hash="0" * 64)
     with pytest.raises(ValueError, match="HF fidelity"):
         FidelitySpec("bad", "HF", "proxy", "v1", 1.0, kind="proxy")
+
+
+def test_frozen_feature_projector_roundtrip_is_deterministic_and_gradient_free():
+    projector = FrozenFeatureProjector(4, 2, seed=17, source_checkpoint_hash="actor-hash")
+    hidden = torch.randn(3, 4, requires_grad=True)
+    projected = projector(hidden)
+    assert projected.shape == (3, 2)
+    assert not projected.requires_grad
+    restored = FrozenFeatureProjector.from_state_dict(projector.state_dict())
+    assert torch.equal(projector.projection, restored.projection)
+    assert torch.allclose(projected, restored(hidden))
+    state = projector.state_dict()
+    state["projection_hash"] = "bad"
+    with pytest.raises(ValueError, match="hash mismatch"):
+        FrozenFeatureProjector.from_state_dict(state)
+
+
+def test_frozen_projector_is_bound_to_predictor_design_and_checkpoint():
+    schema = _schema()
+    projector = FrozenFeatureProjector(4, 2, seed=5, source_checkpoint_hash="actor-v1")
+    feature_map = FeatureMapContract.fit(projector(torch.eye(4)).tolist(), ["p0", "p1"])
+    predictor = PolynomialVectorPredictor(schema, feature_map, q=1, feature_projector=projector)
+    predictor.fit(
+        torch.eye(4),
+        [[0.1, 2.0], [0.3, 2.2], [0.5, 2.4], [0.7, 2.6]],
+    )
+    restored = PolynomialVectorPredictor.from_state_dict(predictor.state_dict())
+    assert restored.feature_projector is not None
+    assert torch.allclose(restored.predict(torch.eye(4)), predictor.predict(torch.eye(4)))
+
+
+def test_joint_risk_allocator_searches_q_m_candidates_without_heldout_selection():
+    risk_a = BoundaryRisk("b", 1.0, {1: 1.0}, {1: 2.0}, {1: 1.0}, 1.0, 1.0, 1.0, True)
+    risk_b = BoundaryRisk("b", 0.1, {1: 0.1}, {1: 0.2}, {1: 1.0}, 1.0, 0.2, 0.1, True)
+    candidates = [
+        JointAuditDesignCandidate("q1-m2", 1, 2, "fixed", {"b": risk_a}, 10.0, 0.9),
+        JointAuditDesignCandidate("q2-m3", 2, 3, "event", {"b": risk_b}, 2.0, 0.9),
+    ]
+    result = JointRiskAllocator.allocate(candidates, budget=2.0, p_min=0.1)
+    assert result.status == "feasible"
+    assert result.selected_candidate_id == "q2-m3"
+    blocked = JointAuditDesignCandidate("blocked", 1, 2, "fixed", {"b": risk_a}, 1.0, 1.0, heldout_outcome_used=True)
+    blocked_result = JointRiskAllocator.allocate([blocked], budget=2.0, p_min=0.1)
+    assert blocked_result.status == "infeasible_budget"
+    assert blocked_result.feasibility["blocked"] == "heldout_outcome_used"
 
 
 def test_fidelity_feature_map_loader_roundtrip_and_hash_guard(tmp_path):
@@ -866,6 +914,8 @@ def test_science_round_orchestrates_restore_query_correction_gradient_and_verifi
         for endpoint_id in schema.endpoint_ids
     }
     assert result.boundary_records[0].gradient_risk["activity"]["estimated_gradient_risk"] == pytest.approx(1.0)
+    assert result.boundary_records[0].score_gradient == pytest.approx((0.0, 0.0))
+    assert result.boundary_records[0].sensitivity_metric_version == "polyseg-sci-gradient-metric:frobenius"
 
 
 @pytest.mark.parametrize("field,value", [("query_budget", True), ("terminal_cost", "1.0"), ("restore_cost", True), ("audit_cost", "0.1"), ("planned_branch_cost", True), ("branch_count", 1.5)])

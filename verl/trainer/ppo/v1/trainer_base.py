@@ -2514,18 +2514,21 @@ class PPOTrainer(ABC):
         if controller is not None and self.config.algorithm.adv_estimator in ("polyseg", "polyseg_gae"):
             try:
                 selected_m = np.asarray(data.non_tensor_batch.get("polyseg_adaptive_m"), dtype=np.float64)
+                actual_m = np.asarray(data.non_tensor_batch.get("polyseg_adaptive_actual_m"), dtype=np.float64)
                 selected_q = np.asarray(data.non_tensor_batch.get("polyseg_adaptive_q"), dtype=np.float64)
                 seg_upper = np.asarray(data.non_tensor_batch.get("polyseg_kappa_segment_selected_upper"), dtype=np.float64)
                 if seg_upper.size == 0:
                     seg_upper = np.asarray(data.non_tensor_batch.get("polyseg_kappa_segment_upper"), dtype=np.float64)
                 tr_upper = np.asarray(data.non_tensor_batch.get("polyseg_kappa_trajectory_upper"), dtype=np.float64)
+                actual_m = actual_m[np.isfinite(actual_m)]
                 selected_m = selected_m[np.isfinite(selected_m)]
                 selected_q = selected_q[np.isfinite(selected_q)]
                 seg_upper = seg_upper[np.isfinite(seg_upper)]
                 tr_upper = tr_upper[np.isfinite(tr_upper)]
-                if selected_m.size and seg_upper.size and tr_upper.size:
+                m_observed = actual_m if actual_m.size else selected_m
+                if m_observed.size and seg_upper.size and tr_upper.size:
                     controller.update_dependence_diagnostics(
-                        m=int(round(float(selected_m.mean()))),
+                        m=max(1, int(round(float(m_observed.mean())))),
                         kappa_segment_upper=float(seg_upper.mean()),
                         kappa_trajectory_upper=float(tr_upper.mean()),
                         q=None if not selected_q.size else int(round(float(selected_q.mean()))),

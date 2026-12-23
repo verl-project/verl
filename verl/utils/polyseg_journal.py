@@ -15,6 +15,14 @@ import uuid
 from pathlib import Path
 
 
+# Some object-store FUSE clients return EAGAIN from flock instead of blocking
+# until the competing writer releases the lock.  Keep the journal fail-closed
+# while allowing short-lived contention to settle.  The timeout is
+# configurable for slower mounts and is deliberately bounded.
+_JOURNAL_LOCK_RETRY_SLEEP_S = 0.05
+_JOURNAL_LOCK_RETRY_LIMIT = max(1, int(os.environ.get("POLYSEG_JOURNAL_LOCK_RETRIES", "200")))
+
+
 def _ledger_lock_path(path: Path) -> Path:
     return path.with_name(path.name + ".lock")
 
@@ -362,7 +370,21 @@ def append_feedback_record(path, *, attempt_id, ledger_id, evaluation, protocol,
     # flock covers the complete write even if a filesystem splits it. A
     # missing/failed journal write fails the run, never silently drops cost.
     with target.open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        handle.write(json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+        locked = False
+        for attempt in range(_JOURNAL_LOCK_RETRY_LIMIT):
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                locked = True
+                break
+            except BlockingIOError:
+                if attempt + 1 >= _JOURNAL_LOCK_RETRY_LIMIT:
+                    raise
+                time.sleep(_JOURNAL_LOCK_RETRY_SLEEP_S)
+        if not locked:  # defensive; the loop either locks or raises above
+            raise BlockingIOError("timed out acquiring PolySeg feedback journal lock")
+        try:
+            handle.write(json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)

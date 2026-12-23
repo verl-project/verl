@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -121,6 +122,7 @@ def _as_audit(result: Any) -> dict[str, Any]:
             "passed": bool(getattr(verification, "passed", False)),
             "reasons": list(getattr(verification, "reasons", ()) or ()),
             "checked_fields": list(getattr(verification, "checked_fields", ()) or ()),
+            "eligibility": dict(getattr(verification, "eligibility", {}) or {}),
         },
         "boundary_records": [record.to_dict() for record in getattr(result, "boundary_records", ())],
         "covariance_by_boundary": dict(getattr(result, "covariance_by_boundary", {}) or {}),
@@ -281,6 +283,45 @@ class OpenAI4SScienceRoundProvider:
             round_kwargs.setdefault(
                 "branch_count", _config_value(science_config, "branch_count", 1)
             )
+            configured_clip = _config_value(science_config, "clip_baseline_predictor", False)
+            if not isinstance(configured_clip, bool):
+                raise OpenAI4SProviderError("science clip_baseline_predictor must be boolean")
+            round_kwargs.setdefault("clip_baseline_predictor", configured_clip)
+            round_kwargs.setdefault(
+                "baseline_bounds_version",
+                _config_value(science_config, "baseline_bounds_version", "endpoint_schema"),
+            )
+            configured_sketch_gate = _config_value(science_config, "require_admitted_gradient_sketch", False)
+            if not isinstance(configured_sketch_gate, bool):
+                raise OpenAI4SProviderError("science require_admitted_gradient_sketch must be boolean")
+            round_kwargs.setdefault("require_admitted_gradient_sketch", configured_sketch_gate)
+            round_kwargs.setdefault(
+                "score_sensitivity_mode",
+                _config_value(science_config, "score_sensitivity_mode", "caller_supplied_exact"),
+            )
+            configured_research_evidence = _config_value(
+                science_config, "require_research_evidence", False
+            )
+            if not isinstance(configured_research_evidence, bool):
+                raise OpenAI4SProviderError("science require_research_evidence must be boolean")
+            round_kwargs.setdefault("require_research_evidence", configured_research_evidence)
+            configured_metric_path = str(_config_value(science_config, "gradient_metric_path", "") or "")
+            if configured_metric_path:
+                try:
+                    with open(configured_metric_path, "r", encoding="utf-8") as handle:
+                        configured_metric = json.load(handle)
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise OpenAI4SProviderError(
+                        f"invalid configured gradient metric matrix: {exc}"
+                    ) from exc
+                if not isinstance(configured_metric, list) or not configured_metric:
+                    raise OpenAI4SProviderError("gradient_metric_path must contain a non-empty JSON matrix")
+                round_kwargs.setdefault("gradient_metric", configured_metric)
+            else:
+                round_kwargs.setdefault(
+                    "gradient_metric",
+                    _config_value(science_config, "gradient_metric", "frobenius"),
+                )
         runtime = spec.get("runtime") or self.runtime
         if runtime is not None:
             if not isinstance(runtime, PolySegScienceRuntime):
@@ -329,6 +370,18 @@ class OpenAI4SScienceRoundProvider:
         requested_eligible = spec.get("research_eligible", False)
         if not isinstance(requested_eligible, bool):
             raise OpenAI4SProviderError("round spec research_eligible must be boolean")
+        configured_durable_restore = _config_value(science_config, "require_durable_restore", True)
+        if not isinstance(configured_durable_restore, bool):
+            raise OpenAI4SProviderError("science require_durable_restore must be boolean")
+        configured_require_oof = _config_value(science_config, "require_oof", False)
+        if not isinstance(configured_require_oof, bool):
+            raise OpenAI4SProviderError("science require_oof must be boolean")
+        if requested_eligible and configured_durable_restore:
+            round_kwargs["require_research_evidence"] = True
+        if configured_require_oof and round_kwargs.get("oof_residuals") is None:
+            raise OpenAI4SProviderError(
+                "research configuration requires trajectory/task-level OOF residuals"
+            )
         terminal_complete = spec.get("trajectory_complete", spec.get("terminal_complete"))
         truncated = spec.get("truncated", spec.get("generation_truncated"))
         finish_reason = spec.get("finish_reason")
@@ -367,6 +420,19 @@ class OpenAI4SScienceRoundProvider:
             if spec.get("continuation_mode", "unspecified") != "restored_boundary":
                 raise OpenAI4SProviderError(
                     "research-eligible OpenAI4S round requires restored_boundary continuation"
+                )
+            expected_evaluator_hashes = {
+                endpoint.endpoint_id: endpoint.evaluator_reference_hash
+                for endpoint in getattr(schema, "endpoints", ())
+                if not endpoint.proxy_only
+            }
+            declared_evaluator_hashes = round_kwargs.get("terminal_evaluator_hashes")
+            if expected_evaluator_hashes and (
+                not isinstance(declared_evaluator_hashes, Mapping)
+                or any(declared_evaluator_hashes.get(key) != value for key, value in expected_evaluator_hashes.items())
+            ):
+                raise OpenAI4SProviderError(
+                    "research-eligible OpenAI4S round requires registered terminal evaluator hashes"
                 )
             round_kwargs["require_continuation_provenance"] = True
 

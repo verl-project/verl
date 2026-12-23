@@ -39,6 +39,12 @@ PRM_MAX_LENGTH=${PRM_MAX_LENGTH:-4096}
 SEGMENT_COST=${SEGMENT_COST:-1.0}
 BUDGET_SCOPE=${BUDGET_SCOPE:-trajectory}
 PYTHON=${PYTHON:-/volume/viewers/judy/miniconda3/envs/polyseg-verl/bin/python}
+# The migrated CUDA 13 host uses FlashInfer 0.7 with a CUDA toolkit that does
+# not accept its generated --compress-mode=size flag. Keep the vLLM sampler on
+# the compatible torch/Triton path unless a caller explicitly overrides it.
+export VLLM_USE_FLASHINFER_SAMPLER=${VLLM_USE_FLASHINFER_SAMPLER:-0}
+# The tensor-parallel all-reduce kernel uses the same unsupported nvcc flag.
+export VLLM_ALLREDUCE_USE_FLASHINFER=${VLLM_ALLREDUCE_USE_FLASHINFER:-0}
 TRAIN_MAX_SAMPLES=${TRAIN_MAX_SAMPLES:--1}
 VAL_MAX_SAMPLES=${VAL_MAX_SAMPLES:--1}
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-8}

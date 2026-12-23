@@ -647,6 +647,25 @@ def test_agent_loop_postprocess_pads_ragged_science_boundaries_with_masks():
     assert merged.batch["science_endpoint_mask"].tolist() == [[[True], [True], [False]], [[True], [True], [True]]]
 
 
+def test_agent_loop_postprocess_preserves_explicit_inactive_nan_cells():
+    metrics = AgentLoopMetrics()
+    internal = _to_internal(
+        output_prompt_ids=[1], output_response_ids=[2, 3], output_response_mask=[0, 0],
+        metrics=metrics,
+        extra_fields={
+            "segment_ids": [-1, -1],
+            "science_boundary_values": np.asarray([[1.0, np.nan], [2.0, np.nan]], dtype=np.float32),
+            "science_boundary_mask": np.asarray([False], dtype=np.bool_),
+            "science_endpoint_mask": np.asarray([[True, False], [True, False]], dtype=np.bool_),
+        }, num_turns=1, prompt_len=1, response_len=3,
+    )
+    merged = AgentLoopWorker._postprocess(
+        type("_DummyWorker", (), {"reward_loop_worker_handles": None})(), [internal]
+    )
+    assert torch.isnan(merged.batch["science_boundary_values"][0, :, 1]).all()
+    assert merged.batch["science_endpoint_mask"].tolist() == [[[True, False], [True, False]]]
+
+
 def test_agent_loop_postprocess_rejects_mixed_science_vector_presence():
     metrics = AgentLoopMetrics()
     inputs = [

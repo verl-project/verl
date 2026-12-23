@@ -1,10 +1,12 @@
 import json
 import multiprocessing as mp
+from unittest.mock import patch
 
 import pytest
 
 from verl.trainer.ppo.polyseg import FileBackedSegmentRewardBudget
 from verl.utils.polyseg_journal import (
+    append_feedback_record,
     restore_feedback_journal_snapshot,
     restore_feedback_ledger_snapshot,
     snapshot_feedback_journal,
@@ -119,3 +121,35 @@ def test_feedback_journal_cursor_rejects_changed_checkpoint_prefix(tmp_path):
     journal.write_bytes(b'{"event_id":"two"}\n')
     with pytest.raises(RuntimeError, match="prefix differs"):
         verify_feedback_journal_snapshot(journal, snapshot)
+
+
+def test_feedback_journal_retries_transient_flock_contention(tmp_path):
+    journal = tmp_path / "feedback.jsonl"
+    from verl.utils import polyseg_journal
+
+    original = polyseg_journal.fcntl.flock
+    calls = {"count": 0}
+
+    def flaky_flock(handle, operation):
+        if operation == polyseg_journal.fcntl.LOCK_EX and calls["count"] < 2:
+            calls["count"] += 1
+            raise BlockingIOError(11, "resource temporarily unavailable")
+        return original(handle, operation)
+
+    with patch.object(polyseg_journal.fcntl, "flock", side_effect=flaky_flock):
+        append_feedback_record(
+            journal,
+            attempt_id="attempt",
+            ledger_id="ledger",
+            evaluation=False,
+            protocol="terminal",
+            query_cost=1.0,
+            query_count=1,
+            segment_count=1,
+            skipped_count=0,
+            budget_scope="trajectory",
+            global_budget=None,
+        )
+    rows = [json.loads(line) for line in journal.read_text().splitlines() if line]
+    assert len(rows) == 1
+    assert calls["count"] == 2

@@ -133,6 +133,39 @@ def construct_minimal_padding_template(
         rm_scores=torch.zeros_like(response_mask, dtype=torch.float32),
         rollout_log_probs=torch.zeros_like(response_mask, dtype=torch.float32),
     )
+    # PolySeg token metadata is copied above as part of the source template,
+    # but the synthetic sample has a one-token, fully masked response. Keep
+    # every token-aligned field at that new width; carrying the source
+    # trajectory's segment_ids here makes actor PPO see e.g. [1,191] ids for a
+    # [1,1] log-prob tensor. Macro fields remain zero/invalid so the padding
+    # row contributes no feedback or advantage.
+    if "segment_ids" in template_sample:
+        source_ids = template_sample["segment_ids"]
+        if isinstance(source_ids, torch.Tensor):
+            template_sample["segment_ids"] = torch.full(
+                response_mask.shape, -1, dtype=source_ids.dtype, device=source_ids.device
+            )
+    for key in ("segment_feedback_mask", "segment_mask", "segment_rewards", "segment_values", "segment_durations"):
+        value = template_sample.get(key)
+        if isinstance(value, torch.Tensor):
+            template_sample[key] = torch.zeros_like(value)
+    # Science boundary fields are ragged sidecars but may be materialized on the
+    # sample before padding.  Never clone an active trajectory's values or masks
+    # into a synthetic row: inactive values are NaN and every science mask is
+    # false.  The provider later validates/repacks these fields with the endpoint
+    # width preserved.
+    science_values = template_sample.get("science_boundary_values")
+    if isinstance(science_values, torch.Tensor):
+        if science_values.is_floating_point() or science_values.is_complex():
+            template_sample["science_boundary_values"] = torch.full_like(
+                science_values, float("nan")
+            )
+        else:
+            template_sample["science_boundary_values"] = torch.zeros_like(science_values)
+    for key in ("science_boundary_mask", "science_endpoint_mask"):
+        value = template_sample.get(key)
+        if isinstance(value, torch.Tensor):
+            template_sample[key] = torch.zeros_like(value, dtype=torch.bool)
     if "multi_modal_inputs" in template_sample:
         template_sample["multi_modal_inputs"] = {}
     if routed_experts is not None:

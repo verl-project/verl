@@ -4233,7 +4233,39 @@ def compute_segment_policy_loss(
     ids = segment_ids_tensor.to(device=log_prob.device, dtype=torch.long)
     safe_ids = ids.clamp_min(0)
     if safe_ids.shape != log_prob.shape:
-        raise ValueError("segment_ids_tensor must match log-probability shape")
+        # TransferQueue/TensorDict may pad ragged token fields independently
+        # inside a microbatch. Reconcile only a pure padding-width mismatch;
+        # any active-token mismatch remains fail-closed because it indicates
+        # lost or shifted rollout metadata.
+        if safe_ids.ndim != 2 or log_prob.ndim != 2 or safe_ids.shape[0] != log_prob.shape[0]:
+            raise ValueError(
+                "segment_ids_tensor must match log-probability shape: "
+                f"segment_ids={tuple(safe_ids.shape)}, log_prob={tuple(log_prob.shape)}, "
+                f"old_log_prob={tuple(old_log_prob.shape)}, response_mask={tuple(response_mask.shape)}"
+            )
+        target_width = log_prob.shape[1]
+        source_width = safe_ids.shape[1]
+        if response_mask.ndim != 2 or response_mask.shape != log_prob.shape:
+            raise ValueError(
+                "segment_ids/log-probability padding mismatch with incompatible response mask: "
+                f"segment_ids={tuple(safe_ids.shape)}, log_prob={tuple(log_prob.shape)}, "
+                f"response_mask={tuple(response_mask.shape)}"
+            )
+        if source_width > target_width:
+            extra_ids = segment_ids_tensor[:, target_width:]
+            if torch.any(extra_ids >= 0):
+                raise ValueError(
+                    "segment_ids_tensor has active metadata beyond log-probability width: "
+                    f"segment_ids={tuple(safe_ids.shape)}, log_prob={tuple(log_prob.shape)}"
+                )
+            safe_ids = safe_ids[:, :target_width]
+        else:
+            if torch.any(response_mask[:, source_width:]):
+                raise ValueError(
+                    "segment_ids_tensor is shorter than active log-probability tokens: "
+                    f"segment_ids={tuple(safe_ids.shape)}, log_prob={tuple(log_prob.shape)}"
+                )
+            safe_ids = torch.nn.functional.pad(safe_ids, (0, target_width - source_width), value=0)
     observed_segment_count = int(safe_ids.max().item()) + 1 if safe_ids.numel() else 0
     segment_count = max(num_segments, observed_segment_count)
     feedback = None
@@ -4459,6 +4491,87 @@ def _uniform_polyseg_scalar(value: Any, name: str) -> int | None:
     return first
 
 
+_POLYSEG_SIDE_CHANNEL_FIELDS = (
+    "polyseg_adaptive_q",
+    "polyseg_adaptive_m",
+    "segment_rewards",
+    "segment_values",
+    "segment_ids",
+    "segment_mask",
+    "segment_feedback_mask",
+    "segment_durations",
+    "segment_features",
+    "segment_targets",
+    "segment_returns",
+    "segment_next_features",
+    "segment_transition_mask",
+    "step_features",
+)
+
+
+def _polyseg_row_slice(value: Any, rows: torch.Tensor, batch_size: int):
+    """Slice a batch side-channel without changing scalar configuration values."""
+    if value is None:
+        return None
+    try:
+        shape = value.shape
+    except AttributeError:
+        shape = None
+    if shape is not None and len(shape) > 0 and int(shape[0]) == batch_size:
+        if isinstance(value, torch.Tensor):
+            return value.index_select(0, rows.to(value.device))
+        return np.asarray(value)[rows.detach().cpu().numpy()]
+    # A one-dimensional selector is commonly represented as a Python list.
+    if isinstance(value, (list, tuple)) and len(value) == batch_size:
+        indices = rows.detach().cpu().tolist()
+        return type(value)(value[index] for index in indices)
+    return value
+
+
+def _polyseg_sliced_side_channel(source: Any, rows: torch.Tensor, batch_size: int):
+    if source is None:
+        return None
+    result = {}
+    for name in _POLYSEG_SIDE_CHANNEL_FIELDS:
+        value = _extract_polyseg_field(source, name)
+        if value is not None:
+            result[name] = _polyseg_row_slice(value, rows, batch_size)
+    return result
+
+
+def _polyseg_merge_side_channel(target: Any, source: Mapping[str, Any], rows: torch.Tensor, batch_size: int) -> None:
+    """Merge per-group diagnostics back into the caller-owned metadata dict."""
+    if target is None or not hasattr(target, "__setitem__"):
+        return
+    row_indices = rows.detach().cpu().numpy()
+    for name, value in source.items():
+        if name in _POLYSEG_SIDE_CHANNEL_FIELDS:
+            continue
+        if isinstance(value, torch.Tensor):
+            value = value.detach().cpu().numpy()
+        if np.isscalar(value) or isinstance(value, str):
+            target[name] = value
+            continue
+        arr = np.asarray(value)
+        if arr.ndim == 0:
+            target[name] = value
+            continue
+        if arr.shape[0] != len(row_indices):
+            target[name] = value
+            continue
+        existing = target.get(name) if hasattr(target, "get") else None
+        if existing is None:
+            shape = (batch_size,) + arr.shape[1:]
+            existing = np.empty(shape, dtype=arr.dtype)
+        else:
+            existing = np.asarray(existing).copy()
+            if existing.shape[0] != batch_size:
+                target[name] = value
+                continue
+        existing[row_indices] = arr
+        target[name] = existing
+
+
 def _infer_ids_from_mask(response_mask: torch.Tensor, m: int) -> torch.Tensor:
     ids = []
     for row in response_mask:
@@ -4529,6 +4642,7 @@ def compute_polyseg_advantage(
     step_features: torch.Tensor | None = None,
     shared_step_reward_estimator: SharedStepRewardEstimator | None = None,
     estimator_state: PolynomialEstimatorState | None = None,
+    _dispatch_mixed: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """verl-compatible entry point for macro GAE.
 
@@ -4548,6 +4662,72 @@ def compute_polyseg_advantage(
     selected_m = _extract_polyseg_field(batch, "polyseg_adaptive_m")
     if selected_m is None:
         selected_m = _extract_polyseg_field(non_tensor_batch, "polyseg_adaptive_m")
+    # Async/TQ replay can concatenate rollout batches produced under different
+    # adaptive choices.  The polynomial design and segment layout are row
+    # dependent in that case, so dispatch each (q,m) group independently and
+    # restore the original order.  This keeps the estimator semantics exact
+    # without introducing a per-row basis tensor into the critic API.
+    if _dispatch_mixed:
+        base_cfg = PolySegConfig.from_any(config)
+        batch_size = int(_as_tensor(token_level_rewards).shape[0])
+
+        def _selector_rows(value: Any, default: int, name: str) -> torch.Tensor:
+            if value is None:
+                return torch.full((batch_size,), int(default), dtype=torch.long)
+            tensor = torch.as_tensor(value).reshape(-1)
+            if tensor.numel() == 1:
+                return torch.full((batch_size,), int(tensor.item()), dtype=torch.long)
+            if tensor.numel() != batch_size:
+                raise ValueError(f"PolySeg adaptive {name} must have one value per batch row")
+            return tensor.to(dtype=torch.long, device="cpu")
+
+        q_rows = _selector_rows(selected_q, base_cfg.q, "q")
+        m_rows = _selector_rows(selected_m, base_cfg.m, "m")
+        keys = torch.stack((q_rows, m_rows), dim=1)
+        if torch.unique(keys, dim=0).shape[0] > 1:
+            if estimator_state is not None:
+                raise ValueError(
+                    "mixed adaptive (q,m) batches cannot share one accumulating estimator state"
+                )
+            merged_adv = torch.empty_like(_as_tensor(token_level_rewards))
+            merged_ret = torch.empty_like(_as_tensor(token_level_rewards))
+            original_batch = batch_size
+            for key in torch.unique(keys, dim=0, sorted=True):
+                rows = torch.nonzero(torch.all(keys == key, dim=1), as_tuple=False).flatten()
+                group_batch = _polyseg_sliced_side_channel(batch, rows, original_batch)
+                group_non_tensor = _polyseg_sliced_side_channel(non_tensor_batch, rows, original_batch)
+
+                def _slice_arg(value: Any):
+                    return _polyseg_row_slice(value, rows, original_batch)
+
+                group_adv, group_ret = compute_polyseg_advantage(
+                    _slice_arg(token_level_rewards),
+                    _slice_arg(response_mask),
+                    values=_slice_arg(values),
+                    config=config,
+                    batch=group_batch,
+                    non_tensor_batch=group_non_tensor,
+                    segment_rewards=_slice_arg(segment_rewards),
+                    segment_values=_slice_arg(segment_values),
+                    segment_ids_tensor=_slice_arg(segment_ids_tensor),
+                    segment_mask=_slice_arg(segment_mask),
+                    segment_feedback_mask=_slice_arg(segment_feedback_mask),
+                    segment_durations=_slice_arg(segment_durations),
+                    segment_features=_slice_arg(segment_features),
+                    segment_targets=_slice_arg(segment_targets),
+                    segment_next_features=_slice_arg(segment_next_features),
+                    segment_transition_mask=_slice_arg(segment_transition_mask),
+                    step_features=_slice_arg(step_features),
+                    shared_step_reward_estimator=shared_step_reward_estimator,
+                    estimator_state=estimator_state,
+                    _dispatch_mixed=False,
+                )
+                merged_adv.index_copy_(0, rows.to(merged_adv.device), group_adv)
+                merged_ret.index_copy_(0, rows.to(merged_ret.device), group_ret)
+                if isinstance(group_non_tensor, Mapping):
+                    _polyseg_merge_side_channel(non_tensor_batch, group_non_tensor, rows, original_batch)
+            return merged_adv, merged_ret
+
     q_override = _uniform_polyseg_scalar(selected_q, "q")
     m_override = _uniform_polyseg_scalar(selected_m, "m")
     cfg = PolySegConfig.from_any(config, q=q_override, m=m_override)

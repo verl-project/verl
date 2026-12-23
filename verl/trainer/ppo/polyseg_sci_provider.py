@@ -60,8 +60,8 @@ class ScienceRoundResponse:
         if missing:
             raise ValueError(f"science provider response is missing fields: {missing}")
         values = torch.as_tensor(self.fields["science_boundary_values"])
-        if values.ndim != 2 or values.shape[0] < 2 or not torch.isfinite(values).all():
-            raise ValueError("science provider boundary values must be finite [segments+1, endpoints]")
+        if values.ndim != 2 or values.shape[0] < 2:
+            raise ValueError("science provider boundary values must be [segments+1, endpoints]")
         endpoint_mask = torch.as_tensor(self.fields["science_endpoint_mask"])
         boundary_mask = torch.as_tensor(self.fields["science_boundary_mask"]).reshape(-1)
         segment_mask = torch.as_tensor(self.fields["segment_mask"]).reshape(-1)
@@ -72,6 +72,14 @@ class ScienceRoundResponse:
             raise ValueError("science provider segment_ids must contain integers")
         if endpoint_mask.shape != values.shape:
             raise ValueError("science provider endpoint mask must match boundary values")
+        # Missing endpoint observations are represented by an explicit mask;
+        # NaN is allowed only in inactive cells and infinity is never a valid
+        # transport value. Active boundaries still require a complete finite
+        # endpoint vector, so no value can be fabricated by padding.
+        if torch.any(torch.isinf(values)):
+            raise ValueError("science provider boundary values may not contain infinity")
+        if torch.any(endpoint_mask & ~torch.isfinite(values)):
+            raise ValueError("science provider active endpoint values must be finite")
         if boundary_mask.numel() != values.shape[0] - 1:
             raise ValueError("science provider boundary mask must match segment axis")
         if segment_mask.numel() != values.shape[0] - 1:
@@ -86,6 +94,19 @@ class ScienceRoundResponse:
             raise ValueError("science provider segment_ids contain invalid values")
         if torch.any(segment_ids >= values.shape[0] - 1):
             raise ValueError("science provider segment_ids exceed the macro segment axis")
+        active_ids = torch.unique(segment_ids[segment_ids >= 0], sorted=True)
+        if active_ids.numel() == 0:
+            # A fully inactive serialized row is valid for explicit missingness
+            # transport and synthetic padding; it must not claim any active
+            # boundary or segment mask.
+            if bool(segment_mask.any()) or bool(boundary_mask.any()):
+                raise ValueError("active science masks require active segment_ids")
+        else:
+            expected_ids = torch.arange(active_ids[-1] + 1, dtype=active_ids.dtype)
+            if not torch.equal(active_ids.cpu(), expected_ids):
+                raise ValueError("science provider segment_ids must be contiguous from zero")
+        if active_ids.numel() > int(segment_mask.sum().item()):
+            raise ValueError("science provider segment_ids exceed active segment_mask entries")
         if not isinstance(self.audit, Mapping):
             raise ValueError("science provider audit must be a mapping")
 
@@ -312,8 +333,8 @@ def materialize_science_batch_fields(batch: Any) -> None:
     if any(any(key not in row for key in required) for row in rows):
         raise ValueError("driver science provider did not return a complete field envelope for every row")
     values = [torch.as_tensor(row["science_boundary_values"], dtype=torch.float32) for row in rows]
-    if any(value.ndim != 2 or value.shape[0] < 2 or not torch.isfinite(value).all() for value in values):
-        raise ValueError("driver science boundary values are not finite [segments+1,endpoints]")
+    if any(value.ndim != 2 or value.shape[0] < 2 for value in values):
+        raise ValueError("driver science boundary values must be [segments+1,endpoints]")
     endpoint_dim = int(values[0].shape[1])
     if any(int(value.shape[1]) != endpoint_dim for value in values):
         raise ValueError("driver science endpoint dimensions differ across rows")
@@ -329,13 +350,26 @@ def materialize_science_batch_fields(batch: Any) -> None:
             raise ValueError("driver science boundary/segment masks do not align")
         if endpoint_mask.shape != value.shape:
             raise ValueError("driver science endpoint mask does not align")
+        if torch.any(torch.isinf(value)) or torch.any(endpoint_mask & ~torch.isfinite(value)):
+            raise ValueError("driver science active endpoint values must be finite")
+        if torch.any(boundary_mask[:, None] & ~endpoint_mask[:-1]) or torch.any(
+            boundary_mask[:, None] & ~endpoint_mask[1:]
+        ):
+            raise ValueError("driver science active boundaries require complete endpoint vectors")
         pad_rows = max_boundaries - int(value.shape[0])
         if pad_rows:
-            value = torch.cat((value, value[-1:].expand(pad_rows, -1)), dim=0)
-            endpoint_mask = torch.cat(
-                (endpoint_mask, torch.zeros(pad_rows, endpoint_dim, dtype=torch.bool)), dim=0
+            # Inactive ragged rows must never duplicate a finite terminal value:
+            # doing so makes a padded endpoint look observed to downstream code.
+            pad_value = torch.full(
+                (pad_rows, endpoint_dim), float("nan"), dtype=value.dtype, device=value.device
             )
-            boundary_mask = torch.cat((boundary_mask, torch.zeros(pad_rows, dtype=torch.bool)), dim=0)
+            value = torch.cat((value, pad_value), dim=0)
+            endpoint_mask = torch.cat(
+                (endpoint_mask, torch.zeros(pad_rows, endpoint_dim, dtype=torch.bool, device=endpoint_mask.device)), dim=0
+            )
+            boundary_mask = torch.cat(
+                (boundary_mask, torch.zeros(pad_rows, dtype=torch.bool, device=boundary_mask.device)), dim=0
+            )
         padded_values.append(value)
         padded_boundary_masks.append(boundary_mask)
         padded_endpoint_masks.append(endpoint_mask)

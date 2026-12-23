@@ -105,6 +105,7 @@ def native_trajectory_batch(
         old_logprobs[row, :r] = torch.tensor(decision["token_logprobs"], dtype=torch.float64)
         advantages[row, :r] = ((values[1] - values[0]) @ weights) * response_mask[row, :r]
         ids[row, response_mask[row]] = 0
+    boundary_values = torch.stack([values for _, values, _ in rows])
     tensors = {
         "prompts": prompts, "responses": responses,
         "input_ids": torch.cat((prompts, responses), dim=1),
@@ -112,7 +113,9 @@ def native_trajectory_batch(
         "response_mask": response_mask, "old_log_probs": old_logprobs,
         "advantages": advantages.detach(), "segment_ids": ids,
         "segment_mask": torch.ones((batch_size, 1), dtype=torch.bool),
-        "science_boundary_values": torch.stack([values for _, values, _ in rows]),
+        "science_boundary_values": boundary_values,
+        "science_boundary_mask": torch.ones((batch_size, 1), dtype=torch.bool),
+        "science_endpoint_mask": torch.ones_like(boundary_values, dtype=torch.bool),
     }
     objects = {
         "episode_id": np.array([s.episode_id for s, _, _ in rows], dtype=object),

@@ -85,6 +85,8 @@ class PolySegScienceConfig(BaseConfig):
     representation_source: str = "frozen_hidden_projection"
     projection_dim: int = 8
     normalize_to_unit_interval: bool = True
+    feature_normalization: str = "affine"
+    quantile_epsilon: float = 0.01
     freeze_before_rl: bool = True
     cross_fit_by: str = "trajectory"
     fit_on_prior_batches: bool = True
@@ -95,6 +97,19 @@ class PolySegScienceConfig(BaseConfig):
     min_inclusion_probability: float = 0.0
     record_joint_inclusion_probability: bool = True
     response_model: str = "audited"
+    # Research eligibility gates.  Engineering runs may opt out explicitly;
+    # research runs must require OOF provenance, a registered gradient metric,
+    # and durable restore evidence.
+    require_oof: bool = False
+    require_research_evidence: bool = False
+    require_durable_restore: bool = True
+    gradient_metric: str = "frobenius"
+    gradient_metric_path: str = ""
+    clip_baseline_predictor: bool = False
+    baseline_bounds_version: str = "endpoint_schema"
+    require_admitted_gradient_sketch: bool = False
+    score_sensitivity_mode: str = "caller_supplied_exact"
+    gradient_sketch_thresholds_path: str = ""
     train_budget: float | None = None
     ledger_path: str = ""
     predictor_q: int = 2
@@ -115,16 +130,25 @@ class PolySegScienceConfig(BaseConfig):
     allow_dual_bootstrap: bool = False
 
     def __post_init__(self) -> None:
-        for name in ("enabled", "hard_budget", "require_restore_audit", "require_causal_boundary", "normalize_to_unit_interval", "freeze_before_rl", "fit_on_prior_batches", "stop_gradient", "record_joint_inclusion_probability", "require_full_state_contract", "require_independent_rng", "inherit_remaining_execution_budget", "fail_closed", "normalize_advantages", "allow_dual_bootstrap"):
+        for name in ("enabled", "hard_budget", "require_restore_audit", "require_causal_boundary", "normalize_to_unit_interval", "freeze_before_rl", "fit_on_prior_batches", "stop_gradient", "record_joint_inclusion_probability", "require_full_state_contract", "require_independent_rng", "inherit_remaining_execution_budget", "fail_closed", "normalize_advantages", "allow_dual_bootstrap", "require_oof", "require_research_evidence", "require_durable_restore", "clip_baseline_predictor", "require_admitted_gradient_sketch"):
             _strict_bool(getattr(self, name), f"science {name}")
         if self.objective_mode not in {"pareto", "preference", "constraint"}:
             raise ValueError("polyseg science objective_mode is invalid")
-        if self.query_mode not in {"uniform", "adaptive"}:
+        if self.query_mode not in {"uniform", "adaptive", "gradient_risk"}:
             raise ValueError("polyseg science query_mode is invalid")
+        if self.feature_normalization not in {"affine", "frozen_quantile_cdf"}:
+            raise ValueError("polyseg science feature_normalization is invalid")
+        if self.score_sensitivity_mode not in {"caller_supplied_exact", "validated_sketch", "unvalidated_sketch"}:
+            raise ValueError("polyseg science score_sensitivity_mode is invalid")
+        _strict_real(self.quantile_epsilon, "science quantile_epsilon")
+        if not 0 < float(self.quantile_epsilon) < 0.5:
+            raise ValueError("science quantile_epsilon must lie in (0, 0.5)")
         if self.budget_mode not in {"hard", "expected"}:
             raise ValueError("polyseg science budget_mode is invalid")
         if self.response_model not in {"audited", "none"}:
             raise ValueError("polyseg science response_model is invalid")
+        if self.gradient_metric not in {"frobenius", "identity", "trace"}:
+            raise ValueError("polyseg science gradient_metric must be frobenius, identity, or trace")
         if self.execution_owner not in {"worker", "driver"}:
             raise ValueError("polyseg science execution_owner must be worker or driver")
         if not isinstance(self.round_factory_path, str):
@@ -149,6 +173,14 @@ class PolySegScienceConfig(BaseConfig):
             _strict_real(self.train_budget, "science train_budget")
         if not isinstance(self.ledger_path, str):
             raise ValueError("science ledger_path must be a string")
+        if not isinstance(self.gradient_metric_path, str):
+            raise ValueError("science gradient_metric_path must be a string")
+        if not isinstance(self.baseline_bounds_version, str) or not self.baseline_bounds_version:
+            raise ValueError("science baseline_bounds_version must be a non-empty string")
+        if not isinstance(self.gradient_sketch_thresholds_path, str):
+            raise ValueError("science gradient_sketch_thresholds_path must be a string")
+        if self.gradient_metric_path and self.gradient_metric not in {"frobenius", "identity", "trace"}:
+            raise ValueError("science gradient_metric must use a named fallback when gradient_metric_path is set")
         if not isinstance(self.fidelity_feature_map_path, str) or not isinstance(self.fidelity_feature_map_hash, str):
             raise ValueError("science fidelity feature-map paths and hashes must be strings")
         if self.fidelity_feature_map_hash and not self.fidelity_feature_map_path:

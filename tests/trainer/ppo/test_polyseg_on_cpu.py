@@ -470,6 +470,42 @@ def test_mlp_critic_uses_shared_advantage_fit_contract():
     assert torch.isfinite(returns).all()
 
 
+def test_adaptive_mixed_q_m_batch_dispatches_per_row():
+    """Async replay may concatenate rows produced under different selectors."""
+    kwargs = dict(
+        token_level_rewards=torch.zeros(2, 4),
+        response_mask=torch.ones(2, 4, dtype=torch.bool),
+        config={
+            "use_polynomial_critic": True,
+            "feature_dim": 1,
+            "normalize_advantages": False,
+            "m": 2,
+            "q": 1,
+        },
+        batch={
+            "polyseg_adaptive_q": torch.tensor([1, 2]),
+            "polyseg_adaptive_m": torch.tensor([2, 1]),
+            "segment_ids": torch.tensor([[0, 0, 1, 1], [0, 0, 0, 0]]),
+            "segment_rewards": torch.tensor([[1.0, 2.0], [3.0, 0.0]]),
+            "segment_mask": torch.tensor([[1, 1], [1, 0]], dtype=torch.bool),
+            "segment_features": torch.tensor([[[-1.0], [1.0]], [[0.0], [0.0]]]),
+        },
+    )
+    mixed_advantages, mixed_returns = compute_polyseg_advantage(**kwargs)
+    for row in range(2):
+        single_batch = {key: (value[row : row + 1] if isinstance(value, torch.Tensor) and value.ndim else value) for key, value in kwargs["batch"].items()}
+        single_batch["polyseg_adaptive_q"] = kwargs["batch"]["polyseg_adaptive_q"][row : row + 1]
+        single_batch["polyseg_adaptive_m"] = kwargs["batch"]["polyseg_adaptive_m"][row : row + 1]
+        single_advantages, single_returns = compute_polyseg_advantage(
+            kwargs["token_level_rewards"][row : row + 1],
+            kwargs["response_mask"][row : row + 1],
+            config=kwargs["config"],
+            batch=single_batch,
+        )
+        assert torch.allclose(mixed_advantages[row], single_advantages[0])
+        assert torch.allclose(mixed_returns[row], single_returns[0])
+
+
 def test_accumulating_ridge_state_matches_concatenated_fit_and_roundtrips():
     reset_polyseg_estimator_state()
     z = torch.tensor([[-1.0], [-0.25], [0.5], [1.0]])
@@ -1100,21 +1136,21 @@ def test_polynomial_critic_reconstructs_features_when_transport_drops_them():
     assert torch.isfinite(advantages).all() and torch.isfinite(returns).all()
 
 
-def test_mixed_adaptive_q_m_batch_fails_before_advantage_computation():
-    with pytest.raises(ValueError, match="uniform"):
-        compute_polyseg_advantage(
-            torch.zeros(2, 4),
-            torch.ones(2, 4, dtype=torch.bool),
-            config={"q": 1, "m": 2, "normalize_advantages": False},
-            batch={
-                "segment_ids": torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]]),
-                "segment_rewards": torch.tensor([[1.0, 2.0], [2.0, 3.0]]),
-            },
-            non_tensor_batch={
-                "polyseg_adaptive_q": np.asarray([0, 1]),
-                "polyseg_adaptive_m": np.asarray([2, 2]),
-            },
-        )
+def test_mixed_adaptive_q_m_batch_dispatches_before_advantage_computation():
+    advantages, returns = compute_polyseg_advantage(
+        torch.zeros(2, 4),
+        torch.ones(2, 4, dtype=torch.bool),
+        config={"q": 1, "m": 2, "normalize_advantages": False},
+        batch={
+            "segment_ids": torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1]]),
+            "segment_rewards": torch.tensor([[1.0, 2.0], [2.0, 3.0]]),
+        },
+        non_tensor_batch={
+            "polyseg_adaptive_q": np.asarray([0, 1]),
+            "polyseg_adaptive_m": np.asarray([2, 2]),
+        },
+    )
+    assert torch.isfinite(advantages).all() and torch.isfinite(returns).all()
 
 
 def test_adaptive_selector_metadata_overrides_runtime_q_and_m():
@@ -1572,6 +1608,36 @@ def test_macro_policy_loss_pads_short_ragged_feedback_mask_fail_closed():
     )
     assert torch.allclose(loss, -torch.exp(torch.tensor(0.02)))
     assert metrics["segment/ratio_mean"].item() == pytest.approx(math.exp(0.02))
+
+
+def test_macro_policy_loss_reconciles_padding_only_segment_width_mismatch():
+    """Independent ragged padding may differ, but active metadata cannot."""
+    old = torch.zeros(1, 6)
+    current = torch.full((1, 6), 0.01)
+    advantages = torch.ones(1, 6)
+    mask = torch.tensor([[True, True, True, True, False, False]])
+    # Rollout metadata was padded only to the four active positions.
+    short_ids = torch.tensor([[0, 0, 1, 1]])
+    loss, metrics = compute_segment_policy_loss(
+        old_log_prob=old,
+        log_prob=current,
+        token_advantages=advantages,
+        response_mask=mask,
+        segment_ids_tensor=short_ids,
+        num_segments=2,
+    )
+    assert torch.isfinite(loss)
+    assert torch.isfinite(metrics["segment/ratio_mean"])
+
+    with pytest.raises(ValueError, match="shorter than active"):
+        compute_segment_policy_loss(
+            old_log_prob=old,
+            log_prob=current,
+            token_advantages=advantages,
+            response_mask=torch.ones_like(mask),
+            segment_ids_tensor=short_ids,
+            num_segments=2,
+        )
 
 
 def test_macro_bellman_backup_clips_action_values():

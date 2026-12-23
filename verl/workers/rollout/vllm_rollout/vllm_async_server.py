@@ -1626,6 +1626,13 @@ class vLLMReplica(RolloutReplica):
                 **get_platform().rollout_env_vars(),
                 "VERL_RAY_JOB_ID": os.environ.get("VERL_RAY_JOB_ID", ray.get_runtime_context().get_job_id()),
             }
+            # Forward the CUDA-toolkit-compatible sampler fallback to the
+            # colocated vLLM subprocess. The shell launcher environment does
+            # not automatically enter a Ray actor runtime_env.
+            if os.environ.get("VLLM_USE_FLASHINFER_SAMPLER") is not None:
+                env_vars["VLLM_USE_FLASHINFER_SAMPLER"] = os.environ["VLLM_USE_FLASHINFER_SAMPLER"]
+            if os.environ.get("VLLM_ALLREDUCE_USE_FLASHINFER") is not None:
+                env_vars["VLLM_ALLREDUCE_USE_FLASHINFER"] = os.environ["VLLM_ALLREDUCE_USE_FLASHINFER"]
 
             server = self.server_class.options(
                 scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(

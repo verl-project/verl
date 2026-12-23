@@ -203,11 +203,18 @@ def get_ppo_ray_runtime_env(config=None):
             os.environ.get(NVTX_INJECTION_ENV) or "unset",
         )
     # Always forward these at call-time, not import-time.
-    for key in ("VERL_FULL_DETERMINISM", "VLLM_BATCH_INVARIANT", "VERL_RL_INSIGHT_ENABLE"):
+    for key in (
+        "VERL_FULL_DETERMINISM", "VLLM_BATCH_INVARIANT", "VERL_RL_INSIGHT_ENABLE",
+        # The migrated CUDA 13 host uses a FlashInfer build that emits an
+        # unsupported nvcc --compress-mode=size flag. Preserve the caller's
+        # explicit sampler fallback in all Ray colocated rollout workers.
+        "VLLM_USE_FLASHINFER_SAMPLER",
+    ):
         runtime_env["env_vars"][key] = os.environ.get(key, "0")
     # Forward only when set: empty string breaks vLLM ParallelConfig int parsing.
     for key in (
         "VLLM_DISABLE_COMPILE_CACHE",
+        "VLLM_ALLREDUCE_USE_FLASHINFER",
         "PYTHONHASHSEED",
         "CUBLAS_WORKSPACE_CONFIG",
         "FLASH_ATTENTION_DETERMINISTIC",

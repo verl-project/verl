@@ -274,6 +274,59 @@ def test_openai4s_provider_applies_configured_query_contract_defaults(monkeypatc
     assert called["branch_count"] == 3
 
 
+def test_openai4s_provider_loads_configured_gradient_metric_matrix(monkeypatch, tmp_path):
+    class Verification:
+        passed = True
+        reasons = ()
+        checked_fields = ()
+
+    class Result:
+        corrected_boundary_values = torch.tensor([[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]])
+        segment_gradient = torch.tensor([[0.1, 0.1], [0.2, 0.2]])
+        verification = Verification()
+        ledger = {"budget": 1.0, "spent": 0.0}
+        audit = {}
+        boundary_records = ()
+        covariance_by_boundary = {}
+
+    called = {}
+
+    def fake_round(**kwargs):
+        called.update(kwargs)
+        return Result()
+
+    monkeypatch.setattr(openai4s_provider, "run_science_round", fake_round)
+    metric_path = tmp_path / "gradient_metric.json"
+    metric_path.write_text("[[2.0, 0.0], [0.0, 3.0]]", encoding="utf-8")
+
+    class Adapter:
+        schema = type("Schema", (), {"dimension": 2, "fingerprint": ""})()
+
+        def science_rollout_fields(self, **_):
+            return _fields()
+
+    config = OmegaConf.create(
+        {"algorithm": {"polyseg": {"science": {"gradient_metric_path": str(metric_path)}}}}
+    )
+    request = ScienceRoundRequest(
+        output=None,
+        outputs=(),
+        validate=False,
+        context={
+            "openai4s_science_round": {
+                "adapter": Adapter(),
+                "action_mask": [True, True],
+                "boundaries": ["start", "end"],
+                "round_kwargs": {"boundary_ids": ("b0",)},
+                "round_id": "metric-round",
+                "research_eligible": False,
+            }
+        },
+    )
+    asyncio.run(openai4s_provider.OpenAI4SScienceRoundProvider(config).execute(request))
+    assert called["gradient_metric"] == [[2.0, 0.0], [0.0, 3.0]]
+
+
 def test_openai4s_provider_round_factory_materializes_harness_spec(monkeypatch):
     class Verification:
         passed = True
