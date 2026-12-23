@@ -1345,13 +1345,16 @@ class vLLMHttpServer:
             #    clears only the local caches via clear_kv_cache().
             reset_connector = self.config.external_kv_cache_invalidation == "reset"
             clear_cache = reset_prefix_cache and reset_connector
-            if "mode" in inspect.signature(self.engine.pause_generation).parameters:
-                await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
+            pause = self.engine.pause_generation
+            params = inspect.signature(pause).parameters
+            if "mode" not in params and "wait_for_inflight_requests" not in params:
+                # Instance-level profiling hooks can hide the engine's signature behind (*args, **kwargs).
+                pause_impl = getattr(type(self.engine), "pause_generation", AsyncLLM.pause_generation)
+                params = inspect.signature(pause_impl).parameters
+            if "mode" in params:
+                await pause(mode="abort", clear_cache=clear_cache)
             else:
-                await self.engine.pause_generation(
-                    wait_for_inflight_requests=False,
-                    clear_cache=clear_cache,
-                )
+                await pause(wait_for_inflight_requests=False, clear_cache=clear_cache)
             if reset_prefix_cache and not reset_connector:
                 await self.clear_kv_cache()
 

@@ -29,6 +29,7 @@ _preprocess_sampling_params before admission, _postprocess_output after release.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -146,7 +147,8 @@ def test_abort_does_not_pause_until_inflight_admissions_land():
     asyncio.run(main())
 
 
-def test_abort_uses_compatible_vllm_pause_api():
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_abort_uses_compatible_vllm_pause_api(monkeypatch, wrapped):
     async def main():
         calls = []
 
@@ -158,8 +160,15 @@ def test_abort_uses_compatible_vllm_pause_api():
 
         for pause_fn in (legacy_pause, pause):
             server = _make_server()
-            server.engine.pause_generation = pause_fn
+            if wrapped:
+                # Profilers can replace just the instance method with a (*args, **kwargs) hook.
+                monkeypatch.setattr(_FakeEngine, "pause_generation", staticmethod(pause_fn))
+                server.engine.pause_generation = AsyncMock(wraps=pause_fn)
+            else:
+                server.engine.pause_generation = pause_fn
             await server.abort_all_requests(reset_prefix_cache=False)
+            if wrapped:
+                server.engine.pause_generation.assert_awaited_once()
 
         assert calls == [
             {"wait_for_inflight_requests": False, "clear_cache": False},
