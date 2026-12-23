@@ -125,10 +125,15 @@ def test_policy_gradient_k1_aliases_use_signed_log_ratio(loss_mode, student_prob
 
 @pytest.mark.parametrize("engine", ["vllm", "sglang"])
 @pytest.mark.parametrize("topk", [-1, 0])
-def test_teacher_rejects_nonpositive_topk(engine, topk):
-    teacher = DistillationTeacherModelConfig(inference=RolloutConfig(name=engine))
+def test_teacher_can_retry_after_nonpositive_topk(engine, topk):
+    inference = RolloutConfig(name=engine, prompt_length=512, response_length=512, max_model_len=1025)
+    teacher = DistillationTeacherModelConfig(inference=inference)
     with pytest.raises(ValueError, match="topk must be positive"):
         teacher.validate_and_prepare_for_distillation(use_topk=True, topk=topk)
+    assert (inference.prompt_length, inference.response_length) == (512, 512)
+
+    teacher.validate_and_prepare_for_distillation(use_topk=True, topk=1)
+    assert (inference.prompt_length, inference.response_length) == (1024, 1)
 
 
 @pytest.mark.parametrize("use_topk,topk", [(False, 0), (True, 1), (True, 32)])
