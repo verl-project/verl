@@ -367,6 +367,10 @@ class vLLMColocateWorkerExtension:
         use_shm: bool = False,
     ):
         """Update the weights of the rollout model."""
+        if error := getattr(self.model_runner, "_verl_reload_error", None):
+            # The sender waits for the IPC handshake before it can observe the worker RPC error.
+            BucketedWeightReceiver.reject(self._get_zmq_handle(), error)
+            raise RuntimeError(error)
         device = self._ensure_device()
 
         # =========================== step 1: prepare for weight loading ===========================

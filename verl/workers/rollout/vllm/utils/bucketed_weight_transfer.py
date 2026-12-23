@@ -210,9 +210,9 @@ class BucketedWeightSender:
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
 
-        self._request(comm_metadata)
         self.buffer = buffer
         self.shm = shm
+        self._request(comm_metadata)
 
     def _request(self, message, *, is_last: bool = False):
         """Send one message and wait for its reply; ``_reply_pending`` tells the abort path a reply is owed."""
@@ -220,8 +220,12 @@ class BucketedWeightSender:
         self._reply_pending = True
         if is_last:
             self._sent_last = True
-        self.socket.recv()
+        reply = self.socket.recv()
         self._reply_pending = False
+        if reply:
+            # The receiver rejected the handshake and will not wait for an abort.
+            self._sent_last = True
+            raise RuntimeError(reply.decode())
 
     def _cleanup(self):
         """clean up"""
@@ -300,6 +304,14 @@ class BucketedWeightReceiver:
         self.buffer = None
         self.shm = None
         self._ack_pending = False
+
+    @staticmethod
+    def reject(zmq_handle: str, error: str) -> None:
+        """Reject the sender's initial request without mapping its buffer."""
+        with zmq.Context.instance().socket(zmq.REP) as socket:
+            socket.connect(zmq_handle)
+            socket.recv()
+            socket.send_string(error)
 
     def receive_weights(self, on_bucket_received: callable):
         """

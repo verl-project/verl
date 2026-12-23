@@ -149,6 +149,31 @@ def test_sender_accepts_strided_tensor(monkeypatch):
     assert torch.equal(recovered, weight)
 
 
+def test_receiver_rejects_handshake_before_sending_weights(monkeypatch):
+    import threading
+
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: _FakeTorchDevice())
+    monkeypatch.setattr(transfer, "is_support_ipc", lambda: False)
+    handle = _unique_zmq_handle()
+    sender = transfer.BucketedWeightSender(handle, bucket_size_mb=1, use_shm=True)
+    receiver = threading.Thread(
+        target=transfer.BucketedWeightReceiver.reject, args=(handle, "restart required"), daemon=True
+    )
+
+    def weights():
+        pytest.fail("a rejected handshake must not consume weights")
+        yield
+
+    receiver.start()
+    with pytest.raises(RuntimeError, match="restart required"):
+        asyncio.run(sender.async_send_weights(weights()))
+    receiver.join(timeout=PROCESS_TIMEOUT)
+    assert not receiver.is_alive()
+    assert sender.shm is None
+
+
 @pytest.mark.parametrize("fail_at", ["buffer", "stream", "reply", "last_reply"])
 def test_sender_failure_aborts_receiver(monkeypatch, fail_at):
     """A sender that fails while setting up its buffer, mid-stream, or while a bucket's reply is owed

@@ -325,6 +325,8 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     _install_fake_reload(monkeypatch, events, is_npu=is_npu)
 
     class Receiver:
+        reject = Mock()
+
         def __init__(self, **kwargs):
             pass
 
@@ -349,6 +351,7 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
         if is_npu:
             with pytest.raises(RuntimeError, match="Restart the rollout workers"):
                 worker.update_weights_from_ipc()
+            Receiver.reject.assert_called_once_with("unused", worker.model_runner._verl_reload_error)
         assert events == ["start_reload", "bucket"]
     else:
         worker.update_weights_from_ipc()
@@ -493,7 +496,17 @@ def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized, redunda
         events.clear()
         with worker._weight_reload_context():
             model.expert_weights.copy_(initial + offset)
-        assert events == ["drain", "start_reload", "finish_reload", "sync", ("vote", 1), ("stream", None), "rearrange"]
+        assert events == [
+            "drain",
+            "start_reload",
+            "finish_reload",
+            "sync",
+            ("vote", 1),
+            ("stream", None),
+            "rearrange",
+            "sync",
+            ("vote", 1),
+        ]
         assert torch.equal(model.expert_weights, current + offset)
 
     events.clear()
@@ -501,6 +514,18 @@ def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized, redunda
     with worker._weight_reload_context():
         pass
     assert events == ["start_reload", "finish_reload"]
+
+    runner.eplb_state.static_mode = False
+    events.clear()
+
+    def fail_peer_move(ready, **kwargs):
+        if "rearrange" in events:
+            ready.zero_()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fail_peer_move)
+    with pytest.raises(RuntimeError, match="EP peer"), worker._weight_reload_context():
+        model.expert_weights.copy_(initial)
+    assert "rearrange" in events
 
 
 @pytest.mark.parametrize("local_failure", [True, False])

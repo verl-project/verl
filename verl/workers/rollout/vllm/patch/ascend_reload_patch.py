@@ -72,6 +72,19 @@ def _expert_moves(eplb, models, ep_size: int):
 
 
 @contextmanager
+def _check_ep_success(group):
+    """Keep the original local error and prevent peers from reporting a partial update as successful."""
+    success = torch.zeros((), device="cpu", dtype=torch.int32)
+    try:
+        yield
+        success.fill_(1)
+    finally:
+        torch.distributed.all_reduce(success, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
+    if not success.item():
+        raise RuntimeError("An EP peer failed weight reload. Restart the rollout workers before retrying.")
+
+
+@contextmanager
 def _preserve_eplb_placement(eplb, models):
     # Static EPLB already loads checkpoint experts into their configured slots.
     if eplb is None or getattr(eplb, "static_mode", False):
@@ -82,39 +95,34 @@ def _preserve_eplb_placement(eplb, models):
     from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 
     group = get_ep_group()
-    ready = torch.zeros((), device="cpu", dtype=torch.int32)
-    try:
+    with _check_ep_success(group):
         eplb.drain_async()
         yield
         moves = list(_expert_moves(eplb, models, group.world_size))
         # HIXL reads peers' buffers directly. Finish repacking before advertising readiness.
         if moves:
             torch.accelerator.synchronize()
-        ready.fill_(1)
-    finally:
-        # Vote even on local failure so peers never start a rearrangement without us.
-        torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
-    if not ready.item():
-        raise RuntimeError("An EP peer failed weight reload. Restart the rollout workers before retrying.")
 
     for state, initial in moves:
-        # The async worker binds its own stream again on the next rebalance.
-        state.communicator.set_stream(None)
-        rearrange_expert_weights_inplace(
-            initial,
-            state.physical_to_logical_map,
-            state.model.expert_weights,
-            state.expert_buffer,
-            group.device_group,
-            state.communicator,
-        )
+        with _check_ep_success(group):
+            # The async worker binds its own stream again on the next rebalance.
+            state.communicator.set_stream(None)
+            rearrange_expert_weights_inplace(
+                initial,
+                state.physical_to_logical_map,
+                state.model.expert_weights,
+                state.expert_buffer,
+                group.device_group,
+                state.communicator,
+            )
+            torch.accelerator.synchronize()
 
 
 @contextmanager
 def ascend_weight_reload(runner, models):
     """Apply Ascend quantization and EPLB workarounds around vLLM reload."""
-    if getattr(runner, "_verl_reload_failed", False):
-        raise RuntimeError("Previous weight reload failed. Restart the rollout workers before retrying.")
+    if error := getattr(runner, "_verl_reload_error", None):
+        raise RuntimeError(error)
 
     eplb = getattr(runner, "eplb_state", None)
     try:
@@ -125,5 +133,5 @@ def ascend_weight_reload(runner, models):
             yield
     except BaseException:
         # vLLM has no abort API to undo a partially started or finished reload.
-        runner._verl_reload_failed = True
+        runner._verl_reload_error = "Previous weight reload failed. Restart the rollout workers before retrying."
         raise
