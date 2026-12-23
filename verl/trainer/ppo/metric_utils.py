@@ -428,6 +428,41 @@ class RolloutMoELoadBalanceMetricsAccumulator:
         return metrics
 
 
+def _compute_response_clipped(
+    batch: DataProto,
+    response_length: torch.Tensor,
+) -> torch.Tensor:
+    """Estimate clipping from per-request budgets, preserving the legacy width fallback."""
+
+    width = batch.batch["responses"].shape[-1]
+
+    if "effective_response_limit" not in batch.non_tensor_batch:
+        return response_length.eq(width)
+
+    limits = batch.non_tensor_batch["effective_response_limit"]
+
+    if len(limits) != response_length.numel():
+        raise ValueError("Response limit count must match batch size.")
+
+    resolved_limits = []
+
+    for limit in limits:
+        if limit is None:
+            resolved_limits.append(width)
+        elif isinstance(limit, bool) or not isinstance(limit, int | np.integer) or limit <= 0:
+            raise ValueError("effective_response_limit must be a positive integer.")
+        else:
+            resolved_limits.append(int(limit))
+
+    limit_tensor = torch.as_tensor(
+        resolved_limits,
+        dtype=response_length.dtype,
+        device=response_length.device,
+    )
+
+    return response_length.eq(limit_tensor)
+
+
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.
@@ -459,13 +494,14 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     returns = batch.batch["returns"]
 
     max_prompt_length = batch.batch["prompts"].shape[-1]
-    max_response_length = batch.batch["responses"].shape[-1]
 
     response_mask = batch.batch["response_mask"].bool()
 
     response_info = _compute_response_info(batch)
     prompt_length = response_info["prompt_length"]
     response_length = response_info["response_length"]
+
+    response_clipped = _compute_response_clipped(batch, response_length)
 
     aborted_mask = (response_length == 0).bool()
     non_aborted_mask = ~aborted_mask
@@ -517,9 +553,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         non_aborted_response_length_mean = torch.mean(non_aborted_response_length).detach().item()
         non_aborted_response_length_max = torch.max(non_aborted_response_length).detach().item()
         non_aborted_response_length_min = torch.min(non_aborted_response_length).detach().item()
-        non_aborted_response_length_clip_ratio = (
-            torch.mean(torch.eq(non_aborted_response_length, max_response_length).float()).detach().item()
-        )
+        non_aborted_response_length_clip_ratio = response_clipped[non_aborted_mask].float().mean().detach().item()
     else:
         logger.warning("All samples are aborted, returning default response length metrics")
         non_aborted_response_length_mean = float("nan")
@@ -575,9 +609,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         "response_length/mean": torch.mean(response_length).detach().item(),
         "response_length/max": torch.max(response_length).detach().item(),
         "response_length/min": torch.min(response_length).detach().item(),
-        "response_length/clip_ratio": torch.mean(torch.eq(response_length, max_response_length).float())
-        .detach()
-        .item(),
+        "response_length/clip_ratio": response_clipped.float().mean().detach().item(),
         # response length (non-aborted only)
         # These statistics exclude aborted samples to avoid skew from zeros
         "response_length_non_aborted/mean": non_aborted_response_length_mean,

@@ -65,6 +65,25 @@ class SingleTurnAgentLoop(AgentLoopBase):
 
         # 3. generate sequences
         metrics = {}
+
+        # Capture the request budget before the backend consumes sampling_params.
+        # The agent loop may retain fewer tokens than the request allows.
+        max_tokens = sampling_params.get("max_tokens")
+        max_new_tokens = sampling_params.get("max_new_tokens")
+
+        if max_tokens is not None and max_new_tokens is not None and max_tokens != max_new_tokens:
+            # Backends prioritize these aliases differently.
+            effective_response_limit = None
+        else:
+            request_limit = max_tokens if max_tokens is not None else max_new_tokens
+            effective_response_limit = self.response_length
+
+            if request_limit is not None:
+                if isinstance(request_limit, int) and not isinstance(request_limit, bool) and request_limit > 0:
+                    effective_response_limit = min(self.response_length, request_limit)
+                else:
+                    effective_response_limit = None
+
         with simple_timer("generate_sequences", metrics):
             request_id = f"det-{priority}" if getattr(self.rollout_config, "full_determinism", False) else uuid4().hex
             output: TokenOutput = await self.server_manager.generate(
@@ -111,5 +130,8 @@ class SingleTurnAgentLoop(AgentLoopBase):
 
         # keeping the schema consistent with tool_agent_loop
         output.extra_fields.update({"turn_scores": [], "tool_rewards": []})
+
+        # This is a length-based budget, not a backend termination signal.
+        output.extra_fields["effective_response_limit"] = effective_response_limit
 
         return output

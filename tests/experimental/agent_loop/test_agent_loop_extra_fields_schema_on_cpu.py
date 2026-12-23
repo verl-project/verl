@@ -448,6 +448,7 @@ async def test_agent_loop_extra_fields_schema_stable_for_training_concat_on_cpu(
 
     # Stable schema: present regardless of which loop produced a sample.
     stable_keys = (
+        "effective_response_limit",
         "turn_scores",
         "tool_rewards",
         "min_global_steps",
@@ -463,6 +464,57 @@ async def test_agent_loop_extra_fields_schema_stable_for_training_concat_on_cpu(
     # And the list-typed fields are actually lists (not missing / scalar).
     assert merged.non_tensor_batch["turn_scores"][0] == []
     assert merged.non_tensor_batch["tool_rewards"][0] == []
+    assert merged.non_tensor_batch["effective_response_limit"].tolist() == [16]
+
+    # Custom loops may omit the optional request budget.
+    internal_a.extra_fields.pop("effective_response_limit", None)
+    without_limit = AgentLoopWorker._postprocess(dummy_worker, inputs=[internal_a])
+    assert without_limit.non_tensor_batch["effective_response_limit"].tolist() == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sampling_params,response_cap,expected",
+    [
+        ({}, 8, 8),
+        ({"max_tokens": 4}, 8, 4),
+        ({"max_new_tokens": 4}, 8, 4),
+        ({"max_tokens": 16}, 8, 8),
+        ({"max_new_tokens": 16}, 8, 8),
+        ({"max_tokens": 4, "max_new_tokens": 4}, 8, 4),
+        ({"max_tokens": 4, "max_new_tokens": 6}, 8, None),
+        ({"max_tokens": 16384}, 38912, 16384),
+    ],
+)
+async def test_single_turn_preserves_effective_response_limit(sampling_params, response_cap, expected):
+    """Verify request budgets survive single-turn rollout and serialization."""
+
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "rollout": {"prompt_length": 16, "response_length": response_cap},
+                "model": {"path": "dummy-model", "tokenizer_path": "dummy-model"},
+            },
+            "data": {"apply_chat_template_kwargs": {}},
+        }
+    )
+
+    loop = SingleTurnAgentLoop(
+        trainer_config=DictConfigWrap(config),
+        server_manager=_FakeServerManager(),
+        tokenizer=_FakeTokenizer(),
+        processor=None,
+        dataset_cls=RLHFDataset,
+        data_config=DictConfigWrap(config.data),
+    )
+
+    output = await loop.run(
+        dict(sampling_params),
+        raw_prompt=[{"role": "user", "content": "hi"}],
+    )
+
+    assert output.extra_fields["effective_response_limit"] == expected
+    assert output.as_dict()["extra_fields"]["effective_response_limit"] == expected
 
 
 @pytest.mark.asyncio

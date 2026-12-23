@@ -360,3 +360,42 @@ def test_prompt_outer_exception_writes_failure_status(monkeypatch):
         ]
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [None, 4, 16384])
+async def test_agent_loop_tq_preserves_response_limit_tag(monkeypatch, limit):
+    """Verify optional response budgets are carried by trajectory tags."""
+    captured = {}
+
+    async def capture_put(*, keys, fields, tags, partition_id):
+        """Capture trajectory metadata without starting TransferQueue."""
+        captured["tags"] = tags
+        captured["partition_id"] = partition_id
+
+    monkeypatch.setattr(agent_loop_tq.tq, "async_kv_batch_put", capture_put)
+
+    extra_fields = {}
+
+    if limit is not None:
+        extra_fields["effective_response_limit"] = limit
+
+    output = _output(extra_fields)
+
+    await _WorkerTQ._agent_loop_postprocess(
+        _DummyWorker(topk_log_probs=0),
+        output,
+        False,
+        uid="u0",
+        session_id=0,
+        global_steps=1,
+        raw_prompt=[{"role": "user", "content": "hi"}],
+    )
+
+    assert captured["partition_id"] == "train"
+    assert len(captured["tags"]) == 1
+
+    tag = captured["tags"][0]
+
+    assert tag["response_len"] == 2
+    assert tag["effective_response_limit"] == limit

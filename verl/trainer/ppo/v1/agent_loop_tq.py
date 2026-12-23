@@ -259,6 +259,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                     "status": "success",
                     "prompt_len": prompt_len,
                     "response_len": response_len,
+                    "effective_response_limit": field["extra_fields"].get("effective_response_limit"),
                     "seq_len": prompt_len + response_len,
                     # These tags are used for off-policy staleness control, if a trajectory
                     # spans too many global steps, we need to filter it out.
