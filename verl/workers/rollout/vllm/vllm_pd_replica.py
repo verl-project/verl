@@ -33,6 +33,7 @@ from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.pd_ports import release_pd_ports, reserve_pd_ports
+from verl.workers.rollout.replica import wait_rollout_servers_scheduled
 from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
 logger = logging.getLogger(__file__)
@@ -137,6 +138,7 @@ class vLLMPDReplica(vLLMReplica):
         port_owner = self.workers[0]
         reservation_id = uuid.uuid4().hex
         prefill_peers = []
+        server_node_ids = []
         try:
             prefill_side_channel_ports, decode_side_channel_ports = await port_owner.__ray_call__.remote(
                 reserve_pd_ports,
@@ -184,6 +186,7 @@ class vLLMPDReplica(vLLMReplica):
                 # Owned from the moment the actor exists: a later spawn or engine launch
                 # can fail, and the caller destroys what this replica launched through it.
                 self.servers.append(server)
+                server_node_ids.append(worker_infos[start][0])
                 prefill_peers.append((server, prefill_side_channel_port, prefill_engine_id))
 
             for i in range(self._n_decode):
@@ -220,6 +223,10 @@ class vLLMPDReplica(vLLMReplica):
                     )
                 )
                 self.servers.append(self._decode_servers[-1])
+                server_node_ids.append(node_id_i)
+
+            # Fail fast if a server actor cannot be placed, instead of blocking on launch_server.
+            await wait_rollout_servers_scheduled(self.servers, server_node_ids)
 
             # Every server actor is recorded above, prefill handles before decode handles,
             # so address collection still partitions ``servers`` by PD role.
