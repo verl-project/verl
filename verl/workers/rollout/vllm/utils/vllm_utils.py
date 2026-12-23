@@ -347,16 +347,18 @@ class vLLMColocateWorkerExtension:
     @contextmanager
     def _native_weight_reload(self, models, device):
         """Share vLLM's native lifecycle across IPC and in-worker pulls."""
+        from vllm.config import set_current_vllm_config
         from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
-        for model, _ in models:
-            start_reload(model)
+        with set_current_vllm_config(self.model_runner.vllm_config):
+            for model, _ in models:
+                start_reload(model)
 
-        yield self._should_copy_bucket_views(models)
+            yield self._should_copy_bucket_views(models)
 
-        for model, model_config in models:
-            finish_reload(model, model_config, device)
-        self._refresh_quantized_caches(models)
+            for model, model_config in models:
+                finish_reload(model, model_config, device)
+            self._refresh_quantized_caches(models)
 
     def update_weights_from_ipc(
         self,
@@ -429,19 +431,6 @@ class vLLMColocateWorkerExtension:
                 base_sync_done=base_sync_done,
             )
 
-        # Bucketed base-weight sync calls load_weights() once per partial bucket, so
-        # skip per-call completeness checks (for fused shards, tied aliases, and MTP
-        # drafters) during the transfer, including the initial base sync for LoRA.
-        skip_mtp_completeness_check = lora_weights is None and not is_quantized_model(self.model_runner.vllm_config)
-        mtp_load_context = nullcontext
-        if skip_mtp_completeness_check:
-            try:
-                from vllm.model_executor.model_loader.mtp_validation import disable_mtp_completeness_check
-            except ImportError:
-                pass  # Stock vLLM 0.34 removed the per-load check and its helper.
-            else:
-                mtp_load_context = disable_mtp_completeness_check
-
         zmq_handle = self._get_zmq_handle()
         receiving = False
         try:
@@ -450,9 +439,8 @@ class vLLMColocateWorkerExtension:
                 receiver = BucketedWeightReceiver(
                     zmq_handle=zmq_handle, device=device, use_shm=use_shm, copy_bucket_views=copy_bucket_views
                 )
-                with mtp_load_context():
-                    receiving = True
-                    receiver.receive_weights(on_bucket_received=on_bucket_received)
+                receiving = True
+                receiver.receive_weights(on_bucket_received=on_bucket_received)
                 if lora_weights is None:
                     self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
         except Exception as exc:
