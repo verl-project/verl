@@ -75,7 +75,7 @@ from verl.trainer.ppo.utils import (
     need_teacher_policy,
 )
 from verl.trainer.ppo.v1 import tq_schema
-from verl.trainer.ppo.v1.rollout_logging import load_rollout_log_function, log_rollout_samples
+from verl.trainer.ppo.v1.rollout_logging import ROLLOUT_LOG_REWARD_FIELD, load_rollout_log_function, log_rollout_samples
 from verl.trainer.ppo.v1.streaming_dataloader import (
     DAPO_FILTERED_REWARD_COUNTS_KEY,
     resolve_gen_batch_size,
@@ -123,6 +123,35 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+# These TransferQueue columns belong to the rollout and trainer, not the scorer.
+_RESERVED_ROLLOUT_FIELDS = {
+    "rm_scores",
+    "uid",
+    "prompts",
+    "responses",
+    "raw_prompt",
+    "input_ids",
+    "position_ids",
+    "attention_mask",
+    "response_mask",
+    "loss_mask",
+    "rollout_log_probs",
+    "old_log_probs",
+    "ref_log_prob",
+    "values",
+    "extra_fields",
+    "reward_model",
+    "data_source",
+    "num_turns",
+    "multi_modal_inputs",
+    "routed_experts",
+    "teacher_ids",
+    "teacher_logprobs",
+    "rollout_topk_ids",
+    "rollout_topk_log_probs",
+    "rollout_support_complete",
+}
+
 
 def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | None:
     """Use the same static inference constraint for critic initialization and dispatch."""
@@ -145,6 +174,12 @@ class PPOTrainer(ABC):
     def __init__(self, config: DictConfig):
         self.config = config
         self.custom_rollout_log_function = load_rollout_log_function(config.trainer.get("custom_rollout_log_function"))
+        if self.custom_rollout_log_function is not None and ROLLOUT_LOG_REWARD_FIELD in config.algorithm.get(
+            "adv_extra_fields", []
+        ):
+            raise ValueError(
+                f"{ROLLOUT_LOG_REWARD_FIELD} is reserved for sample logging, not algorithm.adv_extra_fields"
+            )
         self.checkpoint_callback = build_checkpoint_callback(config)
         self.use_critic = need_critic(self.config)
         self.use_reference_policy = need_reference_policy(self.config)
@@ -1251,7 +1286,7 @@ class PPOTrainer(ABC):
 
             fields = ["uid", "rm_scores", "num_turns", "reward_model", "data_source", "extra_fields"]
             if hook is not None and self.reward_loop_manager.reward_loop_worker_handles is None:
-                fields.append("rollout_log_reward_info")
+                fields.append(ROLLOUT_LOG_REWARD_FIELD)
             data = tq.kv_batch_get(keys=final_keys, partition_id=batch.partition_id, select_fields=fields)
 
             sample_uids.extend(data.get("uid").tolist())
@@ -1455,7 +1490,7 @@ class PPOTrainer(ABC):
             if self.custom_rollout_log_function is not None:
                 fields.extend(["data_source", "extra_fields"])
                 if self.reward_loop_manager.reward_loop_worker_handles is None:
-                    fields.append("rollout_log_reward_info")
+                    fields.append(ROLLOUT_LOG_REWARD_FIELD)
             data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
             data["prompts"] = data["prompts"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
             data["responses"] = data["responses"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
@@ -1681,12 +1716,15 @@ class PPOTrainer(ABC):
         )
         write_back = {"rm_scores": rm_scores}
         reward_keys = rm_output.meta_info.get("reward_extra_keys", [])
+        # A detail may have the same name as a trajectory field. Keep it in the
+        # hook payload, but never replace the PPO input with scorer metadata.
         for key in reward_keys:
-            write_back[key] = rm_output.non_tensor_batch[key]
+            if key not in _RESERVED_ROLLOUT_FIELDS:
+                write_back[key] = rm_output.non_tensor_batch[key]
         if self.custom_rollout_log_function is not None:
             # Colocated scores arrive after the agent loop. Keep their per-row details
             # aligned through rebalancing and combined mini-batches, even with sparse keys.
-            write_back["rollout_log_reward_info"] = [
+            write_back[ROLLOUT_LOG_REWARD_FIELD] = [
                 {key: rm_output.non_tensor_batch[key][i] for key in reward_keys} for i in range(len(batch))
             ]
         tq.kv_batch_put(

@@ -22,6 +22,9 @@ from tensordict import TensorDict
 from verl.protocol import DataProto
 from verl.utils.tensor import tensordict_utils as tu
 
+# Private queue field, separate from user-provided advantage inputs.
+ROLLOUT_LOG_REWARD_FIELD = "__verl_rollout_log_reward_info__"
+
 
 def load_rollout_log_function(path: str | None) -> Callable | None:
     """Resolve the optional hook before launching workers, without executing user code on samples."""
@@ -52,7 +55,7 @@ def log_rollout_samples(hook, *, step, config, timing, validate, keys, data: Ten
     if not keys:
         return False
     # A scorer can omit a field on any row, including the first one.
-    rows = tu.get(data, "rollout_log_reward_info")
+    rows = tu.get(data, ROLLOUT_LOG_REWARD_FIELD)
     if rows is None:
         rows = [
             fields.get("reward_extra_info", {}) if isinstance(fields, dict) else {}

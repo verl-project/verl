@@ -26,7 +26,7 @@ from transfer_queue import KVBatchMeta
 
 from verl.experimental.reward_loop.reward_loop import RewardLoopManager
 from verl.protocol import DataProto
-from verl.trainer.ppo.v1.rollout_logging import load_rollout_log_function
+from verl.trainer.ppo.v1.rollout_logging import ROLLOUT_LOG_REWARD_FIELD, load_rollout_log_function
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
 from verl.utils.logger.tracking import ValidationGenerationsLogger
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
@@ -247,6 +247,56 @@ def test_colocated_uniform_details_keep_numpy_shape_and_dtype(monkeypatch):
     result = manager.compute_rm_score(DataProto.from_dict(tensors={"responses": torch.ones(2, 1)}))
     np.testing.assert_array_equal(result.non_tensor_batch["count"], np.array([0, 1]), strict=True)
     np.testing.assert_array_equal(result.non_tensor_batch["pair"], np.array([[0, 1], [1, 2]]), strict=True)
+
+
+def test_hook_rejects_private_field_as_advantage_input():
+    cfg = OmegaConf.create(
+        {
+            "trainer": {"custom_rollout_log_function": f"{__name__}.log_samples"},
+            "algorithm": {"adv_extra_fields": [ROLLOUT_LOG_REWARD_FIELD]},
+        }
+    )
+    with pytest.raises(ValueError, match="adv_extra_fields"):
+        PPOTrainerSync(cfg)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_colocated_reward_details_cannot_overwrite_training_fields(trainer, monkeypatch, enabled):
+    keys = ["a_0_0", "b_0_0"]
+    batch = put_rows("train", keys, [1, 2])
+    tq.kv_batch_put(
+        keys=keys,
+        partition_id="train",
+        fields=list_of_dict_to_tensordict([{"raw_prompt": ["one"]}, {"raw_prompt": ["two"]}]),
+    )
+    hook = Mock(return_value=False)
+    trainer.custom_rollout_log_function = hook if enabled else None
+    trainer.config.algorithm = {"adv_extra_fields": ["rollout_log_reward_info"]}
+    trainer.reward_loop_manager = _colocated_manager(
+        monkeypatch,
+        [
+            {"reward_score": 0.5, "reward_extra_info": {"rollout_log_reward_info": "A"}},
+            {
+                "reward_score": 0.25,
+                "reward_extra_info": {"rollout_log_reward_info": "B", "rm_scores": "detail", "uid": "other"},
+            },
+        ],
+    )
+    trainer._compute_reward_colocate(batch)
+    data = tq.kv_batch_get(
+        keys=keys, partition_id="train", select_fields=["rm_scores", "uid", "rollout_log_reward_info"]
+    )
+    assert data["rm_scores"].sum(dim=1).tolist() == [0.5, 0.25]
+    assert list(data["uid"]) == ["1", "2"]
+    assert list(data["rollout_log_reward_info"]) == ["A", "B"]
+    if enabled:
+        batch.reorder([1, 0])
+        trainer._log_rollout_data(batch, {}, None)
+        assert hook.call_args.kwargs["reward_extra_infos"] == {
+            "rollout_log_reward_info": ["B", "A"],
+            "rm_scores": ["detail", None],
+            "uid": ["other", None],
+        }
 
 
 def test_colocated_reward_columns_follow_reordered_trajectories(trainer, monkeypatch):
