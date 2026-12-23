@@ -232,8 +232,16 @@ class MultiTurnSFTDataset(Dataset):
 
         if message["role"] == "assistant":
             loss_mask = torch.ones_like(attention_mask)
-            # mask out generation prompt if assistant message
-            loss_mask[: len(self.generation_prompt)] = 0
+            # Mask only the tokens the rendered assistant message shares with the generation prompt.
+            # Some chat templates append tokens to the generation prompt that are not part of the
+            # rendered message (e.g. ` thinking` for DeepSeek-R1-Distill), so masking by
+            # len(self.generation_prompt) would also drop the first answer tokens.
+            prompt_len = 0
+            for prompt_token, message_token in zip(self.generation_prompt, input_ids.tolist(), strict=False):
+                if prompt_token != message_token:
+                    break
+                prompt_len += 1
+            loss_mask[:prompt_len] = 0
         else:
             loss_mask = torch.zeros_like(attention_mask)
 

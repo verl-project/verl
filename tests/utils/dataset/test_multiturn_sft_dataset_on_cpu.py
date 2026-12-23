@@ -15,6 +15,7 @@
 Test the MultiTurnSFTDataset implementation
 """
 
+import copy
 import os
 from io import BytesIO
 from pathlib import Path
@@ -532,3 +533,48 @@ def test_multiturn_sft_vlm_dataloader_on_cpu(model_path, vlm_data_file):
             f"pixel_values: {pixel_values.shape} should have shape "
             f"({num_patches}, 3 * {temporal_patch_size} * {patch_size} * {patch_size})"
         )
+
+
+@pytest.mark.parametrize("model_path", [f"{custom_model_prefix}/Qwen/Qwen2.5-0.5B"])
+def test_multiturn_sft_loss_mask_with_thinking_generation_prompt(model_path: str):
+    """The loss mask must not mask answer tokens when the generation prompt carries extra tokens.
+
+    DeepSeek-R1-Distill renders an assistant message as `<|Assistant|>answer`, but its
+    generation prompt adds a ` thinking` block after the role marker. Masking
+    `len(generation_prompt)` tokens of every assistant message therefore dropped the first
+    two answer tokens. Reproduce that template shape on a small local tokenizer so the test
+    does not need the 1.5B checkpoint.
+    """
+    tokenizer = copy.deepcopy(hf_tokenizer(model_path))
+    tokenizer.chat_template = (
+        "{% for message in messages %}"
+        "{% if message['role'] == 'user' %}<|im_start|>user\n{{ message['content'] }}<|im_end|>\n"
+        "{% elif message['role'] == 'assistant' %}<|im_start|>assistant\n{{ message['content'] }}<|im_end|>\n"
+        "{% endif %}{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n thinking\n{% endif %}"
+    )
+
+    answers = ["Yes.", "B", "#### 72"]
+    output_dir = Path("test_data")
+    output_dir.mkdir(exist_ok=True)
+    data_file = output_dir / "test_multiturn_sft_thinking_generation_prompt.parquet"
+    pd.DataFrame(
+        {
+            "messages": [
+                [{"role": "user", "content": "Question?"}, {"role": "assistant", "content": answer}]
+                for answer in answers
+            ]
+        }
+    ).to_parquet(data_file)
+
+    config = {"max_length": 512, "truncation": "error", "pad_mode": "no_padding"}
+    dataset = MultiTurnSFTDataset(parquet_files=str(data_file), tokenizer=tokenizer, config=config)
+
+    for index, answer in enumerate(answers):
+        item = dataset[index]
+        supervised = tokenizer.decode(item["input_ids"][item["loss_mask"] == 1])
+        assert supervised.startswith(answer), (
+            f"answer {answer!r} is not fully supervised, first trained tokens are {supervised!r}; "
+            "the loss mask must only skip the tokens shared with the generation prompt"
+        )
+        assert "<|im_end|>" in supervised, f"assistant end token must stay supervised, got {supervised!r}"
