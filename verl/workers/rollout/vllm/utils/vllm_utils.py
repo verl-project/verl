@@ -390,16 +390,7 @@ class vLLMColocateWorkerExtension:
             return
 
         self._restore_rocm_moe_expert_maps()
-        use_direct_vllm_reload = getattr(self, "_is_engram_model", False) and not is_quantized_model(
-            self.model_runner.vllm_config
-        )
-        if not use_direct_vllm_reload:
-            try:
-                from vllm.model_executor.model_loader.reload import finish_reload, start_reload
-            except ImportError:
-                use_direct_vllm_reload = True
-
-        if use_direct_vllm_reload:
+        if getattr(self, "_is_engram_model", False) and not is_quantized_model(self.model_runner.vllm_config):
             yield
             from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
@@ -407,6 +398,8 @@ class vLLMColocateWorkerExtension:
                 _zero_qwen4_hc_padding_shards(model)
                 process_weights_after_loading(model, model_config, device)
             return
+
+        from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
         for model in self._iter_all_models():
             start_reload(model)
