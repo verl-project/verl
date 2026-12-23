@@ -741,8 +741,11 @@ Treat the arguments as read-only. ``batch`` is a row-aligned ``DataProto`` of lo
 fields (padded prompt and response token IDs, token rewards and available metadata),
 not the full optimizer batch. ``batch.meta_info["keys"]`` identifies the trajectories.
 ``reward_extra_infos`` maps reward detail names to aligned lists, padding missing values
-with ``None``. ``timing`` is a snapshot of the step timings available so far and can be
-empty before training. ``config`` is the trainer's full configuration.
+with ``None``. Colocated reward details named like core fields (e.g. ``rm_scores`` or ``uid``)
+remain available here without replacing the corresponding training inputs. When the hook is
+active, ``__verl_rollout_log_reward_info__`` is reserved for logging and cannot be requested
+via ``algorithm.adv_extra_fields``. ``timing`` is a snapshot of the step timings available so
+far and can be empty before training. ``config`` is the trainer's full configuration.
 
 This figure illustrates how the configurations affect the training.
 
