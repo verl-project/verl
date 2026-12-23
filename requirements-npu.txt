@@ -20,6 +20,6 @@ torchdata
 einops
 qwen_vl_utils
 hf_transfer
-triton-ascend==3.2.2
+triton-ascend==3.6.0.post3
 TransferQueue==0.1.12
 tilelang==0.1.15
