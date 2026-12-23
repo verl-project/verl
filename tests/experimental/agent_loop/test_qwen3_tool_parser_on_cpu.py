@@ -21,6 +21,8 @@ output.
 
 import json
 
+import pytest
+
 from verl.experimental.agent_loop.tool_parser import Qwen3XMLToolParser
 from verl.experimental.agent_loop.tools.schemas import (
     OpenAIFunctionParametersSchema,
@@ -30,7 +32,7 @@ from verl.experimental.agent_loop.tools.schemas import (
 )
 
 
-def _make_tool(param_name: str, param_type: str) -> OpenAIFunctionToolSchema:
+def _make_tool(param_name: str, param_type: str | list[str]) -> OpenAIFunctionToolSchema:
     return OpenAIFunctionToolSchema(
         type="function",
         function=OpenAIFunctionSchema(
@@ -45,7 +47,7 @@ def _make_tool(param_name: str, param_type: str) -> OpenAIFunctionToolSchema:
     )
 
 
-def _parse_single_param(param_type: str, raw_value: str):
+def _parse_single_param(param_type: str | list[str], raw_value: str):
     parser = Qwen3XMLToolParser(tokenizer=None)
     tool = _make_tool("items", param_type)
     # The string fed to _parse_xml_function_call is exactly what _get_function_calls
@@ -108,3 +110,112 @@ def test_missing_tools_defaults_to_empty_list():
 
     assert result is not None
     assert json.loads(result.arguments) == {"items": "value"}
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("[true, false, null]", [True, False, None]),
+        ('[{"enabled": true, "deleted": false, "note": null}]', [{"enabled": True, "deleted": False, "note": None}]),
+        ("['single', 'quoted']", ["single", "quoted"]),
+    ],
+)
+def test_array_json_and_python_literals_are_parsed(raw_value, expected):
+    """JSON arrays containing true/false/null and Python list literals must both parse."""
+    result = _parse_single_param("array", raw_value)
+
+    assert result is not None
+    assert json.loads(result.arguments)["items"] == expected
+
+
+@pytest.mark.parametrize(
+    ("param_type", "raw_value", "expected"),
+    [
+        (["boolean", "null"], "true", True),
+        (["boolean", "null"], "false", False),
+        (["boolean", "null"], "null", None),
+        (["string", "null"], "123", "123"),
+        (["string", "null"], "[1, 2]", "[1, 2]"),
+        (["integer", "null"], "42", 42),
+        (["integer", "null"], "05", 5),
+        (["number", "null"], "3.5", 3.5),
+        (["number", "null"], "3.0", 3),
+        (["object", "null"], '{"ok": true, "note": null}', {"ok": True, "note": None}),
+        (["array", "null"], "[true, null]", [True, None]),
+    ],
+)
+def test_nullable_union_param_types(param_type, raw_value, expected):
+    """Nullable JSON Schema union types (e.g. from Optional[T]) must dispatch properly."""
+    result = _parse_single_param(param_type, raw_value)
+
+    assert result is not None
+    actual = json.loads(result.arguments)["items"]
+    assert actual == expected
+    assert type(actual) is type(expected)
+
+
+@pytest.mark.parametrize(
+    ("param_type", "raw_value", "expected"),
+    [
+        (["integer", "number"], "42", 42),
+        (["integer", "number"], "3.14", 3.14),
+        (["integer", "number"], "3.0", 3),
+        (["integer", "string"], "42", 42),
+        (["integer", "string"], "abc", "abc"),
+        (["string", "integer"], "42", 42),
+        (["string", "integer"], "abc", "abc"),
+        (["boolean", "string"], "true", True),
+        (["boolean", "string"], "false", False),
+        (["boolean", "string"], "auto", "auto"),
+        (["array", "string"], "[true, 1]", [True, 1]),
+        (["array", "string"], "123", "123"),
+        (["array", "string"], "plain", "plain"),
+        (["object", "array"], '{"k": true}', {"k": True}),
+        (["object", "array"], "[true, null]", [True, None]),
+    ],
+)
+def test_multi_type_union_param_types(param_type, raw_value, expected):
+    """Multi-type JSON Schema unions (e.g. int | float, int | str) must select the matching type."""
+    result = _parse_single_param(param_type, raw_value)
+
+    assert result is not None
+    actual = json.loads(result.arguments)["items"]
+    assert actual == expected
+    assert type(actual) is type(expected)
+
+
+def test_union_param_degenerates_to_string_when_no_branch_matches():
+    """Unparseable values for a non-string union must degenerate cleanly to raw string."""
+    result = _parse_single_param(["integer", "boolean"], "not_a_num_or_bool")
+
+    assert result is not None
+    assert json.loads(result.arguments) == {"items": "not_a_num_or_bool"}
+
+
+def test_function_tool_inferred_union_and_array_schema():
+    """Schemas inferred via ``_build_schema_from_fn`` (``int | float``, ``list[dict]``) round-trip cleanly."""
+    from typing import Any
+
+    from verl.experimental.agent_loop.tools.function_tool import _build_schema_from_fn
+
+    def filter_items(score: int | float, items: list[dict[str, Any]]) -> str:
+        """Filter items by score.
+
+        Args:
+            score: Threshold score.
+            items: Items to filter.
+        """
+        return ""
+
+    tool_schema = _build_schema_from_fn(filter_items, "filter_items")
+    parser = Qwen3XMLToolParser(tokenizer=None)
+    function_call_str = (
+        'filter_items><parameter=score>3.0</parameter><parameter=items>[{"ok": true, "note": null}]</parameter>'
+    )
+
+    result = parser._parse_xml_function_call(function_call_str, [tool_schema])
+
+    assert result is not None
+    parsed = json.loads(result.arguments)
+    assert parsed == {"score": 3, "items": [{"ok": True, "note": None}]}
+    assert type(parsed["score"]) is int

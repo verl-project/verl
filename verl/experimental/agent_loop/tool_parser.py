@@ -221,6 +221,89 @@ class Qwen3XMLToolParser(ToolParser):
             logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
             return {}
 
+        def _convert_single_type(
+            param_value: str, param_name: str, param_type: str, func_name: str, strict: bool = False
+        ) -> tuple[bool, Any]:
+            if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
+                return True, param_value
+            elif (
+                param_type.startswith("int")
+                or param_type.startswith("uint")
+                or param_type.startswith("long")
+                or param_type.startswith("short")
+                or param_type.startswith("unsigned")
+            ):
+                try:
+                    return True, int(param_value)
+                except Exception:
+                    if not strict:
+                        logger.warning(
+                            f"Parsed value '{param_value}' of parameter '{param_name}' is not an integer in tool "
+                            f"'{func_name}', degenerating to string."
+                        )
+                    return False, param_value
+            elif param_type.startswith("num") or param_type.startswith("float"):
+                try:
+                    float_param_value = float(param_value)
+                    converted = (
+                        float_param_value if float_param_value - int(float_param_value) != 0 else int(float_param_value)
+                    )
+                    return True, converted
+                except Exception:
+                    if not strict:
+                        logger.warning(
+                            f"Parsed value '{param_value}' of parameter '{param_name}' is not a float in tool "
+                            f"'{func_name}', degenerating to string."
+                        )
+                    return False, param_value
+            elif param_type in ["boolean", "bool", "binary"]:
+                lowered = param_value.lower()
+                if lowered in ["true", "false"]:
+                    return True, lowered == "true"
+                if strict:
+                    return False, param_value
+                logger.warning(
+                    f"Parsed value '{lowered}' of parameter '{param_name}' is not a "
+                    f"boolean (`true` of `false`) in tool '{func_name}', degenerating to false."
+                )
+                return False, False
+            else:
+                is_object = param_type == "object" or param_type.startswith("dict")
+                is_array = param_type == "array" or param_type.startswith("list")
+                if is_object or is_array:
+                    try:
+                        parsed = json.loads(param_value)
+                        if strict:
+                            if (is_object and isinstance(parsed, dict)) or (is_array and isinstance(parsed, list)):
+                                return True, parsed
+                            return False, param_value
+                        return True, parsed
+                    except Exception:
+                        if not strict:
+                            expected_kind = "JSON object" if is_object else "JSON array"
+                            logger.warning(
+                                f"Parsed value '{param_value}' of parameter '{param_name}' is not a valid "
+                                f"{expected_kind} in tool '{func_name}', will try other methods to parse it."
+                            )
+                try:
+                    # Use ast.literal_eval instead of eval: the parameter value comes from
+                    # untrusted model output, and eval() would allow arbitrary code execution.
+                    # literal_eval only parses Python literals (lists, tuples, dicts, numbers, ...).
+                    parsed = ast.literal_eval(param_value)
+                    if strict:
+                        if is_object and not isinstance(parsed, dict):
+                            return False, param_value
+                        if is_array and not isinstance(parsed, (list, tuple)):
+                            return False, param_value
+                    return True, parsed
+                except Exception:
+                    if not strict:
+                        logger.warning(
+                            f"Parsed value '{param_value}' of parameter '{param_name}' cannot be converted "
+                            f"via `ast.literal_eval()` in tool '{func_name}', degenerating to string."
+                        )
+                    return False, param_value
+
         def convert_param_value(param_value: str, param_name: str, param_config: dict, func_name: str) -> Any:
             # Handle null value for any type
             if param_value.lower() == "null":
@@ -234,68 +317,38 @@ class Qwen3XMLToolParser(ToolParser):
                     )
                 return param_value
 
-            if isinstance(param_config[param_name], dict) and "type" in param_config[param_name]:
-                param_type = str(param_config[param_name]["type"]).strip().lower()
+            raw_type = param_config[param_name].get("type") if isinstance(param_config[param_name], dict) else None
+            if isinstance(raw_type, list):
+                param_types = [str(t).strip().lower() for t in raw_type if t is not None]
+            elif raw_type is not None:
+                param_types = [str(raw_type).strip().lower()]
             else:
-                param_type = "string"
-            if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
-                return param_value
-            elif (
-                param_type.startswith("int")
-                or param_type.startswith("uint")
-                or param_type.startswith("long")
-                or param_type.startswith("short")
-                or param_type.startswith("unsigned")
-            ):
-                try:
-                    param_value = int(param_value)
-                except Exception:
-                    logger.warning(
-                        f"Parsed value '{param_value}' of parameter '{param_name}' is not an integer in tool "
-                        f"'{func_name}', degenerating to string."
-                    )
-                return param_value
-            elif param_type.startswith("num") or param_type.startswith("float"):
-                try:
-                    float_param_value = float(param_value)
-                    param_value = (
-                        float_param_value if float_param_value - int(float_param_value) != 0 else int(float_param_value)
-                    )
-                except Exception:
-                    logger.warning(
-                        f"Parsed value '{param_value}' of parameter '{param_name}' is not a float in tool "
-                        f"'{func_name}', degenerating to string."
-                    )
-                return param_value
-            elif param_type in ["boolean", "bool", "binary"]:
-                param_value = param_value.lower()
-                if param_value not in ["true", "false"]:
-                    logger.warning(
-                        f"Parsed value '{param_value}' of parameter '{param_name}' is not a "
-                        f"boolean (`true` of `false`) in tool '{func_name}', degenerating to false."
-                    )
-                return param_value == "true"
-            else:
-                if param_type == "object" or param_type.startswith("dict"):
-                    try:
-                        param_value = json.loads(param_value)
-                        return param_value
-                    except Exception:
-                        logger.warning(
-                            f"Parsed value '{param_value}' of parameter '{param_name}' is not a valid "
-                            f"JSON object in tool '{func_name}', will try other methods to parse it."
-                        )
-                try:
-                    # Use ast.literal_eval instead of eval: the parameter value comes from
-                    # untrusted model output, and eval() would allow arbitrary code execution.
-                    # literal_eval only parses Python literals (lists, tuples, dicts, numbers, ...).
-                    param_value = ast.literal_eval(param_value)
-                except Exception:
-                    logger.warning(
-                        f"Parsed value '{param_value}' of parameter '{param_name}' cannot be converted "
-                        f"via `ast.literal_eval()` in tool '{func_name}', degenerating to string."
-                    )
-                return param_value
+                param_types = ["string"]
+
+            concrete_types = [t for t in param_types if t != "null"] or ["string"]
+            if len(concrete_types) == 1:
+                _, converted = _convert_single_type(param_value, param_name, concrete_types[0], func_name, strict=False)
+                return converted
+
+            # For multi-type unions (e.g. ["integer", "number"] or ["string", "integer"]),
+            # try specific types before falling back to string types so structured/numeric
+            # values are not eagerly swallowed as strings.
+            string_types = {"string", "str", "text", "varchar", "char", "enum"}
+            ordered_types = [t for t in concrete_types if t not in string_types] + [
+                t for t in concrete_types if t in string_types
+            ]
+            for candidate_type in ordered_types:
+                matched, converted = _convert_single_type(
+                    param_value, param_name, candidate_type, func_name, strict=True
+                )
+                if matched:
+                    return converted
+
+            logger.warning(
+                f"Parsed value '{param_value}' of parameter '{param_name}' does not match any type in "
+                f"{concrete_types} for tool '{func_name}', degenerating to string."
+            )
+            return param_value
 
         # Extract function name. A truncated function header is not recoverable.
         end_index = function_call_str.find(">")
