@@ -26,7 +26,6 @@ import zmq
 from tests.checkpoint_engine.test_vllm_weight_transfer_on_cpu import _install_fake_vllm_weight_transfer
 from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry
 from verl.checkpoint_engine.delta_checkpoint_engine import DeltaShardedCheckpointEngine
-from verl.checkpoint_engine.vllm_weight_transfer import VerlRayVLLMWeightSyncClient
 from verl.workers.config import CheckpointEngineConfig
 from verl.workers.engine.spec import ShardSpec
 from verl.workers.engine.utils import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
@@ -156,6 +155,7 @@ def test_snapshot_failure_does_not_append_abort_after_stream_end(metadata_stream
     assert not receiver.socket.poll(0), "completed stream must not leave a stale abort for the next update"
 
 
+@pytest.mark.parametrize("backend", ["vllm_sparse_nccl", "vllm_nccl"])
 @pytest.mark.parametrize("failed_first", [True, False])
 @pytest.mark.parametrize(
     "method,args",
@@ -169,7 +169,7 @@ def test_snapshot_failure_does_not_append_abort_after_stream_end(metadata_stream
         ("init_weight_transfer_engine", ({"packed": True},)),
     ],
 )
-def test_native_fanout_settles_sibling_before_raising(monkeypatch, caplog, method, args, failed_first):
+def test_native_fanout_error_policy(monkeypatch, caplog, method, args, failed_first, backend):
     failed, peer = Future(), Future()
     failed.set_exception(RuntimeError("receiver failed"))
     waiting = Event()
@@ -189,21 +189,35 @@ def test_native_fanout_settles_sibling_before_raising(monkeypatch, caplog, metho
     monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", get)
     refs = [failed, peer] if failed_first else [peer, failed]
     handles = [SimpleNamespace(**{method: SimpleNamespace(remote=lambda *args, ref=ref: ref)}) for ref in refs]
-    client = VerlRayVLLMWeightSyncClient(handles, [1, 1])
+    sender = CheckpointEngineRegistry.new(backend, bucket_size=4)
+    sender.configure_targets(handles, [1, 1])
+    client = sender._client
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(getattr(client, method), *args)
         try:
-            assert waiting.wait(1), "failure returned before waiting for the sibling RPC"
-            assert not call.done()
+            if backend == "vllm_sparse_nccl":
+                assert waiting.wait(1), "failure returned before waiting for the sibling RPC"
+                assert not call.done()
+                assert "no deadline" in caplog.text
+            else:
+                with pytest.raises(RuntimeError, match="receiver failed"):
+                    call.result(timeout=1)
+                assert not peer.done(), "non-sparse failure waited for the sibling RPC"
+                assert not waiting.is_set()
+                assert "Recreate" in caplog.text
             assert "receiver failed" in caplog.text
-            assert "no deadline" in caplog.text
         finally:
             peer.set_result(None)
         with pytest.raises(RuntimeError, match="receiver failed"):
             call.result(timeout=3)
+    if backend != "vllm_sparse_nccl":
+        # Completing the old peer does not establish a consistent native session.
+        with pytest.raises(RuntimeError, match="RPC failed.*Recreate"):
+            client.start_weight_update()
 
 
-def test_native_fanout_settles_launched_rpc_after_submission_failure(monkeypatch, caplog):
+@pytest.mark.parametrize("backend", ["vllm_sparse_nccl", "vllm_nccl"])
+def test_native_fanout_submission_error_policy(monkeypatch, caplog, backend):
     peer = Future()
     waiting = Event()
 
@@ -215,24 +229,71 @@ def test_native_fanout_settles_launched_rpc_after_submission_failure(monkeypatch
         raise RuntimeError("submission failed")
 
     monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", get)
-    client = VerlRayVLLMWeightSyncClient(
+    sender = CheckpointEngineRegistry.new(backend, bucket_size=4)
+    sender.configure_targets(
         [
             SimpleNamespace(start_weight_update=SimpleNamespace(remote=lambda: peer)),
             SimpleNamespace(start_weight_update=SimpleNamespace(remote=reject_submission)),
         ],
         [1, 1],
     )
+    client = sender._client
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(client.start_weight_update)
         try:
-            assert waiting.wait(1), "submission failure abandoned an already launched RPC"
-            assert not call.done()
+            if backend == "vllm_sparse_nccl":
+                assert waiting.wait(1), "submission failure abandoned an already launched RPC"
+                assert not call.done()
+                assert "no deadline" in caplog.text
+            else:
+                with pytest.raises(RuntimeError, match="submission failed"):
+                    call.result(timeout=1)
+                assert not peer.done()
+                assert not waiting.is_set()
+                assert "Recreate" in caplog.text
             assert "submission failed" in caplog.text
-            assert "no deadline" in caplog.text
         finally:
             peer.set_result(None)
         with pytest.raises(RuntimeError, match="submission failed"):
             call.result(timeout=3)
+    if backend != "vllm_sparse_nccl":
+        with pytest.raises(RuntimeError, match="RPC failed.*Recreate"):
+            client.start_weight_update()
+
+
+@pytest.mark.parametrize("backend", ["vllm_ipc", "vllm_nccl", "vllm_sharded_rdt", "vllm_nccl_m2n"])
+def test_failed_nonsparse_update_refuses_reuse(monkeypatch, backend):
+    sender = CheckpointEngineRegistry.new(backend, bucket_size=4, rebuild_group=True)
+    attempts = []
+    failure = RuntimeError("native update failed")
+
+    def get(refs):
+        raise failure
+
+    def submit():
+        attempts.append("start")
+        return object()
+
+    monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", get)
+    handles = [SimpleNamespace(start_weight_update=SimpleNamespace(remote=submit))]
+    sender.configure_targets(handles, [1])
+    trainer = SimpleNamespace(
+        send_weights=lambda: sender._client.start_weight_update(),
+        shutdown=lambda: attempts.append("shutdown"),
+    )
+    sender._trainer_engine = trainer
+    with pytest.raises(RuntimeError, match="native update failed") as caught:
+        asyncio.run(sender.send_weights(object()))
+    assert caught.value is failure
+    for targets in (handles, [object()]):
+        with pytest.raises(RuntimeError, match="update or cleanup failed.*Recreate"):
+            sender.configure_targets(targets, [1])
+    with pytest.raises(RuntimeError, match="update or cleanup failed.*Recreate"):
+        asyncio.run(sender.send_weights(object()))
+    with pytest.raises(RuntimeError, match="update or cleanup failed.*Recreate"):
+        sender.finalize()
+    assert sender._trainer_engine is trainer
+    assert attempts == ["start"]
 
 
 @pytest.mark.parametrize("failure", ["trainer", "receiver"])
@@ -282,9 +343,9 @@ def test_failed_native_initialization_refuses_reset_and_reinitialization(monkeyp
     with pytest.raises(RuntimeError, match="partial initialization failure"):
         sender._ensure_trainer_engine(object())
     assert sender._trainer_engine is None
-    with pytest.raises(RuntimeError, match="initialization or cleanup failed.*Recreate"):
+    with pytest.raises(RuntimeError, match="initialization, update or cleanup failed.*Recreate"):
         sender.reset_delta_state()
-    with pytest.raises(RuntimeError, match="initialization or cleanup failed.*Recreate"):
+    with pytest.raises(RuntimeError, match="initialization, update or cleanup failed.*Recreate"):
         sender._ensure_trainer_engine(object())
     assert len(attempts) == 1
 

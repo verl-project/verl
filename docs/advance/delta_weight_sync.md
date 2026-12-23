@@ -113,9 +113,13 @@ If the master exporter raises before the final metadata manifest, it publishes
 an abort marker so ``delta_sharded`` receivers waiting for metadata can exit.
 This does not interrupt a receiver already inside a device collective. The
 native vLLM client uses Ray's batch wait to observe RPC failures independently
-of submission order and logs the first failure immediately. It still waits for
-every launched server RPC, even if another RPC or its submission fails, before
-raising that failure to the trainer.
+of submission order and logs the first failure immediately. With
+``vllm_sparse_nccl``, it still waits for every launched server RPC, even if
+another RPC or its submission fails, before raising that failure to the trainer.
+Non-sparse native backends return the failure without waiting for pending peers.
+Their client and checkpoint engine refuse further RPCs, reconfiguration, updates
+and teardown after failure: recreate the workers and manager. Returning an error
+does not cancel the other RPCs or establish that remote state is safe to reuse.
 After a settled ``delta_sharded`` failure, the manager finalizes both trainers
 and receivers, including destroying groups when ``rebuild_group=True``, before
 reporting the error. A failed or cancelled finalization requires worker and
@@ -133,12 +137,12 @@ hangs without reporting any failure retains its existing timeout behavior.
 This also bounds failures outside the master's send handler, where no metadata
 abort can be published and a receiver's metadata socket has no timeout.
 
-Native RPC settlement has no deadline. An unresponsive RPC can keep the client
-waiting after it has logged an RPC or submission failure. If no trainer call
-returns an error, the manager's timer does not start: the update can remain
-pending with generation paused. Recreate the affected workers and manager in
-this case. Logging a failure does not establish that remote work has stopped or
-that retry is safe.
+For ``vllm_sparse_nccl``, native RPC settlement has no deadline. An unresponsive
+RPC can keep the client waiting after it has logged an RPC or submission failure.
+If no trainer call returns an error, the manager's timer does not start: the
+update can remain pending with generation paused. Recreate the affected workers
+and manager in this case. Logging a failure does not establish that remote work
+has stopped or that retry is safe.
 
 For ``vllm_sparse_nccl``, recovery on the same workers is limited to failures
 before the native update session starts, or after it finishes successfully.

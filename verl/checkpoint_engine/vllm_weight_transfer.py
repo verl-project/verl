@@ -121,19 +121,40 @@ def resolve_vllm_weight_transfer_backend(
 class VerlRayVLLMWeightSyncClient:
     """Structural VLLMWeightSyncClient fanning out to one or more vLLMHttpServer Ray actors."""
 
-    def __init__(self, server_handles: list[Any], replica_world_sizes: list[int]) -> None:
+    def __init__(
+        self, server_handles: list[Any], replica_world_sizes: list[int], *, settle_on_error: bool = True
+    ) -> None:
         if not server_handles or len(server_handles) != len(replica_world_sizes):
             raise ValueError("server_handles and replica_world_sizes must be non-empty and have matching lengths")
         self.server_handles = list(server_handles)
         self.replica_world_sizes = [int(ws) for ws in replica_world_sizes]
+        self._settle_on_error = settle_on_error
+        self._rpc_error: Exception | None = None
 
     @property
     def total_workers(self) -> int:
         return sum(self.replica_world_sizes)
 
-    @staticmethod
-    def _wait_for_all(refs) -> None:
-        """Settle every launched RPC, including when a later submission fails."""
+    def _wait_for_all(self, refs) -> None:
+        """Wait for successful fanout; settle failures only for delta recovery."""
+        if self._rpc_error is not None:
+            raise RuntimeError(
+                "Native weight-transfer RPC failed; remote state is uncertain. "
+                "Recreate the workers and checkpoint manager before syncing."
+            ) from self._rpc_error
+        if not self._settle_on_error:
+            try:
+                ray.get(list(refs))
+            except Exception as exc:
+                # Return the first failure without permitting another fanout to
+                # overlap peers that may still be running.
+                self._rpc_error = exc
+                logger.exception(
+                    "Native weight-transfer RPC failed; other calls may still be active. "
+                    "Recreate the workers and checkpoint manager before syncing."
+                )
+                raise
+            return
         pending = []
         error = None
 
@@ -427,7 +448,9 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         if sig == self._target_sig and self._client is not None:
             return
         self._shutdown_trainer_engine()
-        self._client = VerlRayVLLMWeightSyncClient(server_handles, replica_world_sizes)
+        self._client = VerlRayVLLMWeightSyncClient(
+            server_handles, replica_world_sizes, settle_on_error=self.uses_delta_snapshots
+        )
         self._target_sig = sig
 
     def _check_native_state(self) -> None:
@@ -438,7 +461,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
             )
         if self._native_state_error is not None:
             raise RuntimeError(
-                "Native weight-transfer initialization or cleanup failed. "
+                "Native weight-transfer initialization, update or cleanup failed. "
                 "Recreate the workers and checkpoint manager before syncing."
             ) from self._native_state_error
 
@@ -625,7 +648,13 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         trainer_engine = self._ensure_trainer_engine(engine)
         if self.vllm_backend == "sparse_nccl":
             return self._send_sparse_weights(engine, trainer_engine)
-        trainer_engine.send_weights()
+        try:
+            trainer_engine.send_weights()
+        except Exception as exc:
+            # Non-sparse native errors can return while another RPC is active.
+            # Retain the trainer and reject reconfiguration, sends and teardown.
+            self._native_state_error = exc
+            raise
         return {"checkpoint_engine/sync_time_s": time.perf_counter() - t0} if self.is_master else None
 
     async def receive_weights(self, global_steps: int | None = None):
