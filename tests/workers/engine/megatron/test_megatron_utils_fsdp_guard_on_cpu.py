@@ -39,29 +39,63 @@ def test_megatron_utils_guards_non_type_fsdp(monkeypatch):
 
     import verl.workers.engine.megatron.utils.megatron_utils as megatron_utils
 
-    megatron_utils = importlib.reload(megatron_utils)
-    assert all(isinstance(cls, type) for cls in megatron_utils.ALL_MODULE_WRAPPER_CLASSNAMES)
+    try:
+        megatron_utils = importlib.reload(megatron_utils)
+        assert all(isinstance(cls, type) for cls in megatron_utils.ALL_MODULE_WRAPPER_CLASSNAMES)
 
-    inner = torch.nn.Linear(2, 2)
-    unwrapped = megatron_utils.unwrap_model(inner)
-    assert unwrapped is inner
+        inner = torch.nn.Linear(2, 2)
+        unwrapped = megatron_utils.unwrap_model(inner)
+        assert unwrapped is inner
 
-    class _DummyModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.ddp_config = types.SimpleNamespace(overlap_grad_reduce=True, align_param_gather=False)
-            self.module = inner
+        class _DummyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.ddp_config = types.SimpleNamespace(overlap_grad_reduce=True, align_param_gather=False)
+                self.module = inner
 
-        def no_sync(self):
-            return None
+            def no_sync(self):
+                return None
 
-        def start_grad_sync(self):
-            return None
+            def start_grad_sync(self):
+                return None
 
-    dummy = _DummyModel()
-    cfg = types.SimpleNamespace(no_sync_func=None, finalize_model_grads_func=None, grad_sync_func=None)
-    monkeypatch.setattr("megatron.core.utils.get_model_config", lambda _m: cfg)
-    monkeypatch.setattr(megatron_utils, "_get_megatron_grad_finalizer", lambda _m: (lambda *_a, **_kw: None))
+        scale_loss = lambda loss: loss  # noqa: E731
+        finalizer = lambda *_a, **_kw: None  # noqa: E731
+        opt = types.SimpleNamespace(
+            scale_loss=scale_loss,
+            config=types.SimpleNamespace(overlap_param_gather=False),
+        )
+        monkeypatch.setattr(megatron_utils, "_get_megatron_grad_finalizer", lambda _m: finalizer)
 
-    opt = types.SimpleNamespace(scale_loss=None, config=types.SimpleNamespace(overlap_param_gather=False))
-    megatron_utils.register_megatron_training_hooks([dummy], opt)
+        dummy = _DummyModel()
+        cfg = types.SimpleNamespace(no_sync_func=None, finalize_model_grads_func=None, grad_sync_func=None)
+        monkeypatch.setattr("megatron.core.utils.get_model_config", lambda _m: cfg)
+        megatron_utils.register_megatron_training_hooks([dummy], opt)
+        assert cfg.grad_scale_func is scale_loss
+        assert cfg.finalize_model_grads_func is finalizer
+        assert cfg.no_sync_func is None
+        assert cfg.grad_sync_func is None
+
+        class _DummyDDP(megatron_utils.DDP):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.ddp_config = types.SimpleNamespace(overlap_grad_reduce=True, align_param_gather=False)
+                self.module = inner
+
+            def no_sync(self):
+                return None
+
+            def start_grad_sync(self):
+                return None
+
+        ddp_dummy = _DummyDDP()
+        ddp_cfg = types.SimpleNamespace(no_sync_func=None, finalize_model_grads_func=None, grad_sync_func=None)
+        monkeypatch.setattr("megatron.core.utils.get_model_config", lambda _m: ddp_cfg)
+        megatron_utils.register_megatron_training_hooks([ddp_dummy], opt)
+        assert ddp_cfg.grad_scale_func is scale_loss
+        assert ddp_cfg.finalize_model_grads_func is finalizer
+        assert ddp_cfg.no_sync_func == ddp_dummy.no_sync
+        assert ddp_cfg.grad_sync_func == ddp_dummy.start_grad_sync
+    finally:
+        monkeypatch.undo()
+        importlib.reload(megatron_utils)
