@@ -4,7 +4,7 @@
 
 昇腾全面支持verl使用与开发，本文档全面介绍了如何在华为昇腾芯片NPU上使用verl。
 
-Last updated: 05/14/2026.
+Last updated: 11/03/2026.
 
 ## 目录结构
 
@@ -29,6 +29,7 @@ zh/
 - [昇腾安装指南](./get_start/install_guidance.rst) - 在昇腾NPU上自定义安装verl                                                    
 - [昇腾快速上手说明](./get_start/quick_start.rst) - 快速上手在昇腾NPU上运行verl
 - [昇腾安装指南(Ascend 950PR&950DT系列产品)](./get_start/install_guidance_950.rst) - Ascend 950PR&950DT 系列产品安装指南
+- [基于 CANN 基础镜像的源码安装](./get_start/container_source_install.rst) - 在 A3 Ubuntu 容器中准备环境并执行源码安装
 
 ## 特性支持说明
 
