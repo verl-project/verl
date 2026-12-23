@@ -381,14 +381,25 @@ def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_in
     assert loss.item() == pytest.approx(2.0)
 
 
-def test_rejection_sampling_keeps_on_policy_truncated_rollout(tq_init, partition_id):
-    """The sampler renormalizes over its support S: an unchanged actor scores every token log p(S) lower."""
+@pytest.mark.parametrize(
+    ("trainer_probs", "ratio"),
+    [
+        pytest.param([0.5, 0.3, 0.2], [1.0, 1.0], id="on_policy"),
+        # stale rollout weights: a change in the probability of S itself is not counted, a change within S is
+        pytest.param([0.25, 0.15, 0.6], [1.0, 1.0], id="stale_support_mass"),
+        pytest.param([0.3, 0.1, 0.6], [1.2, 2 / 3], id="stale_within_support"),
+    ],
+)
+def test_rejection_sampling_compares_policies_within_support(tq_init, partition_id, trainer_probs, ratio):
+    """The sampler renormalizes over its support S, here tokens 0 and 1 of three; the response is [0, 1]."""
     keys = ["a_0_0", "a_1_0"]
-    log_support_mass = torch.tensor([-0.5, -0.25])
-    samples = [_rollout_sample([-1.0, -2.0], [reward, reward]) for reward in (1.0, 0.0)]
+    rollout_probs, trainer_probs = torch.tensor([0.5, 0.3, 0.2]), torch.tensor(trainer_probs)
+    log_support_mass = trainer_probs[:2].sum().log().item()
+    samples = [_rollout_sample([0.0, 0.0], [reward, reward]) for reward in (1.0, 0.0)]
     for sample in samples:
-        sample["rollout_log_probs"] = sample.pop("old_log_probs") - log_support_mass
-        sample["responses"] = torch.tensor([5, 6])
+        del sample["old_log_probs"]
+        sample["rollout_log_probs"] = (rollout_probs[:2] / rollout_probs[:2].sum()).log()
+        sample["responses"] = torch.tensor([0, 1])
     tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(samples))
 
     trainer = _StubTrainer.__new__(_StubTrainer)
@@ -423,9 +434,9 @@ def test_rejection_sampling_keeps_on_policy_truncated_rollout(tq_init, partition
 
     def compute_log_prob(batch):
         # one prompt token; row t of a model output scores token t + 1
-        output = {"log_probs": torch.tensor([-1.0, -2.0, 0.0]), "entropy": torch.zeros(3)}
+        output = {"log_probs": torch.tensor([*trainer_probs[:2].log(), 0.0]), "entropy": torch.zeros(3)}
         if batch.extra_info.get("score_centering"):
-            output["sc_log_support_mass"] = torch.tensor([*log_support_mass, 0.0])
+            output["sc_log_support_mass"] = torch.tensor([log_support_mass, log_support_mass, 0.0])
             output["sc_support_aligned"] = torch.tensor([1.0, 1.0, 0.0])
         return tq.kv_batch_put(
             keys=batch.keys, partition_id=batch.partition_id, fields=list_of_dict_to_tensordict([output] * 2)
@@ -437,8 +448,11 @@ def test_rejection_sampling_keeps_on_policy_truncated_rollout(tq_init, partition
     metrics = {}
     trainer._compute_advantage(trainer._compute_old_log_prob(batch, metrics), metrics)
 
-    response_mask = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask"])
-    assert response_mask["response_mask"].values().tolist() == [1, 1, 1, 1]
+    fields = ["old_log_probs", "rollout_log_probs", "response_mask"]
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=fields)
+    got = (data["old_log_probs"].values() - data["rollout_log_probs"].values()).exp()
+    torch.testing.assert_close(got, torch.tensor(ratio * 2))
+    assert data["response_mask"].values().tolist() == [int(ratio == [1.0, 1.0])] * 4
     assert metrics["actor/sc_support_aligned"] == 1.0
 
 
