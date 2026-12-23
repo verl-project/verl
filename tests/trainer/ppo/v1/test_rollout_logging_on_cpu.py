@@ -299,6 +299,36 @@ def test_colocated_reward_details_cannot_overwrite_training_fields(trainer, monk
         }
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("existing", [True, False])
+def test_colocated_advantage_field_ownership(trainer, monkeypatch, enabled, existing):
+    keys = ["a_0_0", "b_0_0"]
+    batch = put_rows("train", keys, [1, 2])
+    rows = [{"raw_prompt": ["one"]}, {"raw_prompt": ["two"]}]
+    if existing:
+        for i, row in enumerate(rows):
+            row["difficulty"] = i + 1
+    tq.kv_batch_put(keys=keys, partition_id="train", fields=list_of_dict_to_tensordict(rows))
+    trainer.config.algorithm = {"adv_extra_fields": ["difficulty", "teacher_ids"]}
+    hook = Mock(return_value=False)
+    trainer.custom_rollout_log_function = hook if enabled else None
+    trainer.reward_loop_manager = _colocated_manager(
+        monkeypatch,
+        [
+            {"reward_score": 0.5, "reward_extra_info": {"teacher_ids": 4}},
+            {"reward_score": 0.25, "reward_extra_info": {"teacher_ids": 5, "difficulty": 9}},
+        ],
+    )
+    trainer._compute_reward_colocate(batch)
+    batch.reorder([1, 0])
+    data = tq.kv_batch_get(keys=batch.keys, partition_id="train", select_fields=["difficulty", "teacher_ids"])
+    assert list(data["difficulty"]) == ([2, 1] if existing else [9, None])
+    assert list(data["teacher_ids"]) == [5, 4]
+    if enabled:
+        trainer._log_rollout_data(batch, {}, None)
+        assert hook.call_args.kwargs["reward_extra_infos"] == {"difficulty": [9, None], "teacher_ids": [5, 4]}
+
+
 def test_colocated_reward_columns_follow_reordered_trajectories(trainer, monkeypatch):
     hook = trainer.custom_rollout_log_function = Mock(return_value=True)
     keys = ["a_0_0", "b_0_0"]

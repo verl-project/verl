@@ -123,35 +123,6 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-# These TransferQueue columns belong to the rollout and trainer, not the scorer.
-_RESERVED_ROLLOUT_FIELDS = {
-    "rm_scores",
-    "uid",
-    "prompts",
-    "responses",
-    "raw_prompt",
-    "input_ids",
-    "position_ids",
-    "attention_mask",
-    "response_mask",
-    "loss_mask",
-    "rollout_log_probs",
-    "old_log_probs",
-    "ref_log_prob",
-    "values",
-    "extra_fields",
-    "reward_model",
-    "data_source",
-    "num_turns",
-    "multi_modal_inputs",
-    "routed_experts",
-    "teacher_ids",
-    "teacher_logprobs",
-    "rollout_topk_ids",
-    "rollout_topk_log_probs",
-    "rollout_support_complete",
-}
-
 
 def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | None:
     """Use the same static inference constraint for critic initialization and dispatch."""
@@ -1716,11 +1687,14 @@ class PPOTrainer(ABC):
         )
         write_back = {"rm_scores": rm_scores}
         reward_keys = rm_output.meta_info.get("reward_extra_keys", [])
-        # A detail may have the same name as a trajectory field. Keep it in the
-        # hook payload, but never replace the PPO input with scorer metadata.
-        for key in reward_keys:
-            if key not in _RESERVED_ROLLOUT_FIELDS:
-                write_back[key] = rm_output.non_tensor_batch[key]
+        # Preserve existing trajectory and custom advantage columns. A batch put
+        # replaces a whole column, so a field present on any row belongs to the queue.
+        if reward_keys:
+            ready = tq.kv_exists(keys=batch.keys, partition_id=batch.partition_id)
+            occupied = {name for fields in ready.values() for name in fields}
+            for key in reward_keys:
+                if key not in occupied and key not in write_back:
+                    write_back[key] = rm_output.non_tensor_batch[key]
         if self.custom_rollout_log_function is not None:
             # Colocated scores arrive after the agent loop. Keep their per-row details
             # aligned through rebalancing and combined mini-batches, even with sparse keys.
