@@ -3,7 +3,7 @@
 Attention Implementation Override
 ==================================
 
-Last updated: 10/31/2025.
+Last updated: 12/23/2026.
 
 By default, VERL's FSDP workers use ``flash_attention_2`` as the attention implementation for improved performance. 
 However, you can now override this setting to use different attention implementations based on your needs.
@@ -89,6 +89,9 @@ VERL will continue to use ``flash_attention_2`` by default, ensuring backward co
 
 **Model Support**: Not all models support all attention implementations. Ensure your model is compatible 
 with the chosen attention implementation before training.
+
+**Ulysses Sequence Parallelism**: ``ulysses_sequence_parallel_size > 1`` works with flash attention only.
+With ``eager`` or ``sdpa``, set it to 1.
 
 **Performance Impact**: Different attention implementations have varying performance characteristics. 
 ``flash_attention_2`` typically offers the best performance, while ``eager`` provides better debugging capabilities.

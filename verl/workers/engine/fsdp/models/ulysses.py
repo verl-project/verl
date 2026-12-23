@@ -18,6 +18,7 @@ from typing import Optional
 
 import torch
 from transformers.modeling_flash_attention_utils import _flash_attention_forward
+from transformers.utils.generic import is_flash_attention_requested
 
 from verl.workers.engine.fsdp.utils.ulysses import (
     gather_heads_scatter_seq,
@@ -49,6 +50,21 @@ def validate_ulysses_heads(config, ulysses_sp_size: int) -> None:
         f"{ulysses_sp_size} or vice versa. Upon ulysses_sp_size % num_key_value_heads == 0, "
         f"kv heads are repeated to ensure correctness."
     )
+
+
+def validate_ulysses_attention(config, ulysses_sp_size: int) -> None:
+    """Validate that the text model uses flash attention when ``ulysses_sp_size > 1``.
+
+    Only flash attention is patched to gather the sequence. With any other implementation, a token would silently
+    attend to the tokens on its own rank alone.
+    """
+    text_config = config.get_text_config()
+    if ulysses_sp_size > 1 and not is_flash_attention_requested(text_config):
+        raise ValueError(
+            f"Ulysses sequence parallelism needs flash attention, but the model uses "
+            f"attn_implementation={text_config._attn_implementation!r}. Please set "
+            f"ulysses_sequence_parallel_size=1 or attn_implementation='flash_attention_2'."
+        )
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
