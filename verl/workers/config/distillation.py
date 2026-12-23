@@ -213,6 +213,8 @@ class DistillationTeacherModelConfig(BaseConfig):
             return
         if topk is None:
             raise ValueError("topk must be specified when use_topk is True.")
+        if topk <= 0:
+            raise ValueError(f"topk must be positive when use_topk is True, got {topk}.")
 
         engine_name = self.inference.name
         engine_kwargs = self.inference.engine_kwargs

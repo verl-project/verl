@@ -121,3 +121,19 @@ def test_policy_gradient_k1_aliases_use_signed_log_ratio(loss_mode, student_prob
     output = {"log_probs": torch.stack([student_log_prob, padding])}
     loss, _ = distillation_loss(actor, config, output, data)
     torch.testing.assert_close(loss, student_log_prob - teacher_log_prob)
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+@pytest.mark.parametrize("topk", [-1, 0])
+def test_teacher_rejects_nonpositive_topk(engine, topk):
+    teacher = DistillationTeacherModelConfig(inference=RolloutConfig(name=engine))
+    with pytest.raises(ValueError, match="topk must be positive"):
+        teacher.validate_and_prepare_for_distillation(use_topk=True, topk=topk)
+
+
+@pytest.mark.parametrize("use_topk,topk", [(False, 0), (True, 1), (True, 32)])
+def test_teacher_only_sets_vllm_limit_for_topk(use_topk, topk):
+    teacher = DistillationTeacherModelConfig(inference=RolloutConfig(name="vllm"))
+    teacher.validate_and_prepare_for_distillation(use_topk=use_topk, topk=topk)
+    limit = teacher.inference.engine_kwargs.get("vllm", {}).get("max_logprobs")
+    assert limit == (topk if use_topk else None)
