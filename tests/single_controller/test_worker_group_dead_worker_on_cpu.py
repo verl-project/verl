@@ -173,3 +173,59 @@ def test_base_worker_group_supports_dead_hook_and_legacy_subclasses(monkeypatch)
     empty_group = DeadAwareWorkerGroup()
     empty_group._workers = []
     empty_group._block_until_all_workers_alive()
+
+
+def test_ray_worker_group_subclass_and_instance_overrides_are_respected(monkeypatch):
+    """Startup polling must route through subclass or instance overrides of
+    _is_worker_alive / _is_worker_dead instead of bypassing them."""
+    sleeps = []
+    monkeypatch.setattr(wg_mod.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    # Case 1: RayWorkerGroup subclass overriding only _is_worker_alive.
+    # Ray reports ALIVE immediately, while the subclass waits one extra tick.
+    class CustomAliveRayWorkerGroup(RayWorkerGroup):
+        def _is_worker_alive(self, worker):
+            self._calls += 1
+            return self._calls >= 2
+
+    sub = object.__new__(CustomAliveRayWorkerGroup)
+    sub._workers = [_make_fake_actor("actor-sub-0")]
+    sub._calls = 0
+    monkeypatch.setattr(ray_base, "get_actor", lambda _actor_id: {"state": "ALIVE"})
+
+    sub._block_until_all_workers_alive()
+    assert sub._calls == 2
+    assert sleeps == [1]
+
+    # Case 2: Subclass returns True even when Ray reports PENDING_CREATION.
+    class AlwaysAliveRayWorkerGroup(RayWorkerGroup):
+        def _is_worker_alive(self, worker):
+            return True
+
+    sub_alive = object.__new__(AlwaysAliveRayWorkerGroup)
+    sub_alive._workers = [_make_fake_actor("actor-sub-1")]
+    monkeypatch.setattr(ray_base, "get_actor", lambda _actor_id: {"state": "PENDING_CREATION"})
+    sub_alive._block_until_all_workers_alive()
+
+    # Case 3: Subclass overriding _is_worker_dead fails fast even when Ray reports PENDING_CREATION.
+    class CustomDeadRayWorkerGroup(RayWorkerGroup):
+        def _is_worker_dead(self, worker):
+            return True
+
+    sub_dead = object.__new__(CustomDeadRayWorkerGroup)
+    sub_dead._workers = [_make_fake_actor("actor-sub-2")]
+    with pytest.raises(RuntimeError, match="already dead"):
+        sub_dead._block_until_all_workers_alive()
+
+    # Case 4: Instance-level monkeypatch on RayWorkerGroup._is_worker_alive.
+    inst = _make_ray_worker_group([_make_fake_actor("actor-inst-0")])
+    inst_calls = 0
+
+    def custom_is_alive(_worker):
+        nonlocal inst_calls
+        inst_calls += 1
+        return True
+
+    monkeypatch.setattr(inst, "_is_worker_alive", custom_is_alive)
+    inst._block_until_all_workers_alive()
+    assert inst_calls == 1

@@ -527,7 +527,9 @@ class RayWorkerGroup(WorkerGroup):
         Returns:
             str: The actor's Ray state string (for example ``"ALIVE"``,
             ``"PENDING_CREATION"``, ``"RESTARTING"``, or ``"DEAD"``), or
-            ``"undefined"`` if the actor state is unavailable.
+            ``"undefined"`` when ``get_actor`` returns ``None`` or omits
+            ``"state"``. State API exceptions raised by ``get_actor``
+            propagate unchanged.
         """
         worker_state_dict = get_actor(worker._actor_id.hex())
         return worker_state_dict.get("state", "undefined") if worker_state_dict is not None else "undefined"
@@ -557,6 +559,9 @@ class RayWorkerGroup(WorkerGroup):
     def _get_worker_aliveness_state(self, worker: ray.actor.ActorHandle) -> str:
         """Return startup aliveness state from a single Ray state query.
 
+        Defers to ``WorkerGroup._get_worker_aliveness_state`` when a subclass
+        or instance overrides ``_is_worker_alive`` or ``_is_worker_dead``.
+
         Args:
             worker: Ray actor handle to inspect.
 
@@ -564,6 +569,13 @@ class RayWorkerGroup(WorkerGroup):
             str: ``"alive"`` for ``ALIVE``, ``"dead"`` for ``DEAD``, or
             ``"pending"`` for transient startup or restart states.
         """
+        if (
+            type(self)._is_worker_alive is not RayWorkerGroup._is_worker_alive
+            or type(self)._is_worker_dead is not RayWorkerGroup._is_worker_dead
+            or "_is_worker_alive" in self.__dict__
+            or "_is_worker_dead" in self.__dict__
+        ):
+            return super()._get_worker_aliveness_state(worker)
         state = self._get_worker_state(worker)
         if state == "ALIVE":
             return "alive"
