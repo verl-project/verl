@@ -2035,6 +2035,11 @@ class PPOTrainer(ABC):
         if rollout_correction:
             data, is_metrics = compute_rollout_correction_and_add_to_batch(data, rollout_corr_config)
             metrics.update(is_metrics)
+            if is_metrics.get("rollout_corr/rollout_rs_masked_fraction", 0.0) > 0.99:
+                logger.warning(
+                    "Rejection sampling dropped almost every token, so this step has almost no gradient. If the "
+                    "rollout samples with top_k, top_p or min_p, see 'Troubleshooting' in docs/algo/rollout_corr.md."
+                )
 
         # 3. compute advantages
         data = compute_advantage_for_multi_trajectories(

@@ -1384,7 +1384,9 @@ rollout_correction:
 
 ### Issue: Rejection sampling drops every sequence under top-k / top-p sampling
 
-**Symptoms:** `rollout_rs_masked_fraction` close to 1.0 in decoupled mode with `top_k`, `top_p`, or `min_p` enabled
+**Symptoms:** `rollout_rs_masked_fraction` close to 1.0 in decoupled mode with `top_k`, `top_p`, or `min_p` enabled.
+The trainer warns when a batch loses almost every token, and at startup when the vLLM rollout samples with `top_k` or
+`top_p` and the solution below is not configured.
 
 **Cause:** The rollout log-probs are normalized over the sampling support S, while `old_log_probs` cover the full
 vocabulary. Every token ratio then carries the trainer's `log p(S) < 0`, which pushes sequences out of the band.

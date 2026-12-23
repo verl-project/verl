@@ -390,7 +390,7 @@ def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_in
         pytest.param([0.3, 0.1, 0.6], [1.2, 2 / 3], id="stale_within_support"),
     ],
 )
-def test_rejection_sampling_compares_policies_within_support(tq_init, partition_id, trainer_probs, ratio):
+def test_rejection_sampling_compares_policies_within_support(tq_init, partition_id, caplog, trainer_probs, ratio):
     """The sampler renormalizes over its support S, here tokens 0 and 1 of three; the response is [0, 1]."""
     keys = ["a_0_0", "a_1_0"]
     rollout_probs, trainer_probs = torch.tensor([0.5, 0.3, 0.2]), torch.tensor(trainer_probs)
@@ -452,7 +452,9 @@ def test_rejection_sampling_compares_policies_within_support(tq_init, partition_
     data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=fields)
     got = (data["old_log_probs"].values() - data["rollout_log_probs"].values()).exp()
     torch.testing.assert_close(got, torch.tensor(ratio * 2))
-    assert data["response_mask"].values().tolist() == [int(ratio == [1.0, 1.0])] * 4
+    kept = ratio == [1.0, 1.0]
+    assert data["response_mask"].values().tolist() == [int(kept)] * 4
+    assert ("dropped almost every token" in caplog.text) != kept
     assert metrics["actor/sc_support_aligned"] == 1.0
 
 
