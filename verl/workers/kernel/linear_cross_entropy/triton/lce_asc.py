@@ -18,9 +18,11 @@ Ascend NPU Triton implementation of fused linear cross entropy with token entrop
 import functools
 import typing
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 
 import torch
 import torch.distributed as dist
+from packaging.version import Version
 
 try:
     import triton
@@ -135,6 +137,20 @@ def _get_npu_core_counts(device: torch.device) -> tuple[int, int]:
     _ensure_ascend_triton_driver()
     dev_idx = device.index if device.index is not None else torch.npu.current_device()
     return _device_core_counts(dev_idx)
+
+
+@functools.lru_cache(maxsize=16)
+def _needs_smaller_softcap_tiles(device: torch.device) -> bool:
+    # On A2/A3, triton-ascend 3.6.0.post3 added a tile-sized FP32 workspace for tanh.
+    # Halve the vocabulary tile to fit the 192 KiB UB in both forward and split-N backward.
+    # TODO: Restore block_n=256 and split_block_n=128 for releases that fix
+    # https://github.com/triton-lang/triton-ascend/issues/4024.
+    if not torch.npu.get_device_name(device).startswith(("Ascend910B", "Ascend910_93")):
+        return False
+    try:
+        return Version(version("triton-ascend")) >= Version("3.6.0.post3")
+    except PackageNotFoundError:
+        return True  # Use the smaller tiles for source builds without package metadata.
 
 
 def _pad_local_labels_i32(
@@ -659,7 +675,7 @@ def efficient_entropy_forward(
     target_logits = torch.zeros((num_tokens, padded_topk), device=hidden.device, dtype=torch.float32)
 
     block_m = 64
-    block_n = 256
+    block_n = 128 if has_softcap and _needs_smaller_softcap_tiles(hidden.device) else 256
     block_k = 128 if hidden_size >= 128 else 64
     # Keep BLOCK_SIZE_Q=64 (256B vector width) so Ascend 910 (192KB UB) keeps sub-block splitting enabled.
     block_q = 64
@@ -1404,7 +1420,7 @@ def efficient_entropy_backward(
         return d_hidden_fp32.to(hidden.dtype), d_weight_fp32.to(weight.dtype), d_bias
 
     if _config._backward in (BackwardEnum._Total_Separate, BackwardEnum._Split_Dlogits_N):
-        split_block_n = 128
+        split_block_n = 64 if has_softcap and _needs_smaller_softcap_tiles(hidden.device) else 128
         if _config._backward == BackwardEnum._Total_Separate:
             vocab_per_split = vocab_size
             num_splits = 1
