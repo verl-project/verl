@@ -19,6 +19,13 @@ fsdp_config:
   # ref model is forward only
   forward_only: True
 
+  # Stage-level parameter offload to CPU when offload_policy is False
+  param_offload: true
+
+  # Layer-wise FSDP/FSDP2 CPU offload during forward; set False to use stage-level
+  # offloading (param_offload=True) or keep ref weights GPU-resident (param_offload=False)
+  offload_policy: true
+
   # Whether to use chunked entropy computation
   entropy_from_logits_with_chunking: ${oc.select:actor_rollout_ref.ref.entropy_from_logits_with_chunking,False}
 

@@ -175,7 +175,8 @@ class FSDPEngine(BaseEngine):
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
         self._is_lora = self.model_config.lora_rank > 0
-        # Set in _build_fsdp_module when FSDP2 CPUOffloadPolicy is configured (see #5995).
+        # Set in _build_fsdp_module when native FSDP1 CPUOffload / FSDP2 CPUOffloadPolicy is active.
+        self._uses_fsdp1_cpu_offload = False
         self._uses_fsdp2_cpu_offload_policy = False
         # Set by set_rollout_weight_quantizer when the rollout is quantized.
         self._rollout_weight_quantizer = None
@@ -434,18 +435,14 @@ class FSDPEngine(BaseEngine):
 
         # Note: We force turn off CPUOffload because it causes incorrect results when using grad accumulation
         if self.engine_config.strategy == "fsdp":
-            # cpu_offload:
-            # - actor: None
-            # - critic: None
-            # - ref: CPUOffload(offload_params=True)
-
-            # We force reference policy to use CPUOffload to save memory.
-            # We force turn off CPUOffload for actor because it causes incorrect results when using grad accumulation
+            # FSDP1 CPUOffload causes incorrect results when using grad accumulation, so only
+            # enable it for forward_only engines (e.g. ref policy) when offload_policy is True.
             cpu_offload = None
-            if self.engine_config.forward_only:
+            if self.engine_config.forward_only and self.engine_config.offload_policy:
                 cpu_offload = CPUOffload(offload_params=True)
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
+                self._uses_fsdp1_cpu_offload = True
 
             module = FSDP(
                 module,
@@ -469,7 +466,7 @@ class FSDPEngine(BaseEngine):
                 param_dtype=param_dtype, reduce_dtype=reduce_dtype, cast_forward_inputs=True
             )
             offload_policy = None
-            if self.engine_config.offload_policy or self.engine_config.forward_only:
+            if self.engine_config.offload_policy:
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
                 offload_policy = CPUOffloadPolicy(pin_memory=True)
@@ -800,8 +797,8 @@ class FSDPEngine(BaseEngine):
         """
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
 
-        if self.engine_config.forward_only:
-            # force cpu_offload
+        if self._uses_fsdp1_cpu_offload or self._uses_fsdp2_cpu_offload_policy:
+            # Native FSDP/FSDP2 CPU offload owns parameter placement.
             return
 
         device_name = get_device_name()

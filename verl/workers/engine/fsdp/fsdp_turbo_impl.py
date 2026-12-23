@@ -35,9 +35,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         set_accelerator_compatible()
         self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
-        self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
-            self.engine_config.offload_policy or self.engine_config.forward_only
-        )
+        self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = self.engine_config.offload_policy
         rr_cfg = getattr(self.engine_config, "router_replay", None)
         rr_mode = (
             rr_cfg.get("mode", "disabled") if hasattr(rr_cfg, "get") else getattr(rr_cfg, "mode", "disabled")
@@ -108,7 +106,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             module
         )
         offload_policy = None
-        if self.engine_config.offload_policy or self.engine_config.forward_only:
+        if self.engine_config.offload_policy:
             self._is_offload_param = False
             self._is_offload_optimizer = False
             offload_policy = True
