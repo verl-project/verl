@@ -22,7 +22,7 @@ from verl.workers.engine.megatron.patch import mtp_patch
 def test_megatron_gptmodel_postprocess_forwards_mtp_input_mask():
     seen_mtp_kwargs = {}
 
-    class _FakeMTP:
+    class _FakeMTP(torch.nn.Module):
         def forward(
             self,
             input_ids,
@@ -71,6 +71,7 @@ def test_patched_get_embeddings_for_detach_preserves_tuple_and_cp_group(monkeypa
     sentinel_cp = object()
     original_cp = object()
     observed = {}
+    encoder_out = torch.randn(2, 1, 4, requires_grad=True)
 
     class _FakeMTPLayer:
         def __init__(self):
@@ -79,7 +80,8 @@ def test_patched_get_embeddings_for_detach_preserves_tuple_and_cp_group(monkeypa
         def _get_embeddings(self, input_ids, position_ids, embedding, hidden_states, packed_seq_params=None):
             observed["cp_group"] = self.cp_group
             dec = torch.randn(2, 1, 4, requires_grad=True)
-            hid = torch.randn(2, 1, 4, requires_grad=False)
+            hid = encoder_out * 2.0
+            assert hid._base is None and hid.grad_fn is not None
             return input_ids, position_ids, "extra_mask", dec, hid
 
     layer = _FakeMTPLayer()
@@ -91,12 +93,47 @@ def test_patched_get_embeddings_for_detach_preserves_tuple_and_cp_group(monkeypa
         torch.tensor([[1, 2]]),
         torch.tensor([[0, 1]]),
         None,
-        torch.randn(2, 1, 4),
+        encoder_out,
         packed_seq_params="dummy",
     )
     assert len(res) == 5
     assert res[2] == "extra_mask"
     assert not res[-2].requires_grad
     assert res[-1].requires_grad
+    assert res[-1].grad_fn is None
+    (res[-1] * 3.0).sum().backward()
+    assert res[-1].grad is not None
+    assert encoder_out.grad is None
     assert observed["cp_group"] is sentinel_cp
     assert layer.cp_group is original_cp
+
+
+def test_patched_get_embeddings_legacy_fallback_without_backup(monkeypatch):
+    def _fake_roll(tensor, shifts=-1, dims=-1, cp_group=None, packed_seq_params=None, **kwargs):
+        return tensor, tensor.sum()
+
+    monkeypatch.setattr(mtp_patch, "roll_tensor", _fake_roll)
+    layer = types.SimpleNamespace(cp_group=None, _get_embeddings_has_padding_mask=True)
+    encoder_out = torch.randn(2, 1, 4, requires_grad=True)
+    hid = encoder_out * 2.0
+    assert hid._base is None and hid.grad_fn is not None
+
+    def _embedding(input_ids, position_ids):
+        return torch.randn(2, 1, 4, requires_grad=True)
+
+    res = mtp_patch._patched_get_embeddings_for_detach(
+        layer,
+        torch.tensor([[1, 2]]),
+        torch.tensor([[0, 1]]),
+        _embedding,
+        hid,
+        packed_seq_params=None,
+        padding_mask=torch.tensor([[False, True]]),
+    )
+    assert len(res) == 5
+    assert not res[-2].requires_grad
+    assert res[-1].requires_grad
+    assert res[-1].grad_fn is None
+    (res[-1] * 3.0).sum().backward()
+    assert res[-1].grad is not None
+    assert encoder_out.grad is None

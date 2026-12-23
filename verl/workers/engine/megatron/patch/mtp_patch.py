@@ -19,6 +19,7 @@ import copy
 import logging
 import warnings
 from inspect import signature
+from typing import Callable
 
 import torch
 from megatron.core import parallel_state, tensor_parallel
@@ -36,6 +37,7 @@ except ImportError:
     _HAS_PROCESS_MTP_LOSS = False
     _PROCESS_MTP_LOSS_PARAMS = set()
 
+_ROLL_TENSOR_HAS_FILL_VALUE = "fill_value" in signature(roll_tensor).parameters
 _MTP_LOSS_NORMALIZATION_FACTOR_ATTR = "_verl_mtp_loss_normalization_factor"
 
 try:
@@ -422,14 +424,68 @@ def unpatch_mtp_layer_checkpointed_forward(model: torch.nn.Module):
     return False
 
 
+def _patched_get_embeddings_legacy(
+    self,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    embedding: Callable,
+    hidden_states: torch.Tensor,
+    packed_seq_params=None,
+    padding_mask=None,
+):
+    """Legacy fallback for callers invoking ``_patched_get_embeddings_for_detach`` without a backup method."""
+    from megatron.core.utils import make_viewless_tensor
+
+    cp_group = _resolve_cp_group(self, packed_seq_params)
+
+    input_ids, _ = roll_tensor(
+        input_ids,
+        shifts=-1,
+        dims=-1,
+        cp_group=cp_group,
+        packed_seq_params=packed_seq_params,
+    )
+    position_ids, _ = roll_tensor(
+        position_ids,
+        shifts=-1,
+        dims=-1,
+        cp_group=cp_group,
+        packed_seq_params=packed_seq_params,
+    )
+    if padding_mask is not None:
+        roll_kwargs = {"fill_value": True} if _ROLL_TENSOR_HAS_FILL_VALUE else {}
+        padding_mask, _ = roll_tensor(
+            padding_mask,
+            shifts=-1,
+            dims=-1,
+            cp_group=cp_group,
+            packed_seq_params=packed_seq_params,
+            **roll_kwargs,
+        )
+
+    decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
+    decoder_input = decoder_input.detach()
+    detached_hidden = hidden_states.detach()
+    hidden_states = make_viewless_tensor(inp=detached_hidden, requires_grad=True, keep_graph=False)
+    if hidden_states.is_floating_point() and not hidden_states.requires_grad:
+        hidden_states = hidden_states.requires_grad_(True)
+
+    if getattr(self, "_get_embeddings_has_padding_mask", False):
+        return input_ids, position_ids, padding_mask, decoder_input, hidden_states
+    return input_ids, position_ids, decoder_input, hidden_states
+
+
 def _patched_get_embeddings_for_detach(self, *args, **kwargs):
     """Delegate to original Megatron ``_get_embeddings`` (preserving tuple layout and VLM SP scatter) and detach."""
     from megatron.core.utils import make_viewless_tensor
 
+    get_embeddings = getattr(self, "_get_embeddings_backup", None)
+    if get_embeddings is None:
+        return _patched_get_embeddings_legacy(self, *args, **kwargs)
+
     packed_seq_params = kwargs.get("packed_seq_params")
     if packed_seq_params is None and len(args) >= 5:
         packed_seq_params = args[4]
-    get_embeddings = self._get_embeddings_backup
     cp_group = _resolve_cp_group(self, packed_seq_params)
     if cp_group is not getattr(self, "cp_group", None) and hasattr(get_embeddings, "__func__"):
         layer = copy.copy(self)
@@ -438,7 +494,10 @@ def _patched_get_embeddings_for_detach(self, *args, **kwargs):
 
     res = get_embeddings(*args, **kwargs)
     decoder_input = res[-2].detach()
-    hidden_states = make_viewless_tensor(inp=res[-1], requires_grad=True, keep_graph=False)
+    detached_hidden = res[-1].detach()
+    hidden_states = make_viewless_tensor(inp=detached_hidden, requires_grad=True, keep_graph=False)
+    if hidden_states.is_floating_point() and not hidden_states.requires_grad:
+        hidden_states = hidden_states.requires_grad_(True)
     return (*res[:-2], decoder_input, hidden_states)
 
 def _patched_checkpointed_forward(self, forward_func, *args, **kwargs):
