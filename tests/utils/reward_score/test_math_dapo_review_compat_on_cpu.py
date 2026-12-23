@@ -137,3 +137,42 @@ def test_reject_inconsistent_equation_delimiters(prediction):
 )
 def test_independent_reasoning_does_not_invalidate_box(prediction):
     assert compute_score(prediction, "42")["score"] == 1
+
+
+
+@pytest.mark.parametrize(
+    "prediction",
+    [
+        r"The price is $50. Let x = 50 - 20. So \\boxed{30}",
+        r"She paid $25 for 5 pens, so each costs 25/5 = 5. \\boxed{5}",
+        r"It costs $50 and the discount is d = 10. Final price \\boxed{40}",
+        r"Use the $ sign for currency. The count is \\boxed{42}",
+    ],
+)
+def test_currency_and_literal_dollar_do_not_open_math_blocks(prediction):
+    expected = {"30": "30", "5": "5", "40": "40", "42": "42"}
+    answer = prediction.rsplit(r"\\boxed{", 1)[1].rstrip("}")
+    assert compute_score(prediction, answer)["score"] == 1
+
+
+@pytest.mark.parametrize(
+    "prediction,gold",
+    [
+        (r"Answer: 42 \\text{ cm}", "42 cm"),
+        (r"Answer: 42 \\text{ m}", "42 m"),
+        (r"Answer: 42  cm", "42 cm"),
+    ],
+)
+def test_presentation_node_whitespace_matches_equivalent_units(prediction, gold):
+    assert compute_score(prediction, gold)["score"] == 1
+
+
+@pytest.mark.parametrize(
+    "prediction",
+    [
+        r"Consider \\[0,1) half-open. The count is \\boxed{42}",
+        r"Thus $x = \\boxed{42}",
+    ],
+)
+def test_unmatched_math_delimiters_still_reject_boxed_fallback(prediction):
+    assert compute_score(prediction, "42")["score"] == -1
