@@ -44,6 +44,8 @@ from verl.workers.config.kv_cache_pool import (
 _FREE_PORT_ATTEMPTS = 3
 _ADDR_IN_USE_MARKS = ("address already in use", "eaddrinuse")
 _MASTER_OUTPUT_TAIL_CHARS = 64 * 1024
+_MASTER_EXIT_LOCK = threading.Lock()
+_MASTER_EXIT_HOOKS: set[str] = set()
 _ROLE_TO_KV_ROLE = {
     "prefill": "kv_producer",
     "decode": "kv_consumer",
@@ -67,6 +69,15 @@ def _stop_master_on_exit(actor) -> None:
             ray.get(actor.stop.remote(), timeout=10)
     except Exception:
         pass
+
+
+def _register_master_exit_hook(name: str, actor) -> None:
+    """Register ``_stop_master_on_exit`` once per actor name in this process."""
+    with _MASTER_EXIT_LOCK:
+        if name in _MASTER_EXIT_HOOKS:
+            return
+        atexit.register(_stop_master_on_exit, actor)
+        _MASTER_EXIT_HOOKS.add(name)
 
 
 def mooncake_json_path(job_id: str, payload: dict) -> str:
@@ -543,5 +554,5 @@ def setup_kv_cache_pool(rollout_cfg) -> None:
     address = ray.get(actor.start.remote(master_cfg))
     if not address:
         raise RuntimeError(f"mooncake_master actor {name!r} has no address")
-    atexit.register(_stop_master_on_exit, actor)
+    _register_master_exit_hook(name, actor)
     OmegaConf.update(rollout_cfg, "kv_cache_pool.mooncake_master.address", address, force_add=True)

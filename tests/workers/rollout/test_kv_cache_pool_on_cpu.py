@@ -23,6 +23,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.workers.config.kv_cache_pool import KVCachePoolConfig, MooncakeMasterConfig
 from verl.workers.rollout.vllm.kv_cache_pool import (
+    _MASTER_EXIT_HOOKS,
     MooncakeMasterActor,
     MooncakeMasterProcess,
     _set_death_signal,
@@ -549,6 +550,7 @@ def _patch_setup_ray():
         patch("atexit.register") as atexit_reg,
         patch("verl.workers.rollout.vllm.kv_cache_pool.ray.remote", return_value=actor_cls),
     ):
+        _MASTER_EXIT_HOOKS.clear()
         yield SimpleNamespace(
             ray_get=ray_get,
             runtime=runtime_ctx,
@@ -582,6 +584,15 @@ def test_setup_kv_cache_pool_gets_or_creates_named_actor():
     p.actor.start.remote.assert_called_once()
     assert cfg.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
     p.atexit_reg.assert_called_once_with(_stop_master_on_exit, p.actor)
+
+
+def test_setup_kv_cache_pool_registers_exit_hook_once_per_actor_name():
+    cfg = _rollout_cfg()
+    with _patch_setup_ray() as p:
+        setup_kv_cache_pool(cfg)
+        setup_kv_cache_pool(cfg)
+    p.atexit_reg.assert_called_once_with(_stop_master_on_exit, p.actor)
+    assert cfg.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
 
 
 def test_stop_master_on_exit_is_best_effort():
