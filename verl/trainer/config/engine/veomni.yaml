@@ -95,6 +95,8 @@ cross_entropy_loss_implementation: eager
 rms_norm_implementation: eager
 swiglu_mlp_implementation: eager
 gated_mlp_implementation: eager
+linear_implementation: eager
+kv_round_implementation: none
 rotary_pos_emb_implementation: eager
 rotary_pos_emb_vision_implementation: eager
 rms_norm_gated_implementation: eager

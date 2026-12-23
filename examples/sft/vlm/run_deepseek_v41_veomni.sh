@@ -92,24 +92,39 @@ RESUME_MODE=${RESUME_MODE:-auto}
 #   engram/gate                 -> tilelang (tile_kernels)
 #   moe_router/deepseek_v41     -> tilelang (tile_kernels)
 ATTN_IMPL=${ATTN_IMPL:-flash_attention_2}
-MOE_IMPL=${MOE_IMPL:-fused_npu}
 CE_IMPL=${CE_IMPL:-chunk_loss}
 RMS_NORM_IMPL=${RMS_NORM_IMPL:-torch_npu}
 DSA_INDEXER_IMPL=${DSA_INDEXER_IMPL:-cann}
 DSA_ATTN_IMPL=${DSA_ATTN_IMPL:-cann}
 MHC_IMPL=${MHC_IMPL:-tilelang}
-GATED_MLP_IMPL=${GATED_MLP_IMPL:-tilelang}
 ENGRAM_IMPL=${ENGRAM_IMPL:-tilelang}
 MOE_ROUTER_IMPL=${MOE_ROUTER_IMPL:-tilelang}
 # Override with ROPE_IMPL=torch_npu once InplacePartialRotaryMul is fixed on this stack.
 ROPE_IMPL=${ROPE_IMPL:-eager}
 ROPE_VISION_IMPL=${ROPE_VISION_IMPL:-eager}
-QAT_IMPL=${QAT_IMPL:-none}
+
+# Per-family QAT toggle (Ascend NPU TileLang FP8/FP4 quantizers).
+# DeepSeek-V4.1 uses 32x32 FP8 blocks for dense/shared projections and FP4 for routed experts.
+ENABLE_QAT=${ENABLE_QAT:-false}
+QAT_BLOCK_SIZE=${QAT_BLOCK_SIZE:-32}
+QAT_MOE_DTYPE=${QAT_MOE_DTYPE:-fp4}
+if [[ "${ENABLE_QAT}" == "true" ]]; then
+    LINEAR_IMPL=${LINEAR_IMPL:-"{name: qat, kwargs: {block_size: ${QAT_BLOCK_SIZE}}}"}
+    GATED_MLP_IMPL=${GATED_MLP_IMPL:-"{name: qat, kwargs: {block_size: ${QAT_BLOCK_SIZE}}}"}
+    MOE_IMPL=${MOE_IMPL:-"{name: qat, kwargs: {block_size: ${QAT_BLOCK_SIZE}, dtype: ${QAT_MOE_DTYPE}}}"}
+    KV_ROUND_IMPL=${KV_ROUND_IMPL:-eager}
+else
+    LINEAR_IMPL=${LINEAR_IMPL:-eager}
+    GATED_MLP_IMPL=${GATED_MLP_IMPL:-tilelang}
+    MOE_IMPL=${MOE_IMPL:-fused_npu}
+    KV_ROUND_IMPL=${KV_ROUND_IMPL:-none}
+fi
 
 PROJECT_NAME=${PROJECT_NAME:-deepseek_v41_sft}
 LAYER_TAG=${NUM_HIDDEN_LAYERS:+${NUM_HIDDEN_LAYERS}layer}
 LAYER_TAG=${LAYER_TAG:-full40layer}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-dsv41_${NNODES}n_${NPUS_PER_NODE}npu_ep${EP_SIZE}_cp${CP_SIZE}_emb${EMB_SIZE}_${LAYER_TAG}_stage1}
+QAT_TAG=$([[ "${ENABLE_QAT}" == "true" ]] && echo "_qat" || echo "")
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-dsv41_${NNODES}n_${NPUS_PER_NODE}npu_ep${EP_SIZE}_cp${CP_SIZE}_emb${EMB_SIZE}_${LAYER_TAG}_stage1${QAT_TAG}}
 CKPT_DIR=${CKPT_DIR:-/mnt/hdfs/wuxibin_wl/checkpoint/${PROJECT_NAME}/${EXPERIMENT_NAME}}
 
 ########################### Hydra args #######################################
@@ -147,12 +162,13 @@ ENGINE_ARGS=(
     engine.dsa_indexer_implementation="${DSA_INDEXER_IMPL}"
     engine.dsa_attention_implementation="${DSA_ATTN_IMPL}"
     engine.mhc_implementation="${MHC_IMPL}"
+    engine.linear_implementation="${LINEAR_IMPL}"
     engine.gated_mlp_implementation="${GATED_MLP_IMPL}"
+    engine.kv_round_implementation="${KV_ROUND_IMPL}"
     engine.engram_implementation="${ENGRAM_IMPL}"
     engine.moe_router_implementation="${MOE_ROUTER_IMPL}"
     engine.rotary_pos_emb_implementation="${ROPE_IMPL}"
     engine.rotary_pos_emb_vision_implementation="${ROPE_VISION_IMPL}"
-    engine.qat_implementation="${QAT_IMPL}"
     optim.lr="${LR}"
     optim.state_offload="${OPTIM_STATE_OFFLOAD}"
     optim.state_offload_device_memory_fraction="${OPTIM_STATE_OFFLOAD_MEM_FRACTION}"
