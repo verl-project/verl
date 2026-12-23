@@ -56,34 +56,19 @@ def _initial_expert_map(eplb, model, ep_size: int):
     return build_map(model.num_routed_experts, model.num_redundant_experts, **kwargs)
 
 
-def _restore_expert_placement(eplb, model_config) -> None:
-    """Move freshly loaded checkpoint slots to the live EPLB routing order."""
+def _expert_moves(eplb, models, ep_size: int):
+    """Find checkpoint slots that differ from the live EPLB routing order."""
     from vllm.config.utils import hash_config_cached
-    from vllm.distributed import get_ep_group
-    from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 
-    state = eplb.model_states.get(hash_config_cached(model_config))
-    if state is None:
-        return
-    model = state.model
-    group = get_ep_group()
-    slots = _initial_expert_map(eplb, model, group.world_size)
-    current = state.physical_to_logical_map
-    initial = current.new_tensor(slots).expand_as(current)
-    if torch.equal(initial, current):
-        return
-
-    # HIXL reads the peer's live buffers without a matching send. Publish the
-    # repacked weights on every rank before any rank can issue a remote read.
-    if current.device.type == "npu":
-        torch.accelerator.synchronize()
-    group.barrier()
-    # Synchronous transfers reuse the same staging buffer across layers.
-    # The async worker binds its own stream again on the next rebalance.
-    state.communicator.set_stream(None)
-    rearrange_expert_weights_inplace(
-        initial, current, model.expert_weights, state.expert_buffer, group.device_group, state.communicator
-    )
+    for _, model_config in models:
+        state = eplb.model_states.get(hash_config_cached(model_config))
+        if state is None:
+            continue
+        current = state.physical_to_logical_map
+        slots = _initial_expert_map(eplb, state.model, ep_size)
+        initial = current.new_tensor(slots).expand_as(current)
+        if not torch.equal(initial, current):
+            yield state, initial
 
 
 @contextmanager
@@ -93,19 +78,52 @@ def _preserve_eplb_placement(eplb, models):
         yield
         return
 
-    eplb.drain_async()
-    yield
-    # Only a successful full reload leaves all checkpoint slots ready to move.
-    for _, model_config in models:
-        _restore_expert_placement(eplb, model_config)
+    from vllm.distributed import get_ep_group
+    from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
+
+    group = get_ep_group()
+    ready = torch.zeros((), device="cpu", dtype=torch.int32)
+    try:
+        eplb.drain_async()
+        yield
+        moves = list(_expert_moves(eplb, models, group.world_size))
+        # HIXL reads peers' buffers directly. Finish repacking before advertising readiness.
+        if moves:
+            torch.accelerator.synchronize()
+        ready.fill_(1)
+    finally:
+        # Vote even on local failure so peers never start a rearrangement without us.
+        torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
+    if not ready.item():
+        raise RuntimeError("An EP peer failed weight reload. Restart the rollout workers before retrying.")
+
+    for state, initial in moves:
+        # The async worker binds its own stream again on the next rebalance.
+        state.communicator.set_stream(None)
+        rearrange_expert_weights_inplace(
+            initial,
+            state.physical_to_logical_map,
+            state.model.expert_weights,
+            state.expert_buffer,
+            group.device_group,
+            state.communicator,
+        )
 
 
 @contextmanager
 def ascend_weight_reload(runner, models):
     """Apply Ascend quantization and EPLB workarounds around vLLM reload."""
+    if getattr(runner, "_verl_reload_failed", False):
+        raise RuntimeError("Previous weight reload failed. Restart the rollout workers before retrying.")
+
     eplb = getattr(runner, "eplb_state", None)
-    with _quant_config_context(runner.vllm_config) as quant, _preserve_eplb_placement(eplb, models):
-        if quant is not None and quant.get_name() == "compressed-tensors":
-            for model, _ in models:
-                _prepare_mxfp8_reload(model)
-        yield
+    try:
+        with _preserve_eplb_placement(eplb, models), _quant_config_context(runner.vllm_config) as quant:
+            if quant is not None and quant.get_name() == "compressed-tensors":
+                for model, _ in models:
+                    _prepare_mxfp8_reload(model)
+            yield
+    except BaseException:
+        # vLLM has no abort API to undo a partially started or finished reload.
+        runner._verl_reload_failed = True
+        raise
