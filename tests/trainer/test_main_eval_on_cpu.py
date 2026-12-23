@@ -49,6 +49,35 @@ def test_offline_eval_loads_custom_scorer(tmp_path):
     assert score_responses(cfg, "custom", ["correct", "wrong"], {"ground_truth": "correct"}) == ("custom", 3.0)
 
 
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_offline_eval_awaits_async_scorer_on_one_loop_per_row(tmp_path, as_dict):
+    scorer = tmp_path / "async_reward.py"
+    scorer.write_text(
+        "import asyncio\n"
+        "loops = []\n"
+        "async def grade(source, response, truth, *, points):\n"
+        "    loops.append(asyncio.get_running_loop())\n"
+        "    await asyncio.sleep(0)\n"
+        "    assert loops[-1] is loops[0]\n"
+        "    score = points if response == truth else 0\n"
+        f"    return {{'score': score}} if {as_dict} else score\n"
+    )
+    cfg = evaluation_config(
+        f"custom_reward_function.path={scorer}",
+        "custom_reward_function.name=grade",
+        "+custom_reward_function.reward_kwargs.points=6",
+    )
+    assert score_responses(cfg, "custom", ["correct", "wrong"], {"ground_truth": "correct"}) == ("custom", 3.0)
+
+
+def test_offline_eval_propagates_async_scorer_error(tmp_path):
+    scorer = tmp_path / "failing_reward.py"
+    scorer.write_text("async def compute_score(source, response, truth):\n    raise ValueError('scorer failed')\n")
+    cfg = evaluation_config(f"custom_reward_function.path={scorer}")
+    with pytest.raises(ValueError, match="scorer failed"):
+        score_responses(cfg, "custom", ["response"], {"ground_truth": "truth"})
+
+
 @pytest.mark.parametrize(
     "source,responses,expected",
     [("openai/gsm8k", ["#### 42", "#### 0"], 0.5), ("math_dapo", [r"\boxed{42}"], 1.0)],

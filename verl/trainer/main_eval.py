@@ -17,6 +17,8 @@ The input is a parquet file that contains N generated sequences and (optional) t
 
 """
 
+import asyncio
+import inspect
 from collections import defaultdict
 
 import hydra
@@ -29,6 +31,15 @@ from tqdm import tqdm
 from verl.utils.misc.fs import copy_to_local
 
 
+def _score_value(result):
+    return result["score"] if isinstance(result, dict) else result
+
+
+async def _score_async_row(reward_fn, data_source, responses, ground_truth):
+    # Ray parallelizes rows; keep scoring sequential within each row.
+    return [_score_value(await reward_fn(data_source, response, ground_truth)) for response in responses]
+
+
 def score_responses(config, data_source, response_lst, reward_data):
     """Score one dataset row using its custom scorer or the built-in data-source route."""
     # Resolve scorers on the worker, not while Ray deserializes the task's globals.
@@ -37,10 +48,10 @@ def score_responses(config, data_source, response_lst, reward_data):
 
     reward_fn = get_custom_reward_fn(config) or default_compute_score
     ground_truth = reward_data["ground_truth"]
-    scores = []
-    for response in response_lst:
-        result = reward_fn(data_source, response, ground_truth)
-        scores.append(result["score"] if isinstance(result, dict) else result)
+    if inspect.iscoroutinefunction(reward_fn):
+        scores = asyncio.run(_score_async_row(reward_fn, data_source, response_lst, ground_truth))
+    else:
+        scores = [_score_value(reward_fn(data_source, response, ground_truth)) for response in response_lst]
     return data_source, np.mean(scores)
 
 
