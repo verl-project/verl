@@ -1274,10 +1274,18 @@ def check_mtp_config(model_config: HFModelConfig, engine_config: McoreEngineConf
     return
 
 
+def _named_persistent_buffers(model):
+    """Yield persistent module buffers without materializing the full state dict."""
+    for prefix, module in model.named_modules():
+        for name, buffer in module.named_buffers(recurse=False, remove_duplicate=False):
+            if name not in module._non_persistent_buffers_set:
+                yield f"{prefix}.{name}" if prefix else name, buffer
+
+
 @torch.no_grad()
 def copy_megatron_model_to_cpu(models):
     """
-    Copy Megatron model parameters to CPU memory (non-destructive copy).
+    Copy Megatron parameters and persistent buffers to CPU memory (non-destructive copy).
     Unlike offload_megatron_model_to_cpu which moves data, this function creates
     independent copies on CPU while keeping GPU data intact.
 
@@ -1309,7 +1317,7 @@ def copy_megatron_model_to_cpu(models):
                     buffer_list.append(buffer_state)
                 buffer_states.append(buffer_list)
 
-            cpu_state[f"model_chunk_{model_idx}"] = {"buffer_states": buffer_states, "is_ddp": True}
+            chunk_state = {"buffer_states": buffer_states, "is_ddp": True}
         else:
             # Handle non-DDP models (ref module)
             model_state = {}
@@ -1317,7 +1325,12 @@ def copy_megatron_model_to_cpu(models):
                 param_state = {"data": param.data.cpu().clone().pin_memory()}
                 model_state[name] = param_state
 
-            cpu_state[f"model_chunk_{model_idx}"] = {"model_state": model_state, "is_ddp": False}
+            chunk_state = {"model_state": model_state, "is_ddp": False}
+
+        chunk_state["persistent_buffers"] = {
+            name: buffer.to(device="cpu", copy=True) for name, buffer in _named_persistent_buffers(model_chunk)
+        }
+        cpu_state[f"model_chunk_{model_idx}"] = chunk_state
 
     return cpu_state
 
@@ -1325,7 +1338,7 @@ def copy_megatron_model_to_cpu(models):
 @torch.no_grad()
 def restore_megatron_model_from_cpu(models, cpu_state):
     """
-    Restore Megatron model parameters from CPU memory back to GPU.
+    Restore Megatron parameters and persistent buffers in place.
 
     Args:
         models: List of model chunks to restore to
@@ -1359,6 +1372,11 @@ def restore_megatron_model_from_cpu(models, cpu_state):
                 if name in model_state:
                     param_state = model_state[name]
                     param.data.copy_(param_state["data"].to(param.device))
+        else:
+            continue
+
+        for name, saved in chunk_state.get("persistent_buffers", {}).items():
+            model_chunk.get_buffer(name).copy_(saved)
 
 
 def normalize_model_name(name, pp_rank, vpp_rank, transformer_config, layer_name="layers"):
