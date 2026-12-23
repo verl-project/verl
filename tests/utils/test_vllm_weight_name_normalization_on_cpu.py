@@ -28,6 +28,7 @@ import importlib.util
 import sys
 import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -877,10 +878,14 @@ def _install_fake_receiver(monkeypatch, buckets):
 
 def _install_fake_reload(monkeypatch, events):
     """Record vLLM's reload lifecycle calls (start_reload / finish_reload)."""
+    direct = types.ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct.direct_reload_active = lambda model: True
+    monkeypatch.setitem(sys.modules, direct.__name__, direct)
     reload = types.ModuleType("vllm.model_executor.model_loader.reload")
     reload.start_reload = lambda model: events.append("start_reload")
     reload.finish_reload = lambda model, model_config, device: events.append("finish_reload")
     monkeypatch.setitem(sys.modules, reload.__name__, reload)
+    return direct
 
 
 def _staging_sync_worker(model):
@@ -893,7 +898,7 @@ def _staging_sync_worker(model):
 
 
 def test_standard_sync_loads_between_start_and_finish_reload(monkeypatch):
-    """The tensors handed to load_weights are the receiver's views into its reused buffer."""
+    """Direct reload consumes the receiver's views synchronously, without a copy."""
     events = []
     _install_fake_reload(monkeypatch, events)
     bucket_buffer = torch.zeros(2)
@@ -912,6 +917,55 @@ def test_standard_sync_loads_between_start_and_finish_reload(monkeypatch):
 
     assert events == ["start_reload", "load:q.weight", "load:k.weight", "finish_reload"]
     assert [t.data_ptr() for t in loaded] == [v.data_ptr() for v in views]
+
+
+@pytest.mark.parametrize("mode", ["direct", "lora-base", "layerwise-drafter"])
+def test_bucket_views_follow_active_reload_mode(monkeypatch, mode):
+    """The first shard must survive reuse only when a loader defers its read."""
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    events = []
+    direct = _install_fake_reload(monkeypatch, events)
+    model = _FakeModel({"q.weight": torch.empty(0), "k.weight": torch.empty(0)})
+    worker = _staging_sync_worker(model)
+    if mode == "layerwise-drafter":
+        worker.model_runner.drafter = types.SimpleNamespace(model=_FakeModel({}))
+        worker.model_runner.vllm_config.speculative_config = types.SimpleNamespace(method="mtp", draft_model_config={})
+        model = worker.model_runner.drafter.model
+
+    def is_direct(target):
+        assert events and events[-1] == "start_reload"
+        return mode == "direct" or target is not model
+
+    direct.direct_reload_active = is_direct
+    pending = []
+    model.load_weights = lambda weights: pending.extend(t for _, t in weights)
+
+    # Drive the real receiver with two messages for the same storage offset.
+    buffer = torch.empty(4)
+    shards = iter([("q.weight", 1.0), ("k.weight", 2.0)])
+
+    def recv():
+        name, value = next(shards)
+        buffer.fill_(value)
+        meta = {"shape": buffer.shape, "dtype": buffer.dtype, "offset": 0, "handle": None}
+        return {"bucket_meta": {name: meta}, "is_last": name == "k.weight"}
+
+    class Receiver(transfer.BucketedWeightReceiver):
+        def _init_socket(self):
+            self.socket = Mock(recv_pyobj=recv)
+
+        def _init_buffer(self):
+            self.buffer = buffer.view(torch.uint8)
+
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
+    monkeypatch.setattr(transfer, "get_torch_device", Mock)
+    monkeypatch.setattr(transfer, "is_support_ipc", lambda: False)
+    worker.update_weights_from_ipc(peft_config={"r": 4} if mode == "lora-base" else None, base_sync_done=False)
+    if mode == "direct":
+        assert [t.data_ptr() for t in pending] == [buffer.data_ptr()] * 2
+    else:
+        torch.testing.assert_close(torch.stack(pending), torch.tensor([[1.0] * 4, [2.0] * 4]))
 
 
 def test_lora_adapter_sync_skips_the_reload(monkeypatch):

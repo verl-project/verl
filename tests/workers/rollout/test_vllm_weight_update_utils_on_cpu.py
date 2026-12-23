@@ -447,6 +447,9 @@ def test_weight_reload_context_resolves_device_and_restores_rocm_maps(monkeypatc
 def _install_fake_reload(monkeypatch, events):
     """Record vLLM's reload lifecycle calls (start_reload / finish_reload)."""
     monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
+    direct = types.ModuleType("vllm.model_executor.model_loader.reload.direct")
+    direct.direct_reload_active = lambda model: True
+    monkeypatch.setitem(sys.modules, direct.__name__, direct)
     reload = types.ModuleType("vllm.model_executor.model_loader.reload")
     reload.start_reload = lambda model: events.append("start_reload")
     reload.finish_reload = lambda model, model_config, device: events.append("finish_reload")
