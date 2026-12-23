@@ -277,7 +277,12 @@ class FSDPEngine(BaseEngine):
         torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
         init_context = get_init_weight_context_manager(
-            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
+            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings,
+            # FSDP2 restores the weights by broadcasting from the global rank 0
+            # (`fsdp2_load_full_state_dict`), while FSDP1 relies on per-group
+            # `sync_module_states`. Passing the 2-D mesh here made every
+            # shard-group leader load a full CPU copy that FSDP2 then discarded.
+            mesh=None if self.engine_config.strategy == "fsdp2" else self.device_mesh,
         )
 
         with init_context(), warnings.catch_warnings():
@@ -481,7 +486,11 @@ class FSDPEngine(BaseEngine):
                 "offload_policy": offload_policy,
                 "reshard_after_forward": self.engine_config.reshard_after_forward,
             }
-            full_state = module.state_dict()
+            # FSDP2 broadcasts the full state dict from the global rank 0 only
+            # (`broadcast_from_rank0=True`). Other ranks must not build a local
+            # full copy; with meta init they would only collect meta tensors.
+            use_meta_tensor = not self.model_config.hf_config.tie_word_embeddings
+            full_state = module.state_dict() if (not use_meta_tensor or torch.distributed.get_rank() == 0) else {}
             apply_fsdp2(module, fsdp_kwargs, self.engine_config)
             fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
         else:
