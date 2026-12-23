@@ -19,6 +19,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import Replicate
 
 from verl.model_merger.base_model_merger import ModelMergerConfig
 from verl.model_merger.fsdp_model_merger import FSDPModelMerger
@@ -52,6 +53,13 @@ def test_unknown_mesh_dim_names_are_still_rejected():
 
 
 def _write_checkpoints(rank, root):
+    def save(layout, state):
+        path = root / layout
+        path.mkdir(exist_ok=True)
+        if rank == 0:
+            (path / "fsdp_config.json").write_text('{"world_size": 4}', encoding="utf-8")
+        torch.save(state, path / f"model_world_size_4_rank_{rank}.pt")
+
     dist.init_process_group("gloo", init_method=(root / "rdzv").as_uri(), rank=rank, world_size=4)
     try:
         for layout, (shape, names) in _MESHES.items():
@@ -62,11 +70,13 @@ def _write_checkpoints(rank, root):
                 model[1].weight.copy_(torch.arange(8).reshape(4, 2))
             fully_shard(model, mesh=mesh)
 
-            path = root / layout
-            path.mkdir(exist_ok=True)
-            if rank == 0:
-                (path / "fsdp_config.json").write_text('{"world_size": 4}', encoding="utf-8")
-            torch.save(model.state_dict(), path / f"model_world_size_4_rank_{rank}.pt")
+            state = model.state_dict()
+            save(layout, state)
+            if layout == "ddp_fsdp":
+                state["1.weight"] = state["1.weight"].redistribute(placements=(Replicate(), Replicate()))
+                # Only write rank 0 so an unnecessary second read fails the test.
+                if rank == 0:
+                    save("ddp_replicated", state)
     finally:
         dist.destroy_process_group()
 
@@ -78,8 +88,8 @@ def checkpoints(tmp_path_factory):
     return root
 
 
-@pytest.mark.parametrize("layout", _MESHES)
-def test_merges_all_shards_after_plain_buffer(checkpoints, layout, monkeypatch):
+@pytest.mark.parametrize("layout", [*_MESHES, "ddp_replicated"])
+def test_merges_checkpoint_with_leading_plain_buffer(checkpoints, layout, monkeypatch):
     merger = FSDPModelMerger.__new__(FSDPModelMerger)
     merger.config = ModelMergerConfig(operation="merge", backend="fsdp", local_dir=str(checkpoints / layout))
     merged = {}

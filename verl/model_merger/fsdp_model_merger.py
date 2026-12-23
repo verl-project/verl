@@ -130,6 +130,12 @@ class FSDPModelMerger(BaseModelMerger):
                 raise ValueError(f"Inconsistent FSDP shard count for {key!r}")
 
         if mesh is None:
+            # Keep the DDP axis for placement handling even when rank 0 holds the full checkpoint.
+            for weight in state_dict.values():
+                if not isinstance(weight, DTensor) or not all(p.is_replicate() for p in weight.placements):
+                    continue
+                if weight.device_mesh.mesh_dim_names == ("ddp", "fsdp"):
+                    return weight.device_mesh.mesh[:1, :1], weight.device_mesh.mesh_dim_names
             return np.array([world_size], dtype=np.int64), ("fsdp",)
         return mesh.mesh, mesh.mesh_dim_names
 
