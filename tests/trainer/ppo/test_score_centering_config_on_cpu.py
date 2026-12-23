@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from hydra import compose, initialize_config_dir
 
-from verl.trainer.utils.config import _validate_score_centering_config
+from verl.trainer.utils.config import _validate_score_centering_config, validate_config
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config.model import MtpConfig
 from verl.workers.config.rollout import RolloutConfig, validate_sglang_score_centering_sampling
@@ -239,3 +239,131 @@ def test_sglang_untruncated_score_centering_allows_pd_and_mtp(validate_sglang_co
         "actor_rollout_ref.model.mtp.enable_rollout=true",
         top_k=top_k,
     )
+
+
+@pytest.mark.parametrize("model_engine", ["dp", "megatron", "veomni"])
+@pytest.mark.parametrize("backend", ["auto", "triton", "tilelang", "null"])
+def test_score_centering_fused_config_accepts_supported_backends(model_engine, backend):
+    config = _compose_score_centering_config(
+        [
+            f"model_engine={model_engine}",
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.model.use_fused_kernels=true",
+            f"actor_rollout_ref.model.fused_kernel_options.impl_backend={backend}",
+        ]
+    )
+    _validate_score_centering_config(config)
+
+
+@pytest.mark.parametrize("model_engine", ["dp", "veomni"])
+def test_score_centering_fused_config_allows_liger_without_vocabulary_tp(model_engine):
+    config = _compose_score_centering_config(
+        [
+            f"model_engine={model_engine}",
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.model.use_fused_kernels=true",
+            "actor_rollout_ref.model.fused_kernel_options.impl_backend=liger",
+        ]
+    )
+    _validate_score_centering_config(config)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        (["actor_rollout_ref.model.fused_kernel_options.impl_backend=torch"], "impl_backend"),
+        (["model_engine=megatron", "actor_rollout_ref.model.fused_kernel_options.impl_backend=liger"], "[Ll]iger"),
+        (["model_engine=megatron", "actor_rollout_ref.model.use_liger=true"], "[Ll]iger"),
+        (["actor_rollout_ref.actor.calculate_sum_pi_squared=true"], "calculate_sum_pi_squared"),
+        (["actor_rollout_ref.actor.fsdp_config.batch_invariant=true"], "batch_invariant"),
+        (["model_engine=megatron", "actor_rollout_ref.actor.megatron.use_remove_padding=false"], "use_remove_padding"),
+        (["model_engine=megatron", "actor_rollout_ref.model.use_remove_padding=false"], "use_remove_padding"),
+    ],
+)
+def test_score_centering_fused_config_rejects_incompatible_options(overrides, match):
+    config = _compose_score_centering_config(
+        [
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.model.use_fused_kernels=true",
+            "actor_rollout_ref.model.fused_kernel_options.impl_backend=triton",
+            *overrides,
+        ]
+    )
+    with pytest.raises(ValueError, match=match):
+        _validate_score_centering_config(config)
+
+
+@pytest.mark.parametrize(
+    "model_engine, engine", [("dp", "fsdp_config"), ("megatron", "megatron"), ("veomni", "veomni")]
+)
+def test_score_centering_fused_config_allows_padded_packed_micro_batches(model_engine, engine):
+    config = _compose_score_centering_config(
+        [
+            f"model_engine={model_engine}",
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.model.use_fused_kernels=true",
+            "actor_rollout_ref.model.fused_kernel_options.impl_backend=triton",
+            f"actor_rollout_ref.actor.{engine}.pad_to_length=true",
+        ]
+    )
+    _validate_score_centering_config(config)
+
+
+def test_score_centering_fused_config_skips_checks_when_kernels_disabled():
+    config = _compose_score_centering_config(
+        [
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.model.use_fused_kernels=false",
+            "actor_rollout_ref.actor.fsdp_config.batch_invariant=true",
+            "actor_rollout_ref.model.fused_kernel_options.impl_backend=torch",
+        ]
+    )
+    _validate_score_centering_config(config)
+
+
+@pytest.mark.parametrize(
+    "setting", ["actor_rollout_ref.model.use_remove_padding", "actor_rollout_ref.actor.megatron.use_remove_padding"]
+)
+def test_score_centering_megatron_requires_packed_input_even_without_fused_kernels(setting):
+    config = _compose_score_centering_config(
+        [
+            "model_engine=megatron",
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.model.use_fused_kernels=false",
+            f"{setting}=false",
+        ]
+    )
+    with pytest.raises(ValueError, match="use_remove_padding"):
+        _validate_score_centering_config(config)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        (
+            ["actor_rollout_ref.actor.strategy=fsdp2", "actor_rollout_ref.actor.fsdp_config.pad_to_length=true"],
+            None,
+        ),
+        (
+            ["actor_rollout_ref.actor.strategy=fsdp2", "actor_rollout_ref.actor.fsdp_config.batch_invariant=true"],
+            "batch_invariant",
+        ),
+        (["model_engine=megatron", "actor_rollout_ref.model.use_liger=true"], "[Ll]iger"),
+    ],
+)
+def test_score_centering_fused_config_from_public_validator(overrides, match):
+    config = _compose_score_centering_config(
+        [
+            "trainer.use_v1=true",
+            "actor_rollout_ref.actor.use_dynamic_bsz=true",
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.model.use_fused_kernels=true",
+            "actor_rollout_ref.model.fused_kernel_options.impl_backend=triton",
+            *overrides,
+        ]
+    )
+    if match is None:
+        validate_config(config, use_reference_policy=False, use_critic=False)
+    else:
+        with pytest.raises(ValueError, match=match):
+            validate_config(config, use_reference_policy=False, use_critic=False)
