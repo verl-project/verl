@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -145,9 +146,11 @@ def test_record_replay_roundtrip_uses_model_padding(monkeypatch, nested, precisi
 @pytest.mark.parametrize("rank", [0, 1])
 def test_record_and_replay_follow_model_contiguous_cp(monkeypatch, rank):
     from verl.workers.engine.megatron.models import util
+    from verl.workers.engine.megatron.models.model_forward import gptmodel_forward_model_engine
+    from verl.workers.engine.megatron.transformer_impl import MegatronEngine
 
     config = _config(num_layers=1)
-    model = SimpleNamespace(config=config, packed_cp_layout="contiguous")
+    model = Mock(config=config, packed_cp_layout="contiguous", post_process=False)
     monkeypatch.setattr(util, "_PACKED_SEQ_PARAMS_HAS_CP_PARTITION_MODE", False)
     monkeypatch.setattr(util, "is_npu_available", False)
     monkeypatch.setattr(rr_utils.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -160,8 +163,17 @@ def test_record_and_replay_follow_model_contiguous_cp(monkeypatch, rank):
 
     # Eight rows give both layouts the same shape. Check token order before and after replay.
     ids = torch.nested.as_nested_tensor([torch.arange(8)], layout=torch.jagged)
+    features = {"patches": torch.ones(1)}
+    layout = MegatronEngine._get_context_parallel_layout(model)
+    gptmodel_forward_model_engine(model, ids, features, cp_layout=layout)
+    inputs = model.call_args.kwargs
+    model.prepare_packed_images.assert_called_once_with(features, ids, inputs["packed_seq_params"])
+    assert inputs["images"] is model.prepare_packed_images.return_value
+    local_ids = inputs["input_ids"][0]
+    torch.testing.assert_close(local_ids, ids.values().chunk(2)[rank])
+
     routes = torch.arange(16, dtype=torch.int16).reshape(8, 1, 2)
-    local = routes.chunk(2)[rank][:, 0]
+    local = routes[local_ids, 0]
     router = _FakeRouter(local)
     monkeypatch.setattr(rr_utils, "iter_model_routers", lambda _: [(1, router)])
 
