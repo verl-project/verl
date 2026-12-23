@@ -21,6 +21,7 @@ from torch.nested._internal.nested_tensor import NestedTensor
 from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 
 from .util import (
+    get_thd_cp_layout,
     get_thd_quant_align_size,
     postprocess_thd_engine,
     preprocess_thd_engine,
@@ -149,7 +150,7 @@ def gptmodel_forward_model_engine(
 
     batch_size = input_ids.shape[0]
     attention_mask = None
-    backend_contiguous_cp = getattr(unwrap_model(model), "packed_cp_layout", None) == "contiguous"
+    _, backend_contiguous_cp = get_thd_cp_layout(unwrap_model(model))
     thd_kwargs = dict(
         quant_align_size=quant_align_size,
         local_cp_size=local_cp_size,

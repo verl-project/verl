@@ -34,7 +34,11 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch, roundup_divisible
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
-from verl.workers.engine.megatron.models.util import get_thd_padding_alignment, get_thd_quant_align_size
+from verl.workers.engine.megatron.models.util import (
+    get_thd_cp_layout,
+    get_thd_padding_alignment,
+    get_thd_quant_align_size,
+)
 from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
 from verl.workers.engine.megatron.patch.router_replay_patch import (
     RouterReplay,
@@ -177,9 +181,8 @@ class MegatronEngine(BaseEngine):
 
     @staticmethod
     def _get_context_parallel_layout(unwrapped_model) -> str:
-        if getattr(unwrapped_model.config, "experimental_attention_variant", None) == "dsv4_hybrid":
-            return "contiguous"
-        return getattr(unwrapped_model, "packed_cp_layout", "zigzag")
+        cp_layout, _ = get_thd_cp_layout(unwrapped_model)
+        return cp_layout
 
     def __init__(
         self,

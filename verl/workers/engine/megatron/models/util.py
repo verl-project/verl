@@ -46,6 +46,21 @@ def _packed_seq_params_supports(field_name: str) -> bool:
     return field_name in getattr(PackedSeqParams, "__dataclass_fields__", {})
 
 
+def get_thd_cp_layout(model, tf_config=None) -> tuple[ContextParallelLayout, bool]:
+    """Return the row layout and whether the backend handles contiguous CP without MCore."""
+    if isinstance(model, (list, tuple)):
+        model = model[0] if model else None
+    layout = getattr(model, "packed_cp_layout", "zigzag")
+    if layout == "contiguous":
+        return layout, True
+
+    # Text DeepSeek V4 still requires MCore's cp_partition_mode field.
+    config = getattr(model, "config", tf_config)
+    if getattr(config, "experimental_attention_variant", None) == "dsv4_hybrid":
+        return "contiguous", False
+    return layout, False
+
+
 def get_thd_quant_align_size(config) -> int | None:
     """Return the token alignment each packed THD sequence needs for the model's low-precision GEMMs.
 
