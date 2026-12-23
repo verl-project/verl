@@ -146,14 +146,16 @@ def test_step5_config_loads_image_processor_and_turbo_model(tmp_path, step5_laun
     text = model_cfg.processor.apply_chat_template([{"role": "user", "content": "<im_patch>image"}], tokenize=False)
     inputs = model_cfg.processor(text=text, images=Image.new("RGB", (28, 28)), return_tensors="pt")
     assert inputs.pixel_values.shape == (1, 3, 28, 28)
-    prompt_ids = model_cfg.processor.prepare_rollout_prompt_ids(inputs.input_ids[0].tolist())
+    prompt_ids = model_cfg.processor.collapse_image_tokens(inputs.input_ids[0].tolist())
     assert prompt_ids == [vocab["<im_patch>"], vocab["image"]]
 
     worker = SimpleNamespace(processor=model_cfg.processor, tokenizer=model_cfg.tokenizer)
     image = Image.new("RGB", (200, 100))
     tiled = model_cfg.processor(text=text, images=image, return_tensors="pt")
     output = SimpleNamespace(multi_modal_data={"images": [image]}, mm_processor_kwargs={})
-    features = AgentLoopWorker._compute_multi_modal_inputs(worker, output, tiled.input_ids)
+    # A sampled image marker in the response does not refer to another input image.
+    trajectory = torch.cat((tiled.input_ids, torch.tensor([[vocab["<im_patch>"]]])), dim=1)
+    features = AgentLoopWorker._compute_multi_modal_inputs(worker, output, trajectory)
     torch.testing.assert_close(features["patch_pixel_values"], tiled.patch_pixel_values)
     positions = AgentLoopWorker._compute_position_ids(worker, inputs.input_ids, torch.ones_like(inputs.input_ids), {})
     torch.testing.assert_close(positions, torch.arange(inputs.input_ids.shape[1]).unsqueeze(0))

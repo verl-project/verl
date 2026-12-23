@@ -372,6 +372,33 @@ def _request_output(token_ids, rows=None, *, finish_reason="stop"):
     return SimpleNamespace(outputs=[completion], num_cached_tokens=0, prompt_logprobs=None)
 
 
+@pytest.mark.parametrize("media", ["images", "mixed", "none"])
+def test_image_placeholder_restoration_follows_budgeting(monkeypatch, media):
+    expanded = [1] + [31] * 60 + [2]
+    compact = [1, 31, 31, 2]
+
+    class Processor:
+        def collapse_image_tokens(self, ids):
+            assert media == "images"
+            assert ids == expanded
+            return compact
+
+    async def run():
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5, 9])])
+        server.model_config.processor = Processor()
+        await server.generate(
+            expanded,
+            {"temperature": 1.0, "max_tokens": 16},
+            "images",
+            image_data=[object(), object()] if media != "none" else None,
+            video_data=[object()] if media == "mixed" else None,
+        )
+        assert server.engine.sampling_params[0].max_tokens == 2
+        assert server.engine.prompts[0]["prompt_token_ids"] == (compact if media == "images" else expanded)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(("finish_reason", "stop_reason"), [("stop", "completed"), ("length", "length")])
 def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, finish_reason, stop_reason):
     async def main():

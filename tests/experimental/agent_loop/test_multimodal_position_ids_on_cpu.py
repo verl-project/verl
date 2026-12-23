@@ -84,28 +84,33 @@ def test_unknown_processor_requires_unambiguous_standard_positions(monkeypatch, 
         assert hf_processor("test-model") is None
 
 
-def test_actor_delegates_image_only_extraction_to_processor():
+@pytest.mark.parametrize("independent,with_audio", [(True, False), (False, False), (True, True)])
+def test_actor_only_skips_text_for_independent_image_inputs(independent, with_audio):
     from transformers.feature_extraction_utils import BatchFeature
 
     images = [object()]
     pixels = torch.ones(1, 3, 2, 2)
+    image_only = independent and not with_audio
 
-    class _FakeTokenizer:
+    class Tokenizer:
         def decode(self, ids, skip_special_tokens=True):
+            assert not image_only
             assert ids == [31, 1, 2]
-            assert skip_special_tokens is False
-            return "decoded prompt without image markers"
+            assert not skip_special_tokens
+            return "decoded"
 
-    class _ImageOnlyFallbackProcessor:
+    class Processor:
         image_token_id = 31
+        image_inputs_independent_of_text = independent
 
         def __call__(self, *, text, images, enable_patch, **kwargs):
-            assert text == ["decoded prompt without image markers"]
+            assert text == (None if image_only else ["decoded"])
             assert images is output.multi_modal_data["images"]
             assert enable_patch is False
             return BatchFeature({"pixel_values": pixels})
 
-    output = SimpleNamespace(multi_modal_data={"images": images}, mm_processor_kwargs={"enable_patch": False})
-    worker = SimpleNamespace(processor=_ImageOnlyFallbackProcessor(), tokenizer=_FakeTokenizer())
+    media = {"images": images, "audios": [object()] if with_audio else None}
+    output = SimpleNamespace(multi_modal_data=media, mm_processor_kwargs={"enable_patch": False})
+    worker = SimpleNamespace(processor=Processor(), tokenizer=Tokenizer())
     features = AgentLoopWorker._compute_multi_modal_inputs(worker, output, torch.tensor([[31, 31, 1, 2]]))
     torch.testing.assert_close(features["pixel_values"], pixels)

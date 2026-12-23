@@ -10,9 +10,7 @@ colocated vLLM-Ascend for rollout generation.
 Prerequisites
 -------------
 
-The recipe uses verl's shared multimodal processor and rollout token handling
-(`#9431 <https://github.com/verl-project/verl/pull/9431>`_) and the
-``model.external_lib`` registration hook
+The recipe requires the ``model.external_lib`` registration hook
 (`#9438 <https://github.com/verl-project/verl/pull/9438>`_).
 
 Use the same FSDPTurbo checkout on all Ray nodes. Include Step5 registration
@@ -30,6 +28,13 @@ The default ``HFModelConfig`` invokes the trusted registration function before
 loading the tokenizer, processor and model configuration. Repeating registration
 restores the local Transformers mappings if another library has changed them.
 Keep the default model config class for both the trainer and the rollout server.
+
+The actor keeps the expanded token sequence and requests image tensors without
+decoding generated text when the processor declares
+``image_inputs_independent_of_text=True``. For image-only media, the vLLM server
+budgets against the expanded length, then calls ``collapse_image_tokens`` to
+restore one placeholder per image. Processors without these capabilities keep
+their existing input and token handling.
 
 .. code-block:: bash
 
