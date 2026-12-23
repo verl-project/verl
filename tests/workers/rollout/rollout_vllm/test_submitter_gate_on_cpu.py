@@ -376,6 +376,38 @@ def _request_output(token_ids, rows=None, *, finish_reason="stop"):
     return SimpleNamespace(outputs=[completion], num_cached_tokens=0, prompt_logprobs=None)
 
 
+@pytest.mark.parametrize("modality", ["image", "video", "audio"])
+def test_generate_restores_media_placeholders_after_budgeting(monkeypatch, modality):
+    server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([9])])
+    expanded = [17] * 60
+    media = [object()]
+
+    def prepare(ids):
+        assert ids == expanded
+        return [17]
+
+    server.model_config.processor = SimpleNamespace(prepare_rollout_prompt_ids=prepare)
+    asyncio.run(server.generate(expanded, {"max_tokens": 16}, modality, **{f"{modality}_data": media}))
+    assert server.engine.prompts[-1]["prompt_token_ids"] == [17]
+    assert server.engine.prompts[-1]["multi_modal_data"][modality] == media
+    assert server.engine.sampling_params[-1].max_tokens == 4
+
+    literals = [17, 17]
+    asyncio.run(server.generate(literals, {}, "text"))
+    assert server.engine.prompts[-1]["prompt_token_ids"] == literals
+
+
+def test_generate_retains_qwen_placeholder_deduplication(monkeypatch):
+    class Qwen2VLProcessor:
+        image_token_id = 17
+        video_token_id = 18
+
+    server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([9])])
+    server.model_config.processor = Qwen2VLProcessor()
+    asyncio.run(server.generate([11, 17, 17, 12], {}, "image", image_data=[object()]))
+    assert server.engine.prompts[-1]["prompt_token_ids"] == [11, 17, 12]
+
+
 @pytest.mark.parametrize(("finish_reason", "stop_reason"), [("stop", "completed"), ("length", "length")])
 def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, finish_reason, stop_reason):
     async def main():

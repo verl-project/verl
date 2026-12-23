@@ -62,10 +62,10 @@ from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
-    dedup_image_tokens,
     get_max_position_embeddings,
     get_node_visible_devices,
     log_incomplete_topk_coverage,
+    prepare_rollout_prompt_ids,
     run_uvicorn,
     warn_topk_logprob_budget,
 )
@@ -795,7 +795,10 @@ class vLLMHttpServer:
             warned_signatures=budget_warnings,
         )
         self._topk_budget_warnings = budget_warnings
-        prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
+        # Budget against the expanded prompt before vLLM re-expands the media.
+        prompt_ids = prepare_rollout_prompt_ids(
+            prompt_ids, self.model_config.processor, has_media=bool(image_data or video_data or audio_data)
+        )
         multi_modal_data = {}
         if image_data is not None:
             multi_modal_data["image"] = image_data

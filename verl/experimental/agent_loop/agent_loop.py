@@ -60,6 +60,7 @@ from verl.utils.profiler import simple_timer
 from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
+    collapse_vision_tokens,
     get_processor_token_id,
 )
 from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
@@ -996,32 +997,23 @@ class AgentLoopWorker:
         images = multi_modal_data.get("images")
         videos = multi_modal_data.get("videos")
         audios = multi_modal_data.get("audios")
-        qwen3_video = bool(videos) and type(self.processor).__name__ == "Qwen3VLProcessor"
+        qwen3_video = bool(videos) and any(cls.__name__ == "Qwen3VLProcessor" for cls in type(self.processor).__mro__)
         if qwen3_video:
             # Qwen3-VL expands each video into timestamped temporal blocks, which
             # cannot be fed back as separate videos. Only rebuild media features:
             # use one placeholder per media item and keep the trajectory IDs.
             current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
+            sequence_input = {"text": [current_text]}
         else:
-            # Collapse expanded vision placeholder runs back to a single placeholder
-            # per media item before decoding, so the processor re-expands cleanly.
-            # Collapse at the token-id level regardless of whether placeholders are
-            # registered as special tokens. Preserve them and their boundaries when
-            # decoding, so the processor can match each placeholder to its media.
-            image_token_id = get_processor_token_id(self.processor, "image")
-            video_token_id = get_processor_token_id(self.processor, "video")
-            collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
-            collapsed_ids, prev_id = [], None
-            for token_id in input_ids.reshape(-1).tolist():
-                if token_id in collapse_ids and token_id == prev_id:
-                    continue
-                collapsed_ids.append(token_id)
-                prev_id = token_id
-            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)
+            # Only compact the temporary processor input. The training trajectory stays expanded.
+            sequence_input = {
+                "input_ids": collapse_vision_tokens(input_ids.reshape(-1).tolist(), self.processor),
+                "tokenizer": self.tokenizer,
+            }
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
-            text=[current_text],
+            **sequence_input,
             images=images,
             videos=videos,
             audio=audios,
