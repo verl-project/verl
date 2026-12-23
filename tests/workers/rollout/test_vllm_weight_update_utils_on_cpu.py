@@ -425,7 +425,8 @@ def test_ascend_mxfp8_list_experts_restore_only_for_direct(monkeypatch, direct):
 
 
 @pytest.mark.parametrize("quantized", [False, True])
-def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized):
+@pytest.mark.parametrize("redundant", [0, 2])
+def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized, redundant):
     events = []
     _install_fake_reload(monkeypatch, events, is_npu=True)
     worker = object.__new__(vLLMColocateWorkerExtension)
@@ -436,23 +437,31 @@ def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized):
     if quantized:
         runner.vllm_config.quant_config = types.SimpleNamespace(get_name=lambda: "compressed-tensors")
         model._mxfp8_transformed = True
-    model.num_routed_experts, model.num_redundant_experts = 4, 0
-    model.expert_weights = torch.zeros(2, 4, dtype=torch.long)
-    initial = torch.arange(4).repeat(2, 1)
+
+    def ascend_map(n, extra, *, ep_size):
+        assert (n, extra, ep_size) == (4, 2, 2)
+        # Each rank holds two primary experts and one replica.
+        return [0, 1, 2, 2, 3, 0]
+
+    model.num_routed_experts, model.num_redundant_experts = 4, redundant
+    initial = torch.tensor([0, 1, 2, 2, 3, 0] if redundant else [0, 1, 2, 3]).repeat(2, 1)
+    model.expert_weights = torch.zeros_like(initial)
     current = initial.clone()
     comm = types.SimpleNamespace(set_stream=lambda stream: events.append(("stream", stream)))
     state = types.SimpleNamespace(model=model, physical_to_logical_map=current, expert_buffer=[], communicator=comm)
     runner.eplb_state = types.SimpleNamespace(
         drain_async=lambda: events.append("drain"),
         model_states={runner.vllm_config.model_config: state},
-        build_initial_global_physical_to_logical_map=lambda n, extra: list(range(n)),
+        build_initial_global_physical_to_logical_map=ascend_map if redundant else lambda n, extra: list(range(n)),
     )
     group = types.SimpleNamespace(world_size=2, device_group=object(), barrier=lambda: events.append("barrier"))
 
     def rearrange(old, new, weights, buffer, ep_group, communicator):
         assert ep_group is group.device_group and communicator is state.communicator
         assert torch.equal(old, initial) and new is current
-        weights.copy_(weights.gather(1, new))
+        # The new map contains logical IDs, which need not equal the source slots.
+        slots = [[src.index(expert) for expert in dst] for src, dst in zip(old.tolist(), new.tolist(), strict=True)]
+        weights.copy_(weights.gather(1, torch.tensor(slots)))
         events.append("rearrange")
 
     monkeypatch.setitem(sys.modules, "vllm.config.utils", types.SimpleNamespace(hash_config_cached=lambda cfg: cfg))
@@ -468,7 +477,7 @@ def test_ascend_eplb_reloads_into_live_placement(monkeypatch, quantized):
         model.expert_weights.copy_(initial)
     assert events == ["drain", "start_reload", "finish_reload"]
 
-    current[1] = torch.tensor([0, 2, 1, 3])
+    current[1] = initial[1].flip(0)
     for offset in (10, 20):
         events.clear()
         with worker._weight_reload_context():
