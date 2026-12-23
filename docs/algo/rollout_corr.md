@@ -1395,7 +1395,8 @@ vocabulary. Every token ratio then carries the trainer's `log p(S) < 0`, which p
 old-log-prob pass then adds `log p(S)` to `rollout_log_probs` on the tokens whose recorded head is verified to cover S.
 `actor/sc_support_aligned` reports the fraction of such tokens; the other tokens keep the offset. The recording
 requirements are those of [score centering](#score_centering-bool): V1 trainer, single-turn agent loop, and an FSDP or
-VeOmni actor (Megatron is not covered here).
+VeOmni actor (Megatron is not covered here). A batch is left as it is, with a warning, when any of its trajectories has no
+recorded head, for example when it was restored from a checkpoint saved without this option.
 
 The ratio then compares both policies renormalized over S. With rollout weights older than the trainer's, a change in the
 probability of S itself is not counted. Later readers of `rollout_log_probs`, such as the `training/rollout_*`

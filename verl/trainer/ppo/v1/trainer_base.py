@@ -1859,6 +1859,16 @@ class PPOTrainer(ABC):
         sampler_head = self.config.actor_rollout_ref.rollout.topk_log_probs > 0 and (
             self.config.actor_rollout_ref.actor.strategy in ("fsdp", "fsdp2", "veomni")
         )
+        if sampler_head:
+            ready_fields = tq.kv_exists(keys=batch.keys, partition_id=batch.partition_id)
+            missing = sum("rollout_topk_ids" not in ready_fields[key] for key in batch.keys)
+            if missing:
+                # for example restored from a checkpoint saved without topk_log_probs, or dropped by a custom agent loop
+                logger.warning(
+                    f"{missing} of {len(batch)} trajectories have no recorded sampler head, so rollout_log_probs of "
+                    "this batch are not aligned with old_log_probs."
+                )
+                sampler_head = False
         extra_info = {
             "calculate_entropy": True,
             "compute_loss": False,
