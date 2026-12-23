@@ -24,6 +24,7 @@ import ray
 from ray.experimental.state.api import get_actor
 from ray.util.placement_group import PlacementGroup, placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
+from ray.util.state.exception import RayStateApiException
 
 from verl.plugin.platform import get_platform
 from verl.single_controller.base import ClassWithInitArgs, ResourcePool, Worker, WorkerGroup
@@ -559,8 +560,11 @@ class RayWorkerGroup(WorkerGroup):
     def _get_worker_aliveness_state(self, worker: ray.actor.ActorHandle) -> str:
         """Return startup aliveness state from a single Ray state query.
 
-        Defers to ``WorkerGroup._get_worker_aliveness_state`` when a subclass
-        or instance overrides ``_is_worker_alive`` or ``_is_worker_dead``.
+        Defers to ``_is_worker_alive`` / ``_is_worker_dead`` when a subclass or
+        instance overrides either hook. For alive-only overrides, a successful
+        Ray ``"DEAD"`` lookup still fails fast, while ``RayStateApiException``
+        from the inherited dead-state lookup is logged and treated as
+        ``"pending"`` so custom polling continues.
 
         Args:
             worker: Ray actor handle to inspect.
@@ -569,13 +573,28 @@ class RayWorkerGroup(WorkerGroup):
             str: ``"alive"`` for ``ALIVE``, ``"dead"`` for ``DEAD``, or
             ``"pending"`` for transient startup or restart states.
         """
-        if (
-            type(self)._is_worker_alive is not RayWorkerGroup._is_worker_alive
-            or type(self)._is_worker_dead is not RayWorkerGroup._is_worker_dead
-            or "_is_worker_alive" in self.__dict__
-            or "_is_worker_dead" in self.__dict__
-        ):
-            return super()._get_worker_aliveness_state(worker)
+        alive_overridden = (
+            type(self)._is_worker_alive is not RayWorkerGroup._is_worker_alive or "_is_worker_alive" in self.__dict__
+        )
+        dead_overridden = (
+            type(self)._is_worker_dead is not RayWorkerGroup._is_worker_dead or "_is_worker_dead" in self.__dict__
+        )
+        if alive_overridden or dead_overridden:
+            if self._is_worker_alive(worker):
+                return "alive"
+            if alive_overridden and not dead_overridden:
+                try:
+                    is_dead = self._is_worker_dead(worker)
+                except RayStateApiException as exc:
+                    logger.warning(
+                        "Ray State API lookup failed while checking dead state for worker %s: %s",
+                        worker,
+                        exc,
+                    )
+                    return "pending"
+                return "dead" if is_dead else "pending"
+            return "dead" if self._is_worker_dead(worker) else "pending"
+
         state = self._get_worker_state(worker)
         if state == "ALIVE":
             return "alive"

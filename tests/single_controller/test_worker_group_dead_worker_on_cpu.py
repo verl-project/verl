@@ -15,6 +15,7 @@
 from types import SimpleNamespace
 
 import pytest
+from ray.util.state.exception import RayStateApiException
 
 import verl.single_controller.base.worker_group as wg_mod
 import verl.single_controller.ray.base as ray_base
@@ -229,3 +230,52 @@ def test_ray_worker_group_subclass_and_instance_overrides_are_respected(monkeypa
     monkeypatch.setattr(inst, "_is_worker_alive", custom_is_alive)
     inst._block_until_all_workers_alive()
     assert inst_calls == 1
+
+
+def test_ray_worker_group_alive_only_override_handles_state_api_failure_and_dead(monkeypatch, caplog):
+    """Alive-only overrides keep polling when inherited dead-state lookup raises
+    RayStateApiException, still fail fast on DEAD, and do not swallow exceptions
+    raised by the override itself."""
+    sleeps = []
+    monkeypatch.setattr(wg_mod.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    class AliveOnlyRayWorkerGroup(RayWorkerGroup):
+        def _is_worker_alive(self, worker):
+            self._calls += 1
+            return self._calls >= 2
+
+    # 1. State API failure during inherited dead-state check is logged and treated as pending.
+    group = object.__new__(AliveOnlyRayWorkerGroup)
+    group._workers = [_make_fake_actor("actor-api-err-0")]
+    group._calls = 0
+
+    def failing_get_actor(_actor_id):
+        raise RayStateApiException("state api unavailable")
+
+    monkeypatch.setattr(ray_base, "get_actor", failing_get_actor)
+    with caplog.at_level("WARNING", logger=ray_base.logger.name):
+        group._block_until_all_workers_alive()
+
+    assert group._calls == 2
+    assert sleeps == [1]
+    assert "Ray State API lookup failed" in caplog.text
+
+    # 2. Successful DEAD lookup still fails fast for an alive-only override.
+    dead_group = object.__new__(AliveOnlyRayWorkerGroup)
+    dead_group._workers = [_make_fake_actor("actor-dead-override-0")]
+    dead_group._calls = 0
+    sleeps.clear()
+    monkeypatch.setattr(ray_base, "get_actor", lambda _actor_id: {"state": "DEAD"})
+    with pytest.raises(RuntimeError, match="already dead"):
+        dead_group._block_until_all_workers_alive()
+    assert sleeps == []
+
+    # 3. Exceptions raised by the custom _is_worker_alive override itself are not swallowed.
+    class RaisingAliveRayWorkerGroup(RayWorkerGroup):
+        def _is_worker_alive(self, worker):
+            raise RayStateApiException("custom override error")
+
+    raising_group = object.__new__(RaisingAliveRayWorkerGroup)
+    raising_group._workers = [_make_fake_actor("actor-raise-0")]
+    with pytest.raises(RayStateApiException, match="custom override error"):
+        raising_group._block_until_all_workers_alive()
