@@ -236,7 +236,7 @@ def normalize_final_answer(final_answer: str) -> str:
         # Presentation-node removal can leave adjacent boundary whitespace
         # (for example, "42 \\text{ cm}" -> "42  cm"). Collapse whitespace
         # without deleting internal spaces, so "4 2" never becomes "42".
-        final_answer = re.sub(r"[ \\t\\r\\n]+", " ", final_answer)
+        final_answer = re.sub(r"[ \t\r\n]+", " ", final_answer)
         if final_answer == previous:
             break
 
