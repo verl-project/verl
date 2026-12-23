@@ -368,13 +368,14 @@ class RewardLoopManager:
         non_tensor_batch = {}
         for key in reward_extra_keys:
             values = [info.get(key) for info in reward_extra_infos]
-            if any(value is None for value in values):
-                # Keep one object per row even for a sparse list-valued detail.
-                column = np.empty(len(values), dtype=object)
-                column[:] = values
-                non_tensor_batch[key] = column
-            else:
-                non_tensor_batch[key] = np.array(values)
+            if all(value is not None for value in values):
+                try:
+                    non_tensor_batch[key] = np.array(values)
+                    continue
+                except ValueError:
+                    pass  # Ragged values cannot form a rectangular array.
+            # Preserve one object per sample for both sparse and ragged details.
+            non_tensor_batch[key] = np.fromiter(values, dtype=object, count=len(values))
 
         if self.reward_model_manager is not None:
             self.reward_model_manager.sleep()
