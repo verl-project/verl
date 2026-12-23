@@ -73,6 +73,9 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
     # use requirements-npu.txt and the SGLang NPU dependencies above instead.
     pip install -v -e . --no-deps && cd .. && \
     pip install click==8.2.1 cachetools nvtx opencv-python-headless==4.10.0.84 && \
+    # Install torchaudio CPU build so its extensions never link libtorch_cuda.so;
+    # keep --no-deps so pip never replaces the image's NPU build of torch
+    pip install --no-deps torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge

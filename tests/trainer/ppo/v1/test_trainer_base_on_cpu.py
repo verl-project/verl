@@ -25,6 +25,7 @@ from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 
 import verl.trainer.ppo.v1.trainer_base as trainer_module
+from verl.single_controller.base.worker import DispatchInfo
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.v1 import PPOTrainerColocateAsync, PPOTrainerSeparateAsync, PPOTrainerSync
@@ -122,6 +123,7 @@ def test_update_actor_passes_score_centering_flag(score_centering):
             "actor_rollout_ref": {
                 "actor": {
                     "ppo_mini_batch_size": 2,
+                    "use_dynamic_bsz": True,
                     "calculate_entropy": False,
                     "entropy_coeff": 0.0,
                     "ppo_epochs": 1,
@@ -130,16 +132,20 @@ def test_update_actor_passes_score_centering_flag(score_centering):
                     "policy_loss": {"rollout_correction": {"score_centering": score_centering}},
                 },
                 "rollout": {"n": 4, "temperature": 1.0},
-            }
+            },
+            "trainer": {"v1": {}},
         }
     )
     trainer.actor_rollout_wg = MagicMock()
     trainer.actor_rollout_wg.update_actor.return_value = {"metrics": {"mfu": 0.0}}
-    batch = SimpleNamespace(extra_info={})
+    trainer.actor_rollout_wg._dispatch_info = {"actor": [DispatchInfo(dp_rank=0, is_mp_src=True)]}
+    batch = KVBatchMeta(keys=[str(i) for i in range(8)], tags=[{"seq_len": 4}] * 8)
 
     trainer._update_actor(batch, {})
 
-    assert batch.extra_info["score_centering"] is score_centering
+    dispatched = trainer.actor_rollout_wg.update_actor.call_args.args[0]
+    assert dispatched.extra_info["score_centering"] is score_centering
+    assert batch.extra_info == {}
 
 
 def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):
