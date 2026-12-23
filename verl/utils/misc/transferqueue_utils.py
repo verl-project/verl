@@ -88,6 +88,13 @@ def routed_experts_handoff(meta: KVBatchMeta, handoff: tuple[str, int] | None):
         meta.extra_info.pop(_R3_HANDOFF_KEY, None)
 
 
+def clear_routed_experts_handoff(worker, token: str) -> None:
+    """Drop only the route copy owned by the abandoned rollout token."""
+    cache = getattr(worker, _R3_CACHE_ATTR, None)
+    if cache is not None and cache[0][0] == token:
+        setattr(worker, _R3_CACHE_ATTR, None)
+
+
 _ASYNC_BRIDGE_LOOP: asyncio.AbstractEventLoop | None = None
 _ASYNC_BRIDGE_THREAD: threading.Thread | None = None
 _ASYNC_BRIDGE_LOCK = threading.Lock()
