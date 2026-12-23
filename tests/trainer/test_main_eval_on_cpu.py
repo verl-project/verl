@@ -70,6 +70,30 @@ def test_offline_eval_awaits_async_scorer_on_one_loop_per_row(tmp_path, as_dict)
     assert score_responses(cfg, "custom", ["correct", "wrong"], {"ground_truth": "correct"}) == ("custom", 3.0)
 
 
+@pytest.mark.parametrize("name", ["wrapped", "instance", "mixed"])
+def test_offline_eval_accepts_awaitable_results(tmp_path, name):
+    scorer = tmp_path / "awaitable_reward.py"
+    scorer.write_text(
+        "import asyncio\n"
+        "seen = []\n"
+        "async def grade(response):\n"
+        "    await asyncio.sleep(0)\n"
+        "    return {'score': int(response)}\n"
+        "class Scorer:\n"
+        "    async def __call__(self, source, response, truth):\n"
+        "        return await grade(response)\n"
+        "instance = Scorer()\n"
+        "def wrapped(source, response, truth):\n"
+        "    return grade(response)\n"
+        "def mixed(source, response, truth):\n"
+        "    assert int(response) == len(seen)\n"
+        "    seen.append(response)\n"
+        "    return grade(response) if response == '1' else int(response)\n"
+    )
+    cfg = evaluation_config(f"custom_reward_function.path={scorer}", f"custom_reward_function.name={name}")
+    assert score_responses(cfg, "custom", ["0", "1", "2"], {"ground_truth": "1"}) == ("custom", 1.0)
+
+
 def test_offline_eval_propagates_async_scorer_error(tmp_path):
     scorer = tmp_path / "failing_reward.py"
     scorer.write_text("async def compute_score(source, response, truth):\n    raise ValueError('scorer failed')\n")
