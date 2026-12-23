@@ -194,19 +194,29 @@ def test_launch_script_composes_cleanly_with_hydra(step5_launch_config):
     assert cfg.model.override_config.prepare_for_fsdp is True
     assert cfg.model.override_config.defer_weight_loading is True
     turbo_dict = OmegaConf.to_container(cfg.actor.fsdp_config.turbo_config, resolve=True)
-    fsdp_plan_dict = turbo_dict["distributed"]["fsdp_plan"]
-    assert fsdp_plan_dict["apply_modules"]["model.layers.{*}"] == {
+    modules = turbo_dict["distributed"]["fsdp_plan"]["apply_modules"]
+    assert modules["model.layers.{*}"]["mp_policy"] == {
         "output_dtype": None,
         "cast_forward_inputs": False,
     }
-    assert fsdp_plan_dict["apply_modules"]["model.norm"]["param_dtype"] == "fp32"
+    assert modules["model.norm"]["mp_policy"]["param_dtype"] == "fp32"
+    assert all(set(options) <= {"mp_policy"} for options in modules.values())
 
 
 def test_step5_turbo_plan(step5_launch_config):
     pytest.importorskip("fsdp_turbo", exc_type=ModuleNotFoundError)
     from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, _dict_to_dataclass
+    from fsdp_turbo.utils.str_match import module_name_match
 
     turbo_dict = OmegaConf.to_container(step5_launch_config.actor.fsdp_config.turbo_config, resolve=True)
     parsed_turbo = _dict_to_dataclass(FSDPTurboConfig, turbo_dict)
     assert parsed_turbo.distributed.ep_plan.use_swiglu is False
     assert parsed_turbo.distributed.ep_plan.dispatcher == "custom_deepep_forward"
+
+    modules = parsed_turbo.distributed.fsdp_plan.apply_modules
+    for pattern in modules:
+        assert module_name_match(pattern, pattern.replace("{*}", "0"))
+    for name in ("q_norm", "k_norm", "sparse_indexer_w"):
+        assert modules[f"model.layers.{{*}}.self_attn.{name}"]["mp_policy"]["param_dtype"] == "fp32"
+    for name in ("sparse_indexer_q_norm", "sparse_indexer_k_norm"):
+        assert modules[f"model.layers.{{*}}.self_attn.{name}"] == modules["model.layers.{*}"]

@@ -41,11 +41,15 @@ MODEL_NAME="step5"
 
 # Preserve FP32 residuals on decoder layers and shard FP32 norms and indexer weights separately.
 FSDP_APPLY_MODULES='{model.embed_tokens:{},'\
-'model.layers.\{*\}:{output_dtype:null,cast_forward_inputs:false},'\
-'model.layers.\{*\}.self_attn.\{sparse_indexer_q_norm\,sparse_indexer_k_norm\}:{output_dtype:null,cast_forward_inputs:false},'\
-'model.layers.\{*\}.self_attn.\{q_norm\,k_norm\,sparse_indexer_w\}:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false},'\
-'model.layers.\{*\}.\{input_layernorm\,post_attention_layernorm\}:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false},'\
-'model.norm:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false},'\
+'model.layers.\{*\}:{mp_policy:{output_dtype:null,cast_forward_inputs:false}},'\
+'model.layers.\{*\}.self_attn.sparse_indexer_q_norm:{mp_policy:{output_dtype:null,cast_forward_inputs:false}},'\
+'model.layers.\{*\}.self_attn.sparse_indexer_k_norm:{mp_policy:{output_dtype:null,cast_forward_inputs:false}},'\
+'model.layers.\{*\}.self_attn.q_norm:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
+'model.layers.\{*\}.self_attn.k_norm:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
+'model.layers.\{*\}.self_attn.sparse_indexer_w:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
+'model.layers.\{*\}.input_layernorm:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
+'model.layers.\{*\}.post_attention_layernorm:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
+'model.norm:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
 'lm_head:{}}'
 HOOK_MODULES="['model.layers.{*}']"
 EXPERT_APPLY_MODULES="['model.layers.{*}.moe.experts']"
