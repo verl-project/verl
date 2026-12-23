@@ -299,6 +299,7 @@ Welcome to register your awesome project build with `verl` for other developers'
 - [DART-GUI](https://github.com/Computer-use-agents/dart-gui): a decoupled agentic RL framework for Computer Use Agents, achieving ~2× training speedup and ~5× environment utilization! ![GitHub Repo stars](https://img.shields.io/github/stars/Computer-use-agents/dart-gui)
 - [Rethinking OPD](https://github.com/thunlp/OPD): Rethinking On-Policy Distillation of Large Language Models: Phenomenology, Mechanism, and Recipe ![GitHub Repo stars](https://img.shields.io/github/stars/thunlp/OPD)
 - [Oumi](https://github.com/oumi-ai/oumi): Apache-2.0 open-source platform for training and evaluating open models for AI agents, wrapping `verl` (`verl_grpo_trainer` and `verl_agentic`) with verifiable rewards and reinforcement learning environment configs like `grpo_verl_nl2sql`.
+- [MOPD-Bench](https://github.com/aim-uofa/MOPD-Bench): [Benchmarking Multi-Teacher On-Policy Distillation for Practical Capability Consolidation](https://arxiv.org/abs/2612.36522) — unified multi-teacher on-policy distillation training & evaluation framework across 6 single-turn and multi-turn agentic domains on NVIDIA GPUs and Google Cloud TPUs ![GitHub Repo stars](https://img.shields.io/github/stars/aim-uofa/MOPD-Bench)
 
 ## Contribution Guide
 
