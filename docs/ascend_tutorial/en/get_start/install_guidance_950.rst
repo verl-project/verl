@@ -1,6 +1,6 @@
 Ascend Installation Guide (Ascend 950PR&950DT products)
 ========================================================
-Last updated: 11/17/2026.
+Last updated: 12/22/2026.
 
 
 .. contents:: Contents
@@ -84,35 +84,37 @@ Key Version Support and Dependencies
 ============================ ========================= ==========================================================================================================
 Dependencies                 Version                   Description                                                                                               
 ============================ ========================= ==========================================================================================================
-CANN                         ``9.2.1``                 CANN software helps developers develop and run AI services on the Ascend software and hardware platform.  
-Python                       ``3.12``                  Python version                                                                                            
-torch                        ``2.10.0``                PyTorch deep learning framework basic packages                                                            
-torch_npu                    ``2.10.0.post7``          NPU PyTorch adaptation plugin                                                                             
-torchvision                  ``0.25.0``                PyTorch image processing library                                                                          
-torchaudio                   ``2.10.0``                PyTorch audio processing library                                                                          
-triton-ascend                ``3.6.0.post2``           NPU Triton adaptation                                                                                     
-flash-linear-attention-npu   ``26.10.0``               FLA NPU backend used by vLLM-Ascend                                                                       
-transformers                 ``5.16.1``                The Hugging Face large model repository provides model architectures and pre-trained weights.             
-xgrammar                     ``>=0.2.1,<1.0.0``        vLLM structured output dependencies                                                                       
-vLLM                         ``0.30.0``                High-performance LLM inference and serving engine                                                         
-vLLM-Ascend                  ``0.30.0``                NPU vLLM Backend Adaptation                                                                               
-Megatron-LM                  ``core_v0.18.2``          Large-scale distributed training framework                                                                
-MindSpeed                    ``26.2.0_core_r0.18.0``   Megatron-LM adaptation and optimization components on Ascend NPU                                          
+HDK                          ``25.6.RC3.1``            NPU Hardware Driver and Firmware
+CANN                         ``9.3.0``                 CANN software helps developers develop and run AI services on the Ascend software and hardware platform.
+NNAL                         ``9.3.0``                 Neural network acceleration library that provides the ATB runtime
+Python                       ``3.12``                  Python version
+torch                        ``2.13.0``                PyTorch deep learning framework basic packages
+torch_npu                    ``2.13.0.post1``          NPU PyTorch adaptation plugin
+torchvision                  ``0.28.0``                PyTorch image processing library
+torchaudio                   ``2.11.0``                PyTorch audio processing library
+triton-ascend                ``3.6.0.post3``           NPU Triton adaptation
+flash-linear-attention-npu   ``26.11.0.dev20261126``   FLA NPU backend used by vLLM-Ascend
+transformers                 ``5.19.0``                The Hugging Face large model repository provides model architectures and pre-trained weights.
+xgrammar                     ``0.2.8``                 vLLM structured output dependencies
+vLLM                         ``0.34.0``                High-performance LLM inference and serving engine
+vLLM-Ascend                  ``0.34.0rc1``             NPU vLLM Backend Adaptation
+Megatron-LM                  ``core_v0.18.2``          Large-scale distributed training framework
+MindSpeed                    ``26.3.0_core_r0.18.0``   Megatron-LM adaptation and optimization components on Ascend NPU
 ============================ ========================= ==========================================================================================================
 
 .. note::
 
-   MegatronAdaptor uses ``26.2.0_core_r0.18.0``.
+   MegatronAdaptor uses ``26.3.0_core_r0.18.0``.
    MindSpeed-Bridge uses ``26.3.0_v0.5.0``.
-   TransformerEngineNPU uses ``26.2.0_release_v2.17``.
-   MindSpeed-Ops uses ``26.2.0``.
+   TransformerEngineNPU uses ``26.3.0_release_v2.17``.
+   MindSpeed-Ops uses ``26.3.0``.
 
    In the table, ``flash-linear-attention-npu`` corresponds to ``flash-linear-attention-npu-a5`` on Ascend 950PR&950DT products,
-   with version ``26.10.0``.
+   with version ``26.11.0.dev20261126``.
    This component provides the FLA NPU backend for vLLM-Ascend, and is required for both FSDP and Megatron installation methods;
    for installation commands, see the 'verl Dependency Installation' section below.
 
-The runtime dependencies in this table align with the `vLLM-Ascend 0.30.0 installation dependencies <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_; xgrammar uses the `vLLM 0.30.0 dependency range <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_.
+The runtime dependencies in this table align with the `vLLM-Ascend 0.34.0 installation dependencies <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/requirements.txt>`_; xgrammar uses the `vLLM 0.34.0 dependency pin <https://github.com/vllm-project/vllm/blob/v0.34.0/requirements/common.txt>`_.
    You do not need to install the triton package separately when using the Triton implementation provided by triton-ascend.
 
 
@@ -138,12 +140,12 @@ Preparations Before Installation (CANN)
 CANN is a heterogeneous computing architecture on the NPU. The following are the installation instructions for the 950PR&DT series products on the ARM platform. Refer to the following instructions to download and install CANN. The 950 series HDK/driver is provided by the host machine image. Verify according to the actual version of the host machine. After installation, confirm that the driver version matches the CANN version,
 or download and install from the `CANN community <https://www.hiascend.com/cann/download>`_ according to the system hardware model.
 
-The following yum commands apply only to openEuler/RHEL **host machines** for which the corresponding 9.2.1 package has been released,
+The following yum commands apply only to openEuler/RHEL **host machines** for which the corresponding 9.3.0 package has been released,
 and do not apply to Ubuntu application containers. First configure the ascend source according to the code block below
 (``sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache``),
-then run ``yum list --showduplicates Ascend-cann-toolkit Ascend-cann-950-ops`` to check whether 9.2.1 is provided;
-when the ascend source is not configured, this command returns ``No matching Packages to list``.
-If 9.2.1 is not provided, download the 9.2.1 installation package matching your operating system and hardware from the CANN community above,
+then run ``yum list --showduplicates Ascend-cann-toolkit Ascend-cann-950-ops Ascend-cann-nnal`` to check whether 9.3.0 is available for all three packages.
+When the ascend source is not configured, this command returns ``No matching Packages to list``.
+If 9.3.0 is not provided, download the 9.3.0 installation package matching your operating system and hardware from the CANN community above,
 and do not use a symbolic link pointing to 9.1.0 as a replacement for the target runtime. The host machine driver should be installed outside the application container.
 
 .. code:: bash
@@ -154,16 +156,19 @@ and do not use a symbolic link pointing to 9.1.0 as a replacement for the target
    sudo yum install -y gcc gcc-c++ make python3-devel kernel-headers-$(uname -r) kernel-devel-$(uname -r)
    sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache
    # Install Toolkit; you can specify --install-path for a custom path
-   sudo yum install -y Ascend-cann-toolkit-9.2.1
-   sudo yum install -y Ascend-cann-950-ops-9.2.1
-   # Verify after installation
-   export CANN_ENV=/usr/local/Ascend/cann-9.2.1/set_env.sh
+   sudo yum install -y Ascend-cann-toolkit-9.3.0
+   sudo yum install -y Ascend-cann-950-ops-9.3.0
+   # Load CANN to set ASCEND_TOOLKIT_HOME before installing NNAL
+   export CANN_ENV=/usr/local/Ascend/cann-9.3.0/set_env.sh
    test -r "$CANN_ENV"
    source "$CANN_ENV"
+   sudo -E yum install -y Ascend-cann-nnal-9.3.0
+   source /usr/local/Ascend/nnal/atb/set_env.sh
+   # Verify the installation
    python3 -c "import acl;print(acl.get_soc_name())"
 
 
-``acl.get_soc_name()`` prints the SoC name of the device. For example, some 950 systems output ``Ascend910_9392``. The specific value varies by hardware and does not represent the CANN version. Ensure that ``CANN_ENV`` points to the installed 9.2.1 ``set_env.sh``. Verify the actual installed version before continuing. After installing PyTorch, verify ``import torch, torch_npu`` and ``torch.npu.is_available()`` in the same environment or container.
+``acl.get_soc_name()`` prints the SoC name of the device. For example, some 950 systems output ``Ascend910_9392``. The specific value varies by hardware and does not represent the CANN version. Ensure that ``CANN_ENV`` points to the installed 9.3.0 ``set_env.sh``. Verify the actual installed version before continuing. After installing PyTorch, verify ``import torch, torch_npu`` and ``torch.npu.is_available()`` in the same environment or container.
 
 Source code installation
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -173,14 +178,10 @@ Each backend in this file uses the following manual installation steps. The inst
 vLLM inference backend support
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The following commands demonstrate the source build process for 0.30.0. The FastAPI constraints of these two versions do not intersect. Reinstalling FastAPI still leaves dependency conflicts.
-To build a FastAPI version-compatible release combination from source on 950, refer to
-`the verl v0.9.1 950 build file <https://github.com/verl-project/verl/blob/e691cce10c3b4869b8502dd304564e0154bb0d50/docker/ascend/Dockerfile.ascend_9.1.0_a5_v0.9.1>`_,
-and use the bundled CANN 9.1.0, vLLM 0.23.0, and vLLM-Ascend source versions.
-When you change source versions yourself, first check the dependency ranges of FastAPI and Starlette. After installation, run ``python -m pip check`` and start the inference service to verify requests.
-Neither constraints files nor ``--no-deps`` can eliminate the version conflict between the two packages.
+The following commands install vLLM ``v0.34.0`` and the ``releases/v0.34.0`` branch of vLLM-Ascend from source.
+After installing all dependencies, run ``python -m pip check``, start the inference server, and send a test request.
 
-``VLLM_TARGET_DEVICE=empty`` indicates that CUDA kernels are not compiled, and the NPU backend is provided by the separately installed vLLM-Ascend. ``COMPILE_CUSTOM_KERNELS=1`` uses CANN to compile its AscendC kernels. Before obtaining submodules and compiling, load CANN first, and confirm that ``npu-smi info`` works properly.
+``VLLM_TARGET_DEVICE=empty`` indicates that CUDA kernels are not compiled, and the NPU backend is provided by the separately installed vLLM-Ascend. ``COMPILE_CUSTOM_KERNELS=1`` uses CANN to compile its AscendC kernels. Before obtaining submodules and compiling, load the CANN and ATB environments and confirm that ``npu-smi info`` works properly.
 
 
 .. code:: bash
@@ -188,17 +189,21 @@ Neither constraints files nor ``--no-deps`` can eliminate the version conflict b
     #Install vllm
     git clone https://github.com/vllm-project/vllm.git
     cd vllm
-    git checkout v0.30.0
+    git checkout v0.34.0
     VLLM_TARGET_DEVICE=empty pip install -v -e .
     cd ..
 
     # Install vllm-ascend
     source "$CANN_ENV"
+    source /usr/local/Ascend/nnal/atb/set_env.sh
     git clone https://github.com/vllm-project/vllm-ascend.git
     cd vllm-ascend
-    git checkout releases/v0.30.0  # releases/v0.30.0 is a movable branch. To strictly match the version table, use the corresponding fixed tag instead.
+    git checkout releases/v0.34.0  # releases/v0.34.0 is a movable branch. To strictly match the version table, use the corresponding fixed tag instead.
     git submodule update --init --recursive
-    pip install -r requirements.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
+    pip install -r requirements.txt \
+        --extra-index-url https://download.pytorch.org/whl/cpu/ \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
+        --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
     COMPILE_CUSTOM_KERNELS=1 pip install --no-build-isolation --no-deps -v -e .
     cd ..
 
@@ -208,7 +213,7 @@ Megatron Training Backend Support
 
 .. note::
 
-   When using Megatron-Bridge ``v0.5.0`` with the Transformers ``5.16.1`` environment in this guide, apply the
+   When using Megatron-Bridge ``v0.5.0`` with the Transformers ``5.19.0`` environment in this guide, apply the
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_.
    When Transformers provides the native Qwen3-ASR configuration, the patch skips the built-in AutoConfig,
    AutoModel, and AutoProcessor registration to prevent duplicate ``qwen3_asr`` registration errors during import.
@@ -219,11 +224,11 @@ Megatron Training Backend Support
 
     # Download MindSpeed, switch to the specified commit-id, and download Megatron-related dependencies
     git clone https://gitcode.com/Ascend/MindSpeed.git
-    cd MindSpeed && git checkout 26.2.0_core_r0.18.0 && cd ..
+    cd MindSpeed && git checkout 26.3.0_core_r0.18.0 && cd ..
     git clone --depth 1 --branch core_v0.18.2 https://github.com/NVIDIA/Megatron-LM.git
-    git clone --depth 1 --branch 26.2.0_core_r0.18.0 https://gitcode.com/ascend/MegatronAdaptor.git
-    git clone --depth 1 --branch 26.2.0_release_v2.17 https://gitcode.com/ascend/TransformerEngineNPU.git
-    git clone --depth 1 --branch 26.2.0 https://gitcode.com/ascend/MindSpeed-Ops.git
+    git clone --depth 1 --branch 26.3.0_core_r0.18.0 https://gitcode.com/ascend/MegatronAdaptor.git
+    git clone --depth 1 --branch 26.3.0_release_v2.17 https://gitcode.com/ascend/TransformerEngineNPU.git
+    git clone --depth 1 --branch 26.3.0 https://gitcode.com/ascend/MindSpeed-Ops.git
     git clone --depth 1 --branch 26.3.0_v0.5.0 https://gitcode.com/ascend/MindSpeed-Bridge.git
     git clone --depth 1 --branch v0.5.0 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git
 
@@ -242,7 +247,7 @@ Megatron Training Backend Support
     pip uninstall -y nvidia-resiliency-ext
 
     # Restore inference dependency versions to avoid being overwritten during training dependency installation
-    pip install torch==2.10.0 torch_npu==2.10.0.post7 torchvision==0.25.0 torchaudio==2.10.0 transformers==5.16.1 "xgrammar>=0.2.1,<1.0.0"
+    pip install torch==2.13.0 torch_npu==2.13.0.post1 torchvision==0.28.0 torchaudio==2.11.0 transformers==5.19.0 "xgrammar==0.2.8"
 
 Installing verl dependencies
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -264,20 +269,20 @@ The following NPU FLA package is different from the general ``flash-linear-atten
     pip install -e .
     pip install -r requirements-npu.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/
     # Restore the Triton version required by vLLM
-    pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
+    pip install triton-ascend==3.6.0.post3 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
     # Install the FLA NPU backend for Ascend 950 (required by both FSDP and Megatron)
     pip install --upgrade --no-deps \
-        "flash-linear-attention-npu-a5===26.10.0" \
-        --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+        "flash-linear-attention-npu-a5==26.11.0.dev20261126" \
+        --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
 
 
 .. code:: bash
 
-   # Enable the CANN environment first; otherwise, the torch_npu backend extension fails to load.
-   source "${CANN_ENV:-/usr/local/Ascend/cann-9.2.1/set_env.sh}"
-   # Check the FastAPI conflict between vLLM and vLLM-Ascend. If missing dependencies for te, superkernel, asc-op-compile-base,
-   # or mindstudio-* are listed at the same time, troubleshoot them separately in the loaded CANN environment.
-   pip check
+   # Load the CANN and ATB environments in the current shell
+   source "${CANN_ENV:-/usr/local/Ascend/cann-9.3.0/set_env.sh}"
+   source /usr/local/Ascend/nnal/atb/set_env.sh
+   # Investigate missing dependencies for te, superkernel, asc-op-compile-base, or mindstudio-* separately.
+   python -m pip check
    pip show vllm vllm-ascend torch torch-npu triton-ascend flash-linear-attention-npu-a5
    python -c "import torch, torch_npu; assert torch.npu.is_available()"
 

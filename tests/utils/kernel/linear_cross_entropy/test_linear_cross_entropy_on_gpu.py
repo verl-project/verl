@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import ctypes
 import math
 import tempfile
 from unittest.mock import patch
@@ -1167,6 +1168,105 @@ def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: flo
         lce_cuda.set_backward_method(prev_mode)
 
 
+@pytest.mark.parametrize(
+    ("topk", "dtype", "softcap", "entropy_only"),
+    [(9, torch.float16, None, False), (33, torch.bfloat16, 10.0, True), (129, torch.bfloat16, 10.0, False)],
+)
+def test_tilelang_generic_multilabel_tiles(topk, dtype, softcap, entropy_only, ieee_matmul):
+    """Queries may repeat, cross vocabulary chunks and leave a partial last row block."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("Requires the generic CUDA kernel")
+    import verl.workers.kernel.linear_cross_entropy.tilelang.lce_kernel as lce_kernel
+
+    torch.manual_seed(57)
+    rows, vocab, width = 67, 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 127
+    ids[-1, :6] = ids.new_tensor([0, 127, 128, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+    with patch.object(lce_kernel, "_cuda_arch_tier", return_value="generic"):
+        actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+        expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+        outputs = slice(1, None) if entropy_only else slice(None)
+        upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+        actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+        expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+        torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("rows", "topk", "dtype", "softcap", "entropy_only"),
+    [
+        (67, 9, torch.float16, None, False),
+        (129, 33, torch.bfloat16, 10.0, True),
+        (257, 129, torch.bfloat16, 10.0, False),
+    ],
+)
+def test_tilelang_sm100_multilabel_tiles(rows, topk, dtype, softcap, entropy_only, ieee_matmul):
+    """SM100 2-CTA fwd/bwd handle odd row blocks, repeated queries, and partial tail chunks."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda" or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100 tcgen05 kernel requires compute capability 10.x")
+
+    torch.manual_seed(73)
+    vocab, width = 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 255
+    ids[-1, :6] = ids.new_tensor([0, 255, 256, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+
+    actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+    expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    outputs = slice(1, None) if entropy_only else slice(None)
+    upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+    actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+    expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("rows", "topk", "dtype", "softcap", "entropy_only"),
+    [
+        (67, 9, torch.float16, None, False),
+        (129, 33, torch.bfloat16, 10.0, True),
+        (257, 129, torch.bfloat16, 10.0, False),
+    ],
+)
+def test_tilelang_sm90_multilabel_tiles(rows, topk, dtype, softcap, entropy_only, ieee_matmul):
+    """SM90 3-WG ping-pong fwd/bwd handle odd row blocks, repeated queries, and partial tail chunks."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda" or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("SM90 WGMMA kernel requires compute capability 9.x")
+
+    torch.manual_seed(79)
+    vocab, width = 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 511
+    ids[-1, :6] = ids.new_tensor([0, 127, 128, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+
+    actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+    expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    outputs = slice(1, None) if entropy_only else slice(None)
+    upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+    actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+    expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("arch_tier", ["sm100", "sm90", "generic"])
 @pytest.mark.parametrize("topk", [1, 12])
 def test_tilelang_confident_labels_non_positive_logprobs(arch_tier: str, topk: int):
@@ -1491,3 +1591,75 @@ def test_triton_tp_confident_labels_non_positive_logprobs():
             nprocs=world_size,
             join=True,
         )
+
+
+def test_triton_does_not_grow_cuda_stack_limit():
+    """Triton LCE kernels must stay within the default 1024 B CUDA per-thread stack limit."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda" or torch.version.hip:
+        pytest.skip("CUDA driver stack limit check requires NVIDIA CUDA")
+
+    try:
+        libcuda = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        pytest.skip("libcuda.so.1 is not available")
+
+    cu_limit_stack_size = 0
+    default_stack_limit = 1024
+
+    def _get_stack_limit() -> int:
+        val = ctypes.c_size_t()
+        rc = libcuda.cuCtxGetLimit(ctypes.byref(val), cu_limit_stack_size)
+        assert rc == 0, f"cuCtxGetLimit failed with error code {rc}"
+        return val.value
+
+    # Ensure the primary CUDA context is active before querying or setting limits.
+    torch.empty(1, device="cuda")
+    torch.cuda.synchronize()
+    prev_limit = _get_stack_limit()
+    if prev_limit != default_stack_limit:
+        rc = libcuda.cuCtxSetLimit(cu_limit_stack_size, ctypes.c_size_t(default_stack_limit))
+        assert rc == 0, f"cuCtxSetLimit failed with error code {rc}"
+
+    try:
+        torch.manual_seed(0)
+        num_tokens, vocab_size, hidden_size = 512, 4096, 512
+        cases = [
+            (torch.bfloat16, 1, False, None),
+            (torch.bfloat16, 1, True, 30.0),
+            (torch.bfloat16, 32, True, 30.0),
+            (torch.float32, 1, True, 30.0),
+        ]
+        for dtype, topk, use_bias, softcap in cases:
+            hidden = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype, requires_grad=True)
+            weight = (
+                torch.randn(vocab_size, hidden_size, device="cuda", dtype=dtype) / math.sqrt(hidden_size)
+            ).requires_grad_()
+            bias = torch.randn(vocab_size, device="cuda", dtype=dtype, requires_grad=True) if use_bias else None
+            labels = (
+                torch.randint(vocab_size, (num_tokens,), device="cuda")
+                if topk == 1
+                else torch.randint(vocab_size, (num_tokens, topk), device="cuda")
+            )
+
+            logprobs, entropy = linear_cross_entropy(
+                hidden,
+                weight,
+                labels,
+                temperature=1.0,
+                bias=bias,
+                softcap=softcap,
+                impl_backend="triton",
+            )
+            (logprobs.sum() + entropy.sum()).backward()
+            torch.cuda.synchronize()
+
+            after_limit = _get_stack_limit()
+            assert after_limit <= default_stack_limit, (
+                f"CUDA stack limit grew to {after_limit} B (> {default_stack_limit} B) "
+                f"for dtype={dtype}, topk={topk}, use_bias={use_bias}, softcap={softcap}"
+            )
+    finally:
+        if prev_limit > default_stack_limit:
+            torch.cuda.synchronize()
+            libcuda.cuCtxSetLimit(cu_limit_stack_size, ctypes.c_size_t(prev_limit))
