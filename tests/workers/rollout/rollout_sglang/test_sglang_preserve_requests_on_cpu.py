@@ -540,7 +540,7 @@ def _generate_server(server_module, mode="versioned", wait_before_dispatch=False
         async def _send_one_request(self, tokenized_obj):
             self.dispatched.append(tokenized_obj)
 
-        async def _send_batch_request(self, _obj, tokenized_objs):
+        async def _send_batch_request(self, tokenized_objs):
             self.dispatched.extend(tokenized_objs)
 
         async def generate_request(self, request, _):
@@ -609,7 +609,7 @@ async def test_generate_assigns_version_after_tokenizer_pause_gate(sglang_module
     await tokenizer._send_one_request(http_obj)
     assert http_obj.cache_salt == "run:2"
     batch_items = [SimpleNamespace(rid="http-b0"), SimpleNamespace(rid="http-b1")]
-    await tokenizer._send_batch_request(None, batch_items)
+    await tokenizer._send_batch_request(batch_items)
     assert [item.cache_salt for item in batch_items] == ["run:2", "run:2"]
     assert server._dispatch_global_steps == {}
     assert server._dispatch_cache_salts == {}
