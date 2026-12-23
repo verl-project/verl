@@ -159,7 +159,7 @@ megatron = [
     "torchaudio>=2.11.0,<2.12",
     "nvidia-mathdx",
     "apex",
-    "transformer-engine==2.20.2",
+    "transformer-engine==2.22.0",
     "onnxscript",
     "trl==0.27.0",
     "matplotlib",
