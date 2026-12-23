@@ -1,0 +1,175 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from types import SimpleNamespace
+
+import pytest
+
+import verl.single_controller.base.worker_group as wg_mod
+import verl.single_controller.ray.base as ray_base
+from verl.single_controller.base.worker_group import ResourcePool, WorkerGroup
+from verl.single_controller.ray.base import RayWorkerGroup
+
+
+def _make_fake_actor(actor_id: str):
+    return SimpleNamespace(_actor_id=SimpleNamespace(hex=lambda: actor_id))
+
+
+def _make_ray_worker_group(workers: list) -> RayWorkerGroup:
+    group = object.__new__(RayWorkerGroup)
+    group._workers = workers
+    group._checker_thread = None
+    return group
+
+
+def test_ray_worker_group_fails_fast_when_actor_is_dead(monkeypatch):
+    """_block_until_all_workers_alive and start_worker_aliveness_check must raise
+    instead of polling forever when a Ray actor is already in terminal DEAD state."""
+    dead_worker = _make_fake_actor("actor-dead-0")
+    alive_worker = _make_fake_actor("actor-alive-1")
+    group = _make_ray_worker_group([alive_worker, dead_worker])
+
+    states = {"actor-alive-1": {"state": "ALIVE"}, "actor-dead-0": {"state": "DEAD"}}
+    sleeps = []
+    monkeypatch.setattr(ray_base, "get_actor", lambda actor_id: states[actor_id])
+    monkeypatch.setattr(wg_mod.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    with pytest.raises(RuntimeError, match="already dead"):
+        group.start_worker_aliveness_check(every_n_seconds=1)
+
+    assert sleeps == []
+    assert group._checker_thread is None
+
+
+def test_ray_worker_group_fails_fast_even_when_other_worker_is_pending(monkeypatch):
+    """A DEAD worker should fail immediately even if an earlier worker is still PENDING_CREATION."""
+    pending_worker = _make_fake_actor("actor-pending-0")
+    dead_worker = _make_fake_actor("actor-dead-1")
+    group = _make_ray_worker_group([pending_worker, dead_worker])
+
+    states = {"actor-pending-0": {"state": "PENDING_CREATION"}, "actor-dead-1": {"state": "DEAD"}}
+    sleeps = []
+    monkeypatch.setattr(ray_base, "get_actor", lambda actor_id: states[actor_id])
+    monkeypatch.setattr(wg_mod.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    with pytest.raises(RuntimeError, match="already dead"):
+        group._block_until_all_workers_alive()
+
+    assert sleeps == []
+
+
+def test_ray_worker_group_polls_transient_states_until_alive(monkeypatch):
+    """Transient Ray states (None, DEPENDENCIES_UNREADY, PENDING_CREATION, RESTARTING)
+    continue polling with a single state query per worker per tick until ALIVE."""
+    worker = _make_fake_actor("actor-transient-0")
+    group = _make_ray_worker_group([worker])
+
+    sequence = iter(
+        [
+            None,
+            {"state": "DEPENDENCIES_UNREADY"},
+            {"state": "PENDING_CREATION"},
+            {"state": "RESTARTING"},
+            {"state": "ALIVE"},
+        ]
+    )
+    queries = []
+    sleeps = []
+
+    def fake_get_actor(actor_id):
+        queries.append(actor_id)
+        return next(sequence)
+
+    monkeypatch.setattr(ray_base, "get_actor", fake_get_actor)
+    monkeypatch.setattr(wg_mod.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    group._block_until_all_workers_alive()
+
+    assert len(queries) == 5
+    assert sleeps == [1, 1, 1, 1]
+
+
+def test_ray_worker_group_fails_when_restarting_worker_becomes_dead(monkeypatch):
+    """If a worker transitions from RESTARTING to DEAD, polling terminates with RuntimeError."""
+    worker = _make_fake_actor("actor-flaky-0")
+    group = _make_ray_worker_group([worker])
+
+    sequence = iter([{"state": "RESTARTING"}, {"state": "DEAD"}])
+    sleeps = []
+    monkeypatch.setattr(ray_base, "get_actor", lambda _actor_id: next(sequence))
+    monkeypatch.setattr(wg_mod.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    with pytest.raises(RuntimeError, match="already dead"):
+        group._block_until_all_workers_alive()
+
+    assert sleeps == [1]
+
+
+def test_ray_worker_group_alive_and_dead_predicates(monkeypatch):
+    """_is_worker_alive remains boolean and _is_worker_dead only matches terminal DEAD."""
+    worker = _make_fake_actor("actor-pred-0")
+    group = _make_ray_worker_group([worker])
+
+    expected = [
+        ({"state": "ALIVE"}, True, False),
+        ({"state": "DEAD"}, False, True),
+        ({"state": "PENDING_CREATION"}, False, False),
+        ({"state": "RESTARTING"}, False, False),
+        ({"state": "DEPENDENCIES_UNREADY"}, False, False),
+        (None, False, False),
+    ]
+    for state_dict, is_alive, is_dead in expected:
+        monkeypatch.setattr(ray_base, "get_actor", lambda _actor_id, s=state_dict: s)
+        assert group._is_worker_alive(worker) is is_alive
+        assert group._is_worker_dead(worker) is is_dead
+
+
+def test_base_worker_group_supports_dead_hook_and_legacy_subclasses(monkeypatch):
+    """Base WorkerGroup fails fast when _is_worker_dead returns True and preserves
+    default polling for subclasses that only implement _is_worker_alive."""
+    sleeps = []
+    monkeypatch.setattr(wg_mod.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    class LegacyWorkerGroup(WorkerGroup):
+        def __init__(self):
+            super().__init__(ResourcePool([1]))
+            self._workers = ["w0"]
+            self._ticks = 0
+
+        def _is_worker_alive(self, worker):
+            self._ticks += 1
+            return self._ticks >= 2
+
+    legacy = LegacyWorkerGroup()
+    legacy._block_until_all_workers_alive()
+    assert sleeps == [1]
+
+    class DeadAwareWorkerGroup(WorkerGroup):
+        def __init__(self):
+            super().__init__(ResourcePool([1]))
+            self._workers = ["w0"]
+
+        def _is_worker_alive(self, worker):
+            return False
+
+        def _is_worker_dead(self, worker):
+            return True
+
+    dead_group = DeadAwareWorkerGroup()
+    with pytest.raises(RuntimeError, match="already dead"):
+        dead_group._block_until_all_workers_alive()
+
+    empty_group = DeadAwareWorkerGroup()
+    empty_group._workers = []
+    empty_group._block_until_all_workers_alive()
