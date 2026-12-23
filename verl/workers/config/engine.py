@@ -274,6 +274,7 @@ class FSDPEngineConfig(EngineConfig):
         optimizer_offload (bool): Whether to offload optimizer states to CPU, default False
         offload_policy (bool): Whether to offload policy model parameters, default False
         reshard_after_forward (bool): Whether to reshard parameters after forward pass, default True
+        load_checkpoint_after_shard (bool): Load local HF safetensors into FSDP2 or FSDP-Turbo shards.
         fsdp_size (int): FSDP group size. -1 means use all available GPUs.
         forward_prefetch (bool): Whether to prefetch parameters for next forward pass, default False
         model_dtype (str): Model data type used to initialize the transformers model. default "fp32"
@@ -329,6 +330,7 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
     turbo_config: dict[str, Any] = field(default_factory=dict)
+    load_checkpoint_after_shard: bool = False
 
     def __post_init__(self):
         super().__post_init__()

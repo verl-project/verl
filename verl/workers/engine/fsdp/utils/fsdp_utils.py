@@ -533,7 +533,7 @@ def maybe_patch_fsdp_module(model):
         fully_shard_module.FSDPModule = orig_fsdp_module
 
 
-def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap):
+def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap, *, load_checkpoint_after_shard=False):
     """Select modules to wrap individually with fully_shard in FSDP2.
 
     Matches transformer layers by class name, and embed_tokens/lm_head by name
@@ -543,6 +543,9 @@ def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap):
     must not be wrapped separately.
     """
     _tie = getattr(model.config, "tie_word_embeddings", False)
+    if load_checkpoint_after_shard and hasattr(model.config, "get_text_config"):
+        # Wrapping a shared embedding and head separately breaks their alias before the shard read.
+        _tie = _tie or getattr(model.config.get_text_config(), "tie_word_embeddings", False)
     # Fused output-head adapters invoke lm_head through fused_lm_head_forward
     # (register_fsdp_forward_method), so untied lm_head can be sharded as its own FSDPModule.
     _wrap_by_name = set() if _tie else {"embed_tokens", "lm_head"}
@@ -575,7 +578,11 @@ def apply_fsdp2(model, fsdp_kwargs, config):
         fsdp_transformer_layer_cls_to_wrap = list(fsdp_transformer_layer_cls_to_wrap)
     assert len(fsdp_transformer_layer_cls_to_wrap) > 0 and fsdp_transformer_layer_cls_to_wrap[0] is not None
 
-    modules = _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap)
+    modules = _select_fsdp2_wrap_targets(
+        model,
+        fsdp_transformer_layer_cls_to_wrap,
+        load_checkpoint_after_shard=config.get("load_checkpoint_after_shard", False),
+    )
 
     for idx, module in enumerate(modules):
         # if torch.distributed.is_initialized() and torch.distributed.get_rank() == 0:
