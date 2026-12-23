@@ -96,7 +96,7 @@ from verl.utils.logger.metric import reduce_metrics
 from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.fs import find_latest_ckpt_path
-from verl.utils.misc.py_functional import rename_dict
+from verl.utils.misc.py_functional import append_to_dict,rename_dict
 from verl.utils.misc.transferqueue_utils import routed_experts_handoff
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
