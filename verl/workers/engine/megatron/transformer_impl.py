@@ -179,12 +179,7 @@ class MegatronEngine(BaseEngine):
     def _get_context_parallel_layout(unwrapped_model) -> str:
         if getattr(unwrapped_model.config, "experimental_attention_variant", None) == "dsv4_hybrid":
             return "contiguous"
-        if (
-            callable(getattr(unwrapped_model, "build_image_records", None))
-            and unwrapped_model.config.context_parallel_size > 1
-        ):
-            return "contiguous"
-        return "zigzag"
+        return getattr(unwrapped_model, "packed_cp_layout", "zigzag")
 
     def __init__(
         self,

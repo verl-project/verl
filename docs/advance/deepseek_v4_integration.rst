@@ -1,7 +1,7 @@
 Adding DeepSeek V4 support
 ==========================
 
-Last updated: 12/16/2026.
+Last updated: 12/23/2026.
 
 This guide describes the DeepSeek-V4-Flash integration for a Megatron actor and
 a vLLM rollout model. Most of the model-specific work is at two boundaries:
@@ -18,15 +18,15 @@ fused kernels.
 Flash Vision with context parallelism
 -------------------------------------
 
-For a DeepSeek V4 Flash Vision checkpoint (``vision_dim`` set), use a registered
-Vision provider with support for splitting activations after image embedding.
-Set ``DSV4_VISION_RL=1`` on every worker before it imports MindSpeed-Bridge.
-Enable static CP2 on the unfused THD actor with
-``context_parallel_size=2`` and ``context_parallel_algo=kvallgather_cp_algo``.
-The provider needs ``build_image_records`` and must honor
-``packed_seq_params.dsv4_split_after_embedding``. Each rank receives the complete
-image block, even when it crosses a partition. Labels and decoder outputs
-use contiguous rows of the padded batch.
+For a DeepSeek V4 Flash Vision checkpoint (``vision_dim`` set), register the
+MindSpeed-Bridge Vision provider and set ``DSV4_VISION_RL=1`` before importing it.
+Enable static CP2 on the unfused THD actor with ``context_parallel_size=2``
+and ``context_parallel_algo=kvallgather_cp_algo``.
+
+The provider declares ``packed_cp_layout="contiguous"``. Its ``prepare_packed_images``
+hook receives the original sequences and packed offsets so it can encode each
+image in full and write only the part on this rank. Token IDs, labels and decoder
+outputs follow the same contiguous partition.
 
 On Megatron Core builds without ``PackedSeqParams.cp_partition_mode``, use
 this layout for standard GRPO only. Top-k distillation and score centering

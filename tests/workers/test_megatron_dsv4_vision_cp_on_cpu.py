@@ -84,12 +84,9 @@ def test_image_straddles_cp_boundary(monkeypatch, rank):
 
     monkeypatch.setattr(torch.distributed, "all_gather", gather)
 
-    def forward(input_ids, **kwargs):
-        assert torch.equal(input_ids, packed)
-        return input_ids.chunk(2, dim=1)[rank]
-
-    model = Mock(config=SimpleNamespace(context_parallel_size=2), post_process=True, side_effect=forward)
-    model.build_image_records.return_value = ["image"]
+    local_ids = packed.chunk(2, dim=1)[rank]
+    model = Mock(config=SimpleNamespace(), post_process=True, packed_cp_layout="contiguous", return_value=local_ids)
+    model.prepare_packed_images.return_value = ["image"]
     result = gptmodel_forward_model_engine(
         model,
         ids,
@@ -100,10 +97,9 @@ def test_image_straddles_cp_boundary(monkeypatch, rank):
     )
 
     args = model.call_args.kwargs
-    assert torch.equal(model.build_image_records.call_args.args[1], packed)
-    assert args["images"] == ["image"]
-    params = args["packed_seq_params"]
-    assert params.dsv4_split_after_embedding
-    assert params.cu_seqlens_q.tolist() == params.cu_seqlens_kv.tolist() == [0, 5, 6]
+    features, original_ids, params = model.prepare_packed_images.call_args.args
+    assert original_ids is ids and params is args["packed_seq_params"]
+    assert "patches" in features and args["images"] == ["image"]
+    assert torch.equal(args["input_ids"], local_ids) and args["position_ids"] is None
     assert params.cu_seqlens_q_padded.tolist() == params.cu_seqlens_kv_padded.tolist() == [0, 6, 8]
     assert result["label"].values().tolist() == [10, 11, 12, 13, 1, 2]

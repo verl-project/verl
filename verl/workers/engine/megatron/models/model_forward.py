@@ -136,8 +136,7 @@ def gptmodel_forward_model_engine(
     inner = unwrap_model(model)
     post_process = inner.post_process
     quant_align_size = get_thd_quant_align_size(inner.config)
-    build_images = getattr(inner, "build_image_records", None)
-    vision_cp = callable(build_images) and inner.config.context_parallel_size > 1
+    prepare_images = getattr(inner, "prepare_packed_images", None)
 
     model_kwargs = {}
     if "pixel_values" in multi_modal_inputs:
@@ -156,15 +155,15 @@ def gptmodel_forward_model_engine(
         local_cp_size=local_cp_size,
         pad_to_length_bucket=pad_to_length_bucket,
         cp_layout=cp_layout,
-        dsv4_vision_cp=vision_cp,
+        backend_contiguous_cp=getattr(inner, "packed_cp_layout", None) == "contiguous",
     )
-    # Only image-record inputs defer the CP split. Labels and losses use the same local layout.
+    # Rank-local THD rows + positions for every model and PP stage: rope LLMs only read positions
+    # in MTP; MRoPE positions, when present, are read on every stage.
     input_ids_rmpad, packed_seq_params, position_ids_rmpad = preprocess_thd_engine(
-        input_ids, pre_process=not vision_cp, **thd_kwargs
+        input_ids, pre_process=True, **thd_kwargs
     )
-    if callable(build_images):
-        if multi_modal_inputs.get("patches") is not None:
-            model_kwargs["images"] = build_images(multi_modal_inputs, input_ids_rmpad)
+    if callable(prepare_images):
+        model_kwargs["images"] = prepare_images(multi_modal_inputs, input_ids, packed_seq_params)
         position_ids_rmpad = None
     elif vision_model:
         input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(

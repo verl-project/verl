@@ -289,7 +289,7 @@ def preprocess_thd_engine(
     min_local_rows: int | None = None,
     pad_to_length_bucket: int | None = None,
     cp_layout: ContextParallelLayout = "zigzag",
-    dsv4_vision_cp: bool = False,
+    backend_contiguous_cp: bool = False,
 ) -> tuple[torch.Tensor, PackedSeqParams, torch.Tensor | None]:
     """Pack nested THD sequences and shard their rows across CP ranks.
 
@@ -297,9 +297,8 @@ def preprocess_thd_engine(
     chunk from both ends of every sequence. ``contiguous`` assigns each rank
     one consecutive interval of the *global padded THD buffer*. The latter is
     required by attention variants whose CP kernels address rows through one
-    rank-local ``global_start``.
-    With dsv4_vision_cp, pre_process=False packs all image tokens for the
-    Bridge to shard after embedding. Labels still use rank-local rows.
+    rank-local ``global_start``. Set ``backend_contiguous_cp`` only if the backend
+    handles this layout without MCore's ``cp_partition_mode`` field.
     """
     if cp_layout not in ("zigzag", "contiguous"):
         raise ValueError(f"Unsupported context parallel layout: {cp_layout}")
@@ -486,19 +485,17 @@ def preprocess_thd_engine(
         # so without this an attention variant that requires a contiguous split (DeepSeek-V4)
         # raises "DSv4 THD CP requires a contiguous CP partition." on every forward.
         extra_packed_args["cp_partition_mode"] = cp_layout
-    elif cp_layout != "zigzag" and cp_size > 1 and not dsv4_vision_cp:
+    elif cp_layout != "zigzag" and cp_size > 1 and not backend_contiguous_cp:
         raise ValueError(
             f"cp_layout='{cp_layout}' requires PackedSeqParams.cp_partition_mode, which this "
             "Megatron-core version does not provide. Upgrade Megatron-core or use the zigzag layout."
         )
 
-    # Vision Bridge needs both logical lengths and padded document offsets.
-    attention_offsets = cu_seqlens if dsv4_vision_cp else cu_seqlens_padded
     packed_seq_params = PackedSeqParams(
         qkv_format="thd",
-        cu_seqlens_q=attention_offsets,
+        cu_seqlens_q=cu_seqlens_padded,
         max_seqlen_q=max_seqlen_in_batch,
-        cu_seqlens_kv=attention_offsets,
+        cu_seqlens_kv=cu_seqlens_padded,
         max_seqlen_kv=max_seqlen_in_batch,
         cu_seqlens_q_padded=cu_seqlens_padded,
         cu_seqlens_kv_padded=cu_seqlens_padded,
@@ -506,15 +503,8 @@ def preprocess_thd_engine(
     )
     if pre_process:
         return input_ids_rmpad.unsqueeze(0), packed_seq_params, position_ids_rmpad.unsqueeze(0)
-    if dsv4_vision_cp:
-        # A CP boundary can bisect an image. Retain each document's padding for Bridge.
-        rows = [
-            torch.nn.functional.pad(row, (0, width - row.numel()))
-            for row, width in zip(input_ids.unbind(), seqlens_in_batch_padded_cpu, strict=True)
-        ]
-        input_ids = torch.cat(rows).unsqueeze(0)
-        packed_seq_params.dsv4_split_after_embedding = True
-    return input_ids, packed_seq_params, None
+    else:
+        return input_ids, packed_seq_params, None
 
 
 def postprocess_thd_engine(
