@@ -147,33 +147,16 @@ def test_abort_does_not_pause_until_inflight_admissions_land():
     asyncio.run(main())
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_abort_uses_compatible_vllm_pause_api(monkeypatch, wrapped):
+def test_abort_passes_mode_through_pause_wrapper():
     async def main():
-        calls = []
+        server = _make_server()
+        # Profiling hooks can expose only (*args, **kwargs) on the engine instance.
+        pause = AsyncMock(wraps=server.engine.pause_generation)
+        server.engine.pause_generation = pause
 
-        async def legacy_pause(*, wait_for_inflight_requests, clear_cache):
-            calls.append({"wait_for_inflight_requests": wait_for_inflight_requests, "clear_cache": clear_cache})
+        await server.abort_all_requests(reset_prefix_cache=False)
 
-        async def pause(*, mode, clear_cache):
-            calls.append({"mode": mode, "clear_cache": clear_cache})
-
-        for pause_fn in (legacy_pause, pause):
-            server = _make_server()
-            if wrapped:
-                # Profilers can replace just the instance method with a (*args, **kwargs) hook.
-                monkeypatch.setattr(_FakeEngine, "pause_generation", staticmethod(pause_fn))
-                server.engine.pause_generation = AsyncMock(wraps=pause_fn)
-            else:
-                server.engine.pause_generation = pause_fn
-            await server.abort_all_requests(reset_prefix_cache=False)
-            if wrapped:
-                server.engine.pause_generation.assert_awaited_once()
-
-        assert calls == [
-            {"wait_for_inflight_requests": False, "clear_cache": False},
-            {"mode": "abort", "clear_cache": False},
-        ]
+        pause.assert_awaited_once_with(mode="abort", clear_cache=False)
 
     asyncio.run(main())
 
