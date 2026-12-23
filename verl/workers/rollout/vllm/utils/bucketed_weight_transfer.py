@@ -249,6 +249,12 @@ class BucketedWeightSender:
         """Send a weight larger than the bucket size via cuda ipc or share memory."""
         logger.debug(f"Direct sending large weight {name}({weight.shape}, {weight.dtype})")
         # TODO: support fallback to shared memory
+        if not self.use_shm and weight.device.type == "cpu":
+            # Host-staged checkpoint engines (e.g. sharded_p2p with device='cpu') yield
+            # multi-bucket reassembled weights on CPU; stage on the accelerator so
+            # rebuild_ipc receives an accelerator IPC handle instead of a 5-tuple CPU handle.
+            weight = weight.to(f"{get_device_name()}:{get_device_id()}")
+        get_torch_device().synchronize()
         handle = reduce_tensor(weight)
         bucket_meta: dict[str, TensorMetadata] = {}
         bucket_meta[name] = {
@@ -272,6 +278,8 @@ class BucketedWeightReceiver:
         zmq_handle: ZMQ IPC socket path (must match sender)
         device: Target device for received tensors
         use_shm: Use shared memory instead of CUDA IPC
+        copy_bucket_views: Give callbacks that retain weights independent storage
+            before the sender reuses the bucket. Direct IPC handles bypass the bucket.
     """
 
     def __init__(
@@ -279,10 +287,13 @@ class BucketedWeightReceiver:
         zmq_handle: str,
         device: torch.device,
         use_shm: bool = False,
+        *,
+        copy_bucket_views: bool = False,
     ):
         self.zmq_handle = zmq_handle
         self.device = device
         self.use_shm = use_shm
+        self.copy_bucket_views = copy_bucket_views
 
         self.zmq_context = zmq.Context.instance()
         self.socket = None
@@ -318,8 +329,8 @@ class BucketedWeightReceiver:
                         continue
                     size = dtype.itemsize * shape.numel()
                     tensor = self.buffer[offset : offset + size].view(dtype=dtype).view(shape)
-                    if self.use_shm:
-                        tensor = tensor.to(self.device)
+                    if self.use_shm or self.copy_bucket_views:
+                        tensor = tensor.to(self.device, copy=self.copy_bucket_views)
                     weights.append((name, tensor))
                 is_last = metadata["is_last"]
                 on_bucket_received(weights, is_last)

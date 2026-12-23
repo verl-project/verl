@@ -128,8 +128,7 @@ EXTRA=(
 # uv (set VERL_USE_UV=0 for system python): the driver and every Ray worker
 # (runtime_env.py_executable) run through `uv run` on the vllm × veomni extras of
 # the committed uv.lock — veomni is the third cu130 training backend alongside
-# fsdp / megatron. Some VeOmni-generated models additionally need
-# `--with transformers==5.16.1`; the Qwen3 models here run on the locked 5.12.1.
+# fsdp / megatron. Transformers 5.24.1 and VeOmni are pinned in the lock.
 # Run from the verl repo root.
 LAUNCH=(python3)
 RAY=(ray_kwargs.ray_init.runtime_env.py_executable=null)

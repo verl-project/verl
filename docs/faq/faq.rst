@@ -197,13 +197,13 @@ The precision issue is known to occur under the following conditions:
 
 3. The input and output texts are long, for example, in multi-turn scenarios using reasioning models like Qwen3 for RL training.
 
-If all three conditions above are met and you observe that rollout_probs_diff_mean is too high, it is recommended to add the following parameter to resolve the precision issue:
+Only on affected older releases such as vLLM 0.10.2, if all three conditions hold and
+``rollout_probs_diff_mean`` is too high, the following workaround disables cascade attention.
+Do not pass this flag to vLLM 0.35.0; it is no longer supported.
 
 .. code:: bash
 
     +actor_rollout_ref.rollout.engine_kwargs.vllm.disable_cascade_attn=True
 
-The root cause of this issue is a bug in the flash attention used by vLLM. Although it has been fixed, the fix has not yet been released in the latest version of vLLM (v0.10.2).
+The cause was a bug in the flash attention implementation used by vLLM.
 For a more detailed explanation of this issue, please refer to `Fix LSE output error in FA2 kv-split <https://github.com/vllm-project/flash-attention/pull/87>`_.
-
-Until vLLM releases a new version with this fix, it is recommended to use the configuration above to disable cascade attention as a workaround.

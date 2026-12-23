@@ -87,6 +87,19 @@ actor_rollout_ref:
       kl_cov_ratio: 0.0002
       ppo_kl_coef: 0.1
       dro_beta: null
+      triage:
+        _target_: verl.workers.config.TriageConfig
+        gate_segment_size: 64
+        gate_mean_gap_threshold: -0.15
+        gate_mean_gap_weight: 0.3
+        gate_severe_gap_threshold: -0.45
+        gate_severe_weight: 0.1
+        gate_tail_gap_threshold: -1.5
+        gate_tail_count: 2
+        repair_segment_size: 128
+        repair_gap_threshold: -0.03
+        repair_huber_beta: 0.022360679775
+        repair_coef: 0.015
     clip_ratio_c: 3.0
     loss_agg_mode: token-mean
     loss_scale_factor: null
@@ -860,6 +873,7 @@ algorithm:
   gamma: 1.0
   lam: 1.0
   adv_estimator: gae
+  adv_extra_fields: []
   norm_adv_by_std_in_grpo: true
   filter_groups:
     _target_: verl.trainer.config.FilterGroupsConfig
@@ -979,6 +993,7 @@ trainer:
   device: cuda
   use_v1: true
   v1:
+    mini_batch_mode: fixed_trajectory
     trainer_mode: sync
     sync: {}
     colocate_async:
@@ -987,6 +1002,7 @@ trainer:
       watermark_batches: 2
       max_outstanding_batches: 4
       parameter_sync_step: 4
+      parallel_rollout_init: true
       hybrid_rollout:
         _target_: verl.trainer.config.HybridRolloutSwitchConfig
         enable_switch: false
