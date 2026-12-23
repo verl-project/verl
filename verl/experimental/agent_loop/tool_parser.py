@@ -244,6 +244,10 @@ class Qwen3XMLToolParser(ToolParser):
                     return False, param_value
             elif param_type.startswith("num") or param_type.startswith("float"):
                 try:
+                    return True, int(param_value)
+                except ValueError:
+                    pass
+                try:
                     float_param_value = float(param_value)
                     converted = (
                         float_param_value if float_param_value - int(float_param_value) != 0 else int(float_param_value)
@@ -273,11 +277,17 @@ class Qwen3XMLToolParser(ToolParser):
                 if is_object or is_array:
                     try:
                         parsed = json.loads(param_value)
-                        if strict:
-                            if (is_object and isinstance(parsed, dict)) or (is_array and isinstance(parsed, list)):
+                        if is_array:
+                            if isinstance(parsed, list):
+                                return True, parsed
+                            if strict:
+                                return False, param_value
+                        elif strict:
+                            if isinstance(parsed, dict):
                                 return True, parsed
                             return False, param_value
-                        return True, parsed
+                        else:
+                            return True, parsed
                     except Exception:
                         if not strict:
                             expected_kind = "JSON object" if is_object else "JSON array"

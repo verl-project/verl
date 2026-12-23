@@ -128,6 +128,15 @@ def test_array_json_and_python_literals_are_parsed(raw_value, expected):
     assert json.loads(result.arguments)["items"] == expected
 
 
+@pytest.mark.parametrize("raw_value", ["true", "false"])
+def test_array_param_does_not_coerce_bare_json_booleans(raw_value):
+    """Non-array JSON scalars like bare ``true``/``false`` must keep raw string fallback."""
+    result = _parse_single_param("array", raw_value)
+
+    assert result is not None
+    assert json.loads(result.arguments)["items"] == raw_value
+
+
 @pytest.mark.parametrize(
     ("param_type", "raw_value", "expected"),
     [
@@ -142,6 +151,7 @@ def test_array_json_and_python_literals_are_parsed(raw_value, expected):
         (["number", "null"], "3.0", 3),
         (["object", "null"], '{"ok": true, "note": null}', {"ok": True, "note": None}),
         (["array", "null"], "[true, null]", [True, None]),
+        (["number", "null"], "9007199254740993", 9007199254740993),
     ],
 )
 def test_nullable_union_param_types(param_type, raw_value, expected):
@@ -160,6 +170,8 @@ def test_nullable_union_param_types(param_type, raw_value, expected):
         (["integer", "number"], "42", 42),
         (["integer", "number"], "3.14", 3.14),
         (["integer", "number"], "3.0", 3),
+        (["number", "integer"], "9007199254740993", 9007199254740993),
+        (["number", "string"], "9007199254740993", 9007199254740993),
         (["integer", "string"], "42", 42),
         (["integer", "string"], "abc", "abc"),
         (["string", "integer"], "42", 42),
