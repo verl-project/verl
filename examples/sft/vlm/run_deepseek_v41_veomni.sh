@@ -112,7 +112,7 @@ if [[ "${ENABLE_QAT}" == "true" ]]; then
     LINEAR_IMPL=${LINEAR_IMPL:-"{name: qat, kwargs: {block_size: ${QAT_BLOCK_SIZE}}}"}
     GATED_MLP_IMPL=${GATED_MLP_IMPL:-"{name: qat, kwargs: {block_size: ${QAT_BLOCK_SIZE}}}"}
     MOE_IMPL=${MOE_IMPL:-"{name: qat, kwargs: {block_size: ${QAT_BLOCK_SIZE}, dtype: ${QAT_MOE_DTYPE}}}"}
-    KV_ROUND_IMPL=${KV_ROUND_IMPL:-eager}
+    KV_ROUND_IMPL=${KV_ROUND_IMPL:-triton}
 else
     LINEAR_IMPL=${LINEAR_IMPL:-eager}
     GATED_MLP_IMPL=${GATED_MLP_IMPL:-tilelang}
