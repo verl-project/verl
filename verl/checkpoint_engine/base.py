@@ -30,7 +30,7 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
-from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
+from verl.workers.rollout.replica import RolloutMode, RolloutPoolTargets, collect_rollout_pool_targets
 
 
 @dataclass
@@ -616,15 +616,33 @@ class CheckpointEngineManager:
 
     def _requires_global_steps(self, pool_targets: RolloutPoolTargets | None) -> bool:
         """Whether the rollout side tells weight versions apart by ``global_steps`` in a shared KV cache."""
-        if pool_targets is None:
-            pool_targets = collect_rollout_pool_targets(self.replicas)
-        return pool_targets.requires_global_steps
+        if pool_targets is not None:
+            return pool_targets.requires_global_steps
+        for replica in self.replicas:
+            config = getattr(replica, "config", None)
+            if config is None:
+                continue
+            if getattr(config, "external_kv_cache_invalidation", "reset") == "salt":
+                return True
+            if (
+                getattr(config, "preserve_kv_cache", False)
+                and getattr(config, "prefix_cache_mode", "versioned") == "versioned"
+                and getattr(config, "enable_prefix_caching", True)
+            ):
+                return True
+        return False
 
     def _should_preserve_kv_cache(self, pool_targets: RolloutPoolTargets | None) -> bool:
         """Whether every replica can pause in place and consume a full weight update without flushing KV."""
-        if pool_targets is None:
-            pool_targets = collect_rollout_pool_targets(self.replicas)
-        return pool_targets.preserve_kv_cache
+        if pool_targets is not None:
+            return pool_targets.preserve_kv_cache
+        return bool(self.replicas) and all(
+            getattr(getattr(r, "config", None), "preserve_kv_cache", False)
+            and getattr(r, "rollout_mode", None) == RolloutMode.STANDALONE
+            and not getattr(getattr(getattr(r, "config", None), "disaggregation", None), "enabled", False)
+            and bool(getattr(r, "supports_preserved_weight_updates", False))
+            for r in self.replicas
+        )
 
     def add_replicas(self, replicas: list[RolloutReplica]):
         """Add rollout replicas to the manager for elastic scale up, will rebuild process group.

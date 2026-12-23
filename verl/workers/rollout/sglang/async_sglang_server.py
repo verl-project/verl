@@ -219,6 +219,7 @@ class SGLangHttpServer:
         # model weights version, set by ServerAdapter when update weights.
         self.global_steps = None
         self._preserve_dispatch_hook_installed = False
+        self._tracked_dispatch_rids: set[str] = set()
         self._dispatch_global_steps: dict[str, int | None] = {}
         self._dispatch_cache_salts: dict[str, str | None] = {}
         self._topk_budget_warnings: set[tuple] = set()
@@ -761,20 +762,36 @@ class SGLangHttpServer:
         """Assign versioned cache salt after SGLang's own pause gate and before dispatch."""
         if not self.config.preserve_kv_cache or self._preserve_dispatch_hook_installed:
             return
-        original_send_one_request = self.tokenizer_manager._send_one_request
 
-        async def send_with_preserved_version(tokenized_obj):
-            rid = tokenized_obj.rid
-            self._dispatch_global_steps[rid] = self.global_steps
+        def tag_tokenized_obj(tokenized_obj) -> None:
             computed_salt = prefix_cache_salt(self.config, self.global_steps)
             if computed_salt is not None:
                 tokenized_obj.cache_salt = getattr(tokenized_obj, "cache_salt", None) or computed_salt
             else:
                 tokenized_obj.cache_salt = None
-            self._dispatch_cache_salts[rid] = tokenized_obj.cache_salt
+            rid = getattr(tokenized_obj, "rid", None)
+            if rid in self._tracked_dispatch_rids:
+                self._dispatch_global_steps[rid] = self.global_steps
+                self._dispatch_cache_salts[rid] = tokenized_obj.cache_salt
+
+        original_send_one_request = self.tokenizer_manager._send_one_request
+
+        async def send_with_preserved_version(tokenized_obj):
+            tag_tokenized_obj(tokenized_obj)
             return await original_send_one_request(tokenized_obj)
 
         self.tokenizer_manager._send_one_request = send_with_preserved_version
+
+        original_send_batch_request = getattr(self.tokenizer_manager, "_send_batch_request", None)
+        if original_send_batch_request is not None:
+
+            async def send_batch_with_preserved_version(obj, tokenized_objs, *args, **kwargs):
+                for item in tokenized_objs:
+                    tag_tokenized_obj(item)
+                return await original_send_batch_request(obj, tokenized_objs, *args, **kwargs)
+
+            self.tokenizer_manager._send_batch_request = send_batch_with_preserved_version
+
         self._preserve_dispatch_hook_installed = True
 
     async def _extract_topk_output(
@@ -952,12 +969,17 @@ class SGLangHttpServer:
             "sglang_generate",
             state_lane_id=ray.get_runtime_context().get_actor_name(),
         ):
+            if self.config.preserve_kv_cache:
+                self._tracked_dispatch_rids.add(request_id)
             try:
                 output = await self.tokenizer_manager.generate_request(generate_request, None).__anext__()
             except BaseException:
                 self._dispatch_global_steps.pop(request_id, None)
                 self._dispatch_cache_salts.pop(request_id, None)
                 raise
+            finally:
+                if self.config.preserve_kv_cache:
+                    self._tracked_dispatch_rids.discard(request_id)
 
         meta_info = output.get("meta_info", {})
         finish_reason = meta_info.get("finish_reason")
