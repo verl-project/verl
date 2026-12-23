@@ -188,6 +188,7 @@ def retry_runtime(monkeypatch):
                 sender._publish_flush = publish
                 sender._publish_values_flush = publish_full
                 sender._publish_terminal = lambda *args: None
+                sender._publish_abort = lambda: None
                 sender._release_staging_pool = lambda *args: None
                 sender.finalize = lambda: None
                 senders.append(sender)

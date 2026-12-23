@@ -129,8 +129,29 @@ class VerlRayVLLMWeightSyncClient:
     def total_workers(self) -> int:
         return sum(self.replica_world_sizes)
 
+    @staticmethod
+    def _wait_for_all(refs) -> None:
+        """Settle every launched RPC, including when a later submission fails."""
+        pending = []
+        error = None
+        try:
+            for ref in refs:
+                pending.append(ref)
+        except Exception as exc:
+            error = exc
+        for ref in pending:
+            try:
+                # ray.get(list) raises as soon as any entry fails, even while
+                # siblings still own work. Retrieve each outcome before retry.
+                ray.get([ref])
+            except Exception as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
+
     def _fanout(self, method: str, *args: Any) -> None:
-        ray.get([getattr(h, method).remote(*args) for h in self.server_handles])
+        self._wait_for_all(getattr(h, method).remote(*args) for h in self.server_handles)
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
         if "rank_offset" in init_info:
@@ -148,7 +169,9 @@ class VerlRayVLLMWeightSyncClient:
             payloads = [{**init_info, "replica_rank": i, "num_replicas": n} for i in range(n)]
         else:
             return self._fanout("init_weight_transfer_engine", init_info)
-        ray.get([h.init_weight_transfer_engine.remote(p) for h, p in zip(self.server_handles, payloads, strict=True)])
+        self._wait_for_all(
+            h.init_weight_transfer_engine.remote(p) for h, p in zip(self.server_handles, payloads, strict=True)
+        )
 
     def shutdown_weight_transfer_engine(self) -> None:
         self._fanout("shutdown_weight_transfer_engine")
@@ -361,6 +384,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         self._client: VerlRayVLLMWeightSyncClient | None = None
         self._target_sig: tuple[tuple[Any, int], ...] | None = None
         self._trainer_engine: Any = None
+        self._native_state_error: Exception | None = None
         self._weight_source: VerlEngineWeightSource | None = None
         self._shard_seeded = False
 
@@ -386,16 +410,29 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         self._client = VerlRayVLLMWeightSyncClient(server_handles, replica_world_sizes)
         self._target_sig = sig
 
+    def _check_native_state(self) -> None:
+        if self._native_state_error is not None:
+            raise RuntimeError(
+                "Native weight-transfer initialization or cleanup failed. "
+                "Recreate the workers and checkpoint manager before syncing."
+            ) from self._native_state_error
+
     def _shutdown_trainer_engine(self) -> None:
+        self._check_native_state()
         if self._trainer_engine is None:
             return
         rank, _ = _dist_rank_world()
         try:
             self._trainer_engine.shutdown()
-        finally:
-            self._trainer_engine = None
-        if rank == 0 and self._client is not None:
-            self._client.shutdown_weight_transfer_engine()
+            if rank == 0 and self._client is not None:
+                self._client.shutdown_weight_transfer_engine()
+        except Exception as exc:
+            # Cleanup may have partly closed local or remote native state.
+            # Retain ownership and refuse reuse: another reset must not report
+            # success just because the trainer reference was discarded.
+            self._native_state_error = exc
+            raise
+        self._trainer_engine = None
 
     def finalize(self) -> None:
         if self.rebuild_group:
@@ -410,6 +447,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
             self._shutdown_trainer_engine()
 
     def _ensure_trainer_engine(self, engine: Any) -> Any:
+        self._check_native_state()
         if self._trainer_engine is not None:
             return self._trainer_engine
         if self._client is None:
@@ -436,9 +474,15 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
             bucket_size=self.bucket_size,
             trainer_kwargs=self.trainer_kwargs,
         )
-        self._trainer_engine = WeightTransferTrainerFactory.trainer_init(
-            init_info=init_info, client=self._client, source=source
-        )
+        try:
+            self._trainer_engine = WeightTransferTrainerFactory.trainer_init(
+                init_info=init_info, client=self._client, source=source
+            )
+        except Exception as exc:
+            # The factory may have initialized remote state without returning
+            # a trainer object to own its cleanup. A reset cannot certify it.
+            self._native_state_error = exc
+            raise
         return self._trainer_engine
 
     def _send_sparse_weights(self, engine: Any, trainer_engine: Any) -> dict[str, float] | None:

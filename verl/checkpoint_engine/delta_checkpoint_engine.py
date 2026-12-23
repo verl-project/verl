@@ -326,6 +326,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         }
         self.socket.send_string(self.topic, flags=zmq.SNDMORE)
         self.socket.send_pyobj(meta)
+        self._stream_complete = is_last
         pos_u8 = flush.positions_cpu.to(get_device_name(), non_blocking=True).contiguous().view(torch.uint8)
         val_u8 = flush.values_gpu.contiguous().view(torch.uint8)
         self._bcast_send(pos_u8)
@@ -357,6 +358,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         }
         self.socket.send_string(self.topic, flags=zmq.SNDMORE)
         self.socket.send_pyobj(meta)
+        self._stream_complete = is_last
         val_u8 = values.view(torch.uint8)
         self._bcast_send(val_u8)
 
@@ -389,6 +391,15 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         meta = {"is_full": first, "encoding": self.encoding, "is_last": True, "terminal_empty": True}
         self.socket.send_string(self.topic, flags=zmq.SNDMORE)
         self.socket.send_pyobj(meta)
+        self._stream_complete = True
+
+    def _publish_abort(self) -> None:
+        """Release receivers waiting for metadata after the master export raises."""
+        self.socket.send_string(self.topic, flags=zmq.SNDMORE)
+        self.socket.send_pyobj(
+            {"is_last": True, "terminal_empty": True, "error": "Delta weight export failed; a full reseed is required."}
+        )
+        self._stream_complete = True
 
     # ---- rollout worker side ----
     def receive_weights(self, global_steps: int | None = None) -> Iterator[tuple[list[tuple[str, torch.Tensor]], bool]]:
@@ -403,6 +414,8 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         while True:
             self.socket.recv_string()
             meta = self.socket.recv_pyobj()
+            if meta.get("error"):
+                raise RuntimeError(meta["error"])
             if meta.get("terminal_empty"):
                 break
 
@@ -607,6 +620,23 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         engine,
         global_steps: int | None = None,
     ) -> dict[str, float] | None:
+        """Send a delta update, aborting an unfinished metadata stream on failure."""
+        self._stream_complete = False
+        try:
+            return self._send_weights(engine, global_steps)
+        except Exception:
+            if self.is_master and not self._stream_complete:
+                # The manager waits for receiver calls as well as trainers.
+                # Do not leave metadata readers blocked after an export error.
+                # A final manifest already ends the stream; appending an abort
+                # then would leave a stale message after snapshot priming fails.
+                try:
+                    self._publish_abort()
+                except Exception:
+                    logger.exception("Failed to publish delta export abort")
+            raise
+
+    def _send_weights(self, engine, global_steps: int | None = None) -> dict[str, float] | None:
         """Drive one weight sync from the TRAINING ENGINE (unlike the full-sync
         engines, which consume a weights iterator): the seed/steady phase choice
         and the snapshot prime are this engine's own state machine, so the worker

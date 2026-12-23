@@ -108,12 +108,21 @@ rank** and sends the full current weights before sparse updates resume. This als
 repairs partially applied updates when a weight returns to its earlier value.
 The recovery seed is required even with ``vllm_sparse_nccl``'s ``skip_seed=True``.
 
+If the master exporter raises before the final metadata manifest, it publishes
+an abort marker so ``delta_sharded`` receivers waiting for metadata can exit.
+This does not interrupt a receiver already inside a device collective. The
+native vLLM client waits for every launched server RPC, even if another RPC or
+its submission fails, before reporting that failure to the trainer.
+
 The manager does not automatically retry or repair failed communicators or dead
 workers. Waiting for an attempt to settle still depends on the transport's
 timeouts; this adds no deadline. Cancelling the transfer wait does not stop remote
 workers, so the manager refuses subsequent delta updates: recreate the workers
-and manager before syncing again. Direct checkpoint-engine callers must settle
-the failed attempt and call ``reset_delta_state`` on every trainer before retrying.
+and manager before syncing again. A failed native transfer-engine initialization
+or teardown also requires worker and manager recreation; another reset cannot
+establish that partly closed local or remote state is safe to reuse. Direct
+checkpoint-engine callers must settle the failed attempt and call
+``reset_delta_state`` on every trainer before retrying.
 
 ## Backend
 

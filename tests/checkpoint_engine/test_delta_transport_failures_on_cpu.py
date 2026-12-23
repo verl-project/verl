@@ -1,0 +1,271 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Exercise metadata sockets and RPC failure ordering without device transport."""
+
+import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
+from queue import Queue
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+import torch
+import zmq
+
+from tests.checkpoint_engine.test_vllm_weight_transfer_on_cpu import _install_fake_vllm_weight_transfer
+from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry
+from verl.checkpoint_engine.delta_checkpoint_engine import DeltaShardedCheckpointEngine
+from verl.checkpoint_engine.vllm_weight_transfer import VerlRayVLLMWeightSyncClient
+from verl.workers.engine.spec import ShardSpec
+from verl.workers.engine.utils import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
+
+
+@pytest.fixture
+def metadata_stream(monkeypatch):
+    context = zmq.Context()
+    publisher = context.socket(zmq.XPUB)
+    subscriber = context.socket(zmq.SUB)
+    publisher.bind("inproc://delta-retry")
+    subscriber.setsockopt_string(zmq.SUBSCRIBE, "weights")
+    # Test guard only: production has no metadata receive timeout.
+    subscriber.setsockopt(zmq.RCVTIMEO, 1000)
+    subscriber.connect("inproc://delta-retry")
+    assert publisher.poll(1000), "metadata subscription did not become ready"
+    assert publisher.recv() == b"\x01weights"
+    payloads = Queue()
+    sender = object.__new__(DeltaShardedCheckpointEngine)
+    sender.rank, sender.is_master = 0, True
+    sender.socket, sender.topic = publisher, "weights"
+    sender.bucket_size, sender.batch_gather = 4, 1
+    sender.rollout_dtype, sender.encoding = torch.float32, "indices"
+    sender.verify_every, sender._shard_seeded = 0, False
+    sender._release_staging_pool = lambda phase: None
+    sender._bcast_send = lambda tensor: payloads.put(tensor.clone())
+    receiver = object.__new__(DeltaShardedCheckpointEngine)
+    receiver.rank, receiver.socket = 1, subscriber
+    receiver._bcast_recv = lambda tensor: tensor.copy_(payloads.get(timeout=2))
+    monkeypatch.setattr("verl.checkpoint_engine.delta_checkpoint_engine.get_device_name", lambda: "cpu")
+    try:
+        yield sender, receiver
+    finally:
+        publisher.close(linger=0)
+        subscriber.close(linger=0)
+        context.term()
+
+
+@pytest.mark.parametrize("phase", ["seed", "steady"])
+@pytest.mark.parametrize("after_flush", [False, True])
+def test_export_failure_releases_metadata_receiver(metadata_stream, phase, after_flush):
+    sender, receiver = metadata_stream
+    weights = {f"w{i}": torch.tensor([float(i)]) for i in range(3)}
+    snaps = {}
+
+    def shards():
+        return ((name, value, ShardSpec(full_shape=value.shape)) for name, value in weights.items())
+
+    prime_delta_snapshots(shards(), snaps, pin=False)
+    for value in weights.values():
+        value.add_(10)
+
+    def broken_items():
+        for i, item in enumerate(weights.items()):
+            if i == (2 if after_flush else 0):
+                raise RuntimeError("injected export failure")
+            yield item
+
+    def broken_shards():
+        for name, value in broken_items():
+            yield name, value, ShardSpec(full_shape=value.shape)
+
+    engine = SimpleNamespace(
+        get_per_tensor_param=lambda: (broken_items(), None),
+        get_per_tensor_param_delta_shard=lambda: (hf_delta_export(broken_shards(), snaps, _hf_entry_identity), None),
+    )
+    sender._shard_seeded = phase == "steady"
+    manager = object.__new__(CheckpointEngineManager)
+    manager.backend_cls = DeltaShardedCheckpointEngine
+    manager._delta_transfer_cancelled = False
+    received, receiver_errors = [], []
+
+    def receive():
+        try:
+            received.extend(receiver.receive_weights())
+        except Exception as error:
+            receiver_errors.append(error)
+            raise
+
+    async def transfer():
+        with pytest.raises(RuntimeError, match="injected export failure"):
+            await manager._wait_for_transfer(sender.send_weights(engine), asyncio.to_thread(receive))
+
+    asyncio.run(transfer())
+    assert len(received) == int(after_flush)
+    assert len(receiver_errors) == 1
+    assert isinstance(receiver_errors[0], RuntimeError)
+    assert "Delta weight export failed" in str(receiver_errors[0])
+
+    # Reuse the metadata stream after the abort, including the partially applied
+    # case. The recovery seed must contain every current value with no stale end.
+    sender.reset_delta_state()
+    healthy_engine = SimpleNamespace(
+        get_per_tensor_param=lambda: (iter(weights.items()), None),
+        prime_delta_snapshots=lambda: prime_delta_snapshots(shards(), snaps, pin=False),
+    )
+    asyncio.run(sender.send_weights(healthy_engine))
+    retried = list(receiver.receive_weights())
+    assert [is_last for _, is_last in retried] == [False, False, True]
+    actual = torch.cat([dict(named)["__values__"] for named, _ in retried])
+    torch.testing.assert_close(actual, torch.cat(list(weights.values())), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_snapshot_failure_does_not_append_abort_after_stream_end(metadata_stream, empty):
+    sender, receiver = metadata_stream
+
+    def failed_prime():
+        raise RuntimeError("snapshot failure")
+
+    engine = SimpleNamespace(
+        get_per_tensor_param=lambda: (iter([] if empty else [("w", torch.ones(1))]), None),
+        prime_delta_snapshots=failed_prime,
+    )
+    with pytest.raises(RuntimeError, match="snapshot failure"):
+        asyncio.run(sender.send_weights(engine))
+    assert len(list(receiver.receive_weights())) == int(not empty)
+    assert not receiver.socket.poll(0), "completed stream must not leave a stale abort for the next update"
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("start_weight_update", ()),
+        ("finish_weight_update", ("step-1",)),
+        ("update_weights", ({},)),
+        ("shutdown_weight_transfer_engine", ()),
+        ("init_weight_transfer_engine", ({"rank_offset": 1},)),
+        ("init_weight_transfer_engine", ({"num_consumers": 2},)),
+        ("init_weight_transfer_engine", ({"packed": True},)),
+    ],
+)
+def test_native_fanout_settles_sibling_before_raising(monkeypatch, method, args):
+    failed, peer = Future(), Future()
+    failed.set_exception(RuntimeError("receiver failed"))
+    waiting = Event()
+
+    def get(refs):
+        values = []
+        for ref in refs:
+            if ref is peer:
+                waiting.set()
+            values.append(ref.result(timeout=3))
+        return values
+
+    monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", get)
+    handles = [
+        SimpleNamespace(**{method: SimpleNamespace(remote=lambda *args, ref=ref: ref)}) for ref in [failed, peer]
+    ]
+    client = VerlRayVLLMWeightSyncClient(handles, [1, 1])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(getattr(client, method), *args)
+        try:
+            assert waiting.wait(1), "failure returned before waiting for the sibling RPC"
+            assert not call.done()
+        finally:
+            peer.set_result(None)
+        with pytest.raises(RuntimeError, match="receiver failed"):
+            call.result(timeout=3)
+
+
+def test_native_fanout_settles_launched_rpc_after_submission_failure(monkeypatch):
+    peer = Future()
+    waiting = Event()
+
+    def get(refs):
+        waiting.set()
+        return [ref.result(timeout=3) for ref in refs]
+
+    def reject_submission():
+        raise RuntimeError("submission failed")
+
+    monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", get)
+    client = VerlRayVLLMWeightSyncClient(
+        [
+            SimpleNamespace(start_weight_update=SimpleNamespace(remote=lambda: peer)),
+            SimpleNamespace(start_weight_update=SimpleNamespace(remote=reject_submission)),
+        ],
+        [1, 1],
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(client.start_weight_update)
+        try:
+            assert waiting.wait(1), "submission failure abandoned an already launched RPC"
+            assert not call.done()
+        finally:
+            peer.set_result(None)
+        with pytest.raises(RuntimeError, match="submission failed"):
+            call.result(timeout=3)
+
+
+@pytest.mark.parametrize("failure", ["trainer", "receiver"])
+def test_failed_native_shutdown_refuses_reset_and_reinitialization(monkeypatch, failure):
+    monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer._dist_rank_world", lambda: (0, 1))
+    sender = CheckpointEngineRegistry.new("vllm_sparse_nccl", bucket_size=4)
+    calls = []
+
+    def shutdown(stage):
+        calls.append(stage)
+        if stage == failure:
+            raise RuntimeError(f"{stage} cleanup failure")
+
+    trainer = SimpleNamespace(shutdown=lambda: shutdown("trainer"))
+    sender._trainer_engine = trainer
+    sender._client = SimpleNamespace(shutdown_weight_transfer_engine=lambda: shutdown("receiver"))
+    with pytest.raises(RuntimeError, match=f"{failure} cleanup failure"):
+        sender.reset_delta_state()
+    assert sender._trainer_engine is trainer
+    attempted = list(calls)
+    with pytest.raises(RuntimeError, match="cleanup failed.*Recreate"):
+        sender.reset_delta_state()
+    with pytest.raises(RuntimeError, match="cleanup failed.*Recreate"):
+        sender._ensure_trainer_engine(object())
+    assert calls == attempted
+
+
+def test_failed_native_initialization_refuses_reset_and_reinitialization(monkeypatch):
+    _install_fake_vllm_weight_transfer(monkeypatch)
+    from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
+
+    monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer._dist_rank_world", lambda: (0, 1))
+    monkeypatch.setattr(
+        "verl.checkpoint_engine.vllm_weight_transfer._build_trainer_init_info", lambda *args, **kwargs: None
+    )
+    sender = CheckpointEngineRegistry.new("vllm_sparse_nccl", bucket_size=4)
+    sender._client = object()
+    attempts = []
+
+    def failed_init(**kwargs):
+        attempts.append(kwargs)
+        # Factory initialization may have already allocated remote state before
+        # raising, without returning a trainer object that owns its cleanup.
+        raise RuntimeError("partial initialization failure")
+
+    monkeypatch.setattr(WeightTransferTrainerFactory, "trainer_init", failed_init)
+    with pytest.raises(RuntimeError, match="partial initialization failure"):
+        sender._ensure_trainer_engine(object())
+    assert sender._trainer_engine is None
+    with pytest.raises(RuntimeError, match="initialization or cleanup failed.*Recreate"):
+        sender.reset_delta_state()
+    with pytest.raises(RuntimeError, match="initialization or cleanup failed.*Recreate"):
+        sender._ensure_trainer_engine(object())
+    assert len(attempts) == 1
