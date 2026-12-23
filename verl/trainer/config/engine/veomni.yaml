@@ -76,8 +76,9 @@ ep_sharded_stream_load: true
 # veomni_flash_attention_3_with_sp and native-sparse
 attn_implementation: flash_attention_2
 
-# eager or fused
-moe_implementation: fused
+# Null lets VeOmni select a platform-compatible kernel (fused_triton on CUDA).
+# Explicit choices include eager, fused_triton, and fused_quack (SM90+).
+moe_implementation: null
 
 # Kernel backends consumed by VeOmni's per-model device_patch
 # (apply_per_model_patches → OpsImplementationConfig). Defaults match VeOmni's

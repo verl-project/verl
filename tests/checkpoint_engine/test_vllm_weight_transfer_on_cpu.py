@@ -391,6 +391,67 @@ def test_vllm_sparse_nccl_seed_steady_and_empty_delta(monkeypatch):
     assert any(e[0] == "trainer_init" for e in events)
 
 
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
+def test_sparse_nccl_large_expert_seed_and_delta(monkeypatch, projection, transpose):
+    from verl.checkpoint_engine import vllm_weight_transfer as wt
+
+    _install_fake_vllm_weight_transfer(monkeypatch)
+    monkeypatch.setattr(wt, "_SPARSE_INDEX_LIMIT", 32)
+    name = f"model.layers.0.mlp.experts.{projection}"
+    shape = (2, 8, 6) if projection == "gate_up_proj" else (2, 6, 4)
+    ref = torch.arange(torch.Size(shape).numel(), dtype=torch.bfloat16).reshape(shape)
+    hf = ref.transpose(1, 2).contiguous() if transpose else ref
+    indices = torch.arange(hf.numel(), dtype=torch.int64)[1::3].flip(0)
+    values = hf.flatten()[indices] + 100
+    row = ([(name, tuple(hf.shape))], "bfloat16", torch.tensor([indices.numel()]), indices, values, None)
+    actor = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(text_config=SimpleNamespace(hidden_size=6))),
+        get_per_tensor_param=lambda **kw: (iter([(name, hf)]), None),
+        prime_delta_snapshots=lambda: None,
+        get_per_tensor_param_delta_shard=lambda: (iter([row]), None),
+    )
+    ce = CheckpointEngineRegistry.new("vllm_sparse_nccl", bucket_size=1024, is_master=True)
+    ce._client = SimpleNamespace(start_weight_update=lambda: None, finish_weight_update=lambda: None)
+    got = {}
+
+    def apply(patches):
+        for p in patches:
+            assert p.indices.dtype == torch.int32
+            dest = got.setdefault(p.name, torch.full(p.full_shape, float("nan"), dtype=torch.bfloat16))
+            dest.view(-1).index_copy_(0, p.indices.long(), p.values)
+
+    for step in range(2):
+        ce._send_sparse_weights(actor, SimpleNamespace(send_weight_chunk=apply))
+        if step:
+            hf.view(-1)[indices] = values
+        expected = hf.transpose(1, 2) if transpose else hf
+        for expert, weight in enumerate(expected):
+            prefix = f"model.layers.0.mlp.experts.{expert}."
+            if projection == "down_proj":
+                assert torch.equal(got[prefix + "down_proj.weight"], weight)
+            else:
+                gate, up = weight.chunk(2)
+                assert torch.equal(got[prefix + "gate_proj.weight"], gate)
+                assert torch.equal(got[prefix + "up_proj.weight"], up)
+
+
+def test_sparse_nccl_rebases_actual_int64_expert_index():
+    from verl.checkpoint_engine.vllm_weight_transfer import _large_expert_layout, _split_large_expert_delta
+
+    shape = (256, 4096, 4096)
+    key = "model.layers.0.mlp.experts.gate_up_proj"
+    parts, transpose = _large_expert_layout(key, shape, torch.bfloat16, SimpleNamespace(hidden_size=4096))
+    idx = torch.tensor([4_278_190_090, 2**32 - 1])
+    patches = list(_split_large_expert_delta(parts, transpose, shape, idx, torch.ones(2)))
+    assert [(name, pos.item()) for name, _, pos, _ in patches] == [
+        ("model.layers.0.mlp.experts.255.gate_proj.weight", 10),
+        ("model.layers.0.mlp.experts.255.up_proj.weight", 2048 * 4096 - 1),
+    ]
+    with pytest.raises(ValueError, match="cannot split"):
+        _large_expert_layout("embed.weight", (2**20, 4096), torch.bfloat16, None)
+
+
 class _FakeActorWG:
     def __init__(self, trace: list, world_size: int = 2) -> None:
         self.world_size = world_size
@@ -811,15 +872,15 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     hybrid_server.rollout_mode = mod.RolloutMode.HYBRID
     hybrid_server._preprocess_engine_kwargs({})
 
-    # sharded_nixl keeps direct reload and rejects dynamically rebalanced expert ownership.
+    # sharded_p2p keeps direct reload and rejects dynamically rebalanced expert ownership.
     monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
     ek = {}
-    _make_server("sharded_nixl")._preprocess_engine_kwargs(ek)
+    _make_server("sharded_p2p")._preprocess_engine_kwargs(ek)
     assert "weight_transfer_config" not in ek
     assert os.environ.get("VLLM_RELOAD_MODE") == "direct"
     for key in ("enable_eplb", "enable-eplb"):
         with pytest.raises(NotImplementedError, match="EPLB"):
-            _make_server("sharded_nixl")._preprocess_engine_kwargs({key: True})
+            _make_server("sharded_p2p")._preprocess_engine_kwargs({key: True})
 
 
 def test_vllm_pd_replica_lifecycle_fans_out_to_all_servers(monkeypatch):
