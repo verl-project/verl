@@ -285,6 +285,7 @@ class LayoutBuilder:
 
 
 def build_bucket_layout(entries: Iterable[ParamEntry], bucket_size: int, align: int = DEFAULT_ALIGN) -> BucketLayout:
+    """Pack ``entries`` in stream order into a :class:`BucketLayout` using :class:`LayoutBuilder`."""
     b = LayoutBuilder(bucket_size, align)
     for e in entries:
         b.add(e)

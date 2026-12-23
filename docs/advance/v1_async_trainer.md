@@ -1,6 +1,6 @@
 # V1 Async Trainer
 
-Last updated: 12/03/2026.
+Last updated: 12/14/2026.
 
 The V1 trainer provides two asynchronous PPO training modes under the standard `verl.trainer.main_ppo` entry point:
 
@@ -28,12 +28,68 @@ Set the mode with `trainer.v1.trainer_mode`.
 
 ## The V1 Training Loop
 
-Each global step consumes `data.train_batch_size` samples. For `sync` and `colocate_async`,
-`parameter_sync_step=1`. In `separate_async`, `parameter_sync_step` is exactly the number of PPO
-mini-batches in one global step (per PPO epoch): each local update processes one PPO mini-batch. For
-example, a train batch of 64 with a PPO mini-batch size of 16 requires `parameter_sync_step=4`.
+Choose how optimizer mini-batches are formed with `trainer.v1.mini_batch_mode`:
 
-`separate_async` enforces:
+- `fixed_trajectory` (default) uses `M = ppo_mini_batch_size * actor_rollout_ref.rollout.n`
+  trajectories per optimizer update, and a UID may cross a boundary. Each role pads
+  only to its own multiple of `M`. For `T` materialized trajectories that role performs
+  `ceil(T / M)` updates per PPO epoch. For example, with 14 trajectories, actor `M=4`
+  and critic `M=6`, the actor dispatches 16 rows and the critic dispatches 18.
+- `fixed_sample` treats `ppo_mini_batch_size` as a source-prompt/UID sample count. All
+  trajectories from one UID stay in the same mini-batch, so trajectory counts vary. If
+  `R` sampled UID groups materialize at least one trajectory, the actor performs
+  `ceil(R / ppo_mini_batch_size)` optimizer updates per PPO epoch.
+
+The controller keeps the original trajectory keys for advantage computation, KL control
+and metrics. It balances each inference batch for its own DP mesh and each update
+window independently using equal-size Karmarkar–Karp (KK) partitions. Actor and
+critic can use different DP sizes, mini-batch sizes and shuffle settings.
+
+The driver estimates each trajectory's cost from the executing model's FLOPs
+estimator in the `FlopsCounter` registry. Actor and reference share the actor
+model config; critic uses its own. The driver evaluates each distinct length
+once without querying accelerator throughput. Unregistered or incomplete models
+use the hidden-size/full-attention-ratio fallback; callers without a model config
+retain the legacy workload formula.
+
+`fixed_sample` shuffles whole UID groups independently each epoch. For multiple
+shuffled `fixed_trajectory` epochs, the driver reproduces the rank-seeded
+DataLoader membership, then redistributes each resulting optimizer mini-batch.
+Only multiple shuffled epochs require a separate dispatch per epoch.
+
+All engines receive ordinary equal DP shards. Each worker consumes consecutive
+windows with the driver's row counts, then its engine splits the local rows into
+micro-batches using its existing token budget, alignment and ordering logic.
+
+Inference and `fixed_sample` windows get temporary zero-loss padding for their
+role's row constraints. Static batching requires a multiple of
+`DP * force_group_size * micro_batch_size_per_gpu * VPP_micro_batch_divisor`.
+For example, 10 rows with DP=2, static micro-batch size=2, and VPP divisor=2 pad
+to 16, giving four micro-batches per rank. The divisor is 1 without virtual
+pipelining. Dynamic Megatron VPP rounds variable-sized windows to a multiple of
+`DP * force_group_size * VPP_micro_batch_divisor`; the engine checks token
+budgets and actual micro-batch counts. `fixed_trajectory` preserves its configured
+window size, rejects incompatible row constraints, and pads only the tail
+(before shuffle, if enabled). Sequence-normalized losses use real global
+trajectory counts for each optimizer update.
+
+KK balancing is independent of the loss function. As with existing dynamic
+batching, losses using local means, token selection, or importance-weight
+normalization can depend on micro-batch membership. For algorithms such as
+`kl-conv` and `clip-conv`, gradients depend on micro-batch partitioning.
+
+The built-in sync sampler can keep failed prompt groups that produced no trajectories by setting
+`trainer.v1.sampler.sync_refill_failed_groups=false`. Under `fixed_sample`, only
+materialized UID groups are trained and the final sample mini-batch may be smaller.
+Setting the option to `true` replaces empty failed groups and preserves the
+configured sample count at the cost of additional synchronous rollout work. Under
+`fixed_trajectory`, failures and multi-output expansion instead change the materialized
+trajectory count; refilling empty groups does not guarantee a fixed optimizer
+step count when prompts emit different numbers of trajectories.
+
+Each global step consumes `data.train_batch_size` samples. For `sync` and `colocate_async`,
+`parameter_sync_step=1`. `separate_async` streams `ppo_mini_batch_size` source prompts through the
+controller at a time and overlaps rollout with training. Its configuration enforces:
 
 ```text
 data.train_batch_size
@@ -48,29 +104,13 @@ local batch size
   = data.train_batch_size / parameter_sync_step
 ```
 
-Within each local update, the actor worker divides the local batch into PPO mini-batches:
-
-```text
-PPO mini-batches per local update, per PPO epoch
-  = local batch size
-    / actor_rollout_ref.actor.ppo_mini_batch_size
-  = data.train_batch_size
-    / parameter_sync_step
-    / actor_rollout_ref.actor.ppo_mini_batch_size
-```
-
-Therefore, across all local updates in one global step:
-
-```text
-PPO mini-batches per global step, per PPO epoch
-  = data.train_batch_size
-    / actor_rollout_ref.actor.ppo_mini_batch_size
-```
-
-When `ppo_epochs > 1`, each local batch completes all PPO epochs before the next local batch is
-processed. For example, with three epochs, the order is `batch1 × 3, batch2 × 3, ...`, rather than
-iterating over the complete global batch once per epoch. The formulas above assume exact divisibility;
-otherwise, the trainer may pad a local batch to the required multiple.
+For example, a train batch of 64 with a PPO mini-batch of 16 requires `parameter_sync_step=4`.
+With `fixed_sample`, each local update normally corresponds to one sample-count optimizer update
+per PPO epoch. With `fixed_trajectory`, variable-output expansion can produce more than one
+trajectory-count optimizer update inside that local batch; parameter synchronization still follows
+`parameter_sync_step`. When `ppo_epochs > 1`, each local batch completes all PPO epochs before the
+next local batch is processed (e.g., `batch1 × 3, batch2 × 3, ...`), and non-divisible local
+batches may be padded to the required multiple.
 
 ## Partial Rollout and Staleness
 

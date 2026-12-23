@@ -19,19 +19,25 @@ and because CUDA IPC requires distinct processes.
 
 import asyncio
 import multiprocessing as mp
+import time
 import uuid
+from multiprocessing.connection import wait
 
 import pytest
 import torch
 
 from verl.utils.distributed.device import get_device_name, get_torch_device, is_support_ipc
 
-PROCESS_TIMEOUT = 60
-
 # Use string checks to avoid initializing CUDA in the main pytest process,
 # which would make subsequent fork-based multiprocessing in other tests unsafe.
-HAS_ACCELERATOR = get_device_name() != "cpu"
-HAS_CUDA = "cuda" in get_device_name()
+DEVICE_NAME = get_device_name()
+HAS_ACCELERATOR = DEVICE_NAME != "cpu"
+HAS_CUDA = "cuda" in DEVICE_NAME
+
+PROCESS_TIMEOUT = 60
+# Spawned Ascend workers can spend most of a minute importing vLLM and MindSpeed
+# and initializing CANN under coverage. Keep the in-process abort tests at 60s.
+NPU_TRANSFER_TIMEOUT = 120
 
 
 def _unique_zmq_handle():
@@ -234,8 +240,23 @@ def _receiver_fn(zmq_handle, use_shm, result_queue):
 
 
 # ---------------------------------------------------------------------------
-# Test helper
+# Test helpers
 # ---------------------------------------------------------------------------
+def _wait_for_npu_transfer(sender_p, receiver_p):
+    """Share one deadline and report a failed worker even if its peer is blocked in ZMQ."""
+    pending = {p.sentinel: p for p in (sender_p, receiver_p)}
+    deadline = time.monotonic() + NPU_TRANSFER_TIMEOUT
+    while pending:
+        ready = wait(pending, timeout=max(0, deadline - time.monotonic()))
+        if not ready:
+            names = ", ".join(p.name for p in pending.values())
+            pytest.fail(f"Weight transfer timed out after {NPU_TRANSFER_TIMEOUT}s waiting for {names}")
+        for sentinel in ready:
+            process = pending.pop(sentinel)
+            process.join()
+            assert process.exitcode == 0, f"{process.name} process failed with exit code {process.exitcode}"
+
+
 def _transfer_and_validate(weight_specs, bucket_size_mb, use_shm):
     """Spawn sender + receiver processes, then validate received tensors."""
     zmq_handle = _unique_zmq_handle()
@@ -244,25 +265,35 @@ def _transfer_and_validate(weight_specs, bucket_size_mb, use_shm):
     result_queue = ctx.Queue()
 
     sender_p = ctx.Process(
+        name="Sender",
         target=_sender_fn,
         args=(zmq_handle, weight_specs, seed, bucket_size_mb, use_shm),
     )
     receiver_p = ctx.Process(
+        name="Receiver",
         target=_receiver_fn,
         args=(zmq_handle, use_shm, result_queue),
     )
 
-    # Start sender first (it binds), then receiver (it connects)
-    sender_p.start()
-    receiver_p.start()
+    try:
+        sender_p.start()
+        receiver_p.start()
+        if DEVICE_NAME == "npu":
+            _wait_for_npu_transfer(sender_p, receiver_p)
+        else:
+            sender_p.join(timeout=PROCESS_TIMEOUT)
+            receiver_p.join(timeout=PROCESS_TIMEOUT)
+            assert sender_p.exitcode == 0, f"Sender process failed with exit code {sender_p.exitcode}"
+            assert receiver_p.exitcode == 0, f"Receiver process failed with exit code {receiver_p.exitcode}"
 
-    sender_p.join(timeout=PROCESS_TIMEOUT)
-    receiver_p.join(timeout=PROCESS_TIMEOUT)
-
-    assert sender_p.exitcode == 0, f"Sender process failed with exit code {sender_p.exitcode}"
-    assert receiver_p.exitcode == 0, f"Receiver process failed with exit code {receiver_p.exitcode}"
-
-    summaries = result_queue.get(timeout=5)
+        summaries = result_queue.get(timeout=5)
+    finally:
+        for process in (sender_p, receiver_p):
+            if process.is_alive():
+                process.kill()
+                process.join()
+            process.close()
+        result_queue.close()
 
     # Regenerate expected weights on device with the same seed
     expected = _generate_weights(weight_specs, seed)

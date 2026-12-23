@@ -20,8 +20,8 @@ You need `gcloud`, `kubectl`, Docker with Buildx, the Ray CLI (`pip install "ray
 ```bash
 git clone https://github.com/verl-project/verl.git
 git clone https://github.com/verl-project/verl-hardware-plugin.git
-# 11/25/2026 HEAD of verl-hardware-plugin
-git -C verl-hardware-plugin checkout f64394fd06f7fa7d43e65c84d95d156152b69f14
+# 12/18/2026 HEAD of verl-hardware-plugin
+git -C verl-hardware-plugin checkout e599d1ac4a44505b7e50f823ad90dccf051abadb
 cd verl
 ```
 

@@ -402,6 +402,7 @@ conflicts = [
 #     override the two forks would drift; pinning sglang's window keeps one
 #     version project-wide. Move it whenever sglang's `kernels` pin moves.
 override-dependencies = [
+    "tilelang==0.1.16",
     "transformers==5.24.1",
     "tokenizers==0.23.3",
     "kernels>=0.14.1,<0.15",
