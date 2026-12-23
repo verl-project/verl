@@ -192,6 +192,63 @@ class AscendHardwareVersion(IntEnum):
     MAX_VERSION = 999
 
 
+def get_npu_hardware_version() -> AscendHardwareVersion:
+    """Identify the selected NPU without host-side driver metadata."""
+    try:
+        import torch_npu
+
+        device_name = torch_npu.npu.get_device_name()
+    except Exception:
+        return AscendHardwareVersion.NONE
+    if not device_name:
+        return AscendHardwareVersion.NONE
+    if "Ascend910_95" in device_name or "Ascend950" in device_name:
+        return AscendHardwareVersion.A5
+    if "Ascend910_93" in device_name:
+        return AscendHardwareVersion.A3
+    if "Ascend910B" in device_name or "A2G" in device_name:
+        return AscendHardwareVersion.A2
+    return AscendHardwareVersion.MAX_VERSION
+
+
+def _get_npu_board_info() -> str:
+    """Query a visible board for the driver software version."""
+
+    def query(card_id: int) -> str:
+        return subprocess.run(
+            ["npu-smi", "info", "-t", "board", "-i", str(card_id)], capture_output=True, text=True, check=True
+        ).stdout
+
+    candidates = [1]
+    first_device = os.environ.get("ASCEND_VISIBLE_DEVICES", "").partition(",")[0].strip()
+    if first_device.isdecimal():
+        # On dual-die A3 cards the device ID can be a die index.
+        device_id = int(first_device)
+        candidates.extend([device_id, device_id // 2])
+
+    failures = {}
+    for card_id in candidates:
+        if card_id in failures:
+            continue
+        try:
+            return query(card_id)
+        except subprocess.CalledProcessError as exc:
+            failures[card_id] = exc
+
+    import re
+
+    # Containers may expose only nonzero boards without a usable device list.
+    # Names such as Ascend910 and 910B4 contain a letter, unlike numeric Chip/Phy-ID and process rows.
+    info = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, check=True)
+    match = re.search(r"^\s*\|\s*(\d+)\s+\d*[A-Za-z][\w.-]*\s*\|", info.stdout, re.MULTILINE)
+    if not match:
+        raise failures[1]
+    card_id = int(match.group(1))
+    if card_id in failures:
+        raise failures[card_id]
+    return query(card_id)
+
+
 def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
     """Get the NPU chip generation, software version and CANN toolkit version.
 
@@ -202,58 +259,11 @@ def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
     Raises:
         RuntimeError: If unable to retrieve version information
     """
-    try:
-        import torch_npu
-
-        device_name = torch_npu.npu.get_device_name()
-    except Exception:
-        hardware_version = AscendHardwareVersion.NONE
-    else:
-        if "Ascend910_95" in device_name or "Ascend950" in device_name:
-            hardware_version = AscendHardwareVersion.A5
-        elif "Ascend910_93" in device_name:
-            hardware_version = AscendHardwareVersion.A3
-        elif "Ascend910B" in device_name or "A2G" in device_name:
-            hardware_version = AscendHardwareVersion.A2
-        else:
-            hardware_version = AscendHardwareVersion.MAX_VERSION
-
-    # Check npu-smi software version
-    try:
-        result = subprocess.run(
-            ["npu-smi", "info", "-t", "board", "-i", "1"], capture_output=True, text=True, check=True
-        )
-    except subprocess.CalledProcessError:
-        # Card 1 not found (common in K8s with non-consecutive device IDs)
-        # Try first device from ASCEND_VISIBLE_DEVICES env var
-        visible_devices = os.environ.get("ASCEND_VISIBLE_DEVICES")
-        if not visible_devices:
-            raise  # Re-raise original error if env var not set
-
-        try:
-            npu_id = int(visible_devices.split(",")[0])
-        except (ValueError, IndexError):
-            raise  # Re-raise original error if env var format invalid
-
-        # Retry with the first available device from K8s
-        try:
-            result = subprocess.run(
-                ["npu-smi", "info", "-t", "board", "-i", str(npu_id)], capture_output=True, text=True, check=True
-            )
-        except subprocess.CalledProcessError:
-            # On A3 machines with one-card-two-die, the device ID is a die index.
-            # Try using the physical card index (npu_id // 2) instead.
-            physical_card_id = npu_id // 2
-            result = subprocess.run(
-                ["npu-smi", "info", "-t", "board", "-i", str(physical_card_id)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
+    hardware_version = get_npu_hardware_version()
 
     # Parse software version from output
     software_version = None
-    for line in result.stdout.split("\n"):
+    for line in _get_npu_board_info().splitlines():
         if "Software Version" in line:
             # Extract version from line like: "Software Version : 25.3.rc1.2"
             parts = line.split(":")

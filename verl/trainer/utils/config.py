@@ -60,8 +60,11 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         )
     from verl.trainer.config.algorithm import RolloutCorrectionConfig
 
-    # the actor-side mirror is a plain mapping, so run the dataclass checks on it here
+    # both sides are plain mappings here, so run the dataclass checks on each
+    RolloutCorrectionConfig(**algorithm_rc)
     RolloutCorrectionConfig(**actor_rc)
+    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "bypass_mode":
+        raise ValueError("score centering requires actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode.")
     for key in ("bypass_mode", "loss_type", "rollout_is", "rollout_is_threshold"):
         if actor_rc.get(key) != algorithm_rc.get(key):
             raise ValueError(
@@ -70,14 +73,50 @@ def _validate_score_centering_config(config: DictConfig) -> None:
             )
     if config.actor_rollout_ref.actor.get("strategy") not in ("fsdp", "fsdp2", "veomni", "megatron"):
         raise ValueError("score centering requires actor_rollout_ref.actor.strategy=fsdp, fsdp2, veomni or megatron.")
-    if config.actor_rollout_ref.rollout.get("name") != "vllm":
-        raise ValueError("score centering requires actor_rollout_ref.rollout.name=vllm.")
-    if not config.actor_rollout_ref.rollout.get("topk_log_probs", 0):
+    rollout = config.actor_rollout_ref.rollout
+    if rollout.get("name") not in ("vllm", "sglang"):
+        raise ValueError("score centering requires actor_rollout_ref.rollout.name to be vllm or sglang.")
+    if rollout.get("topk_log_probs", 0) <= 0:
         raise ValueError("score centering requires actor_rollout_ref.rollout.topk_log_probs > 0.")
-    if config.actor_rollout_ref.rollout.get("temperature", 1.0) <= 0:
+    if rollout.get("temperature", 1.0) <= 0:
         raise ValueError("score centering requires stochastic training rollouts with temperature > 0.")
+    if rollout.get("name") == "sglang":
+        from verl.workers.config.rollout import (
+            validate_sglang_sampling_mask_config,
+            validate_sglang_score_centering_sampling,
+        )
+
+        top_k = rollout.get("top_k", -1)
+        validate_sglang_score_centering_sampling(
+            top_k,
+            rollout.get("top_p", 1.0),
+            temperature=rollout.get("temperature", 1.0),
+        )
+        if top_k > 0:
+            validate_sglang_sampling_mask_config(
+                mtp=rollout.get("mtp"),
+                engine_kwargs=rollout.get("engine_kwargs") or {},
+                disaggregation=rollout.get("disaggregation"),
+            )
     if (config.get("distillation") or {}).get("enabled", False):
         raise ValueError("score centering cannot be combined with distillation.")
+
+
+def _validate_triage_config(config: DictConfig) -> None:
+    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "triage":
+        return
+    if not config.actor_rollout_ref.rollout.get("calculate_log_probs", False):
+        raise ValueError("policy_loss.loss_mode='triage' requires actor_rollout_ref.rollout.calculate_log_probs=True.")
+    rc = config.algorithm.get("rollout_correction") or {}
+    if not rc.get("bypass_mode", False):
+        return
+    # In bypass mode the trainer supplies rollout log-probs as old_log_probs and skips rejection sampling.
+    actor_rc = config.actor_rollout_ref.actor.policy_loss.get("rollout_correction") or {}
+    for correction in (rc, actor_rc):
+        if correction.get("loss_type", "ppo_clip") != "ppo_clip":
+            raise ValueError("TRIAGE in bypass mode requires loss_type=ppo_clip.")
+        if correction.get("rollout_rs") is not None:
+            raise ValueError("TRIAGE in bypass mode requires rollout_rs=null.")
 
 
 def validate_config(
@@ -92,34 +131,10 @@ def validate_config(
         use_reference_policy (bool): is ref policy needed
         use_critic (bool): is critic needed
     """
-    # number of GPUs total
+    from verl.trainer.ppo.utils import validate_minibatching_config
+
+    validate_minibatching_config(config)
     n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
-
-    if not config.actor_rollout_ref.actor.use_dynamic_bsz:
-        if config.actor_rollout_ref.actor.strategy == "megatron":
-            model_parallel_size = (
-                config.actor_rollout_ref.actor.megatron.tensor_model_parallel_size
-                * config.actor_rollout_ref.actor.megatron.pipeline_model_parallel_size
-            )
-            assert (
-                n_gpus % (model_parallel_size * config.actor_rollout_ref.actor.megatron.context_parallel_size) == 0
-            ), (
-                f"n_gpus ({n_gpus}) must be divisible by model_parallel_size ({model_parallel_size}) times "
-                f"context_parallel_size ({config.actor_rollout_ref.actor.megatron.context_parallel_size})"
-            )
-            megatron_dp = n_gpus // (
-                model_parallel_size * config.actor_rollout_ref.actor.megatron.context_parallel_size
-            )
-            minimal_bsz = megatron_dp * config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu
-        else:
-            minimal_bsz = n_gpus
-
-        # 1. Check total batch size for data correctness
-        real_train_batch_size = config.data.train_batch_size * config.actor_rollout_ref.rollout.n
-        assert real_train_batch_size % minimal_bsz == 0, (
-            f"real_train_batch_size ({real_train_batch_size}) must be divisible by minimal possible batch size "
-            f"({minimal_bsz})"
-        )
 
     # A helper function to check "micro_batch_size" vs "micro_batch_size_per_gpu"
     # We throw an error if the user sets both. The new convention is "..._micro_batch_size_per_gpu".
@@ -147,6 +162,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
+    _validate_triage_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:
@@ -190,9 +206,10 @@ def validate_config(
     lora_rank = lora_config.get("rank", 0)
     if lora_rank <= 0:
         lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
-    if lora_rank > 0 and config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend") == "sharded_nixl":
+    ce_backend = config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend")
+    if lora_rank > 0 and ce_backend == "sharded_p2p":
         raise NotImplementedError(
-            "checkpoint_engine.backend='sharded_nixl' does not support LoRA: its shard export bypasses the "
+            f"checkpoint_engine.backend={ce_backend!r} does not support LoRA: its shard export bypasses the "
             "trainer-side LoRA merge and adapter export"
         )
     if lora_config.get("merge", False):

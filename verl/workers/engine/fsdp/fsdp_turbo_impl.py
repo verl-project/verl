@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from inspect import signature
-
 import torch
 
+from verl.utils.tensor import tensordict_utils as tu
+from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
@@ -38,6 +38,38 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
+        rr_cfg = getattr(self.engine_config, "router_replay", None)
+        rr_mode = (
+            rr_cfg.get("mode", "disabled") if hasattr(rr_cfg, "get") else getattr(rr_cfg, "mode", "disabled")
+        ) or "disabled"
+        rl_accel = getattr(self.fsdp_turbo_config, "rl_accelerate", None)
+        rr_plan = getattr(rl_accel, "router_replay_plan", None)
+        if rr_mode != "disabled":
+            if rr_mode not in ("R3", "rollout_routing_replay"):
+                raise ValueError(
+                    f"Unsupported fsdp_turbo router_replay.mode: {rr_mode!r}; "
+                    "FSDPTurboEngineWithLMHead only supports 'disabled' or 'R3' ('rollout_routing_replay')."
+                )
+            if rr_plan is None:
+                raise RuntimeError(
+                    "fsdp_config.router_replay.mode='R3' requires a newer FSDPTurbo providing "
+                    "rl_accelerate.router_replay_plan."
+                )
+            rr_plan.mode = "rollout_routing_replay"
+            validate_rr = getattr(self.fsdp_turbo_config, "validate_router_replay_config", None)
+            if callable(validate_rr):
+                validate_rr()
+        elif getattr(rr_plan, "enabled", False):
+            if getattr(self.engine_config, "forward_only", False):
+                # Ref workers may inherit the actor's turbo_config with router_replay_plan enabled
+                # while keeping verl router_replay disabled.
+                rr_plan.mode = "disabled"
+            else:
+                raise ValueError(
+                    "fsdp_config.turbo_config.rl_accelerate.router_replay_plan.mode is enabled, "
+                    "but actor fsdp_config.router_replay.mode is 'disabled'. "
+                    "Set +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3 so verl passes routed_experts."
+                )
         init_parallel_state(self.fsdp_turbo_config)
         self._parallel_state = get_parallel_state()
         if self._is_cp_enabled():
@@ -70,11 +102,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
         full_state = module.state_dict()
-        module = FSDPTurbo(self.fsdp_turbo_config, module).model
-        try:
-            self.pass_packed_cu_seqlens = "cu_seqlens" in signature(module.forward).parameters
-        except (TypeError, ValueError):
-            self.pass_packed_cu_seqlens = False
+        self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
+        module = self._turbo.model
+        self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
+            module
+        )
         offload_policy = None
         if self.engine_config.offload_policy or self.engine_config.forward_only:
             self._is_offload_param = False
@@ -84,6 +116,77 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
 
         return module
+
+    def prepare_model_inputs(self, micro_batch):
+        model_inputs, output_args = super().prepare_model_inputs(micro_batch)
+        if not tu.get_non_tensor_data(micro_batch, "enable_routing_replay", default=False):
+            return model_inputs, output_args
+
+        routes = micro_batch.get("routed_experts")
+        if routes is None:
+            raise ValueError(
+                "Rollout routing replay requires routed_experts from rollout.enable_rollout_routing_replay=True"
+            )
+        input_ids = micro_batch["input_ids"]
+        if routes.is_nested:
+            if (
+                routes.ndim != 4
+                or not input_ids.is_nested
+                or not torch.equal(routes.offsets().to(input_ids.offsets().device), input_ids.offsets())
+            ):
+                raise ValueError(
+                    "Rollout routing replay requires routed_experts aligned with the absolute input token positions"
+                )
+        elif routes.ndim < 3:
+            raise ValueError(
+                "Rollout routing replay requires routed_experts with at least 3 dimensions (..., num_layers, top_k)"
+            )
+
+        packed_tokens = model_inputs["input_ids"]
+        targets = (routes.values() if routes.is_nested else routes.reshape(-1, *routes.shape[-2:])).to(
+            device=packed_tokens.device, dtype=torch.int32
+        )
+        pad_size = int(output_args.get("pad_size", 0))
+        if pad_size:
+            targets = torch.cat((targets, targets.new_full((pad_size, *targets.shape[1:]), -1)), dim=0)
+        # Non-VLM CP already sliced input_ids; VLM slices post-embedding inside FSDPTurbo.
+        if self.use_ulysses_sp and packed_tokens.shape[1] != targets.shape[0]:
+            cp_size = self.ulysses_sequence_parallel_size
+            if targets.shape[0] % cp_size != 0:
+                raise ValueError(
+                    f"Rollout routing replay routes length ({targets.shape[0]}) is not divisible by "
+                    f"CP/SP size ({cp_size})."
+                )
+            if getattr(self, "ulysses_parallel_group", None) is not None:
+                cp_rank = torch.distributed.get_rank(self.ulysses_parallel_group)
+            else:
+                cp_rank = self._parallel_state.get_cp_rank()
+            chunk = targets.shape[0] // cp_size
+            targets = targets.narrow(0, cp_rank * chunk, chunk).contiguous()
+        if packed_tokens.shape[1] != targets.shape[0]:
+            raise ValueError(
+                f"Rollout routing replay routes length ({targets.shape[0]}) does not match "
+                f"packed input_ids length ({packed_tokens.shape[1]})."
+            )
+        model_inputs["routed_experts"] = targets.unsqueeze(0)
+        return model_inputs, output_args
+
+    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        weights, peft_config = super()._get_per_tensor_param(
+            layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
+        )
+        export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
+        if callable(export_weights) and (peft_config is None or not base_sync_done):
+            weights = export_weights(weights)
+        return weights, peft_config
+
+    def _get_hf_export_per_tensor_param(self):
+        weights, peft_config = super()._get_hf_export_per_tensor_param()
+        if getattr(self, "_is_lora", False):
+            export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
+            if callable(export_weights):
+                weights = export_weights(weights)
+        return weights, peft_config
 
     def _is_cp_enabled(self):
         return self._parallel_state.get_cp_group_size() > 1
@@ -155,16 +258,28 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
         grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
 
-        if scaler is not None:
-            # scaler handles inf/nan skipping internally via _check_inf_per_device.
-            scaler.step(self.optimizer)
-            scaler.update()
-        else:
-            # if grad_norm is not finite, skip the update
-            if not torch.isfinite(grad_norm):
-                print(f"WARN: grad_norm is not finite: {grad_norm}")
-                self.optimizer.zero_grad()
+        try:
+            if scaler is not None:
+                # scaler handles inf/nan skipping internally via _check_inf_per_device.
+                scaler.step(self.optimizer)
+                scaler.update()
             else:
-                self.optimizer.step()
+                # if grad_norm is not finite, skip the update
+                if not torch.isfinite(grad_norm):
+                    print(f"WARN: grad_norm is not finite: {grad_norm}")
+                    self.optimizer.zero_grad()
+                else:
+                    self.optimizer.step()
+        finally:
+            on_step_end = getattr(getattr(self, "_turbo", None), "on_step_end", None)
+            if callable(on_step_end):
+                on_step_end()
 
         return grad_norm.item()
+
+    def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
+        if device == "cpu":
+            on_step_end = getattr(getattr(self, "_turbo", None), "on_step_end", None)
+            if callable(on_step_end):
+                on_step_end()
+        return super().to(device=device, model=model, optimizer=optimizer, grad=grad)

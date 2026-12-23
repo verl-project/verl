@@ -14,8 +14,11 @@
 
 import copy
 import heapq
+import math
+from collections.abc import Sequence
 from itertools import chain
 
+import numpy as np
 import torch
 from torch import distributed as dist
 
@@ -23,27 +26,77 @@ from verl.protocol import DataProto
 from verl.utils.distributed.device import get_device_name
 from verl.utils.tensor import tensordict_utils as tu
 
+DEFAULT_WORKLOAD_LINEAR_COEFF = 24576
 
-def calculate_workload(seqlen_list: torch.Tensor) -> torch.Tensor:
-    """Calculate approximate computational workload for transformer attention.
 
-    Estimates FLOPs for dense transformer blocks based on sequence length using
-    the formula: FLOPs ≈ 12 * hidden_size² * seqlen + 2 * hidden_size * seqlen²
+def _hf_pos_int(hf_config, attr: str) -> int | None:
+    if hf_config is None:
+        return None
+    value = getattr(hf_config, attr, None)
+    if value is None:
+        value = getattr(getattr(hf_config, "text_config", None), attr, None)
+    return value if type(value) is int and value > 0 else None
 
-    The constants are calibrated for a 7B model (hidden_size=4096), yielding:
-    workload ∝ 24576 * seqlen + seqlen²
 
-    Args:
-        seqlen_list: Sequence lengths as a tensor.
+def _resolve_flops_estimator(hf_config):
+    """Resolve the same model estimator registry as FlopsCounter, without device queries."""
+    if hf_config is None:
+        return None, None
+    from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
 
-    Returns:
-        torch.Tensor: Estimated workload values proportional to actual FLOPs.
+    for config in (hf_config, getattr(hf_config, "text_config", None)):
+        model_type = getattr(config, "model_type", None)
+        estimator = ESTIMATE_FUNC.get(model_type) if isinstance(model_type, str) else None
+        if estimator is not None:
+            return estimator, config
+    return None, None
 
-    Note:
-        The returned values are relative workloads, not actual FLOP counts.
-        Useful for balancing computation across data parallel ranks.
+
+def _fallback_linear_coeff(hf_config) -> int:
+    """Use the experimental theoretical fallback for unregistered model configurations."""
+    hidden_size = _hf_pos_int(hf_config, "hidden_size")
+    if hidden_size is None:
+        return DEFAULT_WORKLOAD_LINEAR_COEFF
+    num_layers = _hf_pos_int(hf_config, "num_hidden_layers") or 1
+    layer_types = getattr(hf_config, "layer_types", None)
+    if layer_types is None:
+        layer_types = getattr(getattr(hf_config, "text_config", None), "layer_types", None)
+    full_ratio = 1.0
+    if isinstance(layer_types, list | tuple) and len(layer_types) == num_layers:
+        if any(layer_type in ("linear_attention", "sliding_attention") for layer_type in layer_types):
+            full_ratio = max(1e-3, sum(layer_type == "full_attention" for layer_type in layer_types) / num_layers)
+    elif (
+        _hf_pos_int(hf_config, "linear_num_key_heads") is not None
+        and _hf_pos_int(hf_config, "linear_num_value_heads") is not None
+    ):
+        interval = _hf_pos_int(hf_config, "full_attention_interval")
+        if interval is not None and interval > 1:
+            full_ratio = max(1e-3, (num_layers // interval) / num_layers)
+    return int(round(6.0 * hidden_size / full_ratio))
+
+
+def calculate_workload(seqlen_list: torch.Tensor, hf_config=None) -> torch.Tensor:
+    """Estimate per-sequence model FLOPs using the same workload as the KK experiments.
+
+    Registered models use their FlopsCounter estimator with one sequence and
+    delta_time=1, returning analytical TFLOPs as float64. Evaluate each distinct
+    length once, without querying accelerator throughput or moving model tensors.
+    Unknown or incomplete models use (6 * hidden_size / full_attention_ratio) *
+    length + length². Without a model config the legacy 24576 coefficient is retained.
     """
-    return 24576 * seqlen_list + seqlen_list**2
+    estimator, config = _resolve_flops_estimator(hf_config)
+    if estimator is not None:
+        lengths = seqlen_list.detach().cpu().tolist()
+        costs = {}
+        try:
+            for length in set(lengths):
+                tokens = int(length)
+                costs[length] = 0.0 if tokens <= 0 else float(estimator(config, tokens, [tokens], 1.0))
+        except Exception:
+            costs = {}
+        if costs and all(math.isfinite(cost) and cost >= 0.0 for cost in costs.values()) and max(costs.values()) > 0:
+            return torch.tensor([costs[length] for length in lengths], dtype=torch.float64, device=seqlen_list.device)
+    return _fallback_linear_coeff(hf_config) * seqlen_list + seqlen_list**2
 
 
 def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) -> list[list[int]]:
@@ -354,6 +407,8 @@ def rearrange_micro_batches(
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
     force_group_size=1,
+    sequence_length_alignment=1,
+    batch_length_alignment=1,
 ):
     """
     Split a batch into micro-batches by total token count, with optional DP sync and padding.
@@ -367,6 +422,8 @@ def rearrange_micro_batches(
         min_num_micro_batch (int, optional): force at least this many splits (pads empty ones).
         use_dynamic_bsz_balance (bool, optional): balance the computational workload between micro-batches
         force_group_size (int, optional): force consecutive samples to be in the same micro-batch (for RM training).
+        sequence_length_alignment (int): Round each sample's token cost up to this multiple.
+        batch_length_alignment (int): Reserve room for rounding the packed micro-batch to this multiple.
 
     Returns:
         List[TensorDict]: the micro-batches.
@@ -384,6 +441,14 @@ def rearrange_micro_batches(
     assert max_token_len >= max_seq_len, (
         f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
     )
+    if sequence_length_alignment <= 0 or batch_length_alignment <= 0:
+        raise ValueError("Token alignments must be positive")
+    if sequence_length_alignment != 1:
+        seq_len_effective = roundup_divisible(seq_len_effective, sequence_length_alignment)
+    # Rounding a packed batch up must not take it past the configured capacity.
+    max_token_len = max_token_len // batch_length_alignment * batch_length_alignment
+    if max_token_len == 0:
+        raise ValueError("max_token_len must accommodate at least one batch_length_alignment")
 
     # Validate force_group_size
     batch_size = len(seq_len_effective)
@@ -662,3 +727,50 @@ def get_group_balanced_partitions(
         sample_partitions.append(sorted(sample_indices))
 
     return sample_partitions
+
+
+def build_mini_batch_windows(
+    sample_groups: Sequence[Sequence[int]],
+    mini_batch_size: int,
+    shuffle_seed: int | Sequence[int] | None = None,
+) -> list[list[int]]:
+    """Split one role's real trajectories or UID groups before adding any execution padding."""
+    if not sample_groups:
+        raise ValueError("sample_groups must be non-empty")
+    if mini_batch_size <= 0:
+        raise ValueError(f"mini_batch_size must be positive, got {mini_batch_size}")
+    groups = list(sample_groups)
+    if shuffle_seed is not None:
+        order = np.random.default_rng(shuffle_seed).permutation(len(groups)).tolist()
+        groups = [groups[i] for i in order]
+    return [
+        [index for group in groups[start : start + mini_batch_size] for index in group]
+        for start in range(0, len(groups), mini_batch_size)
+    ]
+
+
+def get_window_balanced_layout(
+    workload_list: Sequence[float] | torch.Tensor,
+    windows: Sequence[Sequence[int]],
+    k_partitions: int,
+    group_size: int = 1,
+) -> list[list[list[int]]]:
+    """Assign each window once, returning window × rank lists of global sample indices."""
+    workloads = workload_list.tolist() if isinstance(workload_list, torch.Tensor) else list(workload_list)
+    layout = []
+    for window in windows:
+        if len(window) % (k_partitions * group_size):
+            raise ValueError(f"Cannot split {len(window)} rows across {k_partitions} ranks with {group_size=}")
+        groups = [window[i : i + group_size] for i in range(0, len(window), group_size)]
+        if group_size > 1 and any(
+            group[0] % group_size or list(group) != list(range(group[0], group[0] + group_size)) for group in groups
+        ):
+            raise ValueError(f"Window would split force_group_size={group_size} groups")
+        costs = [sum(workloads[i] for i in group) for group in groups]
+        samples_by_rank = []
+        for share in get_seqlen_balanced_partitions(costs, k_partitions, equal_size=True):
+            # Put smaller workloads at both ends of each rank's local window.
+            share.sort(key=lambda i: (costs[i], i))
+            samples_by_rank.append(list(chain.from_iterable(groups[i] for i in share[::2] + share[1::2][::-1])))
+        layout.append(samples_by_rank)
+    return layout

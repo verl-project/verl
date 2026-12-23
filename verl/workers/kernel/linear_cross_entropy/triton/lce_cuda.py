@@ -182,11 +182,20 @@ def set_backward_method(backward_method: BackwardEnum):
     _config._backward = backward_method
 
 
+def _select_block_size_k(hidden: torch.Tensor, use_tma: bool) -> int:
+    """Use K=64 for 16-bit TMA tiles to preserve GEMM throughput with BLOCK_SIZE_N=128.
+
+    Non-TMA (e.g. SM80) and FP32 inputs stay on K=32 to keep shared memory within SM120's
+    99 KB budget and avoid register spilling on SM80.
+    """
+    return 64 if use_tma and hidden.element_size() <= 2 else 32
+
+
 # The inner strides are deliberately left unannotated so that Triton specializes them to 1 and can prove
 # contiguity (an annotated int argument is never specialized). The outer strides keep `tl.int64` for 64-bit
 # address arithmetic.
 @triton.autotune(
-    configs=[triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32}, num_stages=3, num_warps=8)],
+    configs=[triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128}, num_stages=3, num_warps=8)],
     key=["num_tokens", "hidden_size", "vocab_size", "HAS_BIAS", "HAS_SOFTCAP"],
 )
 @triton.jit
@@ -265,11 +274,6 @@ def efficient_entropy_kernel_general_mainloop(
     # load labels for this block
     if TOPK == 1:
         labels = tl.load(labels_ptr + offs_am, mask=offs_am < num_tokens)
-    else:
-        queries = tl.arange(0, QUERY_BLOCK_SIZE)
-        query_offsets = offs_am[:, None].to(tl.int64) * TOPK + queries[None, :]
-        query_mask = (offs_am[:, None] < num_tokens) & (queries[None, :] < TOPK)
-        local_ids = tl.load(labels_ptr + query_offsets, mask=query_mask, other=-1) - rank * vocab_size
 
     # traverse over N dimension
     # _max = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
@@ -346,11 +350,20 @@ def efficient_entropy_kernel_general_mainloop(
         if TOPK == 1:
             label_mask = (offs_bn + rank * vocab_size)[None, :] == labels[:, None]
             _logprobs += tl.sum(logits * label_mask, axis=1)
-        else:
-            indices = local_ids - start_offs_bn
-            selected = tl.gather(logits, (indices & (BLOCK_SIZE_N - 1)).to(tl.int32), axis=1)
-            owned = (indices >= 0) & (indices < BLOCK_SIZE_N) & (local_ids < vocab_bound)
-            tl.store(global_logprobs_ptr + query_offsets, selected, mask=query_mask & owned)
+        elif start_offs_bn < vocab_bound:
+            tile_end = tl.minimum(start_offs_bn + BLOCK_SIZE_N, vocab_bound)
+            row_base = offs_am.to(tl.int64) * TOPK
+            row_valid = offs_am < num_tokens
+            for q_start in range(0, TOPK, QUERY_BLOCK_SIZE):
+                cols = q_start + tl.arange(0, QUERY_BLOCK_SIZE)
+                query_mask = row_valid[:, None] & (cols[None, :] < TOPK)
+                query_offsets = row_base[:, None] + cols[None, :]
+                local_ids = tl.load(labels_ptr + query_offsets, mask=query_mask, other=-1) - rank * vocab_size
+                owned = query_mask & (local_ids >= start_offs_bn) & (local_ids < tile_end)
+                if tl.max(owned.to(tl.int32)) != 0:
+                    indices = ((local_ids - start_offs_bn) & (BLOCK_SIZE_N - 1)).to(tl.int32)
+                    selected = tl.gather(logits, indices, axis=1)
+                    tl.store(global_logprobs_ptr + query_offsets, selected, mask=owned)
 
     # store maximum
     offs_max_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
@@ -375,10 +388,20 @@ def efficient_entropy_kernel_general_mainloop(
 
 
 @triton.jit
-def _store_selected_logprobs(logits_ptr, row_stride, scalar_ptr, rows, num_tokens, lse, reduction, TOPK: tl.constexpr):
+def _store_selected_logprobs(
+    logits_ptr,
+    row_stride,
+    scalar_ptr,
+    rows,
+    num_tokens,
+    maximum,
+    log_accu,
+    reduction,
+    TOPK: tl.constexpr,
+):
     row_ptrs = logits_ptr + rows * row_stride
     for q in range(TOPK):
-        selected = tl.load(row_ptrs + q, mask=rows < num_tokens, other=0.0) - lse
+        selected = (tl.load(row_ptrs + q, mask=rows < num_tokens, other=0.0) - maximum) - log_accu
         if reduction == 0:
             tl.store(row_ptrs + q, selected, mask=rows < num_tokens)
         else:
@@ -464,7 +487,8 @@ def efficient_entropy_triton_kernel_epilogue(
     # store entropy
     global_accu_ptrs = global_accu_ptr + offs_m * stride_global_accu
     tl.store(global_accu_ptrs, global_accu, mask=offs_m < num_tokens)
-    global_entropy = tl.log(global_accu) + global_max - global_entropy_b  # entropy_a
+    log_accu = tl.log(global_accu)
+    global_entropy = log_accu + (global_max - global_entropy_b)  # entropy_a
     global_entropy_ptrs = global_entropy_ptr + offs_m * stride_global_entropy
     tl.store(global_entropy_ptrs, global_entropy, mask=offs_m < num_tokens)
     _store_selected_logprobs(
@@ -473,7 +497,8 @@ def efficient_entropy_triton_kernel_epilogue(
         global_logprobs_scalar_ptr,
         offs_m,
         num_tokens,
-        global_max + tl.log(global_accu),
+        global_max,
+        log_accu,
         reduction,
         TOPK,
     )
@@ -585,7 +610,8 @@ def efficient_entropy_triton_epilogue_tp_update(
     entropy_b = tl.fdiv(entropy_b, accumulate)
     tl.store(entropy_b_ptr + offs_m * stride_entropy_b, entropy_b, mask=offs_m < num_tokens)
 
-    entropy = tl.log(accumulate) + maximum - entropy_b
+    log_accu = tl.log(accumulate)
+    entropy = log_accu + (maximum - entropy_b)
     tl.store(entropy_ptr + offs_m * stride_entropy, entropy, mask=offs_m < num_tokens)
 
     _store_selected_logprobs(
@@ -594,7 +620,8 @@ def efficient_entropy_triton_epilogue_tp_update(
         logprobs_scalar_ptr,
         offs_m,
         num_tokens,
-        maximum + tl.log(accumulate),
+        maximum,
+        log_accu,
         reduction,
         TOPK,
     )
@@ -677,8 +704,10 @@ def efficient_entropy_forward(
 
     if REDUCTION == EntropyReductionEnum._None:
         _logprobs = logprobs
-    else:
+    elif dist_process_group is None:
         _logprobs = torch.empty((num_tokens,), device=hidden.device, dtype=torch.float32)
+    else:
+        _logprobs = torch.zeros((num_tokens,), device=hidden.device, dtype=torch.float32)
 
     assert _accu.is_contiguous() and _entropy_b.is_contiguous() and _max.is_contiguous()
     assert _accu.device.type != "cpu" and _entropy_b.device.type != "cpu" and _max.device.type != "cpu"
@@ -688,9 +717,11 @@ def efficient_entropy_forward(
         def mainloop_grid(meta):
             return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * num_splits,)
 
-        # TODO: Remove QUERY_BLOCK_SIZE after https://github.com/sgl-project/sglang/pull/52061
-        # is released and adopted by verl.
-        query_block_size = triton.next_power_of_2(topk)
+        # Cap per-tile query block width so large multi-label queries (e.g. topk=129)
+        # do not hold wide [BLOCK_SIZE_M, next_pow2(topk)] tensors live across the GEMM loop.
+        query_block_size = min(triton.next_power_of_2(topk), 32)
+        use_tma = SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1
+        block_size_k = _select_block_size_k(hidden, use_tma)
         efficient_entropy_kernel_general_mainloop[mainloop_grid](
             _rank,
             hidden,
@@ -719,7 +750,8 @@ def efficient_entropy_forward(
             1.0 / temperature,
             softcap_val,
             inv_softcap_val,
-            USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+            BLOCK_SIZE_K=block_size_k,
+            USE_TMA=use_tma,
             TOPK=topk,
             QUERY_BLOCK_SIZE=query_block_size,
             HAS_BIAS=has_bias,
@@ -820,6 +852,7 @@ def efficient_entropy_forward(
 # NOTE: merge d_weight & d_hidden here, split along M & N
 @triton.jit
 def _selected_logprob_grad(
+    d_logits,
     probs,
     labels,
     d_logprobs,
@@ -832,18 +865,42 @@ def _selected_logprob_grad(
     num_tokens,
     TOPK: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    QUERY_BLOCK_SIZE: tl.constexpr = 1,
 ):
     mask = global_ids[None, :] == labels[:, None]
-    d_logits = d_logprobs[:, None] * (probs - mask)
+    d_logits += d_logprobs[:, None] * (probs - mask)
     if TOPK > 1:
-        # Each repeated ID has its own upstream gradient.
+        # Every query contributes to the softmax term, even on other TP ranks.
+        # Keep its accumulation order independent of the local matches.
         total_extra = tl.full((BLOCK_SIZE_M,), 0, tl.float32)
         for q in range(1, TOPK):
-            label = tl.load(labels_ptr + offs_am * stride_labels + q, mask=offs_am < num_tokens, other=-1)
+            if QUERY_BLOCK_SIZE == 1:
+                label = tl.load(labels_ptr + offs_am * stride_labels + q, mask=offs_am < num_tokens, other=-1)
             grad = tl.load(d_logprobs_ptr + offs_am * stride_d_logprobs + q, mask=offs_am < num_tokens, other=0.0)
             total_extra += grad
-            match = global_ids[None, :] == label[:, None]
-            d_logits += tl.where(match, grad[:, None], 0.0)
+            if QUERY_BLOCK_SIZE == 1:
+                match = global_ids[None, :] == label[:, None]
+                d_logits += tl.where(match, grad[:, None], 0.0)
+
+        if QUERY_BLOCK_SIZE > 1:
+            # For wide queries, only touch the full logits tile for local matches.
+            # Pop the first matching column per row so repeated IDs retain query order.
+            tile_start = tl.min(global_ids, axis=0)
+            tile_end = tile_start + global_ids.shape[0]
+            label_rows = labels_ptr + offs_am.to(tl.int64) * stride_labels
+            grad_rows = d_logprobs_ptr + offs_am.to(tl.int64) * stride_d_logprobs
+            for start in range(1, TOPK, QUERY_BLOCK_SIZE):
+                cols = start + tl.arange(0, QUERY_BLOCK_SIZE)
+                valid = (offs_am[:, None] < num_tokens) & (cols[None, :] < TOPK)
+                ids = tl.load(label_rows[:, None] + cols[None, :], mask=valid, other=-1)
+                pending = tl.where((ids >= tile_start) & (ids < tile_end), cols[None, :], TOPK)
+                first = tl.min(pending, axis=1)
+                while tl.min(first, axis=0) < TOPK:
+                    label = tl.load(label_rows + first, mask=first < TOPK, other=-1)
+                    grad = tl.load(grad_rows + first, mask=first < TOPK, other=0.0)
+                    d_logits += tl.where(global_ids[None, :] == label[:, None], grad[:, None], 0.0)
+                    pending = tl.where(pending == first[:, None], TOPK, pending)
+                    first = tl.min(pending, axis=1)
         d_logits -= probs * total_extra[:, None]
     return d_logits
 
@@ -1025,10 +1082,11 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
     else:
         logits *= rcp_temperature
 
-    exp_logits = tl.exp(logits - maximum[:, None])
-
+    probs = tl.exp(logits - maximum[:, None]) * accu_rcp[:, None]
+    d_logits = d_entropy[:, None] * (-probs) * (logits - entropy_b[:, None])
     d_logits = _selected_logprob_grad(
-        exp_logits * accu_rcp[:, None],
+        d_logits,
+        probs,
         labels,
         d_logprobs,
         labels_ptr,
@@ -1041,7 +1099,6 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
         TOPK,
         BLOCK_SIZE_M,
     )
-    d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
     # apply softcap chain rule and scale d_logits by temperature
     if HAS_SOFTCAP:
@@ -1356,7 +1413,7 @@ def efficient_entropy_backward_kernel_d_weight(
 @triton.autotune(
     configs=[
         triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 16},
+            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 16},
             num_stages=3,
             num_warps=8,
         ),
@@ -1513,10 +1570,11 @@ def efficient_entropy_backward_kernel_general_d_logits(
     else:
         logits *= rcp_temperature
 
-    exp_logits = tl.exp(logits - maximum[:, None])
-
+    probs = tl.exp(logits - maximum[:, None]) * accu_rcp[:, None]
+    d_logits = d_entropy[:, None] * (-probs) * (logits - entropy_b[:, None])
     d_logits = _selected_logprob_grad(
-        exp_logits * accu_rcp[:, None],
+        d_logits,
+        probs,
         labels,
         d_logprobs,
         labels_ptr,
@@ -1529,7 +1587,6 @@ def efficient_entropy_backward_kernel_general_d_logits(
         TOPK,
         BLOCK_SIZE_M,
     )
-    d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
     # apply softcap chain rule and scale d_logits by temperature
     if HAS_SOFTCAP:
@@ -1554,7 +1611,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
 @triton.autotune(
     configs=[
         triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 16},
+            {"BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 16},
             num_stages=3,
             num_warps=8,
         ),
@@ -1563,11 +1620,11 @@ def efficient_entropy_backward_kernel_general_d_logits(
 )
 @triton.jit
 def efficient_entropy_backward_kernel_general_d_logits_split_N(
-    split_idx: int,
+    vocab_start: int,
     num_tokens: int,
     hidden_size: int,
     vocab_size: int,
-    vocab_per_split: int,
+    split_width: int,
     rank: int,
     hidden_ptr,
     stride_hidden_m: tl.int64,
@@ -1602,13 +1659,14 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     GROUP_SIZE_M: tl.constexpr,
     USE_TMA: tl.constexpr,
     TOPK: tl.constexpr = 1,
+    QUERY_BLOCK_SIZE: tl.constexpr = 1,
     HAS_BIAS: tl.constexpr = False,
     COMPUTE_BIAS_GRAD: tl.constexpr = False,
     HAS_SOFTCAP: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(num_tokens, BLOCK_SIZE_M)
-    num_pid_n = tl.cdiv(vocab_per_split, BLOCK_SIZE_N)
+    num_pid_n = tl.cdiv(split_width, BLOCK_SIZE_N)
     num_pid_in_group = GROUP_SIZE_M * num_pid_n
     group_id = pid // num_pid_in_group
     first_pid_m = group_id * GROUP_SIZE_M
@@ -1618,7 +1676,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
     start_offs_am = pid_m * BLOCK_SIZE_M
     offs_am = start_offs_am + tl.arange(0, BLOCK_SIZE_M)
-    start_offs_bn = split_idx * vocab_per_split + pid_n * BLOCK_SIZE_N
+    start_offs_bn = vocab_start + pid_n * BLOCK_SIZE_N
     offs_bn = start_offs_bn + tl.arange(0, BLOCK_SIZE_N)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
 
@@ -1640,7 +1698,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
     logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-    vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
+    vocab_right_bound = vocab_start + split_width
     if USE_TMA:
         # using TMA and device-side descriptor creation
         hidden_desc = tl.make_tensor_descriptor(
@@ -1689,10 +1747,11 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     else:
         logits *= rcp_temperature
 
-    exp_logits = tl.exp(logits - maximum[:, None])
-
+    probs = tl.exp(logits - maximum[:, None]) * accu_rcp[:, None]
+    d_logits = d_entropy[:, None] * (-probs) * (logits - entropy_b[:, None])
     d_logits = _selected_logprob_grad(
-        exp_logits * accu_rcp[:, None],
+        d_logits,
+        probs,
         labels,
         d_logprobs,
         labels_ptr,
@@ -1704,8 +1763,8 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         num_tokens,
         TOPK,
         BLOCK_SIZE_M,
+        QUERY_BLOCK_SIZE,
     )
-    d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
     if HAS_SOFTCAP:
         d_logits *= (1.0 - tanh_val * tanh_val) * rcp_temperature
@@ -1714,7 +1773,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
     # filter d_logits with mask
     result_offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    mask = (offs_am[:, None] < num_tokens) & (result_offs_n[None, :] < vocab_per_split)
+    mask = (offs_am[:, None] < num_tokens) & (result_offs_n[None, :] < split_width)
 
     tl.store(
         d_logits_ptr + offs_am[:, None] * stride_d_logits_m + result_offs_n[None, :] * stride_d_logits_n, d_logits, mask
@@ -1724,6 +1783,18 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_right_bound)
         _d_bias = tl.sum(tl.where(valid_mn, d_logits, 0.0), axis=0)
         tl.atomic_add(d_bias_ptr + offs_bn, _d_bias, mask=offs_bn < vocab_right_bound)
+
+
+def _iter_d_logits_splits(hidden: torch.Tensor, vocab_size: int) -> typing.Iterator[tuple[int, torch.Tensor]]:
+    """Yield each vocabulary offset and a contiguous output view reused by the next split."""
+    num_tokens = hidden.size(0)
+    split_size = min(9504, vocab_size)
+    workspace = hidden.new_empty(num_tokens * split_size)
+    for start in range(0, vocab_size, split_size):
+        width = min(split_size, vocab_size - start)
+        # Pack the tail before launching Triton. Slicing columns after the launch would
+        # require a second [num_tokens, width] allocation to make the GEMM input contiguous.
+        yield start, workspace[: num_tokens * width].view(num_tokens, width)
 
 
 def efficient_entropy_backward(
@@ -1768,6 +1839,9 @@ def efficient_entropy_backward(
 
     num_tokens, hidden_size = hidden.shape
     topk = labels.shape[1] if labels.ndim == 2 else 1
+    # One action plus at least 32 extra queries. Halve the row tile to keep
+    # register pressure down while both probabilities and gradients are live.
+    query_block_size = 32 if topk > 32 else 1
     vocab_size, hidden_size = weight.shape
     assert hidden_size % 128 == 0
 
@@ -1806,10 +1880,6 @@ def efficient_entropy_backward(
     assert maximum.device == hidden.device and acc.device == hidden.device
     assert maximum.shape == (num_tokens,) == acc.shape
     assert maximum.device.type != "cpu" and acc.device.type != "cpu"
-
-    vocab_per_split = 1024
-    assert vocab_per_split % 128 == 0
-    num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
 
     assert entropy_b.is_contiguous() and entropy_b.device.type != "cpu"
     assert entropy_b.shape == (num_tokens,)
@@ -1870,6 +1940,8 @@ def efficient_entropy_backward(
             def d_logits_grid(meta):
                 return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * triton.cdiv(vocab_size, meta["BLOCK_SIZE_N"]),)
 
+            use_tma = SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1
+            block_size_k = _select_block_size_k(hidden, use_tma)
             efficient_entropy_backward_kernel_general_d_logits[d_logits_grid](
                 num_tokens,
                 hidden_size,
@@ -1902,7 +1974,8 @@ def efficient_entropy_backward(
                 1.0 / temperature,
                 softcap_val,
                 inv_softcap_val,
-                USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+                BLOCK_SIZE_K=block_size_k,
+                USE_TMA=use_tma,
                 TOPK=topk,
                 HAS_BIAS=has_bias,
                 COMPUTE_BIAS_GRAD=need_bias_grad,
@@ -1915,22 +1988,22 @@ def efficient_entropy_backward(
             raise AssertionError("Triton is required for efficient entropy kernel")
 
     elif _config._backward == BackwardEnum._Split_Dlogits_N:
-        vocab_per_split = 9504
-        num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
-
-        _d_logits = torch.empty((num_tokens, vocab_per_split), device=hidden.device, dtype=hidden.dtype).contiguous()
-        assert _d_logits.is_contiguous()
 
         def d_logits_grid(meta):
-            return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * triton.cdiv(vocab_per_split, meta["BLOCK_SIZE_N"]),)
+            rows = triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"])
+            cols = triton.cdiv(meta["split_width"], meta["BLOCK_SIZE_N"])
+            return (rows * cols,)
 
-        for split_idx in range(num_splits):
+        use_tma = SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1
+        block_size_k = _select_block_size_k(hidden, use_tma)
+        for vocab_start, _d_logits in _iter_d_logits_splits(hidden, vocab_size):
+            split_width = _d_logits.size(1)
             efficient_entropy_backward_kernel_general_d_logits_split_N[d_logits_grid](
-                split_idx,
+                vocab_start,
                 num_tokens,
                 hidden_size,
                 vocab_size,
-                vocab_per_split,
+                split_width,
                 _rank,
                 hidden,
                 hidden.stride(0),
@@ -1959,26 +2032,27 @@ def efficient_entropy_backward(
                 1.0 / temperature,
                 softcap_val,
                 inv_softcap_val,
-                USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+                BLOCK_SIZE_K=block_size_k,
+                USE_TMA=use_tma,
                 TOPK=topk,
+                QUERY_BLOCK_SIZE=query_block_size,
+                BLOCK_SIZE_M=64 if query_block_size > 1 else 128,
                 HAS_BIAS=has_bias,
                 COMPUTE_BIAS_GRAD=need_bias_grad,
                 HAS_SOFTCAP=has_softcap,
             )
 
-            if split_idx == (num_splits - 1):
-                vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size) - split_idx * vocab_per_split
-                _d_logits = _d_logits[:, :vocab_right_bound].contiguous()
-
-            weight_slice = slice(split_idx * vocab_per_split, (split_idx + 1) * vocab_per_split)
+            weight_slice = slice(vocab_start, vocab_start + split_width)
             if accumulate_chunks_fp32:
                 torch.addmm(d_hidden, _d_logits, weight[weight_slice], out_dtype=torch.float32, out=d_hidden)
-            elif split_idx == 0:
+            elif vocab_start == 0:
                 torch.matmul(_d_logits, weight[weight_slice], out=d_hidden)
             else:
                 d_hidden += torch.matmul(_d_logits, weight[weight_slice])
             torch.matmul(_d_logits.T, hidden, out=d_weight[weight_slice])
         if accumulate_chunks_fp32:
+            # Release the last workspace view before allocating the low-precision output.
+            del _d_logits
             d_hidden = d_hidden.to(hidden.dtype)
 
     elif _config._backward == BackwardEnum._Split_Dlogits_M:

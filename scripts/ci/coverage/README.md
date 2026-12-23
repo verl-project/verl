@@ -6,11 +6,11 @@
 flowchart TD
   subgraph daily["Daily collection · learn what each workflow exercises"]
     trigger["Daily at 15:00 UTC or manual run"]
-    trigger --> workloads["Run workloads with coverage on<br/>3 pilot workflows"]
+    trigger --> workloads["Run workloads with coverage on<br/>14 workflows"]
     workloads --> plan["Each job reads its YAML to find marked test steps"]
     plan --> trace["Run each marked step and record the verl code<br/>executed by instrumented Python processes"]
     trace --> pack["Package per-step coverage and status for each job<br/>Keep available data even after a failure"]
-    pack --> combine["Gather this run's archives<br/>Keep the latest attempt per job and verify its commit"]
+    pack --> combine["Gather this run's archives<br/>Keep the latest available attempt per job and verify its commit"]
     combine --> build["Bundle the matching source and build a map:<br/>workflow → code it exercised"]
     build --> baseline[("Publish validated map, source and index<br/>Retain for 14 days")]
   end
@@ -36,9 +36,20 @@ flowchart TD
 
 | Reusable workflow | Daily collection call | PR path rules | PR workflow call |
 | --- | --- | --- | --- |
+| [e2e_ascend.yml](../../../.github/workflows/e2e_ascend.yml) | Configured | Yes | Yes |
+| [e2e_ppo_trainer_megatron_sglang_2_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_megatron_sglang_2_ascend.yml) | Configured | Yes | Yes |
+| [e2e_ppo_trainer_megatron_sglang_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_megatron_sglang_ascend.yml) | Configured | Yes | Yes |
+| [e2e_ppo_trainer_megatron_vllm_2_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_megatron_vllm_2_ascend.yml) | Configured | Yes | Yes |
 | [e2e_ppo_trainer_megatron_vllm_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_megatron_vllm_ascend.yml) | Configured | Yes | Yes |
+| [e2e_ppo_trainer_veomni_vllm_ascend.yml](../../../.github/workflows/e2e_ppo_trainer_veomni_vllm_ascend.yml) | Configured | Yes | Yes |
 | [e2e_sft_llm_ascend.yml](../../../.github/workflows/e2e_sft_llm_ascend.yml) | Configured | Yes | Yes |
+| [e2e_v1_separate_async_ascend.yml](../../../.github/workflows/e2e_v1_separate_async_ascend.yml) | Configured | Yes | Yes |
+| [model_ascend.yml](../../../.github/workflows/model_ascend.yml) | Configured | Yes | Yes |
+| [npu_unit_tests.yml](../../../.github/workflows/npu_unit_tests.yml) | Configured | Yes | Yes |
+| [reward_model_sglang_ascend.yml](../../../.github/workflows/reward_model_sglang_ascend.yml) | Configured | Yes | Yes |
 | [reward_model_vllm_ascend.yml](../../../.github/workflows/reward_model_vllm_ascend.yml) | Configured | Yes | Yes |
+| [sgl_ascend.yml](../../../.github/workflows/sgl_ascend.yml) | Configured | Yes | Yes |
+| [vllm_ascend.yml](../../../.github/workflows/vllm_ascend.yml) | Configured | Yes | Yes |
 
 </details>
 
@@ -46,7 +57,7 @@ flowchart TD
 
 ## How selection works
 
-The daily run answers “Which parts of verl did each workflow exercise?” The PR run asks “Which workflows exercised code this PR changes, and which workflows do our path rules require?” Only the three workflows listed above participate in this pilot. Other Ascend workflows use their existing triggers. The unit of selection is a whole GitHub Actions workflow. A selected workflow runs its usual jobs and tests.
+The daily run answers “Which parts of verl did each workflow exercise?” The PR run asks “Which workflows exercised code this PR changes, and which workflows do our path rules require?” The unit of selection is a whole GitHub Actions workflow. A selected workflow runs its usual jobs and tests.
 
 The daily collector calls the original Ascend workflows with `coverage_mode: true`. Each reusable workflow owns its jobs, environments, and commands, so editing a workload updates both daily collection and normal PR runs. The collector uses the verl adapter in `lb-actions/precision-test` to build the map once per collection and publishes it as `ascend-precision-map-<run-attempt>`.
 
@@ -68,7 +79,7 @@ Workload steps use a shared shell wrapper
 shell: python scripts/ci/coverage/collect.py run step-06 {0}
 ```
 
-Each reusable workflow sets `VERL_COVERAGE_ENABLED` from `inputs.coverage_mode`. In normal mode the wrapper immediately executes `sh -e` without importing coverage or PyYAML or stopping Ray. Expressions are kept out of the step-level `shell` field.
+Each reusable workflow sets `VERL_COVERAGE_ENABLED` from `inputs.coverage_mode`. In normal mode the wrapper executes `sh -e` without importing coverage or PyYAML or stopping Ray. For steps that originally used `shell: bash`, append `--bash` after `{0}` to preserve Bash and `pipefail` in normal mode. Coverage mode always uses Bash. Keep expressions out of the step-level `shell` field.
 
 When adding a workload step, use this shell with a unique step ID in that job. The command itself stays in the step's single `run` block. Data preparation, setup and cleanup steps must not use the coverage shell. Existing commands, environments and parameters can be edited normally without changing the collector. A new job needs the optional setup/package/upload steps and coverage shells; a completely new workflow also needs one `uses` entry in the caller.
 
@@ -86,7 +97,7 @@ Original failure and dependency behavior is retained. Following a failure, later
 
 ## Artifacts
 
-Each executed job retains a GitHub Actions artifact for 14 days, named `ascend-coverage-<workflow.yml>-<job-id>-<run-attempt>`. The tar contains
+Each executed job uploads a temporary GitHub Actions artifact named `ascend-coverage-<workflow.yml>-<job-id>-<run-attempt>`. The tar contains
 
 ```text
 manifest.json
@@ -102,7 +113,7 @@ The source SHA, run/attempt, original workflow/job, step identities, aggregate p
 
 ## Combined archive
 
-The final `aggregate_coverage` job waits for every workload workflow, including failed or skipped calls, and downloads available job artifacts. It publishes `ascend-coverage-combined-<run-attempt>` containing one `coverage.tar.gz` with this layout
+The final `aggregate_coverage` job waits for every workload workflow, including failed or skipped calls, and downloads available job artifacts across attempts of the same run. It builds a local `coverage.tar.gz` for the map builder with this layout
 
 ```text
 index.json
@@ -113,4 +124,4 @@ covstub/verl/...
 
 The combined archive keeps one shared source snapshot at `covstub/verl/`, beside `workflows/`. The top-level `covstub` field in `index.json` points to it. Aggregation creates this snapshot once using `git archive` from the run's exact source SHA in its checkout. Each selected job's manifest must match that SHA. Individual job artifacts do not include source snapshots; redundant snapshots from older attempts are ignored. The snapshot contains committed source, not any uncommitted changes made by workloads. All retained job files live under their workflow/job directory. `index.json` maps every called workflow filename to its caller result and available jobs, then each job to its manifest and step directories. Failed or skipped workflows with no artifacts remain in the index with `artifacts_present: false`. Partial job manifests retain their original completeness status; successfully bundling them does not certify coverage.
 
-On a partial rerun, the latest available artifact for each job is used, including previous attempts of this same run when a job was not rerun. Each selected attempt is recorded. Run IDs and source SHAs must match; duplicate artifacts for the same workflow/job/attempt are rejected. No available archives is an error. The individual artifacts and combined artifact are retained for 14 days. When adding a caller workflow, also add it to the aggregate job's `needs` list.
+After all workloads succeed and a complete map is published, a separate cleanup job deletes the run's temporary workload artifacts across all attempts. Otherwise, each archive remains available for two days from upload. Within that window, **Re-run failed jobs** can reuse the latest available archive for each job that did not rerun. Once required archives expire, use **Re-run all jobs** or dispatch a fresh collection to rebuild the full map. The published precision map, source snapshot and index are retained together for 14 days. When adding a caller workflow, also add it to the aggregate job's `needs` list.

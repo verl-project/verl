@@ -1,0 +1,708 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Which RDMA NIC a rank should use, and whether the ones it can see are real.
+
+Two operational facts from running this in containers, both of which cost a run to find:
+
+* a container given RoCE VFs that were never mapped still shows the devices, with all-zero GID
+  tables. UCX opens them anyway and dies in ``uct_iface_open(rc_verbs/mlx5_bond_7:1): Address
+  not valid``, taking ``nixl_agent()`` with it.
+* sysfs is not namespaced: a container also sees the host's own NICs, GIDs included, without
+  their ``/dev/infiniband/uverbs*`` device. Binding UCX to one of those (``UCX_NET_DEVICES``
+  also hides every TCP interface) leaves it no transport at all: ``NIXL_ERR_BACKEND``.
+* when every bond is visible to every rank, each reader gets 1.3-2.1 GiB/s; binding one NIC per
+  local rank gets 20-28 GiB/s.
+
+Kept apart from the backends so a host without any RDMA library can still answer the question.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import ipaddress
+import json
+import logging
+import os
+import platform
+import re
+import socket
+import struct
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "IB_ROOT",
+    "PCI_ROOT",
+    "configure_ucx",
+    "local_rdma_devices",
+    "rdma_device_ipv4",
+    "resolve_npu_roce_ip",
+    "select_rdma_device",
+]
+
+IB_ROOT = "/sys/class/infiniband"
+DEV_ROOT = "/dev/infiniband"
+PCI_ROOT = "/sys/bus/pci/devices"
+_PCI_BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
+_RATE_RE = re.compile(r"(\d+(?:\.\d+)?)")
+
+
+def _natural(path: Path) -> list:
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name)]
+
+
+def _mapped_devices(root: Path, dev_root: Path) -> Optional[set[str]]:
+    """IB devices whose uverbs character device exists here; None if sysfs does not say."""
+    verbs = root.parent / "infiniband_verbs"
+    if not verbs.is_dir():
+        return None
+    mapped = set()
+    for ibdev in verbs.glob("uverbs*/ibdev"):
+        try:
+            if (dev_root / ibdev.parent.name).exists():
+                mapped.add(ibdev.read_text().strip())
+        except OSError:
+            continue
+    return mapped
+
+
+def _active(port: Path) -> bool:
+    try:
+        return "ACTIVE" in (port / "state").read_text()
+    except OSError:
+        return True  # no state file to go by: let the GID decide
+
+
+def local_rdma_devices(root: str = IB_ROOT, dev_root: str = DEV_ROOT) -> list[str]:
+    """``"<device>:<port>"`` of every local port that is mapped, active and has a usable GID,
+    in natural device order (``mlx5_2`` before ``mlx5_10``)."""
+    usable = []
+    root_path = Path(root)
+    mapped = _mapped_devices(root_path, Path(dev_root))
+    for device in sorted(root_path.glob("*"), key=_natural) if root_path.is_dir() else []:
+        if mapped is not None and device.name not in mapped:
+            continue
+        ports = device / "ports"
+        for port in sorted(ports.glob("*"), key=_natural) if ports.is_dir() else []:
+            if _active(port) and _has_gid(port / "gids"):
+                usable.append(f"{device.name}:{port.name}")
+                break
+    return usable
+
+
+def _has_gid(gids: Path) -> bool:
+    for gid in sorted(gids.glob("*")) if gids.is_dir() else []:
+        try:
+            value = gid.read_text().strip()
+        except OSError:
+            continue
+        if value and set(value) - set("0:"):
+            return True
+    return False
+
+
+def _port_rate_gbps(port: Path) -> float:
+    """Link rate in Gb/s parsed from ``<port>/rate`` (e.g. ``400 Gb/sec (4X NDR)``), or 0.0."""
+    try:
+        match = _RATE_RE.search((port / "rate").read_text())
+        return float(match.group(1)) if match else 0.0
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _device_rate_gbps(dev_port: str, root: Path) -> float:
+    dev_name, port_name = dev_port.split(":", 1) if ":" in dev_port else (dev_port, "1")
+    return _port_rate_gbps(root / dev_name / "ports" / port_name)
+
+
+def _prefer_max_rate(devices: list[str], root: Path) -> list[str]:
+    """Keep only devices matching the highest advertised link rate when rates are reported."""
+    if len(devices) <= 1:
+        return devices
+    rated = [(dev_port, _device_rate_gbps(dev_port, root)) for dev_port in devices]
+    max_rate = max(rate for _, rate in rated)
+    if max_rate <= 0.0:
+        return devices
+    return [dev_port for dev_port, rate in rated if rate == max_rate]
+
+
+def _netdev_ipv4(ifname: str) -> Optional[str]:
+    """IPv4 address of Linux network interface ``ifname`` via ``SIOCGIFADDR``, or None."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            packed = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", ifname[:15].encode("utf-8")))
+            addr = ipaddress.IPv4Address(packed[20:24])
+            if not (addr.is_unspecified or addr.is_loopback or addr.is_link_local):
+                return str(addr)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def rdma_device_ipv4(dev_port: str, root: str = IB_ROOT) -> Optional[str]:
+    """First usable IPv4 address bound to RDMA device ``<dev>[:<port>]``, or None.
+
+    Checks IPv4-mapped RoCE GIDs under ``<root>/<dev>/ports/<port>/gids/*`` first (matching
+    HIXL's ``IbverbsProxy::GetNicIpv4ByName``), then falls back to querying the associated
+    Linux netdev under ``<root>/<dev>/device/net/*``.
+    """
+    dev_name, port_name = dev_port.split(":", 1) if ":" in dev_port else (dev_port, "1")
+    root_path = Path(root)
+    gids = root_path / dev_name / "ports" / port_name / "gids"
+    for gid in sorted(gids.glob("*"), key=_natural) if gids.is_dir() else []:
+        try:
+            raw = gid.read_text().strip()
+        except OSError:
+            continue
+        if not raw or not (set(raw) - set("0:")):
+            continue
+        try:
+            mapped = ipaddress.IPv6Address(raw).ipv4_mapped
+        except ValueError:
+            continue
+        if mapped is not None and not (mapped.is_unspecified or mapped.is_loopback or mapped.is_link_local):
+            return str(mapped)
+
+    net_dir = root_path / dev_name / "device" / "net"
+    if net_dir.is_dir():
+        for iface in sorted(net_dir.iterdir(), key=_natural):
+            ip = _netdev_ipv4(iface.name)
+            if ip:
+                return ip
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _load_libascendcl() -> Optional[ctypes.CDLL]:
+    """Load CANN ``libascendcl.so`` from loader path or standard Ascend directories."""
+    try:
+        return ctypes.CDLL("libascendcl.so")
+    except OSError:
+        pass
+    machine = platform.machine()
+    triplet = {"x86_64": "x86_64-linux", "aarch64": "aarch64-linux"}.get(machine, f"{machine}-linux")
+    roots: list[str] = []
+    home = os.environ.get("ASCEND_HOME_PATH", "").strip()
+    if home:
+        roots.append(home)
+    roots.extend(("/usr/local/Ascend/ascend-toolkit/latest", "/usr/local/Ascend/nnrt/latest"))
+    for root in roots:
+        for sub in ("lib64", os.path.join(triplet, "lib64")):
+            path = os.path.join(root, sub, "libascendcl.so")
+            if os.path.isfile(path):
+                try:
+                    return ctypes.CDLL(path)
+                except OSError:
+                    continue
+    return None
+
+
+def _acl_call_int32(lib: Any, symbol: str, dev_id: int) -> Optional[int]:
+    fn = getattr(lib, symbol, None)
+    if fn is None:
+        return None
+    try:
+        fn.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_int32)]
+        fn.restype = ctypes.c_int32
+    except (AttributeError, TypeError):
+        pass
+    out = ctypes.c_int32(-1)
+    try:
+        ret = int(fn(ctypes.c_int32(dev_id), ctypes.byref(out)))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("P2P: %s(%d) raised: %s", symbol, dev_id, exc)
+        return None
+    if ret != 0 or out.value < 0:
+        logger.warning("P2P: %s(%d) failed (ret=%d, out=%d)", symbol, dev_id, ret, out.value)
+        return None
+    return int(out.value)
+
+
+def _acl_resolve_npu_ids(user_dev_id: int) -> tuple[Optional[int], Optional[int]]:
+    """Resolve ``(phy_dev_id, logic_dev_id)`` from ``user_dev_id`` via CANN ``libascendcl.so``.
+
+    Matches vLLM-Ascend / HIXL / Mooncake: resolves through CANN runtime APIs rather than
+    parsing ``ASCEND_RT_VISIBLE_DEVICES`` so both process visibility and container remapping
+    (e.g. ``ASCEND_VISIBLE_DEVICES``) are handled authoritatively.
+    """
+    lib = _load_libascendcl()
+    if lib is None:
+        return None, None
+    logic_id = _acl_call_int32(lib, "aclrtGetLogicDevIdByUserDevId", user_dev_id)
+    phy_id = _acl_call_int32(lib, "aclrtGetPhyDevIdByUserDevId", user_dev_id)
+    if phy_id is None and logic_id is not None:
+        phy_id = _acl_call_int32(lib, "aclrtGetPhyDevIdByLogicDevId", logic_id)
+    return phy_id, logic_id
+
+
+def _active_npu_device() -> Optional[int]:
+    try:
+        import torch
+
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            return int(torch.npu.current_device())
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _resolve_npu_device_ids(device_id: Optional[int] = None) -> tuple[Optional[int], int, Optional[int]]:
+    """Resolve ``(phy_id, user_id, logic_id)`` for an Ascend NPU process.
+
+    Never parses ``ASCEND_RT_VISIBLE_DEVICES``: when an NPU runtime is active (or ``device_id``
+    is explicitly provided), translates ``user_id`` through CANN ACL APIs. Falls back to
+    ``LOCAL_RANK`` / ``RANK`` only on CPU-only processes without an active NPU runtime.
+    """
+    if device_id is not None:
+        user_id = int(device_id)
+        has_npu = True
+    else:
+        active = _active_npu_device()
+        if active is not None:
+            user_id = active
+            has_npu = True
+        else:
+            has_npu = False
+            env_local_rank = os.environ.get("LOCAL_RANK")
+            if env_local_rank is not None and env_local_rank.strip() != "":
+                user_id = int(env_local_rank)
+            else:
+                user_id = int(os.environ.get("RANK", 0) or 0)
+
+    phy_id, logic_id = _acl_resolve_npu_ids(user_id) if has_npu else (None, None)
+    # An ordinal is a balancing hint, not a physical-table key when ACL translation fails.
+    return phy_id, user_id, logic_id
+
+
+@functools.lru_cache(maxsize=1)
+def _load_nvml() -> Optional[ctypes.CDLL]:
+    """Load and initialize NVIDIA ``libnvidia-ml.so.1`` once per process, or None."""
+    try:
+        lib = ctypes.CDLL("libnvidia-ml.so.1")
+        init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
+        if init_fn is None:
+            return None
+        init_fn.restype = ctypes.c_int
+        if int(init_fn()) != 0:
+            return None
+        return lib
+    except OSError:
+        return None
+
+
+@functools.lru_cache(maxsize=32)
+def _nvml_physical_index(pci_bdf: str) -> Optional[int]:
+    """Host physical GPU index for ``pci_bdf`` via NVML, or None if unavailable."""
+    if not pci_bdf:
+        return None
+    lib = _load_nvml()
+    if lib is None:
+        return None
+    get_handle = getattr(lib, "nvmlDeviceGetHandleByPciBusId_v2", None) or getattr(
+        lib, "nvmlDeviceGetHandleByPciBusId", None
+    )
+    get_index = getattr(lib, "nvmlDeviceGetIndex", None)
+    if get_handle is None or get_index is None:
+        return None
+    try:
+        get_handle.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        get_handle.restype = ctypes.c_int
+        get_index.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+        get_index.restype = ctypes.c_int
+    except (AttributeError, TypeError):
+        pass
+    handle = ctypes.c_void_p()
+    try:
+        if int(get_handle(pci_bdf.encode("ascii"), ctypes.byref(handle))) != 0:
+            return None
+        idx = ctypes.c_uint()
+        if int(get_index(handle, ctypes.byref(idx))) != 0:
+            return None
+        return int(idx.value)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _npu_smi_chip_table() -> tuple[str, dict[int, tuple[int, int, bool]]]:
+    """Parse ``npu-smi info -m`` into ``(id_kind, {id: (card_id, chip_id, is_multi_chip)})``."""
+    try:
+        res = subprocess.run(["npu-smi", "info", "-m"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return "card", {}
+    if res.returncode != 0:
+        return "card", {}
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not lines:
+        return "card", {}
+
+    header = [col.strip() for col in re.split(r"\s{2,}|\t+", lines[0]) if col.strip()]
+    col_idx = {name: i for i, name in enumerate(header)}
+    npu_id_idx = col_idx.get("NPU ID")
+    if npu_id_idx is None:
+        return "card", {}
+    chip_id_idx = col_idx.get("Chip ID")
+    if "Chip Logic ID" in col_idx:
+        id_kind = "logic"
+        key_idx: Optional[int] = col_idx["Chip Logic ID"]
+    elif "Chip Phy-ID" in col_idx:
+        id_kind = "phy"
+        key_idx = col_idx["Chip Phy-ID"]
+    else:
+        id_kind = "card"
+        key_idx = None
+
+    entries: list[tuple[int, int, int]] = []
+    chips_per_card: dict[int, int] = {}
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) <= npu_id_idx or not parts[npu_id_idx].isdigit():
+            continue
+        card_id = int(parts[npu_id_idx])
+        chip_id = 0
+        if chip_id_idx is not None and len(parts) > chip_id_idx and parts[chip_id_idx].isdigit():
+            chip_id = int(parts[chip_id_idx])
+        if key_idx is not None:
+            if len(parts) <= key_idx or not parts[key_idx].isdigit():
+                continue
+            row_id = int(parts[key_idx])
+        else:
+            row_id = card_id
+        entries.append((row_id, card_id, chip_id))
+        chips_per_card[card_id] = chips_per_card.get(card_id, 0) + 1
+    return id_kind, {row_id: (card_id, chip_id, chips_per_card[card_id] > 1) for row_id, card_id, chip_id in entries}
+
+
+def _npu_smi_chip_map() -> dict[int, tuple[int, int, bool]]:
+    """Map NPU physical/logic chip index to ``(card_id, chip_id, is_multi_chip)`` via ``npu-smi info -m``."""
+    return _npu_smi_chip_table()[1]
+
+
+_npu_smi_chip_map.cache_clear = _npu_smi_chip_table.cache_clear  # type: ignore[attr-defined]
+
+
+@functools.lru_cache(maxsize=32)
+def _npu_pci_bdf_for_id(phys_npu_id: Optional[int], logic_npu_id: Optional[int] = None) -> Optional[str]:
+    """PCIe BDF (``dddd:bb:dd.f``) of Ascend NPU ``(phys_npu_id, logic_npu_id)`` via ``npu-smi``, or None."""
+    id_kind, chip_map = _npu_smi_chip_table()
+    if not chip_map:
+        return None
+    lookup_key = logic_npu_id if id_kind == "logic" else phys_npu_id
+    if lookup_key is None or lookup_key not in chip_map:
+        return None
+
+    card_id, chip_id, multi_chip = chip_map[lookup_key]
+    cmds: list[list[str]] = []
+    if multi_chip:
+        cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id), "-c", str(chip_id)])
+    cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id)])
+
+    for cmd in cmds:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if res.returncode != 0:
+            continue
+        for line in res.stdout.splitlines():
+            if "PCIe Bus Info" in line:
+                bdf = line.split()[-1].strip().lower()
+                if _PCI_BDF_RE.match(bdf):
+                    return bdf
+    return None
+
+
+def _current_gpu_pci_bdf() -> Optional[str]:
+    """PCIe BDF (``dddd:bb:dd.0``) of the active CUDA/ROCm device, or None if unavailable."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        domain = getattr(props, "pci_domain_id", None)
+        bus = getattr(props, "pci_bus_id", None)
+        device = getattr(props, "pci_device_id", None)
+        if domain is None or bus is None or device is None or (domain == 0 and bus == 0 and device == 0):
+            return None
+        return f"{int(domain):04x}:{int(bus):02x}:{int(device):02x}.0"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _read_numa_node(pci_dev: Path) -> Optional[int]:
+    try:
+        val = int((pci_dev / "numa_node").read_text().strip())
+        return val if val >= 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _common_pci_depth(a: Path, b: Path) -> int:
+    """Shared leading PCIe hierarchy depth starting from the ``pciXXXX:YY`` root bridge segment."""
+
+    def _pci_parts(path: Path) -> tuple[str, ...]:
+        parts = path.parts
+        for i, part in enumerate(parts):
+            if part.startswith("pci") and ":" in part:
+                return parts[i:]
+        return ()
+
+    depth = 0
+    for x, y in zip(_pci_parts(a), _pci_parts(b), strict=False):
+        if x != y:
+            break
+        depth += 1
+    return depth
+
+
+def _nearest_rdma_devices(devices: list[str], root: Path, gpu_bdf: str, pci_root: Path) -> list[str]:
+    """Subset of ``devices`` closest in PCIe / NUMA topology to ``gpu_bdf``, or ``[]`` if unknown."""
+    gpu_link = pci_root / gpu_bdf
+    if not gpu_link.exists():
+        return []
+    try:
+        gpu_path = gpu_link.resolve(strict=True)
+    except OSError:
+        return []
+    gpu_numa = _read_numa_node(gpu_path)
+
+    scored: list[tuple[tuple[int, int, float], str]] = []
+    for dev_port in devices:
+        dev_name = dev_port.split(":", 1)[0]
+        try:
+            nic_path = (root / dev_name / "device").resolve(strict=True)
+        except OSError:
+            continue
+        depth = _common_pci_depth(gpu_path, nic_path)
+        nic_numa = _read_numa_node(nic_path)
+        same_numa = 1 if (gpu_numa is not None and nic_numa is not None and gpu_numa == nic_numa) else 0
+        rate = _device_rate_gbps(dev_port, root)
+        scored.append(((depth, same_numa, rate), dev_port))
+
+    if not scored:
+        return []
+    best_score = max(score for score, _ in scored)
+    if best_score[:2] == (0, 0):
+        return []
+    return [dev_port for score, dev_port in scored if score == best_score]
+
+
+def _active_gpu_device() -> Optional[int]:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _resolve_gpu_physical_rank(pci_bdf: Optional[str] = None) -> int:
+    """Resolve the process's physical GPU index on the node.
+
+    Queries NVML ``nvmlDeviceGetHandleByPciBusId`` → ``nvmlDeviceGetIndex`` when a PCIe BDF is
+    available (authoritative across ``CUDA_VISIBLE_DEVICES`` integer/UUID isolation and container
+    remapping). Never parses ``CUDA_VISIBLE_DEVICES``; falls back to the active GPU ordinal,
+    ``LOCAL_RANK``, or ``RANK`` when NVML is unavailable.
+    """
+    if pci_bdf:
+        nvml_idx = _nvml_physical_index(pci_bdf)
+        if nvml_idx is not None:
+            return nvml_idx
+
+    active = _active_gpu_device()
+    if active is not None and active > 0:
+        return active
+    env_local_rank = os.environ.get("LOCAL_RANK")
+    if env_local_rank is not None and env_local_rank.strip() != "":
+        return int(env_local_rank)
+    if active is not None:
+        return active
+    return int(os.environ.get("RANK", 0) or 0)
+
+
+def _select_from_devices(
+    devices: list[str],
+    root: str,
+    *,
+    pci_root: str = PCI_ROOT,
+    pci_bdf: Optional[str] = None,
+    phys_rank: int | Callable[[], int] = 0,
+) -> Optional[str]:
+    if not devices:
+        return None
+    root_path = Path(root)
+    candidates = _nearest_rdma_devices(devices, root_path, pci_bdf, Path(pci_root)) if pci_bdf else []
+    if not candidates:
+        candidates = _prefer_max_rate(devices, root_path)
+    if len(candidates) == 1:
+        return candidates[0]
+    rank = phys_rank() if callable(phys_rank) else phys_rank
+    return candidates[rank % len(candidates)]
+
+
+def select_rdma_device(
+    root: str = IB_ROOT,
+    dev_root: str = DEV_ROOT,
+    *,
+    pci_root: str = PCI_ROOT,
+    gpu_pci_bdf: Optional[str] = None,
+) -> Optional[str]:
+    """The one NIC this process should use, or None when the host has no usable RDMA device.
+
+    Auto-detects the nearest usable NIC to the active GPU via sysfs PCIe / NUMA topology
+    (breaking ties by link rate and NVML physical GPU index), falling back to the highest-rate
+    devices indexed by NVML physical GPU index or ``LOCAL_RANK`` / ``RANK``.
+    """
+    devices = local_rdma_devices(root, dev_root)
+    if not devices:
+        return None
+    bdf = gpu_pci_bdf if gpu_pci_bdf is not None else _current_gpu_pci_bdf()
+    return _select_from_devices(
+        devices,
+        root,
+        pci_root=pci_root,
+        pci_bdf=bdf,
+        phys_rank=lambda: _resolve_gpu_physical_rank(pci_bdf=bdf),
+    )
+
+
+def _nic_name_from_topo_file(path: str, user_device_id: int) -> Optional[str]:
+    """Look up preferred RDMA NIC name in a HIXL ``nic_topo.json`` file.
+
+    Matches HIXL's ``comm_resource_config.nic_topo_path`` contract: keys are
+    ``npu:<user_device_id>`` (the process-visible ordinal from ``aclrtGetDevice``), formatted as
+    ``{"npu:<user_device_id>": [["<nic_name>"], []], ...}``.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("P2P: failed to read NIC topo file %s: %s", path, exc)
+        return None
+    if not isinstance(data, dict):
+        logger.warning("P2P: NIC topo file %s must contain a JSON object", path)
+        return None
+    entry = data.get(f"npu:{user_device_id}")
+    if (
+        isinstance(entry, list)
+        and len(entry) >= 1
+        and isinstance(entry[0], list)
+        and len(entry[0]) >= 1
+        and isinstance(entry[0][0], str)
+        and entry[0][0].strip()
+    ):
+        return entry[0][0].strip()
+    return None
+
+
+def _select_npu_roce_nic_and_ip(
+    device_id: Optional[int] = None,
+    *,
+    root: str = IB_ROOT,
+    dev_root: str = DEV_ROOT,
+    pci_root: str = PCI_ROOT,
+    npu_pci_bdf: Optional[str] = None,
+    nic_topo_path: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Select the affine Host RoCE NIC and its IPv4 address for an Ascend NPU process."""
+    phys_id, user_id, logic_id = _resolve_npu_device_ids(device_id=device_id)
+
+    if nic_topo_path:
+        topo_nic = _nic_name_from_topo_file(nic_topo_path, user_id)
+        if topo_nic:
+            ip = rdma_device_ipv4(topo_nic, root=root)
+            if ip:
+                return topo_nic, ip
+            logger.warning("P2P: NIC %s from topo file %s has no usable IPv4 address", topo_nic, nic_topo_path)
+
+    devices = local_rdma_devices(root, dev_root)
+    if not devices:
+        return None, None
+    ipv4_by_dev: dict[str, str] = {}
+    for dev_port in devices:
+        ip = rdma_device_ipv4(dev_port, root=root)
+        if ip:
+            ipv4_by_dev[dev_port] = ip
+    if not ipv4_by_dev:
+        return None, None
+
+    bdf = npu_pci_bdf
+    if bdf is None and (device_id is not None or _active_npu_device() is not None):
+        bdf = _npu_pci_bdf_for_id(phys_id, logic_id)
+    if bdf is None and phys_id is None:
+        logger.warning(
+            "P2P: NPU physical ID and PCIe topology are unresolved; using user ordinal %d only for NIC balancing. "
+            "Use an explicit NIC topology or RoCE IP when automatic affinity is required.",
+            user_id,
+        )
+    chosen = _select_from_devices(
+        list(ipv4_by_dev),
+        root,
+        pci_root=pci_root,
+        pci_bdf=bdf,
+        phys_rank=phys_id if phys_id is not None else user_id,
+    )
+    if chosen is None:
+        return None, None
+    return chosen, ipv4_by_dev[chosen]
+
+
+def resolve_npu_roce_ip(
+    device_id: Optional[int] = None,
+    *,
+    root: str = IB_ROOT,
+    dev_root: str = DEV_ROOT,
+    pci_root: str = PCI_ROOT,
+    npu_pci_bdf: Optional[str] = None,
+    nic_topo_path: Optional[str] = None,
+) -> Optional[str]:
+    """IPv4 address of the affine Host RoCE RDMA NIC for this Ascend NPU process, or None."""
+    _nic, ip = _select_npu_roce_nic_and_ip(
+        device_id=device_id,
+        root=root,
+        dev_root=dev_root,
+        pci_root=pci_root,
+        npu_pci_bdf=npu_pci_bdf,
+        nic_topo_path=nic_topo_path,
+    )
+    return ip
+
+
+def configure_ucx() -> None:
+    """Point UCX at one usable NIC, or away from verbs entirely. Never overrides the user."""
+    if os.environ.get("UCX_NET_DEVICES") or os.environ.get("UCX_TLS"):
+        return
+    device = select_rdma_device()
+    if device is not None:
+        os.environ["UCX_NET_DEVICES"] = device
+        logger.info("P2P: bound to RDMA device %s", device)
+    elif Path(IB_ROOT).is_dir() and any(Path(IB_ROOT).iterdir()):
+        # Devices are present but none is usable here: UCX would crash opening them.
+        os.environ["UCX_TLS"] = "cuda_copy,cuda_ipc,sm,tcp"
+        logger.warning(
+            "P2P: no RDMA device under %s is mapped, active and has a GID, falling back to UCX_TLS=%s",
+            IB_ROOT,
+            os.environ["UCX_TLS"],
+        )
