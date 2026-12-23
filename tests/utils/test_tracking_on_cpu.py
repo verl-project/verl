@@ -82,6 +82,24 @@ def test_dapo_filtered_reward_table_falls_back_to_full_history():
     ]
 
 
+def test_validation_wandb_widens_history_without_mutating_previous_tables(monkeypatch):
+    import wandb
+
+    monkeypatch.setattr(wandb, "run", None)
+    logger = ValidationGenerationsLogger()
+    sample = ("input", "output", 0.5)
+    logger.log_generations_to_wandb([sample], step=1)
+    first = logger.validation_table
+    logger.log_generations_to_wandb([sample, sample], step=2)
+    logger.log_generations_to_wandb([sample], step=3)
+    assert first.data == [[1, *sample]]
+    assert logger.validation_table.data == [
+        [1, *sample, None, None, None],
+        [2, *sample, *sample],
+        [3, *sample, None, None, None],
+    ]
+
+
 def test_validation_generations_logger_logs_trackio_traces():
     mock_trackio = MagicMock()
     mock_trackio.context_vars = types.SimpleNamespace(current_run=MagicMock())

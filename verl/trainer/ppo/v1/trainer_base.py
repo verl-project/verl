@@ -499,6 +499,7 @@ class PPOTrainer(ABC):
         self.validation_generations_logger = ValidationGenerationsLogger(
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
+            wandb_sample_slots=self.config.trainer.get("log_val_generations", 0),
         )
         self.dapo_filtered_reward_logger = DapoFilteredRewardTableLogger(
             project_name=self.config.trainer.project_name,

@@ -23,9 +23,11 @@ import transfer_queue as tq
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 
+from verl.experimental.reward_loop.reward_loop import RewardLoopManager
 from verl.protocol import DataProto
 from verl.trainer.ppo.v1.rollout_logging import load_rollout_log_function
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
+from verl.utils.logger.tracking import ValidationGenerationsLogger
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 
@@ -164,7 +166,64 @@ def test_validation_hook_preserves_metrics_and_only_suppresses_handled_batches(t
         assert dump["scores"] == ([4.0] if handled[0] else [3.0, 3.0, 4.0])
 
 
-def test_colocated_reward_columns_follow_reordered_trajectories(trainer):
+def test_validation_hook_preserves_wandb_history_across_sample_counts(trainer, monkeypatch):
+    import wandb
+
+    monkeypatch.setattr(wandb, "log", Mock())
+    monkeypatch.setattr(wandb, "run", object())
+    trainer.config.trainer.logger = ["wandb", "swanlab"]
+    logger = trainer.validation_generations_logger = ValidationGenerationsLogger(
+        wandb_sample_slots=trainer.config.trainer.log_val_generations
+    )
+    logger.log_generations_to_swanlab = Mock()
+    trainer.val_dataloader = [{"raw_prompt": ["first"]}, {"raw_prompt": ["second"]}]
+    for step, handled in enumerate([(True, False), (False, False), (False, True), (True, True)], start=1):
+        trainer.global_steps = step
+        trainer.custom_rollout_log_function = Mock(side_effect=handled)
+        trainer._sample_replay = Mock(side_effect=[(put_rows("val", [f"{v}_0_0"], [v]), {}, 1) for v in (1, 2)])
+        assert trainer._validate() == {"val/acc": 0.5}
+    assert trainer._val_metrics_update.call_count == 4
+    assert [len(call.args[0]) for call in logger.log_generations_to_swanlab.call_args_list] == [1, 2, 1]
+    tables = [call.args[0]["val/generations"] for call in wandb.log.call_args_list]
+    assert len(tables) == 3
+    assert all(table.columns == tables[0].columns for table in tables)
+    assert tables[-1].data == [
+        [1, "2", "12", 2.0, None, None, None],
+        [2, "2", "12", 2.0, "1", "11", 1.0],
+        [3, "1", "11", 1.0, None, None, None],
+    ]
+
+
+def _colocated_manager(monkeypatch, *worker_outputs):
+    manager = object.__new__(RewardLoopManager)
+    manager.config = OmegaConf.create({"reward": {"reward_model": {"enable": True, "enable_resource_pool": False}}})
+    manager.reward_model_manager = None
+    manager.reward_manager_cls = SimpleNamespace(assemble_rm_scores=lambda data, scores: torch.tensor(scores)[:, None])
+    manager.reward_loop_workers = [Mock() for _ in worker_outputs]
+    for worker, outputs in zip(manager.reward_loop_workers, worker_outputs, strict=True):
+        worker.compute_score_batch.remote.return_value = outputs
+    monkeypatch.setattr("verl.experimental.reward_loop.reward_loop.ray", SimpleNamespace(get=lambda refs: refs))
+    return manager
+
+
+def test_colocated_reward_keys_exclude_padding_and_include_later_workers(monkeypatch):
+    manager = _colocated_manager(
+        monkeypatch,
+        [{"reward_score": 1}, {"reward_score": 2, "reward_extra_info": {"text": ""}}],
+        [
+            {"reward_score": 3, "reward_extra_info": {"details": [4, 5], "acc": 0}},
+            {"reward_score": 4, "reward_extra_info": {"padding_only": True}},
+        ],
+    )
+    result = manager.compute_rm_score(DataProto.from_dict(tensors={"responses": torch.ones(3, 1)}))
+    assert result.meta_info["reward_extra_keys"] == ["text", "details", "acc"]
+    assert result.non_tensor_batch["text"].tolist() == [None, "", None]
+    assert result.non_tensor_batch["details"].tolist() == [None, None, [4, 5]]
+    assert result.non_tensor_batch["acc"].tolist() == [None, None, 0]
+    assert result.batch["rm_scores"].flatten().tolist() == [1, 2, 3]
+
+
+def test_colocated_reward_columns_follow_reordered_trajectories(trainer, monkeypatch):
     hook = trainer.custom_rollout_log_function = Mock(return_value=True)
     keys = ["a_0_0", "b_0_0"]
     batch = put_rows("train", keys, [1, 2])
@@ -178,19 +237,22 @@ def test_colocated_reward_columns_follow_reordered_trajectories(trainer):
             ]
         ),
     )
-    trainer.reward_loop_manager.reward_loop_worker_handles = None
-    trainer.reward_loop_manager.compute_rm_score = Mock(
-        return_value=DataProto.from_dict(
-            tensors={"rm_scores": torch.tensor([[0.5], [0.25]])},
-            non_tensors={"judge": ["A", "B"]},
-            meta_info={"reward_extra_keys": ["judge"]},
-        )
+    trainer.reward_loop_manager = _colocated_manager(
+        monkeypatch,
+        [
+            {"reward_score": 0.5, "reward_extra_info": {"judge": "A", "early": 0}},
+            {"reward_score": 0.25, "reward_extra_info": {"judge": "B", "late": False}},
+        ],
     )
     batch = trainer._compute_reward_colocate(batch)
     batch.reorder([1, 0])
     trainer._log_rollout_data(batch, {}, None)
     assert hook.call_args.kwargs["scores"] == [0.25, 0.5]
-    assert hook.call_args.kwargs["reward_extra_infos"] == {"judge": ["B", "A"]}
+    assert hook.call_args.kwargs["reward_extra_infos"] == {
+        "judge": ["B", "A"],
+        "early": [None, 0],
+        "late": [False, None],
+    }
 
 
 def test_false_preserves_jsonl_and_true_suppresses_it(trainer, tmp_path):
