@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import copy, deepcopy
+
 import torch
 
 from verl.utils.distributed.device import get_device_id
@@ -25,6 +27,8 @@ from .transformer_impl import FSDPEngineWithLMHead
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+    _defer_sharded_load = False
+
     def _init_device_mesh(self):
         super()._init_device_mesh()
         self._init_turbo_config()
@@ -76,14 +80,34 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_cp_enabled():
             self._process_cp_config()
 
+    def _configure_model_loading(self, turbo_model_cls):
+        if getattr(turbo_model_cls, "requires_standard_logits", False) and (
+            self.model_config.use_fused_kernels or self.model_config.use_liger
+        ):
+            raise ValueError(
+                "This model requires the standard logits forward. Disable use_fused_kernels and use_liger."
+            )
+
+        # Decide before from_pretrained so even rank zero can skip full weight materialization.
+        requested = bool(getattr(self.model_config.hf_config, "defer_weight_loading", False))
+        self._defer_sharded_load = requested and not self._is_lora
+        if self._defer_sharded_load and not callable(getattr(turbo_model_cls, "load_sharded_hf_weights", None)):
+            raise ValueError("Deferred weight loading requires a model with load_sharded_hf_weights")
+        if requested:
+            # LoRA needs the regular weights before wrapping. Keep colocated workers' configs intact.
+            self.model_config = copy(self.model_config)
+            self.model_config.hf_config = deepcopy(self.model_config.hf_config)
+            self.model_config.hf_config.defer_weight_loading = self._defer_sharded_load
+
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
 
         import verl.utils.tensor.model as verl_model_utils
 
-        set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
         turbo_model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
+        self._configure_model_loading(turbo_model_cls)
+        set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
         _orig_get_class = verl_model_utils.get_hf_auto_model_class
         if turbo_model_cls is not None:
             verl_model_utils.get_hf_auto_model_class = lambda **kw: turbo_model_cls
@@ -102,12 +126,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
-        hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
-        defer_sharded_load = bool(
-            getattr(hf_config, "defer_weight_loading", False)
-            and callable(getattr(module, "load_sharded_hf_weights", None))
-        )
-        full_state = None if defer_sharded_load else module.state_dict()
+        full_state = None if self._defer_sharded_load else module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -119,12 +138,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        if defer_sharded_load:
-            fsdp_plan = getattr(getattr(self.fsdp_turbo_config, "distributed", None), "fsdp_plan", None)
-            use_cpu_offload = (
-                bool(offload_policy)
-                or bool(self._is_offload_param)
-                or bool(getattr(fsdp_plan, "cpu_offload", False))
+        if self._defer_sharded_load:
+            use_cpu_offload = bool(
+                offload_policy or self._is_offload_param or self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload
             )
             module.load_sharded_hf_weights(
                 self.model_config.local_path,
@@ -193,9 +209,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         module = getattr(self, "module", None)
         raw_model = getattr(module, "_fsdp_wrapped_module", module)
-        is_peft = hasattr(raw_model, "peft_config")
         iter_weights = getattr(raw_model, "iter_hf_weights", None)
-        if not is_peft and callable(iter_weights):
+        if not hasattr(raw_model, "peft_config") and callable(iter_weights):
             return iter_weights(device=get_device_id()), None
         weights, peft_config = super()._get_per_tensor_param(
             layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs

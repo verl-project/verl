@@ -14,6 +14,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers import AutoConfig, AutoProcessor
 
@@ -55,11 +56,11 @@ def test_compute_position_ids_accepts_processor_rope_kwargs_hook():
     torch.testing.assert_close(position_ids[:, 0], torch.tensor([[0, 1, 2]]))
 
 
-def test_step5_processor_uses_standard_positions(monkeypatch):
-    class Step5Processor:
-        pass
+def test_external_processor_uses_standard_positions(monkeypatch):
+    class ExternalProcessor:
+        uses_standard_position_ids = True
 
-    processor = Step5Processor()
+    processor = ExternalProcessor()
     monkeypatch.setattr(AutoProcessor, "from_pretrained", lambda *args, **kwargs: processor)
     monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *args, **kwargs: SimpleNamespace())
     assert hf_processor("test-model") is processor
@@ -68,7 +69,22 @@ def test_step5_processor_uses_standard_positions(monkeypatch):
     torch.testing.assert_close(positions, torch.tensor([[0, 0, 0, 1, 2]]))
 
 
-def test_step5_actor_delegates_image_only_extraction_to_processor():
+@pytest.mark.parametrize("with_rope", [False, True])
+def test_unknown_processor_requires_unambiguous_standard_positions(monkeypatch, with_rope):
+    class ExternalProcessor:
+        pass
+
+    processor = ExternalProcessor()
+    if with_rope:
+        processor.uses_standard_position_ids = True
+        processor.get_rope_index = lambda: None
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", lambda *args, **kwargs: processor)
+    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *args, **kwargs: SimpleNamespace())
+    with pytest.warns(UserWarning, match="Unsupported processor type"):
+        assert hf_processor("test-model") is None
+
+
+def test_actor_delegates_image_only_extraction_to_processor():
     from transformers.feature_extraction_utils import BatchFeature
 
     images = [object()]

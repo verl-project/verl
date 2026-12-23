@@ -39,7 +39,7 @@ export PYTHONPATH="${FSDPTURBO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 ACTOR_TURBO="actor_rollout_ref.actor.fsdp_config.turbo_config"
 MODEL_NAME="step5"
 
-# Preserve FP32 residuals on decoder layers while auto-bucketing FP32 norms and indexer weights.
+# Preserve FP32 residuals on decoder layers and shard FP32 norms and indexer weights separately.
 FSDP_APPLY_MODULES='{model.embed_tokens:{},'\
 'model.layers.\{*\}:{output_dtype:null,cast_forward_inputs:false},'\
 'model.layers.\{*\}.self_attn.\{sparse_indexer_q_norm\,sparse_indexer_k_norm\}:{output_dtype:null,cast_forward_inputs:false},'\
@@ -78,7 +78,7 @@ DATA=(
 )
 
 MODEL=(
-    actor_rollout_ref.model._target_=verl.workers.engine.fsdp.models.step5.Step5HFModelConfig
+    actor_rollout_ref.model.external_lib=fsdp_turbo.models.step.step5:register_step5_hf
     actor_rollout_ref.model.path="${MODEL_PATH}"
     actor_rollout_ref.model.use_remove_padding=${USE_REMOVE_PADDING}
     actor_rollout_ref.model.use_fused_kernels=False
@@ -86,6 +86,8 @@ MODEL=(
     actor_rollout_ref.model.enable_gradient_checkpointing=False
 
     +actor_rollout_ref.model.override_config.attn_implementation=eager
+    +actor_rollout_ref.model.override_config.prepare_for_fsdp=True
+    +actor_rollout_ref.model.override_config.defer_weight_loading=True
     +actor_rollout_ref.model.override_config.freeze_vision_encoder=True
     +actor_rollout_ref.model.override_config.freeze_vision_projector=True
     +actor_rollout_ref.model.override_config.use_deepep_layout=${USE_DEEPEP_LAYOUT}

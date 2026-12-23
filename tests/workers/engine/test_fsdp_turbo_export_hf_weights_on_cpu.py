@@ -127,6 +127,10 @@ def test_lora_sync_exports_only_when_base_sync_not_done(monkeypatch, base_sync_d
     )
 
     engine = _make_engine(turbo=_StubTurbo())
+    engine._is_lora = True
+    engine.module = SimpleNamespace(
+        peft_config={"default": {}}, iter_hf_weights=lambda **kw: pytest.fail("PEFT must use the adapter export path")
+    )
     weights, peft_config = engine.get_per_tensor_param(base_sync_done=base_sync_done)
     assert peft_config == {"r": 8}
     names = [name for name, _ in weights]
@@ -164,7 +168,8 @@ def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
     monkeypatch.setitem(sys.modules, "fsdp_turbo", fake_root)
     monkeypatch.setitem(sys.modules, "fsdp_turbo.fsdp_turbo", fake_mod)
     monkeypatch.setattr(fsdp_turbo_impl, "supports_packed_cu_seqlens", lambda _m: False)
-    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", lambda *a, **kw: None)
+    loads = []
+    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", lambda *args: loads.append(args))
 
     engine = object.__new__(FSDPTurboEngineWithLMHead)
     engine.fsdp_turbo_config = object()
@@ -175,6 +180,8 @@ def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
     assert out is module
     assert len(created) == 1
     assert engine._turbo is created[0]
+    assert len(loads) == 1
+    torch.testing.assert_close(loads[0][1], module.state_dict())
 
 
 def test_lora_hf_checkpoint_export_delegates_once_to_export_hf_weights(monkeypatch):
@@ -198,3 +205,92 @@ def test_lora_hf_checkpoint_export_delegates_once_to_export_hf_weights(monkeypat
     assert peft_config is None
     assert [name for name, _ in ckpt_weights] == ["hf.merged.w"]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("option", ["use_fused_kernels", "use_liger"])
+def test_standard_logits_model_rejects_incompatible_kernels(option):
+    engine = _make_engine()
+    engine.model_config = SimpleNamespace(use_fused_kernels=False, use_liger=False)
+    setattr(engine.model_config, option, True)
+    with pytest.raises(ValueError, match="standard logits forward"):
+        engine._configure_model_loading(SimpleNamespace(requires_standard_logits=True))
+
+
+def test_deferred_load_requires_model_support_unless_lora():
+    engine = _make_engine()
+    shared = SimpleNamespace(hf_config=SimpleNamespace(defer_weight_loading=True))
+    engine.model_config = shared
+    with pytest.raises(ValueError, match="load_sharded_hf_weights"):
+        engine._configure_model_loading(object)
+
+    engine._is_lora = True
+    engine._configure_model_loading(object)
+    assert not engine._defer_sharded_load
+    assert engine.model_config.hf_config.defer_weight_loading is False
+    assert shared.hf_config.defer_weight_loading is True
+
+
+def test_fsdp_turbo_engine_delegates_sharded_load_and_iter_hf_weights(monkeypatch):
+    calls = []
+
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.empty(2, 2, device="meta"))
+
+        def state_dict(self, *args, **kwargs):
+            raise AssertionError("Deferred loading must skip state_dict")
+
+        def load_sharded_hf_weights(self, local_path, *, device, cpu_offload):
+            calls.append(("load", local_path, device, cpu_offload))
+
+        def iter_hf_weights(self, *, device):
+            calls.append(("iter", device))
+            yield ("w", torch.zeros(2, 2, dtype=torch.bfloat16))
+
+    class DummyTurbo:
+        def __init__(self, cfg, model):
+            calls.append(("turbo_init",))
+            self.model = model
+
+        def export_hf_weights(self, weights):
+            raise AssertionError("The model already exports HF weights")
+
+    fake_mod = types.ModuleType("fsdp_turbo.fsdp_turbo")
+    fake_mod.FSDPTurbo = DummyTurbo
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.fsdp_turbo", fake_mod)
+    monkeypatch.setattr(fsdp_turbo_impl, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(fsdp_turbo_impl, "supports_packed_cu_seqlens", lambda m: True)
+
+    def _forbidden_full_load(*args, **kwargs):
+        raise AssertionError("fsdp2_load_full_state_dict must not be called when defer_weight_loading=True")
+
+    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", _forbidden_full_load)
+
+    engine = _make_engine()
+    engine.model_config = SimpleNamespace(
+        local_path="/tmp/checkpoint",
+        hf_config=SimpleNamespace(defer_weight_loading=True),
+    )
+    engine.engine_config = SimpleNamespace(offload_policy=False, forward_only=False)
+    engine.fsdp_turbo_config = SimpleNamespace(
+        distributed=SimpleNamespace(fsdp_plan=SimpleNamespace(cpu_offload=False))
+    )
+    engine._is_offload_param = True
+    engine._is_offload_optimizer = False
+
+    engine._configure_model_loading(DummyModel)
+    assert engine.model_config.hf_config.defer_weight_loading is True
+    dummy = DummyModel()
+    built = engine._build_fsdp_module(dummy)
+    assert built is dummy
+    engine.module = built
+    weights_iter, peft_cfg = engine.get_per_tensor_param()
+    assert peft_cfg is None
+    exported = list(weights_iter)
+    assert len(exported) == 1 and exported[0][0] == "w"
+    assert calls == [
+        ("turbo_init",),
+        ("load", "/tmp/checkpoint", "cpu", True),
+        ("iter", "cpu"),
+    ]

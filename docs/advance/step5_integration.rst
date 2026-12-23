@@ -1,7 +1,7 @@
 Adding Step5 support
 ====================
 
-Last updated: 12/2/2026.
+Last updated: 12/23/2026.
 
 This guide describes the Step5 multimodal MoE integration using the
 :doc:`FSDP-Turbo backend <fsdp_turbo_backend>` for actor training and
@@ -10,28 +10,46 @@ colocated vLLM-Ascend for rollout generation.
 Prerequisites
 -------------
 
-Use an FSDPTurbo installation that provides ``fsdp_turbo.models.step.step5``
-(Step5 model, FSDP/EP sharding plan, and ``Step5Processor``).
+The recipe uses verl's shared multimodal processor and rollout token handling
+(`#9431 <https://github.com/verl-project/verl/pull/9431>`_) and the
+``model.external_lib`` registration hook
+(`#9438 <https://github.com/verl-project/verl/pull/9438>`_).
+
+Use the same FSDPTurbo checkout on all Ray nodes. Include Step5 registration
+and deferred sharded loading
+(`!638 <https://gitcode.com/Ascend/FSDPTurbo/merge_requests/638>`_),
+per-module FSDP mixed precision
+(`!523 <https://gitcode.com/Ascend/FSDPTurbo/merge_requests/523>`_) and the
+AdamW ``pin_memory`` option
+(`!551 <https://gitcode.com/Ascend/FSDPTurbo/merge_requests/551>`_).
 
 Multimodal actor configuration
 ------------------------------
 
-Select ``Step5HFModelConfig`` so FSDP-Turbo validates the Step5 sharding/EP
-plan, constructs the model on rank zero (meta device on other ranks), preserves
-Step5's FP32 normalization and sparse-indexer parameters during BF16 loading,
-and exports gathered weights under Hugging Face checkpoint names for colocated
-vLLM rollout sync:
+The default ``HFModelConfig`` invokes the trusted registration function before
+loading the tokenizer, processor and model configuration. Repeating registration
+restores the local Transformers mappings if another library has changed them.
+Keep the default model config class for both the trainer and the rollout server.
 
 .. code-block:: bash
 
    actor_rollout_ref.actor.strategy=fsdp_turbo
-   actor_rollout_ref.model._target_=verl.workers.engine.fsdp.models.step5.Step5HFModelConfig
+   actor_rollout_ref.model.external_lib=fsdp_turbo.models.step.step5:register_step5_hf
    actor_rollout_ref.model.use_remove_padding=True
+   actor_rollout_ref.model.use_fused_kernels=False
+   actor_rollout_ref.model.use_liger=False
+   +actor_rollout_ref.model.override_config.attn_implementation=eager
+   +actor_rollout_ref.model.override_config.prepare_for_fsdp=True
+   +actor_rollout_ref.model.override_config.defer_weight_loading=True
    actor_rollout_ref.actor.fsdp_config.model_dtype=fp32
 
-Key notes:
-
-* Use standard logits with Ulysses sequence parallel size 1.
+* Use standard logits with Ulysses sequence parallel size 1. FSDPTurbo selects
+  attention kernels through ``text_config.ops``.
+* With deferred loading, every rank builds a meta model and loads local weights
+  after sharding. LoRA uses regular loading before adapter wrapping. These
+  loading flags are training overrides and are omitted from saved HF configs.
+* The model streams HF weights for rollout sync, preserving the FP32 policy of
+  normalization and sparse-indexer parameters.
 * For batches that mix text, overview images, and high-resolution crops across
   ranks, keep the vision tower and projector in the root FSDP unit so their
   all-gathers do not depend on per-rank image counts.
@@ -66,7 +84,8 @@ complete 8-NPU GRPO launch script:
 
 .. code-block:: bash
 
+   export FSDPTURBO_ROOT=/path/to/FSDPTurbo
    export MODEL_PATH=/path/to/Step5
    export TRAIN_FILE=/path/to/train.parquet
-   export VAL_FILE=/path/to/val.parquet
+   export TEST_FILE=/path/to/val.parquet
    bash examples/ascend_extras/grpo_trainer/run_step5_fsdp_turbo.sh
