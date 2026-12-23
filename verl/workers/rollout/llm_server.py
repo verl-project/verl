@@ -19,6 +19,7 @@ Utility classes for manage and request LLM servers:
 """
 
 import asyncio
+import inspect
 import logging
 import os
 from dataclasses import dataclass
@@ -27,7 +28,8 @@ from uuid import uuid4
 
 import numpy as np
 import ray
-from omegaconf import DictConfig
+from omegaconf import DictConfig, MissingMandatoryValue
+from omegaconf.errors import ConfigAttributeError, ConfigKeyError
 
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
@@ -402,6 +404,23 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         return final_output
 
 
+def _actor_strategy(config: DictConfig) -> str | None:
+    """Training backend that owns the rollout weight sync, when the config has one.
+
+    Reward and generation servers have no ``actor.strategy``. Leaving it unset
+    keeps merged-LoRA sleep at level 2; only an explicit FSDP strategy opts into
+    level 1.
+    """
+    try:
+        actor = config.actor_rollout_ref.actor
+        strategy = actor.strategy
+    except (AttributeError, MissingMandatoryValue, ConfigAttributeError, ConfigKeyError):
+        return None
+    if isinstance(strategy, str) and strategy and strategy != "???":
+        return strategy
+    return None
+
+
 class LLMServerManager:
     """Rollout control plane of one training job, run as a zero-CPU Ray actor.
 
@@ -669,6 +688,28 @@ class LLMServerManager:
         print(f"LLMServerManager: {name} pool servers: {pool.server_addresses}")
         return pool
 
+    def _rollout_replica_kwargs(self, rollout_config, model_config) -> dict:
+        """Keyword args shared by every replica this manager launches.
+
+        vLLM replicas take ``actor_strategy`` and sleep FSDP merged LoRA at level 1.
+        Other rollout servers do not take the argument.
+        """
+        kwargs = {
+            "config": rollout_config,
+            "model_config": model_config,
+            "gpus_per_node": rollout_config.n_gpus_per_node,
+        }
+        # A replica class declares the argument on __init__. A bare callable is inspected as-is.
+        ctor = self.rollout_replica_class
+        target = ctor.__init__ if isinstance(ctor, type) else ctor
+        try:
+            parameters = inspect.signature(target).parameters
+        except (TypeError, ValueError):
+            return kwargs
+        if "actor_strategy" in parameters:
+            kwargs["actor_strategy"] = _actor_strategy(self.config)
+        return kwargs
+
     async def _register_pool_metrics(self, pool: RolloutPool) -> None:
         """Point Prometheus and RL-Insight at the servers of a pool that was just recorded.
 
@@ -821,14 +862,9 @@ class LLMServerManager:
                     "Create the hybrid pool first, or give the standalone pool a start_rank "
                     "above the hybrid replica count."
                 )
+            replica_kwargs = self._rollout_replica_kwargs(rollout_config, self.model_config)
             replicas = [
-                self.rollout_replica_class(
-                    replica_rank=index,
-                    config=rollout_config,
-                    model_config=self.model_config,
-                    gpus_per_node=rollout_config.n_gpus_per_node,
-                )
-                for index in range(num_replicas)
+                self.rollout_replica_class(replica_rank=index, **replica_kwargs) for index in range(num_replicas)
             ]
 
             def replica_workers(index: int) -> list["ray.actor.ActorHandle"]:
@@ -915,13 +951,9 @@ class LLMServerManager:
                 raise ValueError(
                     f"start_rank={start_rank} overlaps ranks taken by another pool: {sorted(taken_ranks)}."
                 )
+            replica_kwargs = self._rollout_replica_kwargs(rollout_config, model_config)
             replicas = [
-                self.rollout_replica_class(
-                    replica_rank=rank,
-                    config=rollout_config,
-                    model_config=model_config,
-                    gpus_per_node=rollout_config.n_gpus_per_node,
-                )
+                self.rollout_replica_class(replica_rank=rank, **replica_kwargs)
                 for rank in range(first_rank, first_rank + num_replicas)
             ]
             self._reserved_ranks[self.STANDALONE_POOL] = range(first_rank, first_rank + num_replicas)
