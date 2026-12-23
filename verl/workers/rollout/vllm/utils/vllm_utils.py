@@ -77,6 +77,7 @@ ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {
         "DeepseekV41ForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
 
@@ -400,11 +401,6 @@ class vLLMColocateWorkerExtension:
             logger.info("LoRA adapter sync: remove old lora and prepare new lora")
 
         # =========================== step 2: receive weights and update ===========================
-        receiver = BucketedWeightReceiver(
-            zmq_handle=self._get_zmq_handle(),
-            device=device,
-            use_shm=use_shm,
-        )
         # LoRA adapters need a single complete tensor dict per ``add_lora``, but
         # the bucketed transport may split one across buckets. Accumulate and
         # apply only after ``is_last``; standard base weights load per bucket.
@@ -470,6 +466,19 @@ class vLLMColocateWorkerExtension:
                 mtp_load_context = disable_mtp_completeness_check
 
         with nullcontext() if lora_sync else self._weight_reload_context():
+            copy_bucket_views = False
+            if not lora_sync and not is_npu_available:
+                from vllm.model_executor.model_loader.reload.direct import direct_reload_active
+
+                # Layerwise reload can retain shards past the bucket ACK. Check the actual
+                # mode after start_reload: the model and MTP drafter may differ in auto mode.
+                copy_bucket_views = not all(direct_reload_active(model) for model in self._iter_all_models())
+            receiver = BucketedWeightReceiver(
+                zmq_handle=self._get_zmq_handle(),
+                device=device,
+                use_shm=use_shm,
+                copy_bucket_views=copy_bucket_views,
+            )
             with mtp_load_context():
                 receiver.receive_weights(on_bucket_received=on_bucket_received)
             if lora_weights is None:

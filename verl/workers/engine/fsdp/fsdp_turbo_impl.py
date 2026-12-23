@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from functools import wraps
+
 import torch
+import torch.nn.functional as F
 
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.torch_dtypes import PrecisionType
+from verl.workers.config.model import get_hf_head_dtype
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
@@ -22,8 +27,52 @@ from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
 
 
+class _Float32Projection(torch.overrides.TorchFunctionMode):
+    """Run only the output projection in FP32, preserving the head's own forward."""
+
+    def __init__(self, weight):
+        self.weight = weight
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is F.linear:
+            return self._linear(*args, **(kwargs or {}))
+        return func(*args, **(kwargs or {}))
+
+    def _linear(self, input, weight, bias=None):
+        if weight is not self.weight or bias is not None:
+            return F.linear(input, weight, bias)
+        with torch.autocast(device_type=input.device.type, enabled=False):
+            return F.linear(input.float(), weight.float())
+
+
+def _enable_fp32_projection(module):
+    get_output_embeddings = getattr(module, "get_output_embeddings", None)
+    head = get_output_embeddings() if callable(get_output_embeddings) else None
+    if head is None:
+        head = getattr(module, "lm_head", None)
+    if not isinstance(head, torch.nn.Linear) or head.bias is not None or not head.weight.is_floating_point():
+        raise ValueError("FP32 projection requires a floating-point, bias-free linear LM head")
+
+    forward = head.forward
+
+    @wraps(forward)
+    def project(*args, **kwargs):
+        # Plain projection may include an explicit None for an optional loss context.
+        # Leave calls with actual labels or a loss callback to the original head.
+        if sum(value is not None for value in (*args, *kwargs.values())) != 1:
+            return forward(*args, **kwargs)
+        # Read the live weight after FSDP's pre-forward hook has unsharded it.
+        with _Float32Projection(head.weight):
+            return forward(*args, **kwargs)
+
+    head.forward = project
+
+
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+    _fp32_head = False
+    _freeze_vocab = False
+
     def _init_device_mesh(self):
         super()._init_device_mesh()
         self._init_turbo_config()
@@ -35,6 +84,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         set_accelerator_compatible()
         self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
+        plan = getattr(self.fsdp_turbo_config.distributed, "vp_plan", None)
+        self._freeze_vocab = getattr(plan, "freeze", False)
+        # Older Turbo parsers silently ignore unknown fields.
+        distributed = self.engine_config.turbo_config.get("distributed") or {}
+        if (distributed.get("vp_plan") or {}).get("freeze") and not self._freeze_vocab:
+            raise RuntimeError("Frozen vocabulary requires FSDP-Turbo with distributed.vp_plan.freeze support.")
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
@@ -75,31 +130,48 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_cp_enabled():
             self._process_cp_config()
 
-    def _build_module(self):
+    def _init_language_model(self, model_cls, torch_dtype):
+        if not self._freeze_vocab:
+            return super()._init_language_model(model_cls, torch_dtype)
+
+        from fsdp_turbo.distributed.vocab_parallel import load_frozen_vocab_model
+
+        if model_cls is None or self._is_lora:
+            raise ValueError("Frozen vocabulary requires a registered FSDP-Turbo model without LoRA")
+        return load_frozen_vocab_model(
+            model_cls,
+            self.model_config.hf_config,
+            self.model_config.local_path,
+            torch_dtype,
+            self.fsdp_turbo_config.distributed.vp_plan,
+        )
+
+    def _build_module(self, model_cls=None):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
 
-        import verl.utils.tensor.model as verl_model_utils
-
         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
-        turbo_model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
-        _orig_get_class = verl_model_utils.get_hf_auto_model_class
-        if turbo_model_cls is not None:
-            verl_model_utils.get_hf_auto_model_class = lambda **kw: turbo_model_cls
+        if model_cls is None:
+            model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
 
-        # Do not let verl's Qwen VLM monkey patch slice the text model before
-        # FSDP-Turbo's post-fusion model patch does the CP split.
+        # FSDP-Turbo performs the CP split after fusion.
         cp_size = self.ulysses_sequence_parallel_size
         self.ulysses_sequence_parallel_size = 1
         try:
-            return super()._build_module()
+            return super()._build_module(model_cls=model_cls)
         finally:
             self.ulysses_sequence_parallel_size = cp_size
-            if turbo_model_cls is not None:
-                verl_model_utils.get_hf_auto_model_class = _orig_get_class
 
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
+
+        self._fp32_head = PrecisionType.is_fp32(get_hf_head_dtype(self.model_config.hf_config))
+        if self._fp32_head:
+            if self.model_config.use_fused_kernels:
+                raise ValueError("FP32 projection requires model.use_fused_kernels=False")
+            _enable_fp32_projection(module)
+            # FSDP wraps both the head and the root; preserve native output dtypes.
+            self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
         full_state = module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
@@ -114,7 +186,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
-
         return module
 
     def prepare_model_inputs(self, micro_batch):
@@ -171,6 +242,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         model_inputs["routed_experts"] = targets.unsqueeze(0)
         return model_inputs, output_args
 
+    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
+        if self._fp32_head and output.logits.dtype != torch.float32:
+            raise RuntimeError("The LM head did not return FP32 logits as requested by head_dtype")
+        return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
+
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         weights, peft_config = super()._get_per_tensor_param(
             layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
@@ -181,6 +257,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         return weights, peft_config
 
     def _get_hf_export_per_tensor_param(self):
+        if self._freeze_vocab:
+            # Only standalone HF checkpoints include the immutable source tensors.
+            weights, peft_config = super()._get_per_tensor_param()
+            return self._turbo.export_hf_weights(weights, include_frozen_vocab=True), peft_config
         weights, peft_config = super()._get_hf_export_per_tensor_param()
         if getattr(self, "_is_lora", False):
             export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)

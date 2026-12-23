@@ -12,7 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from verl.workers.config.rollout import RolloutConfig
+from types import SimpleNamespace
+
+import pytest
+import torch
+from transformers import Qwen2Config
+
+from verl.workers.config.model import HFModelConfig
+from verl.workers.config.rollout import RolloutConfig, validate_vllm_head_dtype
+
+
+def test_vllm_head_dtype_uses_checkpoint_and_model_overrides(tmp_path):
+    Qwen2Config(architectures=["Qwen2ForCausalLM"], head_dtype="float32").save_pretrained(tmp_path)
+    rollout = SimpleNamespace(dtype=torch.bfloat16, head_dtype=torch.bfloat16)
+    actor = HFModelConfig(path=str(tmp_path), load_tokenizer=False)
+    with pytest.raises(RuntimeError, match="head_dtype"):
+        validate_vllm_head_dtype(actor.hf_config, rollout)
+
+    for override in ({"head_dtype": "model"}, {"model_config": {"head_dtype": "bfloat16"}}):
+        actor = HFModelConfig(path=str(tmp_path), load_tokenizer=False, override_config=override)
+        validate_vllm_head_dtype(actor.hf_config, rollout)
+
+    # Other training backends may configure projection precision outside the HF config.
+    validate_vllm_head_dtype(SimpleNamespace(), SimpleNamespace(dtype=torch.bfloat16, head_dtype=torch.float32))
 
 
 def test_max_num_batched_tokens_raised_when_chunked_prefill_disabled():
@@ -25,8 +47,6 @@ def test_max_num_batched_tokens_raised_when_chunked_prefill_disabled():
 
 
 def test_prompt_length_must_be_positive():
-    import pytest
-
     with pytest.raises(ValueError, match="prompt_length must be positive"):
         RolloutConfig(prompt_length=0)
     with pytest.raises(ValueError, match="prompt_length must be positive"):

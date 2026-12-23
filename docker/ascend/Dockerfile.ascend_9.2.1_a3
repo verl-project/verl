@@ -2,6 +2,7 @@
 FROM swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.1-a3-ubuntu22.04-py3.12
 
 ARG SOC_VERSION="ascend910_9392"
+ARG PIP_INDEX_URL=https://pypi.org/simple
 
 
 # Prepare required system dependencies
@@ -55,7 +56,8 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
         pip install torchvision==0.25.0+cpu --index-url https://download.pytorch.org/whl/cpu/; \
     fi && \
     # Install vllm-ascend
-    cd vllm-ascend && pip install -r requirements.txt && \
+    cd vllm-ascend && pip install -r requirements.txt \
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly && \
     export COMPILE_CUSTOM_KERNELS=1 && pip install --no-build-isolation --no-deps -v -e . && cd .. && \
     # Install Megatron & MindSpeed
     pip install -e Megatron-LM && \
