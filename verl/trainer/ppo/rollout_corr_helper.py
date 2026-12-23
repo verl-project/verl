@@ -492,8 +492,10 @@ def compute_rs_metrics(
         else:
             clamp_min = 0.0
         stat_for_std: torch.Tensor = rs_statistic.clamp(min=clamp_min, max=rollout_rs_threshold)
-        mean_clamped: torch.Tensor = verl_F.masked_mean(stat_for_std, response_mask)
-        stat_var: torch.Tensor = verl_F.masked_mean(stat_for_std.square(), response_mask) - mean_clamped.square()
+        # Population variance, centered before squaring. E[x^2] - (E[x])^2 cancels in float32 when the
+        # statistic is constant across a sequence (sequence-level RS), so a one-row batch and the same row
+        # padded with empty rows would disagree by ~1e-4 (same fix as rollout_is_std, #8774).
+        stat_var: torch.Tensor = verl_F.masked_var(stat_for_std, response_mask, unbiased=False)
         metrics[f"{prefix}_std"] = torch.sqrt(torch.clamp(stat_var, min=0.0)).item()
     else:
         metrics[f"{prefix}_std"] = 0.0
