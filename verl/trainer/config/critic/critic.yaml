@@ -30,7 +30,9 @@ optim:
   # Prioritized. None, 0 or Negative values mean delegating to lr_warmup_steps_ratio.
   lr_warmup_steps: -1
 
-# PPO mini-batch size per update
+# Base size of one global PPO optimizer mini-batch.
+# fixed_trajectory targets ppo_mini_batch_size * rollout.n trajectories.
+# fixed_sample uses ppo_mini_batch_size source-prompt/UID samples.
 ppo_mini_batch_size: ${oc.select:actor_rollout_ref.actor.ppo_mini_batch_size,256}
 
 # [Deprecated] Global micro batch size
@@ -40,7 +42,7 @@ ppo_micro_batch_size: null
 ppo_micro_batch_size_per_gpu: ${oc.select:.ppo_micro_batch_size,null}
 
 # Whether to automatically adjust batch size at runtime
-use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,false}
+use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
 
 # Max tokens per GPU in one PPO batch (doubled for critic)
 ppo_max_token_len_per_gpu: 32768
@@ -51,7 +53,10 @@ forward_max_token_len_per_gpu: ${.ppo_max_token_len_per_gpu}
 # Number of PPO epochs per batch
 ppo_epochs: ${oc.select:actor_rollout_ref.actor.ppo_epochs,1}
 
-# Shuffle training data across PPO epochs
+# Shuffle training data before PPO updates.
+# V1 fixed_sample shuffles whole UID groups independently each epoch.
+# With multiple shuffled fixed_trajectory epochs, V1 preserves rank-seeded optimizer
+# membership and rebalances each mini-batch across DP ranks before dispatch.
 shuffle: ${oc.select:actor_rollout_ref.actor.shuffle,false}
 
 # The seed used to construct mini-batch
@@ -154,6 +159,29 @@ profiler:
 
       # True for each task has its own database, False for all tasks in one training step share one database.
       discrete: False
+
+      # Optional torch_npu.profiler.schedule. Supported only with discrete: False and active > 0;
+      # profiler.step() advances the schedule once per mini-batch. With discrete: True,
+      # each critic mini-batch is collected in full and the schedule is ignored.
+      schedule:
+
+        # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+        _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+
+        # Number of steps to skip before the first cycle
+        skip_first: 0
+
+        # Idle steps (no collection) at the start of each cycle
+        wait: 0
+
+        # Warmup steps (tracing on, data discarded) each cycle
+        warmup: 0
+
+        # Active steps to record each cycle; 0 disables scheduling
+        active: 0
+
+        # Number of cycles to repeat; 0 repeats until profiling stops
+        repeat: 0
     
     # torch profiler config
     torch:

@@ -13,16 +13,24 @@
 # limitations under the License.
 
 
+from functools import partial
+
 import torch
 from tensordict import TensorDict
 
-from verl.trainer.ppo.core_algos import agg_loss, compute_value_loss, get_policy_loss_fn, kl_penalty
-from verl.utils import tensordict_utils as tu
+from verl.trainer.ppo.core_algos import (
+    agg_loss,
+    compute_value_loss,
+    get_policy_loss_fn,
+    get_policy_loss_spec,
+    kl_penalty,
+)
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.metric import AggregationType, Metric
-from verl.utils.torch_functional import masked_mean, masked_sum
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import no_padding_2_padding
+from verl.utils.tensor.torch_functional import masked_mean, masked_sum
 from verl.workers.config import ActorConfig, CriticConfig
-from verl.workers.utils.padding import no_padding_2_padding
 
 
 def _scalar_metadata(data: TensorDict, key: str, default=None):
@@ -91,6 +99,12 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     return loss, {}
 
 
+def get_ppo_batch_prepare_fn(config: ActorConfig):
+    """Bind the optional policy loss hook to the same actor config used by ppo_loss."""
+    spec = get_policy_loss_spec(config.policy_loss.get("loss_mode", "vanilla"))
+    return partial(spec.prepare_mini_batch, config=config) if spec.prepare_mini_batch is not None else None
+
+
 def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
     """Computes ppo loss from model output (log_prob, entropy, values, etc. ) and old_log_probs from data."""
     log_prob = no_padding_2_padding(model_output["log_probs"], data)
@@ -137,10 +151,13 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     else:
         metric_aggregation = AggregationType.MEAN
 
-    metrics = {}
+    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
+    spec = get_policy_loss_spec(loss_mode)
+    policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
+    if spec.prepare_mini_batch is not None:
+        policy_loss_kwargs.update(tu.get_non_tensor_data(data, "loss_batch_info", {}))
 
     # select fields and convert to padded tensor
-    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
     fields = ["response_mask", "old_log_probs", "advantages"]
     use_polyseg_loss = loss_mode == "polyseg"
     if use_polyseg_loss and "segment_ids" in data:
@@ -149,12 +166,12 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         fields.append("segment_feedback_mask")
     if "rollout_is_weights" in data:
         fields.append("rollout_is_weights")
+    fields.extend(key for key in spec.extra_tensor_fields if key in data)
     if "ref_log_prob" in data:
         fields.append("ref_log_prob")
     # Capture rollout boundary ids before padding.  They are a required actor
     # input for PolySeg; ``compute_segment_policy_loss`` has a historical
     # smoke-test fallback, but production PPO must never use it.
-    segment_ids = None
     global_macro_batch_size = None
     if use_polyseg_loss:
         if "segment_ids" not in data:
@@ -162,7 +179,6 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
                 "PolySeg actor PPO requires rollout-owned segment_ids; "
                 "event boundaries must not be inferred from response masks"
             )
-        segment_ids = data["segment_ids"]
         global_macro_batch_size = _scalar_metadata(data, "global_macro_batch_size", None)
         if global_macro_batch_size is None:
             global_macro_batch_size = _scalar_metadata(data, "batch_num_segments", None)
@@ -174,6 +190,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
     rollout_is_weights = data.get("rollout_is_weights", None)
+    for key in spec.extra_tensor_fields:
+        policy_loss_kwargs[key] = data.get(key, None)
 
     loss_agg_mode = config.loss_agg_mode
 
@@ -210,7 +228,6 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         pg_metrics = {key.replace("segment/", "actor/"): value.detach().item() for key, value in pg_metrics.items()}
     else:
         policy_loss_fn = get_policy_loss_fn(loss_mode)
-        policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
         pg_loss, pg_metrics = policy_loss_fn(
             old_log_prob=old_log_prob,
             log_prob=log_prob,
@@ -222,17 +239,14 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
             **policy_loss_kwargs,
         )
 
-    # AggregationType.MEAN for pg metrics: assumes policy_loss_fn normalizes by local_bsz/local_tokens
-    # Ex: in compute_policy_loss_vanilla, pg_metrics are pg_clipfrac, ppo_kl, pg_clipfrac_lower
-    pg_metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
-
-    metrics.update(pg_metrics)
+    # Plain policy metrics are local means. A loss can provide its own aggregation via Metric.
+    metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
-    old_logprobs_mismatch = (log_prob.float() != old_log_prob.float())[response_mask].sum()
+    old_logprobs_mismatch = ((log_prob.float() != old_log_prob.float()) & response_mask).sum()
     metrics["actor/old_logprobs_mismatch_count"] = Metric(
-        value=(old_logprobs_mismatch * config.global_batch_info["dp_size"]).item(), aggregation=AggregationType.SUM
+        value=old_logprobs_mismatch * config.global_batch_info["dp_size"], aggregation=AggregationType.SUM
     )
     if sc_outputs:
         for key in (

@@ -12,7 +12,7 @@ from tensordict import TensorDict
 from verl.trainer.config.algorithm import PolySegScienceConfig
 from verl.trainer.config import AlgoConfig, PolySegAlgorithmConfig
 from verl.protocol import DataProto
-from verl.trainer.ppo.ray_trainer import compute_advantage
+from verl.trainer.ppo.trainer_utils import compute_advantage
 from verl.trainer.ppo.polyseg_sci import (
     ActionRecord,
     BoundarySnapshot,
@@ -64,7 +64,7 @@ from verl.trainer.ppo.polyseg_sci import (
     JointRiskAllocator,
 )
 from verl.experimental.agent_loop.agent_loop import AgentLoopManager
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import ActorConfig, PolicyLossConfig
 from verl.workers.utils import losses as worker_losses
 from verl.workers.utils.losses import ppo_loss

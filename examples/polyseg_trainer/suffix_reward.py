@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
-from verl.utils.reward_score import default_compute_score
+from verl.experimental.reward_loop.reward_score import default_compute_score
 
 
 class _SuffixSamples(list[str]):

@@ -80,3 +80,24 @@ def test_polyseg_macro_count_pads_ragged_feedback_mask():
     # Segment 2 has token ids but no transported feedback label.
     feedback = torch.tensor([[True, True]])
     assert _count_valid_segments(ids, mask, feedback).item() == 2
+
+def test_token_mean_divides_by_kept_tokens():
+    loss_mat = torch.tensor([[1.0, 3.0], [5.0, 7.0]])
+    loss_mask = torch.tensor([[1.0, 1.0], [0.0, 0.0]])
+
+    # the engines pass the global kept-token count; without it the count comes from the mask itself
+    assert agg_loss(loss_mat, loss_mask, loss_agg_mode="token-mean", batch_num_tokens=2).item() == pytest.approx(2.0)
+    assert agg_loss(loss_mat, loss_mask, loss_agg_mode="token-mean").item() == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("pass_batch_num_tokens", [True, False])
+def test_token_mean_fully_masked_batch_is_zero_not_nan(pass_batch_num_tokens):
+    loss_mat = torch.tensor([[1.0, 3.0], [5.0, 7.0]], requires_grad=True)
+    loss_mask = torch.zeros(2, 2)
+    kwargs = {"batch_num_tokens": 0} if pass_batch_num_tokens else {}
+
+    loss = agg_loss(loss_mat, loss_mask, loss_agg_mode="token-mean", **kwargs)
+    loss.backward()
+
+    assert loss.item() == 0.0
+    assert torch.isfinite(loss_mat.grad).all()

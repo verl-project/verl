@@ -100,7 +100,7 @@ actor_rollout_ref:
     ppo_mini_batch_size: 256
     ppo_micro_batch_size: null
     ppo_micro_batch_size_per_gpu: null
-    use_dynamic_bsz: false
+    use_dynamic_bsz: true
     ppo_max_token_len_per_gpu: 16384
     clip_ratio: 0.2
     clip_ratio_low: 0.2
@@ -117,6 +117,20 @@ actor_rollout_ref:
       kl_cov_ratio: 0.0002
       ppo_kl_coef: 0.1
       dro_beta: null
+      triage:
+        _target_: verl.workers.config.TriageConfig
+        gate_segment_size: 64
+        gate_mean_gap_threshold: -0.15
+        gate_mean_gap_weight: 0.3
+        gate_severe_gap_threshold: -0.45
+        gate_severe_weight: 0.1
+        gate_tail_gap_threshold: -1.5
+        gate_tail_count: 2
+        repair_segment_size: 128
+        repair_gap_threshold: -0.03
+        repair_huber_beta: 0.022360679775
+        repair_coef: 0.015
+    polyseg_num_segments: 4
     clip_ratio_c: 3.0
     loss_agg_mode: token-mean
     loss_scale_factor: null
@@ -124,7 +138,6 @@ actor_rollout_ref:
     calculate_entropy: false
     calculate_sum_pi_squared: false
     use_kl_loss: false
-    use_prefix_grouper: false
     use_torch_compile: true
     kl_loss_coef: 0.001
     kl_loss_type: low_var_kl
@@ -162,6 +175,13 @@ actor_rollout_ref:
           level: level0
           analysis: true
           discrete: false
+          schedule:
+            _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+            skip_first: 0
+            wait: 0
+            warmup: 0
+            active: 0
+            repeat: 0
         torch:
           _target_: verl.utils.profiler.config.TorchProfilerToolConfig
           contents: []
@@ -192,7 +212,7 @@ actor_rollout_ref:
     use_torch_compile: ${oc.select:actor_rollout_ref.actor.use_torch_compile,true}
     log_prob_micro_batch_size: null
     log_prob_micro_batch_size_per_gpu: null
-    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,false}
+    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
     log_prob_max_token_len_per_gpu: ${oc.select:actor_rollout_ref.actor.ppo_max_token_len_per_gpu,16384}
     profiler:
       _target_: verl.utils.profiler.ProfilerConfig
@@ -299,6 +319,30 @@ actor_rollout_ref:
     seed: 42
     prompt_length: ${oc.select:data.max_prompt_length,512}
     response_length: ${oc.select:data.max_response_length,512}
+    polyseg_fixed_m: 0
+    polyseg_adaptive: false
+    polyseg_q_candidates:
+    - 0
+    - 1
+    - 2
+    - 4
+    polyseg_m_candidates:
+    - 1
+    - 2
+    - 4
+    - 8
+    polyseg_total_budget: null
+    polyseg_segment_cost: 1.0
+    polyseg_critic_compute_cost: 0.0
+    polyseg_compute_budget: null
+    polyseg_selector_norm: effective_round
+    polyseg_budget_fallback: error
+    polyseg_feedback: sum
+    polyseg_feature_dim: 4
+    polyseg_representation_path: null
+    polyseg_representation_hash: ''
+    polyseg_require_boundary_snapshots: false
+    polyseg_boundary_state_provider_path: null
     dtype: bfloat16
     gpu_memory_utilization: 0.5
     standalone_gpu_memory_utilization: ${oc.select:actor_rollout_ref.rollout.gpu_memory_utilization}
@@ -316,13 +360,14 @@ actor_rollout_ref:
     ray_actor_max_concurrency: 1024
     enable_chunked_prefill: true
     enable_prefix_caching: true
+    external_kv_cache_invalidation: reset
     logprobs_mode: processed_logprobs
     scheduling_policy: fcfs
     load_format: dummy
     layered_summon: false
     log_prob_micro_batch_size: null
     log_prob_micro_batch_size_per_gpu: null
-    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,false}
+    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
     log_prob_max_token_len_per_gpu: ${oc.select:actor_rollout_ref.actor.ppo_max_token_len_per_gpu,16384}
     disable_log_stats: true
     do_sample: true
@@ -379,6 +424,7 @@ actor_rollout_ref:
       backend: null
       token2text: false
       max_samples_per_step_per_worker: null
+      enable_otel: false
     skip_tokenizer_init: true
     enable_rollout_routing_replay: false
     moe_load_balance_metrics_interval: 0
@@ -433,6 +479,10 @@ actor_rollout_ref:
       prefill_replicas: 1
       decode_replicas: 1
       decode_tensor_model_parallel_size: null
+      prefill_gpu_memory_utilization: null
+      decode_gpu_memory_utilization: null
+      prefill_engine_kwargs: {}
+      decode_engine_kwargs: {}
       transfer_backend: nixl
       bootstrap_port: null
       ib_device: null
@@ -455,12 +505,9 @@ actor_rollout_ref:
     exclude_modules: null
     lora_adapter_path: null
     use_liger: false
-    use_fused_kernels: false
+    use_fused_kernels: true
     fused_kernel_options:
-      impl_backend: torch
-    tiled_mlp:
-      enabled: false
-      num_shards: 4
+      impl_backend: auto
     mtp:
       _target_: verl.workers.config.MtpConfig
       enable: false
@@ -477,6 +524,7 @@ actor_rollout_ref:
     lora:
       type: lora
       merge: false
+      resync_base: false
       rank: 0
       alpha: 32
       dropout: 0.0
@@ -489,12 +537,17 @@ actor_rollout_ref:
       dropout_position: pre
       lora_A_init_method: xavier
       lora_B_init_method: zero
+      normalize_moe_lora: false
+      share_expert_adapters: true
+      experts_shared_outer_loras: false
+      lora_plus_ratio: 1.0
       a2a_experimental: false
       dtype: null
       adapter_path: null
       freeze_vision_model: true
       freeze_vision_projection: true
       freeze_language_model: true
+      enable_tower_connector_lora: true
   hybrid_engine: true
   nccl_timeout: 600
 data:
@@ -634,7 +687,7 @@ critic:
   ppo_mini_batch_size: ${oc.select:actor_rollout_ref.actor.ppo_mini_batch_size,256}
   ppo_micro_batch_size: null
   ppo_micro_batch_size_per_gpu: ${oc.select:.ppo_micro_batch_size,null}
-  use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,false}
+  use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
   ppo_max_token_len_per_gpu: 32768
   forward_max_token_len_per_gpu: ${.ppo_max_token_len_per_gpu}
   ppo_epochs: ${oc.select:actor_rollout_ref.actor.ppo_epochs,1}
@@ -672,6 +725,13 @@ critic:
         level: level0
         analysis: true
         discrete: false
+        schedule:
+          _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+          skip_first: 0
+          wait: 0
+          warmup: 0
+          active: 0
+          repeat: 0
       torch:
         _target_: verl.utils.profiler.config.TorchProfilerToolConfig
         contents: []
@@ -716,10 +776,7 @@ critic:
     use_liger: false
     use_fused_kernels: false
     fused_kernel_options:
-      impl_backend: torch
-    tiled_mlp:
-      enabled: false
-      num_shards: 4
+      impl_backend: auto
     mtp:
       _target_: verl.workers.config.MtpConfig
       enable: false
@@ -736,6 +793,7 @@ critic:
     lora:
       type: lora
       merge: false
+      resync_base: false
       rank: 0
       alpha: 32
       dropout: 0.0
@@ -748,12 +806,17 @@ critic:
       dropout_position: pre
       lora_A_init_method: xavier
       lora_B_init_method: zero
+      normalize_moe_lora: false
+      share_expert_adapters: true
+      experts_shared_outer_loras: false
+      lora_plus_ratio: 1.0
       a2a_experimental: false
       dtype: null
       adapter_path: null
       freeze_vision_model: true
       freeze_vision_projection: true
       freeze_language_model: true
+      enable_tower_connector_lora: true
 custom_reward_function:
   path: null
   name: null
@@ -800,9 +863,21 @@ sandbox_fusion:
 reward:
   _target_: verl.workers.config.RewardConfig
   num_workers: 8
+  preset: null
   custom_reward_function:
     path: null
     name: compute_score
+  reward_kwargs:
+    m: null
+    feature_dim: null
+    feedback: null
+    budget: null
+    budget_scope: trajectory
+    segment_cost: null
+    feedback_ledger_path: null
+    budget_fallback: error
+    feedback_cost_policy: reserve_upper
+    require_rollout_segments: false
   reward_manager:
     _target_: verl.workers.config.reward.RewardManagerConfig
     source: register
@@ -888,6 +963,115 @@ algorithm:
   gamma: 1.0
   lam: 1.0
   adv_estimator: gae
+  adv_extra_fields: []
+  polyseg:
+    _target_: verl.trainer.config.PolySegAlgorithmConfig
+    q: 2
+    m: 4
+    feature_dim: 4
+    feature_horizon: null
+    science:
+      _target_: verl.trainer.config.PolySegScienceConfig
+      enabled: false
+      objective_mode: preference
+      endpoint_schema_path: ''
+      endpoint_schema_hash: ''
+      feature_map_path: ''
+      feature_map_hash: ''
+      fidelity_feature_map_path: ''
+      fidelity_feature_map_hash: ''
+      provider_path: ''
+      execution_owner: worker
+      round_factory_path: ''
+      segment_rule: fixed_action_tokens
+      segment_rule_version: polyseg-sci-causal-boundary-v1
+      max_segments: 8
+      min_action_tokens: 8
+      max_action_tokens: 512
+      require_causal_boundary: true
+      representation_source: frozen_hidden_projection
+      projection_dim: 8
+      normalize_to_unit_interval: true
+      feature_normalization: affine
+      quantile_epsilon: 0.01
+      freeze_before_rl: true
+      cross_fit_by: trajectory
+      fit_on_prior_batches: true
+      stop_gradient: true
+      query_mode: uniform
+      hard_budget: false
+      budget_mode: expected
+      min_inclusion_probability: 0.0
+      record_joint_inclusion_probability: true
+      response_model: audited
+      require_oof: false
+      require_research_evidence: false
+      require_durable_restore: true
+      gradient_metric: frobenius
+      gradient_metric_path: ''
+      clip_baseline_predictor: false
+      baseline_bounds_version: endpoint_schema
+      require_admitted_gradient_sketch: false
+      score_sensitivity_mode: caller_supplied_exact
+      gradient_sketch_thresholds_path: ''
+      train_budget: null
+      ledger_path: ''
+      predictor_q: 2
+      predictor_basis: total
+      predictor_ridge_lambda: 1.0
+      branch_count: 1
+      require_restore_audit: true
+      require_full_state_contract: true
+      require_independent_rng: true
+      inherit_remaining_execution_budget: true
+      fail_closed: true
+      policy_update: preference
+      normalize_advantages: false
+      endpoint_weights: null
+      primary_objective: null
+      initial_multipliers: null
+      dual_learning_rate: 0.01
+      allow_dual_bootstrap: false
+    use_polynomial_critic: false
+    critic_type: polynomial
+    mlp_hidden_dim: 32
+    mlp_learning_rate: 0.05
+    mlp_steps: 100
+    polynomial_target: return
+    basis: total
+    normalized_basis: false
+    feedback: sum
+    reward_route: macro
+    ridge_lambda: 1.0
+    logistic_l2: 1.0
+    confidence_delta: 0.05
+    use_formal_confidence_radius: false
+    bellman_closure_tolerance: 0.0
+    normalize_advantages: true
+    use_confidence_bonus: false
+    reward_confidence_beta: 1.0
+    transition_confidence_beta: 1.0
+    use_transition_estimator: false
+    transition_ridge_lambda: 1.0
+    transition_backup_iterations: 1
+    critic_weighting: duration
+    dependence_history_limit: 128
+    dependence_state_id: ''
+    accumulate_estimator: false
+    estimator_state_id: ''
+    segment_cost: 1.0
+    budget: null
+    critic_compute_cost: 0.0
+    compute_budget: null
+    smoothness_s: 2.0
+    stat_exponent_u: 1.0
+    approx_exponent_v: 1.0
+    segment_exponent_gamma: 1.0
+    dependence_chi: 1.0
+    stat_constant: 1.0
+    approx_constant: 1.0
+    segment_constant: 1.0
+    cost_penalty: 0.0
   norm_adv_by_std_in_grpo: true
   filter_groups:
     _target_: verl.trainer.config.FilterGroupsConfig
@@ -1007,13 +1191,16 @@ trainer:
   device: cuda
   use_v1: true
   v1:
+    mini_batch_mode: fixed_trajectory
     trainer_mode: sync
     sync: {}
     colocate_async:
-      num_warmup_batches: 1
+      watermark_batches: 2
     separate_async:
-      num_warmup_batches: 1
+      watermark_batches: 2
+      max_outstanding_batches: 4
       parameter_sync_step: 4
+      parallel_rollout_init: true
       hybrid_rollout:
         _target_: verl.trainer.config.HybridRolloutSwitchConfig
         enable_switch: false
@@ -1027,6 +1214,7 @@ trainer:
       max_off_policy_threshold: 8
       max_off_policy_strategy: drop
       sync_refill_failed_groups: false
+      poll_interval: 2.0
       custom_sampler:
         path: null
         name: null
@@ -1070,18 +1258,8 @@ global_profiler:
       stages: null
       strict: false
 skip:
-  _target_: verl.utils.skip.SkipManagerConfig
-  rollout:
-    enable: false
-    dump_dir: ~/.verl/rollout_dump
-    steps: []
-    action: cache
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
   rollout_tq:
-    enable: false
-    dump_dir: ~/.verl/rollout_dump
-    steps: []
-    action: cache
-  async_rollout:
     enable: false
     dump_dir: ~/.verl/rollout_dump
     steps: []

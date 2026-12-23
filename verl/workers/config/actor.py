@@ -18,10 +18,10 @@ from typing import Any, Optional
 from omegaconf import MISSING
 
 from verl.base_config import BaseConfig
-from verl.trainer.config import CheckpointConfig, RolloutCorrectionConfig
 from verl.utils.profiler.config import ProfilerConfig
 
 from .engine import (
+    CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
     TorchtitanEngineConfig,
@@ -29,9 +29,11 @@ from .engine import (
 )
 from .model import HFModelConfig
 from .optimizer import OptimizerConfig
+from .rollout_correction import RolloutCorrectionConfig
 
 __all__ = [
     "PolicyLossConfig",
+    "TriageConfig",
     "RouterReplayConfig",
     "ActorConfig",
     "FSDPActorConfig",
@@ -71,6 +73,51 @@ class RouterReplayConfig(BaseConfig):
 
 
 @dataclass
+class TriageConfig(BaseConfig):
+    """Configuration for the TRIAGE policy loss (https://arxiv.org/abs/2610.07043).
+
+    Thresholds default to the Qwen3-30B-A3B token-level experiments.
+
+    Args:
+        gate_segment_size (int): Tokens per Gate segment.
+        gate_mean_gap_threshold (float): A segment whose mean gap is below this is down-weighted.
+        gate_mean_gap_weight (float): Weight for segments below ``gate_mean_gap_threshold``.
+        gate_severe_gap_threshold (float): A segment whose mean gap is below this gets ``gate_severe_weight``.
+        gate_severe_weight (float): Smallest Gate weight.
+        gate_tail_gap_threshold (float): Tokens whose gap is below this count toward the segment tail.
+        gate_tail_count (int): Number of tail tokens at which the tail weight reaches ``gate_severe_weight``.
+        repair_segment_size (int): Tokens per Repair segment.
+        repair_gap_threshold (float): Repair penalizes segment mean gaps below this target.
+        repair_huber_beta (float): Pseudo-Huber scale; bounds the Repair gradient per segment.
+        repair_coef (float): Repair loss coefficient.
+    """
+
+    gate_segment_size: int = 64
+    gate_mean_gap_threshold: float = -0.15
+    gate_mean_gap_weight: float = 0.3
+    gate_severe_gap_threshold: float = -0.45
+    gate_severe_weight: float = 0.1
+    gate_tail_gap_threshold: float = -1.5
+    gate_tail_count: int = 2
+    repair_segment_size: int = 128
+    repair_gap_threshold: float = -0.03
+    repair_huber_beta: float = 0.022360679775
+    repair_coef: float = 0.015
+
+    def __post_init__(self):
+        if self.gate_segment_size <= 0 or self.repair_segment_size <= 0 or self.gate_tail_count <= 0:
+            raise ValueError("TRIAGE segment sizes and gate_tail_count must be positive.")
+        if not self.gate_severe_gap_threshold < self.gate_mean_gap_threshold < 0:
+            raise ValueError("TRIAGE requires gate_severe_gap_threshold < gate_mean_gap_threshold < 0.")
+        if not self.gate_tail_gap_threshold < 0:
+            raise ValueError("TRIAGE requires gate_tail_gap_threshold < 0.")
+        if not 1e-8 <= self.gate_severe_weight <= self.gate_mean_gap_weight <= 1:
+            raise ValueError("TRIAGE requires 1e-8 <= gate_severe_weight <= gate_mean_gap_weight <= 1.")
+        if self.repair_huber_beta <= 0 or self.repair_coef < 0:
+            raise ValueError("TRIAGE requires repair_huber_beta > 0 and repair_coef >= 0.")
+
+
+@dataclass
 class PolicyLossConfig(BaseConfig):
     """Configuration for policy loss computation.
 
@@ -78,7 +125,7 @@ class PolicyLossConfig(BaseConfig):
 
     Args:
         loss_mode (str): Registered policy loss name. Options: 'vanilla', 'dppo_tv', 'dppo_kl', 'gspo', 'sapo',
-            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', and 'bypass_mode'.
+            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', 'triage', and 'bypass_mode'.
         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
         clip_cov_lb (float): Lower bound for clip-cov loss.
         clip_cov_ub (float): Upper bound for clip-cov loss.
@@ -86,6 +133,7 @@ class PolicyLossConfig(BaseConfig):
         ppo_kl_coef (float): KL divergence penalty coefficient.
         dro_beta (Optional[float]): Quadratic log-ratio penalty for DRO. Required when loss_mode is 'dro'.
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
+        triage (TriageConfig): Gate and Repair settings, used when loss_mode is 'triage'.
     """
 
     loss_mode: str = "vanilla"
@@ -96,6 +144,7 @@ class PolicyLossConfig(BaseConfig):
     ppo_kl_coef: float = 0.1
     dro_beta: Optional[float] = None
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
+    triage: TriageConfig = field(default_factory=TriageConfig)
 
 
 @dataclass
@@ -149,7 +198,7 @@ class ActorConfig(BaseConfig):
     ppo_micro_batch_size: Optional[int] = None  # deprecate
     ppo_micro_batch_size_per_gpu: Optional[int] = None
     ppo_infer_micro_batch_size_per_gpu: Optional[int] = None
-    use_dynamic_bsz: bool = False
+    use_dynamic_bsz: bool = True
     ppo_max_token_len_per_gpu: int = 16384
     ppo_infer_max_token_len_per_gpu: int = 16384
     clip_ratio: float = 0.2
@@ -171,8 +220,6 @@ class ActorConfig(BaseConfig):
     calculate_entropy: bool = False
     calculate_sum_pi_squared: bool = False
     use_kl_loss: bool = False
-    # Whether to enable PrefixGrouper-based shared-prefix forward
-    use_prefix_grouper: bool = False
     use_torch_compile: bool = True
     kl_loss_coef: float = 0.001
     kl_loss_type: str = "low_var_kl"
@@ -311,7 +358,7 @@ class FSDPActorConfig(ActorConfig):
     entropy_checkpointing: bool = False
     pad_to_length: bool = False
     fsdp_config: FSDPEngineConfig = field(default_factory=FSDPEngineConfig)
-    use_remove_padding: bool = False
+    use_remove_padding: bool = True
     use_rollout_log_probs: bool = False
 
     def __post_init__(self):
@@ -357,7 +404,7 @@ class VeOmniActorConfig(ActorConfig):
     strategy: str = "veomni"
     veomni: VeOmniEngineConfig = field(default_factory=VeOmniEngineConfig)
     pad_to_length: bool = False
-    use_remove_padding: bool = False
+    use_remove_padding: bool = True
     use_rollout_log_probs: bool = False
 
     def __post_init__(self):
@@ -389,7 +436,7 @@ class TorchTitanActorConfig(ActorConfig):
 
     strategy: str = "torchtitan"
     torchtitan: TorchtitanEngineConfig = field(default_factory=TorchtitanEngineConfig)
-    use_remove_padding: bool = False
+    use_remove_padding: bool = True
     use_rollout_log_probs: bool = False
 
     def __post_init__(self):

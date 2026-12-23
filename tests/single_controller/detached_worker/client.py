@@ -22,7 +22,7 @@ from tensordict import TensorDict
 
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 
 def compute_position_id_with_mask(mask):

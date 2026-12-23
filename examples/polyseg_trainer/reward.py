@@ -11,7 +11,7 @@ import os
 import re
 from typing import Any
 
-from verl.utils.reward_score import default_compute_score
+from verl.experimental.reward_loop.reward_score import default_compute_score
 from verl.trainer.ppo.polyseg import feedback_protocol_contract
 
 

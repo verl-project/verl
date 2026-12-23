@@ -21,7 +21,7 @@ def is_validation_batch(data: Any) -> bool:
     if hasattr(data, "meta_info"):
         value = data.meta_info.get("validate", data.non_tensor_batch.get("validate", False))
     else:
-        from verl.utils.tensordict_utils import get_non_tensor_data
+        from verl.utils.tensor.tensordict_utils import get_non_tensor_data
 
         value = get_non_tensor_data(data, "validate", False)
     values = np.asarray(value).reshape(-1)

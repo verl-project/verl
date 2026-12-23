@@ -14,7 +14,7 @@ from verl import DataProto
 from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 from verl.trainer.ppo.polyseg import BudgetedPolySegController
 from verl.utils.polyseg_feedback import is_validation_batch
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 
 @pytest.mark.parametrize("stat_exponent", [1.0, 1.5])

@@ -34,9 +34,7 @@ from verl.trainer.ppo.polyseg import (
     normalize_feedback_protocol,
     resolve_polyseg_option,
 )
-from verl.utils.reward_score import default_compute_score
-from verl.workers.reward_manager import register
-from verl.workers.reward_manager.abstract import AbstractRewardManager
+from verl.experimental.reward_loop.reward_score import default_compute_score
 
 
 def _scalar(value: Any, default: Any):
@@ -82,8 +80,7 @@ def _resource_accounting(item, *, prompt_length: int, valid_mask: torch.Tensor,
     }
 
 
-@register("polyseg")
-class PolySegRewardManager(AbstractRewardManager):
+class PolySegRewardManager:
     """Compute one verifier feedback value for each rollout-owned segment."""
 
     def __init__(self, tokenizer, num_examine, compute_score=None, reward_fn_key="data_source", **kwargs):

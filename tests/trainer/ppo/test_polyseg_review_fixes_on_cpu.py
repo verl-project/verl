@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 import torch
@@ -98,8 +96,8 @@ def test_adaptive_manager_uses_same_effective_runtime_options(monkeypatch):
     assert manager.polyseg_controller.bound_kwargs["r_max"] == pytest.approx(1.0)
 
 
-def test_legacy_colocated_reward_commits_measured_cost_after_scoring():
-    from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+def test_agent_loop_manager_observes_measured_polyseg_cost():
+    from verl.experimental.agent_loop.agent_loop import AgentLoopManager
 
     class Controller:
         def __init__(self):
@@ -108,24 +106,10 @@ def test_legacy_colocated_reward_commits_measured_cost_after_scoring():
         def observe(self, *args, **kwargs):
             self.calls.append((args, kwargs))
 
-    class RewardLoop:
-        reward_loop_worker_handles = None
-
-        def compute_rm_score(self, batch):
-            n = len(batch)
-            return DataProto.from_single_dict({
-                "responses": torch.zeros((n, 2), dtype=torch.long),
-                "segment_query_cost": np.full(n, 2.0),
-                "polyseg_adaptive_actual_cost": np.full(n, 2.0),
-                "polyseg_adaptive_compute_cost": np.full(n, 0.5),
-            })
-
+    manager = object.__new__(AgentLoopManager)
     controller = Controller()
-    trainer = object.__new__(RayPPOTrainer)
-    trainer.reward_loop_manager = RewardLoop()
-    trainer.agent_loop_manager = SimpleNamespace(polyseg_controller=controller)
-    batch = DataProto.from_single_dict({"responses": torch.zeros((3, 2), dtype=torch.long)})
-    trainer._compute_reward_colocate(batch)
+    manager.polyseg_controller = controller
+    manager.observe_polyseg_cost(6.0, compute_cost=1.5, episodes=3)
     assert controller.calls == [((6.0,), {"compute_cost": 1.5, "episodes": 3})]
 
 

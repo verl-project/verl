@@ -15,6 +15,7 @@ import asyncio
 import functools
 import logging
 import os
+from collections.abc import Iterator
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
@@ -25,7 +26,7 @@ import psutil
 import torch
 from codetiming import Timer
 from omegaconf import DictConfig, open_dict
-from tensordict import NonTensorData, TensorDict
+from tensordict import TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 
 from verl.checkpoint_engine import CheckpointEngineRegistry
@@ -33,22 +34,18 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
 from verl.trainer.ppo.score_centering import score_centering_ppo_loss
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.device import get_device_name, get_torch_device, set_expandable_segments
-from verl.utils.distributed import initialize_global_process_group_ray, set_numa_affinity
-from verl.utils.flops_counter import FlopsCounter
-from verl.utils.import_utils import import_external_libs
-from verl.utils.megatron.low_precision import bf16_layers_at_start_end
-from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric.utils import Metric
+from verl.utils.distributed.device import get_device_name, get_torch_device, set_expandable_segments
+from verl.utils.distributed.distributed import initialize_global_process_group_ray, set_numa_affinity
+from verl.utils.logger.metric import Metric
+from verl.utils.logger.tracking import RLInsightLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.import_utils import import_external_libs
+from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
-from verl.utils.py_functional import append_to_dict
-from verl.utils.qat import dispatch_rollout_weight_quantizer
-from verl.utils.real_nvfp4 import real_nvfp4_enabled
-from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
-from verl.utils.torch_functional import allgather_dict_into_dict
-from verl.utils.tracking import RLInsightLogger
+from verl.utils.profiler.flops_counter import FlopsCounter
+from verl.utils.profiler.memory_utils import aggressive_empty_cache
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config import (
     ActorConfig,
     DistillationConfig,
@@ -58,8 +55,12 @@ from verl.workers.config import (
     RolloutConfig,
     TrainingWorkerConfig,
 )
+from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fused_lm_head import resolve_and_validate_fused_backend
+from verl.workers.qat import dispatch_rollout_weight_quantizer
+from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
-from verl.workers.utils.losses import ppo_loss
+from verl.workers.utils.losses import get_ppo_batch_prepare_fn, ppo_loss
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -67,7 +68,13 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 def _plan_liger_flsce_capacity(config: DictConfig, role: str) -> Optional[tuple[int, int]]:
     """Reserve all colocated consumers before the reference engine initializes Liger."""
-    if not (config.model.get("use_liger", False) and config.model.get("use_fused_kernels", False)):
+    if not config.model.get("use_fused_kernels", False):
+        return None
+    options = config.model.get("fused_kernel_options") or {}
+    backend = resolve_and_validate_fused_backend(
+        options.get("impl_backend", "auto"), use_liger=config.model.get("use_liger", False)
+    )
+    if backend != "liger":
         return None
     tokens = []
     tp_sizes = []
@@ -131,6 +138,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.optimizer_config = self.config.optimizer_config
         self.checkpoint_config = self.config.checkpoint_config
         self.device_name = get_device_name()
+        if self.model_config is not None and getattr(self.model_config, "fused_kernel_options", None) is not None:
+            impl_backend = self.model_config.fused_kernel_options.get("impl_backend", "auto")
+            self.model_config.fused_kernel_options["impl_backend"] = resolve_fused_kernel_backend(impl_backend)
 
         if self.engine_config is None:
             assert self.optimizer_config is None
@@ -146,7 +156,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         # we use the one defined in model
         # TODO: this is not elegant and should refactor later
-        self.engine_config.use_remove_padding = self.model_config.get("use_remove_padding", False)
+        if getattr(self.engine_config, "use_remove_padding", True) is False:
+            raise ValueError("TrainingWorker only supports `use_remove_padding=True`.")
+        self.engine_config.use_remove_padding = self.model_config.get("use_remove_padding", True)
         self.engine_config.use_fused_kernels = self.model_config.get("use_fused_kernels", False)
 
         self.profiler_config = self.config.profiler_config
@@ -182,6 +194,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             mesh_name="train",
             dp_rank=self.engine.get_data_parallel_rank(),
             is_collect=self.engine.is_mp_src_rank_with_outputs(),
+            is_mp_src=self.engine.is_mp_src_rank(),
         )
 
         if hasattr(self.model_config, "hf_config"):
@@ -190,6 +203,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.flops_counter = None
 
         self.loss_fn = None
+        self.prepare_batch_fn = None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -202,8 +216,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
+        """Optionally prepare loss arguments shared by every micro-batch in a training step."""
         self.loss_fn = loss_fn
+        self.prepare_batch_fn = prepare_batch_fn
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def reset(self):
@@ -274,99 +290,102 @@ class TrainingWorker(Worker, DistProfilerExtension):
         final_output = tu.get_tensordict(tensor_dict=model_output, non_tensor_dict={"metrics": final_metrics})
         return final_output
 
-    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
-    def train_mini_batch(self, data: TensorDict) -> TensorDict:
-        """Split a batch into N mini-batches run for multiple epochs
-
-        Args:
-            data:
-
-        Returns:
-
-        """
-        maybe_fix_3d_position_ids(data)
-        batch_size_per_dp = data.shape[0]
-        disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
+    def _make_mini_batches(self, data: TensorDict) -> tuple[Iterator[TensorDict], int]:
+        """Build the mini-batch iterator and total optimizer update count for one local shard."""
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
         num_mini_batch = tu.pop(data, key="num_mini_batch", default=None)
+        global_sizes = tu.pop(data, key="global_mini_batch_sizes", default=None)
+        padding_counts = tu.pop(data, key="global_mini_batch_padding_counts", default=None)
         epochs = tu.pop(data, key="epochs", default=1)
         seed = tu.pop(data, key="seed", default=42)
         dataloader_kwargs = tu.pop(data, key="dataloader_kwargs", default={})
+        dp_size = self.engine.get_data_parallel_size()
 
-        assert mini_batch_size is not None or num_mini_batch is not None
-
-        if mini_batch_size is None:
-            assert batch_size_per_dp % num_mini_batch == 0, f"Got {batch_size_per_dp=} and {num_mini_batch=}"
-            mini_batch_size_per_gpu = batch_size_per_dp // num_mini_batch
-        else:
-            assert mini_batch_size % self.engine.get_data_parallel_size() == 0, (
-                f"Got {mini_batch_size=} and {self.engine.get_data_parallel_size()=}"
+        if global_sizes is not None:
+            if padding_counts is None or len(padding_counts) != len(global_sizes):
+                raise ValueError("Each global mini-batch must have a padding count")
+            if any(
+                size % dp_size or not 0 <= pad < size for size, pad in zip(global_sizes, padding_counts, strict=True)
+            ):
+                raise ValueError(f"Invalid global mini-batch sizes or padding counts for dp_size={dp_size}")
+            return (
+                tu.make_variable_batch_iterator(
+                    data,
+                    mini_batch_sizes=[size // dp_size for size in global_sizes],
+                    epochs=epochs,
+                    global_batch_sizes=[size - pad for size, pad in zip(global_sizes, padding_counts, strict=True)],
+                ),
+                len(global_sizes) * epochs,
             )
-            mini_batch_size_per_gpu = mini_batch_size // self.engine.get_data_parallel_size()
 
-        # make iterator
-        dataloader = tu.make_iterator(
-            data,
-            mini_batch_size=mini_batch_size_per_gpu,
-            epochs=epochs,
-            seed=seed + self.engine.get_data_parallel_rank(),
-            dataloader_kwargs=dataloader_kwargs,
+        # Keep the fixed-size TrainingWorker RPC contract for callers outside the V1 trainer.
+        if mini_batch_size is None:
+            assert num_mini_batch and data.shape[0] % num_mini_batch == 0, f"Invalid {num_mini_batch=}"
+            local_size = data.shape[0] // num_mini_batch
+        else:
+            assert mini_batch_size % dp_size == 0, f"{mini_batch_size=} must be divisible by {dp_size=}"
+            local_size = mini_batch_size // dp_size
+        return (
+            tu.make_iterator(
+                data,
+                mini_batch_size=local_size,
+                epochs=epochs,
+                seed=seed + self.engine.get_data_parallel_rank(),
+                dataloader_kwargs=dataloader_kwargs,
+            ),
+            data.shape[0] // local_size * epochs,
         )
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
+    def train_mini_batch(self, data: TensorDict) -> TensorDict:
+        """Run all optimizer mini-batches and PPO epochs for one local train-batch shard.
+
+        Controller-owned layouts preserve explicit global boundaries. Worker-owned
+        layouts derive boundaries from ``mini_batch_size`` and may shuffle rows.
+        """
+        mini_batches, num_optimizer_updates = self._make_mini_batches(data)
+        disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
+        # Older callers dispatch all their PPO epochs in one RPC.
+        is_last_epoch_dispatch = tu.pop(data, key="is_last_epoch_dispatch", default=True)
 
         with (
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None),
         ):
-            # update
-            output_lst = []
-            total_num_iterations = data.shape[0] // mini_batch_size_per_gpu * epochs
+            update_outputs = []
 
-            for batch_idx, mini_batch_td in enumerate(dataloader):
-                maybe_fix_3d_position_ids(mini_batch_td)
-                # add global token num
-                if "input_ids" in mini_batch_td:
-                    global_token_num = mini_batch_td["input_ids"].offsets().diff().tolist()  # (total_nnz,)
-                    # allgather from dp rank
-                    global_token_num_output = [None] * torch.distributed.get_world_size(
-                        self.engine.get_data_parallel_group()
-                    )
-                    torch.distributed.all_gather_object(
-                        global_token_num_output, global_token_num, self.engine.get_data_parallel_group()
-                    )
-                    global_token_num = [x for xs in global_token_num_output for x in xs]
-                else:
-                    global_token_num = None
-
+            for update_index, mini_batch in enumerate(mini_batches):
+                global_token_num = None
+                if "input_ids" in mini_batch:
+                    local_token_counts = mini_batch["input_ids"].offsets().diff().tolist()
+                    dp_group = self.engine.get_data_parallel_group()
+                    token_counts_by_rank = [None] * torch.distributed.get_world_size(dp_group)
+                    torch.distributed.all_gather_object(token_counts_by_rank, local_token_counts, dp_group)
+                    global_token_num = list(chain.from_iterable(token_counts_by_rank))
+                tu.assign_non_tensor_data(mini_batch, "global_token_num", global_token_num)
                 tu.assign_non_tensor(
-                    mini_batch_td,
-                    global_token_num=NonTensorData(global_token_num),
-                    update_lr_scheduler=batch_idx == total_num_iterations - 1,
+                    mini_batch,
+                    update_lr_scheduler=is_last_epoch_dispatch and update_index == num_optimizer_updates - 1,
                     disable_auto_offload=True,
                 )
-                # Name the mini-batch in the trace so each iteration of this otherwise identical
-                # loop is distinguishable when the whole step is recorded (continuous mode).
-                with torch.profiler.record_function(f"mini_batch{batch_idx}"):
-                    actor_output = self.train_batch(mini_batch_td)
-                # Advance the profiler once per mini-batch. This drives any
-                # torch.profiler.schedule (the schedule's unit is one update mini-batch) and,
-                # with no schedule, only labels torch's ProfilerStep#<n> boundary. start()/stop()
-                # happen on the outer worker, but the profiler is process-global so this reaches it.
+                with torch.profiler.record_function(f"mini_batch{update_index}"):
+                    update_output = self.train_batch(mini_batch)
+                # Keep profiler scheduling aligned with optimizer mini-batches.
                 self.profiler.step()
-                output_lst.append(actor_output)
+                update_outputs.append(update_output)
 
             if self.engine.is_mp_src_rank_with_outputs():
-                actor_output = [tu.get(output, "metrics") for output in output_lst]
+                update_metrics = [tu.get(output, "metrics") for output in update_outputs]
                 metrics = {}
-                for output in actor_output:
-                    for key, val in output.items():
-                        # flattn dp and micro batch
-                        if isinstance(val, list):
-                            output[key] = (
-                                Metric.aggregate_dp(val)
-                                if isinstance(val[0], Metric)
-                                else list(chain.from_iterable(val))
+                for output_metrics in update_metrics:
+                    for key, value in output_metrics.items():
+                        if isinstance(value, list):
+                            output_metrics[key] = (
+                                Metric.aggregate_dp(value)
+                                if isinstance(value[0], Metric)
+                                else list(chain.from_iterable(value))
                             )
-                    append_to_dict(metrics, output)
+                    append_to_dict(metrics, output_metrics)
 
                 output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
             else:
@@ -385,7 +404,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         # inject engineering parameters if not specified
         default_keys = dict(
-            use_remove_padding=self.model_config.get("use_remove_padding", False),
+            use_remove_padding=self.model_config.get("use_remove_padding", True),
             use_dynamic_bsz=self.engine_config.use_dynamic_bsz,
             max_token_len_per_gpu=self.engine_config.max_token_len_per_gpu,
             micro_batch_size_per_gpu=self.engine_config.micro_batch_size_per_gpu,
@@ -400,6 +419,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
+            if self.prepare_batch_fn is not None:
+                batch_info = self.prepare_batch_fn(
+                    data, dp_group=self.engine.get_data_parallel_group(), dp_size=self.engine.get_data_parallel_size()
+                )
+                tu.assign_non_tensor(data, loss_batch_info=batch_info)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
             # containing loss, model_output and metrics
             # for training, we only care about loss and metrics
@@ -439,7 +463,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 
         default_keys = dict(
-            use_remove_padding=self.model_config.get("use_remove_padding", False),
+            use_remove_padding=self.model_config.get("use_remove_padding", True),
             use_dynamic_bsz=self.engine_config.use_dynamic_bsz,
             max_token_len_per_gpu=self.engine_config.infer_max_token_len_per_gpu,
             micro_batch_size_per_gpu=self.engine_config.infer_micro_batch_size_per_gpu,
@@ -531,12 +555,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         else:
             tool_config = None
 
-        # Router replay is supported on the megatron engine and on the veomni
-        # engine. Both expose `router_replay` on their per-strategy engine
-        # config (the field lives on the shared `EngineConfig` base).
+        # Per-strategy engine configs inherit router_replay from EngineConfig.
         actor_strategy = self.config.actor.strategy
         if actor_strategy == "megatron":
             rr_mode = self.config.actor.megatron.router_replay.mode
+        elif actor_strategy == "fsdp_turbo":
+            rr_mode = (self.config.actor.fsdp_config.get("router_replay") or {}).get("mode") or "disabled"
         elif actor_strategy == "veomni":
             rr_mode = self.config.actor.veomni.router_replay.mode
         else:
@@ -588,7 +612,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.config.ref.ppo_micro_batch_size_per_gpu = self.config.ref.pop(
                     "log_prob_micro_batch_size_per_gpu", None
                 )
-                self.config.ref.use_dynamic_bsz = self.config.ref.pop("log_prob_use_dynamic_bsz", False)
+                self.config.ref.use_dynamic_bsz = self.config.ref.pop("log_prob_use_dynamic_bsz", True)
                 self.config.ref.ppo_max_token_len_per_gpu = self.config.ref.pop("log_prob_max_token_len_per_gpu", None)
             ref_config: ActorConfig = omega_conf_to_dataclass(self.config.ref)
 
@@ -622,7 +646,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             ref_training_config.engine_config.infer_micro_batch_size_per_gpu = (
                 self.config.ref.ppo_micro_batch_size_per_gpu
             )
-            ref_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+            if getattr(ref_training_config.engine_config, "use_remove_padding", True) is False:
+                raise ValueError("Ref worker only supports `use_remove_padding=True`.")
+            ref_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", True)
             if isinstance(ref_training_config.engine_config, McoreEngineConfig):
                 ref_training_config.engine_config._liger_flsce_capacity = liger_capacity
 
@@ -669,7 +695,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             actor_training_config.engine_config.micro_batch_size_per_gpu = (
                 self.config.actor.ppo_micro_batch_size_per_gpu
             )
-            actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+            if getattr(actor_training_config.engine_config, "use_remove_padding", True) is False:
+                raise ValueError("Actor worker only supports `use_remove_padding=True`.")
+            actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", True)
             if isinstance(actor_training_config.engine_config, McoreEngineConfig):
                 actor_training_config.engine_config._liger_flsce_capacity = liger_capacity
 
@@ -689,7 +717,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = self.actor_worker_cls(config=actor_training_config)
             self.actor.reset()
-            self.actor.set_loss_fn(self.loss_fn)
+            prepare_batch_fn = get_ppo_batch_prepare_fn(actor_config)
+            if prepare_batch_fn is None:
+                self.actor.set_loss_fn(self.loss_fn)
+            else:
+                self.actor.set_loss_fn(self.loss_fn, prepare_batch_fn=prepare_batch_fn)
+            vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
+            # vLLM accepts hyphenated option names as well.
+            vllm_engine_kwargs = {str(key).replace("-", "_"): value for key, value in vllm_engine_kwargs.items()}
+            self.actor.engine.rollout_name = self.config.rollout.name
+            self.actor.engine.vllm_enable_moe_shared_loras = bool(
+                vllm_engine_kwargs.get("enable_moe_shared_loras", False)
+            )
+            self.actor.engine.vllm_enable_mixed_moe_lora_format = bool(
+                vllm_engine_kwargs.get("enable_mixed_moe_lora_format", False)
+            )
             self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
         # 3. build rollout engine
@@ -719,6 +761,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.base_sync_done: bool = "dummy" not in self.config.rollout.load_format
             self.layered_summon = self.config.rollout.get("layered_summon", False)
             self.peft_merge: bool = model_config.lora.get("merge", False)
+            # resync_base only applies to an active, unmerged LoRA adapter.
+            lora_active = model_config.lora_rank > 0 or model_config.lora.get("rank", 0) > 0
+            self.lora_resync_base: bool = (
+                bool(model_config.lora.get("resync_base", False)) and lora_active and not self.peft_merge
+            )
 
         # 4. build checkpoint engine
         if "actor" in self.role:
@@ -782,6 +829,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    @DistProfiler.annotate(color="orange", role="update_weights")
     @RLInsightLogger.trace_state_decorator(
         "update_weight",
         state_lane_id=lambda self: f"rank_{self.rank}",
@@ -815,17 +863,36 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # Resolve mode: "auto" falls back to config, explicit values take precedence
         effective_mode = mode if mode != "auto" else self.config.rollout.checkpoint_engine.backend
 
-        # 0. send_weights only for async training with disaggregated trainer and rollout
+        # 0. send_weights for disaggregated or vLLM-native checkpoint engines
         if effective_mode != "naive":
-            if effective_mode == "delta_sharded":
-                # the delta engine owns the sync state machine (seed vs steady,
-                # snapshot prime), so it drives the training engine itself.
-                metrics = await self.checkpoint_engine.send_weights(self.actor.engine, global_steps=global_steps)
-            else:
-                per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
-                metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
-            if self.actor.engine.is_param_offload_enabled:
-                self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
+            if getattr(self, "lora_resync_base", False):
+                raise ValueError(
+                    f"model.lora.resync_base needs the naive weight sync, got {effective_mode!r}: other modes never "
+                    "re-send the LoRA adapter, so discarding the rollout weights on sleep would lose it."
+                )
+            is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False))
+            if is_colocated:
+                set_expandable_segments(False)
+                get_torch_device().empty_cache()
+            try:
+                if getattr(self.checkpoint_engine, "requires_engine", False) or getattr(
+                    self.checkpoint_engine, "send_weights_takes_engine", False
+                ):
+                    # engines owning the sync state machine or vLLM WeightSource drive the training engine directly.
+                    metrics = await self.checkpoint_engine.send_weights(self.actor.engine, global_steps=global_steps)
+                else:
+                    per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
+                    metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
+                if self.actor.engine.is_param_offload_enabled:
+                    self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
+                if is_colocated:
+                    get_torch_device().synchronize()
+                    get_torch_device().empty_cache()
+                    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                        await asyncio.to_thread(torch.distributed.barrier)
+            finally:
+                if is_colocated:
+                    set_expandable_segments(True)
             return metrics or {}
 
         set_expandable_segments(False)
@@ -850,13 +917,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             layered_summon=self.layered_summon, base_sync_done=True
         )
 
-        do_lora_base_sync = False
-        if not self.peft_merge and peft_config is not None:
-            self.rollout.sleep_level = 1
-            do_lora_base_sync = not self.base_sync_done
+        do_lora_base_sync = (
+            not self.peft_merge and peft_config is not None and (self.lora_resync_base or not self.base_sync_done)
+        )
 
         # 3. sync weights: For SGLang, we need base first (when needed), then adapter/merged
         if do_lora_base_sync:
+            # The FSDP exporter rejects layered_summon for a base export; Megatron ignores the flag.
             per_tensor_param_base, _base_peft_config = self.actor.engine.get_per_tensor_param(
                 layered_summon=self.layered_summon, base_sync_done=False
             )
@@ -900,3 +967,52 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
+
+
+class DetachActorWorker(ActorRolloutRefWorker):
+    """
+    A worker class that extends ActorRolloutRefWorker to support detaching and restoring the actor model.
+
+    This worker delegates model CPU snapshotting and restoration to the underlying training engine
+    (:meth:`BaseEngine.save_model_to_cpu` / :meth:`BaseEngine.restore_model_from_cpu`), supporting
+    FSDP, FSDP2, VeOmni, Megatron, and TorchTitan strategies without reaching into backend-private
+    modules.
+    """
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def save_model_to_cpu(self, n: object) -> None:
+        """
+        Save the current model state to CPU memory.
+
+        Expects model parameters to be on the accelerator when called. If ``param_offload`` is
+        enabled, ensure the model has been reloaded before calling this method.
+
+        Args:
+            n: Identifier/Key for the saved model state.
+        """
+        if not hasattr(self, "cpu_saved_models"):
+            self.cpu_saved_models = {}
+
+        self.cpu_saved_models[n] = self.actor.engine.save_model_to_cpu()
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def restore_model_from_cpu(self, n: object) -> None:
+        """
+        Restore the model state from CPU memory.
+
+        Args:
+            n: Identifier/Key for the saved model state to restore.
+        """
+        if hasattr(self, "cpu_saved_models") and n in self.cpu_saved_models:
+            self.actor.engine.restore_model_from_cpu(self.cpu_saved_models[n])
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def clear_cpu_model(self, n: object) -> None:
+        """
+        Clear the saved model state from CPU memory.
+
+        Args:
+            n: Identifier/Key for the saved model state to remove.
+        """
+        if hasattr(self, "cpu_saved_models") and n in self.cpu_saved_models:
+            del self.cpu_saved_models[n]
