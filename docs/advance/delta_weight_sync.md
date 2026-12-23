@@ -112,7 +112,8 @@ The recovery seed is required even with ``vllm_sparse_nccl``'s ``skip_seed=True`
 If the master exporter raises before the final metadata manifest, it publishes
 an abort marker so ``delta_sharded`` receivers waiting for metadata can exit.
 This does not interrupt a receiver already inside a device collective. The
-native vLLM client logs the first failure it observes immediately, but waits for
+native vLLM client uses Ray's batch wait to observe RPC failures independently
+of submission order and logs the first failure immediately. It still waits for
 every launched server RPC, even if another RPC or its submission fails, before
 raising that failure to the trainer.
 After a settled ``delta_sharded`` failure, the manager finalizes both trainers
@@ -132,13 +133,12 @@ hangs without reporting any failure retains its existing timeout behavior.
 This also bounds failures outside the master's send handler, where no metadata
 abort can be published and a receiver's metadata socket has no timeout.
 
-Native RPC settlement has no deadline and retrieves results in submission order.
-An unresponsive RPC can therefore delay a later RPC's error or keep the client
-waiting after it has logged a submission failure. If no trainer call returns an
-error, the manager's timer does not start: the update can remain pending with
-generation paused. Recreate the affected workers and manager in this case.
-Logging a failure does not establish that remote work has stopped or that retry
-is safe.
+Native RPC settlement has no deadline. An unresponsive RPC can keep the client
+waiting after it has logged an RPC or submission failure. If no trainer call
+returns an error, the manager's timer does not start: the update can remain
+pending with generation paused. Recreate the affected workers and manager in
+this case. Logging a failure does not establish that remote work has stopped or
+that retry is safe.
 
 For ``vllm_sparse_nccl``, recovery on the same workers is limited to failures
 before the native update session starts, or after it finishes successfully.

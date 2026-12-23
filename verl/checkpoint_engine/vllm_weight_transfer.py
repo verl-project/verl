@@ -152,13 +152,19 @@ class VerlRayVLLMWeightSyncClient:
                 pending.append(ref)
         except Exception as exc:
             record_error(exc)
-        for ref in pending:
-            try:
-                # ray.get(list) raises as soon as any entry fails, even while
-                # siblings still own work. Retrieve each outcome before retry.
-                ray.get([ref])
-            except Exception as exc:
-                record_error(exc)
+        try:
+            # Batch get reports any ready failure without waiting for an
+            # earlier, pending reference. Logging must not wait for that peer.
+            ray.get(pending)
+        except Exception as exc:
+            record_error(exc)
+            for ref in pending:
+                try:
+                    # The batch error does not establish sibling settlement.
+                    # Retrieve every outcome before allowing the caller to retry.
+                    ray.get([ref])
+                except Exception as exc:
+                    record_error(exc)
         if error is not None:
             raise error
 

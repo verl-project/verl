@@ -14,7 +14,7 @@
 """Exercise metadata sockets and RPC failure ordering without device transport."""
 
 import asyncio
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
@@ -156,6 +156,7 @@ def test_snapshot_failure_does_not_append_abort_after_stream_end(metadata_stream
     assert not receiver.socket.poll(0), "completed stream must not leave a stale abort for the next update"
 
 
+@pytest.mark.parametrize("failed_first", [True, False])
 @pytest.mark.parametrize(
     "method,args",
     [
@@ -168,23 +169,26 @@ def test_snapshot_failure_does_not_append_abort_after_stream_end(metadata_stream
         ("init_weight_transfer_engine", ({"packed": True},)),
     ],
 )
-def test_native_fanout_settles_sibling_before_raising(monkeypatch, caplog, method, args):
+def test_native_fanout_settles_sibling_before_raising(monkeypatch, caplog, method, args, failed_first):
     failed, peer = Future(), Future()
     failed.set_exception(RuntimeError("receiver failed"))
     waiting = Event()
 
     def get(refs):
-        values = []
+        if refs == [peer]:
+            waiting.set()
+        # Match Ray's batch get: any ready task error is raised without
+        # waiting for other references, regardless of submission order.
+        done, pending = wait(refs, timeout=3, return_when=FIRST_EXCEPTION)
         for ref in refs:
-            if ref is peer:
-                waiting.set()
-            values.append(ref.result(timeout=3))
-        return values
+            if ref in done and ref.exception() is not None:
+                raise ref.exception()
+        assert not pending, "test RPC did not complete"
+        return [ref.result() for ref in refs]
 
     monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", get)
-    handles = [
-        SimpleNamespace(**{method: SimpleNamespace(remote=lambda *args, ref=ref: ref)}) for ref in [failed, peer]
-    ]
+    refs = [failed, peer] if failed_first else [peer, failed]
+    handles = [SimpleNamespace(**{method: SimpleNamespace(remote=lambda *args, ref=ref: ref)}) for ref in refs]
     client = VerlRayVLLMWeightSyncClient(handles, [1, 1])
     with ThreadPoolExecutor(max_workers=1) as pool:
         call = pool.submit(getattr(client, method), *args)
