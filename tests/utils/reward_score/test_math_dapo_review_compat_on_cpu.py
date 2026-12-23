@@ -174,3 +174,21 @@ def test_presentation_node_whitespace_matches_equivalent_units(prediction, gold)
 )
 def test_unmatched_math_delimiters_still_reject_boxed_fallback(prediction):
     assert compute_score(prediction, "42")["score"] == -1
+
+    assert compute_score(prediction, "42")["score"] == -1
+
+
+@pytest.mark.parametrize(
+    "prediction,gold,expected",
+    [
+        ("Answer: 42\tcm", "42 cm", 1),
+        ("Answer: 42 m", "42 mt", -1),
+        ("Answer: 42 km", "42 kmt", -1),
+        ("Answer: 42 cm", "42 cnm", -1),
+        ("Answer: 42 meters", "42 meters", 1),
+        ("Answer: 4 2", "42", -1),
+        (r"Answer: \frac{1}{2}", r"\frac{1}{3}", -1),
+    ],
+)
+def test_whitespace_normalization_preserves_semantic_tokens(prediction, gold, expected):
+    assert compute_score(prediction, gold)["score"] == expected
