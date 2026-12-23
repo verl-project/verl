@@ -785,10 +785,10 @@ class SGLangHttpServer:
         original_send_batch_request = getattr(self.tokenizer_manager, "_send_batch_request", None)
         if original_send_batch_request is not None:
 
-            async def send_batch_with_preserved_version(obj, tokenized_objs, *args, **kwargs):
+            async def send_batch_with_preserved_version(tokenized_objs):
                 for item in tokenized_objs:
                     tag_tokenized_obj(item)
-                return await original_send_batch_request(obj, tokenized_objs, *args, **kwargs)
+                return await original_send_batch_request(tokenized_objs)
 
             self.tokenizer_manager._send_batch_request = send_batch_with_preserved_version
 
