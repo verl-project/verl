@@ -205,7 +205,7 @@ class vLLMColocateWorkerExtension:
         set_death_signal()
 
         if os.environ.get("VERL_FULL_DETERMINISM", "0") == "1":
-            from verl.utils.distributed.determinism import enable_full_determinism
+            from verl.utils.distributed.determinism import enable_full_determinism, share_prefix_hash_enabled
 
             # VERL_SEED is set by vLLMHttpServer.__init__ only when the
             # rollout config has full_determinism=true.  Worker sub-processes
@@ -215,7 +215,10 @@ class vLLMColocateWorkerExtension:
             # patch, only rollout does.
             verl_seed = os.environ.get("VERL_SEED")
             if verl_seed is not None:
-                enable_full_determinism(seed=int(verl_seed))
+                enable_full_determinism(
+                    seed=int(verl_seed),
+                    share_prefix_hash=share_prefix_hash_enabled(),
+                )
 
         # 1. patch for Lora
         VLLMHijack.hijack()
