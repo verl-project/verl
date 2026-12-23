@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Iterator, Mapping
 from functools import cached_property, lru_cache
@@ -43,6 +44,7 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 _SPARSE_INDEX_LIMIT = 1 << 31
+logger = logging.getLogger(__name__)
 
 
 def _large_expert_layout(name: str, shape: tuple[int, ...], dtype: torch.dtype, hf_config: Any):
@@ -134,19 +136,29 @@ class VerlRayVLLMWeightSyncClient:
         """Settle every launched RPC, including when a later submission fails."""
         pending = []
         error = None
+
+        def record_error(exc: Exception) -> None:
+            nonlocal error
+            if error is None:
+                error = exc
+                logger.error(
+                    "Native weight-transfer RPC failed; waiting for all submitted RPCs to settle with no deadline. "
+                    "If this wait stalls, recreate the affected workers and checkpoint manager.",
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
+
         try:
             for ref in refs:
                 pending.append(ref)
         except Exception as exc:
-            error = exc
+            record_error(exc)
         for ref in pending:
             try:
                 # ray.get(list) raises as soon as any entry fails, even while
                 # siblings still own work. Retrieve each outcome before retry.
                 ray.get([ref])
             except Exception as exc:
-                if error is None:
-                    error = exc
+                record_error(exc)
         if error is not None:
             raise error
 

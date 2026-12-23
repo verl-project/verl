@@ -112,8 +112,9 @@ The recovery seed is required even with ``vllm_sparse_nccl``'s ``skip_seed=True`
 If the master exporter raises before the final metadata manifest, it publishes
 an abort marker so ``delta_sharded`` receivers waiting for metadata can exit.
 This does not interrupt a receiver already inside a device collective. The
-native vLLM client waits for every launched server RPC, even if another RPC or
-its submission fails, before reporting that failure to the trainer.
+native vLLM client logs the first failure it observes immediately, but waits for
+every launched server RPC, even if another RPC or its submission fails, before
+raising that failure to the trainer.
 After a settled ``delta_sharded`` failure, the manager finalizes both trainers
 and receivers, including destroying groups when ``rebuild_group=True``, before
 reporting the error. A failed or cancelled finalization requires worker and
@@ -130,6 +131,14 @@ The timer starts only when the manager observes a failed call; a transport that
 hangs without reporting any failure retains its existing timeout behavior.
 This also bounds failures outside the master's send handler, where no metadata
 abort can be published and a receiver's metadata socket has no timeout.
+
+Native RPC settlement has no deadline and retrieves results in submission order.
+An unresponsive RPC can therefore delay a later RPC's error or keep the client
+waiting after it has logged a submission failure. If no trainer call returns an
+error, the manager's timer does not start: the update can remain pending with
+generation paused. Recreate the affected workers and manager in this case.
+Logging a failure does not establish that remote work has stopped or that retry
+is safe.
 
 For ``vllm_sparse_nccl``, recovery on the same workers is limited to failures
 before the native update session starts, or after it finishes successfully.

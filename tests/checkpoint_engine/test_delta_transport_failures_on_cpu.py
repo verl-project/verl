@@ -96,6 +96,7 @@ def test_export_failure_releases_metadata_receiver(metadata_stream, phase, after
     sender._shard_seeded = phase == "steady"
     manager = object.__new__(CheckpointEngineManager)
     manager.backend_cls = DeltaShardedCheckpointEngine
+    manager.config = CheckpointEngineConfig(backend="delta_sharded")
     manager._delta_transfer_cancelled = False
     received, receiver_errors = [], []
 
@@ -107,8 +108,16 @@ def test_export_failure_releases_metadata_receiver(metadata_stream, phase, after
             raise
 
     async def transfer():
-        with pytest.raises(RuntimeError, match="injected export failure"):
-            await manager._wait_for_transfer(sender.send_weights(engine), asyncio.to_thread(receive))
+        loop = asyncio.get_running_loop()
+        callback_errors = []
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda loop, context: callback_errors.append(context))
+        try:
+            with pytest.raises(RuntimeError, match="injected export failure"):
+                await manager._wait_for_transfer(sender.send_weights(engine), asyncio.to_thread(receive))
+            assert not callback_errors
+        finally:
+            loop.set_exception_handler(previous_handler)
 
     asyncio.run(transfer())
     assert len(received) == int(after_flush)
@@ -159,7 +168,7 @@ def test_snapshot_failure_does_not_append_abort_after_stream_end(metadata_stream
         ("init_weight_transfer_engine", ({"packed": True},)),
     ],
 )
-def test_native_fanout_settles_sibling_before_raising(monkeypatch, method, args):
+def test_native_fanout_settles_sibling_before_raising(monkeypatch, caplog, method, args):
     failed, peer = Future(), Future()
     failed.set_exception(RuntimeError("receiver failed"))
     waiting = Event()
@@ -182,13 +191,15 @@ def test_native_fanout_settles_sibling_before_raising(monkeypatch, method, args)
         try:
             assert waiting.wait(1), "failure returned before waiting for the sibling RPC"
             assert not call.done()
+            assert "receiver failed" in caplog.text
+            assert "no deadline" in caplog.text
         finally:
             peer.set_result(None)
         with pytest.raises(RuntimeError, match="receiver failed"):
             call.result(timeout=3)
 
 
-def test_native_fanout_settles_launched_rpc_after_submission_failure(monkeypatch):
+def test_native_fanout_settles_launched_rpc_after_submission_failure(monkeypatch, caplog):
     peer = Future()
     waiting = Event()
 
@@ -212,6 +223,8 @@ def test_native_fanout_settles_launched_rpc_after_submission_failure(monkeypatch
         try:
             assert waiting.wait(1), "submission failure abandoned an already launched RPC"
             assert not call.done()
+            assert "submission failed" in caplog.text
+            assert "no deadline" in caplog.text
         finally:
             peer.set_result(None)
         with pytest.raises(RuntimeError, match="submission failed"):
