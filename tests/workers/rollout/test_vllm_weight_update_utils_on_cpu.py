@@ -1290,3 +1290,49 @@ def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
     res_single = asyncio.run(server_single.collective_rpc("get_weight_ownership", timeout=5.0))
     assert res_single == [{"dp_rank": 0, "tp_rank": 0}]
     assert server_single.engine.direct_calls == [("get_weight_ownership", 5.0, (), None)]
+
+
+def test_engram_architectures_include_qwen4_moe():
+    assert "Qwen4MoeForConditionalGeneration" in _vllm_rollout_utils.ENGRAM_MODEL_ARCHITECTURES
+    assert "Qwen4MoeForCausalLM" in _vllm_rollout_utils.ENGRAM_MODEL_ARCHITECTURES
+
+
+def test_weight_reload_context_engram_direct_reload_and_hc_zero(monkeypatch):
+    events = []
+    model = torch.nn.Module()
+    hc = torch.nn.Module()
+    hc.weight = torch.nn.Parameter(torch.ones((12, 4), dtype=torch.float32), requires_grad=False)
+    hc.output_sizes = (4, 4, 4)
+    attn_hc = torch.nn.Module()
+    attn_hc.add_module("input_mix_weight_down_block_inject", hc)
+    layer0 = torch.nn.Module()
+    layer0.add_module("attn_hyper_connection", attn_hc)
+    layers = torch.nn.Module()
+    layers.add_module("0", layer0)
+    model.add_module("layers", layers)
+
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.local_rank = 0
+    worker._is_engram_model = True
+    worker.model_runner = _FakeModelRunner(model)
+    worker.model_runner.vllm_config.model_config = object()
+
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
+    monkeypatch.setattr(_vllm_rollout_utils, "is_quantized_model", lambda _cfg: False)
+    monkeypatch.setattr(_vllm_rollout_utils, "restore_moe_expert_maps", lambda _m: None)
+    reload_mod = types.ModuleType("vllm.model_executor.model_loader.reload")
+    reload_mod.start_reload = lambda _m: events.append("start_reload")
+    reload_mod.finish_reload = lambda _m, _cfg, _dev: events.append("finish_reload")
+    monkeypatch.setitem(sys.modules, reload_mod.__name__, reload_mod)
+
+    post_load = types.ModuleType("vllm.model_executor.model_loader.utils")
+    post_load.process_weights_after_loading = lambda _m, _cfg, _dev: events.append("post")
+    monkeypatch.setitem(sys.modules, post_load.__name__, post_load)
+
+    with worker._weight_reload_context():
+        events.append("load")
+
+    assert events == ["load", "post"]
+    assert torch.all(hc.weight[:8] == 1.0)
+    assert torch.all(hc.weight[8:] == 0.0)
