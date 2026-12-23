@@ -523,6 +523,7 @@ def _generate_server(server_module, mode="versioned", wait_before_dispatch=False
     server._generation_allowed = asyncio.Event()
     server._generation_allowed.set()
     server._preserve_dispatch_hook_installed = False
+    server._tracked_dispatch_rids = set()
     server._dispatch_global_steps = {}
     server._dispatch_cache_salts = {}
     started = asyncio.Event()
@@ -538,6 +539,9 @@ def _generate_server(server_module, mode="versioned", wait_before_dispatch=False
 
         async def _send_one_request(self, tokenized_obj):
             self.dispatched.append(tokenized_obj)
+
+        async def _send_batch_request(self, _obj, tokenized_objs):
+            self.dispatched.extend(tokenized_objs)
 
         async def generate_request(self, request, _):
             self.entered.set()
@@ -599,6 +603,16 @@ async def test_generate_assigns_version_after_tokenizer_pause_gate(sglang_module
     carried = await server.generate([1, 2, 3], {"max_tokens": 2}, "rid-2", cache_salt="run:1")
     assert tokenizer.dispatched[-1].cache_salt == "run:1"
     assert carried.extra_fields["cache_salt"] == "run:1"
+
+    # Direct HTTP requests (single & batch) receive versioned salt without leaking tracking dicts.
+    http_obj = SimpleNamespace(rid="http-single")
+    await tokenizer._send_one_request(http_obj)
+    assert http_obj.cache_salt == "run:2"
+    batch_items = [SimpleNamespace(rid="http-b0"), SimpleNamespace(rid="http-b1")]
+    await tokenizer._send_batch_request(None, batch_items)
+    assert [item.cache_salt for item in batch_items] == ["run:2", "run:2"]
+    assert server._dispatch_global_steps == {}
+    assert server._dispatch_cache_salts == {}
 
 
 class _Replica:
