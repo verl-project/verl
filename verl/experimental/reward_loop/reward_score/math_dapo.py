@@ -233,6 +233,10 @@ def normalize_final_answer(final_answer: str) -> str:
         final_answer = _unwrap_complete_math(final_answer)
         final_answer = _unwrap_complete_wrappers(final_answer)
         final_answer = _normalize_presentation_nodes(final_answer)
+        # Presentation-node removal can leave adjacent boundary whitespace
+        # (for example, "42 \\text{ cm}" -> "42  cm"). Collapse whitespace
+        # without deleting internal spaces, so "4 2" never becomes "42".
+        final_answer = re.sub(r"[ \\t\\r\\n]+", " ", final_answer)
         if final_answer == previous:
             break
 
@@ -303,9 +307,20 @@ def _enclosing_math_close(prefix: str) -> Optional[str]:
         token = match.group()
         if token in (r"\$", "\\\\"):
             continue
-        if token == "$" and expected is None and prefix[match.end() : match.end() + 1].isdigit():
-            # An unpaired currency amount, e.g. "costs $50. Thus ...".
-            if match.start() == last_dollar and "=" not in prefix[match.end() :]:
+        if token == "$" and expected is None:
+            # A dollar sign with no later dollar delimiter is usually currency
+            # (e.g. "$50 ... x = 5") or a literal symbol ("the $ sign").
+            # Do not let later algebraic '=' characters turn currency into an
+            # unmatched math opener. A paired dollar later in the same
+            # paragraph still makes this a genuine math delimiter.
+            has_closing_dollar = any(
+                later.group() == "$" for later in _MATH_TOKEN.finditer(prefix, match.end())
+            )
+            after = prefix[match.end() :]
+            literal_symbol = re.match(r"\\s*(?:sign|symbol)\\b", after, re.IGNORECASE)
+            if not has_closing_dollar and (
+                after[:1].isdigit() or literal_symbol is not None
+            ):
                 continue
         if token == expected:
             expected = None
