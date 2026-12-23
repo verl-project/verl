@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="264" viewBox="0 0 760 264" font-family="Helvetica">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#000000"/>
+    </marker>
+  </defs>
+  <rect width="760" height="264" fill="#ffffff"/>
+
+  <!-- edges -->
+  <g fill="none" stroke="#000000" stroke-width="1" marker-end="url(#arrow)">
+    <path d="M128,70 H186"/>
+    <path d="M298,70 H356"/>
+    <path d="M468,70 H536"/>
+    <path d="M592,40 V16 H72 V40"/>
+    <path d="M274,88 V200"/>
+    <path d="M368,88 V200"/>
+    <path d="M440,88 V224 H470"/>
+    <path d="M559,200 V88"/>
+  </g>
+  <g font-size="11.5" fill="#333333">
+    <text x="157" y="62" text-anchor="middle">convicted</text>
+    <text x="327" y="50" text-anchor="middle">restart</text>
+    <text x="327" y="61" text-anchor="middle">allowed</text>
+    <text x="502" y="50" text-anchor="middle">checkpoint</text>
+    <text x="502" y="61" text-anchor="middle">usable</text>
+    <text x="332" y="11" text-anchor="middle">healthy: back in the load balancer</text>
+    <text x="266" y="148" text-anchor="end">restart budget exhausted</text>
+    <text x="321" y="140" text-anchor="middle">teardown not</text>
+    <text x="321" y="152" text-anchor="middle">verified</text>
+    <text x="446" y="180">no checkpoint</text>
+    <text x="567" y="150">next weight sync completes</text>
+  </g>
+
+  <!-- states -->
+  <g stroke-width="1">
+    <rect x="16" y="40" width="112" height="48" rx="6" fill="#d5e8d4" stroke="#82b366"/>
+    <rect x="186" y="40" width="112" height="48" rx="6" fill="#f8cecc" stroke="#b85450"/>
+    <rect x="356" y="40" width="112" height="48" rx="6" fill="#dae8fc" stroke="#6c8ebf"/>
+    <rect x="536" y="40" width="112" height="48" rx="6" fill="#dae8fc" stroke="#6c8ebf"/>
+    <rect x="246" y="200" width="136" height="48" rx="6" fill="#f8cecc" stroke="#b85450"/>
+    <rect x="470" y="200" width="112" height="48" rx="6" fill="#fff2cc" stroke="#d6b656"/>
+  </g>
+  <g font-size="13" font-weight="bold" fill="#000000" text-anchor="middle">
+    <text x="72" y="61">SERVING</text>
+    <text x="242" y="61">ISOLATED</text>
+    <text x="412" y="61">RESTARTING</text>
+    <text x="592" y="61">VERIFYING</text>
+    <text x="314" y="221">DEAD</text>
+    <text x="526" y="221">COLD_START</text>
+  </g>
+  <g font-size="10.5" fill="#555555" text-anchor="middle">
+    <text x="72" y="75">in the load balancer</text>
+    <text x="242" y="75">removed from routing</text>
+    <text x="412" y="75">rebuilt in place</text>
+    <text x="592" y="75">weights installed</text>
+    <text x="314" y="235">not rebuilt again</text>
+    <text x="526" y="235">no weights yet</text>
+  </g>
+</svg>

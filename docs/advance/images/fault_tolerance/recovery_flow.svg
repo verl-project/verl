@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="340" viewBox="0 0 760 340" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow-grey" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#666666"/>
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#d79b00"/>
+    </marker>
+  </defs>
+  <rect width="760" height="340" fill="#ffffff"/>
+
+  <!-- containers -->
+  <g stroke-width="1">
+    <rect x="16" y="40" width="180" height="196" rx="6" fill="#f5f5f5" stroke="#666666"/>
+    <rect x="236" y="40" width="200" height="196" rx="6" fill="#f3edf7" stroke="#9673a6"/>
+    <rect x="504" y="40" width="240" height="196" rx="6" fill="#f3f9f2" stroke="#82b366"/>
+  </g>
+  <g font-size="11" font-weight="bold" text-anchor="start">
+    <text x="24" y="54" fill="#666666">Trainer process</text>
+    <text x="244" y="54" fill="#6a4a7a">Rollout manager (Ray actor)</text>
+    <text x="512" y="54" fill="#4a8a3c">Rollout replicas</text>
+  </g>
+
+  <!-- baseline paths: weight sync, update weights, acquire, generate -->
+  <g fill="none" stroke="#666666" stroke-width="1" marker-end="url(#arrow-grey)">
+    <path d="M150,64 V22 H700 V40"/>
+    <path d="M64,160 V114"/>
+    <path d="M324,262 V210"/>
+    <path d="M424,293 H496 V206 H504"/>
+  </g>
+  <g font-size="11.5" fill="#555555">
+    <text x="425" y="15" text-anchor="middle">weight sync</text>
+    <text x="72" y="140">update weights</text>
+    <text x="318" y="256" text-anchor="end">acquire a server</text>
+    <text x="460" y="287" text-anchor="middle">generate</text>
+  </g>
+
+  <!-- recovery steps -->
+  <g fill="none" stroke="#d79b00" stroke-width="1.5">
+    <path d="M184,96 H240" marker-start="url(#arrow-orange)" marker-end="url(#arrow-orange)"/>
+    <path d="M286,124 V160" marker-end="url(#arrow-orange)"/>
+    <path d="M394,124 V160" marker-end="url(#arrow-orange)"/>
+    <path d="M424,76 H504" marker-end="url(#arrow-orange)"/>
+    <path d="M424,96 H516" marker-end="url(#arrow-orange)"/>
+    <path d="M424,116 H516" marker-end="url(#arrow-orange)"/>
+    <path d="M567,262 V144" marker-end="url(#arrow-orange)"/>
+    <path d="M384,262 V210" stroke-dasharray="5 4" marker-end="url(#arrow-orange)"/>
+  </g>
+  <g font-size="11.5" fill="#a86e00">
+    <text x="218" y="84" text-anchor="middle">fence</text>
+    <text x="292" y="146">remove</text>
+    <text x="388" y="146" text-anchor="end">register</text>
+    <text x="456" y="70">probe</text>
+    <text x="456" y="90">restart</text>
+    <text x="456" y="110">check</text>
+    <text x="575" y="200">load the export</text>
+    <text x="390" y="246">replay after one</text>
+    <text x="390" y="257">probe interval</text>
+  </g>
+  <g fill="#d79b00">
+    <circle cx="218" cy="96" r="7.5"/>
+    <circle cx="268" cy="142" r="7.5"/>
+    <circle cx="412" cy="142" r="7.5"/>
+    <circle cx="640" cy="22" r="7.5"/>
+    <circle cx="444" cy="66" r="7.5"/>
+    <circle cx="444" cy="86" r="7.5"/>
+    <circle cx="444" cy="106" r="7.5"/>
+    <circle cx="567" cy="176" r="7.5"/>
+  </g>
+  <g font-size="10.5" font-weight="bold" fill="#ffffff" text-anchor="middle">
+    <text x="218" y="99.5">2</text>
+    <text x="268" y="145.5">2</text>
+    <text x="412" y="145.5">5</text>
+    <text x="640" y="25.5">4</text>
+    <text x="444" y="69.5">1</text>
+    <text x="444" y="89.5">3</text>
+    <text x="444" y="109.5">5</text>
+    <text x="567" y="179.5">4</text>
+  </g>
+
+  <!-- boxes -->
+  <g stroke-width="1">
+    <rect x="28" y="64" width="156" height="50" rx="6" fill="#ffffff" stroke="#666666"/>
+    <rect x="28" y="160" width="156" height="50" rx="6" fill="#ffffff" stroke="#666666"/>
+    <rect x="248" y="64" width="176" height="60" rx="6" fill="#ffffff" stroke="#9673a6"/>
+    <rect x="248" y="160" width="176" height="50" rx="6" fill="#ffffff" stroke="#9673a6"/>
+    <rect x="516" y="64" width="102" height="80" rx="6" fill="#f8cecc" stroke="#b85450"/>
+    <rect x="630" y="64" width="102" height="80" rx="6" fill="#d5e8d4" stroke="#82b366"/>
+    <rect x="284" y="262" width="140" height="62" rx="6" fill="#ffffff" stroke="#666666"/>
+    <rect x="516" y="262" width="102" height="62" rx="6" fill="#ffffff" stroke="#666666"/>
+  </g>
+  <g font-size="13" font-weight="bold" fill="#000000" text-anchor="middle">
+    <text x="106" y="86">Weight sync</text>
+    <text x="106" y="182">Training loop</text>
+    <text x="336" y="86">Fault supervisor</text>
+    <text x="336" y="182">Load balancer</text>
+    <text x="567" y="81">Replica 1</text>
+    <text x="681" y="81">Replica 2 … R</text>
+    <text x="354" y="281">Rollout client</text>
+    <text x="567" y="281">Checkpoint</text>
+  </g>
+  <g font-size="10" fill="#555555" text-anchor="middle">
+    <text x="106" y="103">CheckpointEngineManager</text>
+    <text x="336" y="104">ReplicaFaultSupervisor</text>
+    <text x="354" y="298">LLMServerClient</text>
+  </g>
+  <g font-size="10.5" fill="#555555" text-anchor="middle">
+    <text x="106" y="199">keeps stepping</text>
+    <text x="336" y="199">routes to registered replicas</text>
+    <text x="567" y="110">server actors</text>
+    <text x="567" y="123">engine processes</text>
+    <text x="567" y="136">sync workers</text>
+    <text x="681" y="110">server actors</text>
+    <text x="681" y="123">engine processes</text>
+    <text x="681" y="136">sync workers</text>
+    <text x="354" y="311">per agent-loop worker</text>
+    <text x="567" y="298">latest checkpoint</text>
+    <text x="567" y="311">weight export</text>
+  </g>
+  <g font-size="10.5" text-anchor="middle">
+    <text x="567" y="96" fill="#b85450">failed, then rebuilt</text>
+    <text x="681" y="96" fill="#4a8a3c">keep serving</text>
+  </g>
+
+  <!-- legend -->
+  <g fill="none" stroke-width="1.5">
+    <path d="M24,276 H56" stroke="#666666"/>
+    <path d="M24,296 H56" stroke="#d79b00"/>
+  </g>
+  <g font-size="11">
+    <text x="64" y="280" fill="#555555">request and weight-sync paths</text>
+    <text x="64" y="300" fill="#a86e00">recovery of a failed replica, steps 1 to 5</text>
+  </g>
+</svg>

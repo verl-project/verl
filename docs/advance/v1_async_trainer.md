@@ -352,6 +352,8 @@ Choose both fractions for the memory available on their respective GPU pools. By
 
 `separate_async` requires a non-`naive` checkpoint-engine backend such as `nccl`, `nixl`, or `mooncake` for standalone rollout weight synchronization.
 
+To recover a failed standalone replica without stopping the job, enable [rollout fault tolerance](fault_tolerance.md).
+
 To enable step switching, add:
 
 ```bash
