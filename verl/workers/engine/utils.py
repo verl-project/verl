@@ -220,7 +220,9 @@ def hf_delta_export(gen, snaps: dict, entry_fn):
     per-param entry builder (FSDP: identity only; veomni adds the EP converter).
     The delta engine consumes these entries verbatim (batch -> gather -> wire); no
     spec, no placement and no conversion cross the boundary. Requires a prior seed
-    pass."""
+    pass. Snapshot refresh is eager, not a delivery acknowledgement: after a
+    failed sync the checkpoint manager must reset the delta state on every rank
+    and send a full seed before consuming this stream again."""
     from verl.checkpoint_engine.delta_sync.sparse_gather import shard_delta_indices
 
     from .spec import derive_dtensor_placement

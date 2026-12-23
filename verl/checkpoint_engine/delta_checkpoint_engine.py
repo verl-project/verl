@@ -273,6 +273,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
     wire_format = "delta_flush"
 
     send_weights_takes_engine = True
+    uses_delta_snapshots = True
 
     def prepare(self) -> WorkerMetadata:
         # Delta broadcasts small per-flush buffers directly, so skip the parent's
@@ -443,6 +444,9 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         # (one count-matrix all_gather + two padded gathers per group instead of
         # three collectives per parameter).
         self.batch_gather = int(batch_gather)
+
+    def reset_delta_state(self) -> None:
+        self._shard_seeded = False
 
     def _verify_due(self) -> bool:
         """True on every K-th steady sync when constructed with ``verify_every=K``."""

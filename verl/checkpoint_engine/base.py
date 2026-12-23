@@ -136,6 +136,10 @@ class CheckpointEngine(ABC):
     # and NIXL must keep this False so update_weights() waits for rollout commit.
     support_publish_weights = False
 
+    # Delta snapshots advance while exporting. A failed update requires a full
+    # seed on every trainer rank before those snapshots can be used again.
+    uses_delta_snapshots = False
+
     # How receive_weights yields weights to the server adapter:
     #   "named_tensors" -- (name, tensor) pairs, bucketed into full-tensor loads.
     #   "delta_flush"   -- (named_tensors, is_last) flushes; the seed may be dense,
@@ -152,6 +156,15 @@ class CheckpointEngine(ABC):
 
     def set_rollout_layout(self, layout) -> None:  # noqa: B027
         """Receive this worker's :class:`~verl.workers.rollout.base.RolloutLayout` (or ``None``)."""
+
+    def reset_delta_state(self) -> None:  # noqa: B027
+        """Discard incremental baselines before retrying a failed weight update.
+
+        Called on every trainer worker after the previous transfer has settled.
+        Incremental backends must make the next send cover all weights, since a
+        failed attempt may have advanced snapshots and partially updated rollout.
+        Full-weight backends need no additional action.
+        """
 
     @abstractmethod
     def prepare(self) -> dict[str, Any]:
@@ -535,6 +548,7 @@ class CheckpointEngineManager:
         # if those paths need it
         self._weights_dirty = False
         self._applied_global_steps = None
+        self._delta_transfer_cancelled = False
 
         self._update_ticket = None
         self._background_loop = asyncio.new_event_loop()
@@ -720,6 +734,37 @@ class CheckpointEngineManager:
                 sync_metrics.update(result)
         return sync_metrics
 
+    async def _wait_for_transfer(self, *updates) -> list[Any]:
+        if not getattr(self.backend_cls, "uses_delta_snapshots", False):
+            return await asyncio.gather(*updates)
+        # Do not return an ordinary transfer error while another worker can still
+        # advance its snapshot or apply weights from this attempt during a retry.
+        try:
+            results = await asyncio.gather(*updates, return_exceptions=True)
+        except asyncio.CancelledError:
+            # Cancelling the local wait does not stop a remote Ray worker.
+            self._delta_transfer_cancelled = True
+            raise
+        if any(isinstance(result, asyncio.CancelledError) for result in results):
+            self._delta_transfer_cancelled = True
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return results
+
+    async def _reset_delta_state_on_retry(self):
+        if not getattr(self.backend_cls, "uses_delta_snapshots", False):
+            return
+        if self._delta_transfer_cancelled:
+            raise RuntimeError(
+                "A delta weight update was cancelled while remote workers could still be active. "
+                "Recreate the workers and checkpoint manager before syncing again."
+            )
+        if self._weights_dirty:
+            await self._wait_for_transfer(
+                *self.actor_wg.execute_checkpoint_engine(["reset_delta_state"] * self.actor_wg.world_size)
+            )
+
     @auto_await
     async def wait_for_weight_update(self):
         """Wait until the rollout replicas hold the weights of the last ``update_weights``.
@@ -786,6 +831,7 @@ class CheckpointEngineManager:
             await self.abort_replicas()
             await self.release_kv_cache_replicas()
 
+        await self._reset_delta_state_on_retry()
         n = self.actor_wg.world_size
         await asyncio.gather(
             *self.actor_wg.execute_checkpoint_engine(
@@ -794,13 +840,18 @@ class CheckpointEngineManager:
                 replica_world_sizes=[replica_world_sizes] * n,
             )
         )
-        results = await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
+        self._weights_dirty = True
+        results = await self._wait_for_transfer(
+            *self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
+        )
         await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n))
 
         await asyncio.gather(*[h.clear_kv_cache.remote() for h in server_handles])
         if global_steps is not None:
             await asyncio.gather(*[h.set_global_steps.remote(global_steps) for h in server_handles])
 
+        self._weights_dirty = False
+        self._applied_global_steps = global_steps
         if is_colocated:
             if wake_servers:
                 await asyncio.gather(*[h.wake_up.remote(tags=["kv_cache"]) for h in wake_servers])
@@ -832,6 +883,7 @@ class CheckpointEngineManager:
             await self.abort_replicas()
             await self.release_kv_cache_replicas()
 
+        await self._reset_delta_state_on_retry()
         # 2. build process group
         self.build_process_group(rollout)
 
@@ -868,7 +920,7 @@ class CheckpointEngineManager:
 
         self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
-        results = await asyncio.gather(*trainer_published, *rollout_committed)
+        results = await self._wait_for_transfer(*trainer_published, *rollout_committed)
         self._weights_dirty = False
         self._applied_global_steps = global_steps
 

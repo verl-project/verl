@@ -1,6 +1,6 @@
 # Delta Weight Sync
 
-Last updated: 08/23/2026.
+Last updated: 12/23/2026.
 
 ## Motivation
 
@@ -97,6 +97,23 @@ checkpoint engine (including the V1 ``separate_async`` trainer).
   bucketed wire with no positions attached (values only), populating the trainer-side snapshot as they
   go — so a dummy-initialized rollout gets a correct base without any sparse-encoding overhead.
   Subsequent syncs are sparse.
+
+### Retrying a failed update
+
+Snapshots advance during export, before delivery is acknowledged. For
+``delta_sharded`` and ``vllm_sparse_nccl``, ``CheckpointEngineManager`` waits for
+the trainer and receiver calls in a failed attempt to settle and keeps generation
+blocked. The next ``update_weights`` call resets the delta state on **every trainer
+rank** and sends the full current weights before sparse updates resume. This also
+repairs partially applied updates when a weight returns to its earlier value.
+The recovery seed is required even with ``vllm_sparse_nccl``'s ``skip_seed=True``.
+
+The manager does not automatically retry or repair failed communicators or dead
+workers. Waiting for an attempt to settle still depends on the transport's
+timeouts; this adds no deadline. Cancelling the transfer wait does not stop remote
+workers, so the manager refuses subsequent delta updates: recreate the workers
+and manager before syncing again. Direct checkpoint-engine callers must settle
+the failed attempt and call ``reset_delta_state`` on every trainer before retrying.
 
 ## Backend
 

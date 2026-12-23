@@ -401,6 +401,14 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         if self.rebuild_group:
             self._shutdown_trainer_engine()
 
+    def reset_delta_state(self) -> None:
+        if self.vllm_backend == "sparse_nccl":
+            self._shard_seeded = False
+            # skip_seed only establishes the initial baseline. It cannot repair
+            # a partially applied update, even when trainer weights have reverted.
+            self.skip_seed = False
+            self._shutdown_trainer_engine()
+
     def _ensure_trainer_engine(self, engine: Any) -> Any:
         if self._trainer_engine is not None:
             return self._trainer_engine
@@ -555,6 +563,10 @@ for _ce_name, _wt_name in VLLM_NATIVE_BACKENDS.items():
         type(
             f"VLLM{_wt_name.upper()}CheckpointEngine",
             (VLLMWeightTransferCheckpointEngine,),
-            {"vllm_backend": _wt_name, "is_colocated": _wt_name == "ipc"},
+            {
+                "vllm_backend": _wt_name,
+                "is_colocated": _wt_name == "ipc",
+                "uses_delta_snapshots": _wt_name == "sparse_nccl",
+            },
         )
     )
