@@ -23,8 +23,9 @@ from omegaconf import MISSING, DictConfig, OmegaConf
 
 from verl.base_config import BaseConfig
 from verl.utils.profiler import ProfilerConfig
+from verl.utils.tensor.torch_dtypes import PrecisionType
 from verl.workers.config.disaggregation import DisaggregationConfig
-from verl.workers.config.model import MtpConfig
+from verl.workers.config.model import MtpConfig, get_hf_head_dtype
 
 __all__ = [
     "SamplingConfig",
@@ -183,6 +184,21 @@ class RolloutQuantizationConfig(BaseConfig):
             config_file=self.config_file,
             model_path=model_path,
             moe_activation=self.moe_activation,
+        )
+
+
+def validate_vllm_head_dtype(hf_config: Any, vllm_model_config: Any) -> None:
+    """Check the actor's configured LM head precision against vLLM's resolved projection dtype."""
+    requested = get_hf_head_dtype(hf_config)
+    if requested is None:
+        return
+
+    expected = vllm_model_config.dtype if requested == "model" else PrecisionType.to_dtype(requested)
+    actual = getattr(vllm_model_config, "head_dtype", None)
+    if actual != expected:
+        raise RuntimeError(
+            f"Actor head_dtype resolves to {expected}, but vLLM resolved {actual}. "
+            "Check rollout.engine_kwargs.vllm.hf_overrides.head_dtype."
         )
 
 

@@ -77,6 +77,7 @@ ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {
         "DeepseekV41ForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
 
