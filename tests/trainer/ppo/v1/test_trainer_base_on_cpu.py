@@ -102,8 +102,9 @@ def test_trainer_rejects_invalid_poll_interval(poll_interval):
         _StubTrainer(config)
 
 
-def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured():
-    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_num_gen_batches": 10})
+@pytest.mark.parametrize("trainer_mode", ["colocate_async", "separate_async"])
+def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured(trainer_mode):
+    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_num_gen_batches": 10}, trainer_mode)
 
     with patch("verl.trainer.ppo.v1.trainer_base.logger.warning") as warning:
         assert trainer._resolve_filter_groups_metric() == "acc"
@@ -113,6 +114,15 @@ def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured()
         "use max_inflight_gen_batches to bound concurrent Sync DAPO generation.",
         10,
     )
+
+
+def test_sync_filter_groups_accepts_total_generation_limit():
+    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_num_gen_batches": 10})
+
+    with patch("verl.trainer.ppo.v1.trainer_base.logger.warning") as warning:
+        assert trainer._resolve_filter_groups_metric() == "acc"
+
+    warning.assert_not_called()
 
 
 @pytest.mark.parametrize("score_centering", [True, False])

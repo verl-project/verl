@@ -83,7 +83,16 @@ algorithm:
 
 Setting `filter_groups.enable` to `True` will filter out groups whose outputs' `metric` are all the same, e.g., for `acc`, groups whose outputs' accuracies are all 1 or 0.
 
-The trainer will repeat sampling with `gen_batch_size` until there are enough qualified groups for `train_batch_size` or reaching the upper limit specified by `max_num_gen_batches`.
+In the built-in V1 **sync** trainer, a positive `max_num_gen_batches` limits
+rollout submissions per training sample request. The initial submission counts
+as one. Each refill counts once, even a partial refill or a replacement for
+failed groups. For example, 2 allows the initial submission and one refill.
+This counts neither individual prompt fetches nor concurrent groups (controlled
+by `max_inflight_gen_batches`). At the limit the sampler waits for outstanding
+groups and raises an error if the batch still cannot be filled. Non-positive
+values remain unlimited. V1 async trainers continue to ignore this option.
+
+In the original recipe, the trainer will repeat sampling with `gen_batch_size` until there are enough qualified groups for `train_batch_size` or reaching the upper limit specified by `max_num_gen_batches`.
 
 Core relevant code:
 
