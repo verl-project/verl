@@ -177,6 +177,8 @@ class FSDPEngine(BaseEngine):
         self._is_lora = self.model_config.lora_rank > 0
         # Set in _build_fsdp_module when FSDP2 CPUOffloadPolicy is configured (see #5995).
         self._uses_fsdp2_cpu_offload_policy = False
+        # True between an empty ref-shell build (ref_from_actor) and its copy_from_actor() call.
+        self._waiting_for_actor_weights = False
         # Set by set_rollout_weight_quantizer when the rollout is quantized.
         self._rollout_weight_quantizer = None
 
@@ -276,9 +278,31 @@ class FSDPEngine(BaseEngine):
 
         torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
-        init_context = get_init_weight_context_manager(
-            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
-        )
+        ref_from_actor = bool(getattr(self.engine_config, "ref_from_actor", False))
+        if ref_from_actor:
+            # Build an empty shell from the HF config on the meta device; weights are copied from
+            # the actor engine later via copy_from_actor() (no second checkpoint read).
+            if not self.engine_config.forward_only:
+                raise ValueError("ref_from_actor=True requires engine_config.forward_only=True")
+            if self.engine_config.strategy not in ("fsdp", "fsdp2"):
+                raise ValueError(
+                    f"ref_from_actor=True only supports strategy='fsdp' or 'fsdp2', got {self.engine_config.strategy!r}"
+                )
+            if self._is_lora:
+                raise ValueError("ref_from_actor=True does not support LoRA adapters")
+            if self.model_config.model_type != "language_model":
+                raise ValueError(
+                    f"ref_from_actor=True only supports language_model, got {self.model_config.model_type!r}"
+                )
+
+        if ref_from_actor:
+            from accelerate import init_empty_weights
+
+            init_context = init_empty_weights
+        else:
+            init_context = get_init_weight_context_manager(
+                use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
+            )
 
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -286,12 +310,19 @@ class FSDPEngine(BaseEngine):
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
 
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+                if ref_from_actor:
+                    module = auto_class.from_config(
+                        config=self.model_config.hf_config,
+                        torch_dtype=torch_dtype,
+                        trust_remote_code=self.model_config.trust_remote_code,
+                    )
+                else:
+                    module = auto_class.from_pretrained(
+                        pretrained_model_name_or_path=self.model_config.local_path,
+                        torch_dtype=torch_dtype,
+                        config=self.model_config.hf_config,
+                        trust_remote_code=self.model_config.trust_remote_code,
+                    )
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
                 # talker / code2wav for Qwen3-Omni Thinker-only training).
@@ -347,6 +378,11 @@ class FSDPEngine(BaseEngine):
 
             if self.model_config.enable_gradient_checkpointing:
                 module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+        if ref_from_actor and getattr(self.model_config.hf_config, "tie_word_embeddings", False):
+            # `from_config` does not tie weights (unlike `from_pretrained`), and tie_weights() must be
+            # called outside the init_empty_weights() context, where it is a no-op.
+            module.tie_weights()
         return module
 
     def _build_lora_module(self, module):
@@ -447,19 +483,36 @@ class FSDPEngine(BaseEngine):
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
 
-            module = FSDP(
-                module,
-                param_init_fn=init_fn,
-                auto_wrap_policy=auto_wrap_policy,
-                device_id=get_device_id(),
-                sharding_strategy=sharding_strategy,
-                mixed_precision=mixed_precision,
-                sync_module_states=True,
-                device_mesh=self.device_mesh,
-                forward_prefetch=self.engine_config.forward_prefetch,
-                use_orig_params=self.engine_config.use_orig_params,
-                cpu_offload=cpu_offload,
-            )
+            ref_from_actor = bool(getattr(self.engine_config, "ref_from_actor", False))
+            if ref_from_actor:
+                # Empty meta shell for FSDP1: materialize dummy CPU params (with tied weights kept
+                # shared) and skip the rank-0 broadcast -- every rank receives actor shards later.
+                fsdp_kwargs = dict(
+                    param_init_fn=self._make_fsdp1_meta_shell_init_fn(),
+                    auto_wrap_policy=auto_wrap_policy,
+                    device_id=get_device_id(),
+                    sharding_strategy=sharding_strategy,
+                    mixed_precision=mixed_precision,
+                    sync_module_states=False,
+                    device_mesh=self.device_mesh,
+                    forward_prefetch=self.engine_config.forward_prefetch,
+                    use_orig_params=self.engine_config.use_orig_params,
+                    cpu_offload=cpu_offload,
+                )
+            else:
+                fsdp_kwargs = dict(
+                    param_init_fn=init_fn,
+                    auto_wrap_policy=auto_wrap_policy,
+                    device_id=get_device_id(),
+                    sharding_strategy=sharding_strategy,
+                    mixed_precision=mixed_precision,
+                    sync_module_states=True,
+                    device_mesh=self.device_mesh,
+                    forward_prefetch=self.engine_config.forward_prefetch,
+                    use_orig_params=self.engine_config.use_orig_params,
+                    cpu_offload=cpu_offload,
+                )
+            module = FSDP(module, **fsdp_kwargs)
         elif self.engine_config.strategy == "fsdp2":
             # - actor: offload_policy
             # - critic: offload_policy
@@ -481,9 +534,13 @@ class FSDPEngine(BaseEngine):
                 "offload_policy": offload_policy,
                 "reshard_after_forward": self.engine_config.reshard_after_forward,
             }
-            full_state = module.state_dict()
-            apply_fsdp2(module, fsdp_kwargs, self.engine_config)
-            fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
+            if bool(getattr(self.engine_config, "ref_from_actor", False)):
+                apply_fsdp2(module, fsdp_kwargs, self.engine_config)
+                self._materialize_empty_fsdp2_module(module, offload_policy)
+            else:
+                full_state = module.state_dict()
+                apply_fsdp2(module, fsdp_kwargs, self.engine_config)
+                fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
         else:
             raise NotImplementedError(f"Unknown strategy {self.engine_config.strategy}")
 
@@ -505,6 +562,219 @@ class FSDPEngine(BaseEngine):
             )
 
         return module
+
+    def _materialize_empty_fsdp2_module(self, module, offload_policy):
+        """Materialize an FSDP2 module that was built on the meta device with empty CPU tensors.
+
+        Buffers (e.g. rotary embedding tables) are created as real tensors during model
+        construction, and ``to_empty`` wipes them -- snapshot and restore them around the call.
+        FSDP2 does not manage buffers, so they are moved to the device afterwards, matching
+        :func:`fsdp2_load_full_state_dict` under CPU offload.
+        Parameter values are uninitialized; they are filled by :meth:`copy_from_actor`.
+        """
+        from torch.distributed.tensor import DTensor
+
+        buf_snapshots = {name: buf.detach().clone() for name, buf in module.named_buffers() if not buf.is_meta}
+        module.to_empty(device="cpu")
+        device = get_device_id()
+        for name, buf in module.named_buffers():
+            snapshot = buf_snapshots.get(name)
+            buf.data = (snapshot if snapshot is not None else buf.data).to(device)
+        for name, param in module.named_parameters():
+            local = param._local_tensor if isinstance(param, DTensor) else param.data
+            if local.is_meta:
+                raise RuntimeError(f"ref_from_actor: parameter {name} is still on meta after to_empty")
+
+    def _make_fsdp1_meta_shell_init_fn(self):
+        """Return a ``param_init_fn`` that materializes a meta-device shell for FSDP1.
+
+        Replaces meta parameters/buffers with uninitialized CPU tensors module-by-module.
+        Tied parameters (e.g. ``lm_head`` / ``embed_tokens``) are the same meta object across
+        modules, so the replacement is memoized to keep them tied after materialization.
+        """
+        memo: dict[int, torch.nn.Parameter] = {}
+        keepalive: list[torch.nn.Parameter] = []
+
+        def _init_module(module):
+            for name, param in list(module._parameters.items()):
+                if param is None or not param.is_meta:
+                    continue
+                key = id(param)
+                if key not in memo:
+                    keepalive.append(param)
+                    memo[key] = torch.nn.Parameter(
+                        torch.empty(param.shape, dtype=param.dtype, device="cpu"),
+                        requires_grad=param.requires_grad,
+                    )
+                module._parameters[name] = memo[key]
+            for name, buf in list(module._buffers.items()):
+                if buf is None or not buf.is_meta:
+                    continue
+                module._buffers[name] = torch.empty(buf.shape, dtype=buf.dtype, device="cpu")
+
+        return _init_module
+
+    @staticmethod
+    def _fsdp1_local_shard(flat_param):
+        """Return the tensor holding a shard's persistent values (pre- or post-lazy-init)."""
+        local_shard = getattr(flat_param, "_local_shard", None)
+        return local_shard if local_shard is not None else flat_param.data
+
+    def _copy_from_actor_fsdp1(self, actor_engine) -> dict:
+        """Copy the actor's local FSDP1 flat shards (and buffers) into this empty shell."""
+
+        def _iter_units(module):
+            return [
+                (name, mod._handle.flat_param)
+                for name, mod in module.named_modules()
+                if isinstance(mod, FSDP) and getattr(mod, "_handle", None) is not None
+            ]
+
+        actor_units = _iter_units(actor_engine.module)
+        ref_units = _iter_units(self.module)
+        if len(actor_units) != len(ref_units):
+            raise RuntimeError(
+                f"copy_from_actor: FSDP1 unit count mismatch actor={len(actor_units)} ref={len(ref_units)}"
+            )
+
+        checked_bytes = 0
+        verify_budget = 64 * 1024 * 1024
+        verified = 0
+        for idx, ((a_name, a_fp), (r_name, r_fp)) in enumerate(zip(actor_units, ref_units, strict=True)):
+            if a_fp._fqns != r_fp._fqns or tuple(a_fp._shapes) != tuple(r_fp._shapes):
+                raise RuntimeError(
+                    f"copy_from_actor: FSDP1 unit structure mismatch actor={a_name!r}/{a_fp._fqns} "
+                    f"ref={r_name!r}/{r_fp._fqns}"
+                )
+            a_shared = [info.param_name for info in a_fp._shared_param_infos]
+            r_shared = [info.param_name for info in r_fp._shared_param_infos]
+            if a_shared != r_shared:
+                raise RuntimeError(
+                    f"copy_from_actor: FSDP1 shared-param mismatch unit {a_name!r}: actor={a_shared} ref={r_shared}"
+                )
+            # Equal shard shapes do not imply equal layouts: with use_orig_params=True, FSDP1 aligns each
+            # parameter to the forward/backward param dtype, so a different mixed_precision.param_dtype
+            # shifts parameter offsets inside the flat shard. A raw copy would then misplace values.
+            a_layout = (a_fp._numels_with_padding, tuple(a_fp._is_padding_mask), a_fp._shard_param_infos)
+            r_layout = (r_fp._numels_with_padding, tuple(r_fp._is_padding_mask), r_fp._shard_param_infos)
+            if a_layout != r_layout:
+                raise RuntimeError(
+                    f"copy_from_actor: FSDP1 flat-param layout mismatch unit {a_name!r}: "
+                    f"actor numels_with_padding={a_fp._numels_with_padding} "
+                    f"ref numels_with_padding={r_fp._numels_with_padding}. Use the same "
+                    "mixed_precision.param_dtype and use_orig_params for actor and ref."
+                )
+            at = self._fsdp1_local_shard(a_fp)
+            rt = self._fsdp1_local_shard(r_fp)
+            if tuple(at.shape) != tuple(rt.shape) or at.dtype != rt.dtype:
+                raise RuntimeError(
+                    f"copy_from_actor: FSDP1 unit {a_name!r} mismatch actor={tuple(at.shape)}/{at.dtype} "
+                    f"ref={tuple(rt.shape)}/{rt.dtype}"
+                )
+            rt.copy_(at.to(rt.device))
+            if idx == 0 or idx == len(ref_units) - 1 or checked_bytes < verify_budget:
+                if not torch.equal(rt.cpu(), at.cpu()):
+                    raise RuntimeError(f"copy_from_actor: verification failed for FSDP1 unit {a_name!r}")
+                verified += 1
+                checked_bytes += rt.numel() * rt.element_size()
+
+        actor_buf = dict(actor_engine.module.named_buffers())
+        ref_buf = dict(self.module.named_buffers())
+        if set(actor_buf) != set(ref_buf):
+            only_a = sorted(set(actor_buf) - set(ref_buf))[:5]
+            only_r = sorted(set(ref_buf) - set(actor_buf))[:5]
+            raise RuntimeError(f"copy_from_actor: buffer name mismatch only_actor={only_a} only_ref={only_r}")
+        for name, rb in ref_buf.items():
+            ab = actor_buf[name]
+            if tuple(ab.shape) != tuple(rb.shape) or ab.dtype != rb.dtype:
+                raise RuntimeError(
+                    f"copy_from_actor: buffer {name} mismatch actor={tuple(ab.shape)}/{ab.dtype} "
+                    f"ref={tuple(rb.shape)}/{rb.dtype}"
+                )
+            rb.data.copy_(ab.detach().to(rb.device))
+            if not torch.equal(rb.cpu(), ab.cpu()):
+                raise RuntimeError(f"copy_from_actor: buffer verification failed for {name}")
+            verified += 1
+
+        torch.distributed.barrier()
+        self._waiting_for_actor_weights = False
+        return {
+            "params": len(ref_units),
+            "buffers": len(ref_buf),
+            "verified": verified,
+            "units": len(ref_units),
+        }
+
+    @torch.no_grad()
+    def copy_from_actor(self, actor_engine) -> dict:
+        """Copy the initial weights of the actor engine into this empty forward-only engine.
+
+        Both engines must use the same FSDP strategy (``fsdp`` or ``fsdp2``) with the same
+        parallelism/mesh so every rank's local shards match one-to-one. Buffers (e.g. rotary
+        embedding tables) are copied as well.
+        """
+        from torch.distributed.tensor import DTensor
+
+        if not getattr(self, "_waiting_for_actor_weights", False):
+            raise RuntimeError("copy_from_actor: this engine was not built as a ref_from_actor shell")
+        actor_cfg = getattr(actor_engine, "engine_config", None)
+        actor_strategy = getattr(actor_cfg, "strategy", None)
+        ref_strategy = getattr(self.engine_config, "strategy", None)
+        if ref_strategy != actor_strategy or ref_strategy not in ("fsdp", "fsdp2"):
+            raise RuntimeError(
+                "copy_from_actor requires matching fsdp/fsdp2 actor and ref engines, got "
+                f"actor={actor_strategy!r} ref={ref_strategy!r}"
+            )
+        if ref_strategy == "fsdp":
+            return self._copy_from_actor_fsdp1(actor_engine)
+        actor_par = dict(actor_engine.module.named_parameters())
+        ref_par = dict(self.module.named_parameters())
+        if set(actor_par) != set(ref_par):
+            only_a = sorted(set(actor_par) - set(ref_par))[:5]
+            only_r = sorted(set(ref_par) - set(actor_par))[:5]
+            raise RuntimeError(f"copy_from_actor: parameter name mismatch only_actor={only_a} only_ref={only_r}")
+
+        checked_bytes = 0
+        verify_budget = 64 * 1024 * 1024
+        verified = 0
+        names = list(ref_par)
+        for idx, name in enumerate(names):
+            ap, rp = actor_par[name], ref_par[name]
+            at = ap._local_tensor if isinstance(ap, DTensor) else ap.data
+            rt = rp._local_tensor if isinstance(rp, DTensor) else rp.data
+            if tuple(at.shape) != tuple(rt.shape) or at.dtype != rt.dtype:
+                raise RuntimeError(
+                    f"copy_from_actor: {name} mismatch actor={tuple(at.shape)}/{at.dtype} "
+                    f"ref={tuple(rt.shape)}/{rt.dtype}"
+                )
+            rt.copy_(at.to(rt.device))
+            if idx == 0 or idx == len(names) - 1 or checked_bytes < verify_budget:
+                if not torch.equal(rt.cpu(), at.cpu()):
+                    raise RuntimeError(f"copy_from_actor: verification failed for {name}")
+                verified += 1
+                checked_bytes += rt.numel() * rt.element_size()
+
+        actor_buf = dict(actor_engine.module.named_buffers())
+        ref_buf = dict(self.module.named_buffers())
+        if set(actor_buf) != set(ref_buf):
+            only_a = sorted(set(actor_buf) - set(ref_buf))[:5]
+            only_r = sorted(set(ref_buf) - set(actor_buf))[:5]
+            raise RuntimeError(f"copy_from_actor: buffer name mismatch only_actor={only_a} only_ref={only_r}")
+        for name, rb in ref_buf.items():
+            ab = actor_buf[name]
+            if tuple(ab.shape) != tuple(rb.shape) or ab.dtype != rb.dtype:
+                raise RuntimeError(
+                    f"copy_from_actor: buffer {name} mismatch actor={tuple(ab.shape)}/{ab.dtype} "
+                    f"ref={tuple(rb.shape)}/{rb.dtype}"
+                )
+            rb.data.copy_(ab.detach().to(rb.device))
+            if not torch.equal(rb.cpu(), ab.cpu()):
+                raise RuntimeError(f"copy_from_actor: buffer verification failed for {name}")
+            verified += 1
+
+        torch.distributed.barrier()
+        self._waiting_for_actor_weights = False
+        return {"params": len(ref_par), "buffers": len(ref_buf), "verified": verified}
 
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
@@ -569,6 +839,7 @@ class FSDPEngine(BaseEngine):
         log_gpu_memory_usage("Before FSDP", logger=None)
         module = self._build_fsdp_module(module)
         log_gpu_memory_usage("After FSDP", logger=None)
+        self._waiting_for_actor_weights = bool(getattr(self.engine_config, "ref_from_actor", False))
 
         if not self.engine_config.forward_only:
             # Initialize optimizer with model parameters and config settings
@@ -679,6 +950,8 @@ class FSDPEngine(BaseEngine):
             yield
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
+        if getattr(self, "_waiting_for_actor_weights", False):
+            raise RuntimeError("ref_from_actor: forward called before ref weights were copied from the actor engine")
         # note that the global_batch_size should include data on all the dp
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
         return_model_output = tu.get_non_tensor_data(data=data, key="return_model_output", default=False)

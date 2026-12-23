@@ -307,7 +307,7 @@ class FSDPEngineConfig(EngineConfig):
     """
 
     # ulysses_sequence_parallel_size is mutable for backward compatibility
-    _mutable_fields = EngineConfig._mutable_fields | {"ulysses_sequence_parallel_size"}
+    _mutable_fields = EngineConfig._mutable_fields | {"ulysses_sequence_parallel_size", "ref_from_actor"}
 
     # fsdp specific flags
     wrap_policy: dict[str, Any] = field(default_factory=dict)
@@ -329,6 +329,10 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
     turbo_config: dict[str, Any] = field(default_factory=dict)
+    # Forward-only engine (reference policy): build an empty model shell from config on meta and
+    # receive the initial weights from the actor engine in the same worker instead of loading the
+    # HF checkpoint a second time. Only supported with strategy="fsdp" or strategy="fsdp2".
+    ref_from_actor: bool = False
 
     def __post_init__(self):
         super().__post_init__()

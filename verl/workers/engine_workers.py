@@ -522,6 +522,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.role = role
         self.actor: TrainingWorker | None = None
         self.ref: TrainingWorker | None = None
+        self.ref_from_actor = False
         self.rollout: BaseRollout = None
         assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
@@ -646,6 +647,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if isinstance(ref_training_config.engine_config, McoreEngineConfig):
                 ref_training_config.engine_config._liger_flsce_capacity = liger_capacity
 
+            self.ref_from_actor = bool(getattr(ref_training_config.engine_config, "ref_from_actor", False))
+            if self.ref_from_actor:
+                if "actor" not in self.role:
+                    raise ValueError("ref_from_actor=True requires the worker role to include both 'ref' and 'actor'")
+                if getattr(ref_training_config.engine_config, "strategy", None) not in ("fsdp", "fsdp2"):
+                    raise ValueError(
+                        "ref_from_actor=True only supports ref fsdp_config strategy in ('fsdp', 'fsdp2'), got "
+                        f"{getattr(ref_training_config.engine_config, 'strategy', None)!r}"
+                    )
+
             self.ref = self.ref_worker_cls(config=ref_training_config)
             self.ref.reset()
             self.set_dispatch_collect(mesh_name="ref", **self.ref.get_dispatch_collect())
@@ -711,6 +722,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = self.actor_worker_cls(config=actor_training_config)
             self.actor.reset()
+            if self.ref_from_actor:
+                # ref was built as an empty shell (weights not loaded). Copy the actor's initial
+                # weights into it now that the actor has finished loading its HF checkpoint.
+                copy_fn = getattr(self.ref.engine, "copy_from_actor", None)
+                if copy_fn is None:
+                    raise RuntimeError("ref_from_actor=True but ref engine does not implement copy_from_actor")
+                stats = copy_fn(self.actor.engine)
+                if torch.distributed.get_rank() == 0:
+                    logger.info(f"ref_from_actor: copied initial weights from actor to ref: {stats}")
             prepare_batch_fn = get_ppo_batch_prepare_fn(actor_config)
             if prepare_batch_fn is None:
                 self.actor.set_loss_fn(self.loss_fn)
