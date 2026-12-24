@@ -264,26 +264,38 @@ def _strip_docstring_stmts(fn_def: ast.FunctionDef) -> list[ast.stmt]:
 
 
 def _is_transparent_call_forwarding(fn_def: ast.FunctionDef, call_node: ast.Call, target_fn=None) -> bool:
-    """Verify ``call_node`` forwards ``fn_def`` parameters unchanged without extra/mutated arguments or defaults."""
+    """Verify ``call_node`` forwards ``fn_def`` parameters unchanged (positionally or by same-name keyword)."""
     all_pos = fn_def.args.posonlyargs + fn_def.args.args
     if not all_pos:
         return False
+    posonly_count = max(0, len(fn_def.args.posonlyargs) - 1)
     formal_pos = [a.arg for a in all_pos[1:]]
     vararg = fn_def.args.vararg.arg if fn_def.args.vararg is not None else None
     formal_kwonly = [a.arg for a in fn_def.args.kwonlyargs]
     kwarg = fn_def.args.kwarg.arg if fn_def.args.kwarg is not None else None
 
-    expected_pos_len = len(formal_pos) + (1 if vararg is not None else 0)
-    if len(call_node.args) != expected_pos_len:
-        return False
-    for actual, expected_name in zip(call_node.args[: len(formal_pos)], formal_pos, strict=True):
-        if not (isinstance(actual, ast.Name) and actual.id == expected_name):
-            return False
     if vararg is not None:
+        if len(call_node.args) != len(formal_pos) + 1:
+            return False
+        pos_forwarded_count = len(formal_pos)
         tail = call_node.args[-1]
         if not (isinstance(tail, ast.Starred) and isinstance(tail.value, ast.Name) and tail.value.id == vararg):
             return False
+    else:
+        if not (posonly_count <= len(call_node.args) <= len(formal_pos)):
+            return False
+        if any(isinstance(a, ast.Starred) for a in call_node.args):
+            return False
+        pos_forwarded_count = len(call_node.args)
 
+    for actual, expected_name in zip(
+        call_node.args[:pos_forwarded_count], formal_pos[:pos_forwarded_count], strict=True
+    ):
+        if not (isinstance(actual, ast.Name) and actual.id == expected_name):
+            return False
+
+    kw_forwarded_pos = set(formal_pos[pos_forwarded_count:])
+    expected_kw_names = kw_forwarded_pos | set(formal_kwonly)
     seen_kw: set[str] = set()
     saw_kwarg = False
     for kw in call_node.keywords:
@@ -293,21 +305,32 @@ def _is_transparent_call_forwarding(fn_def: ast.FunctionDef, call_node: ast.Call
             saw_kwarg = True
         else:
             if (
-                kw.arg not in formal_kwonly
+                kw.arg not in expected_kw_names
                 or kw.arg in seen_kw
                 or not (isinstance(kw.value, ast.Name) and kw.value.id == kw.arg)
             ):
                 return False
             seen_kw.add(kw.arg)
-    if seen_kw != set(formal_kwonly) or (kwarg is not None and not saw_kwarg):
+    if seen_kw != expected_kw_names or (kwarg is not None and not saw_kwarg):
         return False
 
-    # If formal parameters declare defaults, verify they match target_fn when target_fn is known.
-    if target_fn is not None and (fn_def.args.defaults or any(d is not None for d in fn_def.args.kw_defaults)):
+    target_params = None
+    if target_fn is not None:
         try:
             target_params = inspect.signature(target_fn).parameters
         except (TypeError, ValueError):
             return False
+        for kw_name in kw_forwarded_pos:
+            t_param = target_params.get(kw_name)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in target_params.values())
+            if t_param is None:
+                if not has_var_kw:
+                    return False
+            elif t_param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                return False
+
+    # If formal parameters declare defaults, verify they match target_fn when target_fn is known.
+    if target_params is not None and (fn_def.args.defaults or any(d is not None for d in fn_def.args.kw_defaults)):
         pos_defaults = [None] * (len(formal_pos) - len(fn_def.args.defaults)) + list(fn_def.args.defaults)
         for name, d_node in zip(formal_pos, pos_defaults, strict=True):
             t_param = target_params.get(name)
@@ -463,32 +486,31 @@ def _config_uses_mrope(config) -> bool:
     return False
 
 
-def _resolve_delegated_backbone_class(cls, attr_name: str):
-    """Resolve the concrete backbone class assigned to ``self.<attr_name>`` on ``cls``."""
+def _inspect_init_attr_writes(cls, attr_name: str) -> tuple[type | None, bool]:
+    """Scan ``cls.__mro__`` ``__init__`` methods for ``self.<attr_name>`` writes; stop on unresolved child writes."""
     from transformers import PreTrainedModel
 
-    mro_bases = [b for b in cls.__mro__ if b not in (PreTrainedModel, object)]
-
-    # 1. Pass 1 across full MRO: exact assignment ``self.<attr_name> = BackboneCls(...)`` inside ``__init__``
-    for base in mro_bases:
+    for base in cls.__mro__:
+        if base in (PreTrainedModel, object):
+            break
         base_mod = sys.modules.get(base.__module__)
         mod_ns = vars(base_mod) if base_mod is not None else {}
-        init_fn = base.__dict__.get("__init__")
-        fn_def = _parse_method_def(init_fn)
+        fn_def = _parse_method_def(base.__dict__.get("__init__"))
         if fn_def is None or not (fn_def.args.posonlyargs + fn_def.args.args):
             continue
         self_name = (fn_def.args.posonlyargs + fn_def.args.args)[0].arg
         assigned: list[type] = []
+        saw_unresolved_write = False
         for stmt in ast.walk(fn_def):
             targets: list[ast.AST] = []
             val_node: ast.AST | None = None
             if isinstance(stmt, ast.Assign):
                 targets = stmt.targets
                 val_node = stmt.value
-            elif isinstance(stmt, ast.AnnAssign):
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
                 targets = [stmt.target]
                 val_node = stmt.value
-            if not isinstance(val_node, ast.Call):
+            if val_node is None:
                 continue
             for tgt in targets:
                 if (
@@ -497,16 +519,33 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
                     and isinstance(tgt.value, ast.Name)
                     and tgt.value.id == self_name
                 ):
-                    cand = _lookup_class_expr_in_module(val_node.func, mod_ns)
-                    if (
-                        cand is not None
-                        and issubclass(cand, PreTrainedModel)
-                        and cand not in (PreTrainedModel, cls)
-                        and cand not in assigned
-                    ):
-                        assigned.append(cand)
+                    cand = (
+                        _lookup_class_expr_in_module(val_node.func, mod_ns) if isinstance(val_node, ast.Call) else None
+                    )
+                    if cand is not None and issubclass(cand, PreTrainedModel) and cand not in (PreTrainedModel, cls):
+                        if cand not in assigned:
+                            assigned.append(cand)
+                    elif not (isinstance(val_node, ast.Constant) and val_node.value is None):
+                        saw_unresolved_write = True
+        if saw_unresolved_write:
+            return None, True
         if len(assigned) == 1:
-            return assigned[0]
+            return assigned[0], False
+        if len(assigned) > 1:
+            return None, True
+    return None, False
+
+
+def _resolve_delegated_backbone_class(cls, attr_name: str):
+    """Resolve the concrete backbone class assigned to ``self.<attr_name>`` on ``cls``."""
+    from transformers import PreTrainedModel
+
+    mro_bases = [b for b in cls.__mro__ if b not in (PreTrainedModel, object)]
+
+    # 1. Pass 1 across full MRO: exact assignment ``self.<attr_name> = BackboneCls(...)`` inside ``__init__``
+    init_cand, _ = _inspect_init_attr_writes(cls, attr_name)
+    if init_cand is not None:
+        return init_cand
 
     # 2. Pass 2 across full MRO: explicit class annotation fallback (e.g., ``model: CustomBackboneModel``)
     for base in mro_bases:
@@ -574,13 +613,15 @@ def _classify_dynamic_model_rope(cls, config, processor=None):
         rope_fn = getattr(curr, "get_rope_index", None)
         if rope_fn is None:
             prefix_attr = getattr(curr, "base_model_prefix", None) or ""
-            is_task_wrapper = bool(prefix_attr) or "For" in curr.__name__
-            backbone = _resolve_delegated_backbone_class(curr, prefix_attr or "model")
+            target_attr = prefix_attr or "model"
+            _, has_unresolved_backbone_write = _inspect_init_attr_writes(curr, target_attr)
+            is_task_wrapper = bool(prefix_attr) or "For" in curr.__name__ or has_unresolved_backbone_write
+            backbone = _resolve_delegated_backbone_class(curr, target_attr)
             if backbone is not None:
                 root_cls = backbone
                 curr = backbone
                 continue
-            if is_task_wrapper or _config_uses_mrope(config):
+            if is_task_wrapper or _config_uses_mrope(config) or getattr(config, "vision_config", None) is not None:
                 return "error", ValueError(
                     f"Unable to verify RoPE positioning backbone from auto_map for model_type={model_type!r}"
                 )

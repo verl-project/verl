@@ -430,11 +430,21 @@ def test_hf_processor_full_mro_init_scan_diamond_passthrough_and_1d_evidence(tmp
             super().__init__(config)
             self.model = ConcreteBackbone(config)
 
-        def get_rope_index(self, *args, **kwargs):
-            return self.model.get_rope_index(*args, **kwargs)
+        def get_rope_index(self, input_ids, **kwargs):
+            return self.model.get_rope_index(input_ids=input_ids, **kwargs)
 
     class ChildAnnotatedWrapper(ParentWrapper):
         model: BaseBackbone
+
+    def _build_concrete(config):
+        return ConcreteBackbone(config)
+
+    class FactoryChildOverwritingParent(ParentWrapper):
+        model: ConcreteBackbone
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = _build_concrete(config)
 
     mod_name = "transformers_modules.custom_mro_and_1d_evidence_test.modeling"
     for cls_obj in (BaseBackbone, ConcreteBackbone, ParentWrapper, ChildAnnotatedWrapper):
@@ -465,6 +475,15 @@ def test_hf_processor_full_mro_init_scan_diamond_passthrough_and_1d_evidence(tmp
     assert proc is not None
     pos, _ = proc.get_rope_index(torch.tensor([[1, 2]]))
     torch.testing.assert_close(pos[:, 0], torch.tensor([[21, 22], [21, 22], [21, 22]]))
+
+    FactoryChildOverwritingParent.__module__ = mod_name
+    fake_mod.FactoryChildOverwritingParent = FactoryChildOverwritingParent
+    cfg.architectures = ["FactoryChildOverwritingParent"]
+    cfg.auto_map = {"AutoModelForImageTextToText": "modeling.FactoryChildOverwritingParent"}
+    proc_factory = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
+    assert proc_factory is not None
+    pos_f, _ = proc_factory.get_rope_index(torch.tensor([[1, 2]]))
+    torch.testing.assert_close(pos_f[:, 0], torch.tensor([[21, 22], [21, 22], [21, 22]]))
 
     # 2. Consecutive transparent super() passthroughs across cooperative MRO ``class M(A, B, Impl)`` where B
     #    does not inherit Impl -> root MRO traversal resolves Impl.
