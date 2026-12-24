@@ -90,8 +90,6 @@ MODEL=(
     actor_rollout_ref.model.enable_gradient_checkpointing=False
 
     +actor_rollout_ref.model.override_config.attn_implementation=eager
-    +actor_rollout_ref.model.override_config.prepare_for_fsdp=True
-    +actor_rollout_ref.model.override_config.defer_weight_loading=True
     +actor_rollout_ref.model.override_config.freeze_vision_encoder=True
     +actor_rollout_ref.model.override_config.freeze_vision_projector=True
     +actor_rollout_ref.model.override_config.use_deepep_layout=${USE_DEEPEP_LAYOUT}

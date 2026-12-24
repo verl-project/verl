@@ -133,28 +133,28 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_cp_enabled():
             self._process_cp_config()
 
-    def _configure_model_loading(self, turbo_model_cls):
-        if getattr(turbo_model_cls, "requires_standard_logits", False) and (
+    def _init_language_model(self, model_cls, torch_dtype):
+        if getattr(model_cls, "requires_standard_logits", False) and (
             self.model_config.use_fused_kernels or self.model_config.use_liger
         ):
             raise ValueError(
                 "This model requires the standard logits forward. Disable use_fused_kernels and use_liger."
             )
 
-        # Decide before from_pretrained so even rank zero can skip full weight materialization.
-        requested = bool(getattr(self.model_config.hf_config, "defer_weight_loading", False))
-        self._defer_sharded_load = requested and not self._is_lora
-        if self._defer_sharded_load and self._freeze_vocab:
-            raise ValueError("Deferred weight loading is incompatible with frozen vocabulary loading")
-        if self._defer_sharded_load and not callable(getattr(turbo_model_cls, "load_sharded_hf_weights", None)):
-            raise ValueError("Deferred weight loading requires a model with load_sharded_hf_weights")
-        if requested:
-            # LoRA needs the regular weights before wrapping. Keep colocated workers' configs intact.
-            self.model_config = copy(self.model_config)
-            self.model_config.hf_config = deepcopy(self.model_config.hf_config)
-            self.model_config.hf_config.defer_weight_loading = self._defer_sharded_load
+        init_for_fsdp = getattr(model_cls, "from_pretrained_for_fsdp", None)
+        self._defer_sharded_load = callable(init_for_fsdp) and not self._is_lora
+        if callable(init_for_fsdp):
+            if self._freeze_vocab:
+                raise ValueError("FSDP model initialization is incompatible with frozen vocabulary loading")
+            if self._defer_sharded_load and not callable(getattr(model_cls, "load_sharded_hf_weights", None)):
+                raise ValueError("Deferred weight loading requires a model with load_sharded_hf_weights")
+            # LoRA needs base weights before wrapping. Otherwise load local shards after wrapping.
+            return init_for_fsdp(
+                config=self.model_config.hf_config,
+                dtype=torch_dtype,
+                checkpoint_dir=self.model_config.local_path if self._is_lora else None,
+            )
 
-    def _init_language_model(self, model_cls, torch_dtype):
         if not self._freeze_vocab:
             return super()._init_language_model(model_cls, torch_dtype)
 
@@ -176,7 +176,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         if model_cls is None:
             model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
-        self._configure_model_loading(model_cls)
+        if callable(getattr(model_cls, "from_pretrained_for_fsdp", None)):
+            # Fused overrides mutate nested HF configs shared with colocated workers.
+            self.model_config = copy(self.model_config)
+            self.model_config.hf_config = deepcopy(self.model_config.hf_config)
         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
 
         # FSDP-Turbo performs the CP split after fusion.

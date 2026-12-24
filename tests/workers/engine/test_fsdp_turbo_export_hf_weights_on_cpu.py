@@ -249,29 +249,54 @@ def test_standard_logits_model_rejects_incompatible_kernels(option):
     engine.model_config = SimpleNamespace(use_fused_kernels=False, use_liger=False)
     setattr(engine.model_config, option, True)
     with pytest.raises(ValueError, match="standard logits forward"):
-        engine._configure_model_loading(SimpleNamespace(requires_standard_logits=True))
+        engine._init_language_model(SimpleNamespace(requires_standard_logits=True), torch.float32)
 
 
-def test_deferred_load_rejects_frozen_vocab_before_loading():
+def test_fsdp_init_rejects_frozen_vocab_or_missing_shard_loader():
     engine = _make_engine()
-    engine._freeze_vocab = True
-    engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(defer_weight_loading=True))
-    with pytest.raises(ValueError, match="frozen vocabulary"):
-        engine._configure_model_loading(SimpleNamespace(load_sharded_hf_weights=lambda: None))
-
-
-def test_deferred_load_requires_model_support_unless_lora():
-    engine = _make_engine()
-    shared = SimpleNamespace(hf_config=SimpleNamespace(defer_weight_loading=True))
-    engine.model_config = shared
+    model_cls = SimpleNamespace(from_pretrained_for_fsdp=lambda: None)
     with pytest.raises(ValueError, match="load_sharded_hf_weights"):
-        engine._configure_model_loading(object)
+        engine._init_language_model(model_cls, torch.float32)
 
+    engine._freeze_vocab = True
+    with pytest.raises(ValueError, match="frozen vocabulary"):
+        engine._init_language_model(model_cls, torch.float32)
+
+
+def test_fsdp_init_loads_base_weights_before_lora_wrapping():
+    engine = _make_engine()
     engine._is_lora = True
-    engine._configure_model_loading(object)
+    shared = SimpleNamespace(hf_config=object(), local_path="/tmp/checkpoint")
+    engine.model_config = shared
+    model_cls = SimpleNamespace(from_pretrained_for_fsdp=lambda **kwargs: kwargs)
+    args = engine._init_language_model(model_cls, torch.bfloat16)
+    assert args == {"config": shared.hf_config, "dtype": torch.bfloat16, "checkpoint_dir": shared.local_path}
     assert not engine._defer_sharded_load
-    assert engine.model_config.hf_config.defer_weight_loading is False
-    assert shared.hf_config.defer_weight_loading is True
+    assert engine.model_config is shared
+
+
+def test_fsdp_init_keeps_fused_overrides_local_to_engine(monkeypatch):
+    pytest.importorskip("fsdp_turbo", exc_type=ModuleNotFoundError)
+    engine = _make_engine()
+    shared = SimpleNamespace(hf_config=SimpleNamespace(text_config=SimpleNamespace()))
+    engine.model_config = shared
+    engine.ulysses_sequence_parallel_size = 1
+    engine.fsdp_turbo_config = SimpleNamespace(model=SimpleNamespace(use_fused_indexer_kl_loss=True))
+    monkeypatch.setattr(transformer_impl.FSDPEngineWithLMHead, "_build_module", lambda self, model_cls: None)
+    with patch("fsdp_turbo.ops.flash_attention.flash_attention.register_flash_attention"):
+        engine._build_module(SimpleNamespace(from_pretrained_for_fsdp=lambda: None))
+    assert engine.model_config.hf_config.text_config.use_fused_indexer_kl_loss
+    assert not hasattr(shared.hf_config.text_config, "use_fused_indexer_kl_loss")
+
+
+def test_shard_loader_alone_does_not_change_regular_hf_loading():
+    engine = _make_engine()
+    engine.model_config = SimpleNamespace(hf_config=object(), local_path="/tmp/checkpoint", trust_remote_code=False)
+    model_cls = SimpleNamespace(from_pretrained=lambda **kwargs: kwargs, load_sharded_hf_weights=lambda: None)
+    args = engine._init_language_model(model_cls, torch.float32)
+    assert args["pretrained_model_name_or_path"] == engine.model_config.local_path
+    assert args["config"] is engine.model_config.hf_config
+    assert not engine._defer_sharded_load
 
 
 def test_fsdp_turbo_engine_delegates_sharded_load_and_iter_hf_weights(monkeypatch):
@@ -281,6 +306,11 @@ def test_fsdp_turbo_engine_delegates_sharded_load_and_iter_hf_weights(monkeypatc
         def __init__(self):
             super().__init__()
             self.w = torch.nn.Parameter(torch.empty(2, 2, device="meta"))
+
+        @classmethod
+        def from_pretrained_for_fsdp(cls, *, config, dtype, checkpoint_dir):
+            calls.append(("init", config, dtype, checkpoint_dir))
+            return cls()
 
         def state_dict(self, *args, **kwargs):
             raise AssertionError("Deferred loading must skip state_dict")
@@ -307,15 +337,12 @@ def test_fsdp_turbo_engine_delegates_sharded_load_and_iter_hf_weights(monkeypatc
     monkeypatch.setattr(fsdp_turbo_impl, "supports_packed_cu_seqlens", lambda m: True)
 
     def _forbidden_full_load(*args, **kwargs):
-        raise AssertionError("fsdp2_load_full_state_dict must not be called when defer_weight_loading=True")
+        raise AssertionError("fsdp2_load_full_state_dict must not be called for deferred loading")
 
     monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", _forbidden_full_load)
 
     engine = _make_engine()
-    engine.model_config = SimpleNamespace(
-        local_path="/tmp/checkpoint",
-        hf_config=SimpleNamespace(defer_weight_loading=True),
-    )
+    engine.model_config = SimpleNamespace(local_path="/tmp/checkpoint", hf_config=SimpleNamespace())
     engine.engine_config = SimpleNamespace(offload_policy=False, forward_only=False)
     engine.fsdp_turbo_config = SimpleNamespace(
         distributed=SimpleNamespace(fsdp_plan=SimpleNamespace(cpu_offload=False))
@@ -323,9 +350,8 @@ def test_fsdp_turbo_engine_delegates_sharded_load_and_iter_hf_weights(monkeypatc
     engine._is_offload_param = True
     engine._is_offload_optimizer = False
 
-    engine._configure_model_loading(DummyModel)
-    assert engine.model_config.hf_config.defer_weight_loading is True
-    dummy = DummyModel()
+    dummy = engine._init_language_model(DummyModel, torch.float32)
+    assert engine._defer_sharded_load
     built = engine._build_fsdp_module(dummy)
     assert built is dummy
     engine.module = built
@@ -334,6 +360,7 @@ def test_fsdp_turbo_engine_delegates_sharded_load_and_iter_hf_weights(monkeypatc
     exported = list(weights_iter)
     assert len(exported) == 1 and exported[0][0] == "w"
     assert calls == [
+        ("init", engine.model_config.hf_config, torch.float32, None),
         ("turbo_init",),
         ("load", "/tmp/checkpoint", "cpu", True),
         ("iter", "cpu"),

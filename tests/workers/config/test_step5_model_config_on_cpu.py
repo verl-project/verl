@@ -142,7 +142,6 @@ def test_step5_config_loads_image_processor_and_turbo_model(tmp_path, step5_laun
     assert isinstance(model_cfg.hf_config, Step5VLConfig)
     assert model_cfg.hf_config.text_config.ops["flash_attention"] == "ascendc"
     assert isinstance(model_cfg.processor, Step5Processor)
-    assert model_cfg.hf_config.prepare_for_fsdp is True
     text = model_cfg.processor.apply_chat_template([{"role": "user", "content": "<im_patch>image"}], tokenize=False)
     inputs = model_cfg.processor(text=text, images=Image.new("RGB", (28, 28)), return_tensors="pt")
     assert inputs.pixel_values.shape == (1, 3, 28, 28)
@@ -173,7 +172,7 @@ def test_step5_config_loads_image_processor_and_turbo_model(tmp_path, step5_laun
 
     turbo_cls = get_model_by_name("step5")
     assert turbo_cls is not None
-    meta_model = turbo_cls.from_pretrained(str(tmp_path), config=model_cfg.hf_config, torch_dtype=torch.bfloat16)
+    meta_model = turbo_cls.from_pretrained_for_fsdp(config=model_cfg.hf_config, dtype=torch.bfloat16)
     assert all(p.is_meta for p in meta_model.parameters())
     assert supports_packed_cu_seqlens(meta_model) is True
     assert hasattr(meta_model.model.layers[1].moe, "experts")
@@ -191,8 +190,6 @@ def test_launch_script_composes_cleanly_with_hydra(step5_launch_config):
     assert cfg.model.external_lib == "fsdp_turbo.models.step.step5:register_step5_hf"
     assert not cfg.model.use_fused_kernels and not cfg.model.use_liger
     assert cfg.model.override_config.attn_implementation == "eager"
-    assert cfg.model.override_config.prepare_for_fsdp is True
-    assert cfg.model.override_config.defer_weight_loading is True
     turbo_dict = OmegaConf.to_container(cfg.actor.fsdp_config.turbo_config, resolve=True)
     modules = turbo_dict["distributed"]["fsdp_plan"]["apply_modules"]
     assert modules["model.layers.{*}"]["mp_policy"] == {

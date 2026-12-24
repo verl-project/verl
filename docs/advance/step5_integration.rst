@@ -1,7 +1,7 @@
 Adding Step5 support
 ====================
 
-Last updated: 12/23/2026.
+Last updated: 12/24/2026.
 
 This guide describes the Step5 multimodal MoE integration using the
 :doc:`FSDP-Turbo backend <fsdp_turbo_backend>` for actor training and
@@ -14,8 +14,8 @@ The recipe requires the ``model.external_lib`` registration hook
 (`#9438 <https://github.com/verl-project/verl/pull/9438>`_).
 
 Use the same FSDPTurbo checkout on all Ray nodes. Include Step5 registration
-and deferred sharded loading
 (`!638 <https://gitcode.com/Ascend/FSDPTurbo/merge_requests/638>`_),
+the Step5 ``from_pretrained_for_fsdp`` and ``load_sharded_hf_weights`` methods,
 per-module FSDP mixed precision
 (`!523 <https://gitcode.com/Ascend/FSDPTurbo/merge_requests/523>`_) and the
 AdamW ``pin_memory`` option
@@ -44,15 +44,13 @@ their existing input and token handling.
    actor_rollout_ref.model.use_fused_kernels=False
    actor_rollout_ref.model.use_liger=False
    +actor_rollout_ref.model.override_config.attn_implementation=eager
-   +actor_rollout_ref.model.override_config.prepare_for_fsdp=True
-   +actor_rollout_ref.model.override_config.defer_weight_loading=True
    actor_rollout_ref.actor.fsdp_config.model_dtype=fp32
 
 * Use standard logits with Ulysses sequence parallel size 1. FSDPTurbo selects
   attention kernels through ``text_config.ops``.
-* With deferred loading, every rank builds a meta model and loads local weights
-  after sharding. LoRA uses regular loading before adapter wrapping. These
-  loading flags are training overrides and are omitted from saved HF configs.
+* For full fine-tuning, each rank builds the model on meta and loads its local
+  weights after sharding. For LoRA, the engine loads the base weights before
+  wrapping the model with adapters.
 * The model streams HF weights for rollout sync, preserving the FP32 policy of
   normalization and sparse-indexer parameters.
 * For batches that mix text, overview images, and high-resolution crops across
