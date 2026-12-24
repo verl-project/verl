@@ -780,7 +780,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             checkpoint_engine_config = omega_conf_to_dataclass(self.config.rollout.checkpoint_engine)
             backend = checkpoint_engine_config.backend
             bucket_size = checkpoint_engine_config.update_weights_bucket_megabytes << 20
-            engine_kwargs = checkpoint_engine_config.engine_kwargs.get(backend, {})
+            engine_kwargs = dict(checkpoint_engine_config.engine_kwargs.get(backend, {}) or {})
+            if backend == "sharded_p2p" and "rollout" in self.role:
+                # Colocated trainer releases staging buffers on finalize() to leave VRAM free for backward.
+                engine_kwargs.setdefault("ephemeral_buffers", True)
             # If custom_backend_module is set, import it so plugins can register
             # in CheckpointEngineRegistry before the backend is instantiated.
             import_external_libs(checkpoint_engine_config.custom_backend_module or None)
@@ -878,7 +881,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     f"model.lora.resync_base needs the naive weight sync, got {effective_mode!r}: other modes never "
                     "re-send the LoRA adapter, so discarding the rollout weights on sleep would lose it."
                 )
-            is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False))
+            is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False)) or (
+                effective_mode == "sharded_p2p" and "rollout" in self.role
+            )
             if is_colocated:
                 set_expandable_segments(False)
                 get_torch_device().empty_cache()

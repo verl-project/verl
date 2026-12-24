@@ -21,6 +21,7 @@ import platform
 import re
 import signal
 import threading
+import traceback
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
@@ -433,6 +434,97 @@ class vLLMColocateWorkerExtension:
 
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")
+
+    @staticmethod
+    def _is_vllm_layerwise_reload() -> bool:
+        try:
+            from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
+        except ImportError:
+            return False
+        return not bool(direct_reload_enabled())
+
+    def _get_sharded_p2p_layout(self) -> Optional[dict]:
+        """Return RolloutLayout for sharded_p2p planning, or None when EPLB / layerwise reload disables it."""
+        if self._is_vllm_layerwise_reload():
+            return None
+        try:
+            return self.get_weight_ownership()
+        except NotImplementedError:
+            return None
+
+    def sharded_p2p_rpc(self, op: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Direct in-worker ShardedP2PCheckpointEngine RPC executed on every vLLM WorkerProc.
+
+        Returns an explicit ``{"ok": bool, ...}`` envelope so ``MultiprocExecutor.collective_rpc``
+        always drains every worker's response queue and surfaces full per-worker tracebacks.
+        """
+        try:
+            result = self._exec_sharded_p2p_rpc(op, payload or {})
+            return {"ok": True, "result": result}
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+            }
+
+    def _exec_sharded_p2p_rpc(self, op: str, payload: dict[str, Any]) -> Any:
+        from verl.checkpoint_engine.sharded_p2p_receiver import ShardedP2PWeightReceiver
+
+        receiver: Optional[ShardedP2PWeightReceiver] = getattr(self, "_sharded_p2p_receiver", None)
+        if receiver is None and op not in ("finalize", "close"):
+            receiver = ShardedP2PWeightReceiver()
+            self._sharded_p2p_receiver = receiver
+
+        if op == "prepare":
+            return receiver.prepare(
+                bucket_size=int(payload["bucket_size"]),
+                engine_kwargs=payload.get("engine_kwargs"),
+            )
+        if op == "init":
+            receiver.init(
+                world_size=int(payload["world_size"]),
+                num_trainers=int(payload["num_trainers"]),
+                peer_metas=payload["peer_metas"],
+                peer_rank_map=payload["peer_rank_map"],
+            )
+            return None
+        if op == "apply":
+            device = self._ensure_device()
+            received_engram = False
+
+            def on_bucket(weights: list[tuple[str, torch.Tensor]]) -> None:
+                nonlocal received_engram
+                if (
+                    self._is_engram_model
+                    and not received_engram
+                    and any(is_engram_table_param(name) for name, _ in weights)
+                ):
+                    received_engram = True
+                self._update_weights(weights, peft_config=None, base_sync_done=False)
+
+            # Bind rollout layout before entering _weight_reload_context() so rank_local_bake dry-run
+            # probes do not run inside vLLM's direct-reload parameter load tracking.
+            receiver.bind_layout(self._get_sharded_p2p_layout)
+            with torch.no_grad(), self._weight_reload_context() as copy_bucket_views:
+                receiver.apply(
+                    device=device,
+                    on_bucket=on_bucket,
+                    global_steps=payload.get("global_steps"),
+                    clone_device_views=bool(copy_bucket_views),
+                    timeout_s=payload.get("timeout_s"),
+                )
+                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram)
+            return None
+        if op == "finalize":
+            if receiver is not None:
+                receiver.finalize()
+            return None
+        if op == "close":
+            if receiver is not None:
+                receiver.close()
+                self._sharded_p2p_receiver = None
+            return None
+        raise ValueError(f"Unknown sharded_p2p_rpc op: {op!r}")
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.

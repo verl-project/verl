@@ -120,6 +120,18 @@ def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
+def supports_direct_sharded_p2p_config(rollout_config: Any, model_config: Any = None) -> bool:
+    """Single source of truth for whether a rollout config uses direct server-driven sharded_p2p."""
+    ce_backend = _cfg_get(_cfg_get(rollout_config, "checkpoint_engine"), "backend")
+    if ce_backend != "sharded_p2p":
+        return False
+    name = _cfg_get(rollout_config, "name")
+    if name != "vllm":
+        return False
+    disagg_enabled = bool(_cfg_get(_cfg_get(rollout_config, "disaggregation"), "enabled", False))
+    return not disagg_enabled
+
+
 def resolve_hybrid_weight_sync_backend(rollout_config: Any, model_config: Any = None) -> str:
     """Resolve the effective checkpoint-engine backend for a hybrid (actor+rollout) pool.
 
@@ -133,6 +145,8 @@ def resolve_hybrid_weight_sync_backend(rollout_config: Any, model_config: Any = 
     disagg_enabled = bool(_cfg_get(_cfg_get(rollout_config, "disaggregation"), "enabled", False))
     if ce_backend == "vllm_ipc" and name == "vllm" and not disagg_enabled:
         return "vllm_ipc"
+    if supports_direct_sharded_p2p_config(rollout_config, model_config):
+        return "sharded_p2p"
     return "naive"
 
 
@@ -221,6 +235,10 @@ class RolloutReplica(ABC):
 
     def supports_server_driven_weight_sync(self) -> bool:
         """Whether this replica's configured transfer runs directly on server actors without CEWorkers."""
+        return False
+
+    def supports_direct_sharded_p2p(self) -> bool:
+        """Whether this replica runs sharded_p2p directly inside model-owning engine workers."""
         return False
 
     def uses_server_driven_weight_sync(self) -> bool:
@@ -583,6 +601,9 @@ class RolloutPoolTargets:
     """Whether any replica tells weight versions apart by ``global_steps`` in a shared KV
     cache. Every weight update must then carry ``global_steps``."""
 
+    supports_direct_sharded_p2p: bool = False
+    """Whether every replica in the pool supports direct server-driven sharded_p2p weight sync."""
+
     async def wake_up(self, *, tags: list[str] | None = None) -> None:
         """Wake engines that release memory between updates (e.g. vLLM native IPC tags)."""
         if self.wake_server_handles:
@@ -598,6 +619,27 @@ class RolloutPoolTargets:
         if self.server_handles:
             await asyncio.gather(*[h.set_global_steps.remote(global_steps) for h in self.server_handles])
 
+    async def resume_weights(self) -> None:
+        """Colocate Phase-1 wake-up: restore model weight buffers while keeping KV cache asleep."""
+        if self.wake_server_handles:
+            await asyncio.gather(*[h.resume_weights.remote() for h in self.wake_server_handles])
+
+    async def resume_kv_cache(self) -> None:
+        """Colocate Phase-2 wake-up: restore KV cache memory after weights are installed."""
+        if self.wake_server_handles:
+            await asyncio.gather(*[h.resume_kv_cache.remote() for h in self.wake_server_handles])
+
+    async def sharded_p2p_rpc(
+        self,
+        op: str,
+        payload: dict[str, Any] | None = None,
+    ) -> list[Any]:
+        """Broadcast one direct sharded_p2p RPC op across all target servers, preserving order."""
+        if not self.server_handles:
+            return []
+        wire = {} if payload is None else payload
+        return list(await asyncio.gather(*[h.sharded_p2p_rpc.remote(op, wire) for h in self.server_handles]))
+
 
 def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolTargets:
     """Sum up :class:`RolloutPoolTargets` over the replicas of one pool."""
@@ -606,6 +648,7 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
     replica_world_sizes: list[int] = []
     wake_server_handles: list[ActorHandle] = []
     requires_global_steps = False
+    supports_direct_sharded_p2p = bool(replicas)
     for replica in replicas:
         worker_handles.extend(replica.workers)
         # Ordinary replicas expose one transfer target (their first server); backends with
@@ -613,7 +656,7 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
         targets = (
             replica.get_weight_transfer_targets()
             if hasattr(replica, "get_weight_transfer_targets")
-            else [(replica.servers[0], replica.world_size)]
+            else ([(replica.servers[0], replica.world_size)] if replica.servers else [])
         )
         free_cache_engine = bool(getattr(getattr(replica, "config", None), "free_cache_engine", False))
         for handle, world_size in targets:
@@ -622,12 +665,16 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
             if free_cache_engine:
                 wake_server_handles.append(handle)
         requires_global_steps |= replica.config.external_kv_cache_invalidation == "salt"
+        supports_direct_sharded_p2p &= bool(
+            replica.supports_direct_sharded_p2p() if hasattr(replica, "supports_direct_sharded_p2p") else False
+        )
     return RolloutPoolTargets(
         worker_handles=worker_handles,
         server_handles=server_handles,
         replica_world_sizes=replica_world_sizes,
         wake_server_handles=wake_server_handles,
         requires_global_steps=requires_global_steps,
+        supports_direct_sharded_p2p=supports_direct_sharded_p2p,
     )
 
 

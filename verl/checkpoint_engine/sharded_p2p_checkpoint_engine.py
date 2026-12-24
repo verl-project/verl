@@ -241,6 +241,49 @@ class ShardedP2PWorkerMeta:
     bucket_size: int
     num_buffers: int
 
+    def to_wire_dict(self) -> dict[str, Any]:
+        """Serialize to built-in primitives safe for msgpack / ZMQ / collective_rpc transport."""
+        return {
+            "peer_id": self.peer_id,
+            "p2p_info": bytes(self.p2p_info),
+            "regions": [
+                {
+                    "peer": str(r.peer),
+                    "addr": int(r.addr),
+                    "nbytes": int(r.nbytes),
+                    "kind": str(r.kind),
+                    "dev_id": int(r.dev_id),
+                }
+                for r in self.regions
+            ],
+            "zmq_ip": self.zmq_ip,
+            "zmq_port": int(self.zmq_port),
+            "bucket_size": int(self.bucket_size),
+            "num_buffers": int(self.num_buffers),
+        }
+
+    @classmethod
+    def from_wire_dict(cls, data: dict[str, Any]) -> ShardedP2PWorkerMeta:
+        """Reconstruct from :meth:`to_wire_dict`."""
+        return cls(
+            peer_id=str(data["peer_id"]),
+            p2p_info=bytes(data["p2p_info"]),
+            regions=[
+                RemoteRegion(
+                    peer=str(r["peer"]),
+                    addr=int(r["addr"]),
+                    nbytes=int(r["nbytes"]),
+                    kind=str(r["kind"]),
+                    dev_id=int(r.get("dev_id", 0)),
+                )
+                for r in data["regions"]
+            ],
+            zmq_ip=str(data["zmq_ip"]),
+            zmq_port=int(data["zmq_port"]),
+            bucket_size=int(data["bucket_size"]),
+            num_buffers=int(data["num_buffers"]),
+        )
+
 
 @dataclass
 class _Peer:
@@ -1236,13 +1279,94 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         async for name, weight in merge_weight_chunks(self._receive_chunks(global_steps), self.bucket_size):
             yield name, weight
 
-    async def _receive_chunks(self, global_steps: int | None) -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
-        assert self.role == "rollout", f"receive_weights called on role={self.role}"
+    @torch.no_grad()
+    async def receive_buckets(
+        self,
+        global_steps: int | None,
+        on_bucket: Callable[[list[tuple[str, torch.Tensor]]], None],
+    ) -> None:
+        """Receive weights bucket-by-bucket and invoke ``on_bucket`` synchronously before ACKing each slot.
+
+        Used by in-worker direct receivers (vLLM / SGLang WorkerProcs) so each ring slot
+        stays protected until ``on_bucket`` finishes copying into model parameters and device ops sync.
+        Multi-bucket tensors are merged into an independent staging buffer until complete.
+        """
+        assert self.role == "rollout", f"receive_buckets called on role={self.role}"
+        assert self.channel is not None
+        S, trainers, layout, num_buckets, owns, t_start = await self._receive_handshake(global_steps)
+        nb = self.num_buffers
+        total_bytes = total_params = 0
+        merge_bufs: dict[str, tuple[torch.Tensor, int]] = {}
+
+        for k in range(num_buckets):
+            slot = k % nb
+            buf = self.bufs[slot]
+            for t in trainers:
+                await self._wait_notif(t.name, b"SNX", S, k, self.notif_timeout_s)
+
+            batch: list[tuple[str, torch.Tensor]] = []
+            for cs in layout.slots_by_bucket[k]:
+                if not owns(cs.name):
+                    continue
+                entry = layout.entry_by_name[cs.name]
+                total_bytes += cs.chunk_size
+                total_params += 1
+                chunk = buf[cs.offset : cs.offset + cs.chunk_size]
+                full_bytes = entry.nbytes
+                if cs.chunk_offset == 0 and cs.chunk_size == full_bytes:
+                    tensor = chunk.view(entry.dtype).view(entry.shape)
+                    batch.append((cs.name, tensor))
+                else:
+                    if cs.name not in merge_bufs:
+                        merge_bufs[cs.name] = (
+                            torch.empty(full_bytes, dtype=torch.uint8, device=chunk.device),
+                            0,
+                        )
+                    dst, written = merge_bufs[cs.name]
+                    dst[cs.chunk_offset : cs.chunk_offset + cs.chunk_size].copy_(chunk)
+                    written += cs.chunk_size
+                    if written == full_bytes:
+                        merge_bufs.pop(cs.name)
+                        batch.append((cs.name, dst.view(entry.dtype).view(entry.shape)))
+                    else:
+                        merge_bufs[cs.name] = (dst, written)
+                    del dst
+
+            if batch:
+                on_bucket(batch)
+
+            platform = get_platform()
+            if platform.is_available():
+                platform.synchronize()
+            ack = b"ACK" + _ACK_HDR.pack(S, k)
+            for t in trainers:
+                self.channel.send_notif(t.name, ack)
+
+        if merge_bufs:
+            raise RuntimeError(
+                f"sharded_p2p: incomplete multi-bucket tensors at end of sync {S}: {sorted(merge_bufs)}"
+            )
+
+        for t in trainers:
+            t.layout_digest = self._rollout_layout_digest
+        dt = time.time() - t_start
+        logger.info(
+            "sharded_p2p recv_buckets v=%s done in %.2fs (buckets=%d, params=%d, bytes=%.1fMB)",
+            S,
+            dt,
+            num_buckets,
+            total_params,
+            total_bytes / (1 << 20),
+        )
+
+    async def _receive_handshake(
+        self, global_steps: int | None
+    ) -> tuple[int, list[_Peer], BucketLayout, int, Callable[[str], bool], float]:
+        """Run the hello / sync / plan control handshake shared by ``_receive_chunks`` and ``receive_buckets``."""
         assert self.channel is not None
         S = self._next_sync_id(global_steps)
         trainers = [self.peers[n] for n in self.peer_order]
         master = trainers[0].name
-        nb = self.num_buffers
         t_start = time.time()
 
         # 0. hello to every trainer, with the rollout layout unless this trainer is known to hold it
@@ -1294,6 +1418,14 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 if pm["plan_key"] != plan_key:
                     raise RuntimeError(f"sharded_p2p: plan key mismatch from {t.name}")
                 t.plan_key = plan_key
+
+        return S, trainers, layout, num_buckets, owns, t_start
+
+    async def _receive_chunks(self, global_steps: int | None) -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
+        assert self.role == "rollout", f"receive_weights called on role={self.role}"
+        assert self.channel is not None
+        S, trainers, layout, num_buckets, owns, t_start = await self._receive_handshake(global_steps)
+        nb = self.num_buffers
 
         # 3. buckets: wait for every trainer's SNX, yield views, synchronize, ACK
         total_bytes = total_params = 0
