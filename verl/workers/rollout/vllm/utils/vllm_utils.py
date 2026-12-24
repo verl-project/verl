@@ -458,15 +458,7 @@ class vLLMColocateWorkerExtension:
         # Bucketed base-weight sync calls load_weights() once per partial bucket, so
         # skip per-call completeness checks (for fused shards, tied aliases, and MTP
         # drafters) during the transfer, including the initial base sync for LoRA.
-        skip_mtp_completeness_check = lora_weights is None and not is_quantized_model(self.model_runner.vllm_config)
-        mtp_load_context = nullcontext
-        if skip_mtp_completeness_check:
-            try:
-                from vllm.model_executor.model_loader.mtp_validation import disable_mtp_completeness_check
-            except ImportError:
-                pass  # Stock vLLM 0.34 removed the per-load check and its helper.
-            else:
-                mtp_load_context = disable_mtp_completeness_check
+        mtp_load_context = self._mtp_load_context(lora_sync=lora_weights is not None)
 
         with nullcontext() if lora_sync else self._weight_reload_context():
             copy_bucket_views = False
@@ -489,6 +481,99 @@ class vLLMColocateWorkerExtension:
 
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")
+
+    def _mtp_load_context(self, *, lora_sync: bool = False):
+        """Return a context manager factory disabling per-call MTP completeness checks during bucketed loads."""
+        if lora_sync or is_quantized_model(self.model_runner.vllm_config):
+            return nullcontext
+        try:
+            from vllm.model_executor.model_loader.mtp_validation import disable_mtp_completeness_check
+        except ImportError:
+            return nullcontext  # Stock vLLM 0.34 removed the per-load check and its helper.
+        return disable_mtp_completeness_check
+
+    @staticmethod
+    def _is_vllm_layerwise_reload() -> bool:
+        try:
+            from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
+        except ImportError:
+            return False
+        return not bool(direct_reload_enabled())
+
+    def _get_sharded_p2p_layout(self) -> Optional[dict]:
+        """Return RolloutLayout for sharded_p2p planning, or None when EPLB / layerwise reload disables it."""
+        if self._is_vllm_layerwise_reload():
+            return None
+        try:
+            return self.get_weight_ownership()
+        except NotImplementedError:
+            return None
+
+    def sharded_p2p_rpc(self, op: str, payload: Optional[dict[str, Any]] = None) -> Any:
+        """Direct in-worker ShardedP2PCheckpointEngine RPC entrypoint executed on every vLLM WorkerProc."""
+        from verl.checkpoint_engine.sharded_p2p import ShardedP2PWeightReceiver
+
+        payload = payload or {}
+        receiver: Optional[ShardedP2PWeightReceiver] = getattr(self, "_sharded_p2p_receiver", None)
+        if receiver is None and op not in ("finalize", "close"):
+            receiver = ShardedP2PWeightReceiver()
+            self._sharded_p2p_receiver = receiver
+
+        if op == "prepare":
+            return receiver.prepare(
+                bucket_size=int(payload["bucket_size"]),
+                engine_kwargs=payload.get("engine_kwargs"),
+            )
+        if op == "init":
+            receiver.init(
+                world_size=int(payload["world_size"]),
+                num_trainers=int(payload["num_trainers"]),
+                peer_metas=payload["peer_metas"],
+                peer_rank_map=payload["peer_rank_map"],
+                attempt=int(payload.get("attempt", 0)),
+            )
+            return None
+        if op == "apply":
+            device = self._ensure_device()
+            layerwise_reload = self._is_vllm_layerwise_reload()
+            received_engram = False
+
+            def on_bucket(weights: list[tuple[str, torch.Tensor]]) -> None:
+                nonlocal received_engram
+                if (
+                    self._is_engram_model
+                    and not received_engram
+                    and any(is_engram_table_param(name) for name, _ in weights)
+                ):
+                    received_engram = True
+                self._update_weights(weights, peft_config=None, base_sync_done=False)
+
+            mtp_load_context = self._mtp_load_context(lora_sync=False)
+            with torch.no_grad(), self._weight_reload_context(), mtp_load_context():
+                receiver.apply(
+                    device=device,
+                    on_bucket=on_bucket,
+                    get_layout=self._get_sharded_p2p_layout,
+                    global_steps=payload.get("global_steps"),
+                    clone_device_views=layerwise_reload,
+                    timeout_s=payload.get("timeout_s"),
+                )
+                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram)
+            return None
+        if op == "finalize":
+            if receiver is not None:
+                receiver.finalize()
+            return None
+        if op == "mark_poisoned":
+            if receiver is not None:
+                receiver.mark_poisoned(str(payload.get("reason", "unquiesced trainer failure")))
+            return None
+        if op == "close":
+            if receiver is not None:
+                receiver.close()
+                self._sharded_p2p_receiver = None
+            return None
+        raise ValueError(f"Unknown sharded_p2p_rpc op: {op!r}")
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.

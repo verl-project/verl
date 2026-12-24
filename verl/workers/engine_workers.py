@@ -735,25 +735,32 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # 3. build rollout engine
         if "rollout" in self.role:
             rollout_config: RolloutConfig = omega_conf_to_dataclass(self.config.rollout)
+            ce_backend = getattr(rollout_config.checkpoint_engine, "backend", None)
+            skip_server_adapter = "actor" in self.role and ce_backend == "sharded_p2p"
 
-            # TODO: move rollout_device_mesh into ServerAdapter
-            # 3.1 build rollout device mesh (sglang need only)
-            infer_tp = rollout_config.tensor_model_parallel_size * rollout_config.data_parallel_size
-            infer_pp = rollout_config.pipeline_model_parallel_size
-            infer_world_size = infer_tp * infer_pp
-            dp = self.world_size // infer_world_size
-            assert self.world_size % infer_world_size == 0, (
-                f"rollout world_size: {self.world_size} is not divisible by infer_world_size: {infer_world_size}"
-            )
-            rollout_device_mesh = init_device_mesh(
-                get_device_name(), mesh_shape=(dp, infer_tp, infer_pp), mesh_dim_names=["dp", "infer_tp", "infer_pp"]
-            )
+            if not skip_server_adapter:
+                # TODO: move rollout_device_mesh into ServerAdapter
+                # 3.1 build rollout device mesh (sglang need only)
+                infer_tp = rollout_config.tensor_model_parallel_size * rollout_config.data_parallel_size
+                infer_pp = rollout_config.pipeline_model_parallel_size
+                infer_world_size = infer_tp * infer_pp
+                dp = self.world_size // infer_world_size
+                assert self.world_size % infer_world_size == 0, (
+                    f"rollout world_size: {self.world_size} is not divisible by infer_world_size: {infer_world_size}"
+                )
+                rollout_device_mesh = init_device_mesh(
+                    get_device_name(),
+                    mesh_shape=(dp, infer_tp, infer_pp),
+                    mesh_dim_names=["dp", "infer_tp", "infer_pp"],
+                )
 
-            # 3.2 initialize rollout engine
-            rollout_cls: type[BaseRollout] = get_rollout_class(rollout_config.name, rollout_config.mode)
-            self.rollout = rollout_cls(
-                config=rollout_config, model_config=model_config, device_mesh=rollout_device_mesh
-            )
+                # 3.2 initialize rollout engine
+                rollout_cls: type[BaseRollout] = get_rollout_class(rollout_config.name, rollout_config.mode)
+                self.rollout = rollout_cls(
+                    config=rollout_config, model_config=model_config, device_mesh=rollout_device_mesh
+                )
+            else:
+                self.rollout = None
 
             # used for LoRA (base_sync_done is unused in merge-only mode but kept for Phase 2 adapter path)
             self.base_sync_done: bool = "dummy" not in self.config.rollout.load_format
@@ -770,7 +777,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             checkpoint_engine_config = omega_conf_to_dataclass(self.config.rollout.checkpoint_engine)
             backend = checkpoint_engine_config.backend
             bucket_size = checkpoint_engine_config.update_weights_bucket_megabytes << 20
-            engine_kwargs = checkpoint_engine_config.engine_kwargs.get(backend, {})
+            engine_kwargs = dict(checkpoint_engine_config.engine_kwargs.get(backend, {}) or {})
+            if backend == "sharded_p2p" and "rollout" in self.role:
+                # Colocated trainer releases staging buffers on finalize() to leave VRAM free for backward.
+                engine_kwargs.setdefault("ephemeral_buffers", True)
             # If custom_backend_module is set, import it so plugins can register
             # in CheckpointEngineRegistry before the backend is instantiated.
             import_external_libs(checkpoint_engine_config.custom_backend_module or None)
@@ -868,10 +878,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     f"model.lora.resync_base needs the naive weight sync, got {effective_mode!r}: other modes never "
                     "re-send the LoRA adapter, so discarding the rollout weights on sleep would lose it."
                 )
-            is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False))
+            is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False)) or (
+                effective_mode == "sharded_p2p" and "rollout" in self.role
+            )
             if is_colocated:
                 set_expandable_segments(False)
                 get_torch_device().empty_cache()
+            succeeded = False
             try:
                 if getattr(self.checkpoint_engine, "requires_engine", False) or getattr(
                     self.checkpoint_engine, "send_weights_takes_engine", False
@@ -881,15 +894,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 else:
                     per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
                     metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
+                succeeded = True
+            finally:
                 if self.actor.engine.is_param_offload_enabled:
                     self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
                 if is_colocated:
-                    get_torch_device().synchronize()
+                    if succeeded:
+                        get_torch_device().synchronize()
                     get_torch_device().empty_cache()
-                    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                    if succeeded and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
                         await asyncio.to_thread(torch.distributed.barrier)
-            finally:
-                if is_colocated:
                     set_expandable_segments(True)
             return metrics or {}
 

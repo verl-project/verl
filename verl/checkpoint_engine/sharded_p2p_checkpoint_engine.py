@@ -21,7 +21,7 @@ generator reports its ``RolloutLayout`` and receives only the parameters it load
 layout follows from the rank-identical export order, so it is built once and cached on the
 generators by digest. The trainers cache each generator's ``RolloutLayout`` by digest: a
 generator sends it until a sync succeeds, and again after a failed or missed sync.
-Planning lives in ``sharded_p2p_layout``.
+Planning lives in ``sharded_p2p.layout``.
 
 Per-sync protocol (S = sync id, NB staging buffers per worker)::
 
@@ -58,7 +58,7 @@ import zmq
 import zmq.asyncio
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry, TensorMeta, merge_weight_chunks
-from verl.checkpoint_engine.sharded_p2p_layout import (
+from verl.checkpoint_engine.sharded_p2p.layout import (
     DEFAULT_ALIGN,
     BoxWriteSlice,
     BucketLayout,
@@ -246,6 +246,51 @@ class ShardedP2PWorkerMeta:
     bucket_size: int
     num_buffers: int
     attempt: int = 0
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        """Serialize to built-in primitives safe for msgpack / ZMQ / collective_rpc transport."""
+        return {
+            "peer_id": self.peer_id,
+            "p2p_info": bytes(self.p2p_info),
+            "regions": [
+                {
+                    "peer": str(r.peer),
+                    "addr": int(r.addr),
+                    "nbytes": int(r.nbytes),
+                    "kind": str(r.kind),
+                    "dev_id": int(r.dev_id),
+                }
+                for r in self.regions
+            ],
+            "zmq_ip": self.zmq_ip,
+            "zmq_port": int(self.zmq_port),
+            "bucket_size": int(self.bucket_size),
+            "num_buffers": int(self.num_buffers),
+            "attempt": int(self.attempt),
+        }
+
+    @classmethod
+    def from_wire_dict(cls, data: dict[str, Any]) -> ShardedP2PWorkerMeta:
+        """Reconstruct from :meth:`to_wire_dict`."""
+        return cls(
+            peer_id=str(data["peer_id"]),
+            p2p_info=bytes(data["p2p_info"]),
+            regions=[
+                RemoteRegion(
+                    peer=str(r["peer"]),
+                    addr=int(r["addr"]),
+                    nbytes=int(r["nbytes"]),
+                    kind=str(r["kind"]),
+                    dev_id=int(r.get("dev_id", 0)),
+                )
+                for r in data["regions"]
+            ],
+            zmq_ip=str(data["zmq_ip"]),
+            zmq_port=int(data["zmq_port"]),
+            bucket_size=int(data["bucket_size"]),
+            num_buffers=int(data["num_buffers"]),
+            attempt=int(data.get("attempt", 0)),
+        )
 
 
 @dataclass
@@ -1303,13 +1348,98 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             if self._sync_task is asyncio.current_task():
                 self._sync_task = None
 
-    async def _receive_chunks(self, global_steps: int | None) -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
-        assert self.role == "rollout", f"receive_weights called on role={self.role}"
+    @torch.no_grad()
+    async def receive_buckets(
+        self,
+        global_steps: int | None,
+        on_bucket: Callable[[list[tuple[str, torch.Tensor]]], None],
+    ) -> None:
+        """Receive weights bucket-by-bucket and invoke ``on_bucket`` synchronously before ACKing each slot.
+
+        Used by in-worker direct receivers (vLLM / SGLang / TRT-LLM WorkerProcs) so each ring slot
+        stays protected until ``on_bucket`` finishes copying into model parameters and device ops sync.
+        Multi-bucket tensors are merged into an independent staging buffer until complete.
+        """
+        assert self.role == "rollout", f"receive_buckets called on role={self.role}"
+        assert self.channel is not None
+        self._sync_task = asyncio.current_task()
+        try:
+            S, trainers, layout, num_buckets, owns, t_start = await self._receive_handshake(global_steps)
+            nb = self.num_buffers
+            total_bytes = total_params = 0
+            merge_bufs: dict[str, tuple[torch.Tensor, int]] = {}
+
+            for k in range(num_buckets):
+                slot = k % nb
+                buf = self.bufs[slot]
+                for t in trainers:
+                    await self._wait_notif(t.name, b"SNX", S, k, self.notif_timeout_s)
+
+                batch: list[tuple[str, torch.Tensor]] = []
+                for cs in layout.slots_by_bucket[k]:
+                    if not owns(cs.name):
+                        continue
+                    entry = layout.entry_by_name[cs.name]
+                    total_bytes += cs.chunk_size
+                    total_params += 1
+                    chunk = buf[cs.offset : cs.offset + cs.chunk_size]
+                    full_bytes = entry.nbytes
+                    if cs.chunk_offset == 0 and cs.chunk_size == full_bytes:
+                        tensor = chunk.view(entry.dtype).view(entry.shape)
+                        batch.append((cs.name, tensor))
+                    else:
+                        if cs.name not in merge_bufs:
+                            merge_bufs[cs.name] = (
+                                torch.empty(full_bytes, dtype=torch.uint8, device=chunk.device),
+                                0,
+                            )
+                        dst, written = merge_bufs[cs.name]
+                        dst[cs.chunk_offset : cs.chunk_offset + cs.chunk_size].copy_(chunk)
+                        written += cs.chunk_size
+                        if written == full_bytes:
+                            merge_bufs.pop(cs.name)
+                            batch.append((cs.name, dst.view(entry.dtype).view(entry.shape)))
+                        else:
+                            merge_bufs[cs.name] = (dst, written)
+
+                if batch:
+                    on_bucket(batch)
+
+                platform = get_platform()
+                if platform.is_available():
+                    platform.synchronize()
+                ack = b"ACK" + _ACK_HDR.pack(S, k)
+                for t in trainers:
+                    self.channel.send_notif(t.name, ack)
+
+            if merge_bufs:
+                raise RuntimeError(
+                    f"sharded_p2p: incomplete multi-bucket tensors at end of sync {S}: {sorted(merge_bufs)}"
+                )
+
+            for t in trainers:
+                t.layout_digest = self._rollout_layout_digest
+            dt = time.time() - t_start
+            logger.info(
+                "sharded_p2p recv_buckets v=%s done in %.2fs (buckets=%d, params=%d, bytes=%.1fMB)",
+                S,
+                dt,
+                num_buckets,
+                total_params,
+                total_bytes / (1 << 20),
+            )
+        finally:
+            if self._sync_task is asyncio.current_task():
+                self._sync_task = None
+
+    async def _receive_handshake(
+        self, global_steps: int | None
+    ) -> tuple[int, list[_Peer], BucketLayout, int, Callable[[str], bool], float]:
+        """Run the hello / sync / plan control handshake shared by ``_receive_chunks`` and ``receive_buckets``."""
         assert self.channel is not None
         S = self._next_sync_id(global_steps)
         trainers = [self.peers[n] for n in self.peer_order]
         master = trainers[0].name
-        nb = self.num_buffers
         t_start = time.time()
 
         # 0. hello to every trainer, with the rollout layout unless this trainer is known to hold it
@@ -1362,49 +1492,62 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     raise RuntimeError(f"sharded_p2p: plan key mismatch from {t.name}")
                 t.plan_key = plan_key
 
-        # 3. buckets: wait for every trainer's SNX, yield views, synchronize, ACK
-        total_bytes = total_params = 0
-        for k in range(num_buckets):
-            slot = k % nb
-            buf = self.bufs[slot]
+        return S, trainers, layout, num_buckets, owns, t_start
+
+    async def _receive_chunks(self, global_steps: int | None) -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
+        assert self.role == "rollout", f"receive_weights called on role={self.role}"
+        assert self.channel is not None
+        self._sync_task = asyncio.current_task()
+        try:
+            S, trainers, layout, num_buckets, owns, t_start = await self._receive_handshake(global_steps)
+            nb = self.num_buffers
+
+            # 3. buckets: wait for every trainer's SNX, yield views, synchronize, ACK
+            total_bytes = total_params = 0
+            for k in range(num_buckets):
+                slot = k % nb
+                buf = self.bufs[slot]
+                for t in trainers:
+                    await self._wait_notif(t.name, b"SNX", S, k, self.notif_timeout_s)
+                for cs in layout.slots_by_bucket[k]:
+                    if not owns(cs.name):
+                        continue
+                    entry = layout.entry_by_name[cs.name]
+                    total_bytes += cs.chunk_size
+                    total_params += 1
+                    meta = TensorMeta(
+                        name=cs.name,
+                        shape=torch.Size(entry.shape),
+                        dtype=entry.dtype,
+                        chunk_offset=cs.chunk_offset,
+                        chunk_size=cs.chunk_size,
+                        offset=cs.offset,
+                    )
+                    yield meta, buf[cs.offset : cs.offset + cs.chunk_size]
+                # the consumer has finished enqueuing copies out of bucket k (e.g. into an IPC buffer
+                # or model weights); make those copies complete before handing the slot back.
+                # With cpu staging they are async H2D copies out of the pinned slot, so they need synchronize() too.
+                platform = get_platform()
+                if platform.is_available():
+                    platform.synchronize()
+                ack = b"ACK" + _ACK_HDR.pack(S, k)
+                for t in trainers:
+                    self.channel.send_notif(t.name, ack)
+            # every trainer read this sync's hello before sending its SNXs, so each now holds the layout
             for t in trainers:
-                await self._wait_notif(t.name, b"SNX", S, k, self.notif_timeout_s)
-            for cs in layout.slots_by_bucket[k]:
-                if not owns(cs.name):
-                    continue
-                entry = layout.entry_by_name[cs.name]
-                total_bytes += cs.chunk_size
-                total_params += 1
-                meta = TensorMeta(
-                    name=cs.name,
-                    shape=torch.Size(entry.shape),
-                    dtype=entry.dtype,
-                    chunk_offset=cs.chunk_offset,
-                    chunk_size=cs.chunk_size,
-                    offset=cs.offset,
-                )
-                yield meta, buf[cs.offset : cs.offset + cs.chunk_size]
-            # the consumer has finished enqueuing copies out of bucket k (e.g. into an IPC buffer
-            # or model weights); make those copies complete before handing the slot back.
-            # With cpu staging they are async H2D copies out of the pinned slot, so they need synchronize() too.
-            platform = get_platform()
-            if platform.is_available():
-                platform.synchronize()
-            ack = b"ACK" + _ACK_HDR.pack(S, k)
-            for t in trainers:
-                self.channel.send_notif(t.name, ack)
-        # every trainer read this sync's hello before sending its SNXs, so each now holds the layout
-        for t in trainers:
-            t.layout_digest = self._rollout_layout_digest
-        dt = time.time() - t_start
-        logger.info(
-            "sharded_p2p recv v=%s done in %.2fs (buckets=%d, params=%d, bytes=%.1fMB)",
-            S,
-            dt,
-            num_buckets,
-            total_params,
-            total_bytes / (1 << 20),
-        )
+                t.layout_digest = self._rollout_layout_digest
+            dt = time.time() - t_start
+            logger.info(
+                "sharded_p2p recv v=%s done in %.2fs (buckets=%d, params=%d, bytes=%.1fMB)",
+                S,
+                dt,
+                num_buckets,
+                total_params,
+                total_bytes / (1 << 20),
+            )
+        finally:
+            if self._sync_task is asyncio.current_task():
+                self._sync_task = None
 
 
 def _approx_size(obj) -> int:

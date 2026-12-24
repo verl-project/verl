@@ -6,7 +6,7 @@ Design doc for the ``sharded_p2p`` checkpoint engine: trainer-to-rollout weight 
 rank writes the shards it holds straight into the rollout workers' buffers over a pluggable L0 ``P2PEngine``
 transport (NIXL on NVIDIA/AMD GPUs, HIXL on Ascend NPUs), with no trainer-side all-gather. Code:
 ``verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py`` (protocol),
-``verl/checkpoint_engine/sharded_p2p_layout.py`` (planning) and
+``verl/checkpoint_engine/sharded_p2p/layout.py`` (planning) and
 ``verl/workers/rollout/rank_local_bake.py`` (rank-local TP slices).
 
 ## Motivation

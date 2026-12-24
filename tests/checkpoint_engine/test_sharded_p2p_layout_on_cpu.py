@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests of the ``sharded_p2p`` bucket layout and write planning (``sharded_p2p_layout``)."""
+"""CPU tests of the ``sharded_p2p`` bucket layout and write planning (``sharded_p2p.layout``)."""
 
 import functools
 
 import pytest
 import torch
 
-from verl.checkpoint_engine.sharded_p2p_layout import (
+from verl.checkpoint_engine.sharded_p2p.layout import (
     BoxSegment,
     BucketLayout,
     LayoutBuilder,
