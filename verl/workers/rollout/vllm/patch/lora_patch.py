@@ -183,6 +183,20 @@ _inner_load_weights_is_strict_cache: dict = {}
 _STRICT_PREFIX_MISS = object()
 
 
+def _name_resolving_loader_code(model):
+    """Code of the ``load_weights`` that looks names up, behind any ``super().load_weights`` wrapper.
+
+    vLLM 0.35 serves Llama, Qwen2 and others from its Transformers backend, whose
+    ``load_weights`` only picks out the ``lm_head`` bias and leaves the rest to its base class.
+    """
+    load_fn = getattr(model, "load_weights", None)
+    for cls in type(getattr(load_fn, "__self__", None)).__mro__:
+        code = getattr(vars(cls).get("load_weights"), "__code__", None)
+        if code is not None and not {"super", "load_weights"} <= set(code.co_names):
+            return code
+    return getattr(load_fn, "__code__", None)
+
+
 def _inner_load_weights_is_strict(model) -> str | None:
     """Live param prefix of the deepest strict ``load_weights`` in the stack.
 
@@ -198,8 +212,7 @@ def _inner_load_weights_is_strict(model) -> str | None:
     if cached is not None:
         return None if cached is _STRICT_PREFIX_MISS else cached
 
-    load_fn = getattr(model, "load_weights", None)
-    code = getattr(load_fn, "__code__", None)
+    code = _name_resolving_loader_code(model)
     result: str | None = None
     if code is not None and "AutoWeightsLoader" not in code.co_names:
         result = ""

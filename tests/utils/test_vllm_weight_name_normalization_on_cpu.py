@@ -1045,6 +1045,33 @@ def test_strict_loader_base_layer_reconciliation(monkeypatch):
     )
 
 
+class _FlatWrapper(_FakeModel):
+    """Like vLLM's Transformers backend: extends the flat loader of its base class."""
+
+    def load_weights(self, weights):
+        return super().load_weights(weights)
+
+
+class _StrictWrapper(_FakeStrictInner):
+    def load_weights(self, weights):
+        return super().load_weights(weights)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_super_wrapper_has_the_style_of_the_loader_it_calls(monkeypatch, strict):
+    """vLLM 0.35 loads Llama through a ``super().load_weights`` wrapper that never names ``AutoWeightsLoader``."""
+    monkeypatch.setattr(_vllm_utils_real, "_HAS_LORA_LOAD_WEIGHTS", True)
+    _vllm_utils_real._inner_load_weights_is_strict_cache.clear()
+    params = {"model.layers.0.mlp.gate_up_proj.base_layer.weight": torch.empty(0)}
+    model = _OuterModel(_StrictWrapper(), params) if strict else _FlatWrapper(params)
+    model.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    worker = _make_worker(model)
+
+    incoming = "model.layers.0.mlp.gate_proj.base_layer.weight"
+    expected = incoming if strict else "model.layers.0.mlp.gate_proj.weight"
+    assert _resolve(worker, model, incoming) == expected
+
+
 def test_per_expert_leaf_routed_through_base_layer(monkeypatch):
     """With vLLM's ``lora_base_layer_prefix``, per-expert leaves take the ``<proj>.base_layer.<leaf>`` form."""
     monkeypatch.setattr(_vllm_utils_real, "_HAS_LORA_BASE_LAYER_PREFIX", True)
