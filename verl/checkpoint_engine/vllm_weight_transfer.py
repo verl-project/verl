@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Iterator, Mapping
 from functools import cached_property, lru_cache
@@ -24,7 +25,9 @@ import ray
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
+from verl.plugin.platform import get_platform
 from verl.utils.distributed.net_utils import get_free_port
+from verl.utils.tensor.torch_dtypes import PrecisionType
 
 try:
     from vllm.distributed.weight_transfer.base import WeightSource as _WeightSourceBase
@@ -40,6 +43,9 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
     "vllm_sharded_rdt": "sharded_rdt",
     "vllm_nccl_m2n": "nccl_m2n",
 }
+
+_NPU_BACKENDS = {"ipc": "npu_ipc", "nccl": "hccl"}
+_QUANTIZED_WEIGHTS_ERROR = "verl's three-stage vLLM weight transfer on Ascend does not support quantized weights"
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 _SPARSE_INDEX_LIMIT = 1 << 31
@@ -91,6 +97,19 @@ def _split_large_expert_delta(
         start = end
 
 
+def _worker_backend(backend: str, *, require_device: bool = False) -> str:
+    """Resolve dense transfers after Ray has assigned the worker's devices."""
+    if backend not in _NPU_BACKENDS:
+        return backend
+    platform = get_platform()
+    device = platform.device_name
+    # A Ray control process can resolve the rollout config without owning a
+    # device. A checkpoint worker must have one even if detection fell back to CUDA.
+    if require_device and not platform.is_available():
+        raise RuntimeError(f"vllm_{backend} requires a visible {device} device on the checkpoint worker")
+    return _NPU_BACKENDS[backend] if device == "npu" else backend
+
+
 def resolve_vllm_weight_transfer_backend(
     checkpoint_backend: str | None,
     engine_kwargs: Mapping[str, Any] | None = None,
@@ -108,12 +127,34 @@ def resolve_vllm_weight_transfer_backend(
         raise TypeError("rollout.engine_kwargs.vllm.weight_transfer_config must be a mapping")
     configured = wtc.get("backend") if wtc is not None else None
     expected = VLLM_NATIVE_BACKENDS.get(checkpoint_backend or "")
+    if expected is not None:
+        expected = _worker_backend(expected)
     if expected is not None and configured not in (None, expected):
         raise ValueError(
             f"checkpoint_engine.backend={checkpoint_backend!r} requires vLLM weight_transfer_config "
             f"backend={expected!r}, got {configured!r}"
         )
     return expected or configured
+
+
+def validate_vllm_weight_transfer_quantization(
+    backend: str | None, *, quantization_enabled: bool, engine_kwargs: Mapping[str, Any], hf_config: Any
+) -> None:
+    """Reject online and checkpoint quantization for Ascend IPC and HCCL transfers."""
+    if backend not in _NPU_BACKENDS.values():
+        return
+    overrides = engine_kwargs.get("hf_overrides") or engine_kwargs.get("hf-overrides") or {}
+    if isinstance(overrides, str):
+        overrides = json.loads(overrides)
+    if (
+        quantization_enabled
+        or engine_kwargs.get("quantization")
+        or overrides.get("quantization_config")
+        or (overrides.get("text_config") or {}).get("quantization_config")
+        or getattr(hf_config, "quantization_config", None)
+        or getattr(getattr(hf_config, "text_config", None), "quantization_config", None)
+    ):
+        raise ValueError(f"{_QUANTIZED_WEIGHTS_ERROR}. Use an unquantized model and disable quantization.")
 
 
 class VerlRayVLLMWeightSyncClient:
@@ -212,22 +253,26 @@ class VerlEngineWeightSource(_WeightSourceBase):
     """WeightSource adapter over a verl training engine's HF parameter export."""
 
     def __init__(
-        self, engine: Any, *, layered_summon: bool = False, use_local_shards: bool = False, trainer_world_size: int = 1
+        self,
+        engine: Any,
+        *,
+        layered_summon: bool = False,
+        use_local_shards: bool = False,
+        trainer_world_size: int = 1,
+        reject_quantized: bool = False,
     ) -> None:
         self._engine = engine
         self._layered_summon = layered_summon
         self._use_local_shards = use_local_shards
         self._trainer_world_size = trainer_world_size
+        self._reject_quantized = reject_quantized
 
     @cached_property
     def metadata(self) -> list[Any]:
         from vllm.distributed.weight_transfer.base import ParamMeta
 
         if not self._use_local_shards:
-            return [
-                ParamMeta(name, t.dtype, tuple(t.shape))
-                for name, t in _iter_engine_params(self._engine, layered_summon=self._layered_summon)
-            ]
+            return [ParamMeta(name, t.dtype, tuple(t.shape)) for name, t in self.iter_full()]
         all_ranks = tuple(range(self._trainer_world_size))
         metas = []
         for entry in _iter_engine_params(self._engine, shards=True):
@@ -247,7 +292,10 @@ class VerlEngineWeightSource(_WeightSourceBase):
         return metas
 
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        return _iter_engine_params(self._engine, layered_summon=self._layered_summon)
+        for name, tensor in _iter_engine_params(self._engine, layered_summon=self._layered_summon):
+            if self._reject_quantized and tensor.is_quantized:
+                raise ValueError(f"{_QUANTIZED_WEIGHTS_ERROR}, got {name!r} with dtype={tensor.dtype}.")
+            yield name, tensor
 
     def iter_local(self) -> Iterator[tuple[str, torch.Tensor]]:
         for entry in _iter_engine_params(self._engine, shards=True):
@@ -277,6 +325,38 @@ def _broadcast_rendezvous_endpoint(rank: int) -> tuple[str, int]:
     return endpoint[0]
 
 
+def _get_dense_trainer_init_info_cls(backend: str) -> type:
+    """Load only the selected vLLM transport and its optional platform dependencies."""
+    if backend in _NPU_BACKENDS.values():
+        from vllm.plugins import load_general_plugins
+
+        # Standalone trainers have no vLLM engine to register the Ascend factories.
+        load_general_plugins()
+
+    if backend == "npu_ipc":
+        from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
+
+        return NPUIPCTrainerInitInfo
+    if backend == "hccl":
+        from vllm_ascend.distributed.weight_transfer import hccl_engine
+
+        if not hasattr(hccl_engine, "HCCLTrainerInitInfo"):
+            raise RuntimeError(
+                "vllm_nccl on NPU requires HCCLTrainerInitInfo. Upgrade vLLM-Ascend and vLLM together "
+                "to compatible builds with the HCCL trainer API (e.g. vLLM-Ascend releases/v0.34.0)."
+            )
+        return hccl_engine.HCCLTrainerInitInfo
+    if backend == "ipc":
+        from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+
+        return IPCTrainerInitInfo
+    if backend == "nccl":
+        from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
+
+        return NCCLTrainerInitInfo
+    raise ValueError(f"Unsupported dense weight transfer backend: {backend!r}")
+
+
 def _build_trainer_init_info(
     backend: str,
     *,
@@ -287,16 +367,14 @@ def _build_trainer_init_info(
     trainer_kwargs: dict[str, Any],
 ) -> Any:
     kw = dict(trainer_kwargs)
-    if backend == "ipc":
-        from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
-
-        return IPCTrainerInitInfo(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
-    if backend == "nccl":
-        from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
-
+    if backend in ("ipc", "npu_ipc"):
+        init_cls = _get_dense_trainer_init_info_cls(backend)
+        return init_cls(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
+    if backend in ("nccl", "hccl"):
+        init_cls = _get_dense_trainer_init_info_cls(backend)
         addr, port = _broadcast_rendezvous_endpoint(rank)
         defaults = {"packed": True, "packed_buffer_size_bytes": bucket_size, "packed_num_buffers": 2}
-        return NCCLTrainerInitInfo(
+        return init_cls(
             master_address=addr, master_port=port, world_size=1 + client.total_workers, rank=rank, **{**defaults, **kw}
         )
     if backend == "sparse_nccl":
@@ -350,11 +428,16 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         skip_seed: bool = False,
         **trainer_kwargs: Any,
     ) -> None:
+        self.vllm_backend = _worker_backend(self.vllm_backend, require_device=True)
+        if self.vllm_backend == "hccl" and trainer_kwargs.get("use_load_plan"):
+            raise ValueError("The vLLM-Ascend hccl trainer does not support use_load_plan=True")
         self.bucket_size = int(bucket_size)
         self.is_master = is_master
         self.rebuild_group = rebuild_group
         self.layered_summon = layered_summon
-        self.rollout_dtype = getattr(torch, rollout_dtype) if isinstance(rollout_dtype, str) else rollout_dtype
+        if isinstance(rollout_dtype, str):
+            rollout_dtype = getattr(torch, rollout_dtype, None) or PrecisionType.to_dtype(rollout_dtype)
+        self.rollout_dtype = rollout_dtype
         self.batch_gather = int(batch_gather)
         self.skip_seed = bool(skip_seed)
         self.trainer_kwargs = dict(trainer_kwargs)
@@ -418,6 +501,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                     layered_summon=self.layered_summon,
                     use_local_shards=(self.vllm_backend == "nccl_m2n"),
                     trainer_world_size=world_size,
+                    reject_quantized=self.vllm_backend in _NPU_BACKENDS.values(),
                 )
             source = self._weight_source
         init_info = _build_trainer_init_info(

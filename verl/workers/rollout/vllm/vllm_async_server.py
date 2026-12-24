@@ -20,7 +20,7 @@ import os
 import time
 import uuid
 import zlib
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from pprint import pprint
 from typing import Any, Callable, Optional
 
@@ -116,6 +116,14 @@ if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
+
+
+def _configure_ipc_serialization(env: MutableMapping[str, str]) -> None:
+    """IPC handles require pickle fallback on vLLM's ZMQ RPC."""
+    key = "VLLM_ALLOW_INSECURE_SERIALIZATION"
+    if os.environ.get(key, "1") != "1" or env.get(key, "1") != "1":
+        raise ValueError(f"vLLM IPC weight transfer requires {key}=1. Use a non-IPC backend to keep it disabled.")
+    env.setdefault(key, "1")
 
 
 def _build_mooncake_decode_kv_params(
@@ -1577,7 +1585,8 @@ class vLLMHttpServer:
                 "rollout.engine_kwargs.vllm may not set args that verl derives from its config: "
                 + "; ".join(f"{key} (set {_VERL_MANAGED_VLLM_ARGS[key.replace('-', '_')]})" for key in managed)
             )
-        if _VLLM_VERSION >= version.parse("0.27.1") and is_torch_npu_available(check_device=False):
+        is_npu = is_torch_npu_available(check_device=False)
+        if _VLLM_VERSION >= version.parse("0.27.1") and is_npu:
             # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.
             additional_config = dict(engine_kwargs.get("additional_config") or {})
             rl_config = dict(additional_config.get("rl_config") or {})
@@ -1590,21 +1599,30 @@ class vLLMHttpServer:
             # See: https://github.com/vllm-project/vllm/pull/43001/
             engine_kwargs.setdefault("mm_processor_cache_gb", 0)
 
-        from verl.checkpoint_engine.vllm_weight_transfer import resolve_vllm_weight_transfer_backend
+        from verl.checkpoint_engine.vllm_weight_transfer import (
+            resolve_vllm_weight_transfer_backend,
+            validate_vllm_weight_transfer_quantization,
+        )
 
-        checkpoint_config = getattr(self.config, "checkpoint_engine", None)
+        checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
         wt_backend = resolve_vllm_weight_transfer_backend(
-            getattr(checkpoint_config, "backend", None),
+            checkpoint_backend,
             engine_kwargs,
             allow_delta_sharded=getattr(self, "rollout_mode", None) == RolloutMode.HYBRID,
         )
+        if checkpoint_backend in ("vllm_ipc", "vllm_nccl"):
+            validate_vllm_weight_transfer_quantization(
+                wt_backend,
+                quantization_enabled=self.config.quantization.enabled,
+                engine_kwargs=engine_kwargs,
+                hf_config=self.model_config.hf_config,
+            )
         if wt_backend is not None:
             existing_wtc = dict(engine_kwargs.get("weight_transfer_config") or {})
             existing_wtc["backend"] = wt_backend
             engine_kwargs["weight_transfer_config"] = existing_wtc
-            if wt_backend == "ipc":
-                # CUDA IPC handles (reduce_tensor tuples) require pickle fallback on vLLM's ZMQ RPC.
-                os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+            if wt_backend in ("ipc", "npu_ipc"):
+                _configure_ipc_serialization(os.environ)
             if wt_backend == "sharded_rdt":
                 exec_backend = engine_kwargs.get("distributed_executor_backend")
                 if exec_backend not in {None, "ray"}:
@@ -1614,18 +1632,12 @@ class vLLMHttpServer:
                     )
                 engine_kwargs["distributed_executor_backend"] = "ray"
 
-        ce_backend = getattr(checkpoint_config, "backend", None)
-        if ce_backend == "sharded_p2p":
+        if checkpoint_backend == "sharded_p2p":
             if engine_kwargs.get("enable_eplb", False) or engine_kwargs.get("enable-eplb", False):
                 raise NotImplementedError("sharded_p2p with vLLM does not support EPLB")
 
         lora_enabled = getattr(self, "lora_as_adapter", False) or bool(engine_kwargs.get("enable_lora"))
-        if (
-            not is_torch_npu_available(check_device=False)
-            and wt_backend != "sharded_rdt"
-            and not engine_kwargs.get("quantization")
-            and not lora_enabled
-        ):
+        if not is_npu and wt_backend != "sharded_rdt" and not engine_kwargs.get("quantization") and not lora_enabled:
             # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
 
@@ -1832,9 +1844,8 @@ class vLLMReplica(RolloutReplica):
         vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
         wtc_backend = (vllm_ek.get("weight_transfer_config") or {}).get("backend")
-        if checkpoint_backend == "vllm_ipc" or wtc_backend == "ipc":
-            # CUDA IPC handles (reduce_tensor tuples) require pickle fallback on vLLM's ZMQ RPC.
-            env_vars = {**env_vars, "VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}
+        if checkpoint_backend == "vllm_ipc" or wtc_backend in ("ipc", "npu_ipc"):
+            _configure_ipc_serialization(env_vars)
         if checkpoint_backend == "vllm_nccl_m2n" or wtc_backend == "nccl_m2n":
             # ncclDevCommCreate (NCCL Device API used by nccl_m2n) requires cuMem enabled.
             env_vars = {**env_vars, "NCCL_CUMEM_ENABLE": "1"}
