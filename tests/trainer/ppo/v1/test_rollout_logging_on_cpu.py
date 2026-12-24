@@ -26,6 +26,7 @@ from transfer_queue import KVBatchMeta
 
 from verl.experimental.reward_loop.reward_loop import RewardLoopManager
 from verl.protocol import DataProto
+from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.v1.rollout_logging import ROLLOUT_LOG_REWARD_FIELD, load_rollout_log_function
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
 from verl.utils.logger.tracking import ValidationGenerationsLogger
@@ -66,6 +67,7 @@ def trainer(queue):
         {
             "trainer": {"validation_data_dir": "val", "log_val_generations": 2, "logger": []},
             "data": {},
+            "algorithm": {},
             "actor_rollout_ref": {"rollout": {"val_kwargs": {"n": 1}}},
         }
     )
@@ -300,33 +302,163 @@ def test_colocated_reward_details_cannot_overwrite_training_fields(trainer, monk
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("existing", [True, False])
-def test_colocated_advantage_field_ownership(trainer, monkeypatch, enabled, existing):
+@pytest.mark.parametrize(
+    "existing,scored,expected",
+    [
+        ({0: 1, 1: 2}, {0: 8, 1: 9}, [8, 9]),  # complete scorer column takes precedence
+        ({0: 1}, {0: 0, 1: 9}, [0, 9]),
+        ({0: 1, 1: 2}, {0: None, 1: 9}, [1, 2]),
+        ({0: 1, 1: 2}, {1: 9}, [1, 2]),
+        ({0: 1}, {1: 9}, [1, 9]),
+        ({1: 2}, {0: 8}, [8, 2]),
+        ({1: 2}, {1: 9}, [None, 2]),
+        ({}, {1: 9}, [None, 9]),
+    ],
+)
+def test_colocated_advantage_field_ownership(trainer, monkeypatch, enabled, existing, scored, expected):
     keys = ["a_0_0", "b_0_0"]
     batch = put_rows("train", keys, [1, 2])
-    rows = [{"raw_prompt": ["one"]}, {"raw_prompt": ["two"]}]
-    if existing:
-        for i, row in enumerate(rows):
-            row["difficulty"] = i + 1
-    tq.kv_batch_put(keys=keys, partition_id="train", fields=list_of_dict_to_tensordict(rows))
-    trainer.config.algorithm = {"adv_extra_fields": ["difficulty", "teacher_ids"]}
+    rows = [
+        {
+            "raw_prompt": [str(i)],
+            "response_mask": torch.ones(1),
+            "rollout_log_probs": torch.zeros(1),
+            "old_log_probs": torch.zeros(1),
+            "ref_log_prob": torch.zeros(1),
+        }
+        for i in range(2)
+    ]
+    # A partial column cannot be constructed by a single rectangular batch put.
+    for i, row in enumerate(rows):
+        if i in existing:
+            row["difficulty"] = existing[i]
+        tq.kv_batch_put(keys=[keys[i]], partition_id="train", fields=list_of_dict_to_tensordict([row]))
+    trainer.use_critic = False
+    trainer.config.actor_rollout_ref.rollout.n = 1
+    trainer.config.algorithm = {
+        "adv_estimator": "test_field_owner",
+        "adv_extra_fields": ["difficulty", "teacher_ids"],
+        "gamma": 1.0,
+        "lam": 1.0,
+        "use_kl_in_reward": False,
+    }
     hook = Mock(return_value=False)
     trainer.custom_rollout_log_function = hook if enabled else None
-    trainer.reward_loop_manager = _colocated_manager(
-        monkeypatch,
-        [
-            {"reward_score": 0.5, "reward_extra_info": {"teacher_ids": 4}},
-            {"reward_score": 0.25, "reward_extra_info": {"teacher_ids": 5, "difficulty": 9}},
-        ],
-    )
+    outputs = []
+    for i in range(2):
+        details = {"teacher_ids": i + 4}
+        if i in scored:
+            details["difficulty"] = scored[i]
+        outputs.append({"reward_score": 0.5 / (i + 1), "reward_extra_info": details})
+    trainer.reward_loop_manager = _colocated_manager(monkeypatch, outputs)
     trainer._compute_reward_colocate(batch)
     batch.reorder([1, 0])
-    data = tq.kv_batch_get(keys=batch.keys, partition_id="train", select_fields=["difficulty", "teacher_ids"])
-    assert list(data["difficulty"]) == ([2, 1] if existing else [9, None])
-    assert list(data["teacher_ids"]) == [5, 4]
+
+    def estimator(token_level_rewards, response_mask, config, index, *, non_tensor_batch):
+        assert list(index) == ["2", "1"]
+        assert non_tensor_batch["difficulty"].tolist() == expected[::-1]
+        assert non_tensor_batch["teacher_ids"].tolist() == [5, 4]
+        assert token_level_rewards.flatten().tolist() == [0.25, 0.5]
+        return token_level_rewards, token_level_rewards
+
+    monkeypatch.setitem(core_algos.ADV_ESTIMATOR_REGISTRY, "test_field_owner", estimator)
+    trainer._compute_advantage(batch, {})
     if enabled:
         trainer._log_rollout_data(batch, {}, None)
-        assert hook.call_args.kwargs["reward_extra_infos"] == {"difficulty": [9, None], "teacher_ids": [5, 4]}
+        assert hook.call_args.kwargs["reward_extra_infos"] == {
+            "difficulty": [scored.get(1), scored.get(0)],
+            "teacher_ids": [5, 4],
+        }
+
+
+def test_colocated_complete_details_respect_training_columns(trainer, monkeypatch):
+    keys = ["a_0_0", "b_0_0"]
+    batch = put_rows("train", keys, [1, 2])
+    tq.kv_batch_put(
+        keys=keys,
+        partition_id="train",
+        fields=list_of_dict_to_tensordict(
+            [{"raw_prompt": [str(i)], "feature": torch.tensor([i]), "source": i} for i in range(2)]
+        ),
+    )
+    trainer.config.algorithm = {"adv_extra_fields": ["uid", "feature", "old_log_probs"]}
+    hook = trainer.custom_rollout_log_function = Mock(return_value=True)
+    details = {"uid": "other", "feature": 9, "source": 8, "old_log_probs": 7, "advantages": 6}
+    trainer.reward_loop_manager = _colocated_manager(
+        monkeypatch, [{"reward_score": 1.0, "reward_extra_info": details}] * 2
+    )
+    trainer._compute_reward_colocate(batch)
+    data = tq.kv_batch_get(keys=keys, partition_id="train")
+    assert list(data["uid"]) == ["1", "2"]
+    assert list(data["source"]) == [0, 1]
+    assert data["feature"].to_padded_tensor(0).flatten().tolist() == [0, 1]
+    # These tensors are produced later in the step, after the reward model runs.
+    assert "old_log_probs" not in data and "advantages" not in data
+    trainer._log_rollout_data(batch, {}, None)
+    assert hook.call_args.kwargs["reward_extra_infos"] == {k: [v, v] for k, v in details.items()}
+
+
+def test_colocated_validation_does_not_require_training_advantage_fields(trainer, monkeypatch):
+    keys = ["a_0_0", "b_0_0"]
+    batch = put_rows("val", keys, [1, 2])
+    tq.kv_batch_put(keys=keys, partition_id="val", fields=list_of_dict_to_tensordict([{"raw_prompt": []}] * 2))
+    tq.kv_put(keys[0], "val", fields={"feature": torch.tensor([1])})
+    trainer.config.algorithm.adv_extra_fields = ["feature"]
+    trainer.val_dataloader = [{"raw_prompt": ["one", "two"]}]
+    trainer._sample_replay = Mock(return_value=(batch, {}, 2))
+    trainer.checkpoint_manager = None
+    trainer.reward_loop_manager = _colocated_manager(
+        monkeypatch, [{"reward_score": 0.5, "reward_extra_info": {"feature": 8}}, {"reward_score": 0.25}]
+    )
+    hook = trainer.custom_rollout_log_function = Mock(return_value=True)
+    trainer._validate()
+    assert hook.call_args.kwargs["reward_extra_infos"] == {"feature": [8, None]}
+    assert trainer._val_metrics_update.call_args.args[2]["reward"] == [0.5, 0.25]
+
+
+def test_colocated_hook_rejects_private_field_collision(trainer, monkeypatch):
+    batch = put_rows("train", ["a_0_0"], [1])
+    tq.kv_put("a_0_0", "train", fields={"raw_prompt": ["one"], ROLLOUT_LOG_REWARD_FIELD: "dataset"})
+    trainer.custom_rollout_log_function = Mock()
+    trainer.reward_loop_manager = _colocated_manager(monkeypatch, [{"reward_score": 0.5}])
+    with pytest.raises(ValueError, match="reserved for sample logging"):
+        trainer._compute_reward_colocate(batch)
+    data = tq.kv_batch_get(batch.keys, "train", [ROLLOUT_LOG_REWARD_FIELD])
+    assert list(data[ROLLOUT_LOG_REWARD_FIELD]) == ["dataset"]
+
+
+@pytest.mark.parametrize("kind", ["linked", "linked_tensor", "tensor", "unfinalized"])
+def test_colocated_partial_advantage_field_respects_producer(trainer, monkeypatch, kind):
+    keys = ["a_0_0", "b_0_0"]
+    batch = put_rows("train", keys, [1, 2])
+    tq.kv_batch_put(keys=keys, partition_id="train", fields=list_of_dict_to_tensordict([{"raw_prompt": []}] * 2))
+    trainer.config.algorithm = {"adv_extra_fields": ["difficulty"]}
+    trainer.custom_rollout_log_function = None
+    trainer.reward_loop_manager = _colocated_manager(
+        monkeypatch, [{"reward_score": 1.0, "reward_extra_info": {"difficulty": i}} for i in (8, 9)]
+    )
+    if kind.startswith("linked"):
+        value = torch.tensor([1]) if kind == "linked_tensor" else 1
+        tq.kv_put(key="shared", partition_id=tq.PUBLIC_PARTITION, fields={"difficulty": value})
+        tq.kv_link(keys[0], "train", "shared", "difficulty")
+    elif kind == "tensor":
+        tq.kv_put(key=keys[0], partition_id="train", fields={"difficulty": torch.tensor([1])})
+    else:
+        tq.kv_update(keys[0], "train", {"difficulty": 1}, merge_fn=lambda old, new: new, finalize=False)
+    try:
+        if kind == "linked":
+            trainer._compute_reward_colocate(batch)
+            assert list(tq.kv_batch_get(keys, "train", ["difficulty"])["difficulty"]) == [1, 9]
+            assert tq.kv_describe(keys, "train")[keys[0]]["links"] == {"difficulty": "shared"}
+        else:
+            before = tq.kv_describe(keys, "train")
+            with pytest.raises(ValueError, match=rf"{kind.removeprefix('linked_')}.*difficulty"):
+                trainer._compute_reward_colocate(batch)
+            assert tq.kv_describe(keys, "train") == before
+    finally:
+        if kind.startswith("linked"):
+            tq.kv_clear(keys[0], "train", fields="difficulty")
+            tq.kv_clear("shared", tq.PUBLIC_PARTITION)
 
 
 def test_colocated_reward_columns_follow_reordered_trajectories(trainer, monkeypatch):

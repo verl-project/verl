@@ -625,7 +625,14 @@ Algorithm
 - ``adv_extra_fields``: Additional top-level TransferQueue fields fetched for V1 advantage
   estimation. Defaults to ``[]``. Tensor fields are passed through ``batch`` and metadata
   through ``non_tensor_batch``, when accepted by the estimator. Example:
-  ``[accuracy_reward, format_reward]`` (these fields must already exist in the queue).
+  ``[accuracy_reward, format_reward]``. Each column must be present in the queue or
+  supplied by the colocated scorer. For custom metadata, the scorer takes precedence
+  over a same-name queue column if it returns a value other than ``None`` for every row.
+  If any value is missing or ``None``, existing cells are preserved and only missing
+  rows are filled, using ``None`` if neither source provides a value for that row.
+  Linked columns also keep their existing cells. Scorer metadata
+  cannot replace training tensors or trajectory identifiers. A partial tensor or an
+  unfinalized custom column cannot be completed with scorer metadata.
 - ``use_kl_in_reward``: Whether to enable in-reward kl penalty. Default is False.
 - ``kl_penalty``: Support ``kl``, ``abs``, ``mse``, ``low_var_kl`` and ``full``. How to
   calculate the kl divergence between actor and reference policy. For
@@ -741,11 +748,14 @@ Treat the arguments as read-only. ``batch`` is a row-aligned ``DataProto`` of lo
 fields (padded prompt and response token IDs, token rewards and available metadata),
 not the full optimizer batch. ``batch.meta_info["keys"]`` identifies the trajectories.
 ``reward_extra_infos`` maps reward detail names to aligned lists, padding missing values
-with ``None``. Colocated reward details named like core fields (e.g. ``rm_scores`` or ``uid``)
-remain available here without replacing the corresponding training inputs. When the hook is
-active, ``__verl_rollout_log_reward_info__`` is reserved for logging and cannot be requested
-via ``algorithm.adv_extra_fields``. ``timing`` is a snapshot of the step timings available so
-far and can be empty before training. ``config`` is the trainer's full configuration.
+with ``None``. For colocated scoring, the hook sees the original scorer details, not
+merged advantage inputs. Enabling the hook does not change field precedence. Details
+named like core fields (e.g. ``rm_scores`` or ``uid``) remain available here without
+replacing the corresponding training inputs. When the hook is active, the queue field
+``__verl_rollout_log_reward_info__`` is reserved for logging and cannot be supplied by
+the dataset or requested via ``algorithm.adv_extra_fields``. ``timing`` is a snapshot
+of the step timings available so far and can be empty before training. ``config`` is
+the trainer's full configuration.
 
 This figure illustrates how the configurations affect the training.
 
