@@ -927,6 +927,32 @@ def test_gpu_pd_can_opt_out_of_reuse(caplog):
     assert "reuse_pd_transfer_engine=false" in caplog.text
 
 
+def test_gpu_pd_device_mapping_only_checked_for_own_engine(tmp_path):
+    pytest.importorskip("vllm.distributed.mooncake_store")
+    path = tmp_path / "store.json"
+    path.write_text(
+        json.dumps(
+            {
+                "master_server_address": _MASTER_ADDRESS,
+                "metadata_server": "P2PHANDSHAKE",
+                "device_name_per_gpu": ["mlx5_0"],
+            }
+        )
+    )
+    pool = KVCachePoolConfig(
+        enabled=True, mooncake_master={"auto_start": False}, mooncake_store={"config_path": str(path)}
+    )
+    config = SimpleNamespace(
+        disaggregation=SimpleNamespace(enabled=True, transfer_backend="mooncake"), kv_cache_pool=pool
+    )
+    env = {"CUDA_VISIBLE_DEVICES": "4,5"}
+    with patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="cuda"):
+        materialize_mooncake_config(config, env)  # PD reuses the P2P engine by default.
+        pool.extra_config["reuse_pd_transfer_engine"] = False
+        with pytest.raises(ValueError, match="physical GPU IDs through 5"):
+            materialize_mooncake_config(config, env)
+
+
 def test_gpu_pd_opt_out_keeps_store_sleep_checks(tmp_path):
     pytest.importorskip("vllm.distributed.mooncake_store")
     config = SimpleNamespace(

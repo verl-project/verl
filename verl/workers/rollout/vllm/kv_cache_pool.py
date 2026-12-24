@@ -330,7 +330,10 @@ def _validate_gpu_store(config, path: Path, environ) -> None:
         raise ValueError(f"master_server_address and metadata_server are required in {path}")
     if store.global_segment_size < 0:
         raise ValueError("global_segment_size must not be negative")
-    if store.device_name_per_gpu is not None:
+    extra = config.kv_cache_pool.extra_config
+    disagg = getattr(config, "disaggregation", None)
+    reuse = _gpu_pd_reuse(extra, bool(disagg and disagg.enabled and disagg.transfer_backend == "mooncake"))
+    if not reuse and store.device_name_per_gpu is not None:
         required = getattr(config, "n_gpus_per_node", 0)
         for device in environ.get("CUDA_VISIBLE_DEVICES", "").split(","):
             # UUIDs are resolved by the worker; numeric IDs are host IDs, not TP ranks.
@@ -342,11 +345,8 @@ def _validate_gpu_store(config, path: Path, environ) -> None:
         logging.getLogger(__name__).warning("Verify --enable_offload=true on the Mooncake master and storage clients")
 
     sleep = _effective_enable_sleep_mode(config)
-    extra = config.kv_cache_pool.extra_config
     if extra.get("custom_mem_pool") and (sleep or getattr(config, "free_cache_engine", False)):
         raise ValueError("Mooncake custom_mem_pool is incompatible with sleep mode or free_cache_engine")
-    disagg = getattr(config, "disaggregation", None)
-    reuse = _gpu_pd_reuse(extra, bool(disagg and disagg.enabled and disagg.transfer_backend == "mooncake"))
     if not sleep or reuse or (store.protocol == "rdma" and (store.device_name or store.device_name_per_gpu)):
         return
     raise ValueError(
