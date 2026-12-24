@@ -22,7 +22,9 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
+from peft import LoraConfig, get_peft_model
 from tensordict import TensorDict
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from verl.utils.dataset.dataset_utils import DatasetPadMode
@@ -31,6 +33,7 @@ from verl.workers.config.engine import FSDPEngineConfig
 from verl.workers.engine.fsdp.models import ulysses
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch, supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+from verl.workers.engine.fsdp.utils.fsdp_utils import get_fsdp_wrap_policy
 from verl.workers.engine.fsdp.utils.ulysses import set_ulysses_sequence_parallel_group
 
 _COMMON = dict(
@@ -207,12 +210,43 @@ def _compare_ulysses_with_one_rank(rank, sp_size, port, model_type):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("model_type", ["granitemoehybrid", "lfm2", "qwen3_next"])
-def test_ulysses_matches_one_rank(model_type):
+def _free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_compare_ulysses_with_one_rank, args=(4, port, model_type), nprocs=4)
+        return sock.getsockname()[1]
+
+
+@pytest.mark.parametrize("model_type", ["granitemoehybrid", "lfm2", "qwen3_next"])
+def test_ulysses_matches_one_rank(model_type):
+    mp.spawn(_compare_ulysses_with_one_rank, args=(4, _free_port(), model_type), nprocs=4)
+
+
+def _train_lora_with_other_sequences_on_each_rank(rank, port):
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    try:
+        model = _tiny_model("lfm2")
+        apply_monkey_patch(model)
+        model.enable_input_require_grads()
+        model = get_peft_model(model, LoraConfig(target_modules="all-linear", init_lora_weights=False))
+        batches = [_sequences(), _sequences()[:1]]  # several calls of a convolution layer on one rank, one on the other
+        expected = [torch.cat(_packed_log_probs(model, sequences)) for sequences in batches]
+        # FSDP averages over the ranks.
+        expected_norm = torch.cat([grad.flatten() / 2 for grad in _backward(model, expected).values()]).norm()
+        model.zero_grad()
+
+        policy = get_fsdp_wrap_policy(model, is_lora=True)
+        fsdp_model = FSDP(model, auto_wrap_policy=policy, device_id=torch.device("cpu"), use_orig_params=False)
+        actual = torch.cat(_packed_log_probs(fsdp_model, batches[rank]))
+        torch.testing.assert_close(actual, expected[rank], rtol=0, atol=5e-6)
+        actual.sum().backward()
+        torch.testing.assert_close(fsdp_model.clip_grad_norm_(float("inf")), expected_norm)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_lora_under_fsdp_with_other_sequences_on_each_rank():
+    """Every LoRA adapter is an FSDP unit, so the ranks have to call it equally often."""
+    mp.spawn(_train_lora_with_other_sequences_on_each_rank, args=(_free_port(),), nprocs=2)
 
 
 def test_unknown_recurrent_layers_warn(monkeypatch, caplog):
