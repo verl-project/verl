@@ -209,6 +209,10 @@ class VeOmniOmniEngine(BaseEngine):
         acc.fsdp_config.forward_prefetch = ec.forward_prefetch
         acc.fsdp_config.offload = ec.enable_fsdp_offload
         acc.fsdp_config.mixed_precision.enable = ec.mixed_precision
+        if ec.low_precision_all_gather:
+            acc.fsdp_config.low_precision_all_gather = list(ec.low_precision_all_gather)
+        if ec.expert_fsdp_shard_dim is not None:
+            acc.fsdp_config.expert_fsdp_shard_dim = ec.expert_fsdp_shard_dim
         acc.gradient_checkpointing.enable_reentrant = ec.enable_reentrant
         acc.offload_config.enable_async_activation = ec.enable_async_activation_offload
         acc.offload_config.activation_offload_modules = list(ec.activation_offload_modules)
