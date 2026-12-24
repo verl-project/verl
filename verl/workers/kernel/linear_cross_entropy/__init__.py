@@ -63,6 +63,7 @@ def linear_cross_entropy(
     *,
     bias: typing.Optional[torch.Tensor] = None,
     softcap: typing.Optional[float] = None,
+    ignore_index: int = -100,
     impl_backend: str = "triton",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute fused linear projection, target log-probabilities, and token-level Shannon entropy.
@@ -86,7 +87,8 @@ def linear_cross_entropy(
             ``hidden.shape[:-1] + (topk,)`` with ``reduction="none"`` and ``torch.int32`` or
             ``torch.int64`` dtype. ``"liger"`` supports multi-label queries only without a TP
             group: column zero is the target and subsequent columns are selected token IDs.
-            A target of ``-100`` zeros all outputs and gradients for that row in Liger.
+            Rows whose target (column zero for multi-label queries) equals ``ignore_index``
+            are skipped and produce zero outputs and zero gradients across all backends.
         temperature (float, optional): Positive scaling factor dividing the logits before
             softmax. Defaults to ``1.0`` (``None`` is treated as ``1.0``).
         reduction (str, optional): Reduction applied to ``logprobs``. ``"triton"`` supports
@@ -107,6 +109,9 @@ def linear_cross_entropy(
             ``softcap * tanh(logits / softcap)`` in float32 before dividing by ``temperature``.
             Supported by ``"triton"`` and ``"tilelang"`` on CUDA GPUs and Ascend NPUs.
             Defaults to ``None``.
+        ignore_index (int, optional): Target index to skip in projection, log-probability,
+            entropy, and backward gradient computation (e.g., prompt, tool-observation, and
+            sequence-padding tokens). Defaults to ``-100``.
         impl_backend (str, optional): Kernel implementation backend to dispatch to:
             - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"tilelang"``: TileLang fused kernel on CUDA GPUs and Ascend NPUs.
@@ -123,6 +128,8 @@ def linear_cross_entropy(
     """
     if not isinstance(impl_backend, str):
         raise TypeError(f"impl_backend must be a string, got {type(impl_backend)}")
+    if isinstance(ignore_index, bool) or not isinstance(ignore_index, int):
+        raise TypeError(f"ignore_index must be an int, got {type(ignore_index)}")
     impl_backend = impl_backend.lower()
     if impl_backend == "auto":
         from verl.workers.config.model import resolve_fused_kernel_backend
@@ -145,6 +152,7 @@ def linear_cross_entropy(
             dist_process_group,
             bias,
             softcap,
+            ignore_index,
         )
 
     if impl_backend == "liger":
@@ -159,6 +167,7 @@ def linear_cross_entropy(
             dist_process_group,
             bias=bias,
             softcap=softcap,
+            ignore_index=ignore_index,
         )
 
     if impl_backend == "tilelang":
@@ -177,6 +186,7 @@ def linear_cross_entropy(
             dist_process_group,
             bias,
             softcap,
+            ignore_index,
         )
 
     raise ValueError(

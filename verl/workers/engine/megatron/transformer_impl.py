@@ -1424,10 +1424,17 @@ class MegatronEngineWithLMHead(MegatronEngine):
             temperature_value = _resolve_fused_temperature(temperature)
 
         if use_fused_kernels:
+            from verl.workers.engine.fused_lm_head import FUSED_LCE_IGNORE_INDEX, build_masked_target_nested_ids
             from verl.workers.engine.megatron.models import get_mcore_forward_fused_model_engine_fn
             from verl.workers.engine.megatron.models.util import get_thd_quant_align_size
 
             fused_forward_fn = get_mcore_forward_fused_model_engine_fn(self.model_config.hf_config)
+            fused_label = build_masked_target_nested_ids(
+                input_ids,
+                loss_mask,
+                data=batch,
+                ignore_index=FUSED_LCE_IGNORE_INDEX,
+            )
             topk_labels = None
             auxiliary_logits_processor = None
             if distillation_use_topk or score_centering:
@@ -1446,7 +1453,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
             output = fused_forward_fn(
                 model=model,
                 input_ids=input_ids,
-                labels=label,
+                labels=fused_label,
                 multi_modal_inputs=multi_modal_inputs,
                 temperature=temperature_value,
                 calculate_entropy=calculate_entropy,
@@ -1459,6 +1466,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 topk_labels=topk_labels,
                 auxiliary_logits_processor=auxiliary_logits_processor,
                 distillation_only=distillation_only,
+                label_pad_value=FUSED_LCE_IGNORE_INDEX,
             )
         else:
             if not isinstance(temperature, torch.Tensor):

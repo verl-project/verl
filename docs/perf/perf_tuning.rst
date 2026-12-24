@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 12/13/2026.
+Last updated: 12/24/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -395,3 +395,5 @@ This processes the tensor in chunks of shape ``[chunk_size, voc]`` (e.g., 2048) 
 Additionally, during training, standard gradient checkpointing (``enable_gradient_checkpointing=True``) does not apply to entropy calculations. To reduce memory peaks in this context, set:
 ``actor_rollout_ref.actor.entropy_checkpointing = True``
 This enables entropy recomputation specifically for the entropy calculation, lowering memory usage during training.
+
+For the largest memory and throughput savings on large-vocabulary or long-context multi-turn agentic workloads, enable fused linear cross-entropy kernels (``actor_rollout_ref.model.use_fused_kernels=True``). The fused ``linear_cross_entropy`` path never materializes full ``[num_tokens, vocab_size]`` logits and automatically skips prompt, tool-observation (``loss_mask == 0``), and sequence-padding positions via ``ignore_index=-100`` across FSDP, VeOmni, and Megatron.

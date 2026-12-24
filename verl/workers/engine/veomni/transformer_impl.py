@@ -1025,7 +1025,7 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         if use_fused_kernels:
             model_inputs["labels"] = model_inputs["input_ids"]
             model_inputs["return_log_probs"] = True
-            model_inputs["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+            model_inputs.setdefault("shift_labels", output_args["input_ids_rmpad_rolled"].unsqueeze(0))
 
         # Arm router replay for this micro-batch. In REPLAY mode this also
         # reshapes routed_experts with the same pad + Ulysses rule that
