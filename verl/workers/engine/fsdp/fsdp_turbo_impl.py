@@ -146,6 +146,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self.fsdp_turbo_config.distributed.vp_plan,
         )
 
+    def _record_checkpoint_sources(self, module):
+        """``export_hf_weights`` converts FSDP-Turbo's own training layout and expects the names of the module."""
+
     def _build_module(self, model_cls=None):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides

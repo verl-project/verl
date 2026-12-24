@@ -20,11 +20,14 @@ import json
 import logging
 import os
 import re
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
 import torch
+from safetensors import safe_open
 from tensordict.tensorclass import NonTensorData
 from torch import nn
 from transformers import (
@@ -239,7 +242,79 @@ def compute_position_id_with_mask(mask):
     return torch.clip(torch.cumsum(mask, dim=-1) - 1, min=0, max=None)
 
 
+def record_checkpoint_sources(model: PreTrainedModel, checkpoint_path: str) -> None:
+    """Record which tensors of its checkpoint each parameter of a freshly loaded ``model`` comes from.
+
+    transformers 5 renames, splits and merges tensors while loading. Rollout engines and ``from_pretrained`` expect
+    the names and shapes of the checkpoint: :func:`convert_weight_keys` and :func:`convert_weight_layout` restore them.
+    """
+    from transformers.core_model_loading import WeightConverter, rename_source_key
+
+    conversions = getattr(model, "_weight_conversions", None)
+    if not conversions:
+        return
+    index_file = os.path.join(checkpoint_path, "model.safetensors.index.json")
+    weights_file = os.path.join(checkpoint_path, "model.safetensors")
+    if os.path.exists(index_file):
+        with open(index_file) as f:
+            files = sorted(set(json.load(f)["weight_map"].values()))
+        weights_files = [os.path.join(checkpoint_path, file) for file in files]
+    elif os.path.exists(weights_file):
+        weights_files = [weights_file]
+    else:
+        return
+
+    renamings = [conversion for conversion in conversions if not isinstance(conversion, WeightConverter)]
+    converters = [conversion for conversion in conversions if isinstance(conversion, WeightConverter)]
+    params = model.state_dict()
+    sources = defaultdict(dict)
+    for weights_file in weights_files:
+        with safe_open(weights_file, framework="numpy") as f:  # reads only the header
+            for checkpoint_name in f.keys():
+                name, _ = rename_source_key(checkpoint_name, renamings, converters, model.base_model_prefix, params)
+                if name not in params and checkpoint_name in params:  # as transformers does
+                    name = checkpoint_name
+                if name in params:
+                    sources[name][checkpoint_name] = tuple(f.get_slice(checkpoint_name).get_shape())
+    model._checkpoint_sources = dict(sources)
+
+
+def _checkpoint_converters(model: PreTrainedModel) -> list:
+    """The conversions that split or merge tensors, in the direction from ``model`` to its checkpoint."""
+    from transformers.core_model_loading import WeightConverter
+
+    if not hasattr(model, "_checkpoint_sources"):
+        return []
+    conversions = model._weight_conversions[::-1]
+    return [conversion.reverse_transform() for conversion in conversions if isinstance(conversion, WeightConverter)]
+
+
+def _conversion_group(name: str, converters: list) -> Optional[str]:
+    """Key shared by the tensors that one conversion needs together, ``None`` for a tensor that is at most renamed."""
+    for converter in converters:
+        group, pattern = converter.rename_source_key(name)
+        if pattern is not None:
+            return group
+    return None
+
+
 def convert_weight_keys(state_dict: dict[str, torch.Tensor], model: PreTrainedModel):
+    """Give the entries of ``state_dict`` the names that they have in the checkpoint of ``model``.
+
+    Entries that the checkpoint stores split or merged keep their names, see :func:`convert_weight_layout`.
+    """
+    if hasattr(model, "_checkpoint_sources"):
+        converters = _checkpoint_converters(model)
+
+        def checkpoint_name(name: str) -> str:
+            param_name = name.replace(".base_layer.", ".")  # from replace_lora_wrapper
+            if param_name not in model._checkpoint_sources or _conversion_group(param_name, converters):
+                return name
+            source = next(iter(model._checkpoint_sources[param_name]))
+            return source if param_name == name else ".base_layer.".join(source.rsplit(".", 1))
+
+        return {checkpoint_name(name): value for name, value in state_dict.items()}
+
     # convert state dict keys: https://github.com/huggingface/transformers/pull/38385
     if not hasattr(model, "_checkpoint_conversion_mapping"):
         return state_dict
@@ -258,6 +333,59 @@ def convert_weight_keys(state_dict: dict[str, torch.Tensor], model: PreTrainedMo
         original_weights[key] = value
 
     return original_weights
+
+
+def convert_weight_layout(
+    weights: Iterable[tuple[str, torch.Tensor]], model: PreTrainedModel, names: Iterable[str]
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Split or merge full tensors into those of the checkpoint of ``model``, e.g. packed experts into one per expert.
+
+    ``weights`` and ``names``, all the names in ``weights``, come from :func:`convert_weight_keys`. Only the tensors
+    of unfinished conversions are held.
+    """
+    from transformers.core_model_loading import revert_weight_conversion
+
+    converters = _checkpoint_converters(model)
+    missing = Counter(_conversion_group(name, converters) for name in names)
+    pending = defaultdict(dict)
+    for name, tensor in weights:
+        group = _conversion_group(name, converters)
+        if group is None:
+            yield name, tensor
+            continue
+        pending[group][name] = tensor
+        missing[group] -= 1
+        if missing[group]:
+            continue
+        tensors = pending.pop(group)
+        shapes = {}
+        for param_name in tensors:
+            shapes.update(model._checkpoint_sources.get(param_name, {}))
+        parts = revert_weight_conversion(model, tensors)
+        if len(parts) == len(shapes):
+            parts = _match_checkpoint(parts, shapes)
+        for part_name, part in parts.items():
+            yield part_name, part.contiguous()
+
+
+def _match_checkpoint(parts: dict[str, torch.Tensor], shapes: dict[str, tuple]) -> dict[str, torch.Tensor]:
+    """Correct what transformers cannot revert exactly: some names, and sizes, as it splits into equal parts."""
+    # a wrong name differs from the one in the checkpoint in the same way for all parts, so the order is the same
+    names = dict(zip(sorted(parts), sorted(shapes), strict=True))
+    parts = {names[name]: part for name, part in parts.items()}
+    dims = {
+        dim
+        for name, part in parts.items()
+        for dim, (size, expected) in enumerate(zip(part.shape, shapes[name], strict=False))
+        if size != expected
+    }
+    if len(dims) != 1:
+        return parts
+    dim = dims.pop()
+    sizes = [shapes[name][dim] for name in parts]
+    if sum(sizes) != sum(part.shape[dim] for part in parts.values()):
+        return parts
+    return dict(zip(parts, torch.cat(list(parts.values()), dim).split(sizes, dim), strict=True))
 
 
 def check_exclude_modules(config, key: str) -> bool:
