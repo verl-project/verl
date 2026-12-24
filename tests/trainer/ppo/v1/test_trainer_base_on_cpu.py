@@ -13,15 +13,24 @@
 # limitations under the License.
 
 import math
+import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
+import torch
+import transfer_queue as tq
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 
 import verl.trainer.ppo.v1.trainer_base as trainer_module
+from verl.single_controller.base.worker import DispatchInfo
+from verl.trainer.ppo import core_algos
+from verl.trainer.ppo.core_algos import agg_loss
+from verl.trainer.ppo.v1 import PPOTrainerColocateAsync, PPOTrainerSeparateAsync, PPOTrainerSync
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 
 def test_greedy_reward_baseline_does_not_request_score_centering_heads():
@@ -63,6 +72,19 @@ def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync")
     return trainer
 
 
+@pytest.fixture(scope="module")
+def tq_init():
+    tq.init()
+    yield
+    tq.close()
+
+
+@pytest.fixture
+def partition_id():
+    """A unique partition per test to isolate TransferQueue state across tests."""
+    return f"test-{uuid.uuid4().hex}"
+
+
 @pytest.mark.parametrize(
     "poll_interval", [0, 0.0, -1.0, -math.inf, math.inf, math.nan, "inf", "nan"], ids=lambda v: f"{v!r}"
 )
@@ -101,6 +123,7 @@ def test_update_actor_passes_score_centering_flag(score_centering):
             "actor_rollout_ref": {
                 "actor": {
                     "ppo_mini_batch_size": 2,
+                    "use_dynamic_bsz": True,
                     "calculate_entropy": False,
                     "entropy_coeff": 0.0,
                     "ppo_epochs": 1,
@@ -109,16 +132,20 @@ def test_update_actor_passes_score_centering_flag(score_centering):
                     "policy_loss": {"rollout_correction": {"score_centering": score_centering}},
                 },
                 "rollout": {"n": 4, "temperature": 1.0},
-            }
+            },
+            "trainer": {"v1": {}},
         }
     )
     trainer.actor_rollout_wg = MagicMock()
     trainer.actor_rollout_wg.update_actor.return_value = {"metrics": {"mfu": 0.0}}
-    batch = SimpleNamespace(extra_info={})
+    trainer.actor_rollout_wg._dispatch_info = {"actor": [DispatchInfo(dp_rank=0, is_mp_src=True)]}
+    batch = KVBatchMeta(keys=[str(i) for i in range(8)], tags=[{"seq_len": 4}] * 8)
 
     trainer._update_actor(batch, {})
 
-    assert batch.extra_info["score_centering"] is score_centering
+    dispatched = trainer.actor_rollout_wg.update_actor.call_args.args[0]
+    assert dispatched.extra_info["score_centering"] is score_centering
+    assert batch.extra_info == {}
 
 
 def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):
@@ -294,3 +321,282 @@ def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(mo
     assert trainer.total_training_steps == 15
     assert trainer.config.actor_rollout_ref.actor.optim.total_training_steps == 30
     assert trainer.config.critic.optim.total_training_steps == 30
+
+
+def _rollout_sample(old_log_probs: list[float], rm_scores: list[float]) -> dict:
+    """One two-token sample as the rollout writer leaves it: loss_mask starts as a copy of response_mask."""
+    return {
+        "uid": "a",
+        "response_mask": torch.tensor([1, 1], dtype=torch.int64),
+        "loss_mask": torch.tensor([1, 1], dtype=torch.int64),
+        "rollout_log_probs": torch.tensor([-4.0, -4.0]),
+        "old_log_probs": torch.tensor(old_log_probs),
+        "rm_scores": torch.tensor(rm_scores),
+    }
+
+
+def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_init, partition_id):
+    """Decoupled rejection sampling filters response_mask. loss_mask, which the engines count for the
+    token-mean denominator, must carry the same filter with the sequence offsets unchanged (#9005)."""
+    keys = ["a_0_0", "a_1_0"]
+    fields = list_of_dict_to_tensordict(
+        [_rollout_sample([-4.0, -4.0], [1.0, 1.0]), _rollout_sample([-1.0, -1.0], [0.0, 0.0])]
+    )
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=fields)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": {"bypass_mode": False, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.5_2"},
+            },
+            "actor_rollout_ref": {"rollout": {"n": 1}},
+        }
+    )
+    trainer.use_critic = False
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}, {}])
+
+    trainer._compute_advantage(batch, {})
+
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask", "loss_mask"])
+    response_mask, loss_mask = data["response_mask"], data["loss_mask"]
+    # token_k1 keeps the on-policy sequence and rejects the other one; the sequence structure is intact
+    assert response_mask.values().tolist() == [1, 1, 0, 0]
+    assert response_mask.offsets().tolist() == [0, 2, 4]
+    assert loss_mask.values().tolist() == [1, 1, 0, 0]
+    assert loss_mask.offsets().tolist() == [0, 2, 4]
+
+    # The engines count the token-mean denominator from loss_mask: 2 kept tokens turn a token loss of
+    # [[1., 3.], [5., 7.]] into 2.0 instead of 1.0.
+    loss = agg_loss(
+        torch.tensor([[1.0, 3.0], [5.0, 7.0]]),
+        response_mask.to_padded_tensor(0),
+        loss_agg_mode="token-mean",
+        batch_num_tokens=loss_mask.values().sum().item(),
+    )
+    assert loss.item() == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("trainer_cls", [PPOTrainerSync, PPOTrainerColocateAsync, PPOTrainerSeparateAsync])
+@pytest.mark.parametrize("layout", ["nested_metadata", "top_level_components"])
+def test_custom_advantage_reads_extra_fields_in_queue_order(tq_init, partition_id, monkeypatch, trainer_cls, layout):
+    """Two prompts with four siblings retain component, session and token alignment after reordering."""
+    keys = [f"prompt{prompt}_{session}_0" for prompt in range(2) for session in range(4)]
+    samples = []
+    for i in range(8):
+        length = 2 + i % 2
+        components = [float(i % 4), float((i % 4) ** 2)]
+        sample = {
+            "uid": f"prompt{i // 4}",
+            "session_id": i % 4,
+            "response_mask": torch.tensor([1] * (length - 1) + [0]),
+            "rm_scores": torch.zeros(length),
+            "rollout_log_probs": torch.zeros(length),
+            "old_log_probs": torch.zeros(length),
+            "ref_log_prob": torch.zeros(length),
+            "token_feature": torch.arange(length),
+        }
+        if layout == "nested_metadata":
+            sample["extra_fields"] = {"reward_extra_info": {"group_scores": components}}
+        else:
+            sample["group_A"], sample["group_B"] = components
+        samples.append(sample)
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(samples))
+
+    def estimator(token_level_rewards, response_mask, config, index, *, batch, non_tensor_batch):
+        assert token_level_rewards.count_nonzero() == 0  # Components cannot be recovered from rm_scores.
+        if layout == "nested_metadata":
+            components = np.stack(
+                [item["reward_extra_info"]["group_scores"] for item in non_tensor_batch["extra_fields"]]
+            )
+        else:
+            components = np.stack([non_tensor_batch["group_A"], non_tensor_batch["group_B"]], axis=-1).astype(float)
+        sessions = np.asarray(non_tensor_batch["session_id"], dtype=int)
+        np.testing.assert_array_equal(components[:, 0], sessions)
+        np.testing.assert_array_equal(components[:, 1], sessions**2)
+        assert batch["token_feature"].shape == response_mask.shape
+        advantages = torch.zeros_like(response_mask, dtype=torch.float)
+        for uid in set(index):
+            rows = np.flatnonzero(index == uid)
+            scores = torch.tensor(components[rows], dtype=torch.float)
+            centered = (scores - scores.mean(dim=0)).sum(dim=-1)
+            advantages[rows] = centered.unsqueeze(-1) * response_mask[rows]
+        return advantages, advantages
+
+    monkeypatch.setitem(core_algos.ADV_ESTIMATOR_REGISTRY, "test_components", estimator)
+    trainer = trainer_cls.__new__(trainer_cls)
+    extra_fields = (
+        ["session_id", "token_feature", "extra_fields"]
+        if layout == "nested_metadata"
+        else ["session_id", "token_feature", "group_A", "group_B"]
+    )
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "test_components",
+                "adv_extra_fields": extra_fields + ["uid", "session_id"],
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": None,
+            },
+            "actor_rollout_ref": {"rollout": {"n": 4}},
+        }
+    )
+    trainer.use_critic = False
+    order = [6, 0, 3, 5, 1, 7, 2, 4]
+    ordered_keys = [keys[i] for i in order]
+    batch = KVBatchMeta(keys=ordered_keys, partition_id=partition_id, tags=[{} for _ in keys])
+    trainer._compute_advantage(batch, {})
+    output = tq.kv_batch_get(keys=ordered_keys, partition_id=partition_id, select_fields=["advantages", "returns"])
+    expected = [torch.tensor([float((i % 4) + (i % 4) ** 2 - 5)] * (1 + i % 2) + [0.0]) for i in order]
+    torch.testing.assert_close(output["advantages"].values(), torch.cat(expected))
+    torch.testing.assert_close(output["returns"].values(), output["advantages"].values())
+    assert output["advantages"].offsets().tolist() == [0, *np.cumsum([len(row) for row in expected]).tolist()]
+
+
+def test_advantage_extra_fields_default_does_not_expand_queue_reads(tq_init, partition_id, monkeypatch):
+    """An existing fixed-signature estimator works with the original field selection."""
+    keys = ["a_0_0"]
+    sample = _rollout_sample([-4.0, -4.0], [1.0, 0.0])
+    sample["ref_log_prob"] = torch.zeros(2)
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict([sample]))
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {"adv_estimator": "test_fixed", "gamma": 1.0, "lam": 1.0, "use_kl_in_reward": False},
+            "actor_rollout_ref": {"rollout": {"n": 1}},
+        }
+    )
+    trainer.use_critic = False
+
+    def estimator(token_level_rewards, response_mask, config, index):
+        return token_level_rewards * response_mask, token_level_rewards * response_mask
+
+    monkeypatch.setitem(core_algos.ADV_ESTIMATOR_REGISTRY, "test_fixed", estimator)
+    fetch = MagicMock(wraps=trainer_module.tq.kv_batch_get)
+    monkeypatch.setattr(trainer_module.tq, "kv_batch_get", fetch)
+    trainer._compute_advantage(KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}]), {})
+    assert fetch.call_args.kwargs["select_fields"] == [
+        "uid",
+        "response_mask",
+        "rm_scores",
+        "rollout_log_probs",
+        "old_log_probs",
+        "ref_log_prob",
+    ]
+
+
+def test_fully_rejected_batch_keeps_token_mean_loss_finite(tq_init, partition_id):
+    """When rejection sampling drops every token, the synced loss_mask leaves the engines a zero token count.
+    The token-mean loss must then be a finite zero, as it was before loss_mask was narrowed (#9005)."""
+    keys = ["a_0_0", "a_1_0"]
+    # both sequences are far off-policy (old_log_probs -1 against rollout_log_probs -4), so token_k1 rejects both
+    fields = list_of_dict_to_tensordict(
+        [_rollout_sample([-1.0, -1.0], [1.0, 0.0]), _rollout_sample([-1.0, -1.0], [0.0, 1.0])]
+    )
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=fields)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": {"bypass_mode": False, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.5_2"},
+            },
+            "actor_rollout_ref": {"rollout": {"n": 1}},
+        }
+    )
+    trainer.use_critic = False
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}, {}])
+
+    trainer._compute_advantage(batch, {})
+
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask", "loss_mask"])
+    response_mask, loss_mask = data["response_mask"], data["loss_mask"]
+    assert response_mask.values().tolist() == [0, 0, 0, 0]
+    assert loss_mask.values().tolist() == [0, 0, 0, 0]
+    assert loss_mask.offsets().tolist() == [0, 2, 4]
+
+    token_loss = torch.tensor([[1.0, 3.0], [5.0, 7.0]], requires_grad=True)
+    loss = agg_loss(
+        token_loss,
+        response_mask.to_padded_tensor(0),
+        loss_agg_mode="token-mean",
+        batch_num_tokens=loss_mask.values().sum().item(),
+    )
+    assert loss.item() == 0.0
+    loss.backward()
+    assert torch.equal(token_loss.grad, torch.zeros_like(token_loss))
+
+
+class _RecordingPool:
+    """Stands in for a RayResourcePool: records the placement-group reservations made on it."""
+
+    def __init__(self, name: str, reservations: list[str]):
+        self.name = name
+        self.reservations = reservations
+
+    def get_placement_groups(self, **kwargs):
+        self.reservations.append(self.name)
+
+
+def _trainer_with_pools(*, reward_model: bool, teacher: bool, global_has_workers: bool = True):
+    from verl.trainer.ppo.utils import Role
+
+    reservations: list[str] = []
+    pools = {name: _RecordingPool(name, reservations) for name in ("global_pool", "reward_pool", "teacher_pool")}
+    mapping = {Role.RewardModel: "reward_pool", Role.TeacherModel: "teacher_pool"}
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {"trainer": {"device": "cpu"}, "reward": {"reward_model": {"enable": reward_model}}}
+    )
+    trainer.use_teacher_policy = teacher
+    trainer.resource_pool_manager = SimpleNamespace(
+        resource_pool_dict=pools, get_resource_pool=lambda role: pools[mapping[role]]
+    )
+    trainer.resource_pool_to_cls = {pool: {} for pool in pools.values()}
+    if global_has_workers:
+        trainer.resource_pool_to_cls[pools["global_pool"]]["actor"] = object()
+    return trainer, reservations
+
+
+@pytest.mark.parametrize(
+    "reward_model, teacher, expected",
+    [
+        (False, False, ["global_pool"]),
+        (True, False, ["global_pool", "reward_pool"]),
+        (False, True, ["global_pool", "teacher_pool"]),
+        (True, True, ["global_pool", "reward_pool", "teacher_pool"]),
+    ],
+)
+def test_reserve_resource_pools_reserves_every_pool_setup_uses(reward_model, teacher, expected):
+    # Worker-group pools always; the reward model's and teachers' pools only when enabled (an unused pool must not
+    # hold devices). Order follows the resource pool manager, so on TPU the trainer's pool still claims its slice first.
+    trainer, reservations = _trainer_with_pools(reward_model=reward_model, teacher=teacher)
+
+    trainer._reserve_resource_pools()
+
+    assert reservations == expected
+
+
+def test_reserve_resource_pools_reserves_a_shared_pool_once():
+    # A reward model colocated on the trainer's pool maps to global_pool: reserve it once.
+    from verl.trainer.ppo.utils import Role
+
+    trainer, reservations = _trainer_with_pools(reward_model=True, teacher=False)
+    pools = trainer.resource_pool_manager.resource_pool_dict
+    trainer.resource_pool_manager.get_resource_pool = lambda role: (
+        pools["global_pool"] if role == Role.RewardModel else None
+    )
+
+    trainer._reserve_resource_pools()
+
+    assert reservations == ["global_pool"]

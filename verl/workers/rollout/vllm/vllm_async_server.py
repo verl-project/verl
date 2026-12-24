@@ -36,6 +36,7 @@ from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import STREAM_FINISHED, RequestOutput
+from vllm.sampling_params import RequestOutputKind
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -44,6 +45,7 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
+    get_device_name,
     get_resource_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
@@ -59,18 +61,25 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.config.rollout import validate_vllm_head_dtype
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
     get_node_visible_devices,
+    log_incomplete_topk_coverage,
     run_uvicorn,
+    warn_topk_logprob_budget,
+)
+from verl.workers.rollout.vllm.kv_cache_pool import (
+    build_kv_transfer_config,
+    materialize_mooncake_config,
+    mooncake_json_path_for_pool,
 )
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     extract_sampled_logprobs,
     validate_topk_logprob_request,
-    warn_topk_logprob_budget,
 )
 from verl.workers.rollout.vllm.utils.vllm_utils import (
     VLLM_LORA_INT_ID,
@@ -165,6 +174,7 @@ class vLLMHttpServer:
         disaggregation_role: str = "null",
         disaggregation_kv_transfer_config: Optional[dict] = None,
         placement_group: Any = None,
+        aggregation_kv_transfer_config: Optional[dict] = None,
     ):
         """
         Args:
@@ -178,6 +188,7 @@ class vLLMHttpServer:
             cuda_visible_devices (str): cuda visible devices.
             disaggregation_role: PD role, or ``"null"`` for normal rollout.
             disaggregation_kv_transfer_config: vLLM KVTransferConfig dict for PD.
+            aggregation_kv_transfer_config: Flat Store KVTransferConfig for non-PD kv_cache_pool.
         """
         if disaggregation_role not in ("null", "prefill", "decode"):
             raise ValueError(f"disaggregation_role must be 'null'|'prefill'|'decode', got {disaggregation_role!r}")
@@ -187,6 +198,7 @@ class vLLMHttpServer:
             )
         self._disaggregation_role = disaggregation_role
         self._disaggregation_kv_transfer_config = disaggregation_kv_transfer_config
+        self._aggregation_kv_transfer_config = aggregation_kv_transfer_config
         # Filled by vLLMPDReplica.set_pd_peer for prefill-side routing.
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_prefill_side_channel_port: Optional[int] = None
@@ -210,10 +222,10 @@ class vLLMHttpServer:
         self._validate_configs()
 
         if self.config.full_determinism:
-            from verl.utils.distributed.determinism import enable_full_determinism
+            from verl.utils.distributed.determinism import enable_full_determinism, share_prefix_hash_enabled
 
             rollout_seed = replica_rank + self.config.seed
-            enable_full_determinism(seed=rollout_seed)
+            enable_full_determinism(seed=rollout_seed, share_prefix_hash=share_prefix_hash_enabled())
             os.environ["VERL_FULL_DETERMINISM"] = "1"
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
@@ -316,6 +328,15 @@ class vLLMHttpServer:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ):
+        engine_core = getattr(self.engine, "engine_core", None)
+        core_engines = getattr(engine_core, "core_engines", None)
+        if core_engines and len(core_engines) > 1 and hasattr(engine_core, "call_utility_all_async"):
+            # DPLBAsyncMPClient.call_utility_async broadcasts to every DP EngineCore via
+            # call_utility_all_async but discards [1:] and returns only DP rank 0's workers.
+            # Flatten every managed DP EngineCore's per-worker results in DP rank order so
+            # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
+            per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+            return [item for engine_results in per_engine for item in engine_results]
         return await self.engine.collective_rpc(
             method=method,
             timeout=timeout,
@@ -366,6 +387,8 @@ class vLLMHttpServer:
         self._pd_prefill_engine_id = prefill_engine_id
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
+        if self.config.kv_cache_pool.enabled:
+            materialize_mooncake_config(self.config, os.environ)
         if self.node_rank != 0:
             assert master_address and master_port and dp_rpc_port, (
                 "non-master node should provide master_address, master_port and dp_rpc_port"
@@ -549,23 +572,16 @@ class vLLMHttpServer:
             args.update(lora_args)
 
         if self.config.enable_rollout_routing_replay:
-            # R3 (Rollout Router Replay) relies on vLLM's ``enable_return_routed_experts``
-            # path (RoutedExpertsManager / RoutedExpertsCapturer), which is only correct
-            # for hybrid-attention MoE models (e.g. Qwen3.5, whose linear + full attention
-            # layout produces >1 KV-cache group) starting from vLLM 0.22.0. Earlier
-            # releases either lack the feature or under-size the routed-experts host
-            # buffer and crash with an IndexError. Fail fast with an actionable message
-            # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
+            if "enable_return_routed_experts" not in inspect.signature(AsyncEngineArgs).parameters:
                 raise RuntimeError(
-                    "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
-                    f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
-                    "'vllm>=0.22.0'`) or disable enable_rollout_routing_replay."
+                    "rollout.enable_rollout_routing_replay=True requires vLLM support for enable_return_routed_experts."
                 )
-            args.update({"enable_return_routed_experts": True})
+            args["enable_return_routed_experts"] = True
 
         if self._disaggregation_role != "null":
             args["kv_transfer_config"] = json.dumps(self._disaggregation_kv_transfer_config)
+        elif self._aggregation_kv_transfer_config:
+            args["kv_transfer_config"] = json.dumps(self._aggregation_kv_transfer_config)
 
         RLInsightLogger.configure_vllm_tracing(args, self.replica_rank, self.config.trace)
 
@@ -598,6 +614,7 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        validate_vllm_head_dtype(self.model_config.hf_config, vllm_config.model_config)
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
@@ -767,10 +784,22 @@ class vLLMHttpServer:
             sampling_params.setdefault("detokenize", False)
 
         self._preprocess_sampling_params(sampling_params)
+        # verl only uses the finished output, so it can skip intermediate updates.
+        # With n > 1, FINAL_ONLY orders completions by sample index, which can
+        # change which completion verl reads from final_res.outputs[0].
+        if (sampling_params.get("n") or 1) == 1:
+            sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
-        warn_topk_logprob_budget(sampling_params, budget_warnings)
+        warn_topk_logprob_budget(
+            temperature=sampling_params.temperature,
+            top_p=sampling_params.top_p,
+            top_k=sampling_params.top_k,
+            min_p=sampling_params.min_p,
+            logprobs=sampling_params.logprobs,
+            warned_signatures=budget_warnings,
+        )
         self._topk_budget_warnings = budget_warnings
         prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
         multi_modal_data = {}
@@ -860,24 +889,17 @@ class vLLMHttpServer:
             truncated = sampling_params.top_p < 1 or sampling_params.top_k > 0 or sampling_params.min_p > 0
             if truncated and not extra_fields["response_support_complete"].all():
                 # Use the effective request after defaults, hooks and vLLM canonicalization.
-                # Repeated requests with the same settings need only one diagnostic.
-                signature = (
-                    sampling_params.temperature,
-                    sampling_params.top_p,
-                    sampling_params.top_k,
-                    sampling_params.min_p,
-                    sampling_params.logprobs,
-                )
                 warned = getattr(self, "_topk_coverage_warnings", set())
-                if signature not in warned:
-                    logger.info(
-                        "The recorded top-k head does not prove complete sampling support for every token; "
-                        "score centering retains its head-plus-tail approximation for unknown rows. "
-                        "Effective request: temperature=%s, top_p=%s, top_k=%s, min_p=%s, logprobs=%s.",
-                        *signature,
-                    )
-                    warned.add(signature)
-                    self._topk_coverage_warnings = warned
+                log_incomplete_topk_coverage(
+                    temperature=sampling_params.temperature,
+                    top_p=sampling_params.top_p,
+                    top_k=sampling_params.top_k,
+                    min_p=sampling_params.min_p,
+                    logprobs=sampling_params.logprobs,
+                    warned_signatures=warned,
+                    target_logger=logger,
+                )
+                self._topk_coverage_warnings = warned
         elif sampling_params.logprobs is not None:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
 
@@ -950,7 +972,7 @@ class vLLMHttpServer:
                 "remote_bootstrap_addr": (f"http://127.0.0.1:{self._pd_prefill_side_channel_port}"),
                 "transfer_id": transfer_id,
             }
-        if connector == "MooncakeConnectorV1":
+        if connector == "MooncakeConnectorV2":
             return _build_mooncake_decode_kv_params(
                 prefill_kv_params,
                 remote_engine_id=self._pd_prefill_engine_id,
@@ -982,7 +1004,13 @@ class vLLMHttpServer:
     ) -> TokenOutput:
         """Select a round-robin decode peer, run prefill, then dispatch decode."""
         decode_peer = self._select_decode_peer()
-        connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
+        kv_cfg = self._disaggregation_kv_transfer_config or {}
+        connector = kv_cfg.get("kv_connector", "")
+        if connector == "MultiConnector":
+            children = (kv_cfg.get("kv_connector_extra_config") or {}).get("connectors") or []
+            if not children:
+                raise RuntimeError("MultiConnector missing connectors[0]")
+            connector = children[0].get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.
         prefill_sp = dict(sampling_params)
@@ -1336,13 +1364,7 @@ class vLLMHttpServer:
             #    clears only the local caches via clear_kv_cache().
             reset_connector = self.config.external_kv_cache_invalidation == "reset"
             clear_cache = reset_prefix_cache and reset_connector
-            if _VLLM_VERSION >= version.parse("0.32.0"):
-                await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
-            else:
-                await self.engine.pause_generation(
-                    wait_for_inflight_requests=False,
-                    clear_cache=clear_cache,
-                )
+            await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
             if reset_prefix_cache and not reset_connector:
                 await self.clear_kv_cache()
 
@@ -1592,9 +1614,10 @@ class vLLMHttpServer:
                     )
                 engine_kwargs["distributed_executor_backend"] = "ray"
 
-        if getattr(checkpoint_config, "backend", None) == "sharded_nixl":
+        ce_backend = getattr(checkpoint_config, "backend", None)
+        if ce_backend == "sharded_p2p":
             if engine_kwargs.get("enable_eplb", False) or engine_kwargs.get("enable-eplb", False):
-                raise NotImplementedError("sharded_nixl with vLLM does not support EPLB")
+                raise NotImplementedError("sharded_p2p with vLLM does not support EPLB")
 
         lora_enabled = getattr(self, "lora_as_adapter", False) or bool(engine_kwargs.get("enable_lora"))
         if (
@@ -1630,6 +1653,16 @@ class vLLMHttpServer:
 
         # The trainer quantizes every refit to this config; vLLM picks the method up from hf_overrides.
         quantization_config = quantization.build_quantization_config(self.model_config.local_path)
+        default_format = quantization_config.get("format")
+        if get_platform().device_name == "npu" and default_format != "mixed-precision":
+            groups = quantization_config["config_groups"].values()
+            if any((group.get("format") or default_format) == "mxfp8-quantized" for group in groups):
+                # vLLM-Ascend reads MXFP8 input activations under a mixed-precision top-level format.
+                # Keep the original format of groups that inherited it from the config file.
+                for group in groups:
+                    if group.get("format") is None and default_format is not None:
+                        group["format"] = default_format
+                quantization_config["format"] = "mixed-precision"
         logger.info(f"Rollout compressed-tensors quantization_config: {quantization_config}")
         return {"quantization_config": quantization_config}
 
@@ -1730,6 +1763,35 @@ class vLLMReplica(RolloutReplica):
         )
         self.server_class = ray.remote(vLLMHttpServer)
 
+    def _prepare_kv_transfer_config(self) -> tuple[dict | None, dict]:
+        """Return ``(kv_transfer_config, env_vars)`` for a non-PD Store connector.
+
+        Reward and teacher replicas must not join the actor prefix pool. Enabling
+        ``kv_cache_pool`` on those replicas raises instead of attaching a connector.
+        PD replicas build their own MultiConnector and ignore this path.
+        """
+        pool = self.config.kv_cache_pool
+        if not pool.enabled:
+            return None, {}
+        if self.config.disaggregation.enabled:
+            return None, {}
+        if self.is_reward_model or self.is_teacher_model:
+            raise ValueError("kv_cache_pool.enabled=True is not supported on reward or teacher replicas")
+
+        kv_cfg = build_kv_transfer_config(
+            is_npu=get_device_name() == "npu",
+            kv_cache_pool=pool,
+            kv_buffer_device=get_device_name(),
+        )
+        job_id = ray.get_runtime_context().get_job_id()
+        env_vars = {
+            "PYTHONHASHSEED": "0",
+            "MOONCAKE_CONFIG_PATH": pool.mooncake_store.config_path
+            or mooncake_json_path_for_pool(job_id, pool, get_device_name() == "npu"),
+            "VERL_RAY_JOB_ID": job_id,
+        }
+        return kv_cfg, env_vars
+
     def _get_server_env_vars(self, node_ids: list[str]) -> dict[str, str]:
         """Environment variables of this replica's server actors (one per node, ``node_ids`` in node-rank order).
 
@@ -1746,6 +1808,7 @@ class vLLMReplica(RolloutReplica):
         assert len(self.workers) == self.world_size, (
             f"worker number {len(self.workers)} not equal to world size {self.world_size}"
         )
+        kv_transfer_cfg, pool_env = self._prepare_kv_transfer_config()
 
         # get (node_id, accelerator ids) of all workers; a worker that holds no accelerator has no ids
         worker_infos = await asyncio.gather(
@@ -1764,7 +1827,7 @@ class vLLMReplica(RolloutReplica):
 
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node
-        env_vars = self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node])
+        env_vars = {**self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node]), **pool_env}
         placement_group = None
         vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
@@ -1823,6 +1886,7 @@ class vLLMReplica(RolloutReplica):
                 nnodes=nnodes,
                 cuda_visible_devices=node_cuda_visible_devices,
                 placement_group=placement_group,
+                aggregation_kv_transfer_config=kv_transfer_cfg,
             )
             self.servers.append(server)
 
@@ -1846,11 +1910,25 @@ class vLLMReplica(RolloutReplica):
             else f"{server_address}:{server_port}"
         )
 
-    async def sleep(self):
-        """Sleep each rollout server."""
-        # Drain DP engines for safe sleep.
+    @staticmethod
+    def _is_ascend_platform() -> bool:
+        return get_device_name() == "npu"
+
+    async def drain_requests(self):
+        """Drain DP engines for safe sleep or KV-cache release."""
         await self.servers[0].wait_for_requests_to_drain.remote()
-        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+
+    async def disconnect_kv_transfer_peers(self):
+        """On Ascend with kv_cache_pool, drain Store sends and drop Mooncake peers before unregister."""
+        if not self._is_ascend_platform() or not self.config.kv_cache_pool.enabled:
+            return
+        await self.servers[0].collective_rpc.remote(method="disconnect_kv_transfer_peers")
+
+    async def sleep(self):
+        """Drain, disconnect Ascend pool peers, then sleep each engine."""
+        await self.drain_requests()
+        await self.disconnect_kv_transfer_peers()
+        await self.sleep_engines()
 
     async def abort_all_requests(
         self,
@@ -1924,10 +2002,10 @@ class vLLMReplica(RolloutReplica):
         return await self.servers[0].snapshot.remote()
 
     async def release_kv_cache(self):
-        # Drain all in-flight requests so that vLLM worker threads go idle
-        # before we touch engine.release_kv_cache()
-        await self.servers[0].wait_for_requests_to_drain.remote()
-        await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
+        """Drain, disconnect Ascend pool peers, then release KV cache on each engine."""
+        await self.drain_requests()
+        await self.disconnect_kv_transfer_peers()
+        await self.release_kv_cache_engines()
 
     # -----------------------------------------------------------------------
     # Hook methods for subclass overrides

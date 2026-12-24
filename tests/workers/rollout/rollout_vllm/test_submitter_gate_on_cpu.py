@@ -29,6 +29,7 @@ _preprocess_sampling_params before admission, _postprocess_output after release.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -36,6 +37,7 @@ pytest.importorskip("ray")
 pytest.importorskip("vllm")
 
 from vllm.logprobs import Logprob
+from vllm.sampling_params import RequestOutputKind
 
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.vllm import vllm_async_server
@@ -145,21 +147,16 @@ def test_abort_does_not_pause_until_inflight_admissions_land():
     asyncio.run(main())
 
 
-@pytest.mark.parametrize(
-    ("vllm_version", "expected_kwargs"),
-    [
-        ("0.29.0", {"wait_for_inflight_requests": False, "clear_cache": False}),
-        ("0.32.0", {"mode": "abort", "clear_cache": False}),
-    ],
-)
-def test_abort_uses_compatible_vllm_pause_api(monkeypatch, vllm_version, expected_kwargs):
+def test_abort_passes_mode_through_pause_wrapper():
     async def main():
         server = _make_server()
-        monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", vllm_async_server.version.parse(vllm_version))
+        # Profiling hooks can expose only (*args, **kwargs) on the engine instance.
+        pause = AsyncMock(wraps=server.engine.pause_generation)
+        server.engine.pause_generation = pause
 
         await server.abort_all_requests(reset_prefix_cache=False)
 
-        assert server.engine.pause_kwargs == [expected_kwargs]
+        pause.assert_awaited_once_with(mode="abort", clear_cache=False)
 
     asyncio.run(main())
 
@@ -388,6 +385,62 @@ def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, fini
         assert output.extra_fields == {"global_steps": 7, "num_cached_tokens": 0}
         assert server.engine.closed == 1
         assert server._admitting == 0
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    ("n", "caller_kind", "expected_kind"),
+    [
+        (None, None, RequestOutputKind.FINAL_ONLY),
+        (1, None, RequestOutputKind.FINAL_ONLY),
+        (None, RequestOutputKind.CUMULATIVE, RequestOutputKind.CUMULATIVE),
+        (2, None, RequestOutputKind.CUMULATIVE),
+    ],
+)
+def test_generate_requests_only_the_final_output_for_single_completions(monkeypatch, n, caller_kind, expected_kind):
+    """generate() reads only the finished output, so a single-completion request asks vLLM for FINAL_ONLY.
+
+    A caller's output_kind is kept. With n > 1, FINAL_ONLY would reorder outputs by sample index and change
+    which completion generate() reads, so vLLM's default is left in place.
+    """
+
+    async def main():
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5, 9])])
+        sampling_params = {"temperature": 1.0, "max_tokens": 2}
+        if n is not None:
+            sampling_params["n"] = n
+        if caller_kind is not None:
+            sampling_params["output_kind"] = caller_kind
+
+        output = await server.generate([1, 2, 3], sampling_params, "r")
+
+        assert server.engine.sampling_params[0].output_kind == expected_kind
+        assert output.token_ids == [5, 9] and output.stop_reason == "completed"
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    ("hook_updates", "expected_kind"),
+    [
+        ({"n": 2}, RequestOutputKind.CUMULATIVE),
+        ({"output_kind": RequestOutputKind.CUMULATIVE}, RequestOutputKind.CUMULATIVE),
+    ],
+)
+def test_generate_respects_preprocess_hook_n_and_output_kind(monkeypatch, hook_updates, expected_kind):
+    """output_kind defaulting runs after _preprocess_sampling_params, so hook overrides win."""
+
+    class _HookServer(vllm_async_server.vLLMHttpServer):
+        def _preprocess_sampling_params(self, sampling_params):
+            sampling_params.update(hook_updates)
+
+    async def main():
+        server = _make_generating_server(monkeypatch, _HookServer, [_request_output([5, 9])])
+        output = await server.generate([1, 2, 3], {"temperature": 1.0, "max_tokens": 2}, "r")
+
+        assert server.engine.sampling_params[0].output_kind == expected_kind
+        assert output.token_ids == [5, 9] and output.stop_reason == "completed"
 
     asyncio.run(main())
 

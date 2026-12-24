@@ -19,7 +19,6 @@ import logging
 import os
 import warnings
 from contextlib import contextmanager, nullcontext
-from inspect import signature
 from typing import Any, Callable, ContextManager, Optional
 
 import torch
@@ -42,7 +41,7 @@ from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
-from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
+from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch, supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 from verl.workers.engine.fsdp.utils.fsdp_utils import (
@@ -265,8 +264,19 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
-    def _build_module(self):
-        from verl.utils.tensor.model import get_hf_auto_model_class
+    def _init_language_model(self, model_cls, torch_dtype):
+        if model_cls is None:
+            from verl.utils.tensor.model import get_hf_auto_model_class
+
+            model_cls = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+        return model_cls.from_pretrained(
+            pretrained_model_name_or_path=self.model_config.local_path,
+            torch_dtype=torch_dtype,
+            config=self.model_config.hf_config,
+            trust_remote_code=self.model_config.trust_remote_code,
+        )
+
+    def _build_module(self, model_cls=None):
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
@@ -285,14 +295,7 @@ class FSDPEngine(BaseEngine):
             warnings.simplefilter("ignore")
 
             if self.model_config.model_type == "language_model":
-                auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
-
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+                module = self._init_language_model(model_cls, torch_dtype)
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
                 # talker / code2wav for Qwen3-Omni Thinker-only training).
@@ -555,10 +558,7 @@ class FSDPEngine(BaseEngine):
 
         # Load base model with specified configuration and dtype
         module = self._build_module()
-        try:
-            self.pass_packed_cu_seqlens = "cu_seqlens" in signature(module.forward).parameters
-        except (TypeError, ValueError):
-            self.pass_packed_cu_seqlens = False
+        self.pass_packed_cu_seqlens = supports_packed_cu_seqlens(module)
         # Apply LoRA adapters if low-rank adaptation is enabled
         if self._is_lora:
             module = self._build_lora_module(module)

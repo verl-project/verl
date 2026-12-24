@@ -60,6 +60,67 @@ def _get_backend_kernels(device_type: str):
     raise ValueError(f"Unsupported device type: {device_type}")
 
 
+_GENERIC_ROWS = 64
+_GENERIC_COLS = 128
+_SM90_ROWS = 64
+_SM90_COLS = 128
+_SM100_ROWS = 128
+_SM100_COLS = 256
+
+
+def _use_int32_query_index(vocab_size: int, topk: int, block_m: int, block_n: int) -> bool:
+    num_edges = (vocab_size + block_n - 1) // block_n + 1
+    return (
+        vocab_size < (1 << 31) and (num_edges + block_m * topk) < (1 << 31) and (block_m * topk * block_n) < (1 << 31)
+    )
+
+
+def _index_queries_by_tile(
+    labels: torch.Tensor,
+    vocab_start: int,
+    vocab_size: int,
+    block_m: int = _GENERIC_ROWS,
+    block_n: int = _GENERIC_COLS,
+) -> torch.Tensor:
+    """Index local queries once per row block for both CUDA passes.
+
+    Each block starts with offsets for its vocabulary tiles. The remaining entries
+    encode (original query position, column in tile). Searching shard boundaries
+    excludes other ranks and padding without dropping duplicate queries.
+    """
+    rows, topk = labels.shape
+    use_int32 = _use_int32_query_index(vocab_size, topk, block_m, block_n)
+    index_dtype = torch.int32 if use_int32 else torch.int64
+    local_ids = labels.sub(vocab_start)
+    local_ids = torch.where((local_ids >= 0) & (local_ids < vocab_size), local_ids, vocab_size).to(index_dtype)
+    padding = -rows % block_m
+    if padding:
+        local_ids = torch.nn.functional.pad(local_ids, (0, 0, 0, padding), value=vocab_size)
+    ids, positions = local_ids.view(-1, block_m * topk).sort(dim=1)
+    edges = torch.arange(0, vocab_size + block_n, block_n, device=labels.device, dtype=index_dtype)
+    edges.clamp_max_(vocab_size)
+    offsets = torch.searchsorted(ids, edges.expand(ids.size(0), -1).contiguous(), out_int32=use_int32)
+    columns = ids.remainder_(block_n)
+    entries = positions.to(index_dtype).mul_(block_n).add_(columns)
+    return torch.cat((offsets.add_(edges.numel()), entries), dim=1)
+
+
+def _sort_local_labels_npu(labels: torch.Tensor, vocab_start: int, vocab_size: int) -> torch.Tensor:
+    """Sort shard-local labels per row once for both NPU TileLang passes.
+
+    Returns a ``(2, M, topk)`` ``int32`` tensor holding sorted shard-local label IDs
+    (with out-of-shard entries mapped to ``vocab_size``) and their original query
+    indices. Duplicate labels are preserved in order and storage matches ``int64`` labels.
+    """
+    if vocab_size >= (1 << 31):
+        raise ValueError(f"local vocab_size={vocab_size} exceeds int32 range")
+    local = labels - vocab_start
+    in_shard = (local >= 0) & (local < vocab_size)
+    local_i32 = torch.where(in_shard, local, vocab_size).to(torch.int32)
+    sorted_ids, sorted_pos = local_i32.sort(dim=1)
+    return torch.stack((sorted_ids, sorted_pos.to(torch.int32)), dim=0).contiguous()
+
+
 class LinearCrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -160,7 +221,17 @@ class LinearCrossEntropy(torch.autograd.Function):
 
         arch_tier = _cuda_arch_tier(hidden.device, hidden_size, hidden.dtype)
         if arch_tier == "sm90":
-            vocab_per_cta = 128
+            # Keep 4 vocab tiles per CTA (512 cols) across 2 consumer warpgroups so
+            # ping-pong epilogue work overlaps with WGMMA and partial_* shrinks 4x.
+            vocab_per_cta = 512
+        elif arch_tier == "sm100":
+            # Keep 4 vocab tiles per CTA (1024 cols) so warp-specialized 2-stage TMEM
+            # overlaps epilogue work with the next tile's tcgen05 GEMM.
+            vocab_per_cta = 1024
+        elif arch_tier == "generic" and hidden.device.type == "cuda" and topk > 8:
+            # Keep a single vocab tile per CTA so logits_s aliases the GEMM shared-memory
+            # buffers instead of adding 32 KB per CTA and lowering occupancy.
+            vocab_per_cta = _GENERIC_COLS
         elif hidden.device.type == "cuda":
             vocab_per_cta = 1024 if local_vocab_size > 262144 else 512
         else:
@@ -171,52 +242,44 @@ class LinearCrossEntropy(torch.autograd.Function):
         partial_max = torch.empty(partial_shape, dtype=torch.float32, device=hidden.device)
         partial_sum = torch.empty_like(partial_max)
         partial_weighted_sum = torch.empty_like(partial_max)
-        target_logits = torch.empty((num_tokens, topk), dtype=torch.float32, device=hidden.device)
-        target_logits_kernel = backend_kernels.linear_cross_entropy_fwd_target_logits(
-            local_vocab_size,
-            hidden_size,
-            topk,
-            dtype=hidden.dtype,
-            HAS_BIAS=has_bias,
-            HAS_SOFTCAP=has_softcap,
-        )
-        target_logits_kernel(
-            hidden,
-            weight,
-            labels,
-            bias_fp32,
-            1.0 / temperature,
-            inv_softcap_val,
-            softcap_val,
-            vocab_start,
-            target_logits,
-        )
+        target_logits = torch.zeros((num_tokens, topk), dtype=torch.float32, device=hidden.device)
 
         if arch_tier == "sm100":
+            if topk > 8:
+                labels = _index_queries_by_tile(labels, vocab_start, local_vocab_size, _SM100_ROWS, _SM100_COLS)
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop_sm100(
                 local_vocab_size,
                 hidden_size,
+                topk,
                 dtype=hidden.dtype,
                 VOCAB_PER_CTA=vocab_per_cta,
                 HAS_BIAS=has_bias,
                 HAS_SOFTCAP=has_softcap,
             )
         elif arch_tier == "sm90":
+            if topk > 8:
+                labels = _index_queries_by_tile(labels, vocab_start, local_vocab_size, _SM90_ROWS, _SM90_COLS)
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop_sm90(
                 local_vocab_size,
                 hidden_size,
+                topk,
                 dtype=hidden.dtype,
                 VOCAB_PER_CTA=vocab_per_cta,
                 HAS_BIAS=has_bias,
                 HAS_SOFTCAP=has_softcap,
             )
         else:
+            if hidden.device.type == "cuda" and topk > 8:
+                labels = _index_queries_by_tile(labels, vocab_start, local_vocab_size)
+            elif hidden.device.type == "npu" and topk > 1:
+                labels = _sort_local_labels_npu(labels, vocab_start, local_vocab_size)
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop(
                 local_vocab_size,
                 hidden_size,
+                topk,
                 dtype=hidden.dtype,
-                BLOCK_M=64,
-                BLOCK_N=128 if hidden.device.type == "cuda" else 256,
+                BLOCK_M=_GENERIC_ROWS,
+                BLOCK_N=_GENERIC_COLS if hidden.device.type == "cuda" else 256,
                 BLOCK_K=64,
                 VOCAB_PER_CTA=vocab_per_cta,
                 num_threads=128,
@@ -228,20 +291,24 @@ class LinearCrossEntropy(torch.autograd.Function):
         mainloop(
             hidden,
             weight,
+            labels,
             bias_fp32,
             1.0 / temperature,
             inv_softcap_val,
             softcap_val,
+            vocab_start,
             partial_max,
             partial_sum,
             partial_weighted_sum,
+            target_logits,
         )
 
         logprobs = torch.empty_like(target_logits)
         entropy = torch.empty((num_tokens,), dtype=torch.float32, device=hidden.device)
-        lse = torch.empty_like(entropy)
+        sum_exp = torch.empty_like(entropy)
         mean_logits = torch.empty_like(entropy)
         if tp_world_size == 1:
+            max_logits = torch.empty_like(entropy)
             finalize_local = backend_kernels.linear_cross_entropy_fwd_finalize_local(
                 num_splits,
                 topk,
@@ -253,7 +320,8 @@ class LinearCrossEntropy(torch.autograd.Function):
                 target_logits,
                 logprobs,
                 entropy,
-                lse,
+                max_logits,
+                sum_exp,
                 mean_logits,
             )
         else:
@@ -299,12 +367,13 @@ class LinearCrossEntropy(torch.autograd.Function):
                 reduced,
                 logprobs,
                 entropy,
-                lse,
+                sum_exp,
                 mean_logits,
             )
+            max_logits = global_max
 
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(hidden, weight, labels, lse, mean_logits, bias_fp32)
+        ctx.save_for_backward(hidden, weight, labels, max_logits, sum_exp, mean_logits, bias_fp32)
         ctx.temperature = temperature
         ctx.dist_process_group = dist_process_group
         ctx.has_bias = has_bias
@@ -312,6 +381,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         ctx.softcap = softcap
         ctx.original_hidden_shape = original_hidden_shape
         ctx.original_labels_shape = original_labels_shape
+        ctx.topk = topk
         return logprobs.reshape(original_labels_shape), entropy.reshape(original_hidden_shape[:-1])
 
     @staticmethod
@@ -330,7 +400,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         if grad_logprobs is None and grad_entropy is None:
             return None, None, None, None, None, None, None
 
-        hidden, weight, labels, lse, mean_logits, bias_fp32 = ctx.saved_tensors
+        hidden, weight, labels, max_logits, sum_exp, mean_logits, bias_fp32 = ctx.saved_tensors
         temperature = ctx.temperature
         dist_process_group = ctx.dist_process_group
         has_bias = ctx.has_bias
@@ -343,7 +413,7 @@ class LinearCrossEntropy(torch.autograd.Function):
 
         num_tokens, hidden_size = hidden.shape
         local_vocab_size = weight.shape[0]
-        topk = labels.shape[1]
+        topk = ctx.topk
         tp_rank = 0 if dist_process_group is None else torch.distributed.get_rank(dist_process_group)
         vocab_start = tp_rank * local_vocab_size
 
@@ -367,18 +437,18 @@ class LinearCrossEntropy(torch.autograd.Function):
             grad_entropy = grad_entropy.reshape(num_tokens).float().contiguous()
         else:
             # The no-entropy specialization does not read this argument.
-            grad_entropy = lse
+            grad_entropy = max_logits
 
         arch_tier = _cuda_arch_tier(hidden.device, hidden_size, hidden.dtype)
         if arch_tier == "sm100":
-            block_n = 256
+            block_n = _SM100_COLS
         elif arch_tier == "sm90":
-            block_n = 128
+            block_n = _SM90_COLS
         elif num_tokens >= 8192 and topk <= 8 and hidden.device.type != "cuda":
             block_m, block_n, block_k = 128, 256, 64
             num_threads, num_stages, min_blocks_per_sm = 256, 2, 1
         else:
-            block_m, block_n, block_k = 64, 128, 64
+            block_m, block_n, block_k = _GENERIC_ROWS, _GENERIC_COLS, 64
             num_threads, num_stages = 128, 3
             min_blocks_per_sm = 1 if (hidden.device.type == "cuda" and topk > 8) else 2
 
@@ -391,14 +461,23 @@ class LinearCrossEntropy(torch.autograd.Function):
             else:
                 max_vocab_chunk = 16384
         else:
-            max_vocab_chunk = 8192
+            max_vocab_chunk = 4096 if num_tokens > 32768 else 8192
         vocab_chunk = min(max_vocab_chunk, aligned_local_vocab_size)
 
-        dlogits = torch.empty(
-            (num_tokens, vocab_chunk),
-            dtype=hidden.dtype,
-            device=hidden.device,
-        )
+        if hidden.device.type == "cuda":
+            dlogits = torch.empty(
+                (num_tokens, vocab_chunk),
+                dtype=hidden.dtype,
+                device=hidden.device,
+            )
+        else:
+            # Flat workspace reused as contiguous (num_tokens, valid_vocab) views across chunks,
+            # avoiding an extra tail-chunk `.contiguous()` copy on NPU (cf. CUDA #9207).
+            dlogits = torch.empty(
+                (num_tokens * vocab_chunk,),
+                dtype=hidden.dtype,
+                device=hidden.device,
+            )
         single_chunk = hidden.device.type == "cuda" and vocab_chunk >= local_vocab_size
         if single_chunk:
             grad_hidden_2d = torch.empty_like(hidden)
@@ -410,11 +489,11 @@ class LinearCrossEntropy(torch.autograd.Function):
         )
 
         use_fast_cuda_bwd = arch_tier in ("sm100", "sm90")
+        grad_logprobs_sum = max_logits
+        if has_logprobs_grad and (use_fast_cuda_bwd or (hidden.device.type == "cuda" and topk > 8)):
+            # Every shard needs the softmax correction from all queries, including nonlocal ones.
+            grad_logprobs_sum = grad_logprobs[:, 0].contiguous() if topk == 1 else grad_logprobs.sum(dim=-1)
         if use_fast_cuda_bwd:
-            if has_logprobs_grad:
-                grad_logprobs_sum = grad_logprobs[:, 0].contiguous() if topk == 1 else grad_logprobs.sum(dim=-1)
-            else:
-                grad_logprobs_sum = lse
             bwd_fn = (
                 backend_kernels.linear_cross_entropy_bwd_dlogits_sm100
                 if arch_tier == "sm100"
@@ -453,13 +532,15 @@ class LinearCrossEntropy(torch.autograd.Function):
         inv_temperature = 1.0 / temperature
         dlogits_valid = dlogits
         for vocab_offset in range(0, local_vocab_size, vocab_chunk):
-            if use_fast_cuda_bwd:
+            valid_vocab = min(vocab_chunk, local_vocab_size - vocab_offset)
+            if hidden.device.type == "cuda":
                 dlogits_kernel(
                     hidden,
                     weight,
                     labels,
                     bias_fp32,
-                    lse,
+                    max_logits,
+                    sum_exp,
                     mean_logits,
                     grad_logprobs,
                     grad_logprobs_sum,
@@ -471,13 +552,16 @@ class LinearCrossEntropy(torch.autograd.Function):
                     vocab_offset,
                     dlogits,
                 )
+                dlogits_valid = dlogits if valid_vocab == vocab_chunk else dlogits[:, :valid_vocab]
             else:
+                dlogits_valid = dlogits[: num_tokens * valid_vocab].view(num_tokens, valid_vocab)
                 dlogits_kernel(
                     hidden,
                     weight,
                     labels,
                     bias_fp32,
-                    lse,
+                    max_logits,
+                    sum_exp,
                     mean_logits,
                     grad_logprobs,
                     grad_entropy,
@@ -486,15 +570,9 @@ class LinearCrossEntropy(torch.autograd.Function):
                     softcap_val,
                     vocab_start,
                     vocab_offset,
-                    dlogits,
+                    dlogits_valid,
                 )
 
-            valid_vocab = min(vocab_chunk, local_vocab_size - vocab_offset)
-            dlogits_valid = dlogits
-            if valid_vocab != vocab_chunk:
-                dlogits_valid = (
-                    dlogits[:, :valid_vocab] if hidden.device.type == "cuda" else dlogits[:, :valid_vocab].contiguous()
-                )
             weight_chunk = weight[vocab_offset : vocab_offset + valid_vocab]
 
             if single_chunk:

@@ -15,7 +15,8 @@
 
 Asymmetric TP is supported, and the complete PD replica must fit on one node.
 GPU keeps vLLM's native NIXL/Mooncake connectors; Ascend uses
-vLLM-Ascend's MooncakeConnectorV1.
+vLLM-Ascend's MooncakeConnectorV2. An enabled cache pool wraps that P2P
+connector and a shared Store connector in one MultiConnector.
 """
 
 import asyncio
@@ -31,8 +32,12 @@ from ray.actor import ActorHandle
 
 from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
-from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.vllm.utils.pd_ports import release_pd_ports, reserve_pd_ports
+from verl.workers.config import HFModelConfig, KVCachePoolConfig, RolloutConfig
+from verl.workers.rollout.pd_ports import release_pd_ports, reserve_pd_ports
+from verl.workers.rollout.vllm.kv_cache_pool import (
+    build_pd_kv_transfer_config,
+    mooncake_json_path_for_pool,
+)
 from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
 logger = logging.getLogger(__file__)
@@ -111,12 +116,16 @@ class vLLMPDReplica(vLLMReplica):
         assert len(self.workers) == self.world_size, (
             f"worker count {len(self.workers)} != PD world size {self.world_size}"
         )
-        use_ascend_mooncake_v1 = self._is_ascend_platform()
+        use_ascend_mooncake = self._is_ascend_platform()
         transfer_backend = self.config.disaggregation.transfer_backend
-        if use_ascend_mooncake_v1:
+        if use_ascend_mooncake:
             assert transfer_backend == "mooncake", (
                 "Ascend PD requires rollout.disaggregation.transfer_backend='mooncake'; NixlConnector is not supported."
             )
+        pool = self.config.kv_cache_pool
+        if pool.enabled:
+            if getattr(self, "is_reward_model", False) or getattr(self, "is_teacher_model", False):
+                raise ValueError("kv_cache_pool.enabled=True is not supported on reward or teacher replicas")
 
         worker_infos = await asyncio.gather(
             *[
@@ -138,13 +147,15 @@ class vLLMPDReplica(vLLMReplica):
         reservation_id = uuid.uuid4().hex
         prefill_peers = []
         try:
+            # V2 worker ports are [kv_port, kv_port+tp) plus the scheduler port at kv_port+tp.
+            handshake_extra = 1 if use_ascend_mooncake else 0
             prefill_side_channel_ports, decode_side_channel_ports = await port_owner.__ray_call__.remote(
                 reserve_pd_ports,
                 reservation_id,
                 prefill_host_ip,
-                use_ascend_mooncake_v1,
-                [self._prefill_tp] * self._n_prefill,
-                [self._decode_tp] * self._n_decode,
+                use_ascend_mooncake,
+                [self._prefill_tp + handshake_extra] * self._n_prefill,
+                [self._decode_tp + handshake_extra] * self._n_decode,
             )
             for i in range(self._n_prefill):
                 start = i * self._prefill_tp
@@ -156,10 +167,11 @@ class vLLMPDReplica(vLLMReplica):
                     engine_id=prefill_engine_id,
                     transfer_backend=transfer_backend,
                     mooncake_protocol=self.config.disaggregation.mooncake_protocol,
-                    use_ascend_mooncake_v1=use_ascend_mooncake_v1,
+                    use_ascend_mooncake=use_ascend_mooncake,
                     kv_port=prefill_side_channel_port,
                     prefill_tp=self._prefill_tp,
                     decode_tp=self._decode_tp,
+                    kv_cache_pool=pool,
                 )
                 # Keep the existing actor name for 1P callers and weight adapters.
                 if self._n_prefill == 1:
@@ -175,12 +187,15 @@ class vLLMPDReplica(vLLMReplica):
                     kv_transfer_config=prefill_kv_cfg,
                     side_channel_host=prefill_host_ip,
                     side_channel_port=prefill_side_channel_port,
-                    # GPU Mooncake keeps one bootstrap per P; Ascend V1 uses kv_port instead.
-                    mooncake_bootstrap_port=(None if use_ascend_mooncake_v1 else prefill_side_channel_port),
+                    # GPU Mooncake keeps one bootstrap per P. Ascend V2 has no bootstrap port.
+                    mooncake_bootstrap_port=(None if use_ascend_mooncake else prefill_side_channel_port),
                     actor_name=actor_name,
                     zmq_base_trainer_rank=start,
                 )
                 self._prefill_servers.append(server)
+                # Owned from the moment the actor exists: a later spawn or engine launch
+                # can fail, and the caller destroys what this replica launched through it.
+                self.servers.append(server)
                 prefill_peers.append((server, prefill_side_channel_port, prefill_engine_id))
 
             for i in range(self._n_decode):
@@ -196,10 +211,11 @@ class vLLMPDReplica(vLLMReplica):
                     engine_id=uuid.uuid4().hex,
                     transfer_backend=transfer_backend,
                     mooncake_protocol=self.config.disaggregation.mooncake_protocol,
-                    use_ascend_mooncake_v1=use_ascend_mooncake_v1,
+                    use_ascend_mooncake=use_ascend_mooncake,
                     kv_port=decode_side_channel_port,
                     prefill_tp=self._prefill_tp,
                     decode_tp=self._decode_tp,
+                    kv_cache_pool=pool,
                 )
                 self._decode_servers.append(
                     self._spawn_pd_server(
@@ -211,20 +227,23 @@ class vLLMPDReplica(vLLMReplica):
                         kv_transfer_config=decode_kv_cfg,
                         side_channel_host=prefill_host_ip,
                         side_channel_port=decode_side_channel_port,
-                        mooncake_bootstrap_port=(None if use_ascend_mooncake_v1 else prefill_side_channel_ports[0]),
+                        mooncake_bootstrap_port=(None if use_ascend_mooncake else prefill_side_channel_ports[0]),
                         actor_name=f"vllm_server_decode_{self.replica_rank}_{i}{self.name_suffix}",
                         zmq_base_trainer_rank=start,
                     )
                 )
+                self.servers.append(self._decode_servers[-1])
 
+            # Every server actor is recorded above, prefill handles before decode handles,
+            # so address collection still partitions ``servers`` by PD role.
             await asyncio.gather(
                 *[
                     server.launch_server.remote(master_address=None, master_port=None, dp_rpc_port=None)
-                    for server in self._prefill_servers + self._decode_servers
+                    for server in self.servers
                 ]
             )
         finally:
-            if not use_ascend_mooncake_v1:
+            if not use_ascend_mooncake:
                 await port_owner.__ray_call__.remote(release_pd_ports, reservation_id)
 
         await asyncio.gather(
@@ -238,7 +257,6 @@ class vLLMPDReplica(vLLMReplica):
             ]
         )
 
-        self.servers = list(self._prefill_servers) + list(self._decode_servers)
         self._server_handle = self._prefill_servers[0]
         # Every independent engine exposes metrics on both GPU and Ascend.
         addresses = await asyncio.gather(*[server.get_server_address.remote() for server in self.servers])
@@ -305,42 +323,30 @@ class vLLMPDReplica(vLLMReplica):
         engine_id: str,
         transfer_backend: str,
         mooncake_protocol: Optional[str] = None,
-        use_ascend_mooncake_v1: bool = False,
+        use_ascend_mooncake: bool = False,
         kv_port: Optional[int] = None,
         prefill_tp: Optional[int] = None,
         decode_tp: Optional[int] = None,
+        kv_cache_pool: Optional[KVCachePoolConfig] = None,
     ) -> dict:
         """Assemble vLLM's ``--kv-transfer-config`` payload."""
-        role_to_kv_role = {
-            "prefill": "kv_producer",
-            "decode": "kv_consumer",
-        }
-        if use_ascend_mooncake_v1:
+        if use_ascend_mooncake:
             if transfer_backend != "mooncake":
                 raise ValueError("Ascend PD requires transfer_backend='mooncake'")
             if kv_port is None or prefill_tp is None or decode_tp is None:
-                raise ValueError("MooncakeConnectorV1 requires kv_port, prefill_tp, and decode_tp")
-            connector = "MooncakeConnectorV1"
-        else:
-            connector = {
-                "nixl": "NixlConnector",
-                "mooncake": "MooncakeConnector",
-            }[transfer_backend]
-        cfg: dict = {
-            "kv_connector": connector,
-            "kv_role": role_to_kv_role[role],
-            "engine_id": engine_id,
-            "kv_buffer_device": get_device_name(),
-        }
-        if use_ascend_mooncake_v1:
-            cfg["kv_port"] = kv_port
-            cfg["kv_connector_extra_config"] = {
-                "prefill": {"dp_size": 1, "tp_size": prefill_tp},
-                "decode": {"dp_size": 1, "tp_size": decode_tp},
-            }
-        elif transfer_backend == "mooncake" and mooncake_protocol:
-            cfg["kv_connector_extra_config"] = {"mooncake_protocol": mooncake_protocol}
-        return cfg
+                raise ValueError("MooncakeConnectorV2 requires kv_port, prefill_tp, and decode_tp")
+        return build_pd_kv_transfer_config(
+            role=role,
+            engine_id=engine_id,
+            kv_buffer_device=get_device_name(),
+            transfer_backend=transfer_backend,
+            mooncake_protocol=mooncake_protocol,
+            use_ascend_mooncake=use_ascend_mooncake,
+            kv_port=kv_port,
+            prefill_tp=prefill_tp,
+            decode_tp=decode_tp,
+            kv_cache_pool=kv_cache_pool,
+        )
 
     def get_weight_transfer_targets(self) -> list[tuple[ActorHandle, int]]:
         """Return (server_handle, world_size) for prefill and every decode server."""
@@ -353,18 +359,73 @@ class vLLMPDReplica(vLLMReplica):
         await asyncio.gather(*[server.resume_engine_generation.remote() for server in self.servers])
         await asyncio.gather(*[server.open_submission_gate.remote() for server in self.servers])
 
-    async def sleep(self):
-        """Drain every engine, then sleep Mooncake consumers before producers."""
+    async def abort_all_requests(
+        self,
+        reject_request: bool = False,
+        reset_prefix_cache: bool = True,
+        abort_only: bool = False,
+    ) -> dict[str, Any]:
+        """Abort all prefills first, then every decode.
+
+        Prefill holds KV blocks until decode sends DONE. Aborting decode in the
+        same step closes that pull, so prefill waits out the delayed-free
+        timeout. Decode stays open until those blocks are released.
+        """
+        if not self._prefill_servers:
+            raise RuntimeError("PD servers have not been launched")
+
+        async def _abort_role(servers: list[ActorHandle]) -> list[dict[str, Any]]:
+            return list(
+                await asyncio.gather(
+                    *[
+                        server.abort_all_requests.remote(
+                            reject_request=reject_request,
+                            reset_prefix_cache=reset_prefix_cache,
+                            abort_only=abort_only,
+                        )
+                        for server in servers
+                    ]
+                )
+            )
+
+        prefill_results = await _abort_role(self._prefill_servers)
+        decode_results = await _abort_role(self._decode_servers)
+        results = prefill_results + decode_results
+        return {
+            "aborted_count": sum(result.get("aborted_count", 0) for result in results),
+            "request_ids": [request_id for result in results for request_id in result.get("request_ids", [])],
+            "server_results": results,
+        }
+
+    async def drain_requests(self):
+        """Drain every prefill and decode engine."""
         await asyncio.gather(*[server.wait_for_requests_to_drain.remote() for server in self.servers])
-        if self._is_ascend_platform() or self.config.disaggregation.transfer_backend == "mooncake":
+
+    async def disconnect_kv_transfer_peers(self):
+        """On Ascend with kv_cache_pool, disconnect Mooncake peers on every prefill and decode engine."""
+        if not self._is_ascend_platform() or not self.config.kv_cache_pool.enabled:
+            return
+        await asyncio.gather(
+            *[server.collective_rpc.remote(method="disconnect_kv_transfer_peers") for server in self.servers]
+        )
+
+    def _release_consumers_first(self) -> bool:
+        return self._is_ascend_platform() or self.config.disaggregation.transfer_backend == "mooncake"
+
+    async def sleep_engines(self):
+        """Sleep consumers first when Mooncake peers share KV memory."""
+        if self._release_consumers_first():
             await asyncio.gather(*[server.sleep.remote() for server in self._decode_servers])
             await asyncio.gather(*[server.sleep.remote() for server in self._prefill_servers])
-        else:
-            await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+            return
+        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
 
-    async def release_kv_cache(self):
-        """Drain and release KV caches on prefill and every decode server."""
-        await asyncio.gather(*[server.wait_for_requests_to_drain.remote() for server in self.servers])
+    async def release_kv_cache_engines(self):
+        """Release decode KV caches before prefill when Mooncake peers share memory."""
+        if self._release_consumers_first():
+            await asyncio.gather(*[server.release_kv_cache.remote() for server in self._decode_servers])
+            await asyncio.gather(*[server.release_kv_cache.remote() for server in self._prefill_servers])
+            return
         await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
 
     def _spawn_pd_server(
@@ -404,6 +465,7 @@ class vLLMPDReplica(vLLMReplica):
             engine_kwargs=engine_kwargs,
         )
 
+        job_id = ray.get_runtime_context().get_job_id()
         env_vars = {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
             "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
@@ -413,9 +475,15 @@ class vLLMPDReplica(vLLMReplica):
             # Avoid Mooncake TCP port exhaustion under validation concurrency.
             "MC_TCP_ENABLE_CONNECTION_POOL": os.environ.get("MC_TCP_ENABLE_CONNECTION_POOL", "1"),
             "VERL_ZMQ_BASE_TRAINER_RANK": str(zmq_base_trainer_rank),
-            "VERL_RAY_JOB_ID": ray.get_runtime_context().get_job_id(),
+            "VERL_RAY_JOB_ID": job_id,
         }
-        # GPU Mooncake uses bootstrap; Ascend V1 handshakes use kv_port.
+        pool = self.config.kv_cache_pool
+        if pool.enabled:
+            env_vars["PYTHONHASHSEED"] = "0"
+            env_vars["MOONCAKE_CONFIG_PATH"] = pool.mooncake_store.config_path or mooncake_json_path_for_pool(
+                job_id, pool, self._is_ascend_platform()
+            )
+        # GPU Mooncake uses bootstrap; Ascend V2 does not.
         if mooncake_bootstrap_port is not None:
             env_vars["VLLM_MOONCAKE_BOOTSTRAP_PORT"] = str(mooncake_bootstrap_port)
 

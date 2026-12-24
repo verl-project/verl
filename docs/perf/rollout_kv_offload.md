@@ -1,6 +1,6 @@
 # Rollout KV Cache Offload via Mooncake-Store
 
-Last updated: 10/21/2026.
+Last updated: 12/21/2026.
 
 Offload prefix KV blocks from the vLLM rollout engine to a shared
 [Mooncake](https://github.com/kvcache-ai/Mooncake) store so long shared
@@ -9,18 +9,93 @@ get deduplicated across requests and rollout replicas. This also helps
 long-tail load balancing: when work migrates to idle rollout replicas, shared
 prefix KV reduces the re-prefill cost.
 
+`actor_rollout_ref.rollout.kv_cache_pool` is off by default. When it is enabled,
+verl starts one `mooncake_master` for the Ray job, writes the Mooncake JSON,
+and attaches a Store connector. A hand-written
+`engine_kwargs.vllm.kv_transfer_config` still works while `kv_cache_pool` stays
+off. The two cannot be set together.
+
 ## Setup Mooncake + vLLM
 
 Follow vLLM's official guide for installing the Mooncake client, starting a
 master, and writing the JSON config:
 **<https://docs.vllm.ai/en/latest/features/mooncake_store_connector_usage/>**
 
-The verl side only consumes whatever that doc produces — no extra steps.
+Install `mooncake-transfer-engine` on GPU or `mooncake-transfer-engine-npu` on
+NPU. With `kv_cache_pool` left off, verl only consumes the JSON from that guide.
+With `kv_cache_pool.mooncake_master.auto_start=true`, verl launches `mooncake_master` on
+the driver and writes `kv_cache_pool.mooncake_master.address`.
 
-## Enable in verl
+## Enable `kv_cache_pool`
 
-verl forwards `engine_kwargs.vllm.*` straight to `vllm serve` as CLI flags.
-To attach the Mooncake connector, set `kv_transfer_config`:
+Requirements: `rollout.name=vllm`, `enable_prefix_caching=true`, and no
+`engine_kwargs.vllm.kv_transfer_config`. `trainer.v1.trainer_mode=separate_async`
+does not support `kv_cache_pool` yet: startup rejects
+`kv_cache_pool.enabled=true` in that mode. Use `sync` or `colocate_async`, or
+leave the pool off.
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    name: vllm
+    enable_prefix_caching: true
+    kv_cache_pool:
+      enabled: true
+      mooncake_store:
+        device_name: mlx5_0
+```
+
+`rollout.enable_sleep_mode` defaults to `true`. On GPU, vLLM's
+`MooncakeStoreConnector` then requires Mooncake `protocol: rdma` (the default)
+and a non-empty `kv_cache_pool.mooncake_store.device_name`, or
+`device_name_per_gpu` in a hand-written JSON. `protocol: tcp` with sleep left
+on is rejected before the engine starts. Set `enable_sleep_mode: false`, or
+`engine_kwargs.vllm.enable_sleep_mode: false`, to keep an empty device name.
+The hyphenated `enable-sleep-mode` key overrides the same flag, and on PD so
+do `disaggregation.prefill_engine_kwargs` / `decode_engine_kwargs`. NPU does
+not use this check. `kv_cache_pool.extra_config.reuse_pd_transfer_engine: true`
+borrows the PD TransferEngine; vLLM then ignores the store JSON's protocol and
+device name, so this check is skipped.
+
+Non-PD rollout attaches one Store connector with `kv_role=kv_both`. GPU uses
+`MooncakeStoreConnector` (protocol defaults to `rdma`). NPU uses
+`AscendStoreConnector` (protocol defaults to `ascend`; `global_segment_size`
+must be 1GB-aligned). Each server receives `PYTHONHASHSEED`, `MOONCAKE_CONFIG_PATH`,
+and `VERL_RAY_JOB_ID`. Reward and teacher replicas reject the pool.
+
+Mooncake mixes Python's `hash()` of the prefix into the block key, and that hash
+follows `PYTHONHASHSEED`. The value is fixed when the Python process starts.
+Every process that computes those hashes must start with the same value. verl
+uses `0`.
+
+With `kv_cache_pool.enabled=true`, verl sets `PYTHONHASHSEED=0` on each rollout
+server actor before that process starts:
+
+- the non-PD rollout server
+- the PD prefill server
+- the PD decode server
+
+vLLM worker processes under each of those servers inherit the server environment,
+so they start with `0` as well. The trainer process, and reward or teacher
+replicas, do not join the store and do not need this setting.
+
+With PD enabled, GPU and NPU both require `disaggregation.transfer_backend: mooncake`.
+The default `nixl` is rejected while `kv_cache_pool` is on. Each prefill and each
+decode gets a `MultiConnector`: the P2P connector first, then the Store connector.
+GPU P2P stays `MooncakeConnector`. Ascend P2P is `MooncakeConnectorV2`. GPU still
+defaults to `enable_sleep_mode: true`, so `mooncake_store.device_name` is required
+there as well. Field comments live in `verl/trainer/config/rollout/rollout.yaml`.
+
+On Ascend with `kv_cache_pool.enabled=true`, vLLM `sleep()` and
+`release_kv_cache()` disconnect Mooncake peers before the engine unregisters
+KV memory. A pool drains every replica, then disconnects every replica that
+supports it, and only then sleeps or releases them.
+
+## Manual `kv_transfer_config`
+
+Leave `kv_cache_pool.enabled` false. verl forwards `engine_kwargs.vllm.*` straight
+to `vllm serve` as CLI flags. To attach the Mooncake connector, set
+`kv_transfer_config`:
 
 ```yaml
 actor_rollout_ref:
@@ -43,6 +118,24 @@ Or as a Hydra CLI override:
 +actor_rollout_ref.rollout.engine_kwargs.vllm.kv_transfer_config.kv_connector=MooncakeStoreConnector \
 +actor_rollout_ref.rollout.engine_kwargs.vllm.kv_transfer_config.kv_role=kv_both \
 +actor_rollout_ref.rollout.engine_kwargs.vllm.kv_transfer_config.kv_connector_extra_config.mooncake_config_path=/path/to/mooncake_config.json
+```
+
+verl does not set `PYTHONHASHSEED` on this path. Start the rollout server and its
+vLLM workers with `PYTHONHASHSEED=0`. `main_ppo` forwards `PYTHONHASHSEED` to Ray
+actors only when the driver process already has it. For a direct driver launch,
+export the variable in the shell that starts `main_ppo`:
+
+```bash
+export PYTHONHASHSEED=0
+```
+
+A `ray job submit` runtime env does not inherit the submit shell. Put the
+variable in the runtime environment file passed to that job, typically
+`verl/trainer/runtime_env.yaml`:
+
+```yaml
+env_vars:
+  PYTHONHASHSEED: "0"
 ```
 
 ## RL correctness: hard reset on every weight update
@@ -94,9 +187,10 @@ Things to know before enabling it:
 - **Nothing is reused across runs.** The run id is drawn per driver process, so a
   resumed job starts with a cold store.
 - **Only salt-keyed stores.** On vLLM the KV connector must key its store by
-  vLLM's block hashes: `MooncakeStoreConnector`, `OffloadingConnector` (what
-  vLLM's `kv_offloading_size` sets up), `LMCacheMPConnector` or
-  `HF3FSKVConnector`. Others, such as `LMCacheConnectorV1`, which looks blocks
+  vLLM's block hashes: `MooncakeStoreConnector`, `AscendStoreConnector`,
+  `OffloadingConnector` (what vLLM's `kv_offloading_size` sets up),
+  `LMCacheMPConnector` or `HF3FSKVConnector`. `kv_cache_pool` emits the first
+  on GPU and the second on NPU. Others, such as `LMCacheConnectorV1`, which looks blocks
   up by token ids, are rejected at startup. PD disaggregation is not supported yet.
 - **Old entries are evicted, not deleted.** The store needs an eviction policy
   (vLLM's CPU offloading, for example, evicts LRU) and room for at least one
