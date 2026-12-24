@@ -75,7 +75,8 @@ class _FakeFusedMapping:
                 flat = fused.reshape(-1).clone()
                 flat[(~flat.isnan()).nonzero(as_tuple=False).view(-1)[0]] = float("nan")
                 return {spec.group_key: flat.reshape(-1, _INPUT_WIDTH)}
-            raise RuntimeError("injected fused export failure")
+            error_type = self.fail.get("error_type", RuntimeError)
+            raise error_type("injected fused export failure")
         return {spec.group_key: fused}
 
 
@@ -363,3 +364,34 @@ def _pp_tp_worker(rank, rendezvous):
 def test_glm_fused_export_pp_placeholder_and_tp_coordinates(tmp_path):
     pytest.importorskip("megatron.core")
     mp.spawn(_pp_tp_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+
+
+def _pp_fused_probe_failure_worker(rank, rendezvous, error_type):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45))
+    try:
+        tp_groups = [dist.new_group([r]) for r in range(2)]
+        with pytest.MonkeyPatch.context() as patch:
+            engine, _, calls = _engine_and_weights(
+                patch, _KV, pp_group=dist.group.WORLD, tp_group=tp_groups[rank], owns_weights=rank == 1
+            )
+            # Fail the owner's probe on the first index build, not during a delta export.
+            if rank == 1:
+                engine._fused_fail.update(armed=True, error_type=error_type)
+
+            with pytest.raises(ValueError) as exc_info:
+                engine.prime_delta_snapshots()
+
+            target, roles, _ = _KV
+            original_error = error_type("injected fused export failure")
+            assert str(exc_info.value) == (
+                f"{target}: fused export probe on rank 1: {error_type.__name__}: {original_error}"
+            )
+            assert [role for role, _ in calls] == (list(roles) if rank == 1 else [])
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("error_type", [KeyError, AssertionError])
+def test_glm_fused_export_pp_probe_failure_reported_on_all_ranks(tmp_path, error_type):
+    pytest.importorskip("megatron.core")
+    mp.spawn(_pp_fused_probe_failure_worker, args=((tmp_path / "gloo").as_uri(), error_type), nprocs=2)

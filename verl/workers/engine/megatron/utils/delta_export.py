@@ -717,10 +717,10 @@ def _fused_slot_row(group: _FusedExportGroup) -> _FusedSlotRow:
         )
         shape = tuple(_probe_fused_group(group, inputs).shape)
         return _FusedSlotRow(group.target, group.pp_stage, shape=shape)
-    except (RuntimeError, ValueError) as exc:
-        # A group may only be locally visible on its owner stage. Report a
-        # failed joint probe in the existing metadata exchange, not before it.
-        return _FusedSlotRow(group.target, group.pp_stage, error=str(exc))
+    except Exception as exc:
+        # A group may only be locally visible on its owner stage. Report any
+        # local probe failure through the metadata exchange so all ranks raise.
+        return _FusedSlotRow(group.target, group.pp_stage, error=f"{type(exc).__name__}: {exc}")
 
 
 def _exchange_slot_tables(index: list[McoreExportRow], slot_cache: dict) -> None:
