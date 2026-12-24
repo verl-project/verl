@@ -22,8 +22,8 @@ in its row cannot change its output, and their outputs go back to the packed pos
 Under Ulysses SP the layer input is gathered first. A rank computes only the sequences that have tokens in its
 own slice, up to the end of that slice.
 
-FSDP units inside these layers, such as LoRA adapters, gather their parameters at every call. The ranks then agree
-on the number of calls first.
+FSDP units inside these layers, such as LoRA adapters under FSDP1, gather their parameters at every call. All ranks
+then agree on the number of calls first.
 """
 
 import logging
@@ -37,6 +37,7 @@ import torch.distributed as dist
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.nn.functional import all_gather
 
+from verl.workers.engine.fsdp.utils.fsdp_utils import FSDPModule
 from verl.workers.engine.fsdp.utils.ulysses import (
     get_ulysses_sequence_parallel_group,
     get_ulysses_sequence_parallel_rank,
@@ -81,7 +82,7 @@ class _PackedLayout:
         self.batches: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.restore: Optional[torch.Tensor] = None
 
-    def update(self, offsets: list[int], device: torch.device, group: Optional[dist.ProcessGroup] = None) -> None:
+    def update(self, offsets: list[int], device: torch.device, same_calls_on_all_ranks: bool = False) -> None:
         sp_size = get_ulysses_sequence_parallel_world_size()
         start, stop = 0, offsets[-1]
         if sp_size > 1:
@@ -109,17 +110,16 @@ class _PackedLayout:
             )
         self.restore = torch.cat(positions).argsort().to(device, non_blocking=True)
 
-        if group is not None:
+        if same_calls_on_all_ranks:
             # Ranks with fewer batches repeat the first token and keep nothing of it.
             calls = torch.tensor(len(self.batches), device=device)
-            dist.all_reduce(calls, op=dist.ReduceOp.MAX, group=group)
+            dist.all_reduce(calls, op=dist.ReduceOp.MAX)
             nothing = torch.zeros(0, dtype=torch.long, device=device)
             self.batches += [(nothing.new_zeros(1, 1), nothing)] * (calls.item() - len(self.batches))
 
 
-def _group_of_inner_fsdp_units(layers: list[torch.nn.Module]) -> Optional[dist.ProcessGroup]:
-    units = (module for layer in layers for module in layer.modules() if isinstance(module, FSDP))
-    return next((unit.process_group for unit in units), None)
+def _have_fsdp_units_inside(layers: list[torch.nn.Module]) -> bool:
+    return any(isinstance(module, FSDP | FSDPModule) for layer in layers for module in layer.modules())
 
 
 def _gather_packed(tensor: torch.Tensor) -> torch.Tensor:
@@ -191,7 +191,7 @@ def patch_layers_without_sequence_boundaries(model: torch.nn.Module) -> bool:
             layout.batches = []
         else:
             offsets = cu_seqlens if cu_seqlens_cpu is None else cu_seqlens_cpu
-            layout.update(offsets.tolist(), cu_seqlens.device, _group_of_inner_fsdp_units(layers))
+            layout.update(offsets.tolist(), cu_seqlens.device, _have_fsdp_units_inside(layers))
         return model_forward(*args, **kwargs)
 
     model.forward = forward

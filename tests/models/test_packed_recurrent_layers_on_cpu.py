@@ -24,6 +24,7 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from tensordict import TensorDict
+from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -33,7 +34,7 @@ from verl.workers.config.engine import FSDPEngineConfig
 from verl.workers.engine.fsdp.models import ulysses
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch, supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
-from verl.workers.engine.fsdp.utils.fsdp_utils import get_fsdp_wrap_policy
+from verl.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2, get_fsdp_wrap_policy
 from verl.workers.engine.fsdp.utils.ulysses import set_ulysses_sequence_parallel_group
 
 _COMMON = dict(
@@ -221,32 +222,42 @@ def test_ulysses_matches_one_rank(model_type):
     mp.spawn(_compare_ulysses_with_one_rank, args=(4, _free_port(), model_type), nprocs=4)
 
 
-def _train_lora_with_other_sequences_on_each_rank(rank, port):
+def _train_with_other_sequences_on_each_rank(rank, port, strategy):
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
     try:
-        model = _tiny_model("lfm2")
+        model = _tiny_model("lfm2" if strategy == "fsdp" else "qwen3_next")
         apply_monkey_patch(model)
-        model.enable_input_require_grads()
-        model = get_peft_model(model, LoraConfig(target_modules="all-linear", init_lora_weights=False))
-        batches = [_sequences(), _sequences()[:1]]  # several calls of a convolution layer on one rank, one on the other
+        if strategy == "fsdp":
+            model.enable_input_require_grads()
+            model = get_peft_model(model, LoraConfig(target_modules="all-linear", init_lora_weights=False))
+        batches = [_sequences(), _sequences()[:1]]  # several calls of a recurrent layer on one rank, one on the other
         expected = [torch.cat(_packed_log_probs(model, sequences)) for sequences in batches]
         # FSDP averages over the ranks.
         expected_norm = torch.cat([grad.flatten() / 2 for grad in _backward(model, expected).values()]).norm()
         model.zero_grad()
 
-        policy = get_fsdp_wrap_policy(model, is_lora=True)
-        fsdp_model = FSDP(model, auto_wrap_policy=policy, device_id=torch.device("cpu"), use_orig_params=False)
-        actual = torch.cat(_packed_log_probs(fsdp_model, batches[rank]))
+        if strategy == "fsdp":
+            policy = get_fsdp_wrap_policy(model, is_lora=True)
+            model = FSDP(model, auto_wrap_policy=policy, device_id=torch.device("cpu"), use_orig_params=False)
+        else:
+            config = {"wrap_policy": {"transformer_layer_cls_to_wrap": ["Linear"]}}
+            apply_fsdp2(model, {"mesh": init_device_mesh("cpu", (2,)), "reshard_after_forward": True}, config)
+        actual = torch.cat(_packed_log_probs(model, batches[rank]))
         torch.testing.assert_close(actual, expected[rank], rtol=0, atol=5e-6)
         actual.sum().backward()
-        torch.testing.assert_close(fsdp_model.clip_grad_norm_(float("inf")), expected_norm)
+        if strategy == "fsdp":
+            norm = model.clip_grad_norm_(float("inf"))
+        else:
+            norm = torch.cat([param.grad.full_tensor().flatten() for param in model.parameters()]).norm()
+        torch.testing.assert_close(norm, expected_norm)
     finally:
         dist.destroy_process_group()
 
 
-def test_lora_under_fsdp_with_other_sequences_on_each_rank():
-    """Every LoRA adapter is an FSDP unit, so the ranks have to call it equally often."""
-    mp.spawn(_train_lora_with_other_sequences_on_each_rank, args=(_free_port(),), nprocs=2)
+@pytest.mark.parametrize("strategy", ["fsdp", "fsdp2"])
+def test_fsdp_units_inside_the_layers_with_other_sequences_on_each_rank(strategy):
+    """The ranks have to call these units equally often: LoRA adapters under FSDP1, a custom wrap policy under FSDP2."""
+    mp.spawn(_train_with_other_sequences_on_each_rank, args=(_free_port(), strategy), nprocs=2)
 
 
 def test_unknown_recurrent_layers_warn(monkeypatch, caplog):
