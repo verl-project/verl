@@ -80,9 +80,8 @@ RESUME_MODE=${RESUME_MODE:-auto}
 # Verified non-eager NPU rows (VeOmni OP_REGISTRY):
 #   attention/standard          -> flash_attention_2
 #   rms_norm/{standard,unweighted} -> torch_npu
-#   rope/{deepseek_v4,full,partial,wan} -> eager
-#     (torch_npu registered but segfaults in aclnnInplacePartialRotaryMulGetWorkspaceSize
-#      on Ascend 950PR / CANN 9.2.1 during first forward; only non-eager rope backend today)
+#   rope/deepseek_v4            -> cann (CANN 9.3.0+ inplace_partial_rotary_mul)
+#   rope/full (vision)          -> torch_npu
 #   dsa_attention/deepseek_v4   -> cann
 #   dsa_indexer/deepseek_v41    -> cann
 #   moe_experts/standard        -> fused_npu
@@ -99,9 +98,8 @@ DSA_ATTN_IMPL=${DSA_ATTN_IMPL:-cann}
 MHC_IMPL=${MHC_IMPL:-tilelang}
 ENGRAM_IMPL=${ENGRAM_IMPL:-tilelang}
 MOE_ROUTER_IMPL=${MOE_ROUTER_IMPL:-tilelang}
-# Override with ROPE_IMPL=torch_npu once InplacePartialRotaryMul is fixed on this stack.
-ROPE_IMPL=${ROPE_IMPL:-eager}
-ROPE_VISION_IMPL=${ROPE_VISION_IMPL:-eager}
+ROPE_IMPL=${ROPE_IMPL:-cann}
+ROPE_VISION_IMPL=${ROPE_VISION_IMPL:-torch_npu}
 
 # Per-family QAT toggle (Ascend NPU TileLang FP8/FP4 quantizers).
 # DeepSeek-V4.1 uses 32x32 FP8 blocks for dense/shared projections and FP4 for routed experts.
