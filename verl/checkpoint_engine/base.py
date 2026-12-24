@@ -452,6 +452,15 @@ class RolloutPoolHandle:
     async def resume_generation(self):
         await self._manager.resume_generation_pool.remote(self.name)
 
+    async def pause_pd_generation(self):
+        await self._manager.pause_pd_pool.remote(self.name)
+
+    async def publish_pd_version(self, version: int | None):
+        await self._manager.publish_pd_pool.remote(version, self.name)
+
+    async def continue_pd_generation(self):
+        await self._manager.continue_pd_pool.remote(self.name)
+
     async def release_kv_cache(self):
         await self._manager.release_kv_cache_pool.remote(self.name)
 
@@ -712,6 +721,46 @@ class CheckpointEngineManager:
             return
         await asyncio.gather(*[r.resume_kv_cache() for r in self.replicas])
 
+    async def _separated_pd_pool(self) -> RolloutPoolHandle | None:
+        """The rollout pool handle when it owns a separated PD pool, else ``None``.
+
+        Separated PD replaces the abort/resume bracket of a weight update with the
+        freeze -> drain -> quiesce -> publish -> continue transaction: engines keep
+        running while prefill drains its KV exports, and admission reopens only
+        after the new weight version is published.
+        """
+        if self._rollout_pool is None:
+            if any(hasattr(r, "get_pd_role_handles") for r in self.replicas):
+                raise NotImplementedError(
+                    "separated PD weight updates require the replicas to live in an "
+                    "LLMServerManager pool (rollout=RolloutPoolHandle)"
+                )
+            return None
+        state = await self._rollout_pool.get_pd_generation_state()
+        return self._rollout_pool if state.get("separated") else None
+
+    async def _quiesce_rollout(self, pd_pool: RolloutPoolHandle | None):
+        """Stop generation before a weight transfer, releasing KV cache memory."""
+        if pd_pool is not None:
+            await pd_pool.pause_pd_generation()
+        else:
+            await self.abort_replicas()
+        await self.release_kv_cache_replicas()
+
+    async def _restart_rollout(self, pd_pool: RolloutPoolHandle | None, global_steps: int | None):
+        """Reopen generation after a successful weight transfer.
+
+        Separated PD publishes the version the engines now hold before reopening,
+        so every admitted request is served on exactly that version. On any failure
+        nothing here runs: the pool stays paused until the update is retried.
+        """
+        await self.resume_kv_cache_replicas()
+        if pd_pool is not None:
+            await pd_pool.publish_pd_version(global_steps)
+            await pd_pool.continue_pd_generation()
+        else:
+            await self.resume_generation_replicas()
+
     @staticmethod
     def _merge_sync_metrics(results: list[Any]) -> dict[str, Any]:
         sync_metrics = {}
@@ -779,12 +828,12 @@ class CheckpointEngineManager:
             return {}
 
         is_colocated = bool(getattr(self.backend_cls, "is_colocated", False))
+        pd_pool = None if is_colocated else await self._separated_pd_pool()
         if is_colocated:
             if wake_servers:
                 await asyncio.gather(*[h.wake_up.remote(tags=["weights"]) for h in wake_servers])
         else:
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
+            await self._quiesce_rollout(pd_pool)
 
         n = self.actor_wg.world_size
         await asyncio.gather(
@@ -805,8 +854,7 @@ class CheckpointEngineManager:
             if wake_servers:
                 await asyncio.gather(*[h.wake_up.remote(tags=["kv_cache"]) for h in wake_servers])
         else:
-            await self.resume_kv_cache_replicas()
-            await self.resume_generation_replicas()
+            await self._restart_rollout(pd_pool, global_steps)
         return self._merge_sync_metrics(results)
 
     async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
@@ -829,8 +877,7 @@ class CheckpointEngineManager:
             # Coupled transports allocate receive buffers and start collectives in
             # build_process_group(), so preserve the original ordering: quiesce
             # rollout and release its KV cache before either of those operations.
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
+            await self._quiesce_rollout(await self._separated_pd_pool())
 
         # 2. build process group
         self.build_process_group(rollout)
@@ -862,14 +909,14 @@ class CheckpointEngineManager:
         global_steps: int | None,
     ):
         """Install a published weight version on rollout workers."""
+        pd_pool = None
         if self.backend_cls.support_publish_weights:
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
+            pd_pool = await self._separated_pd_pool()
+            await self._quiesce_rollout(pd_pool)
 
         self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
         results = await asyncio.gather(*trainer_published, *rollout_committed)
-        self._weights_dirty = False
         self._applied_global_steps = global_steps
 
         await asyncio.gather(
@@ -877,8 +924,19 @@ class CheckpointEngineManager:
             *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
         )
 
-        await self.resume_kv_cache_replicas()
-        await self.resume_generation_replicas()
+        if pd_pool is not None:
+            # Separated PD publishes the version while paused and reopens only after:
+            # _weights_dirty stays set until the publish lands, so a later
+            # resume_generation_replicas cannot reopen a pool whose engines hold
+            # weights that no published version describes yet.
+            await self.resume_kv_cache_replicas()
+            await pd_pool.publish_pd_version(global_steps)
+            self._weights_dirty = False
+            await pd_pool.continue_pd_generation()
+        else:
+            self._weights_dirty = False
+            await self.resume_kv_cache_replicas()
+            await self.resume_generation_replicas()
         return self._merge_sync_metrics(results[: self.actor_wg.world_size])
 
 

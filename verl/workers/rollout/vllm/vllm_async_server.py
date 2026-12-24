@@ -201,6 +201,12 @@ class vLLMHttpServer:
         self._pd_prefill_side_channel_port: Optional[int] = None
         self._pd_prefill_engine_id: Optional[str] = None
         self._pd_peer_idx: int = 0
+        # Separated PD ("deployment='separated'"): weight-version fence and per-request
+        # bookkeeping for the client-orchestrated P -> D transport. All empty/unset for
+        # ordinary replicas and single-node PD.
+        self._pd_policy_version: Optional[int] = None
+        self._pd_active_requests: dict[str, float] = {}
+        self._pd_native_request_ids: dict[str, Any] = {}
         self._placement_group = placement_group
 
         if placement_group is None:
@@ -696,13 +702,65 @@ class vLLMHttpServer:
         priority: int = 0,
         kv_transfer_params: Optional[dict] = None,
         session_id: Optional[str] = None,
+        expected_policy_version: Optional[int] = None,
     ) -> TokenOutput:
         """Generate sequence with token-in-token-out.
 
         Args:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
+            expected_policy_version: Separated PD only. The weight version the caller
+                pinned this segment to; a mismatch with this server's published version
+                returns an aborted output marked ``pd_stale`` so the driver re-reads the
+                version and retries on the current policy.
         """
+        if self._pd_policy_version is not None and (
+            expected_policy_version is not None and expected_policy_version != self._pd_policy_version
+        ):
+            logger.info(
+                "stale PD request %s: expected policy version %s, server publishes %s",
+                request_id,
+                expected_policy_version,
+                self._pd_policy_version,
+            )
+            return TokenOutput(
+                token_ids=[],
+                log_probs=None,
+                routed_experts=None,
+                stop_reason="aborted",
+                extra_fields={"global_steps": self.global_steps, "pd_stale": True},
+            )
+        if self._disaggregation_role != "null":
+            self._pd_active_requests[request_id] = time.monotonic()
+        try:
+            return await self._generate(
+                prompt_ids,
+                sampling_params,
+                request_id,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+                mm_processor_kwargs=mm_processor_kwargs,
+                priority=priority,
+                kv_transfer_params=kv_transfer_params,
+                session_id=session_id,
+            )
+        finally:
+            self._pd_active_requests.pop(request_id, None)
+
+    async def _generate(
+        self,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        request_id: str,
+        image_data: Optional[list[Any]] = None,
+        video_data: Optional[list[Any]] = None,
+        audio_data: Optional[list[Any]] = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        priority: int = 0,
+        kv_transfer_params: Optional[dict] = None,
+        session_id: Optional[str] = None,
+    ) -> TokenOutput:
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,
@@ -1110,7 +1168,9 @@ class vLLMHttpServer:
         # weights; with no connector it is a no-op success. Under "salt" those entries
         # are unreachable through their old salt, so the store, which other replicas may
         # still be reading and writing, is left intact.
-        await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        return await self.engine.reset_prefix_cache(
+            reset_connector=self.config.external_kv_cache_invalidation == "reset"
+        )
 
     @RLInsightLogger.trace_state_decorator(
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1387,6 +1447,89 @@ class vLLMHttpServer:
         await self.resume_engine_generation()
         await self.open_submission_gate()
 
+    # ── separated PD control plane ("disaggregation.deployment='separated'") ──
+
+    async def pd_freeze_generation(self):
+        """Close request admission; engines keep running so in-flight KV exports finish.
+
+        First half of the separated-PD pause: past-the-gate requests are waited out
+        through the admission barrier, but nothing is aborted and no engine is paused.
+        """
+        if self.node_rank != 0:
+            return
+        self._submission_paused = True
+        self._rejecting = False
+        self._resume_event.clear()
+        deadline = time.monotonic() + _GATE_BARRIER_TIMEOUT_S
+        while self._admitting > 0:
+            if time.monotonic() > deadline:
+                logger.warning(
+                    "PD freeze barrier timed out with %d admission(s) in flight; the quiesce will abort them",
+                    self._admitting,
+                )
+                break
+            await asyncio.sleep(0.01)
+
+    async def pd_quiesce_generation(self, timeout: float):
+        """Abort in-flight requests, pause the engines and wait for the drain.
+
+        Admission stays closed. Raises on timeout so the weight-update transaction
+        fails closed: a partially quiesced server group must never be resumed into.
+        """
+        if self.node_rank != 0:
+            return
+        await asyncio.wait_for(self.abort_all_requests(reset_prefix_cache=False), timeout=timeout)
+
+    async def pd_interrupt_requests(self, request_ids: Optional[list[str]] = None) -> dict[str, int]:
+        """Abort the given in-flight requests (``None``: every current one).
+
+        Only the ids passed in are touched, so one cancelling caller cannot abort
+        another caller's requests. Returns the number of requests aborted.
+        """
+        if self.node_rank != 0:
+            return {"aborted_count": 0}
+        processor = self.engine.output_processor
+        if request_ids is None:
+            ids = list(processor.request_states)
+            parent_ids = [pid for pid in processor.parent_requests if pid not in processor.request_states]
+        else:
+            wanted = set(request_ids)
+            ids = [rid for rid in processor.request_states if rid in wanted]
+            parent_ids = [pid for pid in processor.parent_requests if pid in wanted]
+        # Map caller ids onto vLLM's native request ids when the engine re-keyed them.
+        native = [self._pd_native_request_ids.get(rid, rid) for rid in ids]
+        if not native and not parent_ids:
+            return {"aborted_count": 0}
+        await self.engine.abort([*native, *parent_ids], internal=True)
+        return {"aborted_count": len(native)}
+
+    async def pd_publish_policy_version(self, version: Optional[int]):
+        """Record the weight version the engines now hold. Legal only while paused.
+
+        Called between "weights installed" and "admission reopened" of a separated-PD
+        weight update, so every request admitted afterwards runs on exactly this
+        version and the transport's stale check can trust it.
+        """
+        if self.node_rank != 0:
+            return
+        if not self._submission_paused:
+            raise RuntimeError(
+                "pd_publish_policy_version requires a paused server; the weight-update transaction "
+                "must publish between quiesce and continue"
+            )
+        self._pd_policy_version = version
+        logger.info("PD policy version published: %s", version)
+
+    async def pd_get_state(self) -> dict[str, Any]:
+        """Observability snapshot of this separated-PD server."""
+        return {
+            "role": self._disaggregation_role,
+            "paused": self._submission_paused,
+            "policy_version": self._pd_policy_version,
+            "active_requests": len(self._pd_active_requests),
+            "global_steps": self.global_steps,
+        }
+
     async def _park_until_admitted(self, request_id: str) -> Optional[TokenOutput]:
         """Wait out a closed gate, or fail the request when the gate rejects late arrivals.
 
@@ -1449,6 +1592,9 @@ class vLLMHttpServer:
             # Landed in the engine: a pause from here on covers this request.
             admitted = True
             self._admitting -= 1
+            # The collector holds vLLM's internal request id, which may differ from the
+            # caller's: pd_interrupt_requests cancels by caller id through this map.
+            self._pd_native_request_ids[request_id] = queue.request_id
 
             # Drain the per-request collector exactly as AsyncLLM.generate() does.
             finished = False
@@ -1473,6 +1619,8 @@ class vLLMHttpServer:
                 self._admitting -= 1
             if queue is not None:
                 queue.close()
+            self._pd_active_requests.pop(request_id, None)
+            self._pd_native_request_ids.pop(request_id, None)
         return final_res
 
     async def abort_request(self, request_id: str, reset_prefix_cache: bool = True) -> dict[str, Any]:

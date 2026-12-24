@@ -60,6 +60,7 @@ class ServerAdapter(BaseRollout):
         model_config: HFModelConfig,
         device_mesh: DeviceMesh,
         replica_rank: int = -1,
+        pd_role: Optional[str] = None,
     ):
         super().__init__(config, model_config, device_mesh)
         self.server_handle: ray.actor.ActorHandle = None
@@ -93,7 +94,26 @@ class ServerAdapter(BaseRollout):
         self._pd_role: Optional[str] = None
         self._pd_server_index: Optional[int] = None
         self._pd_tp_local_rank: Optional[int] = None
-        if disagg is not None and getattr(disagg, "enabled", False):
+        self._pd_separated = pd_role is not None
+        if pd_role is not None:
+            # deployment='separated': this worker group IS one single-role engine on its
+            # own cards, and the replica class hands the role down -- no footprint
+            # arithmetic. Ranks 0..role_tp-1 map one-to-one onto the engine.
+            if pd_role not in ("prefill", "decode"):
+                raise ValueError(f"pd_role must be 'prefill' or 'decode', got {pd_role!r}")
+            self._pd_role = pd_role
+            self._pd_server_index = 0
+            self._pd_tp_local_rank = self.rollout_rank % self.config.tensor_model_parallel_size
+            self._has_server = self._pd_tp_local_rank == 0
+            logger.info(
+                "vllm separated-PD ServerAdapter: rank=%d replica=%d role=%s tp_local=%d has_server=%s",
+                rank,
+                self.replica_rank,
+                self._pd_role,
+                self._pd_tp_local_rank,
+                self._has_server,
+            )
+        elif disagg is not None and getattr(disagg, "enabled", False):
             prefill_span = prefill_tp * disagg.prefill_replicas
             footprint = prefill_span + disagg.decode_replicas * decode_tp
             local = self.rollout_rank % footprint
@@ -152,7 +172,15 @@ class ServerAdapter(BaseRollout):
         # Lazy init http server adapter because http server is launched after hybrid engine.
         if self.server_handle is None:
             prefix = self._get_server_name_prefix()
-            if self._pd_role == "prefill":
+            if self._pd_separated:
+                # deployment='separated': each replica holds exactly one engine, named
+                # server_{rank}_0 (prefill) / server_decode_{rank}_0 (decode).
+                actor_name = (
+                    f"{prefix}server_decode_{self.replica_rank}_0"
+                    if self._pd_role == "decode"
+                    else f"{prefix}server_{self.replica_rank}_0"
+                )
+            elif self._pd_role == "prefill":
                 if self.config.disaggregation.prefill_replicas == 1:
                     actor_name = f"{prefix}server_{self.replica_rank}_0"
                 else:
