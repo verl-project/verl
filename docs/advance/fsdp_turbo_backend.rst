@@ -352,6 +352,44 @@ matches its old-policy forward on all valid response tokens.
 
    bash tests/special_npu/run_qwen4_35b_fsdp_turbo.sh
 
+Optional MXFP8 reuse on Ascend
+------------------------------
+
+The following options default to off. They require a compatible FSDPTurbo
+weight cache and torchao-ascend QKV reuse and staging support. For an
+existing MXFP8 low-precision AllGather setup with CPU offload and native
+FSDP, add these Hydra overrides to the training command:
+
+.. code-block:: bash
+
+   ++actor_rollout_ref.actor.fsdp_config.reuse_mxfp8_qkv_inputs=True \
+   ++actor_rollout_ref.actor.fsdp_config.weight_quant_cache_enabled=True \
+   ++actor_rollout_ref.actor.fsdp_config.weight_quant_cache_max_bytes=536870912 \
+   ++actor_rollout_ref.actor.fsdp_config.linear_pre_h2d_cache=True \
+   ++actor_rollout_ref.actor.fsdp_config.turbo_config.quantization.quantization_plan.extra_args.expert_pre_h2d_cache=True
+
+For the reference engine, use the same options under
+``actor_rollout_ref.ref.fsdp_config``. QKV reuse lasts for one attention
+call. Each engine releases cached weights on leaving a forward/backward
+batch, including on exceptions. Actor log probability recomputation and
+actor update use separate windows. An enabled cache has no byte limit by
+default. Set a positive per-engine byte budget to limit retained entries.
+The example uses 512 MiB. Disable both staging options before disabling
+the weight cache. Staging can skip local copies on cache hits without
+changing the AllGather schedule.
+
+For compressed-tensors rollout, two independent options are available:
+
+* ``++actor_rollout_ref.rollout.mxfp8_export_bf16=True`` converts NPU FP32
+  weights to BF16 before MXFP8 compression. It leaves the master parameters
+  and the scale rounding algorithm unchanged.
+* ``++actor_rollout_ref.rollout.ep_local_expert_export=True`` filters packed
+  Qwen3.5 MoE weights before compression for one static vLLM EP8 replica
+  (TP/DP of 1/8, 2/4 or 4/2, PP1). The receiver must report the same
+  ownership across 40 layers with 32 contiguous experts per endpoint.
+  Unsupported layouts fall back to full export. A failed layout RPC
+  propagates to all senders. This option does not skip DTensor gathers.
+
 Source of truth
 ---------------
 

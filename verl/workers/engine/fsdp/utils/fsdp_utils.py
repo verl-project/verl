@@ -1306,7 +1306,7 @@ def get_sharding_strategy(device_mesh, zero3_enable=True):
     return sharding_strategy
 
 
-def unfuse_moe_params(weights, model_type: str | None = None):
+def unfuse_moe_params(weights, model_type: str | None = None, local_expert_ids=None):
     """Expand Transformers 5 packed MoE expert tensors to vLLM checkpoint keys.
 
     Transformers 5 stores Qwen-style MoE experts as packed 3D parameters:
@@ -1328,14 +1328,20 @@ def unfuse_moe_params(weights, model_type: str | None = None):
         if name.endswith(".mlp.experts.gate_up_proj") and tensor.dim() == 3:
             gate, up = tensor.chunk(2, dim=1)
             base = name.removesuffix(".gate_up_proj")
-            for expert_id in range(tensor.size(0)):
+            expert_ids = (
+                range(tensor.size(0)) if local_expert_ids is None or tensor.size(0) != 256 else local_expert_ids
+            )
+            for expert_id in expert_ids:
                 yield f"{base}.{expert_id}.gate_proj.weight", gate[expert_id].contiguous()
                 yield f"{base}.{expert_id}.up_proj.weight", up[expert_id].contiguous()
             continue
 
         if name.endswith(".mlp.experts.down_proj") and tensor.dim() == 3:
             base = name.removesuffix(".down_proj")
-            for expert_id in range(tensor.size(0)):
+            expert_ids = (
+                range(tensor.size(0)) if local_expert_ids is None or tensor.size(0) != 256 else local_expert_ids
+            )
+            for expert_id in expert_ids:
                 yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
             continue
 

@@ -221,6 +221,19 @@ class CompressedTensorsWeightQuantizer:
     outputs. Everything else passes through unchanged.
     """
 
+    mxfp8_export_bf16 = False
+
+    def _export_input(self, tensor: torch.Tensor, scheme: "QuantizationScheme") -> torch.Tensor:
+        """Match the training operand precision without changing the quantization backend."""
+        if (
+            self.mxfp8_export_bf16
+            and tensor.device.type == "npu"
+            and tensor.dtype == torch.float32
+            and _preset_of(scheme) == ("MXFP8", None)
+        ):
+            return tensor.to(torch.bfloat16)
+        return tensor
+
     def __init__(self, ct_config: Mapping[str, Any]):
         self.ignore = list(ct_config.get("ignore") or [])
         self.schemes = _group_schemes(ct_config)
@@ -247,7 +260,9 @@ class CompressedTensorsWeightQuantizer:
             if rows % 2 or (rows // 2) % block_rows:
                 raise ValueError(f"gate/up rows ({rows // 2}) must be divisible by FP8 block rows ({block_rows})")
 
-        for output_name, value in _unpack_compressed_experts(name, _compress_weight(tensor, scheme)):
+        for output_name, value in _unpack_compressed_experts(
+            name, _compress_weight(self._export_input(tensor, scheme), scheme)
+        ):
             prefix, key = output_name.rsplit(".", 1)
             yield f"{prefix}.{self._compressed_key(key)}", value
 
@@ -280,7 +295,7 @@ class CompressedTensorsWeightQuantizer:
                 yield name, tensor
                 continue
             prefix = name[: -len("weight")]
-            for key, value in _compress_weight(tensor, scheme).items():
+            for key, value in _compress_weight(self._export_input(tensor, scheme), scheme).items():
                 yield prefix + self._compressed_key(key), value
 
 
@@ -570,6 +585,7 @@ def dispatch_rollout_weight_quantizer(
             quantizer = SGLangMxfp8WeightQuantizer(quantization_config)
         else:
             quantizer = CompressedTensorsWeightQuantizer(quantization_config)
+            quantizer.mxfp8_export_bf16 = getattr(rollout_config, "mxfp8_export_bf16", False)
     elif "fp8" in quant_method:
         qat_modes = {"fp8"}
         quantizer = Fp8ConfigWeightQuantizer(quantization_config, model_types=model_types)
