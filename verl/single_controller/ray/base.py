@@ -262,9 +262,9 @@ def extract_pg_from_exist(
 ) -> list:
     src_pgs = [
         pg
-        for role_name, resource_pool in resource_pools.items()
-        for pg in resource_pool.get_placement_groups()
+        for role_name, src_pool in resource_pools.items()
         if role_name in src_role_names
+        for pg in src_pool.get_placement_groups()
     ]
 
     sorted_src_pgs = sorted(src_pgs, key=lambda pg: pg.bundle_count, reverse=True)
