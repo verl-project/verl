@@ -192,6 +192,25 @@ def test_compute_moe_lb_metrics_accumulates_until_interval():
     assert accumulator.total_assignments() == 0
 
 
+def test_compute_moe_lb_metrics_ignores_samples_without_captured_routes():
+    """A sample whose routes were never captured is zero-filled; its rows are not assignments to expert 0."""
+    accumulator = RolloutMoELoadBalanceMetricsAccumulator(model_config={"num_experts": 4})
+    captured = torch.tensor([[[1]], [[2]], [[3]]])
+    batch = SimpleNamespace(
+        batch={
+            "routed_experts": torch.stack([captured, torch.zeros_like(captured)]),
+            "response_mask": torch.ones(2, 3, dtype=torch.bool),
+            "routed_experts_available": torch.tensor([True, False]),
+        }
+    )
+
+    metrics = compute_moe_lb_metrics(batch, moe_lb_metrics_interval=1, global_steps=1, accumulator=accumulator)
+
+    # Counts [0, 1, 1, 0]: the last response row is never counted. Expert 0 alone would give max_vio 3.
+    assert metrics["rollout/moe/routed_expert_assignments"] == 2
+    assert math.isclose(metrics["rollout/moe/max_vio/layer_0"], 1.0)
+
+
 def test_get_metric_data_with_optional_routed_experts_falls_back():
     calls = []
 
