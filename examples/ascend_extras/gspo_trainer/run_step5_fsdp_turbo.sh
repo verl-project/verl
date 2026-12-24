@@ -24,7 +24,6 @@ ENABLE_R3=${ENABLE_R3:-true}
 MOE_NUM_EXPERTS=${MOE_NUM_EXPERTS:-352}
 USE_SWAP_ADAMW=${USE_SWAP_ADAMW:-true}
 USE_SWAP_PIN_MEMORY=${USE_SWAP_PIN_MEMORY:-False}
-USE_REMOVE_PADDING=${USE_REMOVE_PADDING:-true}
 
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-128}
 VAL_BATCH_SIZE=${VAL_BATCH_SIZE:-300}
@@ -76,12 +75,6 @@ if [[ "${ENABLE_R3}" == "true" ]]; then
     ROUTER_REPLAY_MODE="R3"
 fi
 
-USE_DEEPEP_LAYOUT=False
-if [[ "${EP_DISPATCHER}" == "deepep" || "${EP_DISPATCHER}" == "custom_deepep_forward" || "${EP_DISPATCHER}" == "custom_native_deepep_mc2_forward" ]]; then
-    EP_DISPATCHER="custom_deepep_forward"
-    USE_DEEPEP_LAYOUT=True
-fi
-
 DATA=(
     algorithm.adv_estimator=grpo
     algorithm.use_kl_in_reward=False
@@ -100,7 +93,7 @@ DATA=(
 MODEL=(
     actor_rollout_ref.model.external_lib=fsdp_turbo.models.step.step5:register_step5_hf
     actor_rollout_ref.model.path="${MODEL_PATH}"
-    actor_rollout_ref.model.use_remove_padding=${USE_REMOVE_PADDING}
+    actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.use_fused_kernels=False
     actor_rollout_ref.model.use_liger=False
     actor_rollout_ref.model.enable_gradient_checkpointing=False
@@ -108,7 +101,6 @@ MODEL=(
     +actor_rollout_ref.model.override_config.attn_implementation=eager
     +actor_rollout_ref.model.override_config.freeze_vision_encoder=True
     +actor_rollout_ref.model.override_config.freeze_vision_projector=True
-    +actor_rollout_ref.model.override_config.use_deepep_layout=${USE_DEEPEP_LAYOUT}
     +actor_rollout_ref.model.override_config.text_config.ops.flash_attention=ascendc
     +actor_rollout_ref.model.override_config.text_config.ops.block_sparse_attention_tnd=ascendc
     +actor_rollout_ref.model.override_config.text_config.ops.select_indexer_regions=ascendc
@@ -122,6 +114,11 @@ MODEL=(
     +actor_rollout_ref.model.override_config.text_config.use_dsa_hybrid_prefix_fast_path=True
     +actor_rollout_ref.model.override_config.text_config.enable_dsa_aux_loss=False
 )
+
+if [[ "${EP_DISPATCHER}" == "deepep" || "${EP_DISPATCHER}" == "custom_deepep_forward" || "${EP_DISPATCHER}" == "custom_native_deepep_mc2_forward" ]]; then
+    EP_DISPATCHER="custom_deepep_forward"
+    MODEL+=(+actor_rollout_ref.model.override_config.use_deepep_layout=True)
+fi
 
 ACTOR=(
     actor_rollout_ref.actor.strategy=fsdp_turbo
@@ -197,7 +194,6 @@ for role in actor ref; do
         "+${turbo}.distributed.fsdp_plan.prefetch_wait_a2a=True"
 
         "+${turbo}.distributed.ep_plan.dispatcher=${EP_DISPATCHER}"
-        "+${turbo}.distributed.ep_plan.use_swiglu=False"
         "+${turbo}.distributed.ep_plan.reuse_dispatch_splits=True"
         "+${turbo}.distributed.ep_plan.fixed_router=False"
         "+${turbo}.distributed.ep_plan.enable_efsdp_prefetch=False"

@@ -163,6 +163,8 @@ def test_launch_script_composes_cleanly_with_hydra(step5_launch_config):
     assert cfg.model.external_lib == "fsdp_turbo.models.step.step5:register_step5_hf"
     assert not cfg.model.use_fused_kernels and not cfg.model.use_liger
     assert cfg.model.override_config.attn_implementation == "eager"
+    assert cfg.model.use_remove_padding is True
+    assert "use_deepep_layout" not in cfg.model.override_config
     turbo_dict = OmegaConf.to_container(cfg.actor.fsdp_config.turbo_config, resolve=True)
     modules = turbo_dict["distributed"]["fsdp_plan"]["apply_modules"]
     assert modules["model.layers.{*}"]["mp_policy"] == {
@@ -181,7 +183,7 @@ def test_step5_turbo_plan(step5_launch_config):
     cfg = step5_launch_config.actor_rollout_ref
     turbo_dict = OmegaConf.to_container(cfg.actor.fsdp_config.turbo_config, resolve=True)
     parsed_turbo = _dict_to_dataclass(FSDPTurboConfig, turbo_dict)
-    assert parsed_turbo.distributed.ep_plan.use_swiglu is False
+    assert parsed_turbo.distributed.ep_plan.use_swiglu is True
     assert parsed_turbo.distributed.ep_plan.dispatcher == "all2all"
     assert parsed_turbo.distributed.fully_shard_parallel_size == 64
     assert parsed_turbo.distributed.expert_parallel_size == 16
