@@ -19,7 +19,7 @@ Multi-turn SFT dataset that supports training on conversation data with multiple
 import logging
 import os
 import re
-from functools import wraps
+from functools import cached_property, wraps
 from typing import Any, Optional
 
 import numpy as np
@@ -35,10 +35,18 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.dataset.vision_utils import get_rope_index, process_image, process_video
 from verl.utils.misc.fs import copy_local_path_from_hdfs
 from verl.utils.misc.py_functional import convert_nested_value_to_list_recursive
+from verl.utils.tokenizer import normalize_token_ids
 from verl.utils.tokenizer.chat_template import apply_chat_template, extract_system_prompt_and_generation
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def _common_prefix_len(left: list[int], right: list[int]) -> int:
+    for i, (a, b) in enumerate(zip(left, right, strict=False)):
+        if a != b:
+            return i
+    return min(len(left), len(right))
 
 
 def once(func):
@@ -183,6 +191,25 @@ class MultiTurnSFTDataset(Dataset):
     def __len__(self):
         return len(self.messages)
 
+    @cached_property
+    def _standalone_assistant_header(self) -> list[int]:
+        # Some tokenizers encode the first role token differently after a user turn
+        # (e.g. TinyLlama). Vary the answer to isolate the header without its EOS.
+        def render(content: str) -> list[int]:
+            tokens = apply_chat_template(
+                self.tokenizer,
+                messages=[{"role": "assistant", "content": content}],
+                add_generation_prompt=False,
+                **self.apply_chat_template_kwargs,
+            )
+            return normalize_token_ids(tokens)[len(self.system_prompt) :]
+
+        first, second = render("A"), render("B")
+        if first == second:
+            # The template did not distinguish the probes. Do not mask the entire turn.
+            return []
+        return first[: _common_prefix_len(first, second)]
+
     def _process_single_message(
         self,
         index: int,
@@ -232,16 +259,19 @@ class MultiTurnSFTDataset(Dataset):
 
         if message["role"] == "assistant":
             loss_mask = torch.ones_like(attention_mask)
-            # Mask only the tokens the rendered assistant message shares with the generation prompt.
-            # Some chat templates append tokens to the generation prompt that are not part of the
-            # rendered message (e.g. ` thinking` for DeepSeek-R1-Distill), so masking by
-            # len(self.generation_prompt) would also drop the first answer tokens.
-            prompt_len = 0
-            for prompt_token, message_token in zip(self.generation_prompt, input_ids.tolist(), strict=False):
-                if prompt_token != message_token:
-                    break
-                prompt_len += 1
-            loss_mask[:prompt_len] = 0
+            # Only the first turn retains the BOS or implicit system prompt.
+            offset = 0
+            if index == 0 and input_ids[: len(self.system_prompt)].tolist() == self.system_prompt:
+                offset = len(self.system_prompt)
+
+            # A generation-only suffix (e.g. DeepSeek's <think> block) must not
+            # consume answer tokens, even when the first role token differs.
+            prompt = self.generation_prompt
+            prompt_len = _common_prefix_len(prompt, input_ids[offset : offset + len(prompt)].tolist())
+            if prompt and prompt_len == 0:
+                header = self._standalone_assistant_header
+                prompt_len = _common_prefix_len(header, input_ids[offset : offset + len(header)].tolist())
+            loss_mask[: offset + prompt_len] = 0
         else:
             loss_mask = torch.zeros_like(attention_mask)
 
