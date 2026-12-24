@@ -25,6 +25,8 @@ export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:Tr
 
 ############################### configs ################################
 
+DATA_ROOT=${DATA_ROOT:-${HDFS_ROOT:-$PWD}}
+HDFS_ROOT=${HDFS_ROOT:-$DATA_ROOT}
 MODEL_PATH=${MODEL_PATH:-$HDFS_ROOT/model/DeepSeek-V4-Flash}
 NNODES=${NNODES:-2}
 NGPUS_PER_NODE=${NGPUS_PER_NODE:-8}
@@ -200,7 +202,6 @@ ROLLOUT=(
     actor_rollout_ref.rollout.enable_rollout_routing_replay=True
     actor_rollout_ref.rollout.enable_chunked_prefill=True
     actor_rollout_ref.rollout.enable_prefix_caching=True
-    actor_rollout_ref.rollout.use_dynamic_bsz=True
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${PPO_MAX_TOKEN_LEN_PER_GPU}
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1
