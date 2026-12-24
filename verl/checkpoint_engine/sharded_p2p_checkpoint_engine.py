@@ -97,7 +97,7 @@ RANK_LOCAL = "rank_local_named_tensors"
 
 
 def _resolve_zmq_bind_ip() -> str:
-    env_ip = os.getenv("VERL_ZMQ_IP") or os.getenv("VERL_P2P_HOST")
+    env_ip = os.getenv("VERL_ZMQ_IP")
     if env_ip:
         return env_ip.strip("[]")
     try:
@@ -107,6 +107,9 @@ def _resolve_zmq_bind_ip() -> str:
             return ray.util.get_node_ip_address().strip("[]")
     except Exception:  # noqa: BLE001
         pass
+    p2p_host = os.getenv("VERL_P2P_HOST")
+    if p2p_host:
+        return p2p_host.strip("[]")
     return "127.0.0.1"
 
 
@@ -425,16 +428,15 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         )
 
     def _drop_stale_traffic(self) -> None:
-        """Quiesce leftover transfers and drop stale messages/notifications from a failed sync.
+        """Quiesce local transfers and drop stale messages/notifications from a failed sync.
 
-        The manager returns as soon as one side fails, so the other side may still be running;
-        ``finalize`` waits for every outstanding P2P WRITE to stop touching staging memory (or fails
-        ``prepare`` if one is still running at the deadline) before the staging buffers are reused,
-        and each retry advances ``_attempt`` so delayed notifications or ZMQ messages cannot match
-        the new sync.
+        Unlike :meth:`finalize`, this intentionally keeps existing staging buffers registered so a
+        concurrent retry ``prepare()`` on a receiver cannot unregister memory targeted by a remote
+        trainer's still-draining one-sided WRITE. Each retry advances ``_attempt`` so delayed
+        notifications or ZMQ messages cannot match the new sync.
         """
         # prepare runs on the actor's event loop, so the old task cannot poll again before it unwinds
-        self.finalize()
+        self._quiesce_sync()
         if self.channel is not None:
             self.channel.drop_all()
 
@@ -623,8 +625,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             f"num_trainers={num_trainers}, attempt={self._attempt}, new_order={new_order}"
         )
 
-    def finalize(self) -> None:
-        """Cancel any active sync task, quiesce in-flight P2P WRITEs, and clear parked notifications."""
+    def _quiesce_sync(self) -> None:
+        """Cancel any active sync task, quiesce local in-flight P2P WRITEs, and clear parked notifications."""
         current = None
         try:
             current = asyncio.current_task()
@@ -632,8 +634,14 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             pass
         if self._sync_task is not None and not self._sync_task.done() and self._sync_task is not current:
             self._sync_task.cancel()
+        if self._sync_task is not current:
+            self._sync_task = None
         self._quiesce_inflight()
         self._notifs = {}
+
+    def finalize(self) -> None:
+        """Quiesce local transfers and release ephemeral staging buffers when supported by the transport."""
+        self._quiesce_sync()
         if self.ephemeral_buffers and self.bufs:
             if self.p2p is not None and not self.p2p.supports_reregister:
                 if not self._warned_ephemeral_unsupported:
@@ -989,6 +997,14 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         assert self.role == "trainer", f"send_weights called on role={self.role}"
         assert self.p2p is not None and self.channel is not None
         self._sync_task = asyncio.current_task()
+        try:
+            return await self._send_weights_impl(engine, global_steps)
+        finally:
+            if self._sync_task is asyncio.current_task():
+                self._sync_task = None
+
+    async def _send_weights_impl(self, engine, global_steps: int | None = None) -> dict[str, float] | None:
+        assert self.p2p is not None and self.channel is not None
         t_start = time.time()
         S = self._next_sync_id(global_steps)
         gens = [self.peers[n] for n in self.peer_order]
@@ -1279,13 +1295,17 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
     # ------------------------------------------------------------------ generator side
     @torch.no_grad()
     async def receive_weights(self, global_steps: int | None = None) -> AsyncGenerator[tuple[str, torch.Tensor], None]:
-        async for name, weight in merge_weight_chunks(self._receive_chunks(global_steps), self.bucket_size):
-            yield name, weight
+        self._sync_task = asyncio.current_task()
+        try:
+            async for name, weight in merge_weight_chunks(self._receive_chunks(global_steps), self.bucket_size):
+                yield name, weight
+        finally:
+            if self._sync_task is asyncio.current_task():
+                self._sync_task = None
 
     async def _receive_chunks(self, global_steps: int | None) -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
         assert self.role == "rollout", f"receive_weights called on role={self.role}"
         assert self.channel is not None
-        self._sync_task = asyncio.current_task()
         S = self._next_sync_id(global_steps)
         trainers = [self.peers[n] for n in self.peer_order]
         master = trainers[0].name

@@ -633,11 +633,18 @@ def test_sharded_p2p_auto_device_switches_to_host_for_host_roce_only(monkeypatch
 
 
 def test_resolve_zmq_bind_ip_falls_back_to_p2p_host(monkeypatch):
+    import ray
+
     from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import _resolve_zmq_bind_ip
 
     monkeypatch.delenv("VERL_ZMQ_IP", raising=False)
     monkeypatch.setenv("VERL_P2P_HOST", "[10.20.30.40]")
     assert _resolve_zmq_bind_ip() == "10.20.30.40"
+
+    # Ray node IP takes precedence over VERL_P2P_HOST, while VERL_ZMQ_IP overrides both.
+    monkeypatch.setattr(ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "10.10.0.2")
+    assert _resolve_zmq_bind_ip() == "10.10.0.2"
 
     monkeypatch.setenv("VERL_ZMQ_IP", "10.99.0.1")
     assert _resolve_zmq_bind_ip() == "10.99.0.1"
@@ -684,6 +691,12 @@ def test_ephemeral_buffers_and_peer_reregistration_across_steps():
         for step in (1, 2):
             _, g_res = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=step))
             assert torch.equal(g_res[0]["model.w"], full["model.w"])
+            assert t._sync_task is None and g._sync_task is None
+            if step == 1:
+                # Retry prepare() before finalize() must keep registered buffers intact (no UAF on active DMA).
+                old_ptrs = [b.data_ptr() for b in g.bufs]
+                g.prepare()
+                assert [b.data_ptr() for b in g.bufs] == old_ptrs
             for e in (t, g):
                 e.finalize()
                 assert e.bufs == [] and e.reg_mems == [] and e.regions == []

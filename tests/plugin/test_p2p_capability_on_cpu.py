@@ -758,7 +758,7 @@ def test_hixl_unknown_peer_and_restarted_peer_same_port(hixl_env):
         target1.close()
 
 
-def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
+def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env, monkeypatch):
     fake, HixlEngine = hixl_env
     target = HixlEngine(role="target", host="127.0.0.1")
     initiator = HixlEngine(role="initiator", host="127.0.0.1", xfer_timeout=0.02, orphan_drain_timeout=0.05)
@@ -773,9 +773,6 @@ def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
         assert region.peer in initiator.engine.disconnect_calls
         assert not initiator._orphan_handles
 
-        # Re-register peer, then cancel an in-flight write and verify quiesce() drains it.
-        initiator.add_peer(target.connect_info())
-
         async def _start_and_cancel():
             task = asyncio.create_task(initiator.write_ranges(buf_mem, region, [(0, 0, 256)]))
             while not initiator._active_handles:
@@ -784,11 +781,25 @@ def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
             with pytest.raises(asyncio.CancelledError):
                 await task
 
+        # Cancelled orphan disconnects the stalled peer during quiesce() and drains cleanly.
+        initiator.add_peer(target.connect_info())
+        disconnects_before = len(initiator.engine.disconnect_calls)
         asyncio.run(_start_and_cancel())
         assert len(initiator._orphan_handles) == 1
+        initiator.quiesce(timeout=0.5)
+        assert not initiator._orphan_handles
+        assert len(initiator.engine.disconnect_calls) == disconnects_before + 1
+
+        # If a handle still remains WAITING even after disconnect(), quiesce() fails until terminal.
+        initiator.add_peer(target.connect_info())
+        asyncio.run(_start_and_cancel())
+        assert len(initiator._orphan_handles) == 1
+        orig_disconnect = initiator.engine.disconnect
+        monkeypatch.setattr(initiator.engine, "disconnect", lambda peer, timeout_in_millis=1000: fake.SUCCESS)
         with pytest.raises(RuntimeError, match="still running"):
             initiator.quiesce(timeout=0.01)
 
+        monkeypatch.setattr(initiator.engine, "disconnect", orig_disconnect)
         req = next(iter(initiator._orphan_handles))
         initiator.engine._requests[req] = [fake.TransferStatus.COMPLETED]
         initiator.quiesce(timeout=0.5)

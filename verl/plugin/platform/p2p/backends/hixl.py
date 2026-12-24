@@ -418,6 +418,7 @@ class HixlEngine(P2PEngine):
         self._connected: dict[str, _PeerRegistration] = {}
         self._active_handles: set[int] = set()
         self._orphan_handles: set[int] = set()
+        self._handle_peers: dict[int, tuple[str, _PeerRegistration]] = {}
         self._reaped_results: dict[int, tuple[str, Any]] = {}
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._closed = False
@@ -664,17 +665,20 @@ class HixlEngine(P2PEngine):
                     self._reaped_results[handle] = ("EXCEPTION", str(exc))
                 self._orphan_handles.discard(handle)
                 self._active_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
                 continue
             if param_invalid is not None and ret == param_invalid:
                 if was_active:
                     self._reaped_results[handle] = ("PARAM_INVALID", ret)
                 self._orphan_handles.discard(handle)
                 self._active_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
             elif ret != hixl.SUCCESS:
                 if was_active:
                     self._reaped_results[handle] = ("RET_ERROR", ret)
                 self._orphan_handles.discard(handle)
                 self._active_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
             else:
                 name = _status_name(st)
                 if name != "WAITING":
@@ -682,6 +686,7 @@ class HixlEngine(P2PEngine):
                         self._reaped_results[handle] = ("STATUS", name)
                     self._orphan_handles.discard(handle)
                     self._active_handles.discard(handle)
+                    self._handle_peers.pop(handle, None)
 
     async def _drain_orphan(self, handle: int) -> None:
         if self.orphan_drain_timeout <= 0:
@@ -693,17 +698,29 @@ class HixlEngine(P2PEngine):
                 ret, st = self.engine.get_transfer_status(handle)
             except Exception:
                 self._orphan_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
                 return
             if (param_invalid is not None and ret == param_invalid) or ret != hixl.SUCCESS:
                 self._orphan_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
                 return
             if _status_name(st) != "WAITING":
                 self._orphan_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
                 return
             await asyncio.sleep(0.001)
 
     def quiesce(self, timeout: float = 60.0) -> None:
         """Wait for cancelled/abandoned HIXL transfers to leave ``WAITING`` before reusing buffers."""
+        self._reap_orphans(include_active=True)
+        if not self._orphan_handles and not self._active_handles:
+            return
+        # Cancelled siblings bypass the per-transfer timeout path that disconnects the peer;
+        # tear down the stalled registration so HIXL aborts WAITING handles instead of hanging.
+        for handle in list(self._orphan_handles | self._active_handles):
+            info = self._handle_peers.get(handle)
+            if info is not None:
+                self._invalidate_registration(*info)
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             self._reap_orphans(include_active=True)
@@ -746,6 +763,7 @@ class HixlEngine(P2PEngine):
             )
 
         self._active_handles.add(req)
+        self._handle_peers[req] = (peer, registration)
         terminal = False
         deadline = time.monotonic() + self.xfer_timeout if self.xfer_timeout > 0 else None
         param_invalid = getattr(hixl, "PARAM_INVALID", None)
@@ -814,6 +832,8 @@ class HixlEngine(P2PEngine):
             self._reaped_results.pop(req, None)
             if not terminal:
                 self._orphan_handles.add(req)
+            else:
+                self._handle_peers.pop(req, None)
 
     async def read_ranges(self, mem: _HixlMem, region: RemoteRegion, ranges: Sequence[ReadRange]) -> None:
         await self._xfer_ranges("READ", mem, region, ranges)
