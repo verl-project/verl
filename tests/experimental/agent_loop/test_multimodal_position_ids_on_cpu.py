@@ -159,3 +159,132 @@ def test_hf_processor_resolves_dynamic_module_rope_class_from_auto_map(tmp_path,
     ids = torch.tensor([[1, 10, 2]], dtype=torch.long)
     pos = AgentLoopWorker._compute_position_ids(worker, ids, torch.ones_like(ids), {})
     assert pos.shape == (1, 4, 3)
+
+
+def test_hf_processor_resolves_cross_submodule_owner_over_imported_model(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import transformers
+    import transformers.dynamic_module_utils as dmu
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    from verl.utils.tokenizer import tokenizer as tok_mod
+
+    class SubmodConfig(PretrainedConfig):
+        model_type = "custom_cross_submod_vlm_test"
+
+    class UnrelatedImportedModel(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def get_rope_index(self, *args, **kwargs):
+            raise AssertionError("Should never bind unrelated imported model get_rope_index")
+
+    class CrossSubmoduleBackbone(PreTrainedModel):
+        config_class = SubmodConfig
+
+        def get_rope_index(self, input_ids, mm_token_type_ids, image_grid_thw=None, video_grid_thw=None, **kwargs):
+            del mm_token_type_ids, image_grid_thw, video_grid_thw, kwargs
+            seq_len = input_ids.shape[-1]
+            return (torch.arange(seq_len, dtype=torch.long) + 100).view(1, 1, seq_len).expand(3, 1, seq_len), None
+
+    class WrapperForConditionalGeneration(PreTrainedModel):
+        config_class = SubmodConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = CrossSubmoduleBackbone(config)
+
+        def get_rope_index(self, *args, **kwargs):
+            return self.model.get_rope_index(*args, **kwargs)
+
+    class CustomProc:
+        image_token_id = 10
+        video_token_id = 11
+
+        def __init__(self):
+            self.image_processor = type("Qwen2VLImageProcessorFast", (), {})()
+
+    backbone_mod_name = "transformers_modules.custom_cross_submod_vlm_test.backbone"
+    wrapper_mod_name = "transformers_modules.custom_cross_submod_vlm_test.modeling_wrapper"
+    UnrelatedImportedModel.__module__ = "transformers.models.fake_other.modeling_fake"
+    CrossSubmoduleBackbone.__module__ = backbone_mod_name
+    WrapperForConditionalGeneration.__module__ = wrapper_mod_name
+
+    # Put UnrelatedImportedModel first in module namespace to ensure declaration/import order cannot hijack binding.
+    wrapper_mod = SimpleNamespace(
+        UnrelatedImportedModel=UnrelatedImportedModel,
+        CrossSubmoduleBackbone=CrossSubmoduleBackbone,
+        WrapperForConditionalGeneration=WrapperForConditionalGeneration,
+    )
+    monkeypatch.setitem(
+        __import__("sys").modules, backbone_mod_name, SimpleNamespace(CrossSubmoduleBackbone=CrossSubmoduleBackbone)
+    )
+    monkeypatch.setitem(__import__("sys").modules, wrapper_mod_name, wrapper_mod)
+
+    cfg = SubmodConfig()
+    cfg.auto_map = {"AutoModelForImageTextToText": "modeling_wrapper.WrapperForConditionalGeneration"}
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda *a, **kw: CustomProc())
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **kw: cfg)
+    monkeypatch.setattr(
+        dmu,
+        "get_class_from_dynamic_module",
+        lambda class_ref, *a, **kw: getattr(wrapper_mod, class_ref.split(".")[-1]),
+    )
+
+    proc = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
+    assert proc is not None
+    vis_pos, _ = proc.get_rope_index(torch.tensor([[1, 2]]), torch.zeros((1, 2), dtype=torch.long))
+    torch.testing.assert_close(vis_pos[:, 0], torch.tensor([[100, 101], [100, 101], [100, 101]]))
+
+
+def test_hf_processor_rejects_unresolvable_delegator_and_preserves_named_processors(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+    import transformers
+    import transformers.dynamic_module_utils as dmu
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    from verl.utils.tokenizer import tokenizer as tok_mod
+
+    class OrphanConfig(PretrainedConfig):
+        model_type = "custom_orphan_delegator_vlm_test"
+
+    class OrphanDelegator(PreTrainedModel):
+        config_class = OrphanConfig
+
+        def get_rope_index(self, *args, **kwargs):
+            return self.model.get_rope_index(*args, **kwargs)
+
+    class CustomVisionProc:
+        def __init__(self):
+            self.image_processor = type("Qwen2VLImageProcessorFast", (), {})()
+
+    orphan_mod_name = "transformers_modules.custom_orphan_delegator_vlm_test.modeling_orphan"
+    OrphanDelegator.__module__ = orphan_mod_name
+    orphan_mod = SimpleNamespace(OrphanDelegator=OrphanDelegator)
+    monkeypatch.setitem(__import__("sys").modules, orphan_mod_name, orphan_mod)
+
+    cfg = OrphanConfig()
+    cfg.auto_map = {"AutoModelForCausalLM": "modeling_orphan.OrphanDelegator"}
+
+    # 1. Custom vision-expanding processor must NOT receive a broken wrapper delegating to self.model.
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda *a, **kw: CustomVisionProc())
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **kw: cfg)
+    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: OrphanDelegator)
+    with pytest.warns(UserWarning, match="Unable to unwrap delegating get_rope_index owner"):
+        assert tok_mod.hf_processor(str(tmp_path), trust_remote_code=True) is None
+
+    # 2. Named built-in processor must NOT be discarded if dynamic probe fails.
+    Gemma4Processor = type(
+        "Gemma4Processor", (), {"validate_inputs": lambda self, *a, **kw: (_ for _ in ()).throw(RuntimeError("strict"))}
+    )
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda *a, **kw: Gemma4Processor())
+    monkeypatch.setattr(
+        dmu,
+        "get_class_from_dynamic_module",
+        lambda *a, **kw: (_ for _ in ()).throw(ImportError("missing optional kernel during CPU merger")),
+    )
+    preserved = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
+    assert preserved is not None
+    assert preserved.validate_inputs() is None

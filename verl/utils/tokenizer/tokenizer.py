@@ -13,8 +13,10 @@
 # limitations under the License.
 """Utils for tokenization."""
 
+import ast
 import inspect
 import sys
+import textwrap
 import types
 import warnings
 from functools import lru_cache
@@ -241,45 +243,152 @@ def hf_tokenizer(name_or_path, correct_pad_token=True, correct_gemma2=True, **kw
     return tokenizer
 
 
-def _unwrap_rope_owner_model_class(cls):
-    """Prefer a sibling base ``*Model`` class when a wrapper class lacks or delegates ``get_rope_index``."""
+def _rope_delegation_target_attr(cls) -> str | None:
+    """Return ``attr`` when ``cls.get_rope_index`` delegates to ``self.<attr>.get_rope_index(...)``, else ``None``."""
+    rope_fn = getattr(cls, "get_rope_index", None)
+    if rope_fn is None:
+        return None
+    try:
+        src = textwrap.dedent(inspect.getsource(rope_fn))
+        tree = ast.parse(src)
+    except (OSError, TypeError, SyntaxError):
+        return None
+
+    fn_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+    if not fn_nodes or not fn_nodes[0].args.args:
+        return None
+    self_name = fn_nodes[0].args.args[0].arg
+
+    for node in ast.walk(fn_nodes[0]):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get_rope_index"
+            and isinstance(node.func.value, ast.Attribute)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == self_name
+        ):
+            return node.func.value.attr
+    return None
+
+
+def _lookup_class_expr_in_module(expr: ast.AST, mod_ns: dict) -> type | None:
+    """Resolve ``ClassName`` or ``pkg.ClassName`` / ``ClassName.from_config`` against ``mod_ns``."""
+    if isinstance(expr, ast.Name):
+        cand = mod_ns.get(expr.id)
+        return cand if isinstance(cand, type) else None
+    if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+        root = mod_ns.get(expr.value.id)
+        if isinstance(root, type):
+            return root
+        if isinstance(root, types.ModuleType) or hasattr(root, expr.attr):
+            cand = getattr(root, expr.attr, None)
+            return cand if isinstance(cand, type) else None
+    return None
+
+
+def _resolve_delegated_backbone_class(cls, attr_name: str):
+    """Resolve the concrete backbone class assigned to ``self.<attr_name>`` on ``cls``."""
     from transformers import PreTrainedModel
 
-    rope_fn = getattr(cls, "get_rope_index", None)
-    if rope_fn is not None:
-        try:
-            src = inspect.getsource(rope_fn)
-        except (OSError, TypeError):
-            src = ""
-        if "self.model.get_rope_index" not in src:
-            return cls
+    for base in cls.__mro__:
+        if base in (PreTrainedModel, object):
+            break
+        base_mod = sys.modules.get(base.__module__)
+        mod_ns = vars(base_mod) if base_mod is not None else {}
 
+        # 1. Explicit class annotation on ``cls`` / ``base`` (e.g., ``model: CustomBackboneModel``)
+        ann = getattr(base, "__annotations__", {}).get(attr_name)
+        if isinstance(ann, type) and issubclass(ann, PreTrainedModel) and ann is not cls:
+            return ann
+        if isinstance(ann, str):
+            cand = mod_ns.get(ann)
+            if isinstance(cand, type) and issubclass(cand, PreTrainedModel) and cand is not cls:
+                return cand
+
+        # 2. Exact assignment ``self.<attr_name> = BackboneCls(...)`` inside ``__init__``
+        init_fn = base.__dict__.get("__init__")
+        if init_fn is not None:
+            try:
+                init_tree = ast.parse(textwrap.dedent(inspect.getsource(init_fn)))
+            except (OSError, TypeError, SyntaxError):
+                init_tree = None
+            if init_tree is not None:
+                fn_defs = [n for n in init_tree.body if isinstance(n, ast.FunctionDef)]
+                if fn_defs and fn_defs[0].args.args:
+                    self_name = fn_defs[0].args.args[0].arg
+                    for stmt in ast.walk(fn_defs[0]):
+                        targets: list[ast.AST] = []
+                        val_node: ast.AST | None = None
+                        if isinstance(stmt, ast.Assign):
+                            targets = stmt.targets
+                            val_node = stmt.value
+                        elif isinstance(stmt, ast.AnnAssign):
+                            targets = [stmt.target]
+                            val_node = stmt.value
+                        if not isinstance(val_node, ast.Call):
+                            continue
+                        for tgt in targets:
+                            if (
+                                isinstance(tgt, ast.Attribute)
+                                and tgt.attr == attr_name
+                                and isinstance(tgt.value, ast.Name)
+                                and tgt.value.id == self_name
+                            ):
+                                cand = _lookup_class_expr_in_module(val_node.func, mod_ns)
+                                if cand is not None and issubclass(cand, PreTrainedModel) and cand is not cls:
+                                    return cand
+
+    # 3. Strict same-module unique match (excludes imported external classes) when __init__ is inherited/synthetic
     mod = sys.modules.get(cls.__module__)
-    if mod is not None:
-        for cand in vars(mod).values():
-            if (
-                isinstance(cand, type)
-                and cand is not cls
-                and issubclass(cand, PreTrainedModel)
-                and "get_rope_index" in cand.__dict__
-            ):
-                try:
-                    cand_src = inspect.getsource(cand.get_rope_index)
-                except (OSError, TypeError):
-                    cand_src = ""
-                if "self.model.get_rope_index" not in cand_src:
-                    return cand
-    return cls if rope_fn is not None else None
+    if mod is None:
+        return None
+    cls_cfg = getattr(cls, "config_class", None)
+    same_mod_candidates = []
+    for cand in vars(mod).values():
+        if (
+            isinstance(cand, type)
+            and cand is not cls
+            and cand.__module__ == cls.__module__
+            and issubclass(cand, PreTrainedModel)
+            and "get_rope_index" in cand.__dict__
+            and _rope_delegation_target_attr(cand) is None
+            and (cls_cfg is None or getattr(cand, "config_class", None) in (None, cls_cfg))
+        ):
+            same_mod_candidates.append(cand)
+    if len(same_mod_candidates) == 1:
+        return same_mod_candidates[0]
+    return None
 
 
-def _try_resolve_dynamic_rope_model_class(name_or_path, config, **kwargs):
-    """Resolve ``(model_class, handled)`` for ``trust_remote_code=True`` ``auto_map`` checkpoints."""
+def _unwrap_rope_owner_model_class(cls):
+    """Return the concrete ``*Model`` class owning a non-delegating ``get_rope_index``, or ``None``."""
+    curr = cls
+    visited: set[type] = set()
+    for _ in range(4):
+        if curr is None or curr in visited:
+            return None
+        visited.add(curr)
+        rope_fn = getattr(curr, "get_rope_index", None)
+        if rope_fn is None:
+            fallback_attr = getattr(curr, "base_model_prefix", None) or "model"
+            curr = _resolve_delegated_backbone_class(curr, fallback_attr)
+            continue
+        delegated_attr = _rope_delegation_target_attr(curr)
+        if delegated_attr is None:
+            return curr
+        curr = _resolve_delegated_backbone_class(curr, delegated_attr)
+    return None
+
+
+def _probe_dynamic_auto_map_rope(name_or_path, config, **kwargs):
+    """Probe ``config.auto_map`` for a dynamic RoPE owner without discarding built-in named processors on failure."""
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     model_type = getattr(config, "model_type", None)
     auto_map = getattr(config, "auto_map", None) or {}
     if model_type in CONFIG_MAPPING or not auto_map or not kwargs.get("trust_remote_code", False):
-        return None, False
+        return None, False, None
 
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
@@ -296,35 +405,41 @@ def _try_resolve_dynamic_rope_model_class(name_or_path, config, **kwargs):
     )
     seen_refs: set[str] = set()
     resolved_any_model = False
+    saw_unresolved_delegator = False
+    last_error: Exception | None = None
     for class_ref in candidate_refs:
         if class_ref in seen_refs:
             continue
         seen_refs.add(class_ref)
-        cls = get_class_from_dynamic_module(class_ref, name_or_path, **kwargs)
+        try:
+            cls = get_class_from_dynamic_module(class_ref, name_or_path, **kwargs)
+        except Exception as exc:
+            last_error = exc
+            continue
         resolved_any_model = True
         owner = _unwrap_rope_owner_model_class(cls)
         if owner is not None and hasattr(owner, "get_rope_index"):
-            return owner, True
+            return owner, False, None
+        if hasattr(cls, "get_rope_index"):
+            saw_unresolved_delegator = True
 
-    return None, resolved_any_model
+    if saw_unresolved_delegator:
+        return (
+            None,
+            False,
+            ValueError(f"Unable to unwrap delegating get_rope_index owner from auto_map for model_type={model_type!r}"),
+        )
+    if resolved_any_model and last_error is None:
+        return None, True, None
+    return None, False, last_error
 
 
-def _resolve_custom_rope_model_class(name_or_path, config, **kwargs):
-    """Resolve the VLM model class providing ``get_rope_index`` for built-in or dynamic-module checkpoints."""
+def _resolve_builtin_rope_model_class(config):
+    """Resolve built-in ``MODEL_MAPPING[CONFIG_MAPPING[config.model_type]]``."""
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from transformers.models.auto.modeling_auto import MODEL_MAPPING
 
-    model_type = getattr(config, "model_type", None)
-    if model_type in CONFIG_MAPPING:
-        config_cls = CONFIG_MAPPING[model_type]
-        if config_cls in MODEL_MAPPING:
-            return MODEL_MAPPING[config_cls]
-
-    dynamic_cls, handled = _try_resolve_dynamic_rope_model_class(name_or_path, config, **kwargs)
-    if handled:
-        return dynamic_cls
-
-    raise KeyError(f"Unable to resolve VLM model class with get_rope_index for model_type={model_type!r}")
+    return MODEL_MAPPING[CONFIG_MAPPING[config.model_type]]
 
 
 def hf_processor(name_or_path, **kwargs):
@@ -352,39 +467,52 @@ def hf_processor(name_or_path, **kwargs):
 
         # Bind vlm model's get_rope_index method to processor.
         processor.config = config
-        model_class, handled_dynamic = _try_resolve_dynamic_rope_model_class(name_or_path, config, **kwargs)
-        if not handled_dynamic:
-            match processor.__class__.__name__:
-                case "Qwen2VLProcessor":
+        dynamic_owner, is_dynamic_1d_rope, dynamic_err = _probe_dynamic_auto_map_rope(name_or_path, config, **kwargs)
+        model_class = dynamic_owner
+        match processor.__class__.__name__:
+            case "Qwen2VLProcessor":
+                if model_class is None:
                     from transformers.models.qwen2_vl import Qwen2VLModel
 
                     model_class = Qwen2VLModel
-                case "Qwen2_5_VLProcessor":
+            case "Qwen2_5_VLProcessor":
+                if model_class is None:
                     from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
 
                     model_class = Qwen2_5_VLModel
-                case "Qwen3VLProcessor":
+            case "Qwen3VLProcessor":
+                if model_class is None:
                     from transformers.models.qwen3_vl import Qwen3VLModel
 
                     model_class = Qwen3VLModel
-                case "Glm4vProcessor":
+            case "Glm4vProcessor":
+                if model_class is None:
                     from transformers.models.glm4v import Glm4vModel
 
                     model_class = Glm4vModel
-                case "Glm46VProcessor":
+            case "Glm46VProcessor":
+                if model_class is None:
                     from transformers.models.glm46v import Glm46VModel
 
                     model_class = Glm46VModel
-                case "MllamaProcessor":
-                    pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
-                case "Gemma4Processor":
-                    # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
-                    # per-image-token check (which Qwen's processor lacks).
-                    processor.validate_inputs = lambda *args, **kwargs: None
-                case _ if uses_vision_token_expansion(processor):
-                    model_class = _resolve_custom_rope_model_class(name_or_path, config, **kwargs)
-                case _:
-                    raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
+            case "MllamaProcessor":
+                pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
+            case "Gemma4Processor":
+                # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
+                # per-image-token check (which Qwen's processor lacks).
+                processor.validate_inputs = lambda *args, **kwargs: None
+            case _ if model_class is not None:
+                pass
+            case _ if uses_vision_token_expansion(processor):
+                if dynamic_err is not None:
+                    raise dynamic_err
+                model_class = _resolve_builtin_rope_model_class(config)
+            case _ if is_dynamic_1d_rope:
+                pass
+            case _:
+                if dynamic_err is not None:
+                    raise dynamic_err
+                raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
 
         if model_class is not None:
             processor.get_rope_index = types.MethodType(model_class.get_rope_index, processor)
