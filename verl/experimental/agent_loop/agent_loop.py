@@ -28,6 +28,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import random
@@ -1053,8 +1054,14 @@ class AgentLoopWorker:
             "image_grid_thw": multi_modal_inputs.get("image_grid_thw"),
             "video_grid_thw": multi_modal_inputs.get("video_grid_thw"),
         }
-        # For transformers>=5.3.0, mm_token_type_ids is only used to calculate position ids.
-        if multi_modal_inputs.pop("mm_token_type_ids", None) is not None:
+        # For transformers>=5.3.0, mm_token_type_ids is required by get_rope_index (e.g. Qwen3-VL / Qwen3.5 / Qwen4)
+        # even on text-only samples or custom processors where multi_modal_inputs does not carry "mm_token_type_ids".
+        had_mm_token_type_ids = multi_modal_inputs.pop("mm_token_type_ids", None) is not None
+        rope_params = inspect.signature(self.processor.get_rope_index).parameters
+        requires_mm_token_type_ids = (
+            "mm_token_type_ids" in rope_params and rope_params["mm_token_type_ids"].default is inspect.Parameter.empty
+        )
+        if had_mm_token_type_ids or requires_mm_token_type_ids:
             mm_token_type_ids = torch.zeros_like(input_ids)
             image_token_id = get_processor_token_id(self.processor, "image")
             video_token_id = get_processor_token_id(self.processor, "video")

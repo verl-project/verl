@@ -14,6 +14,7 @@
 """Utils for tokenization."""
 
 import inspect
+import sys
 import types
 import warnings
 from functools import lru_cache
@@ -89,6 +90,11 @@ def _accepts_input_ids(processor_type: type) -> bool:
 def uses_vision_token_expansion(processor) -> bool:
     """Recognize processors whose repeated image/video pads expand from one placeholder."""
     if any(cls.__name__ in _VISION_PAD_PROCESSORS for cls in type(processor).__mro__):
+        return True
+    image_processor = getattr(processor, "image_processor", None)
+    if image_processor is not None and any(
+        "Qwen2VLImageProcessor" in cls.__name__ for cls in type(image_processor).__mro__
+    ):
         return True
     # A checkpoint may supply a custom processor for a known HF processor family.
     model_type = getattr(getattr(processor, "config", None), "model_type", None)
@@ -235,6 +241,92 @@ def hf_tokenizer(name_or_path, correct_pad_token=True, correct_gemma2=True, **kw
     return tokenizer
 
 
+def _unwrap_rope_owner_model_class(cls):
+    """Prefer a sibling base ``*Model`` class when a wrapper class lacks or delegates ``get_rope_index``."""
+    from transformers import PreTrainedModel
+
+    rope_fn = getattr(cls, "get_rope_index", None)
+    if rope_fn is not None:
+        try:
+            src = inspect.getsource(rope_fn)
+        except (OSError, TypeError):
+            src = ""
+        if "self.model.get_rope_index" not in src:
+            return cls
+
+    mod = sys.modules.get(cls.__module__)
+    if mod is not None:
+        for cand in vars(mod).values():
+            if (
+                isinstance(cand, type)
+                and cand is not cls
+                and issubclass(cand, PreTrainedModel)
+                and "get_rope_index" in cand.__dict__
+            ):
+                try:
+                    cand_src = inspect.getsource(cand.get_rope_index)
+                except (OSError, TypeError):
+                    cand_src = ""
+                if "self.model.get_rope_index" not in cand_src:
+                    return cand
+    return cls if rope_fn is not None else None
+
+
+def _try_resolve_dynamic_rope_model_class(name_or_path, config, **kwargs):
+    """Resolve ``(model_class, handled)`` for ``trust_remote_code=True`` ``auto_map`` checkpoints."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    model_type = getattr(config, "model_type", None)
+    auto_map = getattr(config, "auto_map", None) or {}
+    if model_type in CONFIG_MAPPING or not auto_map or not kwargs.get("trust_remote_code", False):
+        return None, False
+
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    preferred_keys = (
+        "AutoModel",
+        "AutoModelForImageTextToText",
+        "AutoModelForVision2Seq",
+        "AutoModelForMultimodalLM",
+        "AutoModelForCausalLM",
+    )
+    candidate_refs = [auto_map[k] for k in preferred_keys if isinstance(auto_map.get(k), str)]
+    candidate_refs.extend(
+        v for k, v in auto_map.items() if k not in preferred_keys and k.startswith("AutoModel") and isinstance(v, str)
+    )
+    seen_refs: set[str] = set()
+    resolved_any_model = False
+    for class_ref in candidate_refs:
+        if class_ref in seen_refs:
+            continue
+        seen_refs.add(class_ref)
+        cls = get_class_from_dynamic_module(class_ref, name_or_path, **kwargs)
+        resolved_any_model = True
+        owner = _unwrap_rope_owner_model_class(cls)
+        if owner is not None and hasattr(owner, "get_rope_index"):
+            return owner, True
+
+    return None, resolved_any_model
+
+
+def _resolve_custom_rope_model_class(name_or_path, config, **kwargs):
+    """Resolve the VLM model class providing ``get_rope_index`` for built-in or dynamic-module checkpoints."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    from transformers.models.auto.modeling_auto import MODEL_MAPPING
+
+    model_type = getattr(config, "model_type", None)
+    if model_type in CONFIG_MAPPING:
+        config_cls = CONFIG_MAPPING[model_type]
+        if config_cls in MODEL_MAPPING:
+            return MODEL_MAPPING[config_cls]
+
+    dynamic_cls, handled = _try_resolve_dynamic_rope_model_class(name_or_path, config, **kwargs)
+    if handled:
+        return dynamic_cls
+
+    raise KeyError(f"Unable to resolve VLM model class with get_rope_index for model_type={model_type!r}")
+
+
 def hf_processor(name_or_path, **kwargs):
     """Create a huggingface processor to process multimodal data.
 
@@ -260,42 +352,39 @@ def hf_processor(name_or_path, **kwargs):
 
         # Bind vlm model's get_rope_index method to processor.
         processor.config = config
-        model_class = None
-        match processor.__class__.__name__:
-            case "Qwen2VLProcessor":
-                from transformers.models.qwen2_vl import Qwen2VLModel
+        model_class, handled_dynamic = _try_resolve_dynamic_rope_model_class(name_or_path, config, **kwargs)
+        if not handled_dynamic:
+            match processor.__class__.__name__:
+                case "Qwen2VLProcessor":
+                    from transformers.models.qwen2_vl import Qwen2VLModel
 
-                model_class = Qwen2VLModel
-            case "Qwen2_5_VLProcessor":
-                from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
+                    model_class = Qwen2VLModel
+                case "Qwen2_5_VLProcessor":
+                    from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
 
-                model_class = Qwen2_5_VLModel
-            case "Qwen3VLProcessor":
-                from transformers.models.qwen3_vl import Qwen3VLModel
+                    model_class = Qwen2_5_VLModel
+                case "Qwen3VLProcessor":
+                    from transformers.models.qwen3_vl import Qwen3VLModel
 
-                model_class = Qwen3VLModel
-            case "Glm4vProcessor":
-                from transformers.models.glm4v import Glm4vModel
+                    model_class = Qwen3VLModel
+                case "Glm4vProcessor":
+                    from transformers.models.glm4v import Glm4vModel
 
-                model_class = Glm4vModel
-            case "Glm46VProcessor":
-                from transformers.models.glm46v import Glm46VModel
+                    model_class = Glm4vModel
+                case "Glm46VProcessor":
+                    from transformers.models.glm46v import Glm46VModel
 
-                model_class = Glm46VModel
-            case "MllamaProcessor":
-                pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
-            case "Gemma4Processor":
-                # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
-                # per-image-token check (which Qwen's processor lacks).
-                processor.validate_inputs = lambda *args, **kwargs: None
-            case _ if uses_vision_token_expansion(processor):
-                # Resolve the matching RoPE implementation for custom checkpoint processors.
-                from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-                from transformers.models.auto.modeling_auto import MODEL_MAPPING
-
-                model_class = MODEL_MAPPING[CONFIG_MAPPING[config.model_type]]
-            case _:
-                raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
+                    model_class = Glm46VModel
+                case "MllamaProcessor":
+                    pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
+                case "Gemma4Processor":
+                    # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
+                    # per-image-token check (which Qwen's processor lacks).
+                    processor.validate_inputs = lambda *args, **kwargs: None
+                case _ if uses_vision_token_expansion(processor):
+                    model_class = _resolve_custom_rope_model_class(name_or_path, config, **kwargs)
+                case _:
+                    raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
 
         if model_class is not None:
             processor.get_rope_index = types.MethodType(model_class.get_rope_index, processor)
