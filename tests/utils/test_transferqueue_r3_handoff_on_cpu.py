@@ -72,8 +72,10 @@ def storage(monkeypatch):
     tqu._shutdown_async_bridge_runtime()
 
 
-def _call(phase, token="rollout-1", limit=1024, rows=("1", "2"), partition="train", fields=None):
-    meta = tqu.KVBatchMeta(keys=list(rows), tags=[{} for _ in rows], partition_id=partition, fields=fields)
+def _call(phase, token="rollout-1", limit=1024, rows=("1", "2"), partition="train", fields=None, extra_info=None):
+    meta = tqu.KVBatchMeta(
+        keys=list(rows), tags=[{} for _ in rows], partition_id=partition, fields=fields, extra_info=extra_info or {}
+    )
     handoff = (token, limit) if token else None
     with tqu.routed_experts_handoff(meta, handoff):
         result = phase(data=meta)
@@ -93,6 +95,57 @@ def test_handoff_skips_only_routes_and_protects_against_mutation(storage):
     assert len(storage.calls) == 2
     assert set(storage.calls[0][1]) == {"routed_experts", "old_log_probs"}
     assert storage.calls[1] == ((1, 2), ("old_log_probs",))
+
+
+@pytest.mark.parametrize("update_token", ["rollout-1", "new-rollout"])
+def test_reference_call_preserves_routes_without_reusing_them(storage, update_token):
+    actor = _Actor()
+    original = _call(actor.compute_log_prob)["routed_experts"].values().clone()
+    cached = getattr(actor, tqu._R3_CACHE_ATTR)
+    storage.version = 20
+
+    # The colocated reference policy reads its own rows without a handoff.
+    reference = _call(actor.compute_log_prob, token=None, rows=("2", "1"), extra_info={"no_lora_adapter": True})
+    assert reference["routed_experts"].values().min().item() == 21
+    assert storage.calls[-1][0] == (2, 1)
+    assert getattr(actor, tqu._R3_CACHE_ATTR) is cached
+
+    updated = _call(actor.update_actor, token=update_token)
+    assert updated["old_log_probs"].tolist() == [20, 20]
+    assert len(storage.calls) == 3
+    if update_token == "rollout-1":
+        torch.testing.assert_close(updated["routed_experts"].values(), original)
+        assert storage.calls[-1] == ((1, 2), ("old_log_probs",))
+    else:
+        assert updated["routed_experts"].values().min().item() == 21
+        assert "routed_experts" in storage.calls[-1][1]
+    assert getattr(actor, tqu._R3_CACHE_ATTR) is None
+
+
+def test_untagged_actor_anchor_still_discards_old_handoff(storage):
+    actor = _Actor()
+    _call(actor.compute_log_prob)
+    _call(actor.compute_log_prob, token=None)
+    assert getattr(actor, tqu._R3_CACHE_ATTR) is None
+    _call(actor.update_actor)
+    assert "routed_experts" in storage.calls[-1][1]
+
+
+def test_failed_reference_call_discards_handoff(storage, monkeypatch):
+    actor = _Actor()
+    _call(actor.compute_log_prob)
+
+    def fail_conversion(_data):
+        raise RuntimeError("reference conversion failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tqu, "_normalize_tq_position_ids", fail_conversion)
+        with pytest.raises(RuntimeError, match="reference conversion failed"):
+            _call(actor.compute_log_prob, token=None, extra_info={"no_lora_adapter": True})
+
+    assert getattr(actor, tqu._R3_CACHE_ATTR) is None
+    _call(actor.update_actor)
+    assert "routed_experts" in storage.calls[-1][1]
 
 
 @pytest.mark.parametrize(

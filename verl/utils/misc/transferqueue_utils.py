@@ -209,8 +209,10 @@ async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta, *, route_worker
     cache = None
     if route_worker is not None:
         cache = getattr(route_worker, _R3_CACHE_ATTR, None)
-        if cache is not None:
-            # Consume on update and discard whenever a new anchor starts.
+        if cache is not None and not (
+            route_phase == "compute_log_prob" and handoff is None and meta_info.get("no_lora_adapter") is True
+        ):
+            # Preserve only across a colocated reference call; discard on other actor calls.
             setattr(route_worker, _R3_CACHE_ATTR, None)
     if meta.size == 0:
         empty_td = TensorDict({}, batch_size=(0,))
