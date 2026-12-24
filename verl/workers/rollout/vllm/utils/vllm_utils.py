@@ -22,7 +22,7 @@ import re
 import signal
 import threading
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
 
 import torch
@@ -468,20 +468,28 @@ class vLLMColocateWorkerExtension:
             else:
                 mtp_load_context = disable_mtp_completeness_check
 
-        with nullcontext() if lora_sync else self._weight_reload_context():
-            copy_bucket_views = False
-            if not lora_sync and not is_npu_available:
-                from vllm.model_executor.model_loader.reload.direct import direct_reload_active
+        zmq_handle = self._get_zmq_handle()
+        with ExitStack() as stack:
+            try:
+                if not lora_sync:
+                    stack.enter_context(self._weight_reload_context())
+                copy_bucket_views = False
+                if not lora_sync and not is_npu_available:
+                    from vllm.model_executor.model_loader.reload.direct import direct_reload_active
 
-                # Layerwise reload can retain shards past the bucket ACK. Check the actual
-                # mode after start_reload: the model and MTP drafter may differ in auto mode.
-                copy_bucket_views = not all(direct_reload_active(model) for model in self._iter_all_models())
-            receiver = BucketedWeightReceiver(
-                zmq_handle=self._get_zmq_handle(),
-                device=device,
-                use_shm=use_shm,
-                copy_bucket_views=copy_bucket_views,
-            )
+                    # Layerwise reload can retain shards past the bucket ACK. Check the actual
+                    # mode after start_reload: the model and MTP drafter may differ in auto mode.
+                    copy_bucket_views = not all(direct_reload_active(model) for model in self._iter_all_models())
+                receiver = BucketedWeightReceiver(
+                    zmq_handle=zmq_handle,
+                    device=device,
+                    use_shm=use_shm,
+                    copy_bucket_views=copy_bucket_views,
+                )
+            except Exception as exc:
+                # The trainer is waiting for the initial buffer ACK and cannot observe the RPC failure yet.
+                BucketedWeightReceiver.reject(zmq_handle, str(exc) or type(exc).__name__)
+                raise
             with mtp_load_context():
                 receiver.receive_weights(on_bucket_received=on_bucket_received)
             if lora_weights is None:

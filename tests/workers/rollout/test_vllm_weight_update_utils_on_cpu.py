@@ -1293,3 +1293,31 @@ def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
     res_single = asyncio.run(server_single.collective_rpc("get_weight_ownership", timeout=5.0))
     assert res_single == [{"dp_rank": 0, "tp_rank": 0}]
     assert server_single.engine.direct_calls == [("get_weight_ownership", 5.0, (), None)]
+
+
+@pytest.mark.parametrize("fail_at", ["start", "receive", "finish"])
+def test_only_reload_setup_failures_reject_the_ipc_handshake(monkeypatch, fail_at):
+    from unittest.mock import Mock
+
+    _install_fake_reload(monkeypatch, [])
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(_ToyModel())
+    worker.model_runner.vllm_config.model_config = object()
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+    receiver = Mock()
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", receiver)
+    error = RuntimeError(f"{fail_at} failed")
+    if fail_at == "receive":
+        receiver.return_value.receive_weights.side_effect = error
+    else:
+        reload = sys.modules["vllm.model_executor.model_loader.reload"]
+        monkeypatch.setattr(reload, f"{fail_at}_reload", Mock(side_effect=error))
+
+    with pytest.raises(RuntimeError, match=str(error)):
+        worker.update_weights_from_ipc()
+    if fail_at == "start":
+        receiver.reject.assert_called_once_with("unused", str(error))
+        receiver.assert_not_called()
+    else:
+        receiver.reject.assert_not_called()
