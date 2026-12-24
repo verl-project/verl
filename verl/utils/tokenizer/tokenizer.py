@@ -320,9 +320,9 @@ def _is_transparent_call_forwarding(fn_def: ast.FunctionDef, call_node: ast.Call
             target_params = inspect.signature(target_fn).parameters
         except (TypeError, ValueError):
             return False
-        for kw_name in kw_forwarded_pos:
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in target_params.values())
+        for kw_name in expected_kw_names:
             t_param = target_params.get(kw_name)
-            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in target_params.values())
             if t_param is None:
                 if not has_var_kw:
                     return False
@@ -486,7 +486,7 @@ def _config_uses_mrope(config) -> bool:
     return False
 
 
-def _inspect_init_attr_writes(cls, attr_name: str) -> tuple[type | None, bool]:
+def _inspect_init_attr_writes(cls, attr_name: str) -> tuple[type | None, bool, type | None]:
     """Scan ``cls.__mro__`` ``__init__`` methods for ``self.<attr_name>`` writes; stop on unresolved child writes."""
     from transformers import PreTrainedModel
 
@@ -528,12 +528,12 @@ def _inspect_init_attr_writes(cls, attr_name: str) -> tuple[type | None, bool]:
                     elif not (isinstance(val_node, ast.Constant) and val_node.value is None):
                         saw_unresolved_write = True
         if saw_unresolved_write:
-            return None, True
+            return None, True, base
         if len(assigned) == 1:
-            return assigned[0], False
+            return assigned[0], False, None
         if len(assigned) > 1:
-            return None, True
-    return None, False
+            return None, True, base
+    return None, False, None
 
 
 def _resolve_delegated_backbone_class(cls, attr_name: str):
@@ -543,12 +543,15 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
     mro_bases = [b for b in cls.__mro__ if b not in (PreTrainedModel, object)]
 
     # 1. Pass 1 across full MRO: exact assignment ``self.<attr_name> = BackboneCls(...)`` inside ``__init__``
-    init_cand, _ = _inspect_init_attr_writes(cls, attr_name)
+    init_cand, has_unresolved_write, unresolved_owner = _inspect_init_attr_writes(cls, attr_name)
     if init_cand is not None:
         return init_cand
 
-    # 2. Pass 2 across full MRO: explicit class annotation fallback (e.g., ``model: CustomBackboneModel``)
-    for base in mro_bases:
+    # 2. Pass 2: explicit class annotation fallback (bounded to <= unresolved_owner when __init__ has an opaque write)
+    ann_bases = mro_bases
+    if has_unresolved_write and unresolved_owner in mro_bases:
+        ann_bases = mro_bases[: mro_bases.index(unresolved_owner) + 1]
+    for base in ann_bases:
         base_mod = sys.modules.get(base.__module__)
         mod_ns = vars(base_mod) if base_mod is not None else {}
         ann = getattr(base, "__annotations__", {}).get(attr_name)
@@ -558,6 +561,9 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
             cand = mod_ns.get(ann)
             if isinstance(cand, type) and issubclass(cand, PreTrainedModel) and cand not in (PreTrainedModel, cls):
                 return cand
+
+    if has_unresolved_write:
+        return None
 
     # 3. Strict same-module unique match (excludes imported external classes) when __init__ is inherited/synthetic
     mod = sys.modules.get(cls.__module__)
@@ -614,7 +620,7 @@ def _classify_dynamic_model_rope(cls, config, processor=None):
         if rope_fn is None:
             prefix_attr = getattr(curr, "base_model_prefix", None) or ""
             target_attr = prefix_attr or "model"
-            _, has_unresolved_backbone_write = _inspect_init_attr_writes(curr, target_attr)
+            _, has_unresolved_backbone_write, _ = _inspect_init_attr_writes(curr, target_attr)
             is_task_wrapper = bool(prefix_attr) or "For" in curr.__name__ or has_unresolved_backbone_write
             backbone = _resolve_delegated_backbone_class(curr, target_attr)
             if backbone is not None:

@@ -520,3 +520,68 @@ def test_hf_processor_full_mro_init_scan_diamond_passthrough_and_1d_evidence(tmp
     monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: OpaqueWrapperForConditionalGeneration)
     with pytest.warns(UserWarning, match="Unable to verify RoPE positioning backbone"):
         assert tok_mod.hf_processor(str(tmp_path), trust_remote_code=True) is None
+
+    # 4. Unannotated child factory write must NOT fall back to a stale parent annotation or same-module RoPE class.
+    class AnnotatedParentWrapper(ParentWrapper):
+        model: BaseBackbone
+
+    class UnannotatedFactoryChild(AnnotatedParentWrapper):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = _build_concrete(config)
+
+    for cls_obj in (AnnotatedParentWrapper, UnannotatedFactoryChild):
+        cls_obj.__module__ = mod_name
+    fake_mod.AnnotatedParentWrapper = AnnotatedParentWrapper
+    fake_mod.UnannotatedFactoryChild = UnannotatedFactoryChild
+    cfg.architectures = ["UnannotatedFactoryChild"]
+    cfg.auto_map = {"AutoModelForImageTextToText": "modeling.UnannotatedFactoryChild"}
+    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: UnannotatedFactoryChild)
+    with pytest.warns(UserWarning, match="Unable to unwrap delegating get_rope_index owner"):
+        assert tok_mod.hf_processor(str(tmp_path), trust_remote_code=True) is None
+
+    # 5. Keyword-only formal forwarding to a positional-only target parameter must be rejected for both
+    #    delegated self.model.get_rope_index(...) and super().get_rope_index(...).
+    class PosOnlyTargetBackbone(PreTrainedModel):
+        config_class = CustomCfg
+
+        def get_rope_index(self, input_ids, /, **kwargs):
+            del kwargs
+            seq_len = input_ids.shape[-1]
+            return torch.zeros((3, 1, seq_len), dtype=torch.long), None
+
+    class KwOnlyDelegatorToPosOnly(PreTrainedModel):
+        config_class = CustomCfg
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = PosOnlyTargetBackbone(config)
+
+        def get_rope_index(self, *, input_ids, **kwargs):
+            return self.model.get_rope_index(input_ids=input_ids, **kwargs)
+
+    class KwOnlySuperToPosOnly(PosOnlyTargetBackbone):
+        def get_rope_index(self, *, input_ids, **kwargs):
+            return super().get_rope_index(input_ids=input_ids, **kwargs)
+
+    posonly_mod_name = "transformers_modules.custom_mro_and_1d_evidence_test.modeling_posonly"
+    for cls_obj in (PosOnlyTargetBackbone, KwOnlyDelegatorToPosOnly, KwOnlySuperToPosOnly):
+        cls_obj.__module__ = posonly_mod_name
+    posonly_mod = SimpleNamespace(
+        PosOnlyTargetBackbone=PosOnlyTargetBackbone,
+        KwOnlyDelegatorToPosOnly=KwOnlyDelegatorToPosOnly,
+        KwOnlySuperToPosOnly=KwOnlySuperToPosOnly,
+    )
+    monkeypatch.setitem(__import__("sys").modules, posonly_mod_name, posonly_mod)
+
+    cfg.architectures = ["KwOnlyDelegatorToPosOnly"]
+    cfg.auto_map = {"AutoModelForImageTextToText": "modeling_posonly.KwOnlyDelegatorToPosOnly"}
+    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: KwOnlyDelegatorToPosOnly)
+    with pytest.warns(UserWarning, match="Default-changing get_rope_index delegation"):
+        assert tok_mod.hf_processor(str(tmp_path), trust_remote_code=True) is None
+
+    cfg.architectures = ["KwOnlySuperToPosOnly"]
+    cfg.auto_map = {"AutoModelForImageTextToText": "modeling_posonly.KwOnlySuperToPosOnly"}
+    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: KwOnlySuperToPosOnly)
+    with pytest.warns(UserWarning, match="super\\(\\)-based get_rope_index override"):
+        assert tok_mod.hf_processor(str(tmp_path), trust_remote_code=True) is None
