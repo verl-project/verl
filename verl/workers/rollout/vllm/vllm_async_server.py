@@ -1627,7 +1627,11 @@ class vLLMHttpServer:
             and not engine_kwargs.get("quantization")
             and not lora_enabled
         ):
-            # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
+            # GPU/ROCm (vLLM >= 0.35): refits update weights in place (direct reload);
+            # sharded_rdt, LoRA, and online quant use layerwise.
+            # Ascend NPU (vLLM 0.34 / vllm-ascend 0.34) stays on layerwise by default
+            # until vllm-ascend >= 0.35 ships replace_parameter across quantized PWAL
+            # and vLLM's auto-fallback direct reload (users may still opt in via env).
             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
 
     def _get_override_generation_config(self) -> dict:

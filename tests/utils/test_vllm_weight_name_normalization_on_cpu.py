@@ -124,8 +124,7 @@ def _load_vllm_rollout_utils():
     fake_vllm_quant_patch.reset_uncalibrated_kv_cache_scales = lambda model: None
 
     fake_rocm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.rocm_patch")
-    fake_rocm_patch.restore_moe_expert_maps = lambda model: None
-    fake_rocm_patch.refresh_rocm_attention_weight_caches = lambda model: None
+    fake_rocm_patch.rocm_weight_reload = lambda runner, models, reload_context: reload_context
 
     fake_bucketed_transfer = types.ModuleType("verl.workers.rollout.vllm.utils.bucketed_weight_transfer")
     fake_bucketed_transfer.BucketedWeightReceiver = None

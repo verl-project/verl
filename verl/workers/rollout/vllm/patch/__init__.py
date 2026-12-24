@@ -22,12 +22,12 @@ Modules:
   rotary embedding, optional GLM-5.2 RMSNorm) and quantized weight-reload hooks
   (``ascend_weight_reload`` for MXFP8/MXFP4/ModelSlim RMSNorm bias).
 - ``rocm_patch.py``: AMD ROCm / AITER weight-reload hooks
-  (``restore_moe_expert_maps`` after dummy init and
-  ``refresh_rocm_attention_weight_caches`` for DeepSeek-V4 ``wo_a``).
-- ``quant_patch.py``: NVIDIA GPU quantization patches, backend defaults, and
-  refit helpers (DeepGEMM defaults, FP8 ignore matching, compressed-tensors
-  MXFP4/MXFP8 and per-token NVFP4 MoE methods, KV-cache scale resets, and
-  NVFP4 runtime attestation).
+  (``rocm_weight_reload`` combining ``restore_moe_expert_maps`` after dummy
+  init and ``refresh_rocm_attention_weight_caches`` for DeepSeek-V4 ``wo_a``).
+- ``quant_patch.py``: GPU quantization patches, backend defaults, and refit
+  helpers (NVIDIA-only DeepGEMM defaults, compressed-tensors MXFP4/MXFP8 and
+  per-token NVFP4 MoE methods, NVFP4 runtime attestation, plus shared FP8
+  ignore matching and KV-cache scale resets).
 - ``model_patch.py``: Common (platform-agnostic) model-level patches and
   weight-loading helpers (MoE ``weight_loader`` patching, ``compute_logits``
   OOV/banned-token masking, and tied-embedding alias filtering).

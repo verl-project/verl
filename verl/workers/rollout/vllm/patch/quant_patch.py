@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 import torch
 
+from verl.utils.distributed.device import is_torch_npu_available
 from verl.workers.qat.quant_config import (
     is_nvfp4_per_token_config,
     is_nvfp4_per_token_scheme,
@@ -96,8 +97,8 @@ def set_default_vllm_quantization_backends(
         quantization_config = quantization_config.to_dict()
     if not isinstance(quantization_config, Mapping) or _is_nvfp4_quantization(quantization_config):
         return
-    # DeepGEMM is NVIDIA-only; on ROCm, vLLM's automatic selection picks the AITER / Triton kernels.
-    if torch.version.hip is not None:
+    # DeepGEMM is NVIDIA-only; ROCm picks AITER/Triton kernels and Ascend uses vllm-ascend kernels.
+    if torch.version.hip is not None or is_torch_npu_available(check_device=False):
         return
     # vLLM auto-disables DeepGEMM on certain Blackwell model types (e.g. qwen3_5_moe_text);
     # pinning deep_gemm there leaves ScaledMM / FusedMoE with no eligible kernel.
@@ -584,8 +585,13 @@ def check_nvfp4_per_token_rollout(
 
 def apply_vllm_quant_patches():
     """Install verl's quantization patches. Must run before the engine builds."""
-    install_mxfp4_mxfp8_compressed_tensors_patch()
-    install_nvfp4_per_token_compressed_tensors_patch()
+    if is_torch_npu_available(check_device=False):
+        # Ascend uses vllm-ascend quantization and KV cache methods; skip CUDA/ROCm patches.
+        return
+    if torch.version.hip is None:
+        # NVIDIA-only MoE kernels (Blackwell DeepGEMM MXFP4 and FlashInfer TRT-LLM NVFP4).
+        install_mxfp4_mxfp8_compressed_tensors_patch()
+        install_nvfp4_per_token_compressed_tensors_patch()
     if _vllm_patches:
         logger.debug("vLLM quantization patches already applied")
         return

@@ -43,10 +43,7 @@ from verl.workers.rollout.vllm.patch.quant_patch import (
     is_quantized_model,
     reset_uncalibrated_kv_cache_scales,
 )
-from verl.workers.rollout.vllm.patch.rocm_patch import (
-    refresh_rocm_attention_weight_caches,
-    restore_moe_expert_maps,
-)
+from verl.workers.rollout.vllm.patch.rocm_patch import rocm_weight_reload
 from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
 from verl.workers.rollout.vllm.utils.engram import (
     extract_engram_layer_ids,
@@ -68,7 +65,6 @@ VLLM_LORA_INT_ID = 123
 VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
 
-VLLM_ASCEND_REQUIRED_ENV_VARS = {"VLLM_ALL2ALL_BACKEND": "flashinfer_all2allv", "VLLM_ASCEND_ENABLE_NZ": "0"}
 _LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
 
 ENGRAM_MODEL_ARCHITECTURES = frozenset(
@@ -208,21 +204,14 @@ class vLLMColocateWorkerExtension:
         # from the checkpoint (e.g. DeepSeek-V4) or from rollout.quantization via hf_overrides.
         nvfp4_per_token_config = None
         if is_quantized_model(vllm_config):
-            from verl.workers.rollout.vllm.patch.quant_patch import (
-                nvfp4_per_token_quantization_config,
-            )
-
             configure_fp8_ignored_layers_match_mode(vllm_config)
             apply_vllm_quant_patches()
-            nvfp4_per_token_config = nvfp4_per_token_quantization_config(vllm_config)
+            if not is_npu_available and torch.version.hip is None:
+                from verl.workers.rollout.vllm.patch.quant_patch import (
+                    nvfp4_per_token_quantization_config,
+                )
 
-        # TODO: For ascend NPU, when the corresponding vllm-ascend version is upgraded to v0.13.0,
-        # please remove the VLLM_ASCEND_REQUIRED_ENV_VARS variable replacement action.
-        # This is only a fix for vllm version < v0.13.0.
-        if is_npu_available:
-            for k in VLLM_ASCEND_REQUIRED_ENV_VARS:
-                if k not in os.environ:
-                    os.environ[k] = VLLM_ASCEND_REQUIRED_ENV_VARS[k]
+                nvfp4_per_token_config = nvfp4_per_token_quantization_config(vllm_config)
 
         # Patch the concrete vLLM worker instead of defining ``sleep`` on the
         # extension: vLLM rejects extension attributes that overlap worker APIs.
@@ -314,23 +303,25 @@ class vLLMColocateWorkerExtension:
             self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
         return self.device
 
+    @contextmanager
     def _weight_reload_context(self):
         """Bracket a base-weight update and report whether IPC bucket views must be copied."""
         eplb = getattr(self.model_runner, "eplb_state", None)
         if eplb is not None and not getattr(eplb, "static_mode", False):
             raise NotImplementedError("Dynamic EPLB is not supported during vLLM weight reload")
 
+        from vllm.config import set_current_vllm_config
+
         device = self._ensure_device()
         models = tuple(self._iter_all_models_with_config())
-        reload_context = self._native_weight_reload(models, device)
-        if is_npu_available:
-            return ascend_weight_reload(self.model_runner, models, reload_context)
-        if torch.version.hip is not None:
-            # Dummy initialization zeroes integer buffers on ROCm, including the
-            # expert routing maps, which no weight stream restores.
-            for model, _ in models:
-                restore_moe_expert_maps(model)
-        return reload_context
+        with set_current_vllm_config(self.model_runner.vllm_config):
+            reload_context = self._native_weight_reload(models, device)
+            if is_npu_available:
+                reload_context = ascend_weight_reload(self.model_runner, models, reload_context)
+            elif torch.version.hip is not None:
+                reload_context = rocm_weight_reload(self.model_runner, models, reload_context)
+            with reload_context as copy_views:
+                yield copy_views
 
     @staticmethod
     def _should_copy_bucket_views(models) -> bool:
@@ -340,27 +331,21 @@ class vLLMColocateWorkerExtension:
         # Check after start_reload because the target and MTP drafter can use different modes.
         return any(not direct_reload_active(model) for model, _ in models)
 
-    def _refresh_quantized_caches(self, models) -> None:
-        if is_quantized_model(self.model_runner.vllm_config):
-            for model, _ in models:
-                reset_uncalibrated_kv_cache_scales(model)
-                refresh_rocm_attention_weight_caches(model)
-
     @contextmanager
     def _native_weight_reload(self, models, device):
         """Share vLLM's native lifecycle across IPC and in-worker pulls."""
-        from vllm.config import set_current_vllm_config
         from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
-        with set_current_vllm_config(self.model_runner.vllm_config):
+        for model, _ in models:
+            start_reload(model)
+
+        yield self._should_copy_bucket_views(models)
+
+        for model, model_config in models:
+            finish_reload(model, model_config, device)
+        if is_quantized_model(self.model_runner.vllm_config):
             for model, _ in models:
-                start_reload(model)
-
-            yield self._should_copy_bucket_views(models)
-
-            for model, model_config in models:
-                finish_reload(model, model_config, device)
-            self._refresh_quantized_caches(models)
+                reset_uncalibrated_kv_cache_scales(model)
 
     def update_weights_from_ipc(
         self,

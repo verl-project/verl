@@ -43,8 +43,18 @@ def _load_model_patch():
     return module
 
 
+def _load_rocm_patch():
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/patch/rocm_patch.py"
+    spec = importlib.util.spec_from_file_location("rocm_patch", module_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
 _weight_update_utils = _load_weight_update_utils()
 _model_patch = _load_model_patch()
+_rocm_patch = _load_rocm_patch()
 apply_buffer_updates = _weight_update_utils.apply_buffer_updates
 split_buffer_updates = _weight_update_utils.split_buffer_updates
 
@@ -102,9 +112,7 @@ def _load_vllm_rollout_utils():
     fake_vllm_quant_patch.is_quantized_model = lambda config: False
     fake_vllm_quant_patch.reset_uncalibrated_kv_cache_scales = lambda model: None
 
-    fake_rocm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.rocm_patch")
-    fake_rocm_patch.restore_moe_expert_maps = lambda model: None
-    fake_rocm_patch.refresh_rocm_attention_weight_caches = lambda model: None
+    fake_rocm_patch = _rocm_patch
 
     fake_bucketed_transfer = types.ModuleType("verl.workers.rollout.vllm.utils.bucketed_weight_transfer")
     fake_bucketed_transfer.BucketedWeightReceiver = None
@@ -505,8 +513,8 @@ def test_weight_reload_context_rejects_dynamic_eplb(monkeypatch, is_npu):
     runner.vllm_config.model_config = object()
 
     runner.eplb_state = types.SimpleNamespace(static_mode=False)
-    with pytest.raises(NotImplementedError, match="Dynamic EPLB"):
-        worker._weight_reload_context()
+    with pytest.raises(NotImplementedError, match="Dynamic EPLB"), worker._weight_reload_context():
+        pass
     assert events == []
 
     runner.eplb_state.static_mode = True
@@ -517,7 +525,7 @@ def test_weight_reload_context_rejects_dynamic_eplb(monkeypatch, is_npu):
 
 @pytest.mark.parametrize("is_npu", [False, True])
 def test_weight_reload_context_resolves_device_and_restores_rocm_maps(monkeypatch, is_npu):
-    """_weight_reload_context is self-contained for direct callers: resolves unset device and repairs ROCm maps."""
+    """_weight_reload_context is self-contained for direct callers: resolves unset device and runs ROCm hooks."""
     events = []
     seen_devices = []
     model = _ToyModel()
@@ -529,7 +537,10 @@ def test_weight_reload_context_resolves_device_and_restores_rocm_maps(monkeypatc
 
     monkeypatch.setattr(_vllm_rollout_utils, "get_device_name", lambda: "cpu")
     monkeypatch.setattr(_vllm_rollout_utils, "is_quantized_model", lambda _cfg: False)
-    monkeypatch.setattr(_vllm_rollout_utils, "restore_moe_expert_maps", lambda _m: events.append("restore_rocm_maps"))
+    monkeypatch.setattr(_rocm_patch, "restore_moe_expert_maps", lambda _m: events.append("restore_rocm_maps"))
+    monkeypatch.setattr(
+        _rocm_patch, "refresh_rocm_attention_weight_caches", lambda _m: events.append("refresh_rocm_caches")
+    )
     monkeypatch.setattr(torch.version, "hip", "6.2.0" if not is_npu else None)
 
     _install_fake_reload(monkeypatch, events, is_npu=is_npu)
@@ -545,7 +556,7 @@ def test_weight_reload_context_resolves_device_and_restores_rocm_maps(monkeypatc
     assert worker.device == torch.device("cpu:0")
     assert seen_devices == [torch.device("cpu:0")]
     expected = ["start_reload", "load", "finish_reload"]
-    assert events == (expected if is_npu else ["restore_rocm_maps", *expected])
+    assert events == (expected if is_npu else ["restore_rocm_maps", *expected, "refresh_rocm_caches"])
 
 
 def _install_fake_direct_reload(monkeypatch, *, direct=True):
