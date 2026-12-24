@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -94,6 +95,41 @@ def test_schedule_adapts_mcore_assignments(monkeypatch):
 def test_padding_masks_count_real_tokens(cp_size, tp_size):
     masks = [_local_padding_mask([7, 3, 17], cp_size=cp_size, cp_rank=rank, tp_size=tp_size) for rank in range(cp_size)]
     assert sum(mask.numel() - mask.sum().item() for mask in masks) == 27
+
+
+def test_schedule_pads_each_cp_size_like_the_model_forward(monkeypatch):
+    """DeepSeek-V4.1 packs at least one CSA window per rank, but only when a sequence spans several ranks."""
+    pytest.importorskip("megatron")
+    from verl.workers.engine.megatron.models.util import get_thd_min_local_rows
+
+    class _Scheduler:
+        def __init__(self, **_kwargs):
+            pass
+
+        def get_groups_and_subsamples(self, _samples):
+            return [[[0], [0], [1], [2]]]
+
+    monkeypatch.setattr(dcp_module, "get_megatron_dynamic_cp_scheduler_cls", lambda: _Scheduler)
+    config = SimpleNamespace(
+        dsv4_version="v4.1", experimental_attention_variant="dsv4_hybrid", csa_window_size=8, context_parallel_size=1
+    )
+
+    def mask_rows(use_fused_kernels):
+        scheduler = DynamicCPScheduler(max_seqlen_per_dp_cp_rank=16, dp_size=2, cp_size=2)
+        batches = [
+            scheduler.schedule(
+                _batch([6, 3, 5]),
+                _FakeGroup(4, rank=rank),
+                tp_size=1,
+                cp_layout="contiguous",
+                min_local_rows=partial(get_thd_min_local_rows, config, use_fused_kernels=use_fused_kernels),
+            )[0]
+            for rank in range(4)
+        ]
+        return [tu.get_non_tensor_data(batch, DCP_PADDING_MASK, None).numel() for batch in batches]
+
+    assert mask_rows(use_fused_kernels=False) == [8, 8, 3, 5]
+    assert mask_rows(use_fused_kernels=True) == [8, 8, 8, 8]
 
 
 def test_scheduler_rejects_invalid_capacity_and_group(monkeypatch):
