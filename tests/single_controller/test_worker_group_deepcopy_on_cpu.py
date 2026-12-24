@@ -45,6 +45,18 @@ class _SlottedWorkerGroup(_DummyWorkerGroup):
         return self.__private_slot
 
 
+class _IteratorSlottedWorkerGroup(_DummyWorkerGroup):
+    __slots__ = iter(("slot_data", "__private_slot", "_unset_slot", "_checker_thread"))
+
+    def __init__(self, slot_data, private_slot):
+        super().__init__(resource_pool=None)
+        self.slot_data = slot_data
+        self.__private_slot = private_slot
+
+    def get_private_slot(self):
+        return self.__private_slot
+
+
 class _FakeRemoteMethod:
     def __init__(self, rank, calls):
         self._rank = rank
@@ -233,6 +245,38 @@ def test_worker_group_subclass_with_slots_deepcopy():
             copied = copy.deepcopy(wg)
 
             assert copied._checker_thread is None
+            assert copied.slot_data == {"k": [1, 2]}
+            assert copied.slot_data is not wg.slot_data
+            assert copied.get_private_slot() == ["secret"]
+            assert copied.get_private_slot() is not wg.get_private_slot()
+            assert not hasattr(copied, "_unset_slot")
+        finally:
+            stop.set()
+            if wg._checker_thread is not None:
+                wg._checker_thread.join(timeout=5)
+
+
+def test_worker_group_subclass_with_iterator_slots_deepcopy():
+    started = threading.Event()
+    stop = threading.Event()
+    wg = _IteratorSlottedWorkerGroup(slot_data={"k": [1, 2]}, private_slot=["secret"])
+
+    with patch(
+        "verl.single_controller.base.worker_group.check_workers_alive",
+        side_effect=_make_waiter(started, stop),
+    ):
+        wg.start_worker_aliveness_check(every_n_seconds=1)
+        try:
+            assert started.wait(timeout=2)
+            orig_thread = wg._checker_thread
+            assert orig_thread is not None and orig_thread.is_alive()
+            assert "_checker_thread" not in wg.__dict__
+
+            copied = copy.deepcopy(wg)
+
+            assert copied._checker_thread is None
+            assert wg._checker_thread is orig_thread
+            assert orig_thread.is_alive()
             assert copied.slot_data == {"k": [1, 2]}
             assert copied.slot_data is not wg.slot_data
             assert copied.get_private_slot() == ["secret"]

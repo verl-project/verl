@@ -280,22 +280,14 @@ class WorkerGroup:
                 result.__dict__[key] = None if key == "_checker_thread" else copy.deepcopy(value, memo)
 
         for base in cls.__mro__:
-            slots = base.__dict__.get("__slots__", ())
-            if isinstance(slots, str):
-                slots = (slots,)
-            for slot in slots:
-                if slot in ("__dict__", "__weakref__"):
-                    continue
-                attr_name = (
-                    f"_{base.__name__.lstrip('_')}{slot}" if slot.startswith("__") and not slot.endswith("__") else slot
-                )
-                descriptor = base.__dict__.get(attr_name)
+            for descriptor in vars(base).values():
                 if not isinstance(descriptor, types.MemberDescriptorType):
                     continue
+                name = descriptor.__name__
                 try:
                     value = descriptor.__get__(self, cls)
                 except AttributeError:
                     continue
-                descriptor.__set__(result, None if attr_name == "_checker_thread" else copy.deepcopy(value, memo))
+                descriptor.__set__(result, None if name == "_checker_thread" else copy.deepcopy(value, memo))
 
         return result
