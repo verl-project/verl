@@ -34,7 +34,7 @@ import ray
 from omegaconf import OmegaConf
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-from verl.utils.distributed.device import get_device_name
+from verl.utils.distributed.device import CUDA_DEVICE_TYPE, get_device_name
 from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 from verl.workers.config.kv_cache_pool import (
     KVCachePoolConfig,
@@ -206,9 +206,12 @@ def build_pd_store_connector_config(
 
 def _gpu_pd_reuse(extra: dict, applicable: bool) -> bool:
     # The Store can borrow only the MooncakeConnector engine in this process.
-    if extra.get("reuse_pd_transfer_engine", applicable) is not applicable:
-        raise ValueError(f"reuse_pd_transfer_engine must be {applicable} for this GPU connector topology")
-    return applicable
+    reuse = extra.get("reuse_pd_transfer_engine", applicable)
+    if not isinstance(reuse, bool):
+        raise ValueError("reuse_pd_transfer_engine must be a boolean")
+    if reuse and not applicable:
+        raise ValueError("reuse_pd_transfer_engine=true requires a Mooncake P2P connector in the same GPU worker")
+    return reuse
 
 
 def build_pd_kv_transfer_config(
@@ -244,10 +247,15 @@ def build_pd_kv_transfer_config(
         prefill_tp=prefill_tp,
         decode_tp=decode_tp,
     )
-    if not use_ascend_mooncake and kv_buffer_device == "cuda":
+    if not use_ascend_mooncake and kv_buffer_device == CUDA_DEVICE_TYPE:
         extra = store["kv_connector_extra_config"]
         if _gpu_pd_reuse(extra, transfer_backend == "mooncake"):
             extra["reuse_pd_transfer_engine"] = True
+        elif transfer_backend == "mooncake":
+            logging.getLogger(__name__).warning(
+                "reuse_pd_transfer_engine=false: the Store will create a separate TransferEngine "
+                "and register GPU KV memory again."
+            )
     cfg = {
         "engine_id": engine_id,
         "kv_buffer_device": kv_buffer_device,
@@ -284,7 +292,7 @@ def build_kv_transfer_config(
         "kv_buffer_device": kv_buffer_device,
         "kv_connector_extra_config": extra,
     }
-    if not is_npu and kv_buffer_device == "cuda":
+    if not is_npu and kv_buffer_device == CUDA_DEVICE_TYPE:
         _gpu_pd_reuse(extra, False)
         cfg["kv_load_failure_policy"] = "recompute"
     return cfg
@@ -360,7 +368,7 @@ def materialize_mooncake_config(config, environ) -> None:
         path = Path(pool.mooncake_store.config_path)
         if not path.is_file():
             raise FileNotFoundError(f"kv_cache_pool.mooncake_store.config_path not found: {path}")
-        if device != "cuda" and not json.loads(path.read_text()).get("master_server_address"):
+        if device != CUDA_DEVICE_TYPE and not json.loads(path.read_text()).get("master_server_address"):
             raise ValueError(f"master_server_address missing in {path}")
     else:
         address = pool.mooncake_master.address
@@ -371,7 +379,7 @@ def materialize_mooncake_config(config, environ) -> None:
             environ.get("MOONCAKE_CONFIG_PATH") or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0"), payload)
         )
         _atomic_write_text(path, json.dumps(payload, indent=2))
-    if device == "cuda":
+    if device == CUDA_DEVICE_TYPE:
         _validate_gpu_store(config, path, environ)
 
 

@@ -31,38 +31,19 @@ def test_aggregate_prefix_cache_metrics():
     assert aggregate_prefix_cache_metrics([]) == {}
     assert aggregate_prefix_cache_metrics([{"prompt_tokens": 0.0, "cached_tokens": 0.0}]) == {}
 
-    # Weighted aggregation across 2 replicas with local + external + total counters
-    agg = aggregate_prefix_cache_metrics(
-        [
-            {
-                "replica_rank": 0,
-                "prompt_tokens": 1000.0,
-                "cached_tokens": 600.0,
-                "local_queries": 1000.0,
-                "local_hits": 400.0,
-                "external_queries": 600.0,
-                "external_hits": 200.0,
-                "external_tokens": 160.0,
-            },
-            {
-                "replica_rank": 1,
-                "prompt_tokens": 3000.0,
-                "cached_tokens": 1800.0,
-                "local_queries": 3000.0,
-                "local_hits": 1200.0,
-                "external_queries": 1800.0,
-                "external_hits": 600.0,
-                "external_tokens": 540.0,
-            },
-        ]
+    # Different traffic volumes and hit rates: averaging per-replica rates would be wrong.
+    first = dict(prompt_tokens=100, cached_tokens=80, external_tokens=30)
+    first.update(local_queries=100, local_hits=50, external_queries=50, external_hits=32)
+    second = dict(prompt_tokens=300, cached_tokens=60, external_tokens=10)
+    second.update(local_queries=300, local_hits=50, external_queries=250, external_hits=12)
+    assert aggregate_prefix_cache_metrics([first, second]) == pytest.approx(
+        {
+            "rollout/prefix_cache/hit_rate": 140 / 400,
+            "rollout/prefix_cache/local_hit_rate": 100 / 400,
+            "rollout/prefix_cache/external_hit_rate": 44 / 300,
+            "rollout/prefix_cache/external_share": 40 / 400,
+        }
     )
-    assert agg["rollout/prefix_cache/prompt_tokens"] == 4000
-    assert agg["rollout/prefix_cache/cached_tokens"] == 2400
-    assert agg["rollout/prefix_cache/external_tokens"] == 700
-    assert agg["rollout/prefix_cache/external_share"] == pytest.approx(700.0 / 4000.0)
-    assert agg["rollout/prefix_cache/hit_rate"] == pytest.approx(2400.0 / 4000.0)
-    assert agg["rollout/prefix_cache/local_hit_rate"] == pytest.approx(1600.0 / 4000.0)
-    assert agg["rollout/prefix_cache/external_hit_rate"] == pytest.approx(800.0 / 2400.0)
 
     mixed = aggregate_prefix_cache_metrics(
         [{"prompt_tokens": 100, "cached_tokens": 80, "external_tokens": 50}, {"prompt_tokens": 300, "cached_tokens": 0}]
@@ -95,12 +76,13 @@ def test_pd_prefix_metrics_count_each_prefill_and_no_decode_handoff():
     replica._decode_servers[0].collect_prefix_cache_metrics.remote.assert_not_called()
 
 
-def test_vllm_server_collect_prefix_cache_metrics_prometheus_and_fallback():
+@pytest.mark.asyncio
+async def test_vllm_server_collect_prefix_cache_metrics_prometheus_and_fallback():
     pytest.importorskip("vllm")
 
     from prometheus_client import CollectorRegistry, Counter
 
-    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+    from verl.workers.rollout.vllm.vllm_async_server import PrometheusStatLogger, vLLMHttpServer
 
     reg = CollectorRegistry()
 
@@ -109,7 +91,8 @@ def test_vllm_server_collect_prefix_cache_metrics_prometheus_and_fallback():
         c.inc(initial)
         return {0: c}
 
-    prom_logger = SimpleNamespace(
+    prom_logger = Mock(
+        spec=PrometheusStatLogger,
         counter_prefix_cache_queries=_make_counter("vllm:prefix_cache_queries", 1000),
         counter_prefix_cache_hits=_make_counter("vllm:prefix_cache_hits", 300),
         counter_connector_prefix_cache_queries=_make_counter("vllm:external_prefix_cache_queries", 700),
@@ -127,117 +110,74 @@ def test_vllm_server_collect_prefix_cache_metrics_prometheus_and_fallback():
     server._step_prefix_cached_tokens = 0
     server._prev_prom_prefix_counters = {}
 
-    # Bypass isinstance(..., PrometheusStatLogger) by patching property lookup on a subclass
-    class _TestableServer(vLLMHttpServer):
-        @property
-        def _prometheus_logger(self):
-            if self.engine.logger_manager is None:
-                raise RuntimeError("disabled")
-            return self.engine.logger_manager.prometheus_logger
+    collect = server.collect_prefix_cache_metrics
+    assert await collect() == dict(
+        replica_rank=0,
+        local_queries=1000,
+        local_hits=300,
+        external_queries=700,
+        external_hits=400,
+        prompt_tokens=1000,
+        cached_tokens=700,
+        external_tokens=350,
+    )
 
-    server.__class__ = _TestableServer
-
-    # Step 1 delta
-    snap1 = asyncio.run(server.collect_prefix_cache_metrics(reset_step_counters=True))
-    assert snap1["local_queries"] == pytest.approx(1000.0)
-    assert snap1["local_hits"] == pytest.approx(300.0)
-    assert snap1["external_queries"] == pytest.approx(700.0)
-    assert snap1["external_hits"] == pytest.approx(400.0)
-    assert snap1["prompt_tokens"] == pytest.approx(1000.0)
-    assert snap1["cached_tokens"] == pytest.approx(700.0)
-    assert snap1["external_tokens"] == 350
-
-    # Step 2 delta reflects only new tokens
+    # Only increments since the last collection belong to this window.
     prom_logger.counter_prefix_cache_queries[0].inc(500)
     prom_logger.counter_prefix_cache_hits[0].inc(250)
-    prom_logger.counter_prompt_tokens[0].inc(500)
-    prom_logger.counter_prompt_tokens_cached[0].inc(250)
-    snap2 = asyncio.run(server.collect_prefix_cache_metrics(reset_step_counters=True))
-    assert snap2["local_queries"] == pytest.approx(500.0)
-    assert snap2["local_hits"] == pytest.approx(250.0)
-    assert snap2["external_hits"] == pytest.approx(0.0)
-    assert snap2["external_tokens"] == 0
+    snap = await collect()
+    assert (snap["local_queries"], snap["local_hits"], snap["external_hits"], snap["external_tokens"]) == (
+        500,
+        250,
+        0,
+        0,
+    )
 
     # Incomplete Prometheus schema: never lose the valid request counters.
     del prom_logger.counter_prompt_tokens_cached
     server._step_prefix_prompt_tokens, server._step_prefix_cached_tokens = 10, 3
-    snap = asyncio.run(server.collect_prefix_cache_metrics())
+    snap = await collect()
     assert (snap["prompt_tokens"], snap["cached_tokens"]) == (10, 3)
     assert "external_tokens" not in snap
 
     # Fallback path when disable_log_stats=True (logger_manager is None)
     server.engine.logger_manager = None
-    server._step_prefix_prompt_tokens = 800
-    server._step_prefix_cached_tokens = 600
-    snap_fb = asyncio.run(server.collect_prefix_cache_metrics(reset_step_counters=True))
-    assert snap_fb["prompt_tokens"] == pytest.approx(800.0)
-    assert snap_fb["cached_tokens"] == pytest.approx(600.0)
-    assert asyncio.run(server.collect_prefix_cache_metrics(reset_step_counters=True)) is None
+    server._step_prefix_prompt_tokens, server._step_prefix_cached_tokens = 800, 600
+    assert await collect() == dict(replica_rank=0, prompt_tokens=800, cached_tokens=600)
+    assert await collect() is None
 
 
 def _pool(name, *replicas):
     return RolloutPool(name, list(replicas), OmegaConf.create({"name": "vllm"}), [], [])
 
 
-@pytest.fixture
-def rollout_actor(monkeypatch):
-    """Keep the real manager and pools; replace only the Ray transport with a local coroutine."""
-    import ray
+def _replica(prompt_tokens, cached_tokens):
+    snapshot = dict(prompt_tokens=prompt_tokens, cached_tokens=cached_tokens)
+    return SimpleNamespace(collect_prefix_cache_metrics=AsyncMock(return_value=snapshot))
 
+
+@pytest.fixture
+def manager():
     manager = LLMServerManager.__new__(LLMServerManager)
     manager._pools = {}
-    handle = SimpleNamespace(
-        collect_prefix_cache_metrics=SimpleNamespace(remote=Mock(side_effect=manager.collect_prefix_cache_metrics))
-    )
-
-    def get(ref, *, timeout=None):
-        if not asyncio.iscoroutine(ref):
-            return ref
-        assert 0 < timeout < 10
-        return asyncio.run(asyncio.wait_for(ref, timeout=timeout))
-
-    monkeypatch.setattr(ray, "get", get)
-    return manager, handle
+    return manager
 
 
-@pytest.mark.parametrize(
-    "mode,pools",
-    [
-        ("sync", ["hybrid"]),
-        ("colocate_async", ["hybrid"]),
-        ("separate_async", ["standalone"]),
-        ("separate_async", ["hybrid", "standalone"]),
-    ],
-)
-def test_trainer_collects_live_pools_in_one_rpc(rollout_actor, mode, pools):
-    from verl.trainer.ppo.v1 import get_trainer_cls
+@pytest.mark.asyncio
+async def test_manager_uses_live_pools(manager):
+    hybrid, standalone = _replica(100, 100), _replica(300, 0)
+    manager._pools = {"hybrid": _pool("hybrid", hybrid), "standalone": _pool("standalone", standalone)}
+    metrics = await manager.collect_prefix_cache_metrics()
+    assert metrics["rollout/prefix_cache/hit_rate"] == 0.25
+    for replica in (hybrid, standalone):
+        replica.collect_prefix_cache_metrics.assert_awaited_once_with()
 
-    manager, handle = rollout_actor
-    cls = get_trainer_cls(mode)
-    trainer = cls.__new__(cls)
-    trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"name": "vllm"}}})
-    trainer.llm_server_manager = handle
-    for i, name in enumerate(pools):
-        # Unequal denominators: averaging the two per-pool rates would give 0.5.
-        prefix = {"prompt_tokens": (100, 300)[i], "cached_tokens": (100, 0)[i]}
-        replica = SimpleNamespace(collect_prefix_cache_metrics=AsyncMock(return_value=prefix))
-        manager._pools[name] = _pool(name, replica)
-
-    metrics = trainer._collect_prefix_cache_metrics()
-    handle.collect_prefix_cache_metrics.remote.assert_called_once_with()
-    assert metrics["rollout/prefix_cache/hit_rate"] == (0.25 if len(pools) == 2 else 1.0)
-    for pool in manager._pools.values():
-        pool.replicas[0].collect_prefix_cache_metrics.assert_awaited_once_with()
-
-    replacement = SimpleNamespace(
-        collect_prefix_cache_metrics=AsyncMock(return_value={"prompt_tokens": 100, "cached_tokens": 0})
-    )
-    manager._pools[pools[0]] = _pool(pools[0], replacement)
-    assert trainer._collect_prefix_cache_metrics()["rollout/prefix_cache/hit_rate"] == 0
+    manager._pools["hybrid"] = _pool("hybrid", _replica(100, 0))
+    assert (await manager.collect_prefix_cache_metrics())["rollout/prefix_cache/hit_rate"] == 0
 
 
-def test_manager_preserves_partial_results_on_error_and_timeout(rollout_actor):
-    manager, _ = rollout_actor
+@pytest.mark.asyncio
+async def test_manager_preserves_partial_results_on_error_and_timeout(manager):
     manager.ROLLOUT_METRICS_TIMEOUT_S = 0.05
 
     async def stalled():
@@ -245,11 +185,11 @@ def test_manager_preserves_partial_results_on_error_and_timeout(rollout_actor):
 
     manager._pools["hybrid"] = _pool(
         "hybrid",
-        SimpleNamespace(collect_prefix_cache_metrics=AsyncMock(return_value={"prompt_tokens": 4, "cached_tokens": 1})),
+        _replica(4, 1),
         SimpleNamespace(collect_prefix_cache_metrics=AsyncMock(side_effect=RuntimeError("unavailable"))),
         SimpleNamespace(collect_prefix_cache_metrics=stalled),
     )
-    metrics = asyncio.run(asyncio.wait_for(manager.collect_prefix_cache_metrics(), timeout=2))
+    metrics = await asyncio.wait_for(manager.collect_prefix_cache_metrics(), timeout=2)
     assert metrics["rollout/prefix_cache/hit_rate"] == 0.25
     assert metrics["rollout/telemetry/prefix_cache_replica_coverage"] == pytest.approx(1 / 3)
 
@@ -263,29 +203,33 @@ def test_trainer_cancels_late_reset_without_failing_training(monkeypatch):
     trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"name": "sglang"}}})
     trainer.llm_server_manager = Mock()
     assert trainer._collect_prefix_cache_metrics() == {}
-    trainer.llm_server_manager.collect_prefix_cache_metrics.remote.assert_not_called()
+    rpc = trainer.llm_server_manager.collect_prefix_cache_metrics.remote
+    rpc.assert_not_called()
+
     trainer.config.actor_rollout_ref.rollout.name = "vllm"
-    monkeypatch.setattr(ray, "get", Mock(side_effect=ray.exceptions.GetTimeoutError("timeout")))
+    metrics = {"rollout/prefix_cache/hit_rate": 0.25}
+    monkeypatch.setattr(ray, "get", Mock(side_effect=[metrics, ray.exceptions.GetTimeoutError("timeout")]))
     monkeypatch.setattr(ray, "cancel", Mock())
+    assert trainer._collect_prefix_cache_metrics() == metrics
+    rpc.assert_called_once_with()
+    assert 0 < ray.get.call_args.kwargs["timeout"] < 10
     assert trainer._collect_prefix_cache_metrics() == {}
-    ray.cancel.assert_called_once_with(trainer.llm_server_manager.collect_prefix_cache_metrics.remote.return_value)
+    ray.cancel.assert_called_once_with(rpc.return_value)
 
 
-def test_fit_drains_validation_before_async_dispatch_and_between_steps(rollout_actor, monkeypatch):
+def test_fit_drains_validation_before_async_dispatch_and_between_steps(monkeypatch):
     from verl.trainer.ppo.v1 import PPOTrainerColocateAsync, trainer_base
 
-    manager, handle = rollout_actor
-    counts = {"prompt_tokens": 0, "cached_tokens": 0}
+    window = []
 
-    async def prefix():
-        snapshot = counts.copy()
-        counts.update(prompt_tokens=0, cached_tokens=0)
-        return snapshot
+    def collect():
+        snapshot = window.copy()
+        window.clear()
+        return {"prefix_window": snapshot}
 
-    replica = SimpleNamespace(collect_prefix_cache_metrics=prefix)
-    manager._pools["hybrid"] = _pool("hybrid", replica)
     trainer = PPOTrainerColocateAsync.__new__(PPOTrainerColocateAsync)
-    trainer.llm_server_manager = handle
+    trainer._collect_prefix_cache_metrics = collect
+    monkeypatch.setattr(trainer_base.ray, "get", lambda ref: ref)
     trainer.config = OmegaConf.create(
         {
             "trainer": dict(project_name="test", experiment_name="test", logger=[], test_freq=1, save_freq=-1),
@@ -308,17 +252,16 @@ def test_fit_drains_validation_before_async_dispatch_and_between_steps(rollout_a
     trainer.checkpoint_manager = Mock()
 
     def validate():
-        counts["prompt_tokens"] += 1000
+        window.append("validation")
         return {"val/score": 1}
 
     def load_checkpoint(*args):
-        assert counts["prompt_tokens"] == 0
+        assert not window
         # Async rollout can begin before load_checkpoint returns.
-        counts.update(prompt_tokens=10, cached_tokens=10)
+        window.append("early rollout")
 
     def step(*args):
-        counts["prompt_tokens"] += 10
-        counts["cached_tokens"] += 2
+        window.append("train")
         return SimpleNamespace(keys=[], partition_id="train")
 
     trainer.step = step
@@ -326,8 +269,8 @@ def test_fit_drains_validation_before_async_dispatch_and_between_steps(rollout_a
     trainer._fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=load_checkpoint)))
     init, first, second = [call.kwargs["data"] for call in trainer.logger.log.call_args_list]
     assert init == {"val/score": 1}
-    assert first["rollout/prefix_cache/hit_rate"] == 0.6
-    assert second["rollout/prefix_cache/hit_rate"] == 0.2
+    assert first["prefix_window"] == ["early rollout", "train"]
+    assert second["prefix_window"] == ["train"]
 
 
 @pytest.mark.parametrize("step", [0, 17])

@@ -54,8 +54,9 @@ on is rejected before the engine starts. Set `enable_sleep_mode: false`, or
 The hyphenated `enable-sleep-mode` key overrides the same flag, and on PD so
 do `disaggregation.prefill_engine_kwargs` / `decode_engine_kwargs`. NPU does
 not use this check. In CUDA Mooncake PD, the Store borrows the P2P
-TransferEngine; vLLM then ignores the Store JSON's protocol and device for
-sleep compatibility. A flat Store has no P2P engine to borrow.
+TransferEngine by default. Only when borrowing the engine does vLLM ignore
+the Store JSON's protocol and device for sleep compatibility. A flat Store has
+no P2P engine to borrow.
 
 Non-PD rollout attaches one Store connector with `kv_role=kv_both`. GPU uses
 `MooncakeStoreConnector` (protocol defaults to `rdma`). NPU uses
@@ -82,8 +83,9 @@ replicas, do not join the store and do not need this setting.
 With PD enabled, GPU and NPU both require `disaggregation.transfer_backend: mooncake`.
 The default `nixl` is rejected while `kv_cache_pool` is on. Each prefill and each
 decode gets a `MultiConnector`: the P2P connector first, then the Store connector.
-GPU P2P stays `MooncakeConnector`: the Store sets `reuse_pd_transfer_engine=true`
-to avoid registering GPU KV memory a second time. Ascend P2P stays
+GPU P2P stays `MooncakeConnector`. By default, the Store reuses its engine to
+avoid registering GPU KV memory twice. Set `kv_cache_pool.extra_config.reuse_pd_transfer_engine: false`
+to use a separate Store engine; verl logs a warning about the extra registration. Ascend P2P stays
 `MooncakeConnectorV2` and uses its own Store lifecycle. Field comments live in `verl/trainer/config/rollout/rollout.yaml`.
 
 On Ascend with `kv_cache_pool.enabled=true`, vLLM `sleep()` and
@@ -91,63 +93,30 @@ On Ascend with `kv_cache_pool.enabled=true`, vLLM `sleep()` and
 KV memory. A pool drains every replica, then disconnects every replica that
 supports it, and only then sleeps or releases them.
 
-## External GPU Store recipe (CUDA 13 / RDMA)
+## Use an external GPU Store
 
-For an already provisioned Store, use the same `kv_cache_pool` interface with
-`mooncake_master.auto_start=false`. Install the optional SDK in the **GPU**
-environment (`uv sync --locked --extra fsdp --extra vllm --extra mooncake`).
-Do not install the CUDA extra on Ascend. On each rollout node put its own JSON
-at the same absolute path, then inspect the composed recipe from the repo root:
+For a non-PD vLLM rollout, provision the Store first and put each node's Mooncake
+JSON at the same path. Use a Python environment with the CUDA 13 SDK on the driver
+and rollout nodes (`uv sync --locked --extra fsdp --extra vllm --extra mooncake`).
+From the verl root, activate that environment and pass four overrides to the existing GRPO script:
 
 ```bash
-python -m verl.trainer.main_ppo --config-dir "$PWD/examples" +kv_offload=mooncake_store \
-  actor_rollout_ref.rollout.kv_cache_pool.mooncake_store.config_path=/etc/mooncake/store.json --cfg job
+VERL_USE_UV=0 bash examples/grpo_trainer/run_qwen2_5_32b_fsdp.sh \
+  actor_rollout_ref.rollout.kv_cache_pool.enabled=true \
+  actor_rollout_ref.rollout.kv_cache_pool.mooncake_master.auto_start=false \
+  actor_rollout_ref.rollout.kv_cache_pool.mooncake_store.config_path=/etc/mooncake/store.json \
+  actor_rollout_ref.rollout.external_kv_cache_invalidation=salt
 ```
 
-Replace `--cfg job` with training overrides to launch. The recipe does not start
-or stop external services. It supplies Ray job settings for 2 MiB HugeTLB and
-NIC affinity: provision pages on **each NUMA node**, verify memory placement,
-and tune affinity for the actual topology. Set node-local host IDs and addresses
-on each host, not in the shared job environment. On IPv4, unset `MC_USE_IPV6`;
-the CUDA SDK treats even `"0"` as enabled.
+`VERL_USE_UV=0` keeps the script in the prepared environment. `salt` keeps one replica's
+weight update from clearing the shared Store; direct OpenAI HTTP requests bypass this salt.
+To see local and external hit rates separately, add `actor_rollout_ref.rollout.disable_log_stats=false`.
 
-Example worker JSON (replace the address and HCA list for **each** host):
-
-```json
-{
-  "mode": "standalone-store",
-  "metadata_server": "P2PHANDSHAKE",
-  "master_server_address": "10.0.0.10:50051",
-  "protocol": "rdma",
-  "global_segment_size": 0,
-  "local_buffer_size": "1GB",
-  "device_name_per_gpu": ["mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3", "mlx5_4", "mlx5_5", "mlx5_6", "mlx5_7"]
-}
-```
-
-Map **physical host GPU IDs** to their NUMA-local HCAs, even if TP or
-`CUDA_VISIBLE_DEVICES` exposes only a subset. Do not also set `device_name`.
-In `standalone-store` mode the worker contributes no global segment. Without
-SSD offload, a 512 MiB–1 GiB local buffer is a reasonable starting point.
-On a dual-socket storage host run one `mooncake_client` per socket, bound to
-its local CPUs, memory and NICs, with distinct RPC, HTTP and transfer ports.
-Use a matching `MOONCAKE_HOST_ID` on colocated clients/workers. Do not force one
-preferred segment on a TP group spanning sockets. If using SSD, enable offload
-on the master, every storage client **and** in the worker JSON.
-
-For `embedded`, change `mode` to `embedded` and `global_segment_size` to a
-positive per-rank size, and set `MC_STORE_HCA_NUMA_SEGMENTS=1` in the job
-environment. Budget this pinned memory alongside FSDP parameter/optimizer CPU
-offload: the segment stays allocated during sleep. Both modes need a positive
-local buffer. Do not use `custom_mem_pool` with sleep or cache-engine release.
-
-Flat CUDA pool connectors recompute on failed external loads.
-The recipe selects `salt` for shared GPU storage. `reset` is only safe for an
-exclusive synchronous owner. Direct OpenAI HTTP requests bypass verl's salt
-injection; do not use them against a Store shared across RL policy versions.
-The upstream restrictions on `kv_cache_pool` with `separate_async` and on `salt`
-with PD still apply. Use the PD configuration above for a supported PD deployment,
-not this salted recipe.
+In the worker JSON, set `global_segment_size` to `0` for `standalone-store`, or to a positive
+per-rank size for `embedded` (this memory stays pinned during sleep). Both need a positive
+`local_buffer_size`. For RDMA, map physical GPU IDs to NUMA-local HCAs with `device_name_per_gpu`;
+on dual-socket storage hosts, bind one storage client per socket. Lookup prefetch and NIC affinity
+are optional tuning, not prerequisites.
 
 ## Manual `kv_transfer_config`
 

@@ -469,14 +469,11 @@ def aggregate_prefix_cache_metrics(replica_snapshots: list[dict[str, Any]]) -> d
         if total <= 0:
             continue
         matched = sum(float(s[hits]) for s in pairs)
-        metrics[prefix + queries] = total
-        metrics[prefix + hits] = matched
         metrics[prefix + rate] = matched / total
         # With request-only fallback on even one active replica we cannot
         # attribute a share of all prompts to external transfers.
         if queries == "prompt_tokens" and all(s.get("external_tokens") is not None for s in pairs if s[queries]):
             external = sum(float(s["external_tokens"]) for s in pairs if s[queries])
-            metrics[prefix + "external_tokens"] = external
             metrics[prefix + "external_share"] = external / total
     return metrics
 

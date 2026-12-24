@@ -683,19 +683,6 @@ class LLMServerManager:
         if rollout_config.disable_log_stats and needs_metrics:
             raise ValueError("Metrics monitoring requires disable_log_stats=False, but it is currently True.")
 
-    def _check_store_ownership(self, rollout_config, num_replicas: int) -> None:
-        """Store reset removes all entries; only one synchronous owner can use it."""
-        pool = getattr(rollout_config, "kv_cache_pool", None)
-        if not pool or not pool.enabled or rollout_config.external_kv_cache_invalidation == "salt":
-            return
-        from verl.utils.distributed.device import get_device_name
-
-        if get_device_name() != "cuda":
-            return  # AscendStoreConnector has its own cache lifecycle.
-        mode = OmegaConf.select(self.config, "trainer.v1.trainer_mode", default="sync")
-        if num_replicas > 1 or rollout_config.data_parallel_size > 1 or mode != "sync" or self._taken_ranks():
-            raise ValueError("Shared or async GPU Mooncake Store requires external_kv_cache_invalidation='salt'")
-
     def _register_pool(self, name: str, replicas: list[RolloutReplica], rollout_config) -> RolloutPool:
         """Record a launched pool and route requests to its servers.
 
@@ -877,7 +864,6 @@ class LLMServerManager:
                     f"replica world size {replica_world_size}."
                 )
             num_replicas = len(worker_handles) // replica_world_size
-            self._check_store_ownership(rollout_config, num_replicas)
             taken_ranks = self._taken_ranks() & set(range(num_replicas))
             if taken_ranks:
                 raise ValueError(
@@ -968,7 +954,6 @@ class LLMServerManager:
             assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
             replica_world_size = self.replica_world_size(rollout_config)
             num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
-            self._check_store_ownership(rollout_config, num_replicas)
             if start_rank is None:
                 first_rank = max([self._next_replica_rank, *(ranks.stop for ranks in self._reserved_ranks.values())])
             else:

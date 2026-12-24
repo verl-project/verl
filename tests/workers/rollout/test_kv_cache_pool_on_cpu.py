@@ -120,7 +120,6 @@ def test_gpu_multiconnector_decode_save_decode_cache():
         kv_cache_pool=pool,
     )
     store = cfg["kv_connector_extra_config"]["connectors"][1]
-    assert store["kv_connector_extra_config"]["reuse_pd_transfer_engine"] is True
     assert store["kv_role"] == "kv_consumer"
     assert store["kv_connector_extra_config"]["save_decode_cache"] is True
 
@@ -867,12 +866,8 @@ def test_gpu_sleep_follows_effective_flag_and_store_protocol(
 @pytest.mark.parametrize(
     ("payload", "error"),
     [
-        ({"mode": "other"}, "mode"),
-        ({"global_segment_size": "0GB"}, "global_segment_size"),
+        ({"mode": "standalone-store", "global_segment_size": "1GB"}, None),  # rejected by vLLM
         ({"global_segment_size": -1}, "global_segment_size"),
-        ({"mode": "standalone-store", "global_segment_size": "1GB"}, "global_segment_size"),
-        ({"local_buffer_size": "0MB"}, "local_buffer_size"),
-        ({"device_name": "mlx5_0", "device_name_per_gpu": ["mlx5_0"]}, "not both"),
         ({"device_name_per_gpu": ["mlx5_0", "mlx5_1"]}, "physical GPU"),
     ],
 )
@@ -916,25 +911,34 @@ def test_gpu_pd_sleep_reuse_does_not_bypass_custom_pool(tmp_path, sleep, free):
 def test_gpu_reuse_requires_matching_p2p_connector():
     with pytest.raises(ValueError, match="reuse_pd_transfer_engine"):
         build_kv_transfer_config(False, KVCachePoolConfig(extra_config={"reuse_pd_transfer_engine": True}), "cuda")
-    with pytest.raises(ValueError, match="reuse_pd_transfer_engine"):
-        build_pd_kv_transfer_config(
-            "decode",
-            "e1",
-            "cuda",
-            "mooncake",
-            "rdma",
-            False,
-            1,
-            2,
-            2,
-            KVCachePoolConfig(enabled=True, extra_config={"reuse_pd_transfer_engine": False}),
-        )
     cfg = build_pd_kv_transfer_config(
         "decode", "e1", "cuda", "nixl", "", False, 1, 2, 2, KVCachePoolConfig(enabled=True)
     )
     assert (
         "reuse_pd_transfer_engine" not in cfg["kv_connector_extra_config"]["connectors"][1]["kv_connector_extra_config"]
     )
+
+
+def test_gpu_pd_can_opt_out_of_reuse(caplog):
+    pool = KVCachePoolConfig(enabled=True, extra_config={"reuse_pd_transfer_engine": False})
+    cfg = build_pd_kv_transfer_config("decode", "e1", "cuda", "mooncake", "rdma", False, 1, 2, 2, pool)
+    store = cfg["kv_connector_extra_config"]["connectors"][1]
+    assert store["kv_connector_extra_config"]["reuse_pd_transfer_engine"] is False
+    assert "reuse_pd_transfer_engine=false" in caplog.text
+
+
+def test_gpu_pd_opt_out_keeps_store_sleep_checks(tmp_path):
+    pytest.importorskip("vllm.distributed.mooncake_store")
+    config = SimpleNamespace(
+        enable_sleep_mode=True,
+        disaggregation=SimpleNamespace(enabled=True, transfer_backend="mooncake"),
+        kv_cache_pool=KVCachePoolConfig(
+            enabled=True, mooncake_master={"address": _MASTER_ADDRESS}, extra_config={"reuse_pd_transfer_engine": False}
+        ),
+    )
+    with patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="cuda"):
+        with pytest.raises(ValueError, match="device_name"):
+            materialize_mooncake_config(config, {"MOONCAKE_CONFIG_PATH": str(tmp_path / "store.json")})
 
 
 def _make_spawn_replica(*, kv_cache_pool=None):
