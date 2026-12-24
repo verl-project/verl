@@ -243,23 +243,114 @@ def hf_tokenizer(name_or_path, correct_pad_token=True, correct_gemma2=True, **kw
     return tokenizer
 
 
-def _rope_delegation_target_attr(cls) -> str | None:
-    """Return ``attr`` when ``cls.get_rope_index`` delegates to ``self.<attr>.get_rope_index(...)``, else ``None``."""
-    rope_fn = getattr(cls, "get_rope_index", None)
-    if rope_fn is None:
+def _parse_method_def(fn) -> ast.FunctionDef | None:
+    """Parse ``fn`` source into its top-level ``ast.FunctionDef``, or ``None`` if unavailable."""
+    if fn is None:
         return None
     try:
-        src = textwrap.dedent(inspect.getsource(rope_fn))
+        src = textwrap.dedent(inspect.getsource(fn))
         tree = ast.parse(src)
     except (OSError, TypeError, SyntaxError):
         return None
-
     fn_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
-    if not fn_nodes or not fn_nodes[0].args.args:
-        return None
-    self_name = fn_nodes[0].args.args[0].arg
+    return fn_nodes[0] if fn_nodes else None
 
-    for node in ast.walk(fn_nodes[0]):
+
+def _strip_docstring_stmts(fn_def: ast.FunctionDef) -> list[ast.stmt]:
+    stmts = list(fn_def.body)
+    if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant):
+        stmts = stmts[1:]
+    return stmts
+
+
+def _is_transparent_call_forwarding(fn_def: ast.FunctionDef, call_node: ast.Call, target_fn=None) -> bool:
+    """Verify ``call_node`` forwards ``fn_def`` parameters unchanged without extra/mutated arguments or defaults."""
+    all_pos = fn_def.args.posonlyargs + fn_def.args.args
+    if not all_pos:
+        return False
+    formal_pos = [a.arg for a in all_pos[1:]]
+    vararg = fn_def.args.vararg.arg if fn_def.args.vararg is not None else None
+    formal_kwonly = [a.arg for a in fn_def.args.kwonlyargs]
+    kwarg = fn_def.args.kwarg.arg if fn_def.args.kwarg is not None else None
+
+    expected_pos_len = len(formal_pos) + (1 if vararg is not None else 0)
+    if len(call_node.args) != expected_pos_len:
+        return False
+    for actual, expected_name in zip(call_node.args[: len(formal_pos)], formal_pos, strict=True):
+        if not (isinstance(actual, ast.Name) and actual.id == expected_name):
+            return False
+    if vararg is not None:
+        tail = call_node.args[-1]
+        if not (isinstance(tail, ast.Starred) and isinstance(tail.value, ast.Name) and tail.value.id == vararg):
+            return False
+
+    seen_kw: set[str] = set()
+    saw_kwarg = False
+    for kw in call_node.keywords:
+        if kw.arg is None:
+            if kwarg is None or saw_kwarg or not (isinstance(kw.value, ast.Name) and kw.value.id == kwarg):
+                return False
+            saw_kwarg = True
+        else:
+            if (
+                kw.arg not in formal_kwonly
+                or kw.arg in seen_kw
+                or not (isinstance(kw.value, ast.Name) and kw.value.id == kw.arg)
+            ):
+                return False
+            seen_kw.add(kw.arg)
+    if seen_kw != set(formal_kwonly) or (kwarg is not None and not saw_kwarg):
+        return False
+
+    # If formal parameters declare defaults, verify they match target_fn when target_fn is known.
+    if target_fn is not None and (fn_def.args.defaults or any(d is not None for d in fn_def.args.kw_defaults)):
+        try:
+            target_params = inspect.signature(target_fn).parameters
+        except (TypeError, ValueError):
+            return False
+        pos_defaults = [None] * (len(formal_pos) - len(fn_def.args.defaults)) + list(fn_def.args.defaults)
+        for name, d_node in zip(formal_pos, pos_defaults, strict=True):
+            t_param = target_params.get(name)
+            if t_param is None:
+                return False
+            if d_node is None:
+                if t_param.default is not inspect.Parameter.empty:
+                    return False
+            else:
+                try:
+                    d_val = ast.literal_eval(d_node)
+                except (ValueError, SyntaxError):
+                    return False
+                if t_param.default != d_val:
+                    return False
+        for name, d_node in zip(formal_kwonly, fn_def.args.kw_defaults, strict=True):
+            t_param = target_params.get(name)
+            if t_param is None:
+                return False
+            if d_node is None:
+                if t_param.default is not inspect.Parameter.empty:
+                    return False
+            else:
+                try:
+                    d_val = ast.literal_eval(d_node)
+                except (ValueError, SyntaxError):
+                    return False
+                if t_param.default != d_val:
+                    return False
+    return True
+
+
+def _rope_delegation_info(cls) -> tuple[str, str | None, ast.FunctionDef | None, ast.Call | None]:
+    """Classify ``cls.get_rope_index`` delegation to ``self.<attr>.get_rope_index(...)``."""
+    rope_fn = getattr(cls, "get_rope_index", None)
+    fn_def = _parse_method_def(rope_fn)
+    if fn_def is None or not (fn_def.args.posonlyargs + fn_def.args.args):
+        return "self", None, None, None
+    self_name = (fn_def.args.posonlyargs + fn_def.args.args)[0].arg
+
+    delegated_calls = [
+        node
+        for node in ast.walk(fn_def)
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -267,9 +358,23 @@ def _rope_delegation_target_attr(cls) -> str | None:
             and isinstance(node.func.value, ast.Attribute)
             and isinstance(node.func.value.value, ast.Name)
             and node.func.value.value.id == self_name
-        ):
-            return node.func.value.attr
-    return None
+        )
+    ]
+    if not delegated_calls:
+        return "self", None, fn_def, None
+
+    stmts = _strip_docstring_stmts(fn_def)
+    if (
+        len(delegated_calls) == 1
+        and len(stmts) == 1
+        and isinstance(stmts[0], ast.Return)
+        and stmts[0].value is delegated_calls[0]
+        and _is_transparent_call_forwarding(fn_def, delegated_calls[0])
+    ):
+        assert isinstance(delegated_calls[0].func, ast.Attribute)
+        assert isinstance(delegated_calls[0].func.value, ast.Attribute)
+        return "delegate", delegated_calls[0].func.value.attr, fn_def, delegated_calls[0]
+    return "incompatible", None, fn_def, None
 
 
 def _lookup_class_expr_in_module(expr: ast.AST, mod_ns: dict) -> type | None:
@@ -287,31 +392,20 @@ def _lookup_class_expr_in_module(expr: ast.AST, mod_ns: dict) -> type | None:
     return None
 
 
-def _rope_super_status(cls) -> str:
+def _rope_super_status(cls, next_cls=None) -> str:
     """Inspect ``cls.get_rope_index`` for ``super()`` calls: ``'none'``, ``'passthrough'``, or ``'incompatible'``."""
-    rope_fn = getattr(cls, "get_rope_index", None)
-    if rope_fn is None:
+    fn_def = _parse_method_def(getattr(cls, "get_rope_index", None))
+    if fn_def is None:
         return "none"
-    try:
-        src = textwrap.dedent(inspect.getsource(rope_fn))
-        tree = ast.parse(src)
-    except (OSError, TypeError, SyntaxError):
-        return "none"
-
-    fn_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
-    if not fn_nodes:
-        return "none"
-    fn = fn_nodes[0]
     has_super = any(
         isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super"
-        for node in ast.walk(fn)
+        for node in ast.walk(fn_def)
     )
     if not has_super:
         return "none"
 
-    stmts = list(fn.body)
-    if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant):
-        stmts = stmts[1:]
+    stmts = _strip_docstring_stmts(fn_def)
+    next_fn = getattr(next_cls, "get_rope_index", None) if next_cls is not None else None
     if (
         len(stmts) == 1
         and isinstance(stmts[0], ast.Return)
@@ -321,63 +415,103 @@ def _rope_super_status(cls) -> str:
         and isinstance(stmts[0].value.func.value, ast.Call)
         and isinstance(stmts[0].value.func.value.func, ast.Name)
         and stmts[0].value.func.value.func.id == "super"
+        and not stmts[0].value.func.value.args
+        and not stmts[0].value.func.value.keywords
+        and _is_transparent_call_forwarding(fn_def, stmts[0].value, target_fn=next_fn)
     ):
         return "passthrough"
     return "incompatible"
+
+
+def _is_processor_compatible_rope_owner(owner, processor) -> bool:
+    """Verify ``owner.get_rope_index`` can execute with ``processor`` bound as ``self``."""
+    allowed_attrs = {"config", "get_rope_index", "get_vision_position_ids"}
+    for method_name in ("get_rope_index", "get_vision_position_ids"):
+        fn = getattr(owner, method_name, None)
+        if fn is None:
+            continue
+        fn_def = _parse_method_def(fn)
+        if fn_def is None:
+            continue
+        all_pos = fn_def.args.posonlyargs + fn_def.args.args
+        if not all_pos:
+            return False
+        self_name = all_pos[0].arg
+        for node in ast.walk(fn_def):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super":
+                return False
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == self_name:
+                if node.attr not in allowed_attrs and (processor is not None and not hasattr(processor, node.attr)):
+                    return False
+    return True
+
+
+def _config_uses_mrope(config) -> bool:
+    """Return ``True`` if ``config`` (or ``config.text_config``) declares M-RoPE scaling parameters."""
+    for cfg in (config, getattr(config, "text_config", None)):
+        if cfg is None:
+            continue
+        for attr in ("rope_scaling", "rope_parameters"):
+            rope_cfg = getattr(cfg, attr, None)
+            if isinstance(rope_cfg, dict) and (
+                "mrope_section" in rope_cfg
+                or "mrope_interleaved" in rope_cfg
+                or rope_cfg.get("rope_type") == "mrope"
+                or rope_cfg.get("type") == "mrope"
+            ):
+                return True
+    return False
 
 
 def _resolve_delegated_backbone_class(cls, attr_name: str):
     """Resolve the concrete backbone class assigned to ``self.<attr_name>`` on ``cls``."""
     from transformers import PreTrainedModel
 
-    for base in cls.__mro__:
-        if base in (PreTrainedModel, object):
-            break
+    mro_bases = [b for b in cls.__mro__ if b not in (PreTrainedModel, object)]
+
+    # 1. Pass 1 across full MRO: exact assignment ``self.<attr_name> = BackboneCls(...)`` inside ``__init__``
+    for base in mro_bases:
         base_mod = sys.modules.get(base.__module__)
         mod_ns = vars(base_mod) if base_mod is not None else {}
-
-        # 1. Exact assignment ``self.<attr_name> = BackboneCls(...)`` inside ``__init__``
         init_fn = base.__dict__.get("__init__")
-        if init_fn is not None:
-            try:
-                init_tree = ast.parse(textwrap.dedent(inspect.getsource(init_fn)))
-            except (OSError, TypeError, SyntaxError):
-                init_tree = None
-            if init_tree is not None:
-                fn_defs = [n for n in init_tree.body if isinstance(n, ast.FunctionDef)]
-                if fn_defs and fn_defs[0].args.args:
-                    self_name = fn_defs[0].args.args[0].arg
-                    assigned: list[type] = []
-                    for stmt in ast.walk(fn_defs[0]):
-                        targets: list[ast.AST] = []
-                        val_node: ast.AST | None = None
-                        if isinstance(stmt, ast.Assign):
-                            targets = stmt.targets
-                            val_node = stmt.value
-                        elif isinstance(stmt, ast.AnnAssign):
-                            targets = [stmt.target]
-                            val_node = stmt.value
-                        if not isinstance(val_node, ast.Call):
-                            continue
-                        for tgt in targets:
-                            if (
-                                isinstance(tgt, ast.Attribute)
-                                and tgt.attr == attr_name
-                                and isinstance(tgt.value, ast.Name)
-                                and tgt.value.id == self_name
-                            ):
-                                cand = _lookup_class_expr_in_module(val_node.func, mod_ns)
-                                if (
-                                    cand is not None
-                                    and issubclass(cand, PreTrainedModel)
-                                    and cand not in (PreTrainedModel, cls)
-                                    and cand not in assigned
-                                ):
-                                    assigned.append(cand)
-                    if len(assigned) == 1:
-                        return assigned[0]
+        fn_def = _parse_method_def(init_fn)
+        if fn_def is None or not (fn_def.args.posonlyargs + fn_def.args.args):
+            continue
+        self_name = (fn_def.args.posonlyargs + fn_def.args.args)[0].arg
+        assigned: list[type] = []
+        for stmt in ast.walk(fn_def):
+            targets: list[ast.AST] = []
+            val_node: ast.AST | None = None
+            if isinstance(stmt, ast.Assign):
+                targets = stmt.targets
+                val_node = stmt.value
+            elif isinstance(stmt, ast.AnnAssign):
+                targets = [stmt.target]
+                val_node = stmt.value
+            if not isinstance(val_node, ast.Call):
+                continue
+            for tgt in targets:
+                if (
+                    isinstance(tgt, ast.Attribute)
+                    and tgt.attr == attr_name
+                    and isinstance(tgt.value, ast.Name)
+                    and tgt.value.id == self_name
+                ):
+                    cand = _lookup_class_expr_in_module(val_node.func, mod_ns)
+                    if (
+                        cand is not None
+                        and issubclass(cand, PreTrainedModel)
+                        and cand not in (PreTrainedModel, cls)
+                        and cand not in assigned
+                    ):
+                        assigned.append(cand)
+        if len(assigned) == 1:
+            return assigned[0]
 
-        # 2. Explicit class annotation fallback on ``cls`` / ``base`` (e.g., ``model: CustomBackboneModel``)
+    # 2. Pass 2 across full MRO: explicit class annotation fallback (e.g., ``model: CustomBackboneModel``)
+    for base in mro_bases:
+        base_mod = sys.modules.get(base.__module__)
+        mod_ns = vars(base_mod) if base_mod is not None else {}
         ann = getattr(base, "__annotations__", {}).get(attr_name)
         if isinstance(ann, type) and issubclass(ann, PreTrainedModel) and ann not in (PreTrainedModel, cls):
             return ann
@@ -399,7 +533,7 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
             and cand.__module__ == cls.__module__
             and issubclass(cand, PreTrainedModel)
             and "get_rope_index" in cand.__dict__
-            and _rope_delegation_target_attr(cand) is None
+            and _rope_delegation_info(cand)[0] == "self"
             and _rope_super_status(cand) == "none"
             and (cls_cfg is None or getattr(cand, "config_class", None) in (None, cls_cfg))
         ):
@@ -409,47 +543,130 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
     return None
 
 
-def _next_mro_rope_class(cls):
-    """Find the superclass after the current ``get_rope_index`` owner in ``cls.__mro__``."""
-    seen_owner = False
-    for base in cls.__mro__:
+def _next_mro_rope_class(root_cls, curr_cls):
+    """Find the next class defining ``get_rope_index`` after ``curr_cls``'s defining class in ``root_cls.__mro__``."""
+    curr_fn = getattr(curr_cls, "get_rope_index", None)
+    if curr_fn is None:
+        return None
+    defining_cls = next((b for b in curr_cls.__mro__ if b.__dict__.get("get_rope_index") is curr_fn), curr_cls)
+    try:
+        start_idx = root_cls.__mro__.index(defining_cls) + 1
+    except ValueError:
+        return None
+    for base in root_cls.__mro__[start_idx:]:
         if "get_rope_index" in base.__dict__:
-            if not seen_owner:
-                seen_owner = True
-                continue
             return base
     return None
 
 
-def _unwrap_rope_owner_model_class(cls):
-    """Return a processor-bindable ``*Model`` class owning ``get_rope_index``, or ``None``."""
+def _classify_dynamic_model_rope(cls, config, processor=None):
+    """Classify a dynamic ``auto_map`` class as ``('owner', cls)``, ``('verified_1d', None)``, or ``('error', exc)``."""
+    model_type = getattr(config, "model_type", None)
+    root_cls = cls
     curr = cls
-    visited: set[type] = set()
-    for _ in range(4):
-        if curr is None or curr in visited:
-            return None
-        visited.add(curr)
+    visited: set[tuple[type, type]] = set()
+    for _ in range(6):
+        if curr is None or (root_cls, curr) in visited:
+            return "error", ValueError(
+                f"Unable to unwrap delegating get_rope_index owner from auto_map for model_type={model_type!r}"
+            )
+        visited.add((root_cls, curr))
         rope_fn = getattr(curr, "get_rope_index", None)
         if rope_fn is None:
-            fallback_attr = getattr(curr, "base_model_prefix", None) or "model"
-            curr = _resolve_delegated_backbone_class(curr, fallback_attr)
+            prefix_attr = getattr(curr, "base_model_prefix", None) or ""
+            is_task_wrapper = bool(prefix_attr) or "For" in curr.__name__
+            backbone = _resolve_delegated_backbone_class(curr, prefix_attr or "model")
+            if backbone is not None:
+                root_cls = backbone
+                curr = backbone
+                continue
+            if is_task_wrapper or _config_uses_mrope(config):
+                return "error", ValueError(
+                    f"Unable to verify RoPE positioning backbone from auto_map for model_type={model_type!r}"
+                )
+            return "verified_1d", None
+
+        deleg_kind, delegated_attr, deleg_fn_def, deleg_call = _rope_delegation_info(curr)
+        if deleg_kind == "incompatible":
+            return "error", ValueError(
+                f"Non-transparent get_rope_index delegation on {curr.__name__} cannot bind to processor"
+            )
+        if deleg_kind == "delegate" and delegated_attr is not None:
+            backbone = _resolve_delegated_backbone_class(curr, delegated_attr)
+            if backbone is None:
+                return "error", ValueError(
+                    f"Unable to unwrap delegating get_rope_index owner from auto_map for model_type={model_type!r}"
+                )
+            target_rope = getattr(backbone, "get_rope_index", None)
+            if (
+                deleg_fn_def is not None
+                and deleg_call is not None
+                and target_rope is not None
+                and not _is_transparent_call_forwarding(deleg_fn_def, deleg_call, target_fn=target_rope)
+            ):
+                return "error", ValueError(
+                    f"Default-changing get_rope_index delegation on {curr.__name__} cannot bind to processor"
+                )
+            root_cls = backbone
+            curr = backbone
             continue
-        delegated_attr = _rope_delegation_target_attr(curr)
-        if delegated_attr is not None:
-            curr = _resolve_delegated_backbone_class(curr, delegated_attr)
-            continue
-        super_status = _rope_super_status(curr)
+
+        next_base = _next_mro_rope_class(root_cls, curr)
+        super_status = _rope_super_status(curr, next_cls=next_base)
         if super_status == "passthrough":
-            curr = _next_mro_rope_class(curr)
+            if next_base is None:
+                return "error", ValueError(
+                    f"Unable to resolve super().get_rope_index target on {curr.__name__} in {root_cls.__name__} MRO"
+                )
+            curr = next_base
             continue
         if super_status == "incompatible":
-            return None
-        return curr
-    return None
+            return "error", ValueError(
+                f"super()-based get_rope_index override on {curr.__name__} cannot execute on a processor receiver"
+            )
+        if not _is_processor_compatible_rope_owner(curr, processor):
+            return "error", ValueError(
+                f"Model get_rope_index on {curr.__name__} accesses model-only attributes absent on processor"
+            )
+        return "owner", curr
+
+    return "error", ValueError(f"Exceeded get_rope_index delegation depth for model_type={model_type!r}")
 
 
-def _probe_dynamic_auto_map_rope(name_or_path, config, **kwargs):
-    """Probe ``config.auto_map`` for a dynamic RoPE owner without discarding built-in named processors on failure."""
+def _unwrap_rope_owner_model_class(cls, config=None, processor=None):
+    """Return a processor-bindable ``*Model`` class owning ``get_rope_index``, or ``None``."""
+    kind, payload = _classify_dynamic_model_rope(cls, config, processor=processor)
+    return payload if kind == "owner" else None
+
+
+def _select_auto_map_refs(auto_map: dict, config) -> list[str]:
+    """Select ``auto_map`` model references scoped to ``config.architectures`` when present."""
+    configured_archs = {a for a in (getattr(config, "architectures", None) or ()) if isinstance(a, str) and a}
+    if configured_archs:
+        arch_refs = [
+            v
+            for k, v in auto_map.items()
+            if k.startswith("AutoModel") and isinstance(v, str) and v.rsplit(".", 1)[-1] in configured_archs
+        ]
+        if arch_refs:
+            return arch_refs
+
+    preferred_keys = (
+        "AutoModel",
+        "AutoModelForImageTextToText",
+        "AutoModelForVision2Seq",
+        "AutoModelForMultimodalLM",
+        "AutoModelForCausalLM",
+    )
+    refs = [auto_map[k] for k in preferred_keys if isinstance(auto_map.get(k), str)]
+    refs.extend(
+        v for k, v in auto_map.items() if k not in preferred_keys and k.startswith("AutoModel") and isinstance(v, str)
+    )
+    return refs
+
+
+def _probe_dynamic_auto_map_rope(name_or_path, config, processor=None, **kwargs):
+    """Probe ``config.auto_map`` for a processor-compatible RoPE owner or verified 1D-RoPE model."""
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     model_type = getattr(config, "model_type", None)
@@ -459,21 +676,11 @@ def _probe_dynamic_auto_map_rope(name_or_path, config, **kwargs):
 
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-    preferred_keys = (
-        "AutoModel",
-        "AutoModelForImageTextToText",
-        "AutoModelForVision2Seq",
-        "AutoModelForMultimodalLM",
-        "AutoModelForCausalLM",
-    )
-    candidate_refs = [auto_map[k] for k in preferred_keys if isinstance(auto_map.get(k), str)]
-    candidate_refs.extend(
-        v for k, v in auto_map.items() if k not in preferred_keys and k.startswith("AutoModel") and isinstance(v, str)
-    )
+    candidate_refs = _select_auto_map_refs(auto_map, config)
     seen_refs: set[str] = set()
-    resolved_any_model = False
-    saw_unresolved_delegator = False
-    last_error: Exception | None = None
+    saw_verified_1d = False
+    first_classification_error: Exception | None = None
+    last_import_error: Exception | None = None
     for class_ref in candidate_refs:
         if class_ref in seen_refs:
             continue
@@ -481,24 +688,21 @@ def _probe_dynamic_auto_map_rope(name_or_path, config, **kwargs):
         try:
             cls = get_class_from_dynamic_module(class_ref, name_or_path, **kwargs)
         except Exception as exc:
-            last_error = exc
+            last_import_error = exc
             continue
-        resolved_any_model = True
-        owner = _unwrap_rope_owner_model_class(cls)
-        if owner is not None and hasattr(owner, "get_rope_index"):
-            return owner, False, None
-        if hasattr(cls, "get_rope_index"):
-            saw_unresolved_delegator = True
+        kind, payload = _classify_dynamic_model_rope(cls, config, processor=processor)
+        if kind == "owner":
+            return payload, False, None
+        if kind == "verified_1d":
+            saw_verified_1d = True
+        elif first_classification_error is None and isinstance(payload, Exception):
+            first_classification_error = payload
 
-    if saw_unresolved_delegator:
-        return (
-            None,
-            False,
-            ValueError(f"Unable to unwrap delegating get_rope_index owner from auto_map for model_type={model_type!r}"),
-        )
-    if resolved_any_model and last_error is None:
+    if first_classification_error is not None:
+        return None, False, first_classification_error
+    if saw_verified_1d and last_import_error is None:
         return None, True, None
-    return None, False, last_error
+    return None, False, last_import_error
 
 
 def _resolve_builtin_rope_model_class(config):
@@ -564,7 +768,7 @@ def hf_processor(name_or_path, **kwargs):
                 processor.validate_inputs = lambda *args, **kwargs: None
             case _:
                 dynamic_owner, is_dynamic_1d_rope, dynamic_err = _probe_dynamic_auto_map_rope(
-                    name_or_path, config, **kwargs
+                    name_or_path, config, processor=processor, **kwargs
                 )
                 if dynamic_owner is not None:
                     model_class = dynamic_owner

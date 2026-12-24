@@ -376,13 +376,128 @@ def test_hf_processor_handles_dynamic_1d_vision_expansion_and_init_subclass_prio
     pos_sub, _ = proc_sub.get_rope_index(torch.tensor([[1, 2, 3]]))
     torch.testing.assert_close(pos_sub[:, 0], torch.tensor([[7, 8, 9], [7, 8, 9], [7, 8, 9]]))
 
-    # 3. Non-passthrough super() override cannot run on a Processor receiver via types.MethodType -> rejected cleanly.
+    # 3. Non-passthrough super() override (including single-return argument-mutating super() calls) cannot run on
+    #    a Processor receiver via types.MethodType -> rejected cleanly without dropping argument transformations.
     class IncompatibleSuperModel(BaseBackbone):
         def get_rope_index(self, input_ids, **kwargs):
             pos, deltas = super().get_rope_index(input_ids, **kwargs)
             return pos + 1, deltas
 
+    class OffsetMutatingSuperModel(BaseBackbone):
+        def get_rope_index(self, input_ids, offset=0, **kwargs):
+            return super().get_rope_index(input_ids, offset=7, **kwargs)
+
     IncompatibleSuperModel.__module__ = sub_mod_name
-    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: IncompatibleSuperModel)
-    with pytest.warns(UserWarning, match="Unable to unwrap delegating get_rope_index owner"):
+    OffsetMutatingSuperModel.__module__ = sub_mod_name
+    for bad_cls in (IncompatibleSuperModel, OffsetMutatingSuperModel):
+        monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, _c=bad_cls, **kw: _c)
+        with pytest.warns(UserWarning, match="super\\(\\)-based get_rope_index override"):
+            assert tok_mod.hf_processor(str(tmp_path), trust_remote_code=True) is None
+
+
+def test_hf_processor_full_mro_init_scan_diamond_passthrough_and_1d_evidence(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+    import transformers
+    import transformers.dynamic_module_utils as dmu
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    from verl.utils.tokenizer import tokenizer as tok_mod
+
+    class CustomCfg(PretrainedConfig):
+        model_type = "custom_mro_and_1d_evidence_test"
+
+    class CustomVisionProc:
+        def __init__(self):
+            self.image_processor = type("Qwen2VLImageProcessorFast", (), {})()
+
+    # 1. Child class annotates ``model: BaseBackbone`` without defining ``__init__``, while Parent ``__init__``
+    #    assigns ``self.model = ConcreteBackbone(config)`` -> full-MRO Pass 1 must select ConcreteBackbone.
+    class BaseBackbone(PreTrainedModel):
+        config_class = CustomCfg
+
+    class ConcreteBackbone(BaseBackbone):
+        def get_rope_index(self, input_ids, **kwargs):
+            del kwargs
+            seq_len = input_ids.shape[-1]
+            return (torch.arange(seq_len, dtype=torch.long) + 21).view(1, 1, seq_len).expand(3, 1, seq_len), None
+
+    class ParentWrapper(PreTrainedModel):
+        config_class = CustomCfg
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = ConcreteBackbone(config)
+
+        def get_rope_index(self, *args, **kwargs):
+            return self.model.get_rope_index(*args, **kwargs)
+
+    class ChildAnnotatedWrapper(ParentWrapper):
+        model: BaseBackbone
+
+    mod_name = "transformers_modules.custom_mro_and_1d_evidence_test.modeling"
+    for cls_obj in (BaseBackbone, ConcreteBackbone, ParentWrapper, ChildAnnotatedWrapper):
+        cls_obj.__module__ = mod_name
+    fake_mod = SimpleNamespace(
+        BaseBackbone=BaseBackbone,
+        ConcreteBackbone=ConcreteBackbone,
+        ParentWrapper=ParentWrapper,
+        ChildAnnotatedWrapper=ChildAnnotatedWrapper,
+    )
+    monkeypatch.setitem(__import__("sys").modules, mod_name, fake_mod)
+
+    cfg = CustomCfg()
+    cfg.architectures = ["ChildAnnotatedWrapper"]
+    cfg.auto_map = {
+        "AutoModel": "other_unused.BrokenUnusedModule",
+        "AutoModelForImageTextToText": "modeling.ChildAnnotatedWrapper",
+    }
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda *a, **kw: CustomVisionProc())
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **kw: cfg)
+    monkeypatch.setattr(
+        dmu,
+        "get_class_from_dynamic_module",
+        lambda ref, *a, **kw: getattr(fake_mod, ref.rsplit(".", 1)[-1]),
+    )
+
+    proc = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
+    assert proc is not None
+    pos, _ = proc.get_rope_index(torch.tensor([[1, 2]]))
+    torch.testing.assert_close(pos[:, 0], torch.tensor([[21, 22], [21, 22], [21, 22]]))
+
+    # 2. Consecutive transparent super() passthroughs across cooperative MRO ``class M(A, B, Impl)`` where B
+    #    does not inherit Impl -> root MRO traversal resolves Impl.
+    class MixinA:
+        def get_rope_index(self, *args, **kwargs):
+            return super().get_rope_index(*args, **kwargs)
+
+    class MixinB:
+        def get_rope_index(self, *args, **kwargs):
+            return super().get_rope_index(*args, **kwargs)
+
+    class DiamondModel(MixinA, MixinB, ConcreteBackbone):
+        pass
+
+    DiamondModel.__module__ = mod_name
+    fake_mod.DiamondModel = DiamondModel
+    cfg.architectures = ["DiamondModel"]
+    cfg.auto_map = {"AutoModelForImageTextToText": "modeling.DiamondModel"}
+    proc_diamond = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
+    assert proc_diamond is not None
+    pos_d, _ = proc_diamond.get_rope_index(torch.tensor([[1, 2]]))
+    torch.testing.assert_close(pos_d[:, 0], torch.tensor([[21, 22], [21, 22], [21, 22]]))
+
+    # 3. Unresolved task wrapper without get_rope_index (and no resolvable backbone) must NOT silently masquerade as 1D.
+    class OpaqueWrapperForConditionalGeneration(PreTrainedModel):
+        config_class = CustomCfg
+
+    opaque_mod_name = "transformers_modules.custom_mro_and_1d_evidence_test.modeling_opaque"
+    OpaqueWrapperForConditionalGeneration.__module__ = opaque_mod_name
+    opaque_mod = SimpleNamespace(OpaqueWrapperForConditionalGeneration=OpaqueWrapperForConditionalGeneration)
+    monkeypatch.setitem(__import__("sys").modules, opaque_mod_name, opaque_mod)
+    cfg.architectures = ["OpaqueWrapperForConditionalGeneration"]
+    cfg.auto_map = {"AutoModelForImageTextToText": "modeling_opaque.OpaqueWrapperForConditionalGeneration"}
+    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: OpaqueWrapperForConditionalGeneration)
+    with pytest.warns(UserWarning, match="Unable to verify RoPE positioning backbone"):
         assert tok_mod.hf_processor(str(tmp_path), trust_remote_code=True) is None
