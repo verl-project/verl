@@ -28,7 +28,7 @@ from typing import Any, Literal, Optional, get_args
 import torch
 from vllm.outputs import RequestOutput
 
-from verl.utils.distributed.device import get_device_name, is_npu_available
+from verl.utils.distributed.device import get_device_name, is_cuda_available, is_npu_available
 from verl.utils.tokenizer import get_processor_token_id
 from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest, VLLMHijack, resolve_weight_name
 from verl.workers.rollout.vllm.patch.model_patch import (
@@ -53,6 +53,7 @@ from verl.workers.rollout.vllm.utils.engram import (
     iter_engram_safetensors_batches,
 )
 from verl.workers.rollout.vllm.utils.weight_update_utils import (
+    FullWeightLoader,
     apply_buffer_updates,
     split_buffer_updates,
 )
@@ -347,6 +348,37 @@ class vLLMColocateWorkerExtension:
             for model, _ in models:
                 reset_uncalibrated_kv_cache_scales(model)
 
+    def _get_full_weight_loader(self, copy_bucket_views: bool, peft_config: dict | None) -> FullWeightLoader | None:
+        """Opt in only for base weights in a native CUDA direct reload."""
+        cfg = self.model_runner.vllm_config
+        extra = getattr(cfg, "additional_config", None)
+        if (
+            not isinstance(extra, Mapping)
+            or not extra.get("use_load_plan", False)
+            or copy_bucket_views
+            or not is_cuda_available
+            or is_npu_available
+            or torch.version.hip is not None
+            or peft_config is not None
+            or getattr(cfg, "lora_config", None) is not None
+            or cfg.speculative_config is not None
+            or self._is_engram_model
+        ):
+            return None
+
+        model = self.model_runner.model
+        loader = getattr(self, "_full_weight_loader", None)
+        if loader is None or loader.model is not model:
+            from vllm.model_executor.model_loader.reload import check_plannable
+
+            try:
+                check_plannable(model)
+            except RuntimeError as exc:
+                logger.warning("Skipping vLLM load plan: %s", exc)
+                return None
+            loader = FullWeightLoader(model)
+        return loader
+
     def update_weights_from_ipc(
         self,
         peft_config: dict = None,
@@ -413,20 +445,33 @@ class vLLMColocateWorkerExtension:
                 weights,
                 peft_config=peft_config,
                 base_sync_done=base_sync_done,
+                full_weight_loader=full_weight_loader,
             )
 
         reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
         with reload_context as copy_bucket_views:
+            full_weight_loader = self._get_full_weight_loader(copy_bucket_views, peft_config)
+            self._full_weight_loader = None
             receiver = BucketedWeightReceiver(
                 zmq_handle=self._get_zmq_handle(),
                 device=device,
                 use_shm=use_shm,
                 copy_bucket_views=copy_bucket_views,
             )
+            if full_weight_loader is not None:
+                try:
+                    full_weight_loader.begin_reload()
+                except Exception:
+                    # The sender waits for a reply on each bucket. Drain it before failing the RPC.
+                    receiver.receive_weights(on_bucket_received=lambda weights, is_last: None)
+                    raise
             receiver.receive_weights(on_bucket_received=on_bucket_received)
             if lora_weights is None:
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
 
+        # Publish the learned manifest only after every bucket and finish_reload succeeded.
+        if full_weight_loader is not None and not full_weight_loader.invalidated:
+            self._full_weight_loader = full_weight_loader
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")
 
@@ -447,6 +492,7 @@ class vLLMColocateWorkerExtension:
         weights: list[tuple[str, torch.Tensor]],
         peft_config: dict,
         base_sync_done: bool,
+        full_weight_loader: FullWeightLoader | None = None,
     ):
         if peft_config and base_sync_done:
             # The caller already copied these out of the receiver's reused IPC bucket buffer (#6454).
@@ -470,7 +516,9 @@ class vLLMColocateWorkerExtension:
             if param_updates:
                 for model in self._iter_all_models():
                     model_updates = drop_tied_alias_updates(model, param_updates)
-                    if peft_config is None:
+                    if full_weight_loader is not None:
+                        full_weight_loader.load_weights(model_updates)
+                    elif peft_config is None:
                         model.load_weights(model_updates)
                     else:
                         names = {n for n, _ in model.named_parameters(remove_duplicate=False)}

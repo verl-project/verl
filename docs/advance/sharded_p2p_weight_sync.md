@@ -1,6 +1,6 @@
 # Sharded P2P Weight Sync (``sharded_p2p``)
 
-Last updated: 12/15/2026.
+Last updated: 12/24/2026.
 
 Design doc for the ``sharded_p2p`` checkpoint engine: trainer-to-rollout weight sync in which every trainer
 rank writes the shards it holds straight into the rollout workers' buffers over a pluggable L0 ``P2PEngine``
@@ -129,6 +129,22 @@ actor_rollout_ref:
 
 It needs a platform P2P transport (``pip install nixl`` on CUDA/ROCm, or CANN ``hixl`` on Ascend NPU) and a
 trainer mode with a separate rollout, such as v1 ``separate_async``.
+
+### Optional vLLM load plan for full tensors
+
+With vLLM 0.35 on CUDA, enable planned loading on the rollout worker with
+``+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.use_load_plan=true`` (off by default).
+This also works with other checkpoint engines that feed the bucketed IPC receiver.
+The transport, wire format and rank-local TP slice copies stay unchanged.
+
+The first successful Direct Reload loads normally and records the names, shapes and dtypes of
+full checkpoint tensors across all buckets. The next reload traces the model loader once and
+uses vLLM's ``load_planned`` per bucket. Later reloads reuse the plan while the destination layout
+is stable. A new name, shape or dtype sends the affected bucket and the rest of that update
+through ``load_weights`` and discards the plan. Use this option with a stable full-weight stream.
+
+Layerwise reload, LoRA, speculative decoding, Engram and configurations rejected by vLLM's
+``check_plannable`` (including EPLB and online quantization) keep their existing behavior.
 
 ## Limitations and roadmap
 
