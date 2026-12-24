@@ -325,8 +325,6 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     _install_fake_reload(monkeypatch, events, is_npu=is_npu)
 
     class Receiver:
-        reject = Mock()
-
         def __init__(self, **kwargs):
             pass
 
@@ -348,33 +346,13 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     if fail_receive:
         with pytest.raises(RuntimeError, match="transfer failed"):
             worker.update_weights_from_ipc()
-        Receiver.reject.assert_not_called()
         if is_npu:
             with pytest.raises(RuntimeError, match="Restart the rollout workers"):
                 worker.update_weights_from_ipc()
-            Receiver.reject.assert_called_once_with("unused", worker.model_runner._verl_reload_error)
         assert events == ["start_reload", "bucket"]
     else:
         worker.update_weights_from_ipc()
         assert events == ["start_reload", "bucket", "bucket", "finish_reload"]
-
-
-def test_ascend_rejects_ipc_if_reload_cannot_start(monkeypatch):
-    _install_fake_reload(monkeypatch, [], is_npu=True)
-    worker = object.__new__(vLLMColocateWorkerExtension)
-    worker.device = torch.device("cpu")
-    worker.model_runner = _FakeModelRunner(_ToyModel())
-    worker.model_runner.vllm_config.model_config = object()
-    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
-    receiver = Mock()
-    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", receiver)
-    reload = sys.modules["vllm.model_executor.model_loader.reload"]
-    monkeypatch.setattr(reload, "start_reload", Mock(side_effect=RuntimeError("start failed")))
-
-    with pytest.raises(RuntimeError, match="start failed"):
-        worker.update_weights_from_ipc()
-    receiver.reject.assert_called_once_with("unused", "start failed")
-    receiver.assert_not_called()
 
 
 @pytest.mark.parametrize("direct", [False, True])

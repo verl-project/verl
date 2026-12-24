@@ -70,10 +70,6 @@ def rebuild_shared_memory(name: str, size: int, dtype=torch.uint8):
     return tensor, shm
 
 
-class _HandshakeRejected(RuntimeError):
-    """The receiver refused the initial buffer before any buckets were sent."""
-
-
 class BucketedWeightSender:
     """
     Send model weights via bucketed IPC transfer over ZMQ.
@@ -118,14 +114,7 @@ class BucketedWeightSender:
         self._sent_last = False
         try:
             self._init_socket()
-            try:
-                self._init_buffer()
-            except _HandshakeRejected:
-                # Lazy sources can drive a checkpoint broadcast or an FSDP all-gather.
-                # Keep participating until peers finish, without sending a bucket.
-                async for _ in ensure_async_iterator(weights):
-                    pass
-                raise
+            self._init_buffer()
 
             # send bucket weights
             offset = 0
@@ -221,9 +210,9 @@ class BucketedWeightSender:
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
 
+        self._request(comm_metadata)
         self.buffer = buffer
         self.shm = shm
-        self._request(comm_metadata)
 
     def _request(self, message, *, is_last: bool = False):
         """Send one message and wait for its reply; ``_reply_pending`` tells the abort path a reply is owed."""
@@ -231,12 +220,8 @@ class BucketedWeightSender:
         self._reply_pending = True
         if is_last:
             self._sent_last = True
-        reply = self.socket.recv()
+        self.socket.recv()
         self._reply_pending = False
-        if reply:
-            # The receiver rejected the handshake and will not wait for an abort.
-            self._sent_last = True
-            raise _HandshakeRejected(reply.decode())
 
     def _cleanup(self):
         """clean up"""
@@ -315,14 +300,6 @@ class BucketedWeightReceiver:
         self.buffer = None
         self.shm = None
         self._ack_pending = False
-
-    @staticmethod
-    def reject(zmq_handle: str, error: str) -> None:
-        """Reject the sender's initial request without mapping its buffer."""
-        with zmq.Context.instance().socket(zmq.REP) as socket:
-            socket.connect(zmq_handle)
-            socket.recv()
-            socket.send_string(error)
 
     def receive_weights(self, on_bucket_received: callable):
         """
