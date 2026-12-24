@@ -252,6 +252,8 @@ class vLLMHttpServer:
 
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
+        if self._server_address and self._server_address != "127.0.0.1":
+            os.environ.setdefault("VERL_ZMQ_IP", self._server_address)
         self._server_port = None
 
         # used for controlling vllm server profiler
@@ -1076,7 +1078,7 @@ class vLLMHttpServer:
             await self._reset_prefix_cache()
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # Directly call engine to wake up without sync weights.
-            await self.engine.wake_up(tags=self._get_wake_up_tags())
+            await self.engine.wake_up(tags=tags or self._get_wake_up_tags())
             await self._reset_prefix_cache()
         elif self.rollout_mode == RolloutMode.STANDALONE:
             logger.info("skip wake_up in standalone mode")

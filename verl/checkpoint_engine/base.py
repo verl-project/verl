@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import concurrent.futures
+import logging
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -30,7 +31,9 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
-from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
+from verl.workers.rollout.replica import RolloutMode, RolloutPoolTargets, collect_rollout_pool_targets
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -534,6 +537,7 @@ class CheckpointEngineManager:
         # another handle (fully_async rollouter rebalance) bypasses it; move it onto the server actors
         # if those paths need it
         self._weights_dirty = False
+        self._poisoned = False
         self._applied_global_steps = None
 
         self._update_ticket = None
@@ -753,6 +757,9 @@ class CheckpointEngineManager:
         if self._update_ticket is not None:
             await self._update_ticket.wait_committed()
 
+        if self.backend == "sharded_p2p" and self._is_colocated_rollout():
+            return await self._update_weights_direct_sharded_p2p(global_steps=global_steps)
+
         self._update_ticket = await self.submit_update(global_steps=global_steps)
         if self.backend_cls.support_publish_weights:
             published = await self._update_ticket.wait_published()
@@ -808,6 +815,207 @@ class CheckpointEngineManager:
             await self.resume_kv_cache_replicas()
             await self.resume_generation_replicas()
         return self._merge_sync_metrics(results)
+
+    async def _quiesce_direct_sharded_p2p_on_error(
+        self,
+        server_handles: list[Any],
+        *,
+        n_trainers: int,
+        timeout_s: float = 30.0,
+    ) -> None:
+        """Finalize trainers first with strict exception checking before releasing rollout staging buffers.
+
+        If any trainer fails or times out during ``finalize()``, RDMA WRITEs may still target rollout
+        staging memory, so mark the manager poisoned and refuse to release or re-register receiver buffers.
+        """
+        trainers_quiesced = False
+        try:
+            trainer_outcomes = await asyncio.wait_for(
+                asyncio.gather(
+                    *self.actor_wg.execute_checkpoint_engine(["finalize"] * n_trainers),
+                    return_exceptions=True,
+                ),
+                timeout=timeout_s,
+            )
+            failed = [r for r in trainer_outcomes if isinstance(r, BaseException)]
+            if failed:
+                logger.error(
+                    "sharded_p2p direct error cleanup: %d/%d trainer finalize() failed (%s); "
+                    "poisoning manager and skipping receiver buffer release.",
+                    len(failed),
+                    n_trainers,
+                    failed[0],
+                )
+            else:
+                trainers_quiesced = True
+        except BaseException as exc:  # noqa: BLE001
+            logger.error(
+                "sharded_p2p direct error cleanup: trainer finalize() failed/timed out (%s); "
+                "poisoning manager and skipping receiver buffer release.",
+                exc,
+            )
+
+        if not trainers_quiesced:
+            self._poisoned = True
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *[
+                            h.collective_rpc.remote(
+                                "sharded_p2p_rpc",
+                                args=("mark_poisoned", {"reason": "trainer finalize failed or timed out"}),
+                            )
+                            for h in server_handles
+                        ],
+                        return_exceptions=True,
+                    ),
+                    timeout=5.0,
+                )
+            except BaseException:  # noqa: BLE001
+                pass
+            return
+
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *[h.collective_rpc.remote("sharded_p2p_rpc", args=("finalize", {})) for h in server_handles],
+                    return_exceptions=True,
+                ),
+                timeout=timeout_s,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            logger.warning("sharded_p2p direct error cleanup: receiver finalize() timed out (%s).", exc)
+
+    def _is_colocated_rollout(self) -> bool:
+        """Whether this manager targets colocated/hybrid replicas sharing GPUs with the trainer."""
+        if self._rollout is not None:
+            return self._rollout.name == "hybrid"
+        return bool(self.replicas) and all(
+            getattr(r, "rollout_mode", None) in (RolloutMode.HYBRID, RolloutMode.COLOCATED) for r in self.replicas
+        )
+
+    async def _update_weights_direct_sharded_p2p(self, global_steps: int | None = None) -> dict[str, Any]:
+        """Drive direct in-worker colocated ``ShardedP2PCheckpointEngine`` without CEWorker actors.
+
+        Runs a 5-stage transaction over each colocated replica's head server ``collective_rpc("sharded_p2p_rpc")``
+        contract. Standalone / ``separate_async`` replicas continue through the existing
+        ``submit_update`` -> ``CheckpointEngineWorker`` path.
+        """
+        if self._poisoned:
+            raise RuntimeError(
+                "sharded_p2p direct manager is poisoned after an unquiesced trainer failure; "
+                "recreate rollout replicas before resuming weight sync."
+            )
+
+        from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PWorkerMeta
+
+        pool_targets = await self._pool_targets()
+        if global_steps is None and self._requires_global_steps(pool_targets):
+            raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
+        if pool_targets is None:
+            pool_targets = collect_rollout_pool_targets(self.replicas)
+
+        server_handles = list(pool_targets.server_handles)
+        replica_world_sizes = list(pool_targets.replica_world_sizes)
+        wake_servers = list(pool_targets.wake_server_handles)
+        if not server_handles:
+            return {}
+
+        # Step 0: Wake rollout weights (leaving KV cache asleep) before staging buffers are allocated.
+        if wake_servers:
+            await asyncio.gather(*[h.wake_up.remote(tags=["weights"]) for h in wake_servers])
+
+        n_trainers = self.actor_wg.world_size
+        bucket_size = int(self.config.update_weights_bucket_megabytes) << 20
+        wire_engine_kwargs = dict((self.config.engine_kwargs or {}).get("sharded_p2p", {}) or {})
+        wire_engine_kwargs.setdefault("ephemeral_buffers", True)
+
+        # Step 1: Prepare trainers and all model-owning rollout WorkerProcs concurrently.
+        trainer_metas_coro = asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["prepare"] * n_trainers))
+        rollout_wire_coro = asyncio.gather(
+            *[
+                h.collective_rpc.remote(
+                    "sharded_p2p_rpc",
+                    args=("prepare", {"bucket_size": bucket_size, "engine_kwargs": wire_engine_kwargs}),
+                )
+                for h in server_handles
+            ]
+        )
+        trainer_metas, per_server_wire = await asyncio.gather(trainer_metas_coro, rollout_wire_coro)
+
+        rollout_metas: list[ShardedP2PWorkerMeta] = []
+        for idx, (server_items, expected_ws) in enumerate(zip(per_server_wire, replica_world_sizes, strict=True)):
+            if not isinstance(server_items, list) or len(server_items) != expected_ws:
+                got = len(server_items) if isinstance(server_items, list) else type(server_items).__name__
+                raise RuntimeError(
+                    f"sharded_p2p direct: server {idx} sharded_p2p_rpc('prepare') returned {got} "
+                    f"workers, expected replica_world_size={expected_ws}"
+                )
+            for item in server_items:
+                rollout_metas.append(ShardedP2PWorkerMeta.from_wire_dict(item))
+
+        all_metas = list(trainer_metas) + rollout_metas
+        seen_peer_ids: set[str] = set()
+        for meta in all_metas:
+            if meta.peer_id in seen_peer_ids:
+                raise RuntimeError(
+                    f"sharded_p2p direct: duplicate peer_id {meta.peer_id!r} detected across "
+                    f"{len(all_metas)} prepared workers"
+                )
+            seen_peer_ids.add(meta.peer_id)
+
+        # Step 2: Build trainer <-> rollout P2P topology and self-addressed peer_id -> rank map.
+        actor_kwargs, rollout_kwargs = self.backend_cls.build_topology(n_trainers, len(rollout_metas), all_metas)
+        peer_rank_map = {
+            meta.peer_id: int(rank) for meta, rank in zip(rollout_metas, rollout_kwargs["rank"], strict=True)
+        }
+        init_payload = {
+            "world_size": int(rollout_kwargs["world_size"][0]),
+            "num_trainers": int(rollout_kwargs["num_trainers"][0]),
+            "peer_metas": [m.to_wire_dict() for m in rollout_kwargs["peers"][0]],
+            "peer_rank_map": peer_rank_map,
+            "attempt": int(rollout_kwargs["attempt"][0]) if "attempt" in rollout_kwargs else 0,
+        }
+
+        # Step 3: Connect peers on trainers and rollout WorkerProcs concurrently.
+        actor_init_kwargs = dict(actor_kwargs)
+        actor_init_kwargs["method"] = ["init_process_group"] * n_trainers
+        await asyncio.gather(
+            *self.actor_wg.execute_checkpoint_engine(**actor_init_kwargs),
+            *[h.collective_rpc.remote("sharded_p2p_rpc", args=("init", init_payload)) for h in server_handles],
+        )
+
+        # Step 4: Mark weights dirty on manager, then stream weights directly into WorkerProcs.
+        self._weights_dirty = True
+        trainer_refs = self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
+        rollout_refs = [
+            h.collective_rpc.remote("sharded_p2p_rpc", args=("apply", {"global_steps": global_steps}))
+            for h in server_handles
+        ]
+        try:
+            all_results = await asyncio.gather(*trainer_refs, *rollout_refs)
+        except BaseException:
+            await self._quiesce_direct_sharded_p2p_on_error(server_handles, n_trainers=n_trainers)
+            raise
+
+        trainer_results = all_results[:n_trainers]
+
+        # Step 5: Finalize trainers first, then receivers, invalidate caches, and restore KV cache.
+        await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n_trainers))
+        await asyncio.gather(
+            *[h.collective_rpc.remote("sharded_p2p_rpc", args=("finalize", {})) for h in server_handles]
+        )
+        await asyncio.gather(*[h.clear_kv_cache.remote() for h in server_handles])
+        if global_steps is not None:
+            await asyncio.gather(*[h.set_global_steps.remote(global_steps) for h in server_handles])
+
+        if wake_servers:
+            await asyncio.gather(*[h.wake_up.remote(tags=["kv_cache"]) for h in wake_servers])
+
+        self._weights_dirty = False
+        self._applied_global_steps = global_steps
+
+        return self._merge_sync_metrics(trainer_results)
 
     async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
         # Salted external KV caches tell weights apart only by global_steps, and the shared KV store

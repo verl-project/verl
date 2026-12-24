@@ -151,6 +151,11 @@ def apply(model: torch.nn.Module, plan: RankLocalPlan, weights):
     Dispatches on shape: a tensor with its box's local shape is rank-local, a full-shape one (a
     ``named_tensors`` sync, or a name without a box) goes to the loader.
     """
+    try:
+        from vllm.model_executor.model_loader.reload.direct import mark_loaded
+    except ImportError:
+        mark_loaded = None
+
     params, rest = dict(model.named_parameters()), []
     for name, t in weights:
         sc = plan.scatters.get(name)
@@ -159,4 +164,6 @@ def apply(model: torch.nn.Module, plan: RankLocalPlan, weights):
             continue
         p = params[sc.param]
         p.data.as_strided(sc.shape, sc.stride, p.storage_offset() + sc.offset).copy_(t)
+        if mark_loaded is not None:
+            mark_loaded(model, sc.param)
     return rest

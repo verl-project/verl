@@ -388,7 +388,7 @@ class PPOTrainer(ABC):
 
         # 10. initialize checkpoint engine manager
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
-        if checkpoint_engine_config.backend != "vllm_ipc":
+        if checkpoint_engine_config.backend not in ("vllm_ipc", "sharded_p2p"):
             checkpoint_engine_config.backend = "naive"
         # Trainers that set ``_enable_hybrid_replicas = False`` (separate_async with
         # hybrid_rollout.enable_switch=False) get no hybrid pool on the training GPUs.
