@@ -64,6 +64,14 @@ Last updated: 07/28/2026.
 
 在 **所有节点** 的训练容器中加载 CANN 并检查 NPU 是否可用。若 CANN 安装在其他位置，请先将 ``CANN_ENV`` 设为对应的环境脚本路径。检查通过后，在同一 shell 中配置环境变量并启动训练。
 
+.. note::
+
+   部分 Ascend 驱动在容器中未检测到 ``/.dockerenv`` 时，可能在 Ray worker 导入 ``torch_npu`` 时
+   启动子进程并死锁，导致 Actor 停在 ``PENDING_CREATION``。
+   如果使用的镜像缺少该文件，请在启动 Ray 前，在主节点和所有子节点的训练容器内执行 ``touch /.dockerenv``。
+   如果容器根目录不可写，请在构建镜像时加入 ``RUN touch /.dockerenv``。
+   升级到已修复 `CANN 驱动问题 #296 <https://gitcode.com/cann/driver/issues/296>`_ 的驱动版本后，即可省略此步骤。
+
 .. code-block:: bash
 
   source "${CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"
