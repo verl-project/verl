@@ -312,7 +312,10 @@ def apply_npu_vllm_patches() -> None:
     if not is_torch_npu_available(check_device=False):
         return
 
-    import vllm
+    try:
+        import vllm
+    except ImportError:
+        return
     from packaging import version
 
     _VLLM_VERSION = version.parse(getattr(vllm, "__version__", "0.0.0"))

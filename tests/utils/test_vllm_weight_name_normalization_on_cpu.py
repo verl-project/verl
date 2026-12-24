@@ -27,6 +27,7 @@ stubbed) to prove the receiver is decoupled from ``megatron_peft_utils``.
 import importlib.util
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -847,6 +848,9 @@ def _install_fake_reload(monkeypatch, events):
     reload.start_reload = lambda model: events.append("start_reload")
     reload.finish_reload = lambda model, model_config, device: events.append("finish_reload")
     monkeypatch.setitem(sys.modules, reload.__name__, reload)
+    config = types.ModuleType("vllm.config")
+    config.set_current_vllm_config = lambda cfg: nullcontext()
+    monkeypatch.setitem(sys.modules, config.__name__, config)
     return direct
 
 
