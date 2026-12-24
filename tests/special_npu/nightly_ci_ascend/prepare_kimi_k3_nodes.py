@@ -20,12 +20,15 @@ import importlib.util
 import inspect
 import os
 import platform
-import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+# Kimi-K3/README.md in the recipe revision pinned by nightly_kimi_k3_multinode.yml.
+VLLM_COMMIT = "ced6857afa0ea7b2e3f0846a62e1394e90f15607"
+VLLM_ASCEND_COMMIT = "cb629ea1925a280d57b41b48416a85097f6cdb6b"
 
 
 def training_workers(nodes, available, expected, per_node):
@@ -151,23 +154,48 @@ def check_kda_backend():
     return _CHUNK_KDA_BACKEND
 
 
-def prepare_node(root, patches, *, worker):
-    """Patch the local image's Python package and check its own AttnRes library."""
-    spec = importlib.util.find_spec("vllm_ascend")
+def image_package(name):
+    """The A3 release image installs both repositories in editable mode."""
+    spec = importlib.util.find_spec(name)
     if not spec or not spec.origin:
-        raise RuntimeError(f"Missing vllm_ascend in the image on {socket.gethostname()}")
-    source = Path(spec.origin).resolve().parent
-    package = root / "vllm_ascend"
+        raise RuntimeError(f"Missing {name} in the image on {socket.gethostname()}")
+    return Path(spec.origin).resolve().parent
+
+
+def prepare_node(root, patches, *, worker):
+    """Verify vLLM, patch a private vLLM-Ascend checkout and check the local AttnRes library."""
     host = socket.gethostname()
+    vllm = image_package("vllm")
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=vllm, text=True).strip()
+    if revision != VLLM_COMMIT:
+        raise RuntimeError(f"{host}: expected vLLM {VLLM_COMMIT} in {vllm}, got {revision}")
+    source = image_package("vllm_ascend")
+    package = root / "vllm_ascend"
     arch = platform.machine()
-    print(f"{host}: arch={arch}, vLLM-Ascend source={source}, local package={package}", flush=True)
+    print(f"{host}: arch={arch}, vLLM={revision}, vLLM-Ascend base={VLLM_ASCEND_COMMIT}, package={package}", flush=True)
     root.mkdir(mode=0o700, exist_ok=True)
     # Each pod has its own /tmp. A local Ray test may share the driver's /tmp.
     if not package.exists():
-        shutil.copytree(
-            source, package, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "_cann_ops_custom")
+        # The image includes the full releases/v0.30.0 history. Export only
+        # tracked sources to /tmp without changing the installed checkout.
+        subprocess.run(
+            [
+                "git",
+                f"--work-tree={root.resolve()}",
+                "restore",
+                f"--source={VLLM_ASCEND_COMMIT}",
+                "--worktree",
+                "--",
+                "vllm_ascend",
+                ":(exclude)vllm_ascend/_cann_ops_custom",
+            ],
+            cwd=source.parent,
+            check=True,
         )
-        (package / "_cann_ops_custom").symlink_to(source / "_cann_ops_custom", target_is_directory=True)
+        # Use each pod's native extensions and generated build metadata.
+        for path in source.iterdir():
+            if path.name in {"_cann_ops_custom", "_build_info.py", "_version.py"} or ".so" in path.suffixes:
+                (package / path.name).symlink_to(path, target_is_directory=path.is_dir())
         for patch in patches:
             subprocess.run(["git", "apply", "--include=vllm_ascend/*.py"], cwd=root, input=patch, check=True)
 
@@ -201,6 +229,11 @@ def prepare_node(root, patches, *, worker):
 
 def main():
     """Run once on the driver and once on each distinct training worker."""
+    if sys.argv[1:2] == ["--check-image"]:
+        with tempfile.TemporaryDirectory() as root:
+            prepare_node(Path(root), split_patches(sys.argv[2]), worker=False)
+        return
+
     import ray
     from ray._private.state import available_resources_per_node
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
