@@ -1230,8 +1230,18 @@ class SGLangReplica(RolloutReplica):
         )
 
         if self.config.preserve_kv_cache:
-            self.is_multimodal = await self.servers[0].__ray_call__.remote(
-                lambda server: bool(server.tokenizer_manager.model_config.is_multimodal)
+            self.is_multimodal, self.is_quantized = await self.servers[0].__ray_call__.remote(
+                lambda server: (
+                    bool(server.tokenizer_manager.model_config.is_multimodal),
+                    bool(
+                        getattr(server.tokenizer_manager.model_config, "quantization", None)
+                        or getattr(
+                            getattr(server.tokenizer_manager.model_config, "hf_config", None),
+                            "quantization_config",
+                            None,
+                        )
+                    ),
+                )
             )
 
         # get http server address from first server
@@ -1254,6 +1264,7 @@ class SGLangReplica(RolloutReplica):
         )
         lora = getattr(self.model_config, "lora", None) or {}
         lora_rank = getattr(self.model_config, "lora_rank", 0) or lora.get("rank", 0)
+        hf_config = getattr(self.model_config, "hf_config", None)
         return (
             self.config.data_parallel_size == 1
             and self.config.pipeline_model_parallel_size == 1
@@ -1263,8 +1274,9 @@ class SGLangReplica(RolloutReplica):
             and not getattr(self.config.disaggregation, "enabled", False)
             and not getattr(self, "is_multimodal", False)
             and not engine_kwargs.get("enable_multimodal")
+            and not getattr(self, "is_quantized", False)
             and not getattr(self.config.quantization, "enabled", False)
-            and not getattr(self.model_config.hf_config, "quantization_config", None)
+            and not getattr(hf_config, "quantization_config", None)
             and not engine_kwargs.get("quantization")
             and not (self.config.mtp is not None and self.config.mtp.enable)
             and not any(str(key).startswith("speculative") and value for key, value in engine_kwargs.items())
