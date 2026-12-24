@@ -20,10 +20,11 @@ import pytest
 import torch
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
-from transformers import AutoConfig, AutoModelForCausalLM
+from transformers import CONFIG_MAPPING, AutoConfig, AutoModelForCausalLM
 
 from verl.utils.tensor.model import convert_weight_keys, convert_weight_layout, record_checkpoint_sources
 from verl.workers.engine.fsdp import transformer_impl
+from verl.workers.engine.fsdp.utils.fsdp_utils import replace_lora_wrapper, unfuse_moe_params
 
 TINY = dict(
     vocab_size=32,
@@ -42,16 +43,31 @@ TINY = dict(
     tie_word_embeddings=False,
     pad_token_id=0,
 )
+OVERRIDES = {
+    "olmo_hybrid": {"layer_types": ["linear_attention", "full_attention"]},
+    "hrm_text": {"layer_types": None, "num_hidden_layers": 8, "num_layers_per_stack": 1},
+}
 
 
 @pytest.fixture(
-    params=["qwen3", "qwen3_moe", "mixtral", "minimax_m2", "lfm2_moe", "mixtral without prefix", "olmo_hybrid"]
+    params=[
+        "qwen3",
+        "qwen3_moe",
+        "mixtral",
+        "minimax_m2",
+        "lfm2_moe",
+        "mixtral without prefix",
+        "olmo_hybrid",
+        "hrm_text",
+    ]
 )
 def checkpoint(request, tmp_path):
     """A tiny checkpoint and the model loaded from it."""
     model_type, *without_prefix = request.param.split(maxsplit=1)
-    layers = {"layer_types": ["linear_attention", "full_attention"]} if model_type == "olmo_hybrid" else {}
-    model = AutoModelForCausalLM.from_config(AutoConfig.for_model(model_type, **TINY | layers))
+    if model_type not in CONFIG_MAPPING:
+        pytest.skip(f"{model_type} needs a newer transformers")
+    config = TINY | OVERRIDES.get(model_type, {})
+    model = AutoModelForCausalLM.from_config(AutoConfig.for_model(model_type, **config))
     model.save_pretrained(tmp_path)
     weights = load_file(tmp_path / "model.safetensors")
     if without_prefix:  # as in DeepSeek-V4, transformers adds "model." without recording it
@@ -77,6 +93,8 @@ def _engine(monkeypatch, module, merge_lora=False):
     engine._rollout_weight_quantizer = None
     engine._uses_fsdp2_cpu_offload_policy = True  # nothing to stage on CPU
     engine._is_offload_param = False
+    engine._is_lora = False
+    engine.rank = 0
     return engine
 
 
@@ -94,13 +112,18 @@ def test_exported_weights_equal_the_checkpoint(checkpoint, monkeypatch, merge_lo
         torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
 
 
-def test_lora_base_weights_get_the_checkpoint_names(checkpoint):
+def test_lora_base_weights_equal_the_checkpoint(checkpoint):
     expected, model = checkpoint
-    params = {name.replace("q_proj.", "q_proj.base_layer."): tensor for name, tensor in model.state_dict().items()}
+    peft_config = LoraConfig(target_modules=["q_proj", "v_proj"])
+    params = {replace_lora_wrapper(name, peft_config): tensor for name, tensor in model.state_dict().items()}
+    assert any(".base_layer." in name for name in params)
 
-    names = {name for name in convert_weight_keys(params, model) if "q_proj" in name}
+    params = convert_weight_keys(params, model)
+    weights = dict(convert_weight_layout(params.items(), model, params))
 
-    assert names == {name.replace("q_proj.", "q_proj.base_layer.") for name in expected if "q_proj" in name}
+    assert {name.replace(".base_layer.", ".") for name in weights} == expected.keys()
+    for name, tensor in weights.items():
+        torch.testing.assert_close(tensor, expected[name.replace(".base_layer.", ".")], rtol=0, atol=0)
 
 
 def test_layout_conversion_streams_layer_by_layer(checkpoint):
@@ -112,3 +135,15 @@ def test_layout_conversion_streams_layer_by_layer(checkpoint):
     for name, _ in convert_weight_layout(stream, model, params):
         if "layers.0." in name:
             assert not any("layers.1." in source for source in read)
+
+
+def test_sharded_export_warns_once_about_other_names(checkpoint, monkeypatch, caplog):
+    expected, model = checkpoint
+    engine = _engine(monkeypatch, model)
+
+    params, _ = engine.get_per_tensor_param_shard()
+    engine.get_per_tensor_param_shard()
+
+    params = [(name, shard.view(spec.full_shape)) for name, shard, spec in params]
+    sent = {name for name, _ in unfuse_moe_params(params, model.config.model_type)}
+    assert len(caplog.records) == (0 if sent == expected.keys() else 1)

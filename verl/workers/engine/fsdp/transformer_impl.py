@@ -905,6 +905,25 @@ class FSDPEngine(BaseEngine):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.optimizer)
 
+    def _warn_about_sharded_names(self, params, model):
+        """Say so when a sharded export differs from the checkpoint: rollout engines may skip names they do not know."""
+        checkpoint_sources = getattr(model, "_checkpoint_sources", {})
+        if not checkpoint_sources or self.rank != 0 or getattr(self, "_warned_about_sharded_names", False):
+            return
+        for name, param in params.items():
+            sources = checkpoint_sources.get(name, {})
+            packed = torch.empty(param.shape, device="meta")
+            # the receivers name packed experts like unfuse_moe_params
+            sent = [sent_name for sent_name, _ in unfuse_moe_params([(name, packed)], model.config.model_type)]
+            if sources and name not in sources and set(sent) != set(sources):
+                logger.warning(
+                    f"Sharded and delta weight syncs send {sent[0]!r}, which the checkpoint has as "
+                    f"{next(iter(sources))!r}. Please make sure that the rollout engine loads such names, or use a "
+                    "checkpoint_engine.backend that sends full tensors, e.g. 'naive'."
+                )
+                self._warned_about_sharded_names = True
+                return
+
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* FSDP shard
         ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
@@ -920,7 +939,9 @@ class FSDPEngine(BaseEngine):
         if _needs_staging and not self._uses_fsdp2_cpu_offload_policy:
             load_fsdp_model_to_gpu(self.module)
         params = self.module.state_dict()
-        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+        model = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        params = convert_weight_keys(params, model)
+        self._warn_about_sharded_names(params, model)
         if _needs_staging and self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
 

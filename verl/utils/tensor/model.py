@@ -301,14 +301,16 @@ def _conversion_group(name: str, converters: list) -> Optional[str]:
 def convert_weight_keys(state_dict: dict[str, torch.Tensor], model: PreTrainedModel):
     """Give the entries of ``state_dict`` the names that they have in the checkpoint of ``model``.
 
-    Entries that the checkpoint stores split or merged keep their names, see :func:`convert_weight_layout`.
+    Entries that the checkpoint stores split or merged keep the names of the model, see :func:`convert_weight_layout`.
     """
     if hasattr(model, "_checkpoint_sources"):
         converters = _checkpoint_converters(model)
 
         def checkpoint_name(name: str) -> str:
             param_name = name.replace(".base_layer.", ".")  # from replace_lora_wrapper
-            if param_name not in model._checkpoint_sources or _conversion_group(param_name, converters):
+            if _conversion_group(param_name, converters):
+                return param_name  # a wrapped name would not match the conversion
+            if param_name not in model._checkpoint_sources:
                 return name
             source = next(iter(model._checkpoint_sources[param_name]))
             return source if param_name == name else ".base_layer.".join(source.rsplit(".", 1))
