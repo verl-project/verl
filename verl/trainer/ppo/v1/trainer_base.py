@@ -123,6 +123,30 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+# Queue types protect existing tensors, but not trajectory metadata or PPO tensors
+# that can be absent when colocated scoring runs (before log probs and advantages).
+_TRAINER_OWNED_FIELDS = {
+    "uid",
+    "session_id",
+    "raw_prompt",
+    "extra_fields",
+    "reward_model",
+    "data_source",
+    "num_turns",
+    "multi_modal_inputs",
+    "rm_scores",
+    "rollout_log_probs",
+    "log_probs",
+    "old_log_probs",
+    "ref_log_prob",
+    "entropy",
+    "values",
+    "advantages",
+    "returns",
+    "token_level_rewards",
+    "rollout_is_weights",
+}
+
 
 def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | None:
     """Use the same static inference constraint for critic initialization and dispatch."""
@@ -1687,14 +1711,8 @@ class PPOTrainer(ABC):
         )
         write_back = {"rm_scores": rm_scores}
         reward_keys = rm_output.meta_info.get("reward_extra_keys", [])
-        # Preserve existing trajectory and custom advantage columns. A batch put
-        # replaces a whole column, so a field present on any row belongs to the queue.
-        if reward_keys:
-            ready = tq.kv_exists(keys=batch.keys, partition_id=batch.partition_id)
-            occupied = {name for fields in ready.values() for name in fields}
-            for key in reward_keys:
-                if key not in occupied and key not in write_back:
-                    write_back[key] = rm_output.non_tensor_batch[key]
+        if reward_keys or self.custom_rollout_log_function is not None:
+            self._merge_colocated_reward_fields(batch, rm_output, reward_keys, write_back)
         if self.custom_rollout_log_function is not None:
             # Colocated scores arrive after the agent loop. Keep their per-row details
             # aligned through rebalancing and combined mini-batches, even with sparse keys.
@@ -1708,6 +1726,62 @@ class PPOTrainer(ABC):
         )
 
         return batch
+
+    def _merge_colocated_reward_fields(
+        self, batch: KVBatchMeta, rm_output: DataProto, reward_keys: list[str], write_back: dict
+    ) -> None:
+        """Add whole columns to write_back and fill partial advantage columns in place."""
+        # Unlike batch_get, describe includes partial columns without fetching their payloads.
+        client = tq.get_client()
+        description = client.kv_describe(batch.keys, batch.partition_id)
+        rows = [description["rows"][key] for key in batch.keys]
+        if self.custom_rollout_log_function is not None and any(
+            ROLLOUT_LOG_REWARD_FIELD in row["fields"] for row in rows
+        ):
+            raise ValueError(f"TransferQueue field {ROLLOUT_LOG_REWARD_FIELD!r} is reserved for sample logging")
+        # Only training consumes advantage inputs. Validation must not require them.
+        advantage_fields = self.config.algorithm.get("adv_extra_fields", []) if batch.partition_id == "train" else ()
+        fills = defaultdict(dict)
+        for name in reward_keys:
+            if name in _TRAINER_OWNED_FIELDS:
+                continue
+            column = rm_output.non_tensor_batch[name]
+            missing = tuple(i for i, row in enumerate(rows) if name not in row["fields"])
+            if len(missing) == len(rows):
+                write_back[name] = column
+                continue
+            if name not in advantage_fields:
+                continue
+            if any(name in row["unfinalized"] for row in rows):
+                raise ValueError(f"Cannot use unfinalized advantage field {name!r} during colocated scoring")
+
+            # Linked cells are read-only. If all existing cells are links, only
+            # their public source carries the type needed to validate a partial fill.
+            links = [row["links"][name] for row in rows if name in row["links"]]
+            if links and not missing:
+                continue
+            schema = description["field_schema"].get(name)
+            if schema is None:
+                schema = client.kv_describe(links[:1], tq.PUBLIC_PARTITION)["field_schema"][name]
+            if not schema["is_non_tensor"]:
+                if missing:
+                    raise ValueError(
+                        f"Cannot fill missing rows of tensor advantage field {name!r} with reward metadata"
+                    )
+                continue
+
+            # Preserve legacy scorer precedence only for complete custom metadata.
+            # A sparse scorer must never replace an existing cell, even with None.
+            if not links and all(value is not None for value in column):
+                write_back[name] = column
+            elif missing:
+                fills[missing][name] = column[list(missing)]
+
+        # Write only the holes, batching fields that have the same missing rows.
+        for indices, fields in fills.items():
+            tq.kv_batch_put(
+                keys=[batch.keys[i] for i in indices], partition_id=batch.partition_id, fields=tu.get_tensordict(fields)
+            )
 
     @staticmethod
     def _lengths_to_mask(lengths: torch.Tensor, width: int) -> torch.Tensor:
