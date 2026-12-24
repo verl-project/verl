@@ -234,6 +234,7 @@ class FSDPEngine(BaseEngine):
             trust_remote_code=self.model_config.trust_remote_code,
             per_tensor_param_fn=self._get_hf_export_per_tensor_param,
             hf_export_dtype=self._autocast_dtype,
+            scaler=self.scaler,
         )
 
         self.to(
