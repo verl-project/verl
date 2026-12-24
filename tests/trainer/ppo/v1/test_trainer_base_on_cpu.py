@@ -384,12 +384,12 @@ def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_in
 @pytest.mark.parametrize(
     ("trainer_probs", "recorded_heads", "ratio"),
     [
-        pytest.param([0.5, 0.3, 0.2], 2, [1.0, 1.0], id="on_policy"),
+        pytest.param([0.5, 0.3, 0.2], 2, [1.0, 1.0] * 2, id="on_policy"),
         # stale rollout weights: a change in the probability of S itself is not counted, a change within S is
-        pytest.param([0.25, 0.15, 0.6], 2, [1.0, 1.0], id="stale_support_mass"),
-        pytest.param([0.3, 0.1, 0.6], 2, [1.2, 2 / 3], id="stale_within_support"),
-        # one trajectory comes from a checkpoint saved without topk_log_probs: the batch keeps the offset p(S)
-        pytest.param([0.5, 0.3, 0.2], 1, [0.8, 0.8], id="restored_without_head"),
+        pytest.param([0.25, 0.15, 0.6], 2, [1.0, 1.0] * 2, id="stale_support_mass"),
+        pytest.param([0.3, 0.1, 0.6], 2, [1.2, 2 / 3] * 2, id="stale_within_support"),
+        # the second trajectory comes from a checkpoint saved without topk_log_probs: its ratio still carries p(S) = 0.8
+        pytest.param([0.5, 0.3, 0.2], 1, [1.0, 1.0, 0.8, 0.8], id="restored_without_head"),
     ],
 )
 def test_rejection_sampling_compares_policies_within_support(
@@ -405,8 +405,13 @@ def test_rejection_sampling_compares_policies_within_support(
         sample["rollout_log_probs"] = (rollout_probs[:2] / rollout_probs[:2].sum()).log()
         sample["responses"] = torch.tensor([0, 1])
     tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(samples))
+    head = {
+        "rollout_topk_ids": torch.zeros(3, 4, dtype=torch.int32),
+        "rollout_topk_log_probs": torch.zeros(3, 4),
+        "rollout_support_complete": torch.ones(3, dtype=torch.bool),
+    }
     for key in keys[:recorded_heads]:
-        tq.kv_put(key=key, partition_id=partition_id, fields={"rollout_topk_ids": torch.zeros(3, 4, dtype=torch.int32)})
+        tq.kv_put(key=key, partition_id=partition_id, fields=head)
 
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.config = OmegaConf.create(
@@ -439,13 +444,21 @@ def test_rejection_sampling_compares_policies_within_support(
     trainer.actor_rollout_wg._dispatch_info = {"actor": [DispatchInfo(dp_rank=0, is_mp_src=True)]}
 
     def compute_log_prob(batch):
+        assert batch.extra_info["score_centering"]
+        heads = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=list(head))
+        assert heads["rollout_topk_ids"].values().shape == heads["rollout_topk_log_probs"].values().shape == (6, 4)
         # one prompt token; row t of a model output scores token t + 1
-        output = {"log_probs": torch.tensor([*trainer_probs[:2].log(), 0.0]), "entropy": torch.zeros(3)}
-        if batch.extra_info.get("score_centering"):
-            output["sc_log_support_mass"] = torch.tensor([log_support_mass, log_support_mass, 0.0])
-            output["sc_support_aligned"] = torch.tensor([1.0, 1.0, 0.0])
+        outputs = [
+            {
+                "log_probs": torch.tensor([*trainer_probs[:2].log(), 0.0]),
+                "entropy": torch.zeros(3),
+                "sc_log_support_mass": log_support_mass * complete,
+                "sc_support_aligned": complete.float(),
+            }
+            for complete in heads["rollout_support_complete"].unbind()
+        ]
         return tq.kv_batch_put(
-            keys=batch.keys, partition_id=batch.partition_id, fields=list_of_dict_to_tensordict([output] * 2)
+            keys=batch.keys, partition_id=batch.partition_id, fields=list_of_dict_to_tensordict(outputs)
         )
 
     trainer.actor_rollout_wg.compute_log_prob.side_effect = compute_log_prob
@@ -457,12 +470,12 @@ def test_rejection_sampling_compares_policies_within_support(
     fields = ["old_log_probs", "rollout_log_probs", "response_mask"]
     data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=fields)
     got = (data["old_log_probs"].values() - data["rollout_log_probs"].values()).exp()
-    torch.testing.assert_close(got, torch.tensor(ratio * 2))
-    kept = ratio == [1.0, 1.0]
-    assert data["response_mask"].values().tolist() == [int(kept)] * 4
-    assert ("dropped almost every token" in caplog.text) != kept
+    torch.testing.assert_close(got, torch.tensor(ratio))
+    kept = [r == 1.0 for r in ratio]
+    assert data["response_mask"].values().tolist() == kept
+    assert ("dropped almost every token" in caplog.text) != any(kept)
     assert ("1 of 2 trajectories have no recorded sampler head" in caplog.text) == (recorded_heads == 1)
-    assert metrics.get("actor/sc_support_aligned") == (1.0 if recorded_heads == 2 else None)
+    assert metrics["actor/sc_support_aligned"] == recorded_heads / 2
 
 
 @pytest.mark.parametrize("trainer_cls", [PPOTrainerSync, PPOTrainerColocateAsync, PPOTrainerSeparateAsync])

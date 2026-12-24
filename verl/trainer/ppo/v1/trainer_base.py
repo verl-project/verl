@@ -65,6 +65,7 @@ from verl.trainer.ppo.metric_utils import (
 )
 from verl.trainer.ppo.padding_utils import SYNTHETIC_PADDING_SEQ_LEN, append_padding_samples
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+from verl.trainer.ppo.score_centering import dummy_rollout_topk
 from verl.trainer.ppo.trainer_utils import apply_kl_penalty, compute_spec_decode_metrics
 from verl.trainer.ppo.utils import (
     MINI_BATCH_MODE_FIXED_TRAJECTORY,
@@ -1861,14 +1862,30 @@ class PPOTrainer(ABC):
         )
         if sampler_head:
             ready_fields = tq.kv_exists(keys=batch.keys, partition_id=batch.partition_id)
-            missing = sum("rollout_topk_ids" not in ready_fields[key] for key in batch.keys)
+            missing = [i for i, key in enumerate(batch.keys) if "rollout_topk_ids" not in ready_fields[key]]
             if missing:
                 # for example restored from a checkpoint saved without topk_log_probs, or dropped by a custom agent loop
                 logger.warning(
-                    f"{missing} of {len(batch)} trajectories have no recorded sampler head, so rollout_log_probs of "
-                    "this batch are not aligned with old_log_probs."
+                    f"{len(missing)} of {len(batch)} trajectories have no recorded sampler head, so their "
+                    "rollout_log_probs are not aligned with old_log_probs."
                 )
-                sampler_head = False
+                # a uniform head that is marked as not covering S changes nothing on these rows
+                heads = []
+                for i in missing:
+                    seq_len = batch.tags[i]["seq_len"]
+                    ids, log_probs = dummy_rollout_topk(seq_len, self.config.actor_rollout_ref.rollout.topk_log_probs)
+                    heads.append(
+                        {
+                            "rollout_topk_ids": ids,
+                            "rollout_topk_log_probs": log_probs,
+                            "rollout_support_complete": torch.zeros(seq_len, dtype=torch.bool),
+                        }
+                    )
+                tq.kv_batch_put(
+                    keys=[batch.keys[i] for i in missing],
+                    partition_id=batch.partition_id,
+                    fields=tu.list_of_dict_to_tensordict(heads),
+                )
         extra_info = {
             "calculate_entropy": True,
             "compute_loss": False,
