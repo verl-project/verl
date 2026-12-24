@@ -2,6 +2,18 @@
 set -xeuo pipefail
 
 # DeepSeek-V4.1-Flash VLM BF16 LoRA merge=False — Geo3K alignment test.
+#
+# The frozen megatron extra pins Megatron-Bridge 0.6.2 and Megatron-Core 0.19.2, which lack DeepSeek-V4.1.
+# On every node, activate the GPU environment used by Ray and install this pair:
+# - Megatron-Bridge: https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/6199 (closed; the repository is archived)
+# - Megatron-LM:     https://github.com/HollowMan6/Megatron-LM/tree/dsv41-main-dspark
+#   uv pip install --python "$(command -v python3)" --no-deps --reinstall \
+#     'git+https://github.com/NVIDIA-NeMo/Megatron-Bridge.git@3b4005ff7215abbb4e235223c326dc801b8f63bf' \
+#     'git+https://github.com/HollowMan6/Megatron-LM.git@a383da0e232263c9a58771346cb73b27ff403e10'
+#   python3 -c 'from megatron.bridge.models.deepseek.deepseek_v41_bridge import DeepSeekV41Bridge'
+# verl imports megatron.core.models.deepseek_v41 from that Megatron-LM branch. The DeepSeek-V4.1 support merged
+# upstream in https://github.com/NVIDIA/Megatron-LM/pull/10406 lives under megatron/bridge and does not provide it.
+# This script runs with the active python3, not uv.
 
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export NCCL_NVLS_ENABLE=0
