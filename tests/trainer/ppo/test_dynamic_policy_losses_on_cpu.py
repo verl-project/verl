@@ -16,6 +16,7 @@
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from verl.trainer.ppo.core_algos import (
@@ -23,7 +24,25 @@ from verl.trainer.ppo.core_algos import (
     compute_policy_loss_vanilla,
     get_policy_loss_fn,
 )
+from verl.trainer.utils.config import _validate_repo_r_config
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig
+
+
+@pytest.mark.parametrize("algorithm_bypass,actor_bypass", [(True, False), (False, True), (False, False)])
+def test_repo_r_requires_non_bypass_rollout_correction(algorithm_bypass, actor_bypass):
+    config = OmegaConf.create(
+        {
+            "algorithm": {"rollout_correction": {"bypass_mode": algorithm_bypass}},
+            "actor_rollout_ref": {
+                "actor": {"policy_loss": {"loss_mode": "repo_r", "rollout_correction": {"bypass_mode": actor_bypass}}}
+            },
+        }
+    )
+    if algorithm_bypass or actor_bypass:
+        with pytest.raises(ValueError, match="REPO-R requires rollout_correction.bypass_mode=False"):
+            _validate_repo_r_config(config)
+    else:
+        _validate_repo_r_config(config)
 
 
 def _actor_config(*, loss_mode: str, dro_beta=None, repo_r_zeta=0.01) -> ActorConfig:

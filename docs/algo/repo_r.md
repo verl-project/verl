@@ -19,3 +19,4 @@ actor_rollout_ref.actor.policy_loss.repo_r_zeta=0.01
 Set `repo_r_zeta=0.0` to recover the vanilla PPO loss for an ablation.
 The coefficient is fixed and can range from `-0.05` to `0.05`. The actor
 keeps its existing PPO clipping, rollout weights, and loss aggregation.
+REPO-R requires rollout correction bypass mode to be disabled.
