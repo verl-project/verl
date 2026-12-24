@@ -42,7 +42,7 @@ from verl.workers.rollout.vllm.patch.quant_patch import (
     is_quantized_model,
     reset_uncalibrated_kv_cache_scales,
 )
-from verl.workers.rollout.vllm.patch.reload_patch import drop_tied_alias_updates
+from verl.workers.rollout.vllm.patch.reload_patch import drop_tied_alias_updates, guarded_weight_reload
 from verl.workers.rollout.vllm.patch.rocm_patch import (
     refresh_rocm_attention_weight_caches,
     restore_moe_expert_maps,
@@ -320,14 +320,15 @@ class vLLMColocateWorkerExtension:
         models = tuple(self._iter_all_models_with_config())
         reload_context = self._native_weight_reload(models, device)
         if is_npu_available:
-            return ascend_weight_reload(self.model_runner, models, reload_context)
-
-        # The engine came up on dummy weights, whose init zeroes integer buffers on
-        # ROCm -- including the expert-parallel routing maps, which no weight stream
-        # restores. Repair them before the reload so the rollout routes correctly.
-        if torch.version.hip is not None:
+            reload_context = ascend_weight_reload(self.model_runner, models, reload_context)
+        elif torch.version.hip is not None:
+            # Dummy initialization zeroes integer buffers on ROCm, including the
+            # expert routing maps, which no weight stream restores.
             for model in self._iter_all_models():
                 restore_moe_expert_maps(model)
+
+        if is_npu_available or getattr(self.model_runner, "eplb_state", None) is not None:
+            return guarded_weight_reload(self.model_runner, models, reload_context)
         return reload_context
 
     @staticmethod

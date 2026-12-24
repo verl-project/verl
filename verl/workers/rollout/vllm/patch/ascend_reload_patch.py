@@ -15,9 +15,6 @@
 
 from contextlib import ExitStack, contextmanager
 from copy import copy
-from inspect import signature
-
-import torch
 
 
 def _materialize_mxfp4(layer):
@@ -112,111 +109,12 @@ def _prepare_quantized_reload(models, patches):
     return direct_mxfp4
 
 
-def _initial_expert_map(eplb, model, ep_size: int):
-    # Ascend's builder also takes the group size to distribute redundant experts.
-    build_map = eplb.build_initial_global_physical_to_logical_map
-    kwargs = {"ep_size": ep_size} if "ep_size" in signature(build_map).parameters else {}
-    return build_map(model.num_routed_experts, model.num_redundant_experts, **kwargs)
-
-
-def _expert_moves(eplb, models, ep_size: int):
-    """Find checkpoint slots that differ from the live EPLB routing order."""
-    from vllm.config.utils import hash_config_cached
-
-    for _, model_config in models:
-        state = eplb.model_states.get(hash_config_cached(model_config))
-        if state is None:
-            continue
-        current = state.physical_to_logical_map
-        slots = _initial_expert_map(eplb, state.model, ep_size)
-        # Elastic EP reserves extra columns. Only live slots participate in rearrangement.
-        active = ep_size * state.model.num_local_physical_experts
-        if len(slots) != active or current.size(1) < active:
-            raise ValueError(f"Expected {active} expert slots, got {len(slots)} checkpoint and {current.size(1)} live")
-        if current.size(1) > active:
-            if not torch.all(current[:, active:] == -1):
-                raise ValueError("Unexpected active experts beyond the current EP group")
-            current = current[:, :active]
-        initial = current.new_tensor(slots).expand_as(current)
-        if not torch.equal(initial, current):
-            yield state, initial, current
-
-
 @contextmanager
-def _check_ep_success(group):
-    """Keep the original local error and prevent peers from reporting a partial update as successful."""
-    success = torch.zeros((), device="cpu", dtype=torch.int32)
-    try:
-        yield
-        success.fill_(1)
-    finally:
-        torch.distributed.all_reduce(success, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
-    if not success.item():
-        raise RuntimeError("An EP peer failed weight reload. Restart the rollout workers before retrying.")
-
-
-@contextmanager
-def _preserve_eplb_placement(eplb, models, reload_context):
-    # Static EPLB already loads checkpoint experts into their configured slots.
-    if eplb is None or getattr(eplb, "static_mode", False):
-        with reload_context as copy_views:
-            yield copy_views
-        return
-
-    from vllm.distributed import get_ep_group
-    from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
-
-    group = get_ep_group()
-    with ExitStack() as loading:
-        # Decide before any IPC handshake can release a sender into a trainer collective.
-        with _check_ep_success(group):
-            eplb.drain_async()
-            copy_views = loading.enter_context(reload_context)
-        with _check_ep_success(group):
-            # Finish native loading inside the second vote, including on local failure.
-            with loading.pop_all():
-                yield copy_views
-            moves = list(_expert_moves(eplb, models, group.world_size))
-            # HIXL reads peers' buffers directly. Finish repacking before advertising readiness.
-            if moves:
-                torch.accelerator.synchronize()
-
-    for state, initial, current in moves:
-        with _check_ep_success(group):
-            # The async worker binds its own stream again on the next rebalance.
-            state.communicator.set_stream(None)
-            rearrange_expert_weights_inplace(
-                initial,
-                current,
-                state.model.expert_weights,
-                state.expert_buffer,
-                group.device_group,
-                state.communicator,
-            )
-            torch.accelerator.synchronize()
-
-
-@contextmanager
-def _prepare_ascend_reload(runner, models, reload_context):
-    if error := getattr(runner, "_verl_reload_error", None):
-        raise RuntimeError(error)
+def ascend_weight_reload(runner, models, reload_context):
+    """Adapt Ascend quantization around the native vLLM reload lifecycle."""
     with ExitStack() as patches:
         direct_mxfp4 = _prepare_quantized_reload(models, patches) if runner.vllm_config.quant_config is not None else ()
         with reload_context as copy_views:
             for layer in direct_mxfp4:
                 _materialize_mxfp4(layer)
             yield copy_views
-
-
-@contextmanager
-def ascend_weight_reload(runner, models, reload_context):
-    """Apply Ascend quantization and EPLB workarounds around vLLM reload."""
-    eplb = getattr(runner, "eplb_state", None)
-    prepared = _prepare_ascend_reload(runner, models, reload_context)
-    try:
-        with _preserve_eplb_placement(eplb, models, prepared) as copy_views:
-            yield copy_views
-    except BaseException:
-        # vLLM has no abort API to undo a partially started or finished reload.
-        runner._verl_reload_error = "Previous weight reload failed. Restart the rollout workers before retrying."
-        raise
