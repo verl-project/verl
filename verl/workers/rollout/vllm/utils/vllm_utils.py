@@ -21,7 +21,7 @@ import platform
 import re
 import signal
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
 
@@ -30,6 +30,7 @@ from vllm.outputs import RequestOutput
 
 from verl.utils.distributed.device import get_device_name, is_npu_available
 from verl.utils.tokenizer import get_processor_token_id
+from verl.workers.rollout.vllm.patch.ascend_reload_patch import ascend_weight_reload
 from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest, VLLMHijack, resolve_weight_name
 from verl.workers.rollout.vllm.patch.model_patch import (
     monkey_patch_compute_logits,
@@ -41,10 +42,7 @@ from verl.workers.rollout.vllm.patch.quant_patch import (
     is_quantized_model,
     reset_uncalibrated_kv_cache_scales,
 )
-from verl.workers.rollout.vllm.patch.reload_patch import (
-    ascend_moe_reload,
-    drop_tied_alias_updates,
-)
+from verl.workers.rollout.vllm.patch.reload_patch import drop_tied_alias_updates
 from verl.workers.rollout.vllm.patch.rocm_patch import (
     refresh_rocm_attention_weight_caches,
     restore_moe_expert_maps,
@@ -162,24 +160,6 @@ def get_vision_placeholder_token_ids(processor) -> list[int]:
         if token_id is not None:
             token_ids.append(token_id)
     return token_ids
-
-
-@contextmanager
-def _ascend_compressed_tensors_reload(models: Iterable[torch.nn.Module], vllm_config):
-    """Restore Ascend scheme weights and scales before vLLM receives the first refit bucket."""
-    from vllm.config import set_current_vllm_config
-
-    models = tuple(models)
-    # A CT recipe can leave individual experts unquantized.
-    with set_current_vllm_config(vllm_config), ascend_moe_reload(models):
-        for model in models:
-            for layer in model.modules():
-                adapter = getattr(layer, "quant_method", None)
-                scheme = getattr(adapter, "quant_method", None)
-                restore = getattr(scheme, "restore_weights_for_rl_loading", None)
-                if restore is not None:
-                    restore(layer)
-        yield
 
 
 class vLLMColocateWorkerExtension:
@@ -334,58 +314,51 @@ class vLLMColocateWorkerExtension:
             self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
         return self.device
 
-    def _restore_rocm_moe_expert_maps(self) -> None:
+    def _reload_backend_context(self, models):
+        if is_npu_available:
+            return ascend_weight_reload(self.model_runner, models)
+
         # The engine came up on dummy weights, whose init zeroes integer buffers on
         # ROCm -- including the expert-parallel routing maps, which no weight stream
         # restores. Repair them before the reload so the rollout routes correctly.
         if torch.version.hip is not None:
             for model in self._iter_all_models():
                 restore_moe_expert_maps(model)
+        return nullcontext()
+
+    @staticmethod
+    def _should_copy_bucket_views(models) -> bool:
+        """Layerwise may retain shards after the next bucket overwrites their storage."""
+        from vllm.model_executor.model_loader.reload.direct import direct_reload_active
+
+        # Check after start_reload because the target and MTP drafter can use different modes.
+        return any(not direct_reload_active(model) for model, _ in models)
+
+    def _refresh_quantized_caches(self, models) -> None:
+        if is_quantized_model(self.model_runner.vllm_config):
+            for model, _ in models:
+                reset_uncalibrated_kv_cache_scales(model)
+                refresh_rocm_attention_weight_caches(model)
 
     @contextmanager
     def _weight_reload_context(self):
         """Bracket a full base-weight reload across IPC or in-worker pull paths.
 
-        Resolves ``self.device`` when unset, repairs ROCm dummy-init MoE expert
-        maps before loading, and runs platform-appropriate layout restoration
-        and post-processing once after all weights land (Ascend always uses its
-        own reload path regardless of ``VLLM_RELOAD_MODE``; other platforms use
-        vLLM's ``start_reload`` / ``finish_reload`` lifecycle).
+        Yield whether the receiver must copy views into a reusable IPC bucket.
         """
-        device = self._ensure_device()
-        if is_npu_available:
-            vllm_config = self.model_runner.vllm_config
-            quant_config = getattr(vllm_config, "quant_config", None)
-            # Ascend registers its own CT config class under the same vLLM method name.
-            is_ascend_ct = quant_config is not None and quant_config.get_name() == "compressed-tensors"
-            reload_context = nullcontext()
-            if is_ascend_ct:
-                reload_context = _ascend_compressed_tensors_reload(self._iter_all_models(), vllm_config)
-            elif not is_quantized_model(vllm_config):
-                for model in self._iter_all_models():
-                    patch_vllm_moe_model_weight_loader(model)
-                reload_context = ascend_moe_reload(self._iter_all_models())
-            with reload_context:
-                yield
-                # Some post-load transforms are non-idempotent; run once after all weights land.
-                from vllm.model_executor.model_loader.utils import process_weights_after_loading
-
-                for model, model_config in self._iter_all_models_with_config():
-                    process_weights_after_loading(model, model_config, device)
-            return
-
-        self._restore_rocm_moe_expert_maps()
         from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
-        for model in self._iter_all_models():
-            start_reload(model)
-        yield
-        for model, model_config in self._iter_all_models_with_config():
-            finish_reload(model, model_config, device)
-        if is_quantized_model(self.model_runner.vllm_config):
-            for model in self._iter_all_models():
-                reset_uncalibrated_kv_cache_scales(model)
-                refresh_rocm_attention_weight_caches(model)
+        device = self._ensure_device()
+        models = tuple(self._iter_all_models_with_config())
+        with self._reload_backend_context(models):
+            for model, _ in models:
+                start_reload(model)
+
+            yield self._should_copy_bucket_views(models)
+
+            for model, model_config in models:
+                finish_reload(model, model_config, device)
+            self._refresh_quantized_caches(models)
 
     def update_weights_from_ipc(
         self,
@@ -468,14 +441,8 @@ class vLLMColocateWorkerExtension:
             else:
                 mtp_load_context = disable_mtp_completeness_check
 
-        with nullcontext() if lora_sync else self._weight_reload_context():
-            copy_bucket_views = False
-            if not lora_sync and not is_npu_available:
-                from vllm.model_executor.model_loader.reload.direct import direct_reload_active
-
-                # Layerwise reload can retain shards past the bucket ACK. Check the actual
-                # mode after start_reload: the model and MTP drafter may differ in auto mode.
-                copy_bucket_views = not all(direct_reload_active(model) for model in self._iter_all_models())
+        reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
+        with reload_context as copy_bucket_views:
             receiver = BucketedWeightReceiver(
                 zmq_handle=self._get_zmq_handle(),
                 device=device,
