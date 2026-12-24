@@ -275,7 +275,7 @@ def test_hf_processor_rejects_unresolvable_delegator_and_preserves_named_process
     with pytest.warns(UserWarning, match="Unable to unwrap delegating get_rope_index owner"):
         assert tok_mod.hf_processor(str(tmp_path), trust_remote_code=True) is None
 
-    # 2. Named built-in processor must NOT be discarded if dynamic probe fails.
+    # 2. Named built-in processor must preserve its built-in handling and never probe broken dynamic auto_map.
     Gemma4Processor = type(
         "Gemma4Processor", (), {"validate_inputs": lambda self, *a, **kw: (_ for _ in ()).throw(RuntimeError("strict"))}
     )
@@ -288,3 +288,101 @@ def test_hf_processor_rejects_unresolvable_delegator_and_preserves_named_process
     preserved = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
     assert preserved is not None
     assert preserved.validate_inputs() is None
+
+
+def test_hf_processor_handles_dynamic_1d_vision_expansion_and_init_subclass_priority(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+    import transformers
+    import transformers.dynamic_module_utils as dmu
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    from verl.utils.tokenizer import tokenizer as tok_mod
+
+    class Custom1DConfig(PretrainedConfig):
+        model_type = "custom_1d_vision_expand_vlm_test"
+
+    class Custom1DModel(PreTrainedModel):
+        config_class = Custom1DConfig
+
+    class CustomVisionExpandingProc:
+        def __init__(self):
+            self.image_processor = type("Qwen2VLImageProcessorFast", (), {})()
+
+    mod_1d_name = "transformers_modules.custom_1d_vision_expand_vlm_test.modeling_1d"
+    Custom1DModel.__module__ = mod_1d_name
+    monkeypatch.setitem(__import__("sys").modules, mod_1d_name, SimpleNamespace(Custom1DModel=Custom1DModel))
+
+    cfg_1d = Custom1DConfig()
+    cfg_1d.auto_map = {"AutoModelForImageTextToText": "modeling_1d.Custom1DModel"}
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda *a, **kw: CustomVisionExpandingProc())
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **kw: cfg_1d)
+    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: Custom1DModel)
+
+    # 1. Dynamic 1D-RoPE VLM with Qwen2VLImageProcessor* must keep its processor without indexing CONFIG_MAPPING.
+    proc_1d = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
+    assert proc_1d is not None
+    assert tok_mod.uses_vision_token_expansion(proc_1d) is True
+    assert not hasattr(proc_1d, "get_rope_index")
+
+    # 2. Assigned subclass in __init__ must take precedence over base-class annotation, and super() overrides
+    #    that cannot execute against a processor receiver must be rejected if not pure passthrough.
+    class SubBackboneConfig(PretrainedConfig):
+        model_type = "custom_annotated_subbackbone_test"
+
+    class BaseBackbone(PreTrainedModel):
+        config_class = SubBackboneConfig
+
+        def get_rope_index(self, input_ids, **kwargs):
+            del kwargs
+            seq_len = input_ids.shape[-1]
+            return torch.zeros((3, 1, seq_len), dtype=torch.long), None
+
+    class ConcreteSubBackbone(BaseBackbone):
+        def get_rope_index(self, input_ids, **kwargs):
+            del kwargs
+            seq_len = input_ids.shape[-1]
+            return (torch.arange(seq_len, dtype=torch.long) + 7).view(1, 1, seq_len).expand(3, 1, seq_len), None
+
+    class AnnotatedWrapper(PreTrainedModel):
+        config_class = SubBackboneConfig
+        model: BaseBackbone
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = ConcreteSubBackbone(config)
+
+        def get_rope_index(self, *args, **kwargs):
+            return self.model.get_rope_index(*args, **kwargs)
+
+    sub_mod_name = "transformers_modules.custom_annotated_subbackbone_test.modeling_sub"
+    for cls_obj in (BaseBackbone, ConcreteSubBackbone, AnnotatedWrapper):
+        cls_obj.__module__ = sub_mod_name
+    sub_mod = SimpleNamespace(
+        BaseBackbone=BaseBackbone,
+        ConcreteSubBackbone=ConcreteSubBackbone,
+        AnnotatedWrapper=AnnotatedWrapper,
+    )
+    monkeypatch.setitem(__import__("sys").modules, sub_mod_name, sub_mod)
+
+    cfg_sub = SubBackboneConfig()
+    cfg_sub.auto_map = {"AutoModelForImageTextToText": "modeling_sub.AnnotatedWrapper"}
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *a, **kw: cfg_sub)
+    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: AnnotatedWrapper)
+
+    proc_sub = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
+    assert proc_sub is not None
+    pos_sub, _ = proc_sub.get_rope_index(torch.tensor([[1, 2, 3]]))
+    torch.testing.assert_close(pos_sub[:, 0], torch.tensor([[7, 8, 9], [7, 8, 9], [7, 8, 9]]))
+
+    # 3. Non-passthrough super() override cannot run on a Processor receiver via types.MethodType -> rejected cleanly.
+    class IncompatibleSuperModel(BaseBackbone):
+        def get_rope_index(self, input_ids, **kwargs):
+            pos, deltas = super().get_rope_index(input_ids, **kwargs)
+            return pos + 1, deltas
+
+    IncompatibleSuperModel.__module__ = sub_mod_name
+    monkeypatch.setattr(dmu, "get_class_from_dynamic_module", lambda *a, **kw: IncompatibleSuperModel)
+    with pytest.warns(UserWarning, match="Unable to unwrap delegating get_rope_index owner"):
+        assert tok_mod.hf_processor(str(tmp_path), trust_remote_code=True) is None

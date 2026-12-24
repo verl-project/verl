@@ -287,6 +287,45 @@ def _lookup_class_expr_in_module(expr: ast.AST, mod_ns: dict) -> type | None:
     return None
 
 
+def _rope_super_status(cls) -> str:
+    """Inspect ``cls.get_rope_index`` for ``super()`` calls: ``'none'``, ``'passthrough'``, or ``'incompatible'``."""
+    rope_fn = getattr(cls, "get_rope_index", None)
+    if rope_fn is None:
+        return "none"
+    try:
+        src = textwrap.dedent(inspect.getsource(rope_fn))
+        tree = ast.parse(src)
+    except (OSError, TypeError, SyntaxError):
+        return "none"
+
+    fn_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+    if not fn_nodes:
+        return "none"
+    fn = fn_nodes[0]
+    has_super = any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super"
+        for node in ast.walk(fn)
+    )
+    if not has_super:
+        return "none"
+
+    stmts = list(fn.body)
+    if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant):
+        stmts = stmts[1:]
+    if (
+        len(stmts) == 1
+        and isinstance(stmts[0], ast.Return)
+        and isinstance(stmts[0].value, ast.Call)
+        and isinstance(stmts[0].value.func, ast.Attribute)
+        and stmts[0].value.func.attr == "get_rope_index"
+        and isinstance(stmts[0].value.func.value, ast.Call)
+        and isinstance(stmts[0].value.func.value.func, ast.Name)
+        and stmts[0].value.func.value.func.id == "super"
+    ):
+        return "passthrough"
+    return "incompatible"
+
+
 def _resolve_delegated_backbone_class(cls, attr_name: str):
     """Resolve the concrete backbone class assigned to ``self.<attr_name>`` on ``cls``."""
     from transformers import PreTrainedModel
@@ -297,16 +336,7 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
         base_mod = sys.modules.get(base.__module__)
         mod_ns = vars(base_mod) if base_mod is not None else {}
 
-        # 1. Explicit class annotation on ``cls`` / ``base`` (e.g., ``model: CustomBackboneModel``)
-        ann = getattr(base, "__annotations__", {}).get(attr_name)
-        if isinstance(ann, type) and issubclass(ann, PreTrainedModel) and ann is not cls:
-            return ann
-        if isinstance(ann, str):
-            cand = mod_ns.get(ann)
-            if isinstance(cand, type) and issubclass(cand, PreTrainedModel) and cand is not cls:
-                return cand
-
-        # 2. Exact assignment ``self.<attr_name> = BackboneCls(...)`` inside ``__init__``
+        # 1. Exact assignment ``self.<attr_name> = BackboneCls(...)`` inside ``__init__``
         init_fn = base.__dict__.get("__init__")
         if init_fn is not None:
             try:
@@ -317,6 +347,7 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
                 fn_defs = [n for n in init_tree.body if isinstance(n, ast.FunctionDef)]
                 if fn_defs and fn_defs[0].args.args:
                     self_name = fn_defs[0].args.args[0].arg
+                    assigned: list[type] = []
                     for stmt in ast.walk(fn_defs[0]):
                         targets: list[ast.AST] = []
                         val_node: ast.AST | None = None
@@ -336,8 +367,24 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
                                 and tgt.value.id == self_name
                             ):
                                 cand = _lookup_class_expr_in_module(val_node.func, mod_ns)
-                                if cand is not None and issubclass(cand, PreTrainedModel) and cand is not cls:
-                                    return cand
+                                if (
+                                    cand is not None
+                                    and issubclass(cand, PreTrainedModel)
+                                    and cand not in (PreTrainedModel, cls)
+                                    and cand not in assigned
+                                ):
+                                    assigned.append(cand)
+                    if len(assigned) == 1:
+                        return assigned[0]
+
+        # 2. Explicit class annotation fallback on ``cls`` / ``base`` (e.g., ``model: CustomBackboneModel``)
+        ann = getattr(base, "__annotations__", {}).get(attr_name)
+        if isinstance(ann, type) and issubclass(ann, PreTrainedModel) and ann not in (PreTrainedModel, cls):
+            return ann
+        if isinstance(ann, str):
+            cand = mod_ns.get(ann)
+            if isinstance(cand, type) and issubclass(cand, PreTrainedModel) and cand not in (PreTrainedModel, cls):
+                return cand
 
     # 3. Strict same-module unique match (excludes imported external classes) when __init__ is inherited/synthetic
     mod = sys.modules.get(cls.__module__)
@@ -353,6 +400,7 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
             and issubclass(cand, PreTrainedModel)
             and "get_rope_index" in cand.__dict__
             and _rope_delegation_target_attr(cand) is None
+            and _rope_super_status(cand) == "none"
             and (cls_cfg is None or getattr(cand, "config_class", None) in (None, cls_cfg))
         ):
             same_mod_candidates.append(cand)
@@ -361,8 +409,20 @@ def _resolve_delegated_backbone_class(cls, attr_name: str):
     return None
 
 
+def _next_mro_rope_class(cls):
+    """Find the superclass after the current ``get_rope_index`` owner in ``cls.__mro__``."""
+    seen_owner = False
+    for base in cls.__mro__:
+        if "get_rope_index" in base.__dict__:
+            if not seen_owner:
+                seen_owner = True
+                continue
+            return base
+    return None
+
+
 def _unwrap_rope_owner_model_class(cls):
-    """Return the concrete ``*Model`` class owning a non-delegating ``get_rope_index``, or ``None``."""
+    """Return a processor-bindable ``*Model`` class owning ``get_rope_index``, or ``None``."""
     curr = cls
     visited: set[type] = set()
     for _ in range(4):
@@ -375,9 +435,16 @@ def _unwrap_rope_owner_model_class(cls):
             curr = _resolve_delegated_backbone_class(curr, fallback_attr)
             continue
         delegated_attr = _rope_delegation_target_attr(curr)
-        if delegated_attr is None:
-            return curr
-        curr = _resolve_delegated_backbone_class(curr, delegated_attr)
+        if delegated_attr is not None:
+            curr = _resolve_delegated_backbone_class(curr, delegated_attr)
+            continue
+        super_status = _rope_super_status(curr)
+        if super_status == "passthrough":
+            curr = _next_mro_rope_class(curr)
+            continue
+        if super_status == "incompatible":
+            return None
+        return curr
     return None
 
 
@@ -467,52 +534,50 @@ def hf_processor(name_or_path, **kwargs):
 
         # Bind vlm model's get_rope_index method to processor.
         processor.config = config
-        dynamic_owner, is_dynamic_1d_rope, dynamic_err = _probe_dynamic_auto_map_rope(name_or_path, config, **kwargs)
-        model_class = dynamic_owner
+        model_class = None
         match processor.__class__.__name__:
             case "Qwen2VLProcessor":
-                if model_class is None:
-                    from transformers.models.qwen2_vl import Qwen2VLModel
+                from transformers.models.qwen2_vl import Qwen2VLModel
 
-                    model_class = Qwen2VLModel
+                model_class = Qwen2VLModel
             case "Qwen2_5_VLProcessor":
-                if model_class is None:
-                    from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
+                from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
 
-                    model_class = Qwen2_5_VLModel
+                model_class = Qwen2_5_VLModel
             case "Qwen3VLProcessor":
-                if model_class is None:
-                    from transformers.models.qwen3_vl import Qwen3VLModel
+                from transformers.models.qwen3_vl import Qwen3VLModel
 
-                    model_class = Qwen3VLModel
+                model_class = Qwen3VLModel
             case "Glm4vProcessor":
-                if model_class is None:
-                    from transformers.models.glm4v import Glm4vModel
+                from transformers.models.glm4v import Glm4vModel
 
-                    model_class = Glm4vModel
+                model_class = Glm4vModel
             case "Glm46VProcessor":
-                if model_class is None:
-                    from transformers.models.glm46v import Glm46VModel
+                from transformers.models.glm46v import Glm46VModel
 
-                    model_class = Glm46VModel
+                model_class = Glm46VModel
             case "MllamaProcessor":
                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
             case "Gemma4Processor":
                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                 # per-image-token check (which Qwen's processor lacks).
                 processor.validate_inputs = lambda *args, **kwargs: None
-            case _ if model_class is not None:
-                pass
-            case _ if uses_vision_token_expansion(processor):
-                if dynamic_err is not None:
-                    raise dynamic_err
-                model_class = _resolve_builtin_rope_model_class(config)
-            case _ if is_dynamic_1d_rope:
-                pass
             case _:
-                if dynamic_err is not None:
-                    raise dynamic_err
-                raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
+                dynamic_owner, is_dynamic_1d_rope, dynamic_err = _probe_dynamic_auto_map_rope(
+                    name_or_path, config, **kwargs
+                )
+                if dynamic_owner is not None:
+                    model_class = dynamic_owner
+                elif is_dynamic_1d_rope:
+                    pass
+                elif uses_vision_token_expansion(processor):
+                    if dynamic_err is not None:
+                        raise dynamic_err
+                    model_class = _resolve_builtin_rope_model_class(config)
+                else:
+                    if dynamic_err is not None:
+                        raise dynamic_err
+                    raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
 
         if model_class is not None:
             processor.get_rope_index = types.MethodType(model_class.get_rope_index, processor)
