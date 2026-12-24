@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Qwen3.5-35B-A3B GRPO on eight Ascend NPUs using FSDPTurbo and vLLM V2.
 # Use the original BF16 checkpoint. The actor compresses weights for rollout.
-#   bash examples/ascend_extras/low_precision/run_qwen3_5_35b_fsdp_turbo_ct.sh --mxfp8-opt 1 --total-steps 3
+#   bash examples/grpo_trainer/run_qwen3_5_35b_fsdp_turbo_mxfp8.sh --mxfp8-opt 1 --total-steps 3
 # Append --cfg job to inspect the Hydra configuration without starting training.
 set -euo pipefail
 
