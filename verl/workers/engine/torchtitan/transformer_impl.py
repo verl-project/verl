@@ -191,7 +191,8 @@ class TorchTitanEngine(BaseEngine):
         training_kwargs = {}
         if self.engine_config.max_seq_len is not None:
             training_kwargs["seq_len"] = self.engine_config.max_seq_len
-        if self.engine_config.offload_policy or self.engine_config.forward_only:
+        self._uses_fsdp2_cpu_offload_policy = bool(self.engine_config.offload_policy or self.engine_config.forward_only)
+        if self._uses_fsdp2_cpu_offload_policy:
             training = TrainingConfig(enable_cpu_offload=True, **training_kwargs)
         else:
             training = TrainingConfig(**training_kwargs)
@@ -245,9 +246,14 @@ class TorchTitanEngine(BaseEngine):
         if self.engine_config.full_determinism:
             enable_full_determinism(seed=self.engine_config.seed)
 
-        # set FSDP offload params
-        self._is_offload_param = self.engine_config.param_offload
-        self._is_offload_optimizer = self.engine_config.optimizer_offload
+        # set FSDP offload params; match FSDPEngine/FSDPTurboEngine by disabling manual offload
+        # when FSDP2 CPUOffloadPolicy owns parameter/gradient/optimizer placement.
+        if self._uses_fsdp2_cpu_offload_policy:
+            self._is_offload_param = False
+            self._is_offload_optimizer = False
+        else:
+            self._is_offload_param = self.engine_config.param_offload
+            self._is_offload_optimizer = self.engine_config.optimizer_offload
 
         if self.engine_config.entropy_from_logits_with_chunking:
             entropy_from_logits = verl_F.entropy_from_logits_with_chunking
@@ -678,15 +684,20 @@ class TorchTitanEngine(BaseEngine):
         return _gen(), None
 
     def get_per_tensor_param(self, **kwargs):
-        for module in self.module:
-            load_fsdp_model_to_gpu(module)
+        # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
+        # leaves the module half-moved and crashes state_dict() (#5995). The per-tensor
+        # .to(device) calls in _gen() still produce GPU tensors.
+        manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
+        if manual_offload:
+            for module in self.module:
+                load_fsdp_model_to_gpu(module)
 
         params = {}
         for module in self.module:
             module_params = module.state_dict()
             params.update(module_params)
 
-        if self._is_offload_param:
+        if manual_offload and self._is_offload_param:
             for module in self.module:
                 offload_fsdp_model_to_cpu(module)
 
