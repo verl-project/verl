@@ -107,6 +107,11 @@ def expand_image_tokens(
     input_ids: torch.Tensor, image_grid_hw: torch.Tensor, image_token_id: int, downsample_ratio: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return expanded IDs, vision types and the expanded position of each source token."""
+    if not image_grid_hw.numel():
+        # Without images every token is text, even an image token that the model sampled.
+        ids = input_ids.reshape(1, -1)
+        return ids, torch.full_like(ids, -1), torch.arange(ids.size(1), device=ids.device)
+
     raw_ids = input_ids.reshape(-1).tolist()
     image_positions = [pos for pos, token in enumerate(raw_ids) if token == image_token_id]
     spans = []

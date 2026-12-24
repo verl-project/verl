@@ -94,6 +94,16 @@ def test_deepseek_v41_image_spans_survive_the_engine_boundary():
         assert ((types[0] >= 0) == (expanded[0] == image_id)).all()
 
 
+def test_deepseek_v41_text_only_sample_keeps_a_sampled_image_token():
+    """SGLang can sample the image token; one stray token must not fail the whole rollout batch."""
+    image_id = 129264
+    ids = torch.tensor([5, image_id, 7])
+    expanded, types, source_rows = expand_image_tokens(ids, torch.empty((0, 2), dtype=torch.long), image_id, 3)
+    assert expanded.tolist() == [ids.tolist()]
+    assert types.tolist() == [[-1, -1, -1]]
+    assert source_rows.tolist() == [0, 1, 2]
+
+
 def test_each_gemma4_image_block_collapses_to_one_image_token():
     prompt_ids = [1, 2] + image_block(256) + image_block(256) + [3]
 
