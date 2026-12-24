@@ -548,17 +548,25 @@ class vLLMColocateWorkerExtension:
                     received_engram = True
                 self._update_weights(weights, peft_config=None, base_sync_done=False)
 
+            # Bind rollout layout before entering _weight_reload_context() so rank_local_bake dry-run
+            # probes do not run inside vLLM's direct-reload parameter load tracking.
+            receiver.bind_layout(self._get_sharded_p2p_layout)
             mtp_load_context = self._mtp_load_context(lora_sync=False)
-            with torch.no_grad(), self._weight_reload_context(), mtp_load_context():
-                receiver.apply(
-                    device=device,
-                    on_bucket=on_bucket,
-                    get_layout=self._get_sharded_p2p_layout,
-                    global_steps=payload.get("global_steps"),
-                    clone_device_views=layerwise_reload,
-                    timeout_s=payload.get("timeout_s"),
-                )
-                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram)
+            try:
+                with torch.no_grad(), self._weight_reload_context(), mtp_load_context():
+                    receiver.apply(
+                        device=device,
+                        on_bucket=on_bucket,
+                        global_steps=payload.get("global_steps"),
+                        clone_device_views=layerwise_reload,
+                        timeout_s=payload.get("timeout_s"),
+                    )
+                    self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram)
+            except BaseException:
+                if layerwise_reload:
+                    # Interrupted vLLM layerwise reload leaves partial fused-weight state; fail closed on retry.
+                    receiver.mark_poisoned("interrupted vLLM layerwise reload leaves partial fused weight state")
+                raise
             return None
         if op == "finalize":
             if receiver is not None:

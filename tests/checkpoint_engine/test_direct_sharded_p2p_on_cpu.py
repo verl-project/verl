@@ -296,8 +296,11 @@ def test_receiver_poisoned_and_timeout_guards():
     receiver.mark_poisoned("trainer finalize timed out")
     with pytest.raises(RuntimeError, match="poisoned"):
         receiver.prepare(bucket_size=1024, engine_kwargs={})
-    # Must NEVER call ce.prepare() once poisoned.
+    # Must NEVER call ce.prepare() or drop engine on close() once poisoned.
     assert fake_ce.prepared is False
+    with pytest.raises(RuntimeError, match="poisoned"):
+        receiver.close()
+    assert receiver.engine is fake_ce and fake_ce.closed == 0
 
 
 @pytest.mark.asyncio
@@ -562,15 +565,25 @@ async def test_direct_sharded_p2p_error_unquiesced_trainer_poisons_and_skips_rec
 
 
 def test_vllm_worker_extension_sharded_p2p_rpc():
+    from contextlib import contextmanager
+
     from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtension
+
+    events: list[str] = []
+
+    @contextmanager
+    def _reload_ctx():
+        events.append("reload_enter")
+        yield
+        events.append("reload_exit")
 
     ext = object.__new__(vLLMColocateWorkerExtension)
     ext._is_engram_model = False
     ext._ensure_device = MagicMock(return_value=torch.device("cpu"))
-    ext._weight_reload_context = MagicMock(return_value=nullcontext())
+    ext._weight_reload_context = _reload_ctx
     ext._mtp_load_context = MagicMock(return_value=nullcontext)
     ext._is_vllm_layerwise_reload = MagicMock(return_value=False)
-    ext._get_sharded_p2p_layout = MagicMock(return_value={"tp_size": 1, "tp_rank": 0})
+    ext._get_sharded_p2p_layout = MagicMock(side_effect=lambda: (events.append("get_layout"), {"tp_size": 1})[1])
     ext._sync_engram_weights_if_needed = MagicMock()
     loaded: list[tuple[str, torch.Tensor]] = []
     ext._update_weights = MagicMock(side_effect=lambda w, **kw: loaded.extend(w))
@@ -581,11 +594,22 @@ def test_vllm_worker_extension_sharded_p2p_rpc():
         assert meta_wire["peer_id"] == "vllm-0"
         ext.sharded_p2p_rpc("apply", {"global_steps": 2})
         assert len(loaded) == 1 and loaded[0][0] == "p0"
+        # Layout binding (rank_local_bake) must run before _weight_reload_context enters.
+        assert events == ["get_layout", "reload_enter", "reload_exit"]
         ext.sharded_p2p_rpc("finalize", {})
         assert fake_ce.finalized == 1
 
+        # Interrupted layerwise reload must poison receiver so retry fails closed instead of corrupting fused weights.
+        ext._is_vllm_layerwise_reload = MagicMock(return_value=True)
+        ext._update_weights = MagicMock(side_effect=RuntimeError("mid-reload failure"))
+        with pytest.raises(RuntimeError, match="mid-reload failure"):
+            ext.sharded_p2p_rpc("apply", {"global_steps": 3})
+        with pytest.raises(RuntimeError, match="poisoned"):
+            ext.sharded_p2p_rpc("prepare", {"bucket_size": 2048, "engine_kwargs": {}})
+
 
 def test_vllm_is_layerwise_reload_semantics(monkeypatch):
+    from verl.workers.rollout import rank_local_bake
     from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtension
 
     direct_mod = types.ModuleType("vllm.model_executor.model_loader.reload.direct")
@@ -611,6 +635,17 @@ def test_vllm_is_layerwise_reload_semantics(monkeypatch):
     direct_mod.direct_reload_enabled = lambda: True
     assert ext._get_sharded_p2p_layout() == {"tp_size": 2, "tp_rank": 0}
     ext.get_weight_ownership.assert_called_once()
+
+    # rank_local_bake.apply() must report scattered parameters via vLLM 0.35+ mark_loaded().
+    marked: list[str] = []
+    direct_mod.mark_loaded = lambda _m, name: marked.append(name)
+    model = torch.nn.Linear(4, 2, bias=False)
+    plan = rank_local_bake.RankLocalPlan(
+        scatters={"w_ckpt": rank_local_bake.Scatter("weight", 0, (2, 4), model.weight.stride())}
+    )
+    src = torch.ones(2, 4)
+    assert rank_local_bake.apply(model, plan, [("w_ckpt", src)]) == []
+    assert torch.equal(model.weight.data, src) and marked == ["weight"]
 
     # Older vLLM without reload.direct falls back to False.
     monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.reload.direct", None)

@@ -1401,6 +1401,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                             batch.append((cs.name, dst.view(entry.dtype).view(entry.shape)))
                         else:
                             merge_bufs[cs.name] = (dst, written)
+                        del dst
 
                 if batch:
                     on_bucket(batch)

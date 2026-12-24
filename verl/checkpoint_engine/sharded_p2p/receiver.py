@@ -113,9 +113,7 @@ class ShardedP2PWeightReceiver:
         if self._engine is None:
             raise RuntimeError("ShardedP2PWeightReceiver.init called before prepare")
         if self._peer_id not in peer_rank_map:
-            raise KeyError(
-                f"ShardedP2PWeightReceiver.init: local peer_id={self._peer_id!r} missing from peer_rank_map"
-            )
+            raise KeyError(f"ShardedP2PWeightReceiver.init: local peer_id={self._peer_id!r} missing from peer_rank_map")
         peers = [ShardedP2PWorkerMeta.from_wire_dict(d) for d in peer_metas]
         self._engine.init_process_group(
             rank=int(peer_rank_map[self._peer_id]),
@@ -125,6 +123,21 @@ class ShardedP2PWeightReceiver:
             peers=peers,
             attempt=int(attempt),
         )
+
+    def bind_layout(self, get_layout: Optional[Callable[[], Any]]) -> None:
+        """Bind rollout ownership layout once on the receiver engine (callable before reload tracking starts)."""
+        self._check_not_poisoned("bind_layout")
+        ce = self._engine
+        if (
+            ce is not None
+            and get_layout is not None
+            and getattr(ce, "needs_rollout_layout", False)
+            and not self._layout_bound
+        ):
+            layout = get_layout()
+            if layout is not None:
+                ce.set_rollout_layout(layout)
+            self._layout_bound = True
 
     def apply(
         self,
@@ -150,11 +163,7 @@ class ShardedP2PWeightReceiver:
                 batch = [(name, tensor.clone()) for name, tensor in batch]
             on_bucket(batch)
 
-        if get_layout is not None and getattr(ce, "needs_rollout_layout", False) and not self._layout_bound:
-            layout = get_layout()
-            if layout is not None:
-                ce.set_rollout_layout(layout)
-            self._layout_bound = True
+        self.bind_layout(get_layout)
 
         coro = ce.receive_buckets(global_steps, _handle_bucket)
         if timeout_s is not None:
@@ -169,10 +178,10 @@ class ShardedP2PWeightReceiver:
 
     def close(self) -> None:
         """Release the receiver engine and persistent asyncio event loop."""
+        self._check_not_poisoned("close")
         if self._engine is not None:
             try:
-                if not self._poisoned:
-                    self._engine.close()
+                self._engine.close()
             finally:
                 self._engine = None
                 self._cfg_key = None

@@ -884,7 +884,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if is_colocated:
                 set_expandable_segments(False)
                 get_torch_device().empty_cache()
-            succeeded = False
             try:
                 if getattr(self.checkpoint_engine, "requires_engine", False) or getattr(
                     self.checkpoint_engine, "send_weights_takes_engine", False
@@ -894,16 +893,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 else:
                     per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
                     metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
-                succeeded = True
-            finally:
                 if self.actor.engine.is_param_offload_enabled:
                     self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
                 if is_colocated:
-                    if succeeded:
-                        get_torch_device().synchronize()
+                    get_torch_device().synchronize()
                     get_torch_device().empty_cache()
-                    if succeeded and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
                         await asyncio.to_thread(torch.distributed.barrier)
+            finally:
+                if is_colocated:
                     set_expandable_segments(True)
             return metrics or {}
 
