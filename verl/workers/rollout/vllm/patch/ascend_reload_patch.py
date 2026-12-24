@@ -16,6 +16,18 @@
 from contextlib import ExitStack, contextmanager
 from copy import copy
 
+import torch
+
+
+def _reloads_directly(model: torch.nn.Module) -> bool:
+    """Whether ``model`` reloads directly (per-model on vLLM >= 0.35, global on 0.34)."""
+    from vllm.model_executor.model_loader.reload import direct as reload_direct
+
+    reloads_directly = getattr(reload_direct, "reloads_directly", None)
+    if reloads_directly is not None:
+        return reloads_directly(model)
+    return reload_direct.direct_reload_enabled()
+
 
 def _materialize_mxfp4(layer):
     """Restore checkpoint loaders after Direct has switched the model to loading mode."""
@@ -34,7 +46,7 @@ def _materialize_mxfp4(layer):
 
 @contextmanager
 def _preserve_mxfp4_buffers(layer, direct):
-    """Keep graph and EPLB references when Ascend 0.34 repacks a W4A8 layer."""
+    """Keep graph references when Ascend 0.34 repacks a W4A8 layer."""
     params, lists = {}, {}
     for name in layer._mxfp4_original_shapes:
         if hasattr(layer, name):
@@ -75,16 +87,15 @@ def _preserve_mxfp4_buffers(layer, direct):
         yield
     finally:
         layer.quant_method = method
-        for param, data in params.values():
+        for name, (param, data) in params.items():
             param.data = data
+            setattr(layer, name, param)
 
 
 def _prepare_quantized_reload(models, patches):
-    from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
-
-    direct = direct_reload_enabled()
     direct_mxfp4 = []
     for model, _ in models:
+        direct = _reloads_directly(model)
         for layer in model.modules():
             # One norm bias in a ModelSlim description creates zero biases on
             # every Ascend RMSNorm. Dummy randomizes even the absent ones.
@@ -92,13 +103,17 @@ def _prepare_quantized_reload(models, patches):
                 from vllm_ascend.ops.layernorm import AscendRMSNorm
 
                 if isinstance(layer, AscendRMSNorm):
-                    layer.bias.zero_()
+                    with torch.no_grad():
+                        layer.bias.zero_()
 
             # ModelSlim and compressed-tensors share Ascend's one-shot repacking guards.
             if getattr(layer, "_mxfp4_transformed", False):
-                patches.enter_context(_preserve_mxfp4_buffers(layer, direct))
-                if direct:
-                    direct_mxfp4.append(layer)
+                if hasattr(layer, "_mxfp4_original_shapes"):
+                    patches.enter_context(_preserve_mxfp4_buffers(layer, direct))
+                    if direct:
+                        direct_mxfp4.append(layer)
+                else:
+                    layer._mxfp4_transformed = False
             if getattr(layer, "_mxfp8_transformed", False):
                 # Direct needs the deleted expert parameters before start_reload.
                 # Layerwise recreates them from its own metadata.

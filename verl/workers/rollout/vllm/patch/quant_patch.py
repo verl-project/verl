@@ -256,7 +256,7 @@ def reset_uncalibrated_kv_cache_scales(model):
         quant_method = getattr(module, "quant_method", None)
         if not isinstance(quant_method, BaseKVCacheMethod):
             continue
-        if getattr(quant_method.quant_config, "kv_cache_scheme", None) is not None:
+        if getattr(getattr(quant_method, "quant_config", None), "kv_cache_scheme", None) is not None:
             continue
         # Older vLLM keeps the scales as the placeholder Parameters, which require grad.
         with torch.no_grad():

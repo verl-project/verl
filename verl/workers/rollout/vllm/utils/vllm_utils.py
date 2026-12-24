@@ -42,7 +42,7 @@ from verl.workers.rollout.vllm.patch.quant_patch import (
     is_quantized_model,
     reset_uncalibrated_kv_cache_scales,
 )
-from verl.workers.rollout.vllm.patch.reload_patch import drop_tied_alias_updates, guarded_weight_reload
+from verl.workers.rollout.vllm.patch.reload_patch import drop_tied_alias_updates
 from verl.workers.rollout.vllm.patch.rocm_patch import (
     refresh_rocm_attention_weight_caches,
     restore_moe_expert_maps,
@@ -316,19 +316,20 @@ class vLLMColocateWorkerExtension:
 
     def _weight_reload_context(self):
         """Bracket a base-weight update and report whether IPC bucket views must be copied."""
+        eplb = getattr(self.model_runner, "eplb_state", None)
+        if eplb is not None and not getattr(eplb, "static_mode", False):
+            raise NotImplementedError("Dynamic EPLB is not supported during vLLM weight reload")
+
         device = self._ensure_device()
         models = tuple(self._iter_all_models_with_config())
         reload_context = self._native_weight_reload(models, device)
         if is_npu_available:
-            reload_context = ascend_weight_reload(self.model_runner, models, reload_context)
-        elif torch.version.hip is not None:
+            return ascend_weight_reload(self.model_runner, models, reload_context)
+        if torch.version.hip is not None:
             # Dummy initialization zeroes integer buffers on ROCm, including the
             # expert routing maps, which no weight stream restores.
-            for model in self._iter_all_models():
+            for model, _ in models:
                 restore_moe_expert_maps(model)
-
-        if is_npu_available or getattr(self.model_runner, "eplb_state", None) is not None:
-            return guarded_weight_reload(self.model_runner, models, reload_context)
         return reload_context
 
     @staticmethod
@@ -373,8 +374,6 @@ class vLLMColocateWorkerExtension:
         # =========================== step 1: prepare for weight loading ===========================
         lora_sync = bool(peft_config and base_sync_done)
         if lora_sync:
-            if error := getattr(self.model_runner, "_verl_reload_error", None):
-                raise RuntimeError(error)
             # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
             logger.info("LoRA adapter sync: remove old lora and prepare new lora")

@@ -346,9 +346,6 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     if fail_receive:
         with pytest.raises(RuntimeError, match="transfer failed"):
             worker.update_weights_from_ipc()
-        if is_npu:
-            with pytest.raises(RuntimeError, match="Restart the rollout workers"):
-                worker.update_weights_from_ipc()
         assert events == ["start_reload", "bucket"]
     else:
         worker.update_weights_from_ipc()
@@ -494,6 +491,9 @@ def test_ascend_mxfp4_reuses_packed_buffers(monkeypatch, direct, split):
     with pytest.raises(RuntimeError, match="transfer failed"), worker._weight_reload_context():
         raise RuntimeError("transfer failed")
     assert layer.quant_method is method
+    if not split:
+        for name, value in original.items():
+            assert getattr(layer, name) is value
 
 
 @pytest.mark.parametrize("direct", [False, True])
@@ -531,162 +531,24 @@ def test_ascend_mxfp8_list_experts_restore_only_for_direct(monkeypatch, direct):
         assert events == (["restore"] if direct else []) + ["start_reload", "finish_reload"]
 
 
-@pytest.mark.parametrize("slots", [[0, 1, 2], [0, 1, 2, 3, 0, -1], [0, 1, 1, 3], [-1, 1, 2, 3]])
-def test_eplb_rejects_inconsistent_placement(slots):
-    model = types.SimpleNamespace(
-        num_routed_experts=4, num_redundant_experts=0, num_local_physical_experts=2, moe_layers=[None]
-    )
-    state = types.SimpleNamespace(model=model, physical_to_logical_map=torch.tensor([slots]))
-    with pytest.raises(ValueError, match="expert"):
-        list(_reload_patch._expert_destinations(state, [0, 1, 2, 3], 2))
-
-
 @pytest.mark.parametrize("is_npu", [False, True])
-@pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize(("redundant", "padding"), [(0, 0), (2, 0), (0, 4), (2, 2)])
-def test_eplb_reloads_into_live_placement(monkeypatch, is_npu, rank, redundant, padding):
-    events = []
-    _install_fake_reload(monkeypatch, events, is_npu=is_npu)
-    worker = object.__new__(vLLMColocateWorkerExtension)
-    worker.device = torch.device("cpu")
-    model = _ToyModel()
-    runner = worker.model_runner = _FakeModelRunner(model)
-    runner.vllm_config.model_config = object()
-
-    def ascend_map(n, extra, *, ep_size):
-        assert (n, extra, ep_size) == (4, redundant, 2)
-        return [0, 1, 2, 2, 3, 0] if extra else list(range(n))
-
-    def gpu_map(n, extra):
-        return list(range(n)) + list(range(extra))
-
-    initial = ascend_map(4, redundant, ep_size=2) if is_npu else gpu_map(4, redundant)
-    width = len(initial) // 2
-    model.num_routed_experts, model.num_redundant_experts = 4, redundant
-    model.num_local_physical_experts = width
-    mapping = torch.nn.functional.pad(torch.tensor([initial, initial]), (0, padding), value=-1)
-    local = slice(rank * width, (rank + 1) * width)
-    expert_map = torch.full((len(initial),), -1)
-    expert_map[local] = torch.arange(width)
-    calls = []
-
-    def loader(param, value, weight_name, expert_id, return_success=False):
-        if expert_map[expert_id] < 0:
-            return False
-        calls.append((id(param), expert_id))
-        param[expert_map[expert_id]] = value
-        return True if return_success else None
-
-    model.moe_layers = []
-    for _ in range(2):
-        layer = torch.nn.Module()
-        layer.expert_map_manager = types.SimpleNamespace(expert_map=expert_map)
-        layer.quant_method = None
-        layer.weight = torch.nn.Parameter(torch.empty(width), requires_grad=False)
-        layer.weight.weight_loader = loader
-        model.moe_layers.append(types.SimpleNamespace(routed_experts=layer))
-
-    state = types.SimpleNamespace(model=model, physical_to_logical_map=mapping)
-    runner.eplb_state = types.SimpleNamespace(
-        drain_async=lambda: events.append("drain"),
-        model_states={runner.vllm_config.model_config: state},
-        build_initial_global_physical_to_logical_map=ascend_map if is_npu else gpu_map,
-    )
-    ep_group = types.SimpleNamespace(world_size=2, cpu_group=object())
-
-    def vote(ready, op, group):
-        assert group is ep_group.cpu_group and op == torch.distributed.ReduceOp.MIN
-        events.append(("vote", ready.item()))
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", vote)
-    monkeypatch.setitem(sys.modules, "vllm.config.utils", types.SimpleNamespace(hash_config_cached=lambda cfg: cfg))
-    monkeypatch.setitem(sys.modules, "vllm.distributed", types.SimpleNamespace(get_ep_group=lambda: ep_group))
-    for offset in (10, 20, 10):
-        events.clear()
-        calls.clear()
-        with worker._weight_reload_context():
-            for i, moe in enumerate(model.moe_layers):
-                param = moe.routed_experts.weight
-                # Like GLM, stop at the first successful physical alias for each name.
-                for expert in range(4):
-                    for slot, logical in enumerate(initial):
-                        if logical == expert and param.weight_loader(
-                            param, expert + offset, "weight", expert_id=slot, return_success=True
-                        ):
-                            break
-                assert torch.equal(param, mapping[i, local] + offset)
-        assert events == ["drain", "start_reload", ("vote", 1), "finish_reload", ("vote", 1)]
-        assert len(set(calls)) == len(calls) == width * 2
-        assert all(m.routed_experts.weight.weight_loader is loader for m in model.moe_layers)
-        # Move the second layer only, including two replicas on one rank.
-        mapping[1, : len(initial)] = torch.tensor([3, 3, 2, 0, 1, 1] if redundant else [3, 2, 1, 0])
-        assert torch.all(mapping[:, len(initial) :] == -1)
-
-    events.clear()
-    runner.eplb_state.static_mode = True
-    with worker._weight_reload_context():
-        assert all(m.routed_experts.weight.weight_loader is loader for m in model.moe_layers)
-    assert events == ["start_reload", "finish_reload"]
-
-    runner.eplb_state.static_mode = False
-    with pytest.raises(RuntimeError, match="bucket failed"), worker._weight_reload_context():
-        assert model.moe_layers[1].routed_experts.weight.weight_loader is not loader
-        raise RuntimeError("bucket failed")
-    assert all(m.routed_experts.weight.weight_loader is loader for m in model.moe_layers)
-
-
-def test_eplb_global_scales_and_shared_experts_keep_original_ids():
-    calls = []
-
-    def loader(weight_name, expert_id, return_success=False):
-        calls.append(expert_id)
-        return True if return_success else None
-
-    load = _reload_patch._placement_loader(loader, [[1, 2], [0], []], use_global_sf=True)
-    assert load("input_scale", 0, True)
-    assert load("weight", 3, True)
-    assert load("weight", 0, True)
-    assert not load("weight", 2, True)
-    assert load("weight", 1) is None
-    assert calls == [0, 3, 1, 2, 0]
-
-
-@pytest.mark.parametrize("failure", ["start", "finish", "load", "peer_start", "peer_finish"])
-@pytest.mark.parametrize("is_npu", [False, True])
-def test_eplb_aborts_on_any_rank_failure(monkeypatch, failure, is_npu):
+def test_weight_reload_context_rejects_dynamic_eplb(monkeypatch, is_npu):
     events = []
     _install_fake_reload(monkeypatch, events, is_npu=is_npu)
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
     runner = worker.model_runner = _FakeModelRunner(_ToyModel())
     runner.vllm_config.model_config = object()
-    runner.eplb_state = types.SimpleNamespace(drain_async=lambda: None, model_states={})
-    group = types.SimpleNamespace(cpu_group=object(), device_group=object(), world_size=2)
 
-    def vote(ready, **kwargs):
-        events.append(("vote", ready.item()))
-        if (failure == "peer_start" and "finish_reload" not in events) or (
-            failure == "peer_finish" and "finish_reload" in events
-        ):
-            ready.zero_()
+    runner.eplb_state = types.SimpleNamespace(static_mode=False)
+    with pytest.raises(NotImplementedError, match="Dynamic EPLB"):
+        worker._weight_reload_context()
+    assert events == []
 
-    monkeypatch.setattr(torch.distributed, "all_reduce", vote)
-    monkeypatch.setitem(sys.modules, "vllm.config.utils", types.SimpleNamespace(hash_config_cached=lambda cfg: cfg))
-    monkeypatch.setitem(sys.modules, "vllm.distributed", types.SimpleNamespace(get_ep_group=lambda: group))
-    if failure in ("start", "finish"):
-        reload = sys.modules["vllm.model_executor.model_loader.reload"]
-        monkeypatch.setattr(reload, f"{failure}_reload", Mock(side_effect=RuntimeError("local failure")))
-    with (
-        pytest.raises(RuntimeError, match="EP peer" if failure.startswith("peer") else "local failure"),
-        worker._weight_reload_context(),
-    ):
-        events.append("receive")
-        if failure == "load":
-            raise RuntimeError("local failure")
-    assert ("receive" in events) == (failure not in ("start", "peer_start"))
-    assert events[-1] == ("vote", int(failure.startswith("peer")))
-    with pytest.raises(RuntimeError, match="Restart the rollout workers"), worker._weight_reload_context():
-        pytest.fail("a failed reload must not be retried on the same runner")
+    runner.eplb_state.static_mode = True
+    with worker._weight_reload_context():
+        events.append("load")
+    assert events == ["start_reload", "load", "finish_reload"]
 
 
 @pytest.mark.parametrize("is_npu", [False, True])
