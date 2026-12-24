@@ -138,6 +138,9 @@ def test_step5_config_loads_image_processor_and_turbo_model(tmp_path, step5_laun
     assert all(p.is_meta for p in meta_model.parameters())
     assert supports_packed_cu_seqlens(meta_model) is True
     assert hasattr(meta_model.model.layers[1].moe, "experts")
+    assert meta_model.model.layers[1].expert_merge_dtype == torch.bfloat16
+    assert meta_model.model.layers[1].self_attn.indexer_projection_dtype == torch.float32
+    assert meta_model.model.layers[1].self_attn.rope_compute_dtype == torch.float32
     assert meta_model.model.norm.weight.dtype == torch.float32
     assert meta_model.lm_head.weight.dtype == torch.bfloat16
     assert not any(p.requires_grad for p in meta_model.vision_model.parameters())
