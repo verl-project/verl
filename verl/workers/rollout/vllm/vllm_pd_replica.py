@@ -277,22 +277,6 @@ class vLLMPDReplica(vLLMReplica):
         """Expose every prefill engine, using addresses collected at startup."""
         return list(zip(self._prefill_server_addresses, self._prefill_servers, strict=True))
 
-    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
-        """Count each prompt once: all prefill engines, never the decode handoff."""
-        results = await asyncio.gather(
-            *(
-                server.collect_prefix_cache_metrics.remote(reset_step_counters=reset_step_counters)
-                for server in self._prefill_servers
-            )
-        )
-        snapshots = [snap for snap in results if snap]
-        if not snapshots:
-            return None
-        # Only combine counters available on every reporting engine (including fallback).
-        common = set.intersection(*(set(snap) for snap in snapshots)) - {"replica_rank"}
-        totals = {key: sum(snap[key] for snap in snapshots) for key in common}
-        return {"replica_rank": self.replica_rank, **totals}
-
     def get_metrics_server_endpoints(self) -> list[tuple[str, dict[str, Any]]]:
         if len(self._prefill_server_addresses) != len(self._prefill_servers):
             raise RuntimeError("PD prefill metrics endpoints are not ready")

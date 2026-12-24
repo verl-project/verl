@@ -39,7 +39,6 @@ from verl.workers.rollout.replica import (
     RolloutPoolTargets,
     RolloutReplica,
     TokenOutput,
-    aggregate_prefix_cache_metrics,
     collect_rollout_pool_targets,
     finish_replicas_after_drain,
     get_rollout_replica_class,
@@ -490,7 +489,6 @@ class LLMServerManager:
 
     STANDALONE_POOL = "standalone"
     HYBRID_POOL = "hybrid"
-    ROLLOUT_METRICS_TIMEOUT_S = 3.0
 
     def __init__(
         self,
@@ -1082,35 +1080,6 @@ class LLMServerManager:
         reaches the replicas the pool holds at that moment.
         """
         return collect_rollout_pool_targets(self._pool(name).replicas)
-
-    async def collect_prefix_cache_metrics(self) -> dict[str, float]:
-        """Reduce raw counters once across all pools, including replicas taken out of routing after sampling.
-
-        Snapshot membership before the first await. Neither routing nor weight updates should wait for
-        a metrics RPC under the pool lock. Coverage counts replicas supplying data (idle ones may return None).
-        """
-        calls = [
-            replica.collect_prefix_cache_metrics()
-            for pool in self._pools.values()
-            if pool.rollout_config.name == "vllm"
-            for replica in pool.replicas
-        ]
-        if not calls:
-            return {}
-
-        results = await asyncio.gather(
-            *(asyncio.wait_for(call, timeout=self.ROLLOUT_METRICS_TIMEOUT_S) for call in calls),
-            return_exceptions=True,
-        )
-        failures = [result for result in results if isinstance(result, BaseException)]
-        if failures:
-            logger.warning(
-                "Failed to collect prefix cache stats from %d/%d replicas: %r", len(failures), len(calls), failures[0]
-            )
-        snapshots = [result for result in results if isinstance(result, dict) and result]
-        metrics = aggregate_prefix_cache_metrics(snapshots)
-        metrics["rollout/telemetry/prefix_cache_replica_coverage"] = len(snapshots) / len(calls)
-        return metrics
 
     # ── load-balancing plane: the embedded balancer's surface, exposed as
     # this actor's RPC methods ─────────────────────────────────────────────

@@ -110,7 +110,6 @@ VERL_USE_UV=0 bash examples/grpo_trainer/run_qwen2_5_32b_fsdp.sh \
 
 `VERL_USE_UV=0` keeps the script in the prepared environment. `salt` keeps one replica's
 weight update from clearing the shared Store; direct OpenAI HTTP requests bypass this salt.
-To see local and external hit rates separately, add `actor_rollout_ref.rollout.disable_log_stats=false`.
 
 In the worker JSON, set `global_segment_size` to `0` for `standalone-store`, or to a positive
 per-rank size for `embedded` (this memory stays pinned during sleep). Both need a positive
@@ -228,20 +227,3 @@ Things to know before enabling it:
   configures no external store for it.
 - The salt is computed when a request passes the server's pause gate, so a
   request held across a weight update is salted with the weights it runs on.
-
-## Verify prefix reuse
-
-V1 reports `rollout/prefix_cache/hit_rate` as total cached tokens divided by
-prompt tokens, summed across reporting replicas. With vLLM statistics enabled,
-`local_hit_rate` and `external_hit_rate` each use the queries to **that tier**;
-do not add them. `external_share` is externally supplied tokens divided by all
-prompt tokens when attribution is complete. Check
-`rollout/telemetry/prefix_cache_replica_coverage` before comparing steps.
-When statistics are disabled only completed verl requests contribute to the
-total hit rate. PD counts prefill engines only. These are server-time windows,
-not exact training batches; draining validation may exclude overlapping async work.
-
-Test a repeated long prefix on a second replica at the same step, then publish
-new weights and verify that old KV no longer hits. For sleep/wake registration,
-RDMA traffic and failed loads, consult vLLM and Store metrics/logs; a local
-prefix hit alone is not evidence of an external read.

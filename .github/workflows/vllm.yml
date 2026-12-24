@@ -59,7 +59,6 @@ on:
       - ".github/workflows/vllm.yml"
       - "tests/special_e2e/generation"
       - "tests/workers/rollout"
-      - "tests/workers/rollout/test_prefix_cache_metrics_on_cpu.py"
       - "verl/trainer/main_generation.py"
       - "verl/trainer/config/generation.yaml"
       - "verl/trainer/main_ppo.py"
@@ -130,7 +129,6 @@ jobs:
         run: |
           $UV_RUN pytest -s -x \
             tests/workers/rollout/test_vllm_cli_args_on_cpu.py \
-            tests/workers/rollout/test_prefix_cache_metrics_on_cpu.py \
             tests/workers/rollout/test_vision_placeholder_tokens_on_cpu.py \
             tests/workers/rollout/test_vllm_pd_disaggregation_on_cpu.py \
             tests/workers/rollout/rollout_vllm/test_submitter_gate_on_cpu.py \

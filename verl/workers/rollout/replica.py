@@ -449,34 +449,6 @@ class RolloutReplica(ABC):
         """Stop profiling on the replica."""
         await asyncio.gather(*[server.stop_profile.remote() for server in self.servers])
 
-    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
-        """Collect per-step prefix cache hit/query counts if supported by this rollout backend."""
-        return None
-
-
-def aggregate_prefix_cache_metrics(replica_snapshots: list[dict[str, Any]]) -> dict[str, float]:
-    """Reduce matched token pairs. Connector queries are not all prompt tokens."""
-    snapshots = [s for s in replica_snapshots if isinstance(s, dict)]
-    prefix = "rollout/prefix_cache/"
-    metrics: dict[str, float] = {}
-    for hits, queries, rate in (
-        ("cached_tokens", "prompt_tokens", "hit_rate"),
-        ("local_hits", "local_queries", "local_hit_rate"),
-        ("external_hits", "external_queries", "external_hit_rate"),
-    ):
-        pairs = [s for s in snapshots if s.get(hits) is not None and s.get(queries) is not None]
-        total = sum(float(s[queries]) for s in pairs)
-        if total <= 0:
-            continue
-        matched = sum(float(s[hits]) for s in pairs)
-        metrics[prefix + rate] = matched / total
-        # With request-only fallback on even one active replica we cannot
-        # attribute a share of all prompts to external transfers.
-        if queries == "prompt_tokens" and all(s.get("external_tokens") is not None for s in pairs if s[queries]):
-            external = sum(float(s["external_tokens"]) for s in pairs if s[queries])
-            metrics[prefix + "external_share"] = external / total
-    return metrics
-
 
 @dataclass
 class RolloutPoolTargets:
