@@ -44,6 +44,15 @@ distillation_loss:
   # rounds to one in finite precision.
   tail_mass_eps: 1.0e-6
 
+  # Stream student log-softmax calculations in chunks to avoid the full
+  # [batch, sequence, vocab] buffer at long contexts.
+  use_chunked_topk: false
+
+  # Number of tokens per chunk along batch*sequence when chunked top-k is
+  # enabled. Smaller values use less temporary memory at the cost of more
+  # kernel launches.
+  chunked_topk_chunk_size: 4096
+
   # Whether to incorporate distillation loss as a reward.
   use_policy_gradient: false
 
