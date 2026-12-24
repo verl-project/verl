@@ -90,6 +90,19 @@ class SingleTurnAgentLoop(AgentLoopBase):
         )
         response_ids = merge_result.token_ids[-len(response_mask) :] if response_mask else []
         prompt_ids = merge_result.token_ids[: len(merge_result.token_ids) - len(response_mask)]
+        appended_token_count = getattr(merge_result, "appended_token_count", len(output.token_ids))
+        turn_offset = len(response_mask) - appended_token_count
+        token_version_spans = self._clip_token_version_spans(
+            self._merge_turn_token_version_spans(
+                [],
+                output.extra_fields,
+                turn_offset,
+                appended_token_count,
+            ),
+            self.response_length,
+        )
+        extra_fields = dict(output.extra_fields)
+        extra_fields["token_version_spans"] = token_version_spans
 
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,
@@ -106,7 +119,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
             mm_processor_output=mm_processor_output,
             num_turns=2,
             metrics=metrics,
-            extra_fields=output.extra_fields,
+            extra_fields=extra_fields,
         )
 
         # keeping the schema consistent with tool_agent_loop

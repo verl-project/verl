@@ -98,6 +98,7 @@ class AgentData:
         self.tool_calls: list[FunctionCall] = []
 
         self.routed_experts = None
+        self.token_version_spans: list[tuple[int, int, int]] = []
 
         # Extra fields for dynamic addition, e.g., tool session data
         self.extra_fields: dict[str, Any] = {}
@@ -216,7 +217,15 @@ class ToolAgentLoop(AgentLoopBase):
             ),
             extra_fields=agent_data.extra_fields,
         )
-        output.extra_fields.update({"turn_scores": agent_data.turn_scores, "tool_rewards": agent_data.tool_rewards})
+        output.extra_fields.update(
+            {
+                "turn_scores": agent_data.turn_scores,
+                "tool_rewards": agent_data.tool_rewards,
+                "token_version_spans": self._clip_token_version_spans(
+                    agent_data.token_version_spans, self.response_length
+                ),
+            }
+        )
         return output
 
     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
@@ -278,12 +287,25 @@ class ToolAgentLoop(AgentLoopBase):
 
         agent_data.assistant_turns += 1
         agent_data.response_ids = output.token_ids
+        prev_response_len = len(agent_data.response_mask)
         merge_result, response_mask, response_logprobs = await self.ct_merge_assistant_token(
             agent_data.prompt_ids,
             agent_data.response_ids,
             agent_data.response_mask,
             agent_data.response_logprobs if (agent_data.response_logprobs or output.log_probs) else None,
             assistant_logprobs=output.log_probs if output.log_probs else None,
+        )
+        spans = getattr(agent_data, "token_version_spans", [])
+        removed_prefix = getattr(merge_result, "removed_prefix_token_count", 0)
+        if removed_prefix:
+            spans = AgentLoopBase._clip_token_version_spans(spans, max(0, prev_response_len - removed_prefix))
+        appended_token_count = getattr(merge_result, "appended_token_count", len(output.token_ids))
+        turn_offset = len(response_mask) - appended_token_count
+        agent_data.token_version_spans = AgentLoopBase._merge_turn_token_version_spans(
+            spans,
+            output.extra_fields,
+            turn_offset,
+            appended_token_count,
         )
         agent_data.prompt_ids = merge_result.token_ids
         agent_data.response_mask = response_mask
@@ -408,6 +430,12 @@ class ToolAgentLoop(AgentLoopBase):
         )
         if len(response_mask) >= self.response_length:
             return AgentState.TERMINATED
+        removed_prefix = getattr(merge_result, "removed_prefix_token_count", 0)
+        if removed_prefix and getattr(agent_data, "token_version_spans", None):
+            trimmed_response_len = max(0, len(agent_data.response_mask) - removed_prefix)
+            agent_data.token_version_spans = AgentLoopBase._clip_token_version_spans(
+                agent_data.token_version_spans, trimmed_response_len
+            )
         if agent_data.routed_experts is not None and merge_result.removed_prefix_token_count:
             # CT can remove a trailing boundary token. Drop only routes for removed
             # positions; the last sampled token may not have a routing row yet.
