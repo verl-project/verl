@@ -112,6 +112,21 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 
+def _resolve_response_budget(sampling_params: SamplingParams) -> int | None:
+    """Report the context-clamped generation budget, including optional trace replay."""
+    max_tokens = sampling_params.max_tokens
+
+    # Older vLLM versions do not expose trace replay parameters.
+    trace_token_ids = getattr(sampling_params, "trace_decode_token_ids", None)
+
+    if trace_token_ids:
+        if max_tokens is None:
+            return None
+        return min(max_tokens, len(trace_token_ids))
+
+    return max_tokens
+
+
 def _build_mooncake_decode_kv_params(
     prefill_kv_params: Optional[Mapping[str, Any]],
     *,
@@ -837,6 +852,7 @@ class vLLMHttpServer:
             )
             assert final_res is not None
 
+        resolved_max_tokens = _resolve_response_budget(sampling_params)
         extra_fields = {"global_steps": self.global_steps}
         # Handle abort case: when the request is aborted by pause_generation(abort),
         # outputs may be empty. Return empty results with stop_reason="aborted"
@@ -847,7 +863,7 @@ class vLLMHttpServer:
                 log_probs=None,
                 routed_experts=None,
                 stop_reason="aborted",
-                resolved_max_tokens=sampling_params.max_tokens,
+                resolved_max_tokens=resolved_max_tokens,
                 extra_fields=extra_fields,
             )
             return self._postprocess_output(aborted, final_res, sampling_params)
@@ -933,7 +949,7 @@ class vLLMHttpServer:
             routed_experts=routed_experts,
             stop_reason=stop_reason,
             num_preempted=num_preempted,
-            resolved_max_tokens=sampling_params.max_tokens,
+            resolved_max_tokens=resolved_max_tokens,
             extra_fields=extra_fields,
         )
         return self._postprocess_output(output, final_res, sampling_params)
@@ -1023,6 +1039,8 @@ class vLLMHttpServer:
         # An aborted prefill has no completed handoff; let the caller retry
         # after resume instead of sending incomplete KV metadata to D.
         if getattr(prefill_out, "stop_reason", None) in ("aborted", "abort"):
+            # The one-token prefill budget is internal to KV transfer.
+            prefill_out.resolved_max_tokens = None
             return prefill_out
         decode_kv_params = self._build_pd_decode_kv_params(
             prefill_out,
