@@ -423,3 +423,23 @@ def test_optimizer_offload_step_offloads_in_finally_on_step_exception(ti_mod, mo
     assert engine._step_offload_train_ctx_depth == 0
     assert "load_opt" in events
     assert events.index("offload_opt") > events.index("opt.step")
+
+
+def test_optimizer_offload_step_offloads_in_finally_on_load_exception(ti_mod, monkeypatch):
+    engine, events = _make_stub_engine(
+        ti_mod, monkeypatch, param_offload=False, optimizer_offload=True, optimizer_offload_step=True
+    )
+
+    def _failing_load_opt(_opt):
+        events.append("partial_load_opt")
+        raise RuntimeError("simulated OOM midway through optimizer load")
+
+    monkeypatch.setattr(ti_mod, "load_megatron_optimizer", _failing_load_opt)
+
+    with pytest.raises(RuntimeError, match="simulated OOM midway through optimizer load"):
+        with engine.train_mode():
+            engine.optimizer_step()
+
+    assert "partial_load_opt" in events
+    assert "opt.step" not in events
+    assert events.index("offload_opt") > events.index("partial_load_opt")

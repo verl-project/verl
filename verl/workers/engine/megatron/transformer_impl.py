@@ -719,9 +719,9 @@ class MegatronEngine(BaseEngine):
         if getattr(self, "_distillation_use_topk_active", False) or step_offload_active:
             get_torch_device().empty_cache()
 
-        if step_offload_active:
-            load_megatron_optimizer(self.optimizer)
         try:
+            if step_offload_active:
+                load_megatron_optimizer(self.optimizer)
             update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
         finally:
             if step_offload_active:

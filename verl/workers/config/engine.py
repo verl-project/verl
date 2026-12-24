@@ -179,6 +179,8 @@ class McoreEngineConfig(EngineConfig):
         optimizer_offload (bool): Whether to offload optimizer states to CPU.
         optimizer_offload_step (bool): Whether to keep offloaded optimizer states on CPU during forward/backward
             and load/offload them only around each ``optimizer.step()`` call. Requires ``optimizer_offload=True``.
+            Delegates to ``load_megatron_optimizer`` / ``offload_megatron_optimizer``, so ``HybridDeviceOptimizer``
+            shards configured to remain on the accelerator stay device-resident.
         tensor_model_parallel_size (int): Tensor model parallel size.
         expert_model_parallel_size (int): Expert model parallel size for MoE models.
         expert_tensor_parallel_size (Optional[int]): Expert tensor parallel size for MoE models.

@@ -411,4 +411,4 @@ Setting ``optimizer_offload_step=True`` alongside ``optimizer_offload=True`` def
    actor_rollout_ref.actor.megatron.optimizer_offload=True \
    actor_rollout_ref.actor.megatron.optimizer_offload_step=True
 
-This option defaults to ``False``, requires ``optimizer_offload=True`` and ``forward_only=False``, and trades one additional host-device optimizer transfer round-trip per mini-batch update for lower forward/backward peak accelerator memory.
+This option defaults to ``False``, requires ``optimizer_offload=True`` and ``forward_only=False``, and trades one additional host-device optimizer transfer round-trip per mini-batch update for lower forward/backward peak accelerator memory. Because placement transitions delegate to ``load_megatron_optimizer`` and ``offload_megatron_optimizer``, ``HybridDeviceOptimizer`` configurations with ``optimizer_offload_fraction < 1.0`` intentionally keep their device-assigned sub-optimizer shard resident on the accelerator.
