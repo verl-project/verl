@@ -919,11 +919,6 @@ class MegatronEngine(BaseEngine):
                 if getattr(self.tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
                 else "zigzag"
             )
-            min_local_rows = (
-                self.tf_config.csa_window_size
-                if cp_layout == "contiguous" and self.engine_config.use_fused_kernels
-                else None
-            )
             scheduler = DynamicCPScheduler(
                 max_seqlen_per_dp_cp_rank=self.engine_config.max_seqlen_per_dp_cp_rank,
                 dp_size=mpu.get_data_parallel_world_size(),
@@ -934,7 +929,10 @@ class MegatronEngine(BaseEngine):
                 dcp_group,
                 tp_size=mpu.get_tensor_model_parallel_world_size(),
                 cp_layout=cp_layout,
-                min_local_rows=min_local_rows,
+                # The router padding mask must cover the same rows as the model's packing.
+                min_local_rows=partial(
+                    get_thd_min_local_rows, self.tf_config, use_fused_kernels=self.engine_config.use_fused_kernels
+                ),
             )
             indices = None
         else:
