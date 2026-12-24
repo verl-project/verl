@@ -26,6 +26,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 from tensordict import TensorDict
 
@@ -48,21 +49,21 @@ def _engine(**overrides):
 
 
 def _worker(engine):
-    return SimpleNamespace(
-        engine=engine,
-        engine_config=SimpleNamespace(
-            forward_only=False,
-            use_dynamic_bsz=False,
-            infer_max_token_len_per_gpu=128,
-            infer_micro_batch_size_per_gpu=1,
-            max_token_len_per_gpu=128,
-            micro_batch_size_per_gpu=1,
-            use_fused_kernels=False,
-        ),
-        model_config={},
-        loss_fn=lambda: None,
-        profiler=MagicMock(),
+    worker = TrainingWorker.__new__(TrainingWorker)
+    worker.engine = engine
+    worker.engine_config = SimpleNamespace(
+        forward_only=False,
+        use_dynamic_bsz=False,
+        infer_max_token_len_per_gpu=128,
+        infer_micro_batch_size_per_gpu=1,
+        max_token_len_per_gpu=128,
+        micro_batch_size_per_gpu=1,
+        use_fused_kernels=False,
     )
+    worker.model_config = {}
+    worker.loss_fn = lambda: None
+    worker.profiler = MagicMock()
+    return worker
 
 
 def _record_names(monkeypatch):
@@ -77,16 +78,17 @@ def _record_names(monkeypatch):
     return names
 
 
-def test_update_loop_names_each_mini_batch(monkeypatch):
+def test_worker_layout_updates_profiler_and_scheduler(monkeypatch):
     mini_batches = [TensorDict({}, batch_size=[]) for _ in range(3)]
     monkeypatch.setattr(tu, "make_iterator", lambda data, **kwargs: iter(mini_batches))
     names = _record_names(monkeypatch)
 
     worker = _worker(_engine())
-    worker.train_batch = MagicMock(return_value={})
+    scheduler_updates = []
+    worker.train_batch = lambda batch: scheduler_updates.append(tu.get(batch, "update_lr_scheduler")) or {}
 
     data = TensorDict({}, batch_size=[3])
-    tu.assign_non_tensor(data, num_mini_batch=3)
+    tu.assign_non_tensor(data, mini_batch_size=1)
 
     assert TrainingWorker.train_mini_batch(worker, data) is None
     # Numbered from the start of the step: without the index every iteration looks alike.
@@ -94,6 +96,86 @@ def test_update_loop_names_each_mini_batch(monkeypatch):
     # The profiler is advanced once per mini-batch -- the unit a torch.profiler.schedule
     # sub-samples the update loop by.
     assert worker.profiler.step.call_count == len(mini_batches)
+    assert scheduler_updates == [False, False, True]
+
+
+def _run_updates(worker, data, count):
+    """Run both worker methods, mocking only the engine calls and profiler."""
+    worker.profiler.check_enable.return_value = False
+    worker.engine.train_batch = MagicMock()
+    worker.engine.lr_scheduler_step = MagicMock()
+
+    assert worker.train_mini_batch(data) is None
+    batches = [call.args[0] for call in worker.engine.train_batch.call_args_list]
+    assert len(batches) == worker.profiler.step.call_count == count
+    assert [tu.get(batch, "update_lr_scheduler") for batch in batches] == [False] * (count - 1) + [True]
+    worker.engine.lr_scheduler_step.assert_called_once_with()
+    return batches
+
+
+@pytest.mark.parametrize("layout", ["fixed", "variable", "legacy_count"])
+def test_token_counts_describe_each_optimizer_minibatch(layout, monkeypatch):
+    dp_group = object()
+    worker = _worker(_engine(get_data_parallel_size=lambda: 2, get_data_parallel_group=lambda: dp_group))
+    lengths = [2, 3, 4, 5]
+    input_ids = tu.nested_tensor_from_tensor_list([torch.arange(n) for n in lengths])
+    data = TensorDict({"input_ids": input_ids}, batch_size=[4])
+    tu.assign_non_tensor_data(data, "global_token_num", lengths + [12, 13, 14, 15])
+    if layout == "variable":
+        tu.assign_non_tensor_data(data, "global_mini_batch_sizes", [2, 6])
+        tu.assign_non_tensor_data(data, "global_mini_batch_padding_counts", [0, 0])
+        expected = [[2, 12], [3, 4, 5, 13, 14, 15]]
+    else:
+        expected = [[2, 3, 12, 13], [4, 5, 14, 15]]
+        if layout == "fixed":
+            tu.assign_non_tensor(data, mini_batch_size=4)
+        else:
+            tu.assign_non_tensor(data, num_mini_batch=2)
+
+    def gather(output, local_tokens, group):
+        assert group is dp_group
+        output[:] = [local_tokens, [n + 10 for n in local_tokens]]
+
+    all_gather = MagicMock(side_effect=gather)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather)
+
+    batches = _run_updates(worker, data, count=2)
+    assert [tu.get(batch, "global_token_num") for batch in batches] == expected
+    assert all_gather.call_count == 2
+
+
+def test_controller_layout_excludes_padding_from_loss_normalization():
+    worker = _worker(_engine(get_data_parallel_size=lambda: 2))
+    data = TensorDict({"row": torch.arange(5)}, batch_size=[5])
+    tu.assign_non_tensor(data, epochs=2)
+    tu.assign_non_tensor_data(data, "global_mini_batch_sizes", [4, 6])
+    tu.assign_non_tensor_data(data, "global_mini_batch_padding_counts", [1, 1])
+    batches = _run_updates(worker, data, count=4)
+    expected = [[0, 1], [2, 3, 4]]
+    assert [batch["row"].tolist() for batch in batches] == expected * 2
+    assert [tu.get(batch, "global_batch_size") for batch in batches] == [3, 5] * 2
+
+
+def test_train_batch_prepares_loss_arguments_before_engine_split():
+    def train_batch(batch, loss_function):
+        assert loss_function is worker.loss_fn
+        assert tu.get_non_tensor_data(batch, "loss_batch_info", None) == {"count": 3}
+        return {}
+
+    group = object()
+    engine = _engine(train_batch=MagicMock(side_effect=train_batch), get_data_parallel_group=lambda: group)
+    worker = _worker(engine)
+    worker.profiler.check_enable.return_value = False
+    prepare = MagicMock(return_value={"count": 3})
+    data = TensorDict({}, batch_size=[2])
+    tu.assign_non_tensor_data(data, "global_token_num", [4, 5])
+    TrainingWorker.set_loss_fn(worker, worker.loss_fn, prepare_batch_fn=prepare)
+    TrainingWorker.train_batch(worker, data)
+    prepare.assert_called_once_with(data, dp_group=group, dp_size=1)
+    engine.train_batch.assert_called_once()
+    TrainingWorker.set_loss_fn(worker, worker.loss_fn)
+    assert worker.prepare_batch_fn is None
 
 
 def test_forward_only_stage_is_not_a_profiler_step():

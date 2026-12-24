@@ -13,13 +13,17 @@
 # limitations under the License.
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
+from transformers import Qwen2Config
 
 from verl.utils.misc.config import omega_conf_to_dataclass
-from verl.workers.config.rollout import RolloutConfig, RolloutRuntimeConfig
+from verl.workers.config.model import HFModelConfig
+from verl.workers.config.rollout import RolloutConfig, RolloutRuntimeConfig, validate_vllm_head_dtype
 
 ROLLOUT_PYTHON = "/opt/verl/.venv-rollout/bin/python"
 
@@ -114,6 +118,21 @@ def test_rollout_runtime_rejects_implicit_ray_executor():
             runtime={"py_executable": ROLLOUT_PYTHON},
             checkpoint_engine={"backend": "vllm_sharded_rdt"},
         )
+
+
+def test_vllm_head_dtype_uses_checkpoint_and_model_overrides(tmp_path):
+    Qwen2Config(architectures=["Qwen2ForCausalLM"], head_dtype="float32").save_pretrained(tmp_path)
+    rollout = SimpleNamespace(dtype=torch.bfloat16, head_dtype=torch.bfloat16)
+    actor = HFModelConfig(path=str(tmp_path), load_tokenizer=False)
+    with pytest.raises(RuntimeError, match="head_dtype"):
+        validate_vllm_head_dtype(actor.hf_config, rollout)
+
+    for override in ({"head_dtype": "model"}, {"model_config": {"head_dtype": "bfloat16"}}):
+        actor = HFModelConfig(path=str(tmp_path), load_tokenizer=False, override_config=override)
+        validate_vllm_head_dtype(actor.hf_config, rollout)
+
+    # Other training backends may configure projection precision outside the HF config.
+    validate_vllm_head_dtype(SimpleNamespace(), SimpleNamespace(dtype=torch.bfloat16, head_dtype=torch.float32))
 
 
 def test_max_num_batched_tokens_raised_when_chunked_prefill_disabled():

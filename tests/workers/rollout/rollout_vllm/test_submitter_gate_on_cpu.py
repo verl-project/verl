@@ -29,6 +29,7 @@ _preprocess_sampling_params before admission, _postprocess_output after release.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -146,21 +147,16 @@ def test_abort_does_not_pause_until_inflight_admissions_land():
     asyncio.run(main())
 
 
-@pytest.mark.parametrize(
-    ("vllm_version", "expected_kwargs"),
-    [
-        ("0.29.0", {"wait_for_inflight_requests": False, "clear_cache": False}),
-        ("0.32.0", {"mode": "abort", "clear_cache": False}),
-    ],
-)
-def test_abort_uses_compatible_vllm_pause_api(monkeypatch, vllm_version, expected_kwargs):
+def test_abort_passes_mode_through_pause_wrapper():
     async def main():
         server = _make_server()
-        monkeypatch.setattr(vllm_async_server, "_vllm_version", lambda: vllm_async_server.version.parse(vllm_version))
+        # Profiling hooks can expose only (*args, **kwargs) on the engine instance.
+        pause = AsyncMock(wraps=server.engine.pause_generation)
+        server.engine.pause_generation = pause
 
         await server.abort_all_requests(reset_prefix_cache=False)
 
-        assert server.engine.pause_kwargs == [expected_kwargs]
+        pause.assert_awaited_once_with(mode="abort", clear_cache=False)
 
     asyncio.run(main())
 

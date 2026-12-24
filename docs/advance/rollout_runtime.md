@@ -73,6 +73,7 @@ actor_rollout_ref:
   rollout:
     nnodes: 1
     n_gpus_per_node: 1
+    tensor_model_parallel_size: 1
     checkpoint_engine:
       backend: nccl
 ```
