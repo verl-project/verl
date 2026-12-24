@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/24/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -676,6 +676,25 @@ Trainer
 - ``trainer.project_name``: For wandb, swanlab, mlflow
 - ``trainer.experiment_name``: For wandb, swanlab, mlflow
 - ``trainer.logger``: Support console, wandb, swanlab, mlflow, tensorboard, trackio, and rl_insight.
+- ``trainer.v1.reward_monitor_window``: Set to an integer of at least 3 (e.g. ``8``) to
+  log rolling PPO/GRPO diagnostics once per global training step. The default
+  ``0`` disables monitoring. These metrics can help investigate reward
+  overoptimization. They cannot establish reward hacking or predict its onset.
+
+  - ``reward_monitor/kl_acceleration`` is twice the quadratic coefficient fitted
+    to the last window of ``actor/reward_kl_penalty`` or, if unavailable,
+    ``actor/kl_loss``. It uses the configured reference penalty estimator.
+  - ``reward_monitor/entropy_slope`` is the linear slope of ``actor/entropy``
+    or, if unavailable, ``actor/entropy_loss``. A negative slope means declining entropy.
+  - ``reward_monitor/advantage_w1`` estimates the 1-Wasserstein distance between
+    the current step's valid response-token advantages and the preceding window
+    of steps. Each step contributes 256 equally weighted midpoint quantiles.
+    This approximation can miss rare tails.
+
+  Fits include the current step and require a full window of finite values
+  from one source. Missing values restart that source's window. A step with
+  no valid tokens or non-finite unmasked advantages resets the drift baseline.
+  History lives on the trainer and starts fresh after checkpoint resume.
 - ``trainer.log_val_generations``: The number of logged generation during validation (default ``0``)
 - ``trainer.nnodes``: Number of nodes used in the training.
 - ``trainer.n_gpus_per_node``: Number of GPUs per node.

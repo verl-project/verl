@@ -102,6 +102,46 @@ def test_trainer_rejects_invalid_poll_interval(poll_interval):
         _StubTrainer(config)
 
 
+@pytest.mark.parametrize("window", [0, 3])
+def test_reward_monitor_uses_real_rows_at_global_step(window):
+    config = _trainer_with_filter_groups({"enable": False}).config
+    config.trainer.v1.reward_monitor_window = window
+    config.actor_rollout_ref = {"actor": {"use_kl_loss": True}, "model": {}, "ref": {}, "rollout": {}}
+    config.algorithm.use_kl_in_reward = False
+    config.critic = {"enable": False}
+    config.distillation = {"enabled": False}
+    trainer = _StubTrainer(config)
+    trainer.resource_pool_manager = SimpleNamespace(get_n_gpus=lambda: 1)
+    tags = [{"min_global_steps": 0, "max_global_steps": 0, "is_padding": pad} for pad in (False, True)]
+    batch = KVBatchMeta(keys=["real", "padding"], tags=tags)
+
+    for step in range(1, 5):
+        rows = []
+        for adv in ([float(step), 999.0], [-999.0]):
+            rows.append(
+                {
+                    "prompts": torch.ones(len(adv), dtype=torch.long),
+                    "responses": torch.ones(len(adv), dtype=torch.long),
+                    "response_mask": torch.tensor([1, 0][: len(adv)]),
+                    "advantages": torch.tensor(adv),
+                    "returns": torch.tensor(adv),
+                    "rm_scores": torch.zeros(len(adv)),
+                    "num_turns": 1,
+                }
+            )
+        data = {"data": list_of_dict_to_tensordict(rows), "spec_decode": (None, None, None)}
+        metrics = {"actor/entropy": 5 - step, "actor/kl_loss": step**2}
+        trainer._compute_metrics(batch, data, metrics, {"step": 1.0}, global_steps=step, epoch=0)
+        assert metrics["critic/advantages/mean"] == step
+        if not window:
+            assert not any(key.startswith("reward_monitor/") for key in metrics)
+
+    if window:
+        assert metrics["reward_monitor/kl_acceleration"] == pytest.approx(2.0)
+        assert metrics["reward_monitor/entropy_slope"] == pytest.approx(-1.0)
+        assert metrics["reward_monitor/advantage_w1"] == pytest.approx(2.0)
+
+
 def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured():
     trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_num_gen_batches": 10})
 

@@ -282,6 +282,9 @@ trainer:
     # fixed_sample uses ppo_mini_batch_size source-prompt/UID samples.
     mini_batch_mode: fixed_trajectory
 
+    # Global steps for reference KL, entropy and advantage drift diagnostics (0 disables, otherwise >= 3)
+    reward_monitor_window: 0
+
     # Trainer mode: "sync", "colocate_async", "separate_async"
     trainer_mode: sync
 
