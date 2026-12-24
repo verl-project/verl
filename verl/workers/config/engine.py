@@ -601,6 +601,8 @@ class VeOmniOmniEngineConfig(EngineConfig):
     enable_fsdp_offload: bool = False
     enable_reentrant: bool = False
     forward_prefetch: bool = True
+    low_precision_all_gather: list[str] = field(default_factory=list)
+    expert_fsdp_shard_dim: Optional[int] = None
     broadcast_model_weights_from_rank0: bool = False
     extra_parallel_stream_load: bool = True
 
