@@ -199,6 +199,8 @@ class McoreEngineConfig(EngineConfig):
         use_megatron_fsdp (bool): Whether to use Megatron-FSDP (Zero-3 sharding).
         pad_to_length (bool): Whether to round every packed micro-batch up to a bucket-aligned length.
         pad_to_length_bucket (int): Padding granularity on the global packed sequence.
+        response_only_logits (bool): Whether to compute LM-head logits and log-probs/entropy only on
+            loss-active token positions along the unfused THD path.
         dtype (str): Mixed precision training param dtype, default "bfloat16"
     """
 
@@ -216,6 +218,7 @@ class McoreEngineConfig(EngineConfig):
     dynamic_context_parallel: bool = False
     entropy_from_logits_with_chunking: bool = False
     entropy_from_logits_chunk_size: int = 2048
+    response_only_logits: bool = False
     max_seqlen_per_dp_cp_rank: Optional[int] = None
     sequence_parallel: bool = True
     use_distributed_optimizer: bool = True
@@ -257,6 +260,17 @@ class McoreEngineConfig(EngineConfig):
             raise ValueError(
                 "max_seqlen_per_dp_cp_rank must be a positive integer when dynamic_context_parallel is enabled"
             )
+        if self.response_only_logits:
+            if self.use_fused_kernels:
+                raise ValueError(
+                    "response_only_logits=True is for the unfused LM-head path and cannot be combined with "
+                    "use_fused_kernels=True"
+                )
+            if self.context_parallel_size > 1 or self.dynamic_context_parallel:
+                raise ValueError(
+                    "response_only_logits=True currently requires context_parallel_size=1 and "
+                    "dynamic_context_parallel=False"
+                )
         if self.tensor_model_parallel_size == 1:
             warnings.warn("set sequence parallel to false as TP size is 1", stacklevel=2)
             self.sequence_parallel = False

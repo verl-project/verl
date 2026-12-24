@@ -60,6 +60,9 @@ entropy_from_logits_with_chunking: False
 # Chunk size for entropy from logits with chunking
 entropy_from_logits_chunk_size: 2048
 
+# Project LM-head logits and compute log-probs/entropy only on loss-active token positions (unfused THD path)
+response_only_logits: False
+
 # oc.select: default val for ref.megatron.seed
 seed: 42
 

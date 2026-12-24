@@ -44,6 +44,26 @@ class TestMcoreEngineConfig:
         config = McoreEngineConfig(**{offload_field: True})
         assert getattr(config, offload_field) is True
 
+    def test_response_only_logits_validation(self):
+        default_cfg = McoreEngineConfig()
+        assert default_cfg.response_only_logits is False
+
+        enabled_cfg = McoreEngineConfig(response_only_logits=True, tensor_model_parallel_size=2)
+        assert enabled_cfg.response_only_logits is True
+
+        with pytest.raises(ValueError, match="use_fused_kernels=True"):
+            McoreEngineConfig(response_only_logits=True, use_fused_kernels=True)
+
+        with pytest.raises(ValueError, match="context_parallel_size=1"):
+            McoreEngineConfig(response_only_logits=True, context_parallel_size=2)
+
+        with pytest.raises(ValueError, match="context_parallel_size=1"):
+            McoreEngineConfig(
+                response_only_logits=True,
+                dynamic_context_parallel=True,
+                max_seqlen_per_dp_cp_rank=4096,
+            )
+
 
 class TestFSDPEngineConfigCPU:
     def test_default_values(self):

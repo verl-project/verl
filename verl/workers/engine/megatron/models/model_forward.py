@@ -20,6 +20,12 @@ from torch.nested._internal.nested_tensor import NestedTensor
 
 from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 
+from .response_only_logits import (
+    prepare_thd_response_only_selection,
+    scatter_sparse_thd_processor_outputs,
+    slice_sparse_thd_processor_args,
+    sparse_thd_output_layer_context,
+)
 from .util import (
     get_thd_quant_align_size,
     postprocess_thd_engine,
@@ -128,6 +134,7 @@ def gptmodel_forward_model_engine(
     router_padding_mask: torch.Tensor | None = None,
     mtp_loss_normalization_factor: float | None = None,
     position_ids: torch.Tensor | None = None,
+    response_only_logits: bool = False,
 ):
     """Default forward pass for GPT models with sequence packing (THD)."""
 
@@ -196,6 +203,10 @@ def gptmodel_forward_model_engine(
         model_kwargs["labels"] = args["label"].contiguous()
         model_kwargs["loss_mask"] = args["loss_mask"].contiguous()
 
+    raw_loss_mask = logits_processor_args.get("loss_mask", None) if logits_processor_args else None
+    raw_response_attention_mask = (
+        logits_processor_args.get("response_attention_mask", None) if logits_processor_args else None
+    )
     if logits_processor_args and "loss_mask" in logits_processor_args:
         logits_processor_args.pop("loss_mask")
     if logits_processor_args and "response_attention_mask" in logits_processor_args:
@@ -204,13 +215,43 @@ def gptmodel_forward_model_engine(
     if router_padding_mask is not None:
         model_kwargs["padding_mask"] = router_padding_mask
 
-    output_orig = model(
-        input_ids=input_ids_rmpad,
-        attention_mask=attention_mask,
-        position_ids=position_ids_rmpad,
-        packed_seq_params=packed_seq_params,
-        **model_kwargs,
-    )
+    sparse_selection = None
+    if (
+        response_only_logits
+        and post_process
+        and logits_processor is not None
+        and not value_model
+        and not mtp_enable_train
+        and (local_cp_size is None or local_cp_size <= 1)
+    ):
+        sparse_selection = prepare_thd_response_only_selection(
+            model=model,
+            input_ids=input_ids,
+            loss_mask=raw_loss_mask,
+            cu_seqlens_padded=packed_seq_params.cu_seqlens_q_padded,
+            response_attention_mask=raw_response_attention_mask,
+        )
+
+    sparse_applied = False
+    if sparse_selection is not None:
+        s_idx, is_placeholder, total_padded_len = sparse_selection
+        with sparse_thd_output_layer_context(model, s_idx) as sparse_state:
+            output_orig = model(
+                input_ids=input_ids_rmpad,
+                attention_mask=attention_mask,
+                position_ids=position_ids_rmpad,
+                packed_seq_params=packed_seq_params,
+                **model_kwargs,
+            )
+        sparse_applied = bool(sparse_state["invoked"])
+    else:
+        output_orig = model(
+            input_ids=input_ids_rmpad,
+            attention_mask=attention_mask,
+            position_ids=position_ids_rmpad,
+            packed_seq_params=packed_seq_params,
+            **model_kwargs,
+        )
 
     if post_process and logits_processor is not None:
         args = {
@@ -225,7 +266,16 @@ def gptmodel_forward_model_engine(
             )[0]
             for k, v in logits_processor_args.items()
         }
+        if sparse_applied:
+            args = slice_sparse_thd_processor_args(args, s_idx)
         output_dict = logits_processor(output_orig, **args)
+        if sparse_applied:
+            output_dict = scatter_sparse_thd_processor_outputs(
+                output_dict,
+                s_idx=s_idx,
+                total_padded_len=total_padded_len,
+                is_placeholder=is_placeholder,
+            )
         output = {
             k: postprocess_thd_engine(
                 v,

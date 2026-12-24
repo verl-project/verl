@@ -1508,10 +1508,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 if batch_num_tokens > 0:
                     mtp_loss_normalization_factor = routed_num_tokens / batch_num_tokens
 
-            output = forward_fn(
-                model,
-                input_ids,
-                multi_modal_inputs,
+            forward_kwargs = dict(
                 logits_processor=logits_processor,
                 logits_processor_args=logits_processor_args,
                 vision_model=hasattr(self.model_config.hf_config, "vision_config"),
@@ -1524,6 +1521,21 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 pad_to_length_bucket=pad_to_length_bucket,
                 cp_layout=cp_layout,
                 position_ids=batch.get("position_ids", None),
+            )
+            if getattr(self.engine_config, "response_only_logits", False):
+                if distillation_use_topk or distillation_only or score_centering:
+                    logger.warning_once(
+                        "response_only_logits=True is incompatible with top-k distillation or score centering; "
+                        "falling back to full logits."
+                    )
+                else:
+                    forward_kwargs["response_only_logits"] = True
+
+            output = forward_fn(
+                model,
+                input_ids,
+                multi_modal_inputs,
+                **forward_kwargs,
             )
 
         # Router replay: record routing decisions for R2 mode

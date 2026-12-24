@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 12/13/2026.
+Last updated: 12/24/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -26,6 +26,8 @@ In this section, we will discuss how to tune the performance of all the stages i
 9. Memory optimization for entropy calculation from logits
 
 10. Node-local low-precision gradient communication with VeOmni
+
+11. Sparse response-only LM-head logits in Megatron for long-context RL
 
 Rollout Generation Tuning
 --------------------------
@@ -395,3 +397,17 @@ This processes the tensor in chunks of shape ``[chunk_size, voc]`` (e.g., 2048) 
 Additionally, during training, standard gradient checkpointing (``enable_gradient_checkpointing=True``) does not apply to entropy calculations. To reduce memory peaks in this context, set:
 ``actor_rollout_ref.actor.entropy_checkpointing = True``
 This enables entropy recomputation specifically for the entropy calculation, lowering memory usage during training.
+
+Sparse response-only LM-head logits in Megatron for long-context RL
+-------------------------------------------------------------------
+
+On Megatron's default unfused THD path (``use_fused_kernels=False``), long-context or multi-turn agent trajectories often have tens of thousands of prompt and tool-observation tokens whose logits are masked out by ``loss_mask``. Materializing ``[1, T_padded, vocab_size // tp_size]`` logits and FP32 cross-entropy / entropy buffers across all prompt tokens can consume 10--20+ GiB of HBM per GPU for large-vocabulary models (e.g., 150K--250K vocabulary).
+
+When fused LM-head kernels are disabled or unavailable for a model architecture, you can project the LM head and compute ``log_probs`` / ``entropy`` / ``sum_pi_squared`` only on ``loss_mask != 0`` token positions:
+
+.. code-block:: bash
+
+   actor_rollout_ref.actor.megatron.response_only_logits=True \
+   actor_rollout_ref.ref.megatron.response_only_logits=True
+
+This option defaults to ``False``, preserves bit-exact log-probabilities, entropies, and gradients on all active tokens, supports ``TP >= 1`` (with or without ``sequence_parallel``) and ``PP >= 1``, and requires ``use_fused_kernels=False``, ``context_parallel_size=1``, and ``dynamic_context_parallel=False``.
