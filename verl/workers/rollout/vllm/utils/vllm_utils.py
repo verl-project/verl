@@ -30,19 +30,19 @@ from vllm.outputs import RequestOutput
 
 from verl.utils.distributed.device import get_device_name, is_npu_available
 from verl.utils.tokenizer import get_processor_token_id
-from verl.workers.rollout.vllm.patch.ascend_reload_patch import ascend_weight_reload
 from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest, VLLMHijack, resolve_weight_name
 from verl.workers.rollout.vllm.patch.model_patch import (
+    drop_tied_alias_updates,
     monkey_patch_compute_logits,
     patch_vllm_moe_model_weight_loader,
 )
+from verl.workers.rollout.vllm.patch.npu_patch import ascend_weight_reload
 from verl.workers.rollout.vllm.patch.quant_patch import (
     apply_vllm_quant_patches,
     configure_fp8_ignored_layers_match_mode,
     is_quantized_model,
     reset_uncalibrated_kv_cache_scales,
 )
-from verl.workers.rollout.vllm.patch.reload_patch import drop_tied_alias_updates
 from verl.workers.rollout.vllm.patch.rocm_patch import (
     refresh_rocm_attention_weight_caches,
     restore_moe_expert_maps,
@@ -208,7 +208,7 @@ class vLLMColocateWorkerExtension:
         # from the checkpoint (e.g. DeepSeek-V4) or from rollout.quantization via hf_overrides.
         nvfp4_per_token_config = None
         if is_quantized_model(vllm_config):
-            from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
+            from verl.workers.rollout.vllm.patch.quant_patch import (
                 nvfp4_per_token_quantization_config,
             )
 
@@ -297,7 +297,7 @@ class vLLMColocateWorkerExtension:
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
         if self._nvfp4_per_token_config is not None:
-            from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
+            from verl.workers.rollout.vllm.patch.quant_patch import (
                 attest_nvfp4_per_token_runtime,
                 clear_kv_cache,
             )

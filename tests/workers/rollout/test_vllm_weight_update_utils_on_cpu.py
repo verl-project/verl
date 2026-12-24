@@ -25,31 +25,6 @@ import torch
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _vocab_parallel_embedding_stubs():
-    """Stubs standing in for vLLM's ``VocabParallelEmbedding``, or {} if vLLM is real.
-
-    ``weight_update_utils`` imports that class at module scope for tied-alias
-    detection, so loading it on CPU needs a placeholder. This file only exercises
-    the buffer helpers, which never touch it.
-    """
-    try:
-        importlib.import_module("vllm.model_executor.layers.vocab_parallel_embedding")
-    except ImportError:
-        pass
-    else:
-        return {}
-
-    names = [
-        "vllm",
-        "vllm.model_executor",
-        "vllm.model_executor.layers",
-        "vllm.model_executor.layers.vocab_parallel_embedding",
-    ]
-    stubs = {name: sys.modules.get(name) or types.ModuleType(name) for name in names}
-    stubs[names[-1]].VocabParallelEmbedding = type("VocabParallelEmbedding", (), {})
-    return stubs
-
-
 def _load_weight_update_utils():
     module_path = _REPO_ROOT / "verl/workers/rollout/vllm/utils/weight_update_utils.py"
     spec = importlib.util.spec_from_file_location("weight_update_utils", module_path)
@@ -59,28 +34,17 @@ def _load_weight_update_utils():
     return module
 
 
-def _load_reload_patch():
-    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/patch/reload_patch.py"
-    spec = importlib.util.spec_from_file_location("reload_patch", module_path)
+def _load_model_patch():
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/patch/model_patch.py"
+    spec = importlib.util.spec_from_file_location("model_patch", module_path)
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
-
-    stubs = _vocab_parallel_embedding_stubs()
-    saved = {name: sys.modules.get(name) for name in stubs}
-    try:
-        sys.modules.update(stubs)
-        spec.loader.exec_module(module)
-    finally:
-        for name, prev in saved.items():
-            if prev is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = prev
+    spec.loader.exec_module(module)
     return module
 
 
 _weight_update_utils = _load_weight_update_utils()
-_reload_patch = _load_reload_patch()
+_model_patch = _load_model_patch()
 apply_buffer_updates = _weight_update_utils.apply_buffer_updates
 split_buffer_updates = _weight_update_utils.split_buffer_updates
 
@@ -130,6 +94,7 @@ def _load_vllm_rollout_utils():
     fake_vllm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.model_patch")
     fake_vllm_patch.patch_vllm_moe_model_weight_loader = lambda model: None
     fake_vllm_patch.monkey_patch_compute_logits = lambda *args, **kwargs: None
+    fake_vllm_patch.drop_tied_alias_updates = _model_patch.drop_tied_alias_updates
 
     fake_vllm_quant_patch = types.ModuleType("verl.workers.rollout.vllm.patch.quant_patch")
     fake_vllm_quant_patch.apply_vllm_quant_patches = lambda: None
@@ -159,7 +124,6 @@ def _load_vllm_rollout_utils():
         "verl.workers.rollout.vllm.patch.lora_patch": fake_vllm_lora,
         "verl.workers.rollout.vllm.patch.model_patch": fake_vllm_patch,
         "verl.workers.rollout.vllm.patch.quant_patch": fake_vllm_quant_patch,
-        "verl.workers.rollout.vllm.patch.reload_patch": _reload_patch,
         "verl.workers.rollout.vllm.patch.rocm_patch": fake_rocm_patch,
         "verl.workers.rollout.vllm.utils": fake_vllm_rollout_utils_pkg,
         "verl.workers.rollout.vllm.utils.bucketed_weight_transfer": fake_bucketed_transfer,
