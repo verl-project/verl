@@ -1195,7 +1195,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         if use_fused_kernels:
             from verl.workers.engine.fused_lm_head import FUSED_LCE_IGNORE_INDEX, build_masked_unrolled_targets
 
-            masked_flat, is_resp_only = build_masked_unrolled_targets(
+            masked_flat, _ = build_masked_unrolled_targets(
                 input_ids,
                 micro_batch.get("loss_mask", None),
                 data=micro_batch,
@@ -1203,7 +1203,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
             )
             if masked_flat is not None:
                 fused_shift_labels_rmpad = torch.roll(masked_flat.unsqueeze(0), shifts=-1, dims=1)
-                if is_resp_only and packed_cu_seqlens.numel() > 1:
+                if packed_cu_seqlens.numel() > 1:
                     fused_shift_labels_rmpad[0, packed_cu_seqlens[1:] - 1] = FUSED_LCE_IGNORE_INDEX
             else:
                 fused_shift_labels_rmpad = input_ids_rmpad_rolled.clone()

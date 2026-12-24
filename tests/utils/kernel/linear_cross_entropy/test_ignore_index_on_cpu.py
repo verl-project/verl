@@ -477,26 +477,33 @@ def test_tilelang_lce_compaction_and_all_ignored_on_cpu(monkeypatch):
 
 
 def test_build_masked_targets_and_fsdp_veomni_shift_labels_align_with_losses(monkeypatch):
-    try:
-        has_veomni = importlib.util.find_spec("veomni.models.checkpoint") is not None
-    except ModuleNotFoundError:
+    veomni_mods = (
+        "veomni",
+        "veomni.arguments",
+        "veomni.distributed",
+        "veomni.distributed.offloading",
+        "veomni.distributed.torch_parallelize",
+        "veomni.models",
+        "veomni.models.auto",
+        "veomni.models.checkpoint",
+        "veomni.optim",
+        "veomni.utils",
+        "veomni.utils.moe_router_replay",
+        "veomni.utils.seqlen_pos_transform_utils",
+    )
+    preloaded_ckpt = sys.modules.get("veomni.models.checkpoint")
+    preloaded_root = sys.modules.get("veomni")
+    if isinstance(preloaded_ckpt, MagicMock) or isinstance(preloaded_root, MagicMock):
         has_veomni = False
+    else:
+        try:
+            has_veomni = importlib.util.find_spec("veomni.models.checkpoint") is not None
+        except (ModuleNotFoundError, ValueError):
+            has_veomni = False
     if not has_veomni:
-        for _mod in (
-            "veomni",
-            "veomni.arguments",
-            "veomni.distributed",
-            "veomni.distributed.offloading",
-            "veomni.distributed.torch_parallelize",
-            "veomni.models",
-            "veomni.models.auto",
-            "veomni.models.checkpoint",
-            "veomni.optim",
-            "veomni.utils",
-            "veomni.utils.moe_router_replay",
-            "veomni.utils.seqlen_pos_transform_utils",
-        ):
-            monkeypatch.setitem(sys.modules, _mod, MagicMock())
+        for _mod in veomni_mods:
+            if _mod not in sys.modules:
+                monkeypatch.setitem(sys.modules, _mod, MagicMock())
     from verl.workers.engine.veomni.transformer_impl import VeOmniEngineWithLMHead
 
     # Sample 0: prompt_len=2 ([10, 11]), response_len=4 ([12, 13, 14, 15]) with multi-turn mask [1, 0, 0, 1]
@@ -590,16 +597,35 @@ def test_build_masked_targets_and_fsdp_veomni_shift_labels_align_with_losses(mon
             ve_inputs, _ = ve_engine.prepare_model_inputs(data)
         assert torch.equal(ve_inputs["shift_labels"].squeeze(0), shift_labels)
 
-    # 3. Full-sequence MultiTurnSFTDataset jagged loss_mask
+    # 3. Full-sequence MultiTurnSFTDataset jagged loss_mask (including active first token on sample 1:
+    #    FSDPEngineWithLMHead must still set sample-end wrap positions to FUSED_LCE_IGNORE_INDEX).
     sft_mask = torch.nested.as_nested_tensor(
-        [torch.tensor([0, 0, 1, 0, 0, 1]), torch.tensor([0, 0, 0, 1, 1])],
+        [torch.tensor([0, 0, 1, 0, 0, 1]), torch.tensor([1, 0, 0, 1, 1])],
         layout=torch.jagged,
     )
     masked_sft_flat, is_resp = build_masked_unrolled_targets(input_ids, sft_mask)
     assert is_resp is False
-    rolled_sft = torch.roll(masked_sft_flat, shifts=-1, dims=0)
-    expected_sft_rolled_mask = torch.roll(sft_mask.values().bool(), shifts=-1, dims=0)
-    assert torch.equal(rolled_sft != FUSED_LCE_IGNORE_INDEX, expected_sft_rolled_mask)
+    sft_data = TensorDict(
+        {
+            "input_ids": input_ids,
+            "position_ids": pos_ids,
+            "loss_mask": sft_mask,
+        },
+        batch_size=[2],
+    )
+    tu.assign_non_tensor(
+        sft_data,
+        temperature=1.0,
+        use_remove_padding=True,
+        pad_mode=DatasetPadMode.NO_PADDING,
+        use_fused_kernels=True,
+    )
+    sft_inputs, _ = engine.prepare_model_inputs(sft_data)
+    sft_shift = sft_inputs["shift_labels"].squeeze(0)
+    # Sample 0 ends at index 5 and sample 1 ends at index 10: both sample-end wrap slots must be -100!
+    assert sft_shift[5].item() == FUSED_LCE_IGNORE_INDEX
+    assert sft_shift[10].item() == FUSED_LCE_IGNORE_INDEX
+    assert torch.all(sft_shift[11:] == FUSED_LCE_IGNORE_INDEX)
 
     masked_nested = build_masked_target_nested_ids(input_ids, jagged_resp_mask, data=data)
     assert masked_nested.is_nested
@@ -676,3 +702,38 @@ def test_megatron_thd_preprocess_and_forward_step_mask_observation_and_padding_t
     )
     sliced_resp = response_from_nested(unpacked, resp_mask)
     assert torch.equal(sliced_resp.values(), torch.tensor([103, -100, 105, -100, 203], dtype=torch.long))
+
+    # Verify unpadded sample-end boundary (cp_size=1, tp=1) and zigzag/contiguous cp_size=2 padding rows
+    # stay at FUSED_LCE_IGNORE_INDEX even when every sample's first token is unmasked!
+    all_active = torch.nested.as_nested_tensor(
+        [torch.tensor([11, 12, 13]), torch.tensor([21, 22])],
+        layout=torch.jagged,
+    )
+    monkeypatch.setattr(thd_util.mpu, "get_tensor_model_parallel_world_size", lambda: 1, raising=False)
+    rolled_cp1, _, _ = thd_util.preprocess_thd_engine(
+        all_active,
+        pre_process=True,
+        need_roll=True,
+        cp_layout="zigzag",
+        pad_value=FUSED_LCE_IGNORE_INDEX,
+    )
+    # Expected rolled targets for [11, 12, 13] + [21, 22]: [12, 13, -100, 22, -100]
+    assert torch.equal(rolled_cp1.squeeze(0), torch.tensor([12, 13, -100, 22, -100], dtype=torch.long))
+
+    monkeypatch.setattr(thd_util.mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(thd_util.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
+    monkeypatch.setattr(thd_util, "_PACKED_SEQ_PARAMS_HAS_CP_PARTITION_MODE", True, raising=False)
+    for layout in ("zigzag", "contiguous"):
+        active_across_ranks = []
+        for rank in (0, 1):
+            monkeypatch.setattr(thd_util.mpu, "get_context_parallel_rank", lambda _r=rank: _r, raising=False)
+            shard, _, _ = thd_util.preprocess_thd_engine(
+                all_active,
+                pre_process=True,
+                need_roll=True,
+                cp_layout=layout,
+                pad_value=FUSED_LCE_IGNORE_INDEX,
+            )
+            active_across_ranks.extend(shard[shard != FUSED_LCE_IGNORE_INDEX].tolist())
+        # Across both CP shards, ONLY the 3 real next-token targets (12, 13, 22) may be active!
+        assert sorted(active_across_ranks) == [12, 13, 22]
