@@ -434,6 +434,7 @@ def test_replica_capability_rejects_unsupported_modes(sglang_modules, kind):
     replica.config = _config()
     replica.model_config = _model()
     replica.is_multimodal = False
+    replica.is_quantized = False
     assert replica.supports_preserved_weight_updates is True
     if kind == "dp":
         replica.config.data_parallel_size = 2
@@ -468,6 +469,29 @@ def test_replica_capability_rejects_unsupported_modes(sglang_modules, kind):
     elif kind == "kw_multimodal":
         replica.config.engine_kwargs["sglang"]["enable_multimodal"] = True
     assert replica.supports_preserved_weight_updates is False
+
+
+def test_replica_capability_accepts_omegaconf_model_config_without_hf_config(sglang_modules):
+    from omegaconf import OmegaConf
+
+    from verl.workers.rollout.replica import RolloutMode, collect_rollout_pool_targets
+
+    replica = object.__new__(sglang_modules.server.SGLangReplica)
+    replica.config = _config()
+    replica.config.external_kv_cache_invalidation = "reset"
+    replica.model_config = OmegaConf.create({"path": "/tmp/model", "lora_rank": 0, "lora": {"rank": 0}})
+    OmegaConf.set_struct(replica.model_config, True)
+    replica.rollout_mode = RolloutMode.STANDALONE
+    replica.workers = ["w0"]
+    replica.servers = ["s0"]
+    replica.world_size = 1
+    replica.is_multimodal = False
+    replica.is_quantized = False
+    assert replica.supports_preserved_weight_updates is True
+    assert collect_rollout_pool_targets([replica]).preserve_kv_cache is True
+    replica.is_quantized = True
+    assert replica.supports_preserved_weight_updates is False
+    assert collect_rollout_pool_targets([replica]).preserve_kv_cache is False
 
 
 @pytest.mark.asyncio
