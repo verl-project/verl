@@ -16,6 +16,8 @@ import os
 from typing import Any
 from uuid import uuid4
 
+import torch
+
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, register
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
@@ -91,6 +93,47 @@ class SingleTurnAgentLoop(AgentLoopBase):
         response_ids = merge_result.token_ids[-len(response_mask) :] if response_mask else []
         prompt_ids = merge_result.token_ids[: len(merge_result.token_ids) - len(response_mask)]
 
+        # Continuous Token builders may keep a compact rollout prompt (one
+        # placeholder per media item) while the trainer needs the expanded
+        # stream plus per-position features. Probe the builder capability instead
+        # of branching on a model name: any builder that implements
+        # ``expand_prompt_tokens`` (DeepSeek-V4.1 VL today) gets its expansion
+        # applied here, so VL runs reuse the generic single-turn loop.
+        expand_prompt_tokens = getattr(self.continuous_token_builder, "expand_prompt_tokens", None)
+        multi_modal_inputs = None
+        if expand_prompt_tokens is not None:
+            rendered_text = mm_inputs.get("rendered_text")
+            if rendered_text is None:
+                raise RuntimeError(
+                    "The Continuous Token builder implements expand_prompt_tokens but did not provide "
+                    "mm_inputs_out['rendered_text']; rollout and trainer prompts would diverge."
+                )
+            expanded_ids, token_types, image_inputs = expand_prompt_tokens(
+                rendered_text,
+                images,
+                prompt_ids,
+            )
+            if len(expanded_ids) > self.prompt_length:
+                raise ValueError(
+                    f"Expanded multimodal prompt is {len(expanded_ids)} tokens, exceeding "
+                    f"rollout.prompt_length={self.prompt_length}. Increase data.max_prompt_length."
+                )
+            if output.routed_experts is not None and expanded_ids != list(prompt_ids):
+                raise ValueError(
+                    "DeepSeek-V4.1 vision expansion is incompatible with routed-experts replay: "
+                    "the engine records experts against compact prompt positions. Disable router "
+                    "replay (actor_rollout_ref.rollout.enable_rollout_routing_replay=False) for vision runs."
+                )
+            prompt_ids = expanded_ids
+            # Every sample of a VL-builder run carries token_types, including
+            # pure-text samples (all -1, no images). Dropping the field for text
+            # samples would make extract_multi_modal_inputs collect fewer rows
+            # than the batch and misalign the TND packer in mixed text/image data.
+            multi_modal_inputs = {
+                "token_types": torch.tensor(token_types, dtype=torch.long).unsqueeze(0),
+                "images": image_inputs,
+            }
+
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,
             response_ids=response_ids[: self.response_length],
@@ -102,6 +145,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
                 else None
             ),
             multi_modal_data=multi_modal_data,
+            multi_modal_inputs=multi_modal_inputs,
             mm_processor_kwargs=mm_processor_kwargs,
             mm_processor_output=mm_processor_output,
             num_turns=2,
