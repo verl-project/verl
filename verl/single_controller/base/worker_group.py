@@ -15,13 +15,17 @@
 the class of WorkerGroup
 """
 
+import copy
 import logging
 import signal
 import threading
 import time
-from typing import Any, Callable
+import types
+from typing import Any, Callable, TypeVar
 
 from .decorator import MAGIC_ATTR, Dispatch, get_predefined_dispatch_fn, get_predefined_execute_fn
+
+_WG = TypeVar("_WG", bound="WorkerGroup")
 
 
 class ResourcePool:
@@ -253,3 +257,45 @@ class WorkerGroup:
                     raise ValueError(f"Fail to set method_name {method_name}") from e
 
         return method_names
+
+    def __deepcopy__(self: _WG, memo: dict[int, Any]) -> _WG:
+        """Deep-copy the WorkerGroup without copying its aliveness monitor thread.
+
+        A ``threading.Thread`` holds non-copyable lock primitives and monitors the
+        original worker group, so copied views (such as those created by
+        ``RayWorkerGroup.spawn_fused()``) start with ``_checker_thread = None``.
+
+        Args:
+            memo (dict[int, Any]): Memoization dictionary used by ``copy.deepcopy``.
+
+        Returns:
+            WorkerGroup: Deep copy of this worker group with ``_checker_thread`` set to ``None``.
+        """
+        cls = self.__class__
+        result = cls.__new__(cls)
+        memo[id(self)] = result
+
+        if hasattr(self, "__dict__"):
+            for key, value in self.__dict__.items():
+                result.__dict__[key] = None if key == "_checker_thread" else copy.deepcopy(value, memo)
+
+        for base in cls.__mro__:
+            slots = base.__dict__.get("__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                attr_name = (
+                    f"_{base.__name__.lstrip('_')}{slot}" if slot.startswith("__") and not slot.endswith("__") else slot
+                )
+                descriptor = base.__dict__.get(attr_name)
+                if not isinstance(descriptor, types.MemberDescriptorType):
+                    continue
+                try:
+                    value = descriptor.__get__(self, cls)
+                except AttributeError:
+                    continue
+                descriptor.__set__(result, None if attr_name == "_checker_thread" else copy.deepcopy(value, memo))
+
+        return result
