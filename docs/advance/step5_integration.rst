@@ -82,8 +82,10 @@ served from the prefix cache:
 Runnable example
 ----------------
 
-See ``examples/ascend_extras/grpo_trainer/run_step5_fsdp_turbo.sh`` for a
-complete 8-NPU GRPO launch script:
+See ``examples/ascend_extras/gspo_trainer/run_step5_fsdp_turbo.sh`` for a
+GSPO on 8 nodes with 8 NPUs per node. The example uses the GRPO advantage
+estimator with sequence-level GSPO loss. Set ``EP_DISPATCHER=deepep`` to use
+DeepEP when available.
 
 .. code-block:: bash
 
@@ -91,4 +93,4 @@ complete 8-NPU GRPO launch script:
    export MODEL_PATH=/path/to/Step5
    export TRAIN_FILE=/path/to/train.parquet
    export TEST_FILE=/path/to/val.parquet
-   bash examples/ascend_extras/grpo_trainer/run_step5_fsdp_turbo.sh
+   bash examples/ascend_extras/gspo_trainer/run_step5_fsdp_turbo.sh

@@ -14,8 +14,8 @@
 
 from __future__ import annotations
 
-import re
-import shlex
+import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,62 +30,24 @@ from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seql
 
 
 @pytest.fixture
-def step5_launch_config():
-    """Compose the recipe with the actual nested FSDP policy and DeepEP enabled."""
-    script = Path(__file__).resolve().parents[3] / "examples/ascend_extras/grpo_trainer/run_step5_fsdp_turbo.sh"
-    text = script.read_text(encoding="utf-8")
-
-    # Join the shell line continuations in the nested FSDP policy.
-    joined_text = text.replace("'\\\n'", "")
-    apply_match = re.search(r"^FSDP_APPLY_MODULES='([^']+)'", joined_text, re.M)
-    assert apply_match, "FSDP_APPLY_MODULES definition not found in launch script"
-    real_apply_modules = apply_match.group(1)
-
-    vars_map = {
-        "PROJECT_NAME": "GRPO-Step5",
-        "EXPERIMENT_NAME": "GRPO-Step5-FSDPTurbo",
+def step5_launch_config(tmp_path):
+    """Capture the example's actual Bash arguments without starting Ray or the trainer."""
+    script = Path(__file__).resolve().parents[3] / "examples/ascend_extras/gspo_trainer/run_step5_fsdp_turbo.sh"
+    (tmp_path / "fsdp_turbo").mkdir()
+    (tmp_path / "fsdp_turbo/fsdp_turbo.py").touch()
+    env = {
+        "PATH": os.environ["PATH"],
+        "FSDPTURBO_ROOT": str(tmp_path),
         "MODEL_PATH": "/tmp/step5-ckpt",
-        "MODEL_NAME": "step5",
         "TRAIN_FILE": "/tmp/train.parquet",
         "TEST_FILE": "/tmp/val.parquet",
-        "NNODES": "1",
-        "NDEVICES_PER_NODE": "8",
-        "GEN_TP": "4",
-        "FSDP_SIZE": "8",
-        "EP_SIZE": "8",
-        "EP_DISPATCHER": "custom_deepep_forward",
-        "USE_DEEPEP_LAYOUT": "True",
-        "ENABLE_R3": "true",
-        "MOE_NUM_EXPERTS": "16",
-        "USE_SWAP_ADAMW": "true",
-        "USE_SWAP_PIN_MEMORY": "False",
-        "USE_REMOVE_PADDING": "true",
-        "max_prompt_length": "1024",
-        "max_response_length": "2048",
-        "max_model_len": "3072",
-        "ACTOR_TURBO": "actor_rollout_ref.actor.fsdp_config.turbo_config",
-        "FSDP_APPLY_MODULES": real_apply_modules,
-        "HOOK_MODULES": "['model.layers.{*}']",
-        "EXPERT_APPLY_MODULES": "['model.layers.{*}.moe.experts']",
-        "ROUTER_REPLAY_MODULES": "['model.layers.{*}.moe']",
-        "RECOMPUTE_PLAN": "['model.layers.{*}','vision_model.transformer.resblocks.{*}']",
-        "ROUTER_REPLAY_MODE": "R3",
     }
-    overrides = []
-    for block in ("DATA", "MODEL", "ACTOR", "ROLLOUT", "TRAINER"):
-        m = re.search(rf"^{block}=\(\n(.*?)^\)", joined_text, re.M | re.S)
-        assert m, f"{block} block not found"
-        for line in m.group(1).splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            for k, v in vars_map.items():
-                line = line.replace(f"${{{k}}}", v)
-            overrides.extend(shlex.split(line))
-
+    command = r'python3() { printf "%s\0" "$@"; }; source "$0"'
+    result = subprocess.run(["bash", "-c", command, str(script)], env=env, capture_output=True, text=True, check=True)
+    args = result.stdout.rstrip("\0").split("\0")
+    assert args[:2] == ["-m", "verl.trainer.main_ppo"]
     with initialize_config_module(config_module="verl.trainer.config", version_base=None):
-        cfg = compose(config_name="ppo_trainer", overrides=overrides)
-    return cfg.actor_rollout_ref
+        return compose(config_name="ppo_trainer", overrides=args[2:])
 
 
 def test_step5_config_loads_image_processor_and_turbo_model(tmp_path, step5_launch_config):
@@ -134,7 +96,7 @@ def test_step5_config_loads_image_processor_and_turbo_model(tmp_path, step5_laun
     )
     vl_cfg.save_pretrained(tmp_path)
 
-    config = step5_launch_config.model
+    config = step5_launch_config.actor_rollout_ref.model
     config.path = str(tmp_path)
     model_cfg = omega_conf_to_dataclass(config)
     assert type(model_cfg) is HFModelConfig
@@ -183,7 +145,18 @@ def test_step5_config_loads_image_processor_and_turbo_model(tmp_path, step5_laun
 
 
 def test_launch_script_composes_cleanly_with_hydra(step5_launch_config):
-    cfg = step5_launch_config
+    job = step5_launch_config
+    cfg = job.actor_rollout_ref
+    assert job.trainer.nnodes * job.trainer.n_gpus_per_node == 64
+    assert (job.data.train_batch_size, job.data.val_batch_size) == (128, 300)
+    assert job.algorithm.adv_estimator == "grpo"
+    assert cfg.actor.policy_loss.loss_mode == "gspo"
+    assert cfg.actor.loss_agg_mode == "seq-mean-token-mean"
+    assert (cfg.actor.clip_ratio_low, cfg.actor.clip_ratio_high, cfg.actor.clip_ratio_c) == (3e-4, 4e-4, 10.0)
+    assert cfg.actor.ppo_mini_batch_size == 32
+    assert cfg.actor.ppo_max_token_len_per_gpu == cfg.rollout.log_prob_max_token_len_per_gpu == 6144
+    assert cfg.rollout.n == 8
+    assert cfg.rollout.tensor_model_parallel_size * cfg.rollout.data_parallel_size == cfg.rollout.expert_parallel_size
     assert cfg.rollout.name == "vllm"
     assert cfg.actor.fsdp_config.router_replay.mode == "R3"
     assert cfg.model._target_ == "verl.workers.config.HFModelConfig"
@@ -205,10 +178,17 @@ def test_step5_turbo_plan(step5_launch_config):
     from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, _dict_to_dataclass
     from fsdp_turbo.utils.str_match import module_name_match
 
-    turbo_dict = OmegaConf.to_container(step5_launch_config.actor.fsdp_config.turbo_config, resolve=True)
+    cfg = step5_launch_config.actor_rollout_ref
+    turbo_dict = OmegaConf.to_container(cfg.actor.fsdp_config.turbo_config, resolve=True)
     parsed_turbo = _dict_to_dataclass(FSDPTurboConfig, turbo_dict)
     assert parsed_turbo.distributed.ep_plan.use_swiglu is False
-    assert parsed_turbo.distributed.ep_plan.dispatcher == "custom_deepep_forward"
+    assert parsed_turbo.distributed.ep_plan.dispatcher == "all2all"
+    assert parsed_turbo.distributed.fully_shard_parallel_size == 64
+    assert parsed_turbo.distributed.expert_parallel_size == 16
+    assert parsed_turbo.distributed.expert_fully_shard_parallel_size == 4
+    assert parsed_turbo.rl_accelerate.router_replay_plan.num_experts == 352
+    assert not parsed_turbo.distributed.fsdp_plan.pin_memory
+    assert cfg.ref.fsdp_config.turbo_config.distributed == cfg.actor.fsdp_config.turbo_config.distributed
 
     modules = parsed_turbo.distributed.fsdp_plan.apply_modules
     for pattern in modules:
