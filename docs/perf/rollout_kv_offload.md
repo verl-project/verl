@@ -1,6 +1,6 @@
 # Rollout KV Cache Offload via Mooncake-Store
 
-Last updated: 12/21/2026.
+Last updated: 12/24/2026.
 
 Offload prefix KV blocks from the vLLM rollout engine to a shared
 [Mooncake](https://github.com/kvcache-ai/Mooncake) store so long shared
@@ -53,9 +53,9 @@ on is rejected before the engine starts. Set `enable_sleep_mode: false`, or
 `engine_kwargs.vllm.enable_sleep_mode: false`, to keep an empty device name.
 The hyphenated `enable-sleep-mode` key overrides the same flag, and on PD so
 do `disaggregation.prefill_engine_kwargs` / `decode_engine_kwargs`. NPU does
-not use this check. `kv_cache_pool.extra_config.reuse_pd_transfer_engine: true`
-borrows the PD TransferEngine; vLLM then ignores the store JSON's protocol and
-device name, so this check is skipped.
+not use this check. In CUDA Mooncake PD, the Store borrows the P2P
+TransferEngine; vLLM then ignores the Store JSON's protocol and device for
+sleep compatibility. A flat Store has no P2P engine to borrow.
 
 Non-PD rollout attaches one Store connector with `kv_role=kv_both`. GPU uses
 `MooncakeStoreConnector` (protocol defaults to `rdma`). NPU uses
@@ -82,14 +82,72 @@ replicas, do not join the store and do not need this setting.
 With PD enabled, GPU and NPU both require `disaggregation.transfer_backend: mooncake`.
 The default `nixl` is rejected while `kv_cache_pool` is on. Each prefill and each
 decode gets a `MultiConnector`: the P2P connector first, then the Store connector.
-GPU P2P stays `MooncakeConnector`. Ascend P2P is `MooncakeConnectorV2`. GPU still
-defaults to `enable_sleep_mode: true`, so `mooncake_store.device_name` is required
-there as well. Field comments live in `verl/trainer/config/rollout/rollout.yaml`.
+GPU P2P stays `MooncakeConnector`: the Store sets `reuse_pd_transfer_engine=true`
+to avoid registering GPU KV memory a second time. Ascend P2P stays
+`MooncakeConnectorV2` and uses its own Store lifecycle. Field comments live in `verl/trainer/config/rollout/rollout.yaml`.
 
 On Ascend with `kv_cache_pool.enabled=true`, vLLM `sleep()` and
 `release_kv_cache()` disconnect Mooncake peers before the engine unregisters
 KV memory. A pool drains every replica, then disconnects every replica that
 supports it, and only then sleeps or releases them.
+
+## External GPU Store recipe (CUDA 13 / RDMA)
+
+For an already provisioned Store, use the same `kv_cache_pool` interface with
+`mooncake_master.auto_start=false`. Install the optional SDK in the **GPU**
+environment (`uv sync --locked --extra fsdp --extra vllm --extra mooncake`).
+Do not install the CUDA extra on Ascend. On each rollout node put its own JSON
+at the same absolute path, then inspect the composed recipe from the repo root:
+
+```bash
+python -m verl.trainer.main_ppo --config-dir "$PWD/examples" +kv_offload=mooncake_store \
+  actor_rollout_ref.rollout.kv_cache_pool.mooncake_store.config_path=/etc/mooncake/store.json --cfg job
+```
+
+Replace `--cfg job` with training overrides to launch. The recipe does not start
+or stop external services. It supplies Ray job settings for 2 MiB HugeTLB and
+NIC affinity: provision pages on **each NUMA node**, verify memory placement,
+and tune affinity for the actual topology. Set node-local host IDs and addresses
+on each host, not in the shared job environment. On IPv4, unset `MC_USE_IPV6`;
+the CUDA SDK treats even `"0"` as enabled.
+
+Example worker JSON (replace the address and HCA list for **each** host):
+
+```json
+{
+  "mode": "standalone-store",
+  "metadata_server": "P2PHANDSHAKE",
+  "master_server_address": "10.0.0.10:50051",
+  "protocol": "rdma",
+  "global_segment_size": 0,
+  "local_buffer_size": "1GB",
+  "device_name_per_gpu": ["mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3", "mlx5_4", "mlx5_5", "mlx5_6", "mlx5_7"]
+}
+```
+
+Map **physical host GPU IDs** to their NUMA-local HCAs, even if TP or
+`CUDA_VISIBLE_DEVICES` exposes only a subset. Do not also set `device_name`.
+In `standalone-store` mode the worker contributes no global segment. Without
+SSD offload, a 512 MiB–1 GiB local buffer is a reasonable starting point.
+On a dual-socket storage host run one `mooncake_client` per socket, bound to
+its local CPUs, memory and NICs, with distinct RPC, HTTP and transfer ports.
+Use a matching `MOONCAKE_HOST_ID` on colocated clients/workers. Do not force one
+preferred segment on a TP group spanning sockets. If using SSD, enable offload
+on the master, every storage client **and** in the worker JSON.
+
+For `embedded`, change `mode` to `embedded` and `global_segment_size` to a
+positive per-rank size, and set `MC_STORE_HCA_NUMA_SEGMENTS=1` in the job
+environment. Budget this pinned memory alongside FSDP parameter/optimizer CPU
+offload: the segment stays allocated during sleep. Both modes need a positive
+local buffer. Do not use `custom_mem_pool` with sleep or cache-engine release.
+
+Flat CUDA pool connectors recompute on failed external loads.
+The recipe selects `salt` for shared GPU storage. `reset` is only safe for an
+exclusive synchronous owner. Direct OpenAI HTTP requests bypass verl's salt
+injection; do not use them against a Store shared across RL policy versions.
+The upstream restrictions on `kv_cache_pool` with `separate_async` and on `salt`
+with PD still apply. Use the PD configuration above for a supported PD deployment,
+not this salted recipe.
 
 ## Manual `kv_transfer_config`
 
@@ -201,3 +259,20 @@ Things to know before enabling it:
   configures no external store for it.
 - The salt is computed when a request passes the server's pause gate, so a
   request held across a weight update is salted with the weights it runs on.
+
+## Verify prefix reuse
+
+V1 reports `rollout/prefix_cache/hit_rate` as total cached tokens divided by
+prompt tokens, summed across reporting replicas. With vLLM statistics enabled,
+`local_hit_rate` and `external_hit_rate` each use the queries to **that tier**;
+do not add them. `external_share` is externally supplied tokens divided by all
+prompt tokens when attribution is complete. Check
+`rollout/telemetry/prefix_cache_replica_coverage` before comparing steps.
+When statistics are disabled only completed verl requests contribute to the
+total hit rate. PD counts prefill engines only. These are server-time windows,
+not exact training batches; draining validation may exclude overlapping async work.
+
+Test a repeated long prefix on a second replica at the same step, then publish
+new weights and verify that old KV no longer hits. For sleep/wake registration,
+RDMA traffic and failed loads, consult vLLM and Store metrics/logs; a local
+prefix hit alone is not evidence of an external read.

@@ -740,8 +740,6 @@ class CheckpointEngineManager:
             global_steps: The global steps of the actor worker group.
         """
         # 0. update weights for sync training with colocated actor and rollout
-        # No global_steps check here: the only caller without one wakes replicas back up on unchanged
-        # weights, so the current salt still matches what the external KV store holds.
         if self.backend == "naive":
             await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
             return {}

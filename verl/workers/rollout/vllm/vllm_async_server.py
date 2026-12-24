@@ -239,6 +239,9 @@ class vLLMHttpServer:
         self.nnodes = nnodes
         # model weights version, set by ServerAdapter when update weights.
         self.global_steps = None
+        self._step_prefix_prompt_tokens: int = 0
+        self._step_prefix_cached_tokens: int = 0
+        self._prev_prom_prefix_counters: dict[str, float] = {}
         self._warned_missing_spec_decode_stats = False
 
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
@@ -866,7 +869,13 @@ class vLLMHttpServer:
 
         # Prefix-cache hit count for this request; consumers surface it as
         # OpenAI usage.prompt_tokens_details.cached_tokens.
-        extra_fields["num_cached_tokens"] = getattr(final_res, "num_cached_tokens", None)
+        num_cached_tokens = getattr(final_res, "num_cached_tokens", None)
+        extra_fields["num_cached_tokens"] = num_cached_tokens
+        if num_cached_tokens is not None:
+            # vLLM may expand multimodal placeholders after dedup_image_tokens().
+            engine_prompt = getattr(final_res, "prompt_token_ids", None)
+            self._step_prefix_prompt_tokens += len(engine_prompt if engine_prompt is not None else prompt_ids)
+            self._step_prefix_cached_tokens += max(0, int(num_cached_tokens))
         extract_prompt_logprobs(
             output=final_res,
             num_prompt_logprobs=sampling_params.prompt_logprobs,
@@ -1153,6 +1162,62 @@ class vLLMHttpServer:
             return
         await self.engine.wake_up(tags=["kv_cache"])
         await self._reset_prefix_cache()
+
+    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
+        """Collect per-step prefix cache hit/query counts from vLLM.
+
+        Prefers vLLM's ``PrometheusStatLogger`` counters (which cover both ``generate()``
+        and OpenAI HTTP endpoints and separate local GPU vs external KV-connector hits)
+        and falls back to request-level ``num_cached_tokens`` counters when
+        ``disable_log_stats=True``.
+        """
+        if self.node_rank != 0 or not hasattr(self, "engine"):
+            return None
+
+        prompt_tokens = self._step_prefix_prompt_tokens
+        cached_tokens = self._step_prefix_cached_tokens
+        if reset_step_counters:
+            self._step_prefix_prompt_tokens = self._step_prefix_cached_tokens = 0
+
+        try:
+            prom_logger = self._prometheus_logger
+        except (RuntimeError, AttributeError):
+            prom_logger = None
+
+        deltas: dict[str, float] = {}
+        if prom_logger is not None:
+            counter_specs = (
+                ("local_queries", "counter_prefix_cache_queries", "vllm:prefix_cache_queries"),
+                ("local_hits", "counter_prefix_cache_hits", "vllm:prefix_cache_hits"),
+                ("external_queries", "counter_connector_prefix_cache_queries", "vllm:external_prefix_cache_queries"),
+                ("external_hits", "counter_connector_prefix_cache_hits", "vllm:external_prefix_cache_hits"),
+                ("prompt_tokens", "counter_prompt_tokens", "vllm:prompt_tokens"),
+                ("cached_tokens", "counter_prompt_tokens_cached", "vllm:prompt_tokens_cached"),
+                ("external_tokens", "counter_prompt_tokens_by_source", "vllm:prompt_tokens_by_source"),
+            )
+            for key, attr_name, sample_name in counter_specs:
+                metric_map = getattr(prom_logger, attr_name, None)
+                if key == "external_tokens" and metric_map:
+                    metric_map = metric_map.get("external_kv_transfer")
+                if not metric_map:
+                    continue
+                values = self._prometheus_values(metric_map, f"{sample_name}_total") or self._prometheus_values(
+                    metric_map, sample_name
+                )
+                if values:
+                    total = sum(values)
+                    prev = self._prev_prom_prefix_counters.get(key, 0.0)
+                    deltas[key] = total - prev if total >= prev else total
+                    if reset_step_counters:
+                        self._prev_prom_prefix_counters[key] = total
+
+        # Never divide a Prometheus numerator by a request-level denominator.
+        if "prompt_tokens" not in deltas or "cached_tokens" not in deltas:
+            for key in ("prompt_tokens", "cached_tokens", "external_tokens"):
+                deltas.pop(key, None)
+            if prompt_tokens > 0:
+                deltas.update(prompt_tokens=prompt_tokens, cached_tokens=cached_tokens)
+        return {"replica_rank": self.replica_rank, **deltas} if deltas else None
 
     async def snapshot(self) -> dict[str, Any]:
         """Return live KV-cache and scheduler queue observations.
@@ -1971,6 +2036,12 @@ class vLLMReplica(RolloutReplica):
         # DP wave while only some ranks are still in the resume collective.
         await self.servers[0].resume_engine_generation.remote()
         await asyncio.gather(*[server.open_submission_gate.remote() for server in self.servers])
+
+    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
+        """Collect per-step prefix cache hit/query counts from the node-0 server of this replica."""
+        if not self.servers:
+            return None
+        return await self.servers[0].collect_prefix_cache_metrics.remote(reset_step_counters=reset_step_counters)
 
     async def abort_request(self, request_id: str) -> dict[str, Any]:
         """Abort a specific request. Tries all servers since we don't know which one has it.

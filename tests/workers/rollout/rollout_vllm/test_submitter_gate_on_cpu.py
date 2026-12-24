@@ -123,6 +123,7 @@ def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server._resume_event.set()
     server._rejecting = False
     server._disaggregation_role = "null"
+    server._step_prefix_prompt_tokens = server._step_prefix_cached_tokens = 0
     return server
 
 
@@ -387,6 +388,16 @@ def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, fini
         assert server._admitting == 0
 
     asyncio.run(main())
+
+
+def test_prefix_fallback_counts_expanded_prompt_tokens(monkeypatch):
+    result = _request_output([5])
+    result.prompt_token_ids = list(range(20))
+    result.num_cached_tokens = 16
+    server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [result])
+    asyncio.run(server.generate([1, 2, 3], {"temperature": 1.0, "max_tokens": 1}, "r"))
+    snap = asyncio.run(server.collect_prefix_cache_metrics())
+    assert (snap["prompt_tokens"], snap["cached_tokens"]) == (20, 16)
 
 
 @pytest.mark.parametrize(

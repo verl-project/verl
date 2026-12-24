@@ -602,7 +602,7 @@ kv_cache_pool:
     config_path: null
 
     # GPU only. null = rdma. Allowed: rdma|tcp.
-    # Sleep mode accepts only rdma, unless extra_config.reuse_pd_transfer_engine=true.
+    # Flat GPU Store with sleep requires rdma. CUDA Mooncake PD borrows the P2P engine.
     protocol: null
 
     # Per-rank CPU segment. NPU must be 1GB-aligned.
@@ -612,8 +612,7 @@ kv_cache_pool:
     local_buffer_size: 4GB
 
     # GPU only. Independent from disaggregation.ib_device.
-    # Required while sleep mode stays on, unless extra_config.reuse_pd_transfer_engine=true
-    # or a hand-written JSON sets device_name_per_gpu. 
+    # Required for flat GPU Store with sleep unless the JSON sets device_name_per_gpu.
     device_name: ""
 
   # Store child kv_connector_extra_config first-class fields.

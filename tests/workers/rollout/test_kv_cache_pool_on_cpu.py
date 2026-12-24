@@ -100,6 +100,7 @@ def test_gpu_multiconnector_prefill():
     assert p2p["kv_role"] == "kv_producer"
     assert p2p["kv_connector_extra_config"] == {"mooncake_protocol": "nvlink"}
     assert store["kv_connector"] == "MooncakeStoreConnector"
+    assert store["kv_connector_extra_config"]["reuse_pd_transfer_engine"] is True
     assert store["kv_role"] == "kv_both"
     assert "save_decode_cache" not in store["kv_connector_extra_config"]
 
@@ -119,6 +120,7 @@ def test_gpu_multiconnector_decode_save_decode_cache():
         kv_cache_pool=pool,
     )
     store = cfg["kv_connector_extra_config"]["connectors"][1]
+    assert store["kv_connector_extra_config"]["reuse_pd_transfer_engine"] is True
     assert store["kv_role"] == "kv_consumer"
     assert store["kv_connector_extra_config"]["save_decode_cache"] is True
 
@@ -140,6 +142,7 @@ def test_npu_multiconnector():
     p2p, store = cfg["kv_connector_extra_config"]["connectors"]
     assert p2p["kv_connector"] == "MooncakeConnectorV2"
     assert p2p["kv_port"] == 20001
+    assert "reuse_pd_transfer_engine" not in store["kv_connector_extra_config"]
     assert store["kv_connector"] == "AscendStoreConnector"
     assert store["kv_role"] == "kv_producer"
 
@@ -193,7 +196,9 @@ def test_unified_gpu_store_connector():
         kv_buffer_device="cuda",
     )
     assert cfg["kv_connector"] == "MooncakeStoreConnector"
+    assert cfg["kv_load_failure_policy"] == "recompute"
     extra = cfg["kv_connector_extra_config"]
+    assert "reuse_pd_transfer_engine" not in extra
     assert extra["save_decode_cache"] is True
     assert isinstance(extra["lookup_rpc_port"], str) and extra["lookup_rpc_port"]
     assert extra["lookup_rpc_port"] != other["kv_connector_extra_config"]["lookup_rpc_port"]
@@ -761,6 +766,7 @@ def test_materialize_mooncake_config_user_file_missing_master(tmp_path):
 
 
 def test_materialize_does_not_write_destination_in_place(tmp_path):
+    pytest.importorskip("vllm.distributed.mooncake_store")
     dest = tmp_path / "mooncake.json"
     dest.write_text('{"placeholder": true}')
     original = Path.write_text
@@ -809,7 +815,6 @@ def test_materialize_uses_ascend_json_when_device_is_npu(tmp_path):
         (True, {"enable_sleep_mode": False}, {}, {}, None, False),
         (True, {"enable-sleep-mode": False}, {}, {}, None, False),
         (False, {"enable_sleep_mode": True}, {}, {}, None, True),
-        (True, {}, {"protocol": "tcp"}, {"reuse_pd_transfer_engine": True}, None, False),
         (
             True,
             {},
@@ -831,10 +836,11 @@ def test_materialize_uses_ascend_json_when_device_is_npu(tmp_path):
 def test_gpu_sleep_follows_effective_flag_and_store_protocol(
     tmp_path, sleep, vllm_kwargs, store, extra, user_json, rejects
 ):
+    pytest.importorskip("vllm.distributed.mooncake_store")
     store = dict(store)
     if user_json is not None:
         path = tmp_path / "user.json"
-        path.write_text(json.dumps(user_json))
+        path.write_text(json.dumps({"metadata_server": "P2PHANDSHAKE", **user_json}))
         store["config_path"] = str(path)
         master = {"auto_start": False}
     else:
@@ -856,6 +862,79 @@ def test_gpu_sleep_follows_effective_flag_and_store_protocol(
                 materialize_mooncake_config(config, {"MOONCAKE_CONFIG_PATH": str(dest)})
             return
         materialize_mooncake_config(config, {"MOONCAKE_CONFIG_PATH": str(dest)})
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"mode": "other"}, "mode"),
+        ({"global_segment_size": "0GB"}, "global_segment_size"),
+        ({"global_segment_size": -1}, "global_segment_size"),
+        ({"mode": "standalone-store", "global_segment_size": "1GB"}, "global_segment_size"),
+        ({"local_buffer_size": "0MB"}, "local_buffer_size"),
+        ({"device_name": "mlx5_0", "device_name_per_gpu": ["mlx5_0"]}, "not both"),
+        ({"device_name_per_gpu": ["mlx5_0", "mlx5_1"]}, "physical GPU"),
+    ],
+)
+def test_cuda_user_json_validated_even_without_sleep(tmp_path, payload, error):
+    pytest.importorskip("vllm.distributed.mooncake_store")
+    path = tmp_path / "store.json"
+    path.write_text(
+        json.dumps({"master_server_address": _MASTER_ADDRESS, "metadata_server": "P2PHANDSHAKE", **payload})
+    )
+    config = SimpleNamespace(
+        enable_sleep_mode=False,
+        kv_cache_pool=KVCachePoolConfig(
+            enabled=True, mooncake_master={"auto_start": False}, mooncake_store={"config_path": str(path)}
+        ),
+    )
+    with patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="cuda"):
+        with pytest.raises(ValueError, match=error):
+            materialize_mooncake_config(config, {"CUDA_VISIBLE_DEVICES": "4,5"})
+
+
+@pytest.mark.parametrize(("sleep", "free"), [(True, False), (False, True), (False, False)])
+def test_gpu_pd_sleep_reuse_does_not_bypass_custom_pool(tmp_path, sleep, free):
+    pytest.importorskip("vllm.distributed.mooncake_store")
+    config = SimpleNamespace(
+        enable_sleep_mode=sleep,
+        free_cache_engine=free,
+        disaggregation=SimpleNamespace(enabled=True, transfer_backend="mooncake"),
+        kv_cache_pool=KVCachePoolConfig(
+            enabled=True, mooncake_master={"address": _MASTER_ADDRESS}, extra_config={"custom_mem_pool": "NVLINK"}
+        ),
+    )
+    env = {"MOONCAKE_CONFIG_PATH": str(tmp_path / "generated.json")}
+    with patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="cuda"):
+        if sleep or free:
+            with pytest.raises(ValueError, match="custom_mem_pool"):
+                materialize_mooncake_config(config, env)
+        else:
+            materialize_mooncake_config(config, env)
+
+
+def test_gpu_reuse_requires_matching_p2p_connector():
+    with pytest.raises(ValueError, match="reuse_pd_transfer_engine"):
+        build_kv_transfer_config(False, KVCachePoolConfig(extra_config={"reuse_pd_transfer_engine": True}), "cuda")
+    with pytest.raises(ValueError, match="reuse_pd_transfer_engine"):
+        build_pd_kv_transfer_config(
+            "decode",
+            "e1",
+            "cuda",
+            "mooncake",
+            "rdma",
+            False,
+            1,
+            2,
+            2,
+            KVCachePoolConfig(enabled=True, extra_config={"reuse_pd_transfer_engine": False}),
+        )
+    cfg = build_pd_kv_transfer_config(
+        "decode", "e1", "cuda", "nixl", "", False, 1, 2, 2, KVCachePoolConfig(enabled=True)
+    )
+    assert (
+        "reuse_pd_transfer_engine" not in cfg["kv_connector_extra_config"]["connectors"][1]["kv_connector_extra_config"]
+    )
 
 
 def _make_spawn_replica(*, kv_cache_pool=None):
