@@ -71,6 +71,7 @@ class AgentData:
         metrics: dict[str, Any],
         request_id: str,
         tools_kwargs: dict[str, Any],
+        priority: int = 0,
     ):
         self.messages = messages
         self.image_data = image_data
@@ -80,6 +81,7 @@ class AgentData:
         self.metrics = metrics
         self.request_id = request_id
         self.tools_kwargs = tools_kwargs
+        self.priority = int(priority)
 
         # State variables
         self.prompt_ids: list[int] = []
@@ -120,6 +122,17 @@ class ToolAgentLoop(AgentLoopBase):
         self.max_parallel_calls = self.rollout_config.multi_turn.max_parallel_calls
         self.max_tool_response_length = self.rollout_config.multi_turn.max_tool_response_length
         self.tool_response_truncate_side = self.rollout_config.multi_turn.tool_response_truncate_side
+        multi_turn_cfg = self.rollout_config.multi_turn
+        raw_boost = (
+            multi_turn_cfg.get("continuation_priority_boost", 0)
+            if hasattr(multi_turn_cfg, "get")
+            else getattr(multi_turn_cfg, "continuation_priority_boost", 0)
+        )
+        if isinstance(raw_boost, bool) or not isinstance(raw_boost, int | np.integer) or int(raw_boost) < 0:
+            raise ValueError(
+                f"`multi_turn.continuation_priority_boost` must be a non-negative integer; got {raw_boost!r}."
+            )
+        self.continuation_priority_boost = int(raw_boost)
 
         tool_list = tools.tools if tools else []
         self.tools = {tool.name: tool for tool in tool_list}
@@ -136,6 +149,8 @@ class ToolAgentLoop(AgentLoopBase):
 
     @rollout_trace_op
     async def run(self, sampling_params: dict[str, Any], priority: int = 0, **kwargs) -> AgentLoopOutput:
+        # priority may arrive as np.int64 from non_tensor_batch; normalize to Python int.
+        priority = int(priority)
         messages = list(kwargs["raw_prompt"])
 
         # extract multimodal inputs from messages
@@ -158,6 +173,7 @@ class ToolAgentLoop(AgentLoopBase):
             metrics=metrics,
             request_id=request_id,
             tools_kwargs=tools_kwargs,
+            priority=priority,
         )
 
         # Per-sample tool selection: filter global tools by extra_info.tool_selection
@@ -247,6 +263,11 @@ class ToolAgentLoop(AgentLoopBase):
             stop_token_ids = list(set((sampling_params.get("stop_token_ids") or []) + self.tool_parser.stop_token_ids))
             sampling_params = {**sampling_params, "stop_token_ids": stop_token_ids}
 
+        continuation_priority_boost = getattr(self, "continuation_priority_boost", 0)
+        turn_priority = int(getattr(agent_data, "priority", 0))
+        if continuation_priority_boost > 0 and agent_data.assistant_turns > 0:
+            turn_priority -= agent_data.assistant_turns * continuation_priority_boost
+
         with simple_timer("generate_sequences", agent_data.metrics):
             output: TokenOutput = await self.server_manager.generate(
                 request_id=agent_data.request_id,
@@ -257,6 +278,7 @@ class ToolAgentLoop(AgentLoopBase):
                 mm_processor_output=agent_data.mm_processor_output,
                 audio_data=agent_data.audio_data,
                 mm_processor_kwargs=agent_data.mm_processor_kwargs,
+                priority=turn_priority,
             )
         # first time to set num_preempted
         if agent_data.metrics.get("num_preempted") is None:

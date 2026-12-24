@@ -67,6 +67,20 @@ class MultiTurnConfig(BaseConfig):
     tokenization_sanity_check_mode: str = "strict"
     format: str = "hermes"
     num_repeat_rollouts: Optional[int] = None
+    # Priority boost subtracted per completed assistant turn on multi-turn continuations.
+    # Lower priority values are scheduled first in vLLM (requires rollout.scheduling_policy=priority).
+    continuation_priority_boost: int = 0
+
+    def __post_init__(self):
+        if (
+            isinstance(self.continuation_priority_boost, bool)
+            or not isinstance(self.continuation_priority_boost, int)
+            or self.continuation_priority_boost < 0
+        ):
+            raise ValueError(
+                "`multi_turn.continuation_priority_boost` must be a non-negative integer; "
+                f"got {self.continuation_priority_boost!r}."
+            )
 
 
 @dataclass
