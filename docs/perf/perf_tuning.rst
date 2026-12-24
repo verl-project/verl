@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 12/13/2026.
+Last updated: 12/24/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -26,6 +26,8 @@ In this section, we will discuss how to tune the performance of all the stages i
 9. Memory optimization for entropy calculation from logits
 
 10. Node-local low-precision gradient communication with VeOmni
+
+11. Per-step optimizer state offloading in Megatron
 
 Rollout Generation Tuning
 --------------------------
@@ -395,3 +397,18 @@ This processes the tensor in chunks of shape ``[chunk_size, voc]`` (e.g., 2048) 
 Additionally, during training, standard gradient checkpointing (``enable_gradient_checkpointing=True``) does not apply to entropy calculations. To reduce memory peaks in this context, set:
 ``actor_rollout_ref.actor.entropy_checkpointing = True``
 This enables entropy recomputation specifically for the entropy calculation, lowering memory usage during training.
+
+Per-step optimizer state offloading in Megatron
+-----------------------------------------------
+
+When ``actor_rollout_ref.actor.megatron.optimizer_offload=True`` is enabled alone, the Megatron engine loads optimizer states onto the accelerator upon entering ``train_mode()`` and keeps them resident throughout ``forward_backward_batch`` across all mini-batches before offloading at context exit. For large MoE or long-context models (e.g., 512-expert architectures at 32K--64K context), keeping Adam moments and master-parameter remainders on the accelerator simultaneously with forward/backward activations can trigger out-of-memory errors starting from step 2 (once optimizer state buffers have been lazily initialized).
+
+Setting ``optimizer_offload_step=True`` alongside ``optimizer_offload=True`` defers loading optimizer states until ``optimizer_step()`` (after backward activations are released and cached allocator blocks are cleared), and offloads them back to host memory immediately after ``optimizer.step()`` completes:
+
+.. code-block:: bash
+
+   actor_rollout_ref.actor.megatron.param_offload=True \
+   actor_rollout_ref.actor.megatron.optimizer_offload=True \
+   actor_rollout_ref.actor.megatron.optimizer_offload_step=True
+
+This option defaults to ``False``, requires ``optimizer_offload=True`` and ``forward_only=False``, and trades one additional host-device optimizer transfer round-trip per mini-batch update for lower forward/backward peak accelerator memory.

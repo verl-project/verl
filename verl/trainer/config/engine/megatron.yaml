@@ -7,6 +7,9 @@ param_offload: False
 # Whether to offload optimizer state to CPU
 optimizer_offload: False
 
+# Whether to load optimizer state onto device only around optimizer.step() and offload immediately after
+optimizer_offload_step: False
+
 # tensor model parallel size
 tensor_model_parallel_size: 1
 

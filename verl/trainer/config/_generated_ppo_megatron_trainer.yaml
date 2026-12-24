@@ -46,6 +46,7 @@ actor_rollout_ref:
       _target_: verl.workers.config.McoreEngineConfig
       param_offload: false
       optimizer_offload: false
+      optimizer_offload_step: false
       tensor_model_parallel_size: 1
       expert_model_parallel_size: 1
       expert_tensor_parallel_size: null
@@ -260,6 +261,7 @@ actor_rollout_ref:
       _target_: verl.workers.config.McoreEngineConfig
       param_offload: ${oc.select:actor_rollout_ref.actor.megatron.param_offload,False}
       optimizer_offload: false
+      optimizer_offload_step: false
       tensor_model_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.tensor_model_parallel_size,1}
       expert_model_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.expert_model_parallel_size,1}
       expert_tensor_parallel_size: ${oc.select:actor_rollout_ref.actor.megatron.expert_tensor_parallel_size,null}
@@ -628,6 +630,7 @@ critic:
     _target_: verl.workers.config.McoreEngineConfig
     param_offload: false
     optimizer_offload: false
+    optimizer_offload_step: false
     tensor_model_parallel_size: 1
     expert_model_parallel_size: 1
     expert_tensor_parallel_size: null

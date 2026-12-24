@@ -177,6 +177,8 @@ class McoreEngineConfig(EngineConfig):
     Args:
         param_offload (bool): Whether to offload parameters to CPU and release gradient buffers while inactive.
         optimizer_offload (bool): Whether to offload optimizer states to CPU.
+        optimizer_offload_step (bool): Whether to keep offloaded optimizer states on CPU during forward/backward
+            and load/offload them only around each ``optimizer.step()`` call. Requires ``optimizer_offload=True``.
         tensor_model_parallel_size (int): Tensor model parallel size.
         expert_model_parallel_size (int): Expert model parallel size for MoE models.
         expert_tensor_parallel_size (Optional[int]): Expert tensor parallel size for MoE models.
@@ -232,6 +234,7 @@ class McoreEngineConfig(EngineConfig):
     override_mcore_model_config: dict[str, Any] = field(default_factory=dict)
     use_mbridge: bool = True
     use_megatron_fsdp: bool = False
+    optimizer_offload_step: bool = False
     strategy: str = "megatron"
     qat: QATEngineConfig = field(default_factory=QATEngineConfig)
 
@@ -240,6 +243,10 @@ class McoreEngineConfig(EngineConfig):
         """config validation logics go here"""
         assert self.strategy == "megatron"
         assert self.dtype in ["bfloat16", "float16"], f"dtype {self.dtype} not supported"
+        if self.optimizer_offload_step and not self.optimizer_offload:
+            raise ValueError("optimizer_offload_step=True requires optimizer_offload=True")
+        if self.optimizer_offload_step and self.forward_only:
+            raise ValueError("optimizer_offload_step=True cannot be enabled when forward_only=True")
         from verl.workers.qat.low_precision import real_nvfp4_enabled
 
         if real_nvfp4_enabled(self.override_transformer_config):

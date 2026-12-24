@@ -204,6 +204,8 @@ class MegatronEngine(BaseEngine):
 
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
+        self._is_offload_optimizer_step = getattr(self.engine_config, "optimizer_offload_step", False)
+        self._step_offload_train_ctx_depth = 0
 
         self.mode = None
 
@@ -706,11 +708,26 @@ class MegatronEngine(BaseEngine):
         Returns:
             grad_norm (float): The norm of the gradients before clipping or update.
         """
+        step_offload_active = (
+            getattr(self, "_is_offload_optimizer_step", False)
+            and self._is_offload_optimizer
+            and getattr(self, "_step_offload_train_ctx_depth", 0) > 0
+            and self.optimizer is not None
+        )
         # forward_kl_topk leaves large fp32 vocab tensors until backward ends;
-        # free cached blocks before grad-norm all_reduce to reduce OOM on tight VRAM.
-        if getattr(self, "_distillation_use_topk_active", False):
+        # step-level optimizer offload also reclaims cached backward activation blocks before H2D load.
+        if getattr(self, "_distillation_use_topk_active", False) or step_offload_active:
             get_torch_device().empty_cache()
-        update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
+
+        if step_offload_active:
+            load_megatron_optimizer(self.optimizer)
+        try:
+            update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
+        finally:
+            if step_offload_active:
+                offload_megatron_optimizer(self.optimizer)
+                get_torch_device().synchronize()
+                get_torch_device().empty_cache()
 
         if update_successful:
             # allgather already execute in optimizer.step in new megatron
@@ -1224,19 +1241,56 @@ class EngineEvalModeCtx(BaseEngineCtx):
 class EngineTrainModeCtx(BaseEngineCtx):
     def __init__(self, engine: MegatronEngine, **kwargs):
         super().__init__(engine=engine, mode="train", **kwargs)
+        self._owns_step_offload_policy = False
+
+    def _context_switch(self, device):
+        if self.disable_auto_offload:
+            return
+        if device != "cpu":
+            if not self.engine.is_param_offload_enabled and not self.engine.is_optimizer_offload_enabled:
+                return
+            load_opt = self.engine.is_optimizer_offload_enabled and not getattr(
+                self.engine, "_is_offload_optimizer_step", False
+            )
+            self.engine.to(
+                device=device,
+                model=self.engine.is_param_offload_enabled,
+                optimizer=load_opt,
+                grad=self.engine.is_param_offload_enabled,
+            )
+        else:
+            super()._context_switch(device)
 
     def __enter__(self):
         assert isinstance(self.engine, MegatronEngine)
-        super().__enter__()
-        # mcore module is a list of model chunk in each vpp stage
-        for module in self.engine.module:
-            module.train()
+        self._owns_step_offload_policy = (
+            not self.disable_auto_offload
+            and self.engine.is_optimizer_offload_enabled
+            and getattr(self.engine, "_is_offload_optimizer_step", False)
+        )
+        if self._owns_step_offload_policy:
+            self.engine._step_offload_train_ctx_depth += 1
+        try:
+            super().__enter__()
+            # mcore module is a list of model chunk in each vpp stage
+            for module in self.engine.module:
+                module.train()
+        except BaseException:
+            if self._owns_step_offload_policy:
+                self.engine._step_offload_train_ctx_depth -= 1
+                self._owns_step_offload_policy = False
+            raise
 
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, MegatronEngine)
-        if self.zero_grad_on_exit or exc_type is not None:
-            self.engine.optimizer_zero_grad()
-        super().__exit__(exc_type, exc_value, traceback)
+        try:
+            if self.zero_grad_on_exit or exc_type is not None:
+                self.engine.optimizer_zero_grad()
+            super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            if self._owns_step_offload_policy:
+                self.engine._step_offload_train_ctx_depth -= 1
+                self._owns_step_offload_policy = False
 
 
 @EngineRegistry.register(model_type="language_model", backend="megatron")

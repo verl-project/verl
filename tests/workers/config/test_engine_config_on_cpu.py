@@ -44,6 +44,19 @@ class TestMcoreEngineConfig:
         config = McoreEngineConfig(**{offload_field: True})
         assert getattr(config, offload_field) is True
 
+    def test_optimizer_offload_step_validation(self):
+        default_cfg = McoreEngineConfig()
+        assert default_cfg.optimizer_offload_step is False
+
+        valid_cfg = McoreEngineConfig(optimizer_offload=True, optimizer_offload_step=True)
+        assert valid_cfg.optimizer_offload_step is True
+
+        with pytest.raises(ValueError, match="requires optimizer_offload=True"):
+            McoreEngineConfig(optimizer_offload=False, optimizer_offload_step=True)
+
+        with pytest.raises(ValueError, match="cannot be enabled when forward_only=True"):
+            McoreEngineConfig(optimizer_offload=True, optimizer_offload_step=True, forward_only=True)
+
 
 class TestFSDPEngineConfigCPU:
     def test_default_values(self):
