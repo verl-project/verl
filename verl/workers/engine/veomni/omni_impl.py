@@ -70,6 +70,12 @@ from .utils.veomni_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _empty_host_cache() -> None:
+    """Release cached pinned host buffers (e.g. from async activation offload) back to the OS."""
+    if hasattr(torch._C, "_host_emptyCache"):
+        torch._C._host_emptyCache()
+
+
 def _to_plain_config(val: Any) -> Any:
     """Convert OmegaConf containers to plain Python dict/list when passed inline from Hydra."""
     if isinstance(val, (str, os.PathLike)) or val is None:
@@ -359,6 +365,7 @@ class VeOmniOmniEngine(BaseEngine):
                 if optimizer and rt.optimizer is not None and not uses_policy:
                     offload_veomni_optimizer(rt.optimizer)
             get_torch_device().empty_cache()
+            _empty_host_cache()
         else:
             device_id = get_device_id()
             for rt in self.model.module_runtimes.values():
@@ -374,8 +381,11 @@ class VeOmniOmniEngine(BaseEngine):
 
     def optimizer_step(self) -> float:
         # Release idle cached activation blocks back to the CUDA driver before
-        # clip_grad_norm's NCCL all_reduce (which allocates via cudaMallocAsync).
+        # clip_grad_norm's NCCL all_reduce (which allocates via cudaMallocAsync),
+        # and flush PyTorch's CachingHostAllocator pinned shmem cache from async
+        # activation offload so host RAM does not accumulate across RL steps.
         get_torch_device().empty_cache()
+        _empty_host_cache()
         grad_norm = float(self.model.clip_grad_norm())
         if math.isfinite(grad_norm):
             self.model.optimizer.step()
