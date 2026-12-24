@@ -17,6 +17,7 @@
 
 import asyncio
 import logging
+import numbers
 import os
 from typing import Any
 
@@ -37,6 +38,21 @@ from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def _normalize_response_limit(value: Any) -> int | None:
+    """Validate optional response limits before publishing trajectory metadata."""
+    if value is None:
+        return None
+
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool) and value > 0:
+        return int(value)
+
+    logger.warning(
+        "Ignoring invalid effective_response_limit of type %s. Falling back to the legacy response-width estimate.",
+        type(value).__name__,
+    )
+    return None
 
 
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
@@ -259,7 +275,9 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                     "status": "success",
                     "prompt_len": prompt_len,
                     "response_len": response_len,
-                    "effective_response_limit": field["extra_fields"].get("effective_response_limit"),
+                    "effective_response_limit": _normalize_response_limit(
+                        field["extra_fields"].get("effective_response_limit")
+                    ),
                     "seq_len": prompt_len + response_len,
                     # These tags are used for off-policy staleness control, if a trajectory
                     # spans too many global steps, we need to filter it out.

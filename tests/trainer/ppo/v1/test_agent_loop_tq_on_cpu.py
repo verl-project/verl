@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import asyncio
+import logging
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -363,9 +365,24 @@ def test_prompt_outer_exception_writes_failure_status(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [None, 4, 16384])
-async def test_agent_loop_tq_preserves_response_limit_tag(monkeypatch, limit):
-    """Verify optional response budgets are carried by trajectory tags."""
+@pytest.mark.parametrize(
+    "limit,expected,warning",
+    [
+        (None, None, False),
+        (4, 4, False),
+        (16384, 16384, False),
+        (np.int64(6), 6, False),
+        (np.int32(8), 8, False),
+        (0, None, True),
+        (-1, None, True),
+        (True, None, True),
+        (False, None, True),
+        (4.5, None, True),
+        ("8", None, True),
+    ],
+)
+async def test_agent_loop_tq_preserves_response_limit_tag(monkeypatch, caplog, limit, expected, warning):
+    """Verify valid limits survive transport and invalid metadata cannot break metric collection."""
     captured = {}
 
     async def capture_put(*, keys, fields, tags, partition_id):
@@ -382,15 +399,16 @@ async def test_agent_loop_tq_preserves_response_limit_tag(monkeypatch, limit):
 
     output = _output(extra_fields)
 
-    await _WorkerTQ._agent_loop_postprocess(
-        _DummyWorker(topk_log_probs=0),
-        output,
-        False,
-        uid="u0",
-        session_id=0,
-        global_steps=1,
-        raw_prompt=[{"role": "user", "content": "hi"}],
-    )
+    with caplog.at_level(logging.WARNING, logger=agent_loop_tq.__name__):
+        await _WorkerTQ._agent_loop_postprocess(
+            _DummyWorker(topk_log_probs=0),
+            output,
+            False,
+            uid="u0",
+            session_id=0,
+            global_steps=1,
+            raw_prompt=[{"role": "user", "content": "hi"}],
+        )
 
     assert captured["partition_id"] == "train"
     assert len(captured["tags"]) == 1
@@ -398,4 +416,9 @@ async def test_agent_loop_tq_preserves_response_limit_tag(monkeypatch, limit):
     tag = captured["tags"][0]
 
     assert tag["response_len"] == 2
-    assert tag["effective_response_limit"] == limit
+    assert tag["effective_response_limit"] == expected
+
+    if expected is not None:
+        assert type(tag["effective_response_limit"]) is int
+
+    assert ("Ignoring invalid effective_response_limit" in caplog.text) is warning

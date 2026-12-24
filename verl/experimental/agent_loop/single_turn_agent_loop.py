@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+import numbers
 import os
 from typing import Any
 from uuid import uuid4
@@ -66,24 +67,6 @@ class SingleTurnAgentLoop(AgentLoopBase):
         # 3. generate sequences
         metrics = {}
 
-        # Capture the request budget before the backend consumes sampling_params.
-        # The agent loop may retain fewer tokens than the request allows.
-        max_tokens = sampling_params.get("max_tokens")
-        max_new_tokens = sampling_params.get("max_new_tokens")
-
-        if max_tokens is not None and max_new_tokens is not None and max_tokens != max_new_tokens:
-            # Backends prioritize these aliases differently.
-            effective_response_limit = None
-        else:
-            request_limit = max_tokens if max_tokens is not None else max_new_tokens
-            effective_response_limit = self.response_length
-
-            if request_limit is not None:
-                if isinstance(request_limit, int) and not isinstance(request_limit, bool) and request_limit > 0:
-                    effective_response_limit = min(self.response_length, request_limit)
-                else:
-                    effective_response_limit = None
-
         with simple_timer("generate_sequences", metrics):
             request_id = f"det-{priority}" if getattr(self.rollout_config, "full_determinism", False) else uuid4().hex
             output: TokenOutput = await self.server_manager.generate(
@@ -97,6 +80,14 @@ class SingleTurnAgentLoop(AgentLoopBase):
                 mm_processor_kwargs=mm_processor_kwargs,
                 priority=priority,
             )
+
+        # Only the backend knows the generation budget after context clamping.
+        resolved_limit = getattr(output, "resolved_max_tokens", None)
+        effective_response_limit = None
+
+        if isinstance(resolved_limit, numbers.Integral) and not isinstance(resolved_limit, bool) and resolved_limit > 0:
+            effective_response_limit = min(self.response_length, int(resolved_limit))
+
         if metrics.get("num_preempted") is None:
             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
 

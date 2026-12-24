@@ -464,7 +464,7 @@ async def test_agent_loop_extra_fields_schema_stable_for_training_concat_on_cpu(
     # And the list-typed fields are actually lists (not missing / scalar).
     assert merged.non_tensor_batch["turn_scores"][0] == []
     assert merged.non_tensor_batch["tool_rewards"][0] == []
-    assert merged.non_tensor_batch["effective_response_limit"].tolist() == [16]
+    assert merged.non_tensor_batch["effective_response_limit"].tolist() == [None]
 
     # Custom loops may omit the optional request budget.
     internal_a.extra_fields.pop("effective_response_limit", None)
@@ -474,20 +474,41 @@ async def test_agent_loop_extra_fields_schema_stable_for_training_concat_on_cpu(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "sampling_params,response_cap,expected",
+    "sampling_params,resolved_limit,response_cap,expected",
     [
-        ({}, 8, 8),
-        ({"max_tokens": 4}, 8, 4),
-        ({"max_new_tokens": 4}, 8, 4),
-        ({"max_tokens": 16}, 8, 8),
-        ({"max_new_tokens": 16}, 8, 8),
-        ({"max_tokens": 4, "max_new_tokens": 4}, 8, 4),
-        ({"max_tokens": 4, "max_new_tokens": 6}, 8, None),
-        ({"max_tokens": 16384}, 38912, 16384),
+        ({}, None, 8, None),
+        ({}, 8, 8, 8),
+        ({"max_tokens": 4}, 4, 8, 4),
+        ({"max_new_tokens": 4}, 4, 8, 4),
+        ({"max_tokens": 16}, 16, 8, 8),
+        ({"max_tokens": 16}, 6, 16, 6),
+        ({"max_tokens": 16}, None, 16, None),
+        ({"max_tokens": np.int64(4)}, np.int64(4), 8, 4),
+        ({"max_new_tokens": np.int32(6)}, np.int32(6), 8, 6),
+        ({"max_tokens": 16384}, 16384, 38912, 16384),
+        ({"max_tokens": 38912}, 30960, 38912, 30960),
+        ({}, 0, 8, None),
+        ({}, -1, 8, None),
+        ({}, True, 8, None),
+        ({}, 4.5, 8, None),
     ],
 )
-async def test_single_turn_preserves_effective_response_limit(sampling_params, response_cap, expected):
-    """Verify request budgets survive single-turn rollout and serialization."""
+async def test_single_turn_preserves_effective_response_limit(
+    sampling_params,
+    resolved_limit,
+    response_cap,
+    expected,
+):
+    """Verify single-turn metadata respects backend budgets and retention limits."""
+
+    class BudgetServerManager(_FakeServerManager):
+        """Simulate a backend returning a resolved per-request generation budget."""
+
+        async def generate(self, *args, **kwargs):
+            """Return the original fake response with controlled budget metadata."""
+            output = await super().generate(*args, **kwargs)
+            output.resolved_max_tokens = resolved_limit
+            return output
 
     config = OmegaConf.create(
         {
@@ -501,7 +522,7 @@ async def test_single_turn_preserves_effective_response_limit(sampling_params, r
 
     loop = SingleTurnAgentLoop(
         trainer_config=DictConfigWrap(config),
-        server_manager=_FakeServerManager(),
+        server_manager=BudgetServerManager(),
         tokenizer=_FakeTokenizer(),
         processor=None,
         dataset_cls=RLHFDataset,
@@ -515,6 +536,9 @@ async def test_single_turn_preserves_effective_response_limit(sampling_params, r
 
     assert output.extra_fields["effective_response_limit"] == expected
     assert output.as_dict()["extra_fields"]["effective_response_limit"] == expected
+
+    if expected is not None:
+        assert type(output.extra_fields["effective_response_limit"]) is int
 
 
 @pytest.mark.asyncio

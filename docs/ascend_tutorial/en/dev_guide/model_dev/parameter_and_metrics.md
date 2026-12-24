@@ -709,9 +709,15 @@ The following describes the log metrics that the reinforcement learning algorith
 | `tool_call_counts/max` | Maximum number of tool calls |
 | `tool_call_counts/min` | Minimum number of tool calls |
 
-For single-turn rollouts, the effective response limit is the smaller of the requested generation budget and the response retention limit. Custom agent loops can supply a positive integer through `extra_fields["effective_response_limit"]`.
+For single-turn rollouts, the effective response limit is the smaller of the backend-resolved generation budget and the agent loop's response retention limit. The vLLM backend reports its resolved token budget after applying request-specific and context-length constraints.
 
-When this metadata is unavailable, the metric retains the padded response width as its fallback. The metric estimates clipping from response lengths. A response that terminates naturally at its limit also contributes to the ratio.
+For resumed asynchronous generation, the resolved budget includes the previously generated prefix so that the metric refers to the complete response rather than the final generation attempt.
+
+Custom agent loops can supply a positive integer through `extra_fields["effective_response_limit"]`. When writing TransferQueue trajectory tags, invalid limits are discarded with a warning.
+
+When effective response limits are unavailable, the metric retains the padded response width as a backward-compatible fallback. This fallback can remain sensitive to batch composition.
+
+The clipping ratio estimates length-cap hits. It does not establish the actual generation termination reason. Responses that naturally terminate exactly at their length limit also contribute to the ratio.
 
 ### 2.5 Time Metrics
 

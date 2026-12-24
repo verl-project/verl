@@ -847,6 +847,7 @@ class vLLMHttpServer:
                 log_probs=None,
                 routed_experts=None,
                 stop_reason="aborted",
+                resolved_max_tokens=sampling_params.max_tokens,
                 extra_fields=extra_fields,
             )
             return self._postprocess_output(aborted, final_res, sampling_params)
@@ -932,6 +933,7 @@ class vLLMHttpServer:
             routed_experts=routed_experts,
             stop_reason=stop_reason,
             num_preempted=num_preempted,
+            resolved_max_tokens=sampling_params.max_tokens,
             extra_fields=extra_fields,
         )
         return self._postprocess_output(output, final_res, sampling_params)

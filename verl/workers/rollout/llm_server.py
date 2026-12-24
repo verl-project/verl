@@ -333,6 +333,17 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             )
 
             # 2. merge output into final_output
+            # Resumed requests receive a remaining budget. Convert it back
+            # to the budget of the complete response before appending tokens.
+            resolved_limit = getattr(output, "resolved_max_tokens", None)
+            if resolved_limit is not None:
+                cumulative_limit = len(final_output.token_ids) + resolved_limit
+                if original_max_tokens is not None:
+                    cumulative_limit = min(cumulative_limit, original_max_tokens)
+                final_output.resolved_max_tokens = int(cumulative_limit)
+            else:
+                final_output.resolved_max_tokens = None
+
             final_output.token_ids.extend(output.token_ids)
             if output.log_probs is not None:
                 final_output.log_probs.extend(output.log_probs)
