@@ -17,9 +17,9 @@ Files in this subpackage work around upstream gaps or version-specific bugs and
 should be removed once the corresponding upstream releases support them natively.
 
 Modules:
-- ``npu_patch.py``: Ascend NPU (``vllm-ascend``) startup patches (v0.30 ARM
-  ``sched_yield``, FIA decode mask, DeepSeek-V4 weight-name normalization,
-  rotary embedding, optional GLM-5.2 RMSNorm) and quantized weight-reload hooks
+- ``npu_patch.py``: Ascend NPU (``vllm-ascend``) startup patches (ARM
+  ``sched_yield``, DeepSeek-V4 weight-name normalization, rotary embedding,
+  optional GLM-5.2 RMSNorm) and quantized weight-reload hooks
   (``ascend_weight_reload`` for MXFP8/MXFP4/ModelSlim RMSNorm bias).
 - ``rocm_patch.py``: AMD ROCm / AITER weight-reload hooks
   (``rocm_weight_reload`` combining ``restore_moe_expert_maps`` after dummy

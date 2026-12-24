@@ -125,7 +125,7 @@ def patch_vllm_ascend_deepseek_v4_weight_loader() -> None:
     _patch_deepseek_v4_weight_loader(AscendDeepseekV4ForCausalLM)
 
 
-def patch_vllm_ascend_v030_sched_yield():
+def patch_vllm_ascend_sched_yield():
     """Disable sched_yield in vllm.distributed.utils on ARM hosts.
 
     On ARM hosts (e.g. Atlas A2 machines) the scheduler busy-wait with
@@ -154,7 +154,7 @@ def _normalized_source(fn) -> str:
     try:
         return "".join(inspect.getsource(fn).split())
     except (OSError, TypeError) as exc:
-        raise RuntimeError(f"{_GLM52_PATCH_ENV} requires inspectable vllm/vllm-ascend 0.30.x Python sources.") from exc
+        raise RuntimeError(f"{_GLM52_PATCH_ENV} requires inspectable vllm/vllm-ascend Python sources.") from exc
 
 
 def _patch_glm52_ascend_rms_norm(layernorm_module) -> bool:
@@ -190,7 +190,7 @@ def patch_vllm_ascend_glm52() -> None:
     try:
         from vllm_ascend.ops import layernorm
     except (AttributeError, ImportError) as exc:
-        raise RuntimeError(f"{_GLM52_PATCH_ENV} could not load the required vllm-ascend 0.30.x patch targets.") from exc
+        raise RuntimeError(f"{_GLM52_PATCH_ENV} could not load the required vllm-ascend patch targets.") from exc
 
     patched = [
         _patch_glm52_ascend_rms_norm(layernorm),
@@ -199,98 +199,10 @@ def patch_vllm_ascend_glm52() -> None:
     logger.info("GLM-5.2 vllm-ascend compatibility patch %s", status)
 
 
-def patch_vllm_ascend_v030_fia_decode_mask():
-    import inspect
-    import textwrap
-
-    # Import vllm_ascend.ops first to break a circular import in vllm-ascend:
-    # attention_v1 -> device_op -> vllm_ascend.ops.* -> fused_moe -> device_op.
-    import vllm_ascend.ops  # noqa: F401
-    from vllm_ascend.attention import attention_v1
-
-    # The updatable graph refreshes sequence lengths at replay while retaining
-    # the captured mask and sparse mode. Keep the native FIA mask selection
-    # for graph replays with variable query lengths.
-    if hasattr(attention_v1, "FIAParamProvider"):
-        return
-
-    # Each entry is an (old, new) pair applied to the inspect.getsource +
-    # textwrap.dedent'ed source of the method (def line at 0, body at 4),
-    # mirroring the upstream diff exactly.
-    replacements = {
-        "full_graph_fia": [
-            (
-                "    attn_mask = attn_metadata.attn_mask\n"
-                "    sparse_mode = 4 if self.sliding_window else 3 if attn_metadata.causal else 0\n",
-                "    # attn_state is forced to DecodeOnly during FULL graph capture, including\n"
-                "    # mixed prefill-decode graphs and spec-decode verify batches, which still\n"
-                "    # need the causal mask. Only genuine single-token decode may skip the mask;\n"
-                "    # max_query_len is 1 for pure decode and for uniform-decode capture, but\n"
-                "    # equals num_tokens for mixed-batch capture and 1 + num_spec_tokens for\n"
-                "    # spec-decode capture.\n"
-                "    is_decode = attn_metadata.attn_state == AscendAttentionState.DecodeOnly"
-                " and attn_metadata.max_query_len == 1\n"
-                "    attn_mask, sparse_mode = (\n"
-                "        (None, 0)\n"
-                "        if is_decode and not self.sliding_window\n"
-                "        else (attn_metadata.attn_mask, 4 if self.sliding_window else 3"
-                " if attn_metadata.causal else 0)\n"
-                "    )\n",
-            )
-        ],
-        "forward_fused_infer_attention": [
-            (
-                "            attn_output, _ = DeviceOperator.npu_fused_infer_attention_score(\n"
-                "                query=query,\n"
-                "                key=key,\n"
-                "                value=value,\n"
-                "                atten_mask=attn_metadata.attn_mask,\n",
-                "            is_decode = (\n"
-                "                attn_metadata.attn_state == AscendAttentionState.DecodeOnly"
-                " and attn_metadata.max_query_len == 1\n"
-                "            )\n"
-                "            attn_output, _ = DeviceOperator.npu_fused_infer_attention_score(\n"
-                "                query=query,\n"
-                "                key=key,\n"
-                "                value=value,\n"
-                "                atten_mask=None if is_decode else attn_metadata.attn_mask,\n",
-            ),
-            (
-                "                is_prefill_no_cache=attn_metadata.attn_state == AscendAttentionState.PrefillNoCache,\n"
-                "                sparse_mode=3,\n",
-                "                is_prefill_no_cache=attn_metadata.attn_state == AscendAttentionState.PrefillNoCache,\n"
-                "                sparse_mode=0 if is_decode else 3,\n",
-            ),
-        ],
-    }
-
-    module_globals = vars(attention_v1)
-    for method_name, method_replacements in replacements.items():
-        src = textwrap.dedent(inspect.getsource(getattr(attention_v1.AscendAttentionBackendImpl, method_name)))
-        if "is_decode" in src:
-            # The installed vllm-ascend already contains the fix.
-            continue
-        try:
-            for old, new in method_replacements:
-                assert src.count(old) == 1
-                src = src.replace(old, new, 1)
-        except AssertionError:
-            logger.warning(
-                "Skip patching AscendAttentionBackendImpl.%s: the installed vllm-ascend source "
-                "does not match the expected releases/v0.30.0 code.",
-                method_name,
-            )
-            continue
-        assert method_name not in module_globals
-        exec(src, module_globals)
-        patched_method = module_globals.pop(method_name)
-        setattr(attention_v1.AscendAttentionBackendImpl, method_name, patched_method)
-
-
-def patch_vllm030_rotary_emb():
+def patch_npu_rotary_emb():
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
-    def vllm030_npu_rotary_embedding_init_impl(
+    def npu_rotary_embedding_init_impl(
         self,
         enforce_enable: bool = False,
         is_neox_style: bool = True,
@@ -301,7 +213,7 @@ def patch_vllm030_rotary_emb():
         self.enable_fp32_compute = enable_fp32_compute
         self.apply_rotary_emb_flash_attn = None
 
-    ApplyRotaryEmb.__init__ = vllm030_npu_rotary_embedding_init_impl
+    ApplyRotaryEmb.__init__ = npu_rotary_embedding_init_impl
 
 
 def apply_npu_vllm_patches() -> None:
@@ -313,23 +225,15 @@ def apply_npu_vllm_patches() -> None:
         return
 
     try:
-        import vllm
+        import vllm  # noqa: F401
     except ImportError:
         return
-    from packaging import version
 
-    _VLLM_VERSION = version.parse(getattr(vllm, "__version__", "0.0.0"))
-    if version.parse("0.30.0") <= _VLLM_VERSION < version.parse("0.31.0"):
-        # On ARM hosts (e.g. Atlas A2) the scheduler busy-wait with sched_yield degrades badly.
-        patch_vllm_ascend_v030_sched_yield()
-        # Only genuine single-token decode may skip the causal attention mask; mixed
-        # prefill-decode and spec-decode FULL graph capture batches still need it.
-        patch_vllm_ascend_v030_fia_decode_mask()
-        patch_vllm_ascend_deepseek_v4_weight_loader()
-
-    # Disable flash_attn in RotaryEmbedding (NPU)
-
-    patch_vllm030_rotary_emb()
+    # On ARM hosts (e.g. Atlas A2) the scheduler busy-wait with sched_yield degrades badly.
+    patch_vllm_ascend_sched_yield()
+    patch_vllm_ascend_deepseek_v4_weight_loader()
+    # Disable flash_attn in RotaryEmbedding (NPU).
+    patch_npu_rotary_emb()
     if _glm52_patch_enabled():
         patch_vllm_ascend_glm52()
 
