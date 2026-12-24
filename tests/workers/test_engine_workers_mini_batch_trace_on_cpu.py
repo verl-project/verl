@@ -62,6 +62,7 @@ def _worker(engine):
     )
     worker.model_config = {}
     worker.loss_fn = lambda: None
+    worker.prepare_batch_fn = None
     worker.profiler = MagicMock()
     return worker
 
@@ -137,7 +138,7 @@ def test_token_counts_describe_each_optimizer_minibatch(layout, monkeypatch):
         output[:] = [local_tokens, [n + 10 for n in local_tokens]]
 
     all_gather = MagicMock(side_effect=gather)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather)
 
     batches = _run_updates(worker, data, count=2)
