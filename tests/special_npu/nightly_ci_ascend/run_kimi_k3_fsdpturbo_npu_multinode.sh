@@ -9,7 +9,7 @@
 #
 # CI-specific settings include:
 #   - build the multi-repo layout expected by the release script
-#     ($ROOT/{verl,FSDPTurbo,vllm,vllm-ascend}) from the installed packages;
+#     ($ROOT/{verl,FSDPTurbo,vllm,vllm-ascend}) from the staged packages;
 #   - use the ambient Ray cluster (RAY_ADDRESS) instead of `ray start`;
 #   - use inter-node RoCE and place TransferQueue storage on nodes with CPUs;
 #   - keep caches on node-local /tmp instead of the shared /root/.cache.
@@ -25,13 +25,15 @@ mkdir -p "$ROOT/models" "$ROOT/.runtime-site" "$ROOT/runs" "$ROOT/logs" "$ROOT/r
 ln -sfnT "$REPO_ROOT" "$ROOT/verl"
 SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')"
 FSDP_BACKEND_ROOT="${KIMI_FSDP_BACKEND_ROOT:-$SITE_PACKAGES}"
+VLLM_BACKEND_ROOT="$SITE_PACKAGES"
 VLLM_ASCEND_BACKEND_ROOT="${KIMI_VLLM_ASCEND_BACKEND_ROOT:-$SITE_PACKAGES}"
 if [[ -n "${KIMI_VLLM_ASCEND_PATCH:-}" ]]; then
-    # The shared symlink resolves to a separate local copy in each Ray pod.
-    VLLM_ASCEND_BACKEND_ROOT="$(mktemp -d /tmp/kimi-vllm-ascend.XXXXXXXXXX)"
+    # Both trainer paths resolve to the same private source tree in each pod.
+    VLLM_BACKEND_ROOT="$(mktemp -d /tmp/kimi-vllm.XXXXXXXXXX)"
+    VLLM_ASCEND_BACKEND_ROOT="$VLLM_BACKEND_ROOT"
 fi
 ln -sfnT "$FSDP_BACKEND_ROOT" "$ROOT/FSDPTurbo"
-ln -sfnT "$SITE_PACKAGES" "$ROOT/vllm"
+ln -sfnT "$VLLM_BACKEND_ROOT" "$ROOT/vllm"
 ln -sfnT "$VLLM_ASCEND_BACKEND_ROOT" "$ROOT/vllm-ascend"
 
 TRAINER="$REPO_ROOT/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh"

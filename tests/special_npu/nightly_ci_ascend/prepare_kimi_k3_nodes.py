@@ -23,12 +23,9 @@ import platform
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
-
-# Kimi-K3/README.md in the recipe revision pinned by nightly_kimi_k3_multinode.yml.
-VLLM_COMMIT = "ced6857afa0ea7b2e3f0846a62e1394e90f15607"
-VLLM_ASCEND_COMMIT = "cb629ea1925a280d57b41b48416a85097f6cdb6b"
 
 
 def training_workers(nodes, available, expected, per_node):
@@ -154,50 +151,31 @@ def check_kda_backend():
     return _CHUNK_KDA_BACKEND
 
 
-def image_package(name):
-    """The A3 release image installs both repositories in editable mode."""
-    spec = importlib.util.find_spec(name)
-    if not spec or not spec.origin:
-        raise RuntimeError(f"Missing {name} in the image on {socket.gethostname()}")
-    return Path(spec.origin).resolve().parent
-
-
-def prepare_node(root, patches, *, worker):
-    """Verify vLLM, patch a private vLLM-Ascend checkout and check the local AttnRes library."""
+def prepare_node(root, archive, patches, *, worker):
+    """Combine the pinned Python packages with this pod's native Ascend libraries."""
     host = socket.gethostname()
-    vllm = image_package("vllm")
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=vllm, text=True).strip()
-    if revision != VLLM_COMMIT:
-        raise RuntimeError(f"{host}: expected vLLM {VLLM_COMMIT} in {vllm}, got {revision}")
-    source = image_package("vllm_ascend")
+    spec = importlib.util.find_spec("vllm_ascend")
+    if not spec or not spec.origin:
+        raise RuntimeError(f"Missing vllm_ascend in the image on {host}")
+    source = Path(spec.origin).resolve().parent
     package = root / "vllm_ascend"
     arch = platform.machine()
-    print(f"{host}: arch={arch}, vLLM={revision}, vLLM-Ascend base={VLLM_ASCEND_COMMIT}, package={package}", flush=True)
+    print(f"{host}: arch={arch}, sources={archive}, image libraries={source}, local packages={root}", flush=True)
     root.mkdir(mode=0o700, exist_ok=True)
     # Each pod has its own /tmp. A local Ray test may share the driver's /tmp.
     if not package.exists():
-        # The image includes the full releases/v0.30.0 history. Export only
-        # tracked sources to /tmp without changing the installed checkout.
-        subprocess.run(
-            [
-                "git",
-                f"--work-tree={root.resolve()}",
-                "restore",
-                f"--source={VLLM_ASCEND_COMMIT}",
-                "--worktree",
-                "--",
-                "vllm_ascend",
-                ":(exclude)vllm_ascend/_cann_ops_custom",
-            ],
-            cwd=source.parent,
-            check=True,
-        )
-        # Use each pod's native extensions and generated build metadata.
-        for path in source.iterdir():
-            if path.name in {"_cann_ops_custom", "_build_info.py", "_version.py"} or ".so" in path.suffixes:
-                (package / path.name).symlink_to(path, target_is_directory=path.is_dir())
+        with tarfile.open(archive) as sources:
+            sources.extractall(root, filter="data")
         for patch in patches:
             subprocess.run(["git", "apply", "--include=vllm_ascend/*.py"], cwd=root, input=patch, check=True)
+        # Keep _version.py and the plugin entry points from the pinned sources.
+        for path in source.iterdir():
+            if path.name in {"_cann_ops_custom", "_build_info.py", "lib"} or ".so" in path.suffixes:
+                (package / path.name).symlink_to(path, target_is_directory=path.is_dir())
+
+    for name in ("vllm", "vllm_ascend"):
+        if not (root / name / "_version.py").is_file() or not (root / f"{name}.egg-info/PKG-INFO").is_file():
+            raise RuntimeError(f"{host}: incomplete pinned {name} package in {root}")
 
     if worker:
         library = package / "_cann_ops_custom/vendors/custom_transformer/op_api/lib/libcust_opapi.so"
@@ -217,12 +195,8 @@ def prepare_node(root, patches, *, worker):
             check_ascendc_backward()
 
     digest = hashlib.sha256()
-    for path in sorted(package.rglob("*.py")):
-        relative = path.relative_to(package).as_posix()
-        # A docs-only commit can change the generated version metadata between images.
-        if relative == "_version.py":
-            continue
-        digest.update(relative.encode())
+    for path in sorted(root.rglob("*.py")):
+        digest.update(path.relative_to(root).as_posix().encode())
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
@@ -231,7 +205,8 @@ def main():
     """Run once on the driver and once on each distinct training worker."""
     if sys.argv[1:2] == ["--check-image"]:
         with tempfile.TemporaryDirectory() as root:
-            prepare_node(Path(root), split_patches(sys.argv[2]), worker=False)
+            patch = Path(sys.argv[2])
+            prepare_node(Path(root), patch.with_name("vllm-sources.tar"), split_patches(patch), worker=False)
         return
 
     import ray
@@ -247,8 +222,9 @@ def main():
         if not patch:
             return  # Local launches may already have a patched installation.
         root = Path(sys.argv[1])
+        archive = Path(patch).with_name("vllm-sources.tar")
         patches = split_patches(patch)
-        expected = prepare_node(root, patches, worker=False)
+        expected = prepare_node(root, archive, patches, worker=False)
         backend = Path(os.environ["KIMI_BACKEND_ROOT"])
         paths = [str(backend / ".runtime-site"), str(backend / "FSDPTurbo")]
         if os.environ.get("PYTHONPATH"):
@@ -269,14 +245,14 @@ def main():
         )(prepare_node)
         tasks = [
             prepare.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)).remote(
-                root, patches, worker=True
+                root, archive, patches, worker=True
             )
             for node_id in workers
         ]
         digests = dict(zip(workers, ray.get(tasks, timeout=300), strict=True))
-        print(f"vLLM-Ascend Python SHA256: driver={expected}, workers={digests}", flush=True)
+        print(f"vLLM and vLLM-Ascend Python SHA256: driver={expected}, workers={digests}", flush=True)
         if any(value != expected for value in digests.values()):
-            raise RuntimeError("Patched vLLM-Ascend Python sources differ across Ray pods")
+            raise RuntimeError("vLLM or patched vLLM-Ascend Python sources differ across Ray pods")
     finally:
         ray.shutdown()
 
