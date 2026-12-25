@@ -213,19 +213,23 @@ class NpuSparseDeltaBatch:
         window = []
         work_bytes = 0
         for row in rows:
-            rec, _, indices, values, _ = row
+            rec, place, indices, values, pg, *extra = row
+            retained = extra[0] if extra else 0
+            row5 = (rec, place, indices, values, pg)
             plan, size = self._fused_work(rec, indices, values)
-            if window and (work_bytes + size > self.max_bytes or plan is None and indices.numel()):
+            row_bytes = size + retained
+            if window and (work_bytes + row_bytes > self.max_bytes or plan is None and indices.numel()):
                 yield from flush(window)
                 window, work_bytes = [], 0
-            if plan is None and indices.numel():
+            if plan is None and (indices.numel() or not window):
                 # An ordinary conversion can itself need substantial scratch.
-                # Never run it alongside the preceding window's packed outputs.
-                yield from flush([(row, None)])
+                # Never run it alongside the preceding window's packed outputs,
+                # and do not buffer empty rows before any fused work is queued.
+                yield from flush([(row5, None)])
             else:
-                window.append((row, plan))
-                work_bytes += size
-                if len(window) == self.max_rows:
+                window.append((row5, plan))
+                work_bytes += row_bytes
+                if len(window) == self.max_rows or work_bytes >= self.max_bytes:
                     yield from flush(window)
                     window, work_bytes = [], 0
         if window:

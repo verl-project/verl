@@ -218,7 +218,8 @@ After seeding, a layout trace records supported Megatron-Bridge conversions once
 without allocating weight buffers. In each steady sync, an Ascend Triton kernel
 fuses filtering and coordinate mapping on changed shard indices. Admission to
 local batches uses a row-count limit and a 32 MiB scratch estimate that includes
-single-pass sorting, not a hard limit on peak device memory. Rows exceeding the
+single-pass sorting and any temporary dense shard conversions (for example under
+FP16 training), not a hard limit on peak device memory. Rows exceeding the
 estimate or needing a wide two-pass index sort use per-record sparse export
 outside the fused windows. Unsupported mappings (including grouped expert
 export) and environments without an active Ascend Triton driver use the NaN

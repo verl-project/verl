@@ -13,6 +13,7 @@
 # limitations under the License.
 """Differential tests against the existing Megatron NaN export."""
 
+import weakref
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
@@ -364,7 +365,7 @@ def test_snapshot_commit_waits_for_each_exported_record(_live_delta_rows, failur
                 raise CompileError("injected compilation failure")
         return _submit_identity(inputs, index_dtype)
 
-    batch = NpuSparseDeltaBatch(records.values(), submit, max_bytes=2 * 48 * 256, compile_errors=(CompileError,))
+    batch = NpuSparseDeltaBatch(records.values(), submit, max_bytes=2 * 48 * 256 + 1, compile_errors=(CompileError,))
 
     def export(bases, enabled=True):
         shards = ((name, rec.param, rec.spec) for name, rec in records.items())
@@ -431,3 +432,63 @@ def test_wide_transpose_runs_outside_fused_windows(_live_delta_rows, monkeypatch
     assert events == [("submit", 1), ("wide_sort", width * width), ("submit", 1)]
     assert output[1][3].tolist() == [500 * width + 1, 3000 * width, 3000 * width + 1]
     assert output[1][4].tolist() == [2, 1, 3]
+
+
+def test_retained_dense_conversion_buffers_are_bounded_in_batch():
+    records, cache, snaps = {}, {}, {}
+    for i in range(4):
+        rec = _record(_Probe(_identity), (64,))
+        rec.megatron_name = str(i)
+        rec.param = torch.nn.Parameter(torch.full((64,), i + 1, dtype=torch.float16), requires_grad=False)
+        cache.update(_seed(rec))
+        records[rec.megatron_name] = rec
+        # Row 0 and 1 are unchanged; row 2 and 3 changed. Each FP16 -> BF16
+        # conversion allocates a 128-byte temporary dense buffer.
+        snaps[rec.megatron_name] = rec.param.detach().to(BF16) if i < 2 else torch.zeros(64, dtype=BF16)
+    de.prepare_sparse_delta_plans(list(records.values()), cache)
+
+    live_buffers = []
+    max_live_at_submit = []
+    submitted = []
+
+    def _make_shard(rec):
+        buf = rec.param.detach().to(BF16).reshape(-1)
+        live_buffers.append(weakref.ref(buf))
+        return rec.megatron_name, buf, rec.spec
+
+    def shards():
+        for rec in records.values():
+            yield _make_shard(rec)
+
+    def submit(inputs, *, index_dtype, metrics, sort_order):
+        submitted.append(len(inputs))
+        max_live_at_submit.append(sum(ref() is not None for ref in live_buffers))
+        return _submit_identity(inputs, index_dtype)
+
+    # Scratch for one 64-element row is 48 * 256 = 12288 bytes; adding 128 bytes
+    # of temporary dense buffer makes one row 12416 bytes, so two changed rows
+    # (24832 bytes) exceed max_bytes and must flush one at a time.
+    batch = NpuSparseDeltaBatch(records.values(), submit, max_rows=8, max_bytes=48 * 256 + 128)
+    stream = de.mcore_hf_delta_export(shards(), records, cache, snaps, batch=batch)
+
+    # Unchanged rows emit immediately without buffering or retaining their dense copy.
+    first = next(stream)
+    assert first[2].tolist() == [0]
+    assert len(live_buffers) == 1 and live_buffers[0]() is None
+    second = next(stream)
+    assert second[2].tolist() == [0]
+    assert len(live_buffers) == 2 and live_buffers[1]() is None
+
+    # Changed rows flush individually because retained dense buffer bytes hit max_bytes,
+    # while snapshot commits still wait until each row is yielded.
+    third = next(stream)
+    assert third[2].tolist() == [64]
+    assert torch.equal(snaps["2"], records["2"].param.detach().to(BF16))
+    assert not snaps["3"].count_nonzero()
+    assert live_buffers[2]() is None
+
+    fourth = next(stream)
+    assert fourth[2].tolist() == [64]
+    assert torch.equal(snaps["3"], records["3"].param.detach().to(BF16))
+    assert live_buffers[3]() is None
+    assert submitted == [1, 1] and max_live_at_submit == [1, 1]

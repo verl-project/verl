@@ -1077,7 +1077,7 @@ def export_mcore_delta_entries(rows, slot_cache, *, batch=None, metrics=None):
     if batch is not None:
         yield from batch.export(rows, slot_cache, metrics=metrics)
     else:
-        for rec, place, indices, values, pg in rows:
+        for rec, place, indices, values, pg, *_ in rows:
             yield (*mcore_hf_delta_entry(rec, place, indices, values, slot_cache), pg)
 
 
@@ -1238,6 +1238,18 @@ def _fused_delta_entry(group, local, snaps, contributes):
     return entry
 
 
+def _retained_shard_bytes(rec: McoreParamExport, local: torch.Tensor) -> int:
+    """Return bytes owned by a temporary dense shard buffer rather than ``rec.param``."""
+    if not local.numel():
+        return 0
+    param = rec.param
+    if param is not None and param.device == local.device and param.device.type != "meta":
+        ptr = local.untyped_storage().data_ptr()
+        if ptr and ptr == param.untyped_storage().data_ptr():
+            return 0
+    return local.nbytes
+
+
 def mcore_hf_delta_export(
     gen, records_by_name: dict[str, McoreExportRow], slot_cache: dict, snaps: dict, *, batch=None, metrics=None
 ):
@@ -1248,21 +1260,34 @@ def mcore_hf_delta_export(
         return isinstance(records_by_name[shard[0]], _FusedExportGroup)
 
     def export_individual(shards):
-        # Keep only references to live shards. Rows read ahead are not committed
-        # until their HF entries have been built and are about to be yielded.
+        # Commit each snapshot only when its HF entry is about to be yielded.
+        # Avoid retaining temporary dense conversion buffers (e.g. FP16 -> BF16)
+        # for unchanged contributing shards, and charge any retained buffers to
+        # batch admission so lookahead memory stays bounded.
         pending = deque()
 
         def rows():
             for name, local, spec in shards:
                 place, contributes, pg = _shard_placement(spec)
+                if local.requires_grad:
+                    local = local.detach()
                 local = local.contiguous()
+                rec = records_by_name[name]
                 lidx, lval = _compute_shard_delta(name, local, snaps, contributes)
-                pending.append((local, snaps[name]))
-                yield records_by_name[name], place, lidx, lval, pg
+                if contributes and not lidx.numel():
+                    pending.append(None)
+                    retained = 0
+                else:
+                    pending.append((local, snaps[name]))
+                    retained = _retained_shard_bytes(rec, local)
+                del local
+                yield rec, place, lidx, lval, pg, retained
 
         for entry in export_mcore_delta_entries(rows(), slot_cache, batch=batch, metrics=metrics):
-            local, snap = pending.popleft()
-            snap.copy_(local, non_blocking=True)
+            item = pending.popleft()
+            if item is not None:
+                item[1].copy_(item[0], non_blocking=True)
+            del item
             yield entry
 
     # Preserve logical row order. Finish the current individual batch before
