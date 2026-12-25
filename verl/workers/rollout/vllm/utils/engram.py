@@ -136,6 +136,43 @@ def has_unpreserved_device_engram_params(
     return False
 
 
+def iter_bound_engram_checkpoint_modules(
+    models: Iterable[torch.nn.Module],
+) -> Iterator[torch.nn.Module]:
+    """Yield Engram modules exposing a bound streaming checkpoint loader."""
+    for model in models:
+        if model is None or not hasattr(model, "modules"):
+            continue
+        for module in model.modules():
+            if (
+                callable(getattr(module, "load_checkpoint", None))
+                and getattr(module, "_checkpoint_path", None) is not None
+                and getattr(module, "_checkpoint_key", None) is not None
+            ):
+                yield module
+
+
+def has_bound_engram_checkpoint_loaders(models: Iterable[torch.nn.Module]) -> bool:
+    """Return True if any module on ``models`` exposes a bound streaming Engram checkpoint loader."""
+    return any(True for _ in iter_bound_engram_checkpoint_modules(models))
+
+
+def load_bound_engram_checkpoints(models: Iterable[torch.nn.Module]) -> int:
+    """Stream frozen Engram tables directly from checkpoint shards via each module's own loader.
+
+    Avoids materializing full ~92 GiB tables in CPU RAM per worker through
+    ``iter_engram_safetensors_batches`` when the rollout embedding module implements
+    chunked checkpoint streaming and shared-memory deduplication itself.
+    """
+    loaded_count = 0
+    for module in iter_bound_engram_checkpoint_modules(models):
+        module.load_checkpoint(module._checkpoint_path, module._checkpoint_key)
+        loaded_count += 1
+    if loaded_count == 0:
+        raise RuntimeError("Expected bound Engram checkpoint loader modules, but found none.")
+    return loaded_count
+
+
 def _natural_sort_key(path: str) -> list[int | str]:
     return [int(part) if part.isdigit() else part for part in _NATURAL_SPLIT_PATTERN.split(os.path.basename(path))]
 
