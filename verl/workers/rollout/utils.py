@@ -113,6 +113,15 @@ def dedup_image_tokens(
     <|image><|image|><|image|>...<|image|><image|>
     =>
     <|image|>
+
+    DeepSeek-V4.1:
+    <｜deepseek_image｜><｜deepseek_image｜>...<｜deepseek_image｜>
+    =>
+    <｜deepseek_image｜>
+    Note: DeepSeek-V4.1 has no BOI/EOI boundary tokens, so collapsing consecutive
+    runs works for single-image and token-separated multi-image prompts, but two
+    back-to-back images with zero intervening tokens would merge into one
+    placeholder.
     ```
     """
     match processor.__class__.__name__:

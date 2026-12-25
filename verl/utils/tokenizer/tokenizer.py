@@ -20,7 +20,16 @@ from functools import lru_cache
 
 import numpy as np
 
-_VISION_PAD_PROCESSORS = frozenset({"Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor"})
+# NOTE: DeepseekV41Processor expands each `<｜deepseek_image｜>` placeholder into
+# consecutive `image_token_id` tokens with NO BOI/EOI boundary tokens. Using
+# `collapse_vision_tokens` works for single-image prompts and multi-image prompts
+# separated by any text/newline token, but two immediately adjacent images with
+# zero tokens between them would merge into a single placeholder; supporting
+# back-to-back boundary-less multi-image prompts requires per-image span-aware
+# deduplication (e.g. using image grid sizes or pre-expansion prompt ids).
+_VISION_PAD_PROCESSORS = frozenset(
+    {"Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor", "DeepseekV41Processor"}
+)
 
 __all__ = [
     "hf_tokenizer",

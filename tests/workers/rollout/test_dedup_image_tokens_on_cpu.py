@@ -18,6 +18,7 @@ from verl.workers.rollout.utils import dedup_image_tokens
 
 START, END, IMAGE_PAD, VIDEO_PAD = 151652, 151653, 151655, 151656
 BOI, IMAGE, EOI = 255999, 258880, 258882
+DSV41_IMAGE = 129264
 
 
 class Qwen2_5_VLProcessor(SimpleNamespace):
@@ -26,6 +27,10 @@ class Qwen2_5_VLProcessor(SimpleNamespace):
 
 class Gemma4Processor(SimpleNamespace):
     """Stands in for transformers' Gemma4Processor, which the dedup matches by class name."""
+
+
+class DeepseekV41Processor(SimpleNamespace):
+    """Stands in for verl's DeepseekV41Processor, which the dedup matches by class name."""
 
 
 def make_gemma4_processor(cls=Gemma4Processor):
@@ -60,6 +65,15 @@ def test_sglang_preserves_gemma4_boundaries_for_each_image():
     widths = iter([3, 2])
     expanded = [token for token in compact for _ in range(next(widths) if token == IMAGE else 1)]
     assert expanded == trajectory
+
+
+def test_deepseek_v41_image_pads_collapse_to_one_pad():
+    processor = DeepseekV41Processor(image_token_id=DSV41_IMAGE)
+    single_image = [0, 1] + [DSV41_IMAGE] * 198 + [10, 11]
+    assert dedup_image_tokens(single_image, processor) == [0, 1, DSV41_IMAGE, 10, 11]
+
+    separated_multi_image = [0] + [DSV41_IMAGE] * 4 + [10] + [DSV41_IMAGE] * 3 + [11]
+    assert dedup_image_tokens(separated_multi_image, processor) == [0, DSV41_IMAGE, 10, DSV41_IMAGE, 11]
 
 
 def test_other_processors_are_untouched():
