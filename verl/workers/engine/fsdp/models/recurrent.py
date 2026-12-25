@@ -73,6 +73,14 @@ _LAYERS_WITHOUT_SEQUENCE_BOUNDARIES = frozenset(
         "ZayaAttention",  # also has a convolution
     }
 )
+_BOUNDARIES_OF_THE_PACKED_ROW = (
+    "position_ids",
+    "seq_idx",
+    "cu_seq_lens_q",
+    "cu_seq_lens_k",
+    "max_length_q",
+    "max_length_k",
+)
 
 
 class _PackedLayout:
@@ -140,9 +148,9 @@ def _forward_one_sequence_per_row(forward, layout: _PackedLayout, hidden_states,
     if not layout.batches:
         return forward(hidden_states, *args, **kwargs)
     hidden_states = _gather_packed(hidden_states)
-    # They describe the packed row. Every row below is one whole sequence, which is what flash attention assumes
-    # without them, and Ulysses must not redistribute it.
-    kwargs.pop("position_ids", None)
+    # Every row below is one whole sequence, which is what flash attention assumes without boundaries, and Ulysses
+    # must not redistribute it.
+    kwargs = {name: value for name, value in kwargs.items() if name not in _BOUNDARIES_OF_THE_PACKED_ROW}
     position_embeddings = kwargs.pop("position_embeddings", None)
     if position_embeddings is not None:
         position_embeddings = tuple(_gather_packed(tensor) for tensor in position_embeddings)

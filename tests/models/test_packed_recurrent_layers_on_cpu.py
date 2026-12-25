@@ -169,21 +169,23 @@ def test_packed_sequences_match_single_sequences(model_type, attn_implementation
     _assert_same(_backward(model, actual), expected_grads)
 
 
-def test_position_ids_of_the_packed_row_are_not_used_for_single_rows(monkeypatch):
-    """Newer transformers versions pass the position_ids on to the attention layers of Dory."""
-    model = _tiny_model("dory")
+@pytest.mark.parametrize("model_type", ["dory", "qwen3_next"])
+def test_boundaries_of_the_packed_row_are_not_used_for_single_rows(model_type, monkeypatch):
+    """Newer transformers versions pass the position_ids on to Dory's attention; Qwen3-Next reads cu_seq_lens_q."""
+    model = _tiny_model(model_type)
     sequences = _sequences()
     monkeypatch.setattr(ulysses, "_flash_attention_forward", _flash_attention_on_cpu)
     model.config._attn_implementation = "flash_attention_2"
     apply_monkey_patch(model)
     expected = _packed_log_probs(model, sequences)
 
-    position_ids = torch.cat([torch.arange(len(sequence)) for sequence in sequences])[None]
+    boundaries = {
+        "position_ids": torch.cat([torch.arange(len(sequence)) for sequence in sequences])[None],
+        "cu_seq_lens_q": torch.tensor([0] + [len(sequence) for sequence in sequences]).cumsum(0),
+    }
     for module in model.modules():
-        if type(module).__name__ == "DoryAttention":
-            module.register_forward_pre_hook(
-                lambda _, args, kwargs: (args, kwargs | {"position_ids": position_ids}), with_kwargs=True
-            )
+        if type(module).__name__ in ("DoryAttention", "Qwen3NextGatedDeltaNet"):
+            module.register_forward_pre_hook(lambda _, args, kwargs: (args, kwargs | boundaries), with_kwargs=True)
     torch.testing.assert_close(torch.cat(_packed_log_probs(model, sequences)), torch.cat(expected))
 
 
