@@ -13,6 +13,7 @@
 # limitations under the License.
 import json
 import os
+from contextlib import contextmanager
 
 import torch
 
@@ -63,6 +64,38 @@ def load_safetensors_index(model_path: str) -> dict[str, int]:
         weight_map = json.load(f)["weight_map"]
     index = {fqn: int(filename.split("-")[1]) for fqn, filename in weight_map.items()}
     return index
+
+
+@contextmanager
+def require_checkpoint_weights(is_value_model: bool = False):
+    """Raise if VeOmni loads a checkpoint that does not provide every parameter.
+
+    VeOmni gives such parameters random values and only logs their names at INFO level. All its
+    loaders pass these names to ``post_process_after_weight_loading``, so they are taken from there.
+    """
+    from veomni.models.checkpoint import weights
+
+    post_process = weights.post_process_after_weight_loading
+
+    def checked_post_process(model, buffer_dict, parameter_names_left=None, *args, **kwargs):
+        not_loaded = {model.get_parameter(name) for name in parameter_names_left or ()}
+        post_process(model, buffer_dict, parameter_names_left, *args, **kwargs)
+        # A tied lm_head is no longer found here: post_process replaced it with the embedding.
+        # The head of a value model is new on purpose, only its backbone has to be loaded.
+        required = model.base_model if is_value_model else model
+        missing = [name for name, param in required.named_parameters() if param in not_loaded]
+        if missing:
+            raise RuntimeError(
+                f"The checkpoint does not provide {len(missing)} parameters of {type(model).__name__}, which would "
+                f"keep random values, e.g. {missing[:3]}. The installed VeOmni may not support the checkpoint's "
+                "tensor names or format (for example a quantized release)."
+            )
+
+    weights.post_process_after_weight_loading = checked_post_process
+    try:
+        yield
+    finally:
+        weights.post_process_after_weight_loading = post_process
 
 
 @torch.no_grad()
