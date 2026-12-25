@@ -753,8 +753,9 @@ class vLLMHttpServer:
         )
         topk_log_probs = sampling_params.pop("topk_log_probs", 0)
         sampling_params["logprobs"] = (topk_log_probs or 0) if sampling_params.pop("logprobs", False) else None
-        if sampling_params["logprobs"] is not None:
-            # log-probs are read from flat lists, see extract_sampled_logprobs and extract_response_topk_logprobs
+        if sampling_params["logprobs"] is not None or sampling_params.get("prompt_logprobs") is not None:
+            # log-probs are read from flat lists, see extract_sampled_logprobs, extract_response_topk_logprobs,
+            # and extract_prompt_logprobs
             sampling_params["flat_logprobs"] = True
         sampling_params.setdefault("repetition_penalty", self.config.get("repetition_penalty", 1.0))
         sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
