@@ -26,6 +26,7 @@ groups, to check the bound covers the real init wait on both the actor and the
 rollout side.
 """
 
+import asyncio
 import time
 from unittest.mock import patch
 
@@ -110,6 +111,8 @@ def _stalled_init():
 
 
 class _FakeBackend:
+    support_publish_weights = False
+
     @classmethod
     def build_topology(cls, actor_wg_world_size, rollout_world_size, metadata):
         return {}, {}
@@ -141,6 +144,33 @@ def test_build_process_group_fails_fast_when_init_stalls(ray_local, monkeypatch,
         manager.build_process_group(rollout)
     # Well above the 0.5s bound for slow CI, well below the 10s stall.
     assert time.monotonic() - start < 5
+
+
+def test_invalid_env_timeout_is_rejected_before_rollout_is_quiesced(monkeypatch):
+    monkeypatch.setenv("VERL_CKPT_ENGINE_INIT_TIMEOUT_S", "-1")
+    rollout = _FakeWorkerGroup(world_size=1, stall_init=False)
+    monkeypatch.setattr("verl.checkpoint_engine.base.RayWorkerGroup", lambda **kwargs: rollout)
+    # Only the ordering matters here, so no Ray cluster is needed.
+    monkeypatch.setattr(ray, "put", lambda value: value)
+    monkeypatch.setattr(ray, "get", lambda refs, timeout=None: refs)
+    quiesced = []
+
+    async def abort_replicas():
+        quiesced.append("abort")
+
+    async def release_kv_cache_replicas():
+        quiesced.append("release_kv_cache")
+
+    manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
+    manager.backend_cls = _FakeBackend
+    manager.actor_wg = _FakeWorkerGroup(world_size=1, stall_init=False)
+    manager.replicas = []
+    manager.abort_replicas = abort_replicas
+    manager.release_kv_cache_replicas = release_kv_cache_replicas
+
+    with pytest.raises(ValueError, match="VERL_CKPT_ENGINE_INIT_TIMEOUT_S"):
+        asyncio.run(manager.submit_update(global_steps=1))
+    assert quiesced == []
 
 
 if __name__ == "__main__":

@@ -49,7 +49,7 @@ class CheckpointEngineInitError(RuntimeError):
     """Raised when checkpoint-engine process-group init exceeds its timeout."""
 
 
-def _resolve_timeout_s(timeout_s: float | None) -> float:
+def resolve_init_timeout_s(timeout_s: float | None = None) -> float:
     """Return the init timeout in seconds, rejecting values that would not bound the wait.
 
     ``ray.get`` treats ``timeout=-1`` as "wait forever" and cannot convert inf/nan,
@@ -84,7 +84,7 @@ def wait_for_group_init(refs: list, *, timeout_s: float | None = None) -> Any:
         ValueError: If the timeout is not a positive, finite number of seconds.
         CheckpointEngineInitError: If the init does not complete within the timeout.
     """
-    timeout_s = _resolve_timeout_s(timeout_s)
+    timeout_s = resolve_init_timeout_s(timeout_s)
 
     try:
         return ray.get(refs, timeout=timeout_s)
