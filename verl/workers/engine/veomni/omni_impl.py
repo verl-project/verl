@@ -135,6 +135,7 @@ class VeOmniOmniEngine(BaseEngine):
         self._text_encoder_name: str = ""
         self._fused_backend: Optional[str] = None
         self._lm_head_spec = None
+        self._optimizer_deferred: bool = False
 
         self._for_inference = bool(engine_config.forward_only)
         role_tag = "ref" if self._for_inference else "actor"
@@ -383,6 +384,17 @@ class VeOmniOmniEngine(BaseEngine):
         if self.model.optimizer is not None:
             self.model.optimizer.zero_grad()
 
+    def _load_optimizers_to_device(self) -> None:
+        device_id = get_device_id()
+        for rt in self.model.module_runtimes.values():
+            if rt.optimizer is not None and not self._uses_fsdp2_cpu_offload_policy(rt):
+                load_veomni_optimizer(rt.optimizer, device_id)
+
+    def _offload_optimizers_to_cpu(self) -> None:
+        for rt in self.model.module_runtimes.values():
+            if rt.optimizer is not None and not self._uses_fsdp2_cpu_offload_policy(rt):
+                offload_veomni_optimizer(rt.optimizer)
+
     def optimizer_step(self) -> float:
         # Release idle cached activation blocks back to the CUDA driver before
         # clip_grad_norm's NCCL all_reduce (which allocates via cudaMallocAsync),
@@ -392,7 +404,15 @@ class VeOmniOmniEngine(BaseEngine):
         _empty_host_cache()
         grad_norm = float(self.model.clip_grad_norm())
         if math.isfinite(grad_norm):
-            self.model.optimizer.step()
+            defer_opt = self._optimizer_deferred
+            if defer_opt:
+                self._load_optimizers_to_device()
+            try:
+                self.model.optimizer.step()
+            finally:
+                if defer_opt:
+                    self._offload_optimizers_to_cpu()
+                    get_torch_device().empty_cache()
         else:
             logger.warning("VeOmniOmniEngine: non-finite grad_norm=%s, skipping optimizer.step()", grad_norm)
         return grad_norm
@@ -535,6 +555,25 @@ class VeOmniOmniEngine(BaseEngine):
 class _OmniEngineModeCtx(BaseEngineCtx):
     def __init__(self, engine: VeOmniOmniEngine, mode: str, **kwargs):
         super().__init__(engine=engine, mode=mode, **kwargs)
+
+    def _context_switch(self, device):
+        if self.disable_auto_offload:
+            return
+        if device != "cpu":
+            if not self.engine.is_param_offload_enabled and not self.engine.is_optimizer_offload_enabled:
+                return
+            # Defer optimizer GPU load until optimizer_step() so AdamW states do not
+            # occupy ~35 GiB/GPU during forward_backward_batch on large MoE models.
+            self.engine._optimizer_deferred = self.mode == "train" and self.engine.is_optimizer_offload_enabled
+            self.engine.to(
+                device=device,
+                model=self.engine.is_param_offload_enabled,
+                optimizer=False,
+                grad=self.engine.is_param_offload_enabled,
+            )
+            return
+        self.engine._optimizer_deferred = False
+        super()._context_switch(device)
 
     def __enter__(self):
         super().__enter__()
@@ -812,6 +851,11 @@ class VeOmniOmniEngineWithLMHead(VeOmniOmniEngine):
 
                 if not forward_only and loss is not None:
                     loss.backward()
+                    if self.engine_config.enable_async_activation_offload:
+                        # Evicted pinned buffers from varying-shape MoE/packed micro-batches
+                        # accumulate in PyTorch's unbounded C++ CachingHostAllocator (Shmem)
+                        # unless flushed per micro-step.
+                        _empty_host_cache()
 
                 meta_info: dict[str, Any] = {"metrics": metrics}
                 if loss is not None:
