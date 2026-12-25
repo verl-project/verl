@@ -141,7 +141,6 @@ def stateless_init_process_group(master_address, master_port, rank, world_size, 
     # from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
     # from sglang.srt.distributed.utils import statelessprocessgroup
 
-    from torch.distributed import TCPStore
     from vllm.distributed.utils import StatelessProcessGroup
 
     from verl.utils.distributed.device import is_npu_available
@@ -172,49 +171,24 @@ def stateless_init_process_group(master_address, master_port, rank, world_size, 
             listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listen_socket.bind((host, port))
             listen_socket.listen()
-            listen_fd = listen_socket.fileno()
         else:
             listen_socket = None
-            listen_fd = None
 
-        import vllm
-        from packaging import version
-
-        _VLLM_VERSION = version.parse(vllm.__version__)
-        if _VLLM_VERSION >= version.parse("0.19.0"):
-            store = create_tcp_store(
-                host=host,
-                port=port,
-                listen_socket=listen_socket,
-                world_size=world_size,
-                is_master=launch_server,
-                timeout=timedelta(seconds=store_timeout),
-                use_libuv=False,
-            )
-            pg = StatelessProcessGroup(
-                rank=rank,
-                world_size=world_size,
-                store=store,
-                data_expiration_seconds=data_expiration_seconds,
-            )
-        else:
-            store = TCPStore(
-                host_name=host,
-                port=port,
-                world_size=world_size,
-                is_master=launch_server,
-                timeout=timedelta(seconds=store_timeout),
-                use_libuv=False,  # for now: github.com/pytorch/pytorch/pull/150215
-                master_listen_fd=listen_fd,
-            )
-
-            pg = StatelessProcessGroup(
-                rank=rank,
-                world_size=world_size,
-                store=store,
-                socket=listen_socket,
-                data_expiration_seconds=data_expiration_seconds,
-            )
+        store = create_tcp_store(
+            host=host,
+            port=port,
+            listen_socket=listen_socket,
+            world_size=world_size,
+            is_master=launch_server,
+            timeout=timedelta(seconds=store_timeout),
+            use_libuv=False,
+        )
+        pg = StatelessProcessGroup(
+            rank=rank,
+            world_size=world_size,
+            store=store,
+            data_expiration_seconds=data_expiration_seconds,
+        )
         return pg
 
     pg = create_process_group(host=master_address, port=master_port, rank=rank, world_size=world_size)

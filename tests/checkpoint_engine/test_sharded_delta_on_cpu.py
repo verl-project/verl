@@ -369,3 +369,69 @@ def test_hf_delta_export_requires_seed():
 
     with pytest.raises(AssertionError, match="seed snapshot"):
         list(hf_delta_export(raw(), {}, _hf_entry_identity))
+
+
+def test_delta_export_skips_unowned_stateless_row(monkeypatch):
+    """An unowned ordinary mapping must not remove or re-probe its owned neighbour."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import torch.distributed as dist
+
+    from verl.workers.engine.megatron.utils import delta_export
+
+    calls = []
+
+    class _FakeStatelessMapping:
+        is_expert = False
+
+        def __init__(self, hf_name: str | None):
+            self.hf_param = hf_name
+
+        def megatron_to_hf(self, weights, _module):
+            calls.append(self.hf_param)
+            return {} if self.hf_param is None else {self.hf_param: weights}
+
+    fake_mpu = ModuleType("megatron.core.parallel_state")
+    fake_mpu.get_pipeline_model_parallel_world_size = lambda: 1
+    fake_mpu.get_tensor_model_parallel_group = lambda: None
+    fake_mpu.get_expert_model_parallel_world_size = lambda: 1
+    fake_mpu.get_expert_data_parallel_world_size = lambda: 1
+    fake_mpu.get_expert_data_parallel_rank = lambda: 0
+
+    fake_mcore = ModuleType("megatron.core")
+    fake_mcore.parallel_state = fake_mpu
+    fake_megatron = ModuleType("megatron")
+    fake_megatron.core = fake_mcore
+
+    monkeypatch.setitem(sys.modules, "megatron", fake_megatron)
+    monkeypatch.setitem(sys.modules, "megatron.core", fake_mcore)
+    monkeypatch.setitem(sys.modules, "megatron.core.parallel_state", fake_mpu)
+    monkeypatch.setattr(delta_export, "make_probe", lambda mapping, _module: mapping)
+
+    owns_pg = not dist.is_initialized()
+    if owns_pg:
+        dist.init_process_group(backend="gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        stateless_tasks = [
+            SimpleNamespace(
+                mapping=_FakeStatelessMapping(None),
+                param_weight=torch.zeros(2, 4, dtype=torch.bfloat16),
+                global_param_name="decoder.layers.0.unused_extra.weight",
+                megatron_module=None,
+            ),
+            SimpleNamespace(
+                mapping=_FakeStatelessMapping("model.layers.0.input_layernorm.weight"),
+                param_weight=torch.zeros(4, dtype=torch.bfloat16),
+                global_param_name="decoder.layers.0.input_layernorm.weight",
+                megatron_module=None,
+            ),
+        ]
+        stateless_bridge = SimpleNamespace(get_conversion_tasks=lambda _m: stateless_tasks)
+        index = delta_export.build_export_index(stateless_bridge, None, slot_cache={})
+        assert [rec.megatron_name for rec in index] == ["decoder.layers.0.input_layernorm.weight"]
+        assert index[0].slots == [("model.layers.0.input_layernorm.weight", (4,))]
+        assert calls == [None, "model.layers.0.input_layernorm.weight"]
+    finally:
+        if owns_pg:
+            dist.destroy_process_group()
