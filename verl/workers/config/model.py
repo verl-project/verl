@@ -27,10 +27,19 @@ from verl.utils.misc.fs import copy_to_local
 from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.tensor.model import get_generation_config, update_model_config
 
-__all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "resolve_fused_kernel_backend"]
+__all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "get_hf_head_dtype", "resolve_fused_kernel_backend"]
 
 _AUTO_FUSED_KERNEL_BACKEND = "auto"
 _ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
+
+
+def get_hf_head_dtype(hf_config: Any) -> Any:
+    """Read LM head precision after HFModelConfig has applied overrides to the checkpoint config."""
+    requested = getattr(hf_config, "head_dtype", None)
+    if isinstance(requested, str):
+        requested = requested.lower()
+        return {"half": "fp16", "float": "fp32"}.get(requested, requested)
+    return requested
 
 
 def _is_tilelang_available(vendor_name: str) -> bool:
@@ -288,15 +297,24 @@ class HFModelConfig(BaseConfig):
             )
         except ValueError as error:
             lookup_error = error.__cause__ or error.__context__
-            if not isinstance(lookup_error, KeyError) or lookup_error.args != ("deepseek_v4",):
-                raise
-            from vllm.transformers_utils.config import get_config
+            if isinstance(lookup_error, KeyError) and lookup_error.args == ("deepseek_v4",):
+                from vllm.transformers_utils.config import get_config
 
-            self.hf_config = get_config(
-                self.local_hf_config_path,
-                trust_remote_code=self.trust_remote_code,
-                attn_implementation=attn_implementation,
-            )
+                self.hf_config = get_config(
+                    self.local_hf_config_path,
+                    trust_remote_code=self.trust_remote_code,
+                    attn_implementation=attn_implementation,
+                )
+            elif isinstance(lookup_error, KeyError) and lookup_error.args == ("deepseek_v41",):
+                from veomni.models.auto import build_config
+
+                self.hf_config = build_config(
+                    self.local_hf_config_path,
+                    trust_remote_code=self.trust_remote_code,
+                    attn_implementation=attn_implementation,
+                )
+            else:
+                raise
 
         override_config_kwargs = {}
 

@@ -29,9 +29,7 @@ cd ..
 git clone -b releases/v0.34.0 https://github.com/vllm-project/vllm-ascend.git
 cd vllm-ascend
 git submodule update --init --recursive
-pip install -r requirements.txt \
-    --extra-index-url https://download.pytorch.org/whl/cpu/ \
-    --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
+pip install -r requirements.txt --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --trusted-host repo.huaweicloud.com
 COMPILE_CUSTOM_KERNELS=1 pip install --no-build-isolation --no-deps -v -e . --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
 cd ..
 

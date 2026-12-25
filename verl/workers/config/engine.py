@@ -464,8 +464,10 @@ class VeOmniEngineConfig(EngineConfig):
     strategy: str = "veomni"
     fsdp_size: int = -1
     ulysses_parallel_size: int = 1
+    context_parallel_size: int = 1
     expert_parallel_size: int = 1
     ple_parallel_size: int = 1
+    emb_parallel_size: int = 1
     freeze_ple_embeddings: bool = False
     frozen_ple_dtype: Optional[str] = None
     seed: int = 42
@@ -481,7 +483,7 @@ class VeOmniEngineConfig(EngineConfig):
     broadcast_model_weights_from_rank0: bool = False
     ep_sharded_stream_load: bool = True
     attn_implementation: str = "flash_attention_2"
-    moe_implementation: Optional[str] = None
+    moe_implementation: Any = None
     # Kernel-backend selectors for VeOmni's per-model patches; passed into
     # OpsImplementationConfig and consumed by apply_per_model_patches in each
     # model's device_patch.py. Defaults match VeOmni's OpsImplementationConfig
@@ -489,7 +491,9 @@ class VeOmniEngineConfig(EngineConfig):
     cross_entropy_loss_implementation: str = "eager"
     rms_norm_implementation: str = "eager"
     swiglu_mlp_implementation: str = "eager"
-    gated_mlp_implementation: str = "eager"
+    gated_mlp_implementation: Any = "eager"
+    linear_implementation: Any = "eager"
+    kv_round_implementation: Any = "none"
     rotary_pos_emb_implementation: str = "eager"
     rotary_pos_emb_vision_implementation: str = "eager"
     load_balancing_loss_implementation: str = "eager"
@@ -500,6 +504,8 @@ class VeOmniEngineConfig(EngineConfig):
     dsa_indexer_implementation: str = "eager"
     dsa_attention_implementation: str = "eager"
     mhc_implementation: str = "eager"
+    engram_implementation: str = "eager"
+    moe_router_implementation: str = "eager"
     qat_implementation: str = "none"
     force_use_huggingface: bool = False
     enable_async_activation_offload: bool = False
@@ -516,6 +522,24 @@ class VeOmniEngineConfig(EngineConfig):
 
         if self.batch_invariant:
             raise ValueError("batch_invariant is not supported by the VeOmni engine")
+
+        if self.ulysses_parallel_size < 1:
+            raise ValueError(f"ulysses_parallel_size must be >= 1, got {self.ulysses_parallel_size}.")
+        if self.context_parallel_size < 1:
+            raise ValueError(f"context_parallel_size must be >= 1, got {self.context_parallel_size}.")
+        if self.ulysses_parallel_size > 1 and self.context_parallel_size > 1:
+            raise ValueError(
+                "VeOmni does not support combining ulysses_parallel_size > 1 and context_parallel_size > 1 "
+                f"(got ulysses_parallel_size={self.ulysses_parallel_size}, "
+                f"context_parallel_size={self.context_parallel_size})."
+            )
+        if self.emb_parallel_size < 1:
+            raise ValueError(f"emb_parallel_size must be >= 1, got {self.emb_parallel_size}.")
+        if self.emb_parallel_size > 1 and (self.broadcast_model_weights_from_rank0 or not self.ep_sharded_stream_load):
+            raise ValueError(
+                "emb_parallel_size > 1 requires broadcast_model_weights_from_rank0=False and "
+                "ep_sharded_stream_load=True."
+            )
 
         if self.ple_parallel_size < 1:
             raise ValueError(f"ple_parallel_size must be >= 1, got {self.ple_parallel_size}.")
