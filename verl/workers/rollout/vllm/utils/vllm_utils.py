@@ -416,6 +416,7 @@ class vLLMColocateWorkerExtension:
             )
 
         reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
+        deferred_ascend_engram = False
         with reload_context as copy_bucket_views:
             receiver = BucketedWeightReceiver(
                 zmq_handle=self._get_zmq_handle(),
@@ -425,7 +426,15 @@ class vLLMColocateWorkerExtension:
             )
             receiver.receive_weights(on_bucket_received=on_bucket_received)
             if lora_weights is None:
-                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
+                if self._has_bound_engram_checkpoint_loaders():
+                    deferred_ascend_engram = not received_engram_from_ipc and not self._engram_weights_loaded
+                    if received_engram_from_ipc:
+                        self._engram_weights_loaded = True
+                else:
+                    self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
+
+        if deferred_ascend_engram:
+            self._load_bound_engram_checkpoints()
 
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")
@@ -586,6 +595,37 @@ class vLLMColocateWorkerExtension:
         if self._use_mtp_drafter_weight_sync():
             models_with_prefix.append((self._get_drafter_model(), "draft."))
         return has_unpreserved_device_engram_params(models_with_prefix, preserve_patterns)
+
+    def _iter_bound_engram_checkpoint_modules(self):
+        """Yield Engram modules with streaming checkpoint loaders (e.g. vLLM-Ascend ``AscendParallelEngramEmbedding``)."""
+        for model in self._iter_all_models():
+            for module in model.modules():
+                if (
+                    callable(getattr(module, "load_checkpoint", None))
+                    and getattr(module, "_checkpoint_path", None) is not None
+                    and getattr(module, "_checkpoint_key", None) is not None
+                ):
+                    yield module
+
+    def _has_bound_engram_checkpoint_loaders(self) -> bool:
+        return self._is_engram_model and any(True for _ in self._iter_bound_engram_checkpoint_modules())
+
+    def _load_bound_engram_checkpoints(self) -> int:
+        """Stream frozen Engram tables directly from checkpoint shards via the module's own loader.
+
+        Avoids materializing full ~92 GiB tables on CPU RAM per worker (which ``sf.get_tensor`` in
+        ``iter_engram_safetensors_batches`` would do only for ``AscendParallelEngramEmbedding._weight_loader``
+        to discard ``loaded_weight`` and re-read from disk in chunks with DP shared-memory deduplication).
+        """
+        loaded_count = 0
+        for module in self._iter_bound_engram_checkpoint_modules():
+            module.load_checkpoint(module._checkpoint_path, module._checkpoint_key)
+            loaded_count += 1
+        if loaded_count == 0:
+            raise RuntimeError("Expected bound Engram checkpoint loader modules, but found none.")
+        self._engram_weights_loaded = True
+        logger.info(f"Loaded {loaded_count} Engram table(s) via bound streaming checkpoint loader")
+        return loaded_count
 
     def _sync_engram_weights_if_needed(self, *, received_engram_from_ipc: bool) -> None:
         if not self._is_engram_model:

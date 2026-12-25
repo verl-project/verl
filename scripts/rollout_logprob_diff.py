@@ -305,19 +305,24 @@ def main() -> int:
         raise ValueError("--refit-rounds must be at least 1")
     config = build_config(args)
 
-    ray.init(
-        runtime_env={
-            "env_vars": {
-                "TOKENIZERS_PARALLELISM": "true",
-                "NCCL_DEBUG": "WARN",
-                "VLLM_LOGGING_LEVEL": "INFO",
-                "VEOMNI_VERBOSITY": os.environ.get("VEOMNI_VERBOSITY", "WARNING"),
-                "VLLM_USE_V1": "1",
-                "VLLM_ALLREDUCE_USE_SYMM_MEM": "0",
-                "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+    if os.environ.get("RAY_ADDRESS"):
+        # Running inside an existing Ray cluster (e.g. via `ray job submit --runtime-env ...`):
+        # attach without overriding the job's runtime_env (pip packages, py_modules, device env vars).
+        ray.init(address="auto")
+    else:
+        ray.init(
+            runtime_env={
+                "env_vars": {
+                    "TOKENIZERS_PARALLELISM": "true",
+                    "NCCL_DEBUG": "WARN",
+                    "VLLM_LOGGING_LEVEL": "INFO",
+                    "VEOMNI_VERBOSITY": os.environ.get("VEOMNI_VERBOSITY", "WARNING"),
+                    "VLLM_USE_V1": "1",
+                    "VLLM_ALLREDUCE_USE_SYMM_MEM": "0",
+                    "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+                }
             }
-        }
-    )
+        )
     agent_loop_manager, actor_rollout_wg, checkpoint_manager = init_workers(config)
 
     raw_prompts = [[{"role": "user", "content": q}] for q in QUESTIONS]

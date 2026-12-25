@@ -33,7 +33,7 @@ from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_posit
 
 import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.distributed.determinism import enable_full_determinism
-from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys
@@ -814,10 +814,13 @@ class VeOmniEngine(FSDPEngine):
 
     def _export_per_tensor_param(self, *, skip_frozen_ple: bool):
         # FSDP2 CPUOffloadPolicy owns CPU<->accelerator placement; calling model.to(device)
-        # here leaves the module half-moved and crashes state_dict() below (#5995). The
-        # per-DTensor .to(device).full_tensor() in export_weights() stages each shard
-        # instead, so the manual whole-model move is unnecessary under CPU offload.
-        manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
+        # here leaves the module half-moved and crashes state_dict() below (#5995). Under
+        # manual param_offload the model is already on CPU and export_weights() stages each
+        # tensor onto the accelerator one at a time before full_tensor(), avoiding loading the
+        # whole actor model onto device alongside awake rollout weights during weight sync.
+        manual_offload = (
+            not getattr(self, "_uses_fsdp2_cpu_offload_policy", False) and not self._is_offload_param
+        )
         if manual_offload:
             load_veomni_model_to_gpu(self.module)
 
@@ -839,6 +842,8 @@ class VeOmniEngine(FSDPEngine):
             finally:
                 if manual_offload and self._is_offload_param:
                     offload_veomni_model_to_cpu(self.module)
+                elif self._is_offload_param or getattr(self, "_uses_fsdp2_cpu_offload_policy", False):
+                    get_torch_device().empty_cache()
 
         # TODO: support VeOmni LoRA
         return _with_offload_back(), None

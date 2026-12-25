@@ -216,6 +216,54 @@ def patch_npu_rotary_emb():
     ApplyRotaryEmb.__init__ = npu_rotary_embedding_init_impl
 
 
+def patch_npu_routed_experts_capture() -> None:
+    """Fix vllm-ascend RoutedExpertsCapturer.capture for multi-DP with tp_size == 1.
+
+    In multi-DP All2All/MC2 on Ascend with ``tp_size == 1``, each DP rank right-pads
+    its local ``router_logits`` from ``token_num_per_dp`` up to ``max_tokens`` (or
+    ``_EXTRA_CTX.padded_num_tokens``) before expert selection without DP all-gather.
+    Upstream ``vllm_ascend.patch.worker.patch_routed_experts_capture.capture`` only
+    handles ``max_tokens`` padding under ``self.tp_size > 1`` and raises
+    ``AssertionError`` when ``self.tp_size == 1`` and ``n == max_tokens`` (e.g.,
+    dummy batches on an idle DP rank).
+    """
+    try:
+        import vllm_ascend.patch.worker.patch_routed_experts_capture  # noqa: F401
+        from vllm.forward_context import get_forward_context
+        from vllm.model_executor.layers.fused_moe.routed_experts_capturer import RoutedExpertsCapturer
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+    except Exception:
+        return
+
+    orig_capture = RoutedExpertsCapturer.capture
+    if getattr(orig_capture, "_verl_dp_tp1_padded_patched", False):
+        return
+
+    _LOCAL_DP_COMM_TYPES = frozenset({MoECommType.ALLTOALL, MoECommType.MC2, MoECommType.FUSED_MC2})
+
+    @wraps(orig_capture)
+    def _patched_capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
+        ctx = get_forward_context()
+        if ctx.dp_metadata is not None and self.tp_size == 1 and _EXTRA_CTX.moe_comm_type in _LOCAL_DP_COMM_TYPES:
+            num_tokens_dp = ctx.dp_metadata.num_tokens_across_dp_cpu
+            token_num_per_dp = int(num_tokens_dp[self.dp_rank].item())
+            n = topk_ids.shape[0]
+            max_tokens = int(num_tokens_dp.max().item())
+            padded_num_tokens = getattr(_EXTRA_CTX, "padded_num_tokens", None)
+            if n >= token_num_per_dp and (
+                n == token_num_per_dp
+                or n == max_tokens
+                or (isinstance(padded_num_tokens, int) and n == padded_num_tokens)
+            ):
+                if layer_id < self.device_buffer.shape[1]:
+                    self.device_buffer[:token_num_per_dp, layer_id, :] = topk_ids[:token_num_per_dp, :]
+                return
+        return orig_capture(self, layer_id, topk_ids)
+
+    _patched_capture._verl_dp_tp1_padded_patched = True
+    RoutedExpertsCapturer.capture = _patched_capture
+
+
 def apply_npu_vllm_patches() -> None:
     """Apply NPU-specific vLLM patches for weight loading, rotary embedding, etc.
 
@@ -234,6 +282,8 @@ def apply_npu_vllm_patches() -> None:
     patch_vllm_ascend_deepseek_v4_weight_loader()
     # Disable flash_attn in RotaryEmbedding (NPU).
     patch_npu_rotary_emb()
+    # Fix multi-DP + TP=1 routed-experts capture padding in vllm-ascend.
+    patch_npu_routed_experts_capture()
     if _glm52_patch_enabled():
         patch_vllm_ascend_glm52()
 
@@ -282,18 +332,27 @@ def _preserve_mxfp4_buffers(layer, direct):
             for dst, src in zip(original, getattr(module, name), strict=True):
                 dst.copy_(src)
             setattr(module, name, original)
+        e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
         for name, (param, data) in params.items():
             loaded = getattr(module, name)
             dst, src = data, loaded.detach()
+            untransposed = False
             if name.endswith("weight"):
                 # Ascend 950 only copies contiguous, non-view NZ tensors.
                 dst = dst.transpose(-1, -2).detach()
                 src = src.transpose(-1, -2).detach()
+                untransposed = True
+            elif name.endswith("weight_scale") and e8m0_dtype is not None and dst.dtype == e8m0_dtype and not dst.is_contiguous():
+                # Ascend 950 AICPU Transpose fails (507018) on non-contiguous float8_e8m0fnu copy_.
+                # Untranspose back to the contiguous (g, n, k//2, 2) base view for the in-place copy.
+                dst = dst.transpose(-3, -2).detach()
+                src = src.transpose(-3, -2).detach()
+                untransposed = True
             if direct:
                 dst.copy_(src)
                 param.data = data
                 setattr(module, name, param)
-            elif name.endswith("weight"):
+            elif untransposed:
                 # Layerwise does its own copy immediately after this callback.
                 param.data, loaded.data = dst, src
 
@@ -311,6 +370,72 @@ def _preserve_mxfp4_buffers(layer, direct):
             setattr(layer, name, param)
 
 
+@contextmanager
+def _preserve_indexer_qw_buffers(indexer):
+    """Apply DeepseekV41Indexer's FRACTAL_NZ + output-channel-first transform during layerwise reload.
+
+    ``DeepseekV41Indexer.process_weights_after_loading`` transposes ``wq_b`` back to (N, K) and
+    casts both ``wq_b.weight`` and ``weights_proj.weight`` to FRACTAL_NZ after initial loading.
+    vLLM's layerwise reload only invokes each leaf module's ``quant_method.process_weights_after_loading``,
+    so without this hook ``_copy_and_restore_kernel_tensors`` would attempt to copy ND tensors into
+    the saved FRACTAL_NZ kernel buffers and fail with ERR01007 on Ascend 950.
+    """
+    import torch_npu
+    from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
+
+    wq_b = getattr(indexer, "wq_b", None)
+    weights_proj = getattr(indexer, "weights_proj", None)
+    wq_b_method = getattr(wq_b, "quant_method", None)
+    wp_method = getattr(weights_proj, "quant_method", None)
+    n_out = indexer.n_heads * indexer.width
+
+    if wq_b is not None and wq_b_method is not None:
+
+        def repack_wq_b(module):
+            wq_b_method.process_weights_after_loading(module)
+            if module.weight_scale.shape[0] != n_out:
+                module.weight.data = torch_npu.npu_format_cast(module.weight.data.T.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+                module.weight_scale.data = module.weight_scale.data.transpose(0, 1).contiguous()
+
+        wq_b.quant_method = copy(wq_b_method)
+        wq_b.quant_method.process_weights_after_loading = repack_wq_b
+
+    if weights_proj is not None and wp_method is not None:
+
+        def repack_weights_proj(module):
+            wp_method.process_weights_after_loading(module)
+            module.weight.data = torch_npu.npu_format_cast(module.weight.data.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+
+        weights_proj.quant_method = copy(wp_method)
+        weights_proj.quant_method.process_weights_after_loading = repack_weights_proj
+
+    try:
+        yield
+    finally:
+        if wq_b is not None and wq_b_method is not None:
+            wq_b.quant_method = wq_b_method
+        if weights_proj is not None and wp_method is not None:
+            weights_proj.quant_method = wp_method
+
+
+@contextmanager
+def _skip_shared_expert_validation(shared_experts):
+    """Skip startup-only shared-expert consistency check during layerwise reload.
+
+    When ``multistream_overlap_shared_expert=True``, ``AscendSharedExperts`` wraps
+    ``routed_experts.quant_method.process_weights_after_loading`` to run
+    ``validate_consistency()``, which forwards through ``shared_experts``. During
+    layerwise reload ``routed_experts`` can finish loading before ``shared_experts``
+    is materialized off the ``meta`` device, causing that check to fail.
+    """
+    orig = shared_experts.validate_consistency
+    shared_experts.validate_consistency = lambda: None
+    try:
+        yield
+    finally:
+        shared_experts.validate_consistency = orig
+
+
 def _prepare_quantized_reload(models, patches):
     direct_mxfp4 = []
     for model, _ in models:
@@ -324,6 +449,16 @@ def _prepare_quantized_reload(models, patches):
                 if isinstance(layer, AscendRMSNorm):
                     with torch.no_grad():
                         layer.bias.zero_()
+
+            # DeepseekV41Indexer transforms wq_b / weights_proj to FRACTAL_NZ in
+            # its parent process_weights_after_loading; mirror that inside leaf reload.
+            if getattr(layer, "fused_prologue_qw", None) is not None:
+                patches.enter_context(_preserve_indexer_qw_buffers(layer))
+
+            # Skip startup-only shared-expert validation while sibling modules may still be on meta.
+            shared_experts = getattr(layer, "ascend_shared_experts", None)
+            if shared_experts is not None and getattr(shared_experts, "multistream_overlap", False):
+                patches.enter_context(_skip_shared_expert_validation(shared_experts))
 
             # ModelSlim and compressed-tensors share Ascend's one-shot repacking guards.
             if getattr(layer, "_mxfp4_transformed", False):
@@ -346,6 +481,42 @@ def _prepare_quantized_reload(models, patches):
 @contextmanager
 def ascend_weight_reload(runner, models, reload_context):
     """Adapt Ascend quantization around the native vLLM reload lifecycle."""
+    # AscendMoERunner registers ``expert_ids_per_ep_rank`` as a non-persistent buffer
+    # on ``AscendRoutedExperts``. Upstream vLLM's ``SKIP_LOAD_TENSORS`` only lists
+    # ``_expert_map`` / ``expert_mask`` / routing tables, so without excluding it here
+    # ``get_layer_size(AscendRoutedExperts)`` stays larger than ``load_numel`` by
+    # ``expert_ids_per_ep_rank.numel()``, preventing layerwise processing from ever
+    # firing and causing every MoE layer's buffered experts (~7.2 GiB/layer) to
+    # accumulate until NPU OOM.
+    from vllm.model_executor.model_loader.reload import meta as reload_meta
+
+    reload_meta.SKIP_LOAD_TENSORS.add("expert_ids_per_ep_rank")
+    reload_meta.SKIP_TENSORS.add("expert_ids_per_ep_rank")
+
+    # Ascend aclnnInplaceZero rejects DT_FLOAT8_E8M0 (EZ1001). Patch
+    # materialize_meta_tensor so E8M0 scale tensors are zeroed via a uint8 view.
+    if not getattr(reload_meta.materialize_meta_tensor, "_verl_npu_e8m0_patched", False):
+        _orig_materialize = reload_meta.materialize_meta_tensor
+
+        @wraps(_orig_materialize)
+        def _npu_materialize_meta_tensor(meta_tensor: torch.Tensor) -> torch.Tensor:
+            e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+            if e8m0_dtype is not None and meta_tensor.dtype == e8m0_dtype:
+                tensor = torch.empty_strided(
+                    size=tuple(meta_tensor.size()),
+                    stride=tuple(meta_tensor.stride()),
+                    dtype=meta_tensor.dtype,
+                    requires_grad=False,
+                )
+                tensor.view(torch.uint8).zero_()
+                tensor.__class__ = meta_tensor.__class__
+                tensor.__dict__ = meta_tensor.__dict__.copy()
+                return tensor
+            return _orig_materialize(meta_tensor)
+
+        _npu_materialize_meta_tensor._verl_npu_e8m0_patched = True
+        reload_meta.materialize_meta_tensor = _npu_materialize_meta_tensor
+
     with ExitStack() as patches:
         direct_mxfp4 = _prepare_quantized_reload(models, patches) if runner.vllm_config.quant_config is not None else ()
         with reload_context as copy_views:

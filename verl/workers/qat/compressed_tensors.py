@@ -41,6 +41,7 @@ import torch
 if TYPE_CHECKING:
     from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme
 
+from verl.utils.distributed.device import is_npu_available
 from verl.workers.qat.quant_config import (
     DEFAULT_IGNORE,
     MOE_ACTIVATIONS,
@@ -431,12 +432,21 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         if self.passthrough:
-            # Megatron-Bridge already exported DeepSeek-V4's private FP8/FP4
-            # layout. vLLM allocated the expert bytes as uint8, so only
-            # reinterpret the packed values and E8M0 scales before transfer.
+            # Megatron-Bridge / VeOmni already exported DeepSeek-V4's private FP8/FP4
+            # layout. On CUDA vLLM allocated both expert bytes and E8M0 scales as uint8.
+            # On Ascend vLLM-Ascend:
+            #   - expert packed FP4 weights are uint8 (int8 -> view(uint8))
+            #   - expert E8M0 scales are float8_e8m0fnu (aclnnInplaceCopy rejects uint8->e8m0)
+            #   - dense FP8 block scales are float32 (aclnnInplaceCopy rejects e8m0->f32;
+            #     unpack E8M0 exponent bits into IEEE-754 float32 on device)
             for name, tensor in weights:
-                if ".experts." in name and tensor.dtype in (torch.int8, torch.float8_e8m0fnu):
-                    tensor = tensor.view(torch.uint8)
+                if ".experts." in name:
+                    if tensor.dtype == torch.int8:
+                        tensor = tensor.view(torch.uint8)
+                    elif tensor.dtype == torch.float8_e8m0fnu and not is_npu_available:
+                        tensor = tensor.view(torch.uint8)
+                elif is_npu_available and tensor.dtype == torch.float8_e8m0fnu:
+                    tensor = (tensor.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
                 yield name, tensor
             return
         yield from super().__call__(weights)
