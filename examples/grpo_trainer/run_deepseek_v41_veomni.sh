@@ -63,11 +63,26 @@ GRADIENT_CHECKPOINTING=${GRADIENT_CHECKPOINTING:-true}
 FORWARD_PREFETCH=${FORWARD_PREFETCH:-false}
 
 ########################### Memory optimizations #############################
-PARAM_OFFLOAD=${PARAM_OFFLOAD:-true}
-OPTIM_STATE_OFFLOAD=${OPTIM_STATE_OFFLOAD:-cpu}
+# FSDP2 CPUOffloadPolicy keeps sharded FP32 weights, FP32 grads, and AdamW states on CPU
+# so 64x 91.75 GiB NPUs stay below the ~65.2 GiB PyTorch ceiling under colocated vLLM sleep.
+# When enabled, it replaces manual param_offload / optimizer_offload / SwapAdamW state_offload,
+# disables pin_memory (avoiding >1 TiB CANN kernel DMA memory against the 1900 GiB pod cgroup),
+# and disables async activation offload (NPU HBM has ample headroom, saving 8x32 GiB host RAM).
+ENABLE_FSDP_OFFLOAD=${ENABLE_FSDP_OFFLOAD:-true}
+if [[ "${ENABLE_FSDP_OFFLOAD}" == "true" ]]; then
+    PARAM_OFFLOAD=false
+    OPTIMIZER_OFFLOAD=false
+    OPTIM_STATE_OFFLOAD=none
+    FSDP_OFFLOAD_PIN_MEMORY=${FSDP_OFFLOAD_PIN_MEMORY:-false}
+    ENABLE_ASYNC_ACTIVATION_OFFLOAD=${ENABLE_ASYNC_ACTIVATION_OFFLOAD:-false}
+else
+    PARAM_OFFLOAD=${PARAM_OFFLOAD:-true}
+    OPTIMIZER_OFFLOAD=${OPTIMIZER_OFFLOAD:-false}
+    OPTIM_STATE_OFFLOAD=${OPTIM_STATE_OFFLOAD:-cpu}
+    FSDP_OFFLOAD_PIN_MEMORY=${FSDP_OFFLOAD_PIN_MEMORY:-true}
+    ENABLE_ASYNC_ACTIVATION_OFFLOAD=${ENABLE_ASYNC_ACTIVATION_OFFLOAD:-true}
+fi
 OPTIM_STATE_OFFLOAD_MEM_FRACTION=${OPTIM_STATE_OFFLOAD_MEM_FRACTION:-0.5}
-OPTIMIZER_OFFLOAD=${OPTIMIZER_OFFLOAD:-false}
-ENABLE_ASYNC_ACTIVATION_OFFLOAD=${ENABLE_ASYNC_ACTIVATION_OFFLOAD:-true}
 ACTIVATION_OFFLOAD_MODULES=${ACTIVATION_OFFLOAD_MODULES:-[]}
 ACTIVATION_OFFLOAD_HOST_CACHE_LIMIT_GB=${ACTIVATION_OFFLOAD_HOST_CACHE_LIMIT_GB:-32.0}
 
@@ -222,6 +237,8 @@ HYDRA_OVERRIDES=(
     +actor_rollout_ref.actor.policy_loss.rollout_correction.score_centering=true
 
     # VeOmni Actor parallelism & non-eager Ascend Stage-1 ops
+    actor_rollout_ref.actor.veomni.enable_fsdp_offload="${ENABLE_FSDP_OFFLOAD}"
+    actor_rollout_ref.actor.veomni.fsdp_offload_pin_memory="${FSDP_OFFLOAD_PIN_MEMORY}"
     actor_rollout_ref.actor.veomni.param_offload="${PARAM_OFFLOAD}"
     actor_rollout_ref.actor.veomni.optimizer_offload="${OPTIMIZER_OFFLOAD}"
     actor_rollout_ref.actor.veomni.expert_parallel_size="${EP_SIZE}"

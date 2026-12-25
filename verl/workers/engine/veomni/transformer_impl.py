@@ -535,6 +535,7 @@ class VeOmniEngine(FSDPEngine):
             low_precision_reduce_scatter_comm=self.engine_config.low_precision_reduce_scatter_comm,
             enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
             enable_fsdp_offload=self.engine_config.enable_fsdp_offload,
+            fsdp_offload_pin_memory=self.engine_config.fsdp_offload_pin_memory,
             basic_modules=_get_veomni_fsdp_basic_modules(module, self.engine_config.basic_modules),
             enable_reentrant=self.engine_config.enable_reentrant,
             enable_forward_prefetch=self.engine_config.forward_prefetch,
@@ -818,9 +819,7 @@ class VeOmniEngine(FSDPEngine):
         # manual param_offload the model is already on CPU and export_weights() stages each
         # tensor onto the accelerator one at a time before full_tensor(), avoiding loading the
         # whole actor model onto device alongside awake rollout weights during weight sync.
-        manual_offload = (
-            not getattr(self, "_uses_fsdp2_cpu_offload_policy", False) and not self._is_offload_param
-        )
+        manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False) and not self._is_offload_param
         if manual_offload:
             load_veomni_model_to_gpu(self.module)
 

@@ -52,6 +52,7 @@ actor_rollout_ref:
       entropy_checkpointing: false
       forward_only: false
       enable_fsdp_offload: false
+      fsdp_offload_pin_memory: true
       enable_reentrant: false
       broadcast_model_weights_from_rank0: false
       ep_sharded_stream_load: true
@@ -276,6 +277,7 @@ actor_rollout_ref:
       entropy_checkpointing: false
       forward_only: true
       enable_fsdp_offload: false
+      fsdp_offload_pin_memory: true
       enable_reentrant: false
       broadcast_model_weights_from_rank0: false
       ep_sharded_stream_load: true
@@ -643,6 +645,7 @@ critic:
     entropy_checkpointing: false
     forward_only: false
     enable_fsdp_offload: false
+    fsdp_offload_pin_memory: true
     enable_reentrant: false
     broadcast_model_weights_from_rank0: false
     ep_sharded_stream_load: true
