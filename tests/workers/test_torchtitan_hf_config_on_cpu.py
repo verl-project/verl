@@ -68,7 +68,7 @@ class MoE(Node):
 def _flavor(rope, eps=1e-6, **router):
     def layer():
         moe = MoE(router=Node(**router), load_balance_coeff=1e-3) if router else None
-        return Node(attention=Node(n_heads=4, rope=rope), attention_norm=Norm(eps=eps), moe=moe)
+        return Node(attention=Node(n_heads=4, rope=rope, mscale=1.0), attention_norm=Norm(eps=eps), moe=moe)
 
     return Node(dim=64, vocab_size=128, layers=[layer(), layer()], norm=Norm(eps=eps), enable_weight_tying=False)
 
@@ -172,6 +172,11 @@ def test_every_layer_uses_the_rope_of_the_hf_config(trained_model, hf_config, ro
     assert [layer.attention.rope for layer in trained_model(hf_config).layers] == [rope, rope]
 
 
+def test_yarn_scales_the_attention_scores_as_in_the_hf_config(trained_model):
+    hf_config = _hf(DeepseekV3Config, 5e4, "yarn", rope=_YARN | dict(mscale=0.7, mscale_all_dim=0.7))
+    assert [layer.attention.mscale for layer in trained_model(hf_config).layers] == [0.7, 0.7]
+
+
 def test_norm_eps_and_weight_tying_follow_the_hf_config(trained_model):
     model = trained_model(_hf(Qwen3Config, rms_norm_eps=1e-3, tie_word_embeddings=True))
 
@@ -201,6 +206,7 @@ def test_routing_bias_is_kept_only_where_the_checkpoint_has_one(trained_model, h
         (_hf(LlamaConfig, 5e5, mlp_bias=True), "mlp_bias"),
         (_hf(Qwen3MoeConfig, norm_topk_prob=True, num_experts_per_tok=4), "num_experts_per_tok"),
         (_hf(DeepseekV3Config, 1e4, routed_scaling_factor=1.0), "routed_scaling_factor"),
+        (_hf(DeepseekV3Config, 1e4, "yarn", rope=_YARN | dict(mscale_all_dim=0.5)), "attention_factor"),
         (GptOssConfig(), "gpt_oss"),
     ],
     ids=lambda value: value if isinstance(value, str) else "",

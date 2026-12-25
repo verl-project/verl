@@ -35,6 +35,7 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.nn_modules import RMSNorm
+from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +197,11 @@ def apply_hf_config(model_config, hf_config) -> None:
     # applies the attention factor that belongs to YaRN.
     if scaling not in ("none", attention.rope.scaling):
         unsupported.append(f"rope_type={hf_rope['rope_type']} (flavor: {attention.rope.scaling})")
+    elif scaling == "yarn":
+        # HuggingFace scales the rotary embedding too, which torchtitan cannot. The factor is 1 for DeepSeek-V3.
+        attention_factor = ROPE_INIT_FUNCTIONS["yarn"](hf_config)[1]
+        if attention_factor != 1:
+            unsupported.append(f"attention_factor={attention_factor:.3g} (flavor: 1)")
     if unsupported:
         raise ValueError(
             f"The torchtitan flavor of this size is not the model that the HuggingFace config describes: "
@@ -216,6 +222,9 @@ def apply_hf_config(model_config, hf_config) -> None:
         rope["truncate"] = hf_rope.get("truncate", True)
     for layer in model_config.layers:
         layer.attention.rope = dataclasses.replace(layer.attention.rope, **rope)
+        if scaling == "yarn":
+            # HuggingFace scales the attention scores with mscale_all_dim, and not at all without it.
+            layer.attention.mscale = hf_rope.get("mscale_all_dim") or 0.0
 
     for _, norm, _, _ in model_config.traverse(RMSNorm.Config):
         norm.eps = hf_config.rms_norm_eps
