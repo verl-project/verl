@@ -75,6 +75,8 @@ Bridge builds with the expert-adapter gradient finalizer (available in v0.7.0) s
 
 With ``experts_shared_outer_loras=True``, HF adapter checkpoints and unmerged vLLM rollouts also require the matching Bridge export API. Bridge v0.7.0 supports per-expert 2D and stacked 3D export. vLLM's optional ``enable_moe_shared_loras`` layout requires a Bridge build that accepts ``export_adapter_weights(..., moe_shared_loras=True)``.
 
+LoRA on MoE experts (``linear_fc1`` and ``linear_fc2``, both in the default ``target_modules``) requires ``expert_tensor_parallel_size=1`` on every Megatron engine; the default ``null`` means the tensor-parallel size, and a larger ``expert_model_parallel_size`` keeps the expert memory per GPU. With ``tensor_model_parallel_size`` above 1, LoRA on shared experts (for example DeepSeek-V3 or GLM-4.5) also requires ``+override_transformer_config.moe_shared_expert_overlap=False``; verl raises an error otherwise, because Megatron-Bridge would silently train or export wrong adapters.
+
 **Key Differences from FSDP LoRA:**
 
 1. **LoRA Implementation**: Verl Megatron backend uses Megatron-Bridge's native LoRA implementation, which differs from HuggingFace PEFT.
