@@ -101,15 +101,15 @@ and rollout nodes (`uv sync --locked --extra fsdp --extra vllm --extra mooncake`
 From the verl root, activate that environment and pass four overrides to the existing GRPO script:
 
 ```bash
-VERL_USE_UV=0 bash examples/grpo_trainer/run_qwen2_5_32b_fsdp.sh \
+bash examples/grpo_trainer/run_qwen2_5_32b_fsdp.sh \
   actor_rollout_ref.rollout.kv_cache_pool.enabled=true \
   actor_rollout_ref.rollout.kv_cache_pool.mooncake_master.auto_start=false \
   actor_rollout_ref.rollout.kv_cache_pool.mooncake_store.config_path=/etc/mooncake/store.json \
   actor_rollout_ref.rollout.external_kv_cache_invalidation=salt
 ```
 
-`VERL_USE_UV=0` keeps the script in the prepared environment. `salt` keeps one replica's
-weight update from clearing the shared Store; direct OpenAI HTTP requests bypass this salt.
+`salt` keeps one replica's weight update from clearing the shared Store; direct OpenAI HTTP
+requests bypass this salt.
 
 In the worker JSON, set `global_segment_size` to `0` for `standalone-store`, or to a positive
 per-rank size for `embedded` (this memory stays pinned during sleep). Both need a positive
