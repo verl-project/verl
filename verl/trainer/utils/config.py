@@ -210,11 +210,29 @@ def validate_config(
             "validation gen temperature should be greater than 0 when enabling do_sample"
         )
 
-    # check LoRA rank in vLLM
-    lora_config = config.actor_rollout_ref.model.get("lora", {})
-    lora_rank = lora_config.get("rank", 0)
-    if lora_rank <= 0:
-        lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
+    model = config.actor_rollout_ref.model
+    lora_config = model.get("lora", {})
+    nested_rank = lora_config.get("rank", 0)
+    model_rank = model.get("lora_rank", 0)
+    adapter_path = model.get("lora_adapter_path")
+    adapter_rank = None
+    if adapter_path is not None and actor_config.strategy in ("fsdp", "fsdp2"):
+        if not adapter_path:
+            raise ValueError("actor_rollout_ref.model.lora_adapter_path must not be empty")
+        if model_rank < 0 or nested_rank < 0:
+            raise ValueError("model.lora_rank and model.lora.rank must be non-negative")
+        if model_rank == 0:
+            from verl.utils.misc.fs import copy_to_local
+            from verl.utils.tensor.model import get_lora_rank_from_adapter
+
+            adapter_rank = get_lora_rank_from_adapter(copy_to_local(adapter_path))
+            if nested_rank and nested_rank != adapter_rank:
+                raise ValueError(
+                    f"actor_rollout_ref.model.lora.rank={nested_rank} conflicts with "
+                    f"maximum rank {adapter_rank} in adapter_config.json"
+                )
+
+    lora_rank = nested_rank if nested_rank > 0 else (adapter_rank or model_rank)
     ce_backend = config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend")
     if lora_rank > 0 and ce_backend == "sharded_p2p":
         raise NotImplementedError(
@@ -225,5 +243,9 @@ def validate_config(
         lora_rank = 0
     if lora_rank > 0 and config.actor_rollout_ref.rollout.name == "vllm":
         _validate_vllm_lora_rank(lora_rank)
+
+    # FSDP still needs the adapter rank when rollout receives merged weights.
+    if adapter_rank is not None:
+        model.lora_rank = adapter_rank
 
     print("[validate_config] All configuration checks passed successfully!")

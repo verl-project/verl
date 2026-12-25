@@ -31,7 +31,7 @@ install_requires = [
     "hydra-core",
     "numpy>=2.0.0",
     "pandas",
-    "peft",
+    "peft>=0.20.0",
     "pyarrow>=19.0.0",
     "pybind11",
     "pylatexenc",

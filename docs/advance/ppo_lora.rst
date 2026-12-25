@@ -1,7 +1,7 @@
 RL(HF) algorithms with LoRA Support
 ===========================================
 
-Last updated: 02/03/2026.
+Last updated: 12/26/2026.
 
 We support LoRA (Low-Rank Adaptation) for reinforcement learning algorithms such as PPO, GRPO, and others.
 
@@ -23,6 +23,9 @@ FSDP Backend Usage Guide
 
    This section applies to **FSDP/FSDP2 backend only**. For Megatron backend, see the :ref:`megatron-lora` section below.
 
+   With PEFT >= 0.20.0, non-TP adapter resume is supported on FSDP2 (training and checkpoint reload verified) and FSDP1 (forward reload verified).
+   Hugging Face tensor-parallel LoRA loading remains unverified.
+
 1. Lora is available in the `verl.trainer.ppo.v1.trainer_base.PPOTrainer`. Examples are provided via the `verl.trainer.main_ppo` entry point.
 
 2. LoRA is supported via huggingface peft with fsdp/fsdp2 and both vllm and sglang rollout backends.
@@ -32,7 +35,11 @@ FSDP Backend Usage Guide
 
 3. Required configurations for LoRA:
 
-- `actor_rollout_ref.model.lora_rank`: int, set to a reasonable value greater than 0 (e.g., 8, 16, 32, 64)
+- `actor_rollout_ref.model.lora_rank`: Set a positive rank for a new adapter (e.g., 8, 16, 32, 64).
+  When resuming from ``lora_adapter_path``, leave the rank at 0 to infer the maximum of ``r`` and all
+  ``rank_pattern`` values in ``adapter_config.json``. Each rank must be a positive integer.
+  This gives vLLM enough capacity while PEFT keeps the saved rank for each module.
+  If ``actor_rollout_ref.model.lora.rank`` is also positive, it must match the inferred rank.
 - `actor_rollout_ref.model.lora_alpha`: float, the alpha term in LoRA
 - `actor_rollout_ref.rollout.load_format="safetensors"`: required. This enables vLLM to load the base model.
 - `actor_rollout_ref.model.target_modules`: the target modules for LoRA. Typically set to "all-linear".
