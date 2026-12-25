@@ -21,9 +21,13 @@ import torch
 
 import verl.trainer.ppo.core_algos
 from verl.trainer.ppo.core_algos import (
+    agg_loss,
     compute_gae_advantage_return,
     compute_grpo_outcome_advantage,
+    compute_grpo_passk_outcome_advantage,
     compute_grpo_vectorized_outcome_advantage,
+    compute_opo_outcome_advantage,
+    compute_optimal_token_baseline_advantage,
     compute_rloo_outcome_advantage,
     compute_rloo_vectorized_outcome_advantage,
     get_adv_estimator_fn,
@@ -379,6 +383,174 @@ def test_kl_penalty_k3_plus_uses_k2_gradient():
     (grad_k2,) = torch.autograd.grad(out_k2, logprob_k2)
 
     assert torch.allclose(grad_plus, grad_k2)
+
+
+@pytest.mark.parametrize("loss_agg_mode", ["token-mean", "seq-mean-token-sum", "seq-mean-token-mean"])
+@pytest.mark.parametrize("pad_rows", [1, 2, 4])
+def test_opo_zero_mask_padding_invariance_and_finite_backward_grad(loss_agg_mode: str, pad_rows: int):
+    """Regression test: zero-mask synthetic padding or fully rejected groups must not
+    produce 0/0 NaN baselines in OPO or poison policy-loss backward gradients.
+    """
+    real_mask = torch.tensor([[1.0, 1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 0.0]])
+    real_rewards = torch.tensor([[0.0, 1.0], [0.2, 0.0], [0.0, -1.0], [0.5, 0.0]])
+    real_index = np.array(["g0", "g0", "g1", "g1"], dtype=object)
+
+    adv_unpadded, ret_unpadded = compute_opo_outcome_advantage(
+        token_level_rewards=real_rewards.clone(),
+        response_mask=real_mask,
+        index=real_index,
+    )
+
+    pad_mask = torch.zeros((pad_rows, 2), dtype=torch.float32)
+    pad_rewards = torch.zeros((pad_rows, 2), dtype=torch.float32)
+    padded_mask = torch.cat([real_mask, pad_mask], dim=0)
+    padded_rewards = torch.cat([real_rewards, pad_rewards], dim=0)
+    padded_index = np.array(["g0", "g0", "g1", "g1"] + ["pad_uid"] * pad_rows, dtype=object)
+
+    adv_padded, ret_padded = compute_opo_outcome_advantage(
+        token_level_rewards=padded_rewards,
+        response_mask=padded_mask,
+        index=padded_index,
+    )
+
+    assert not torch.isnan(adv_padded).any()
+    assert not torch.isnan(ret_padded).any()
+    assert torch.allclose(adv_padded[:4], adv_unpadded)
+    assert torch.allclose(ret_padded[:4], ret_unpadded)
+    assert torch.equal(adv_padded[4:], torch.zeros_like(adv_padded[4:]))
+
+    log_prob_unpadded = torch.zeros_like(real_mask, requires_grad=True)
+    loss_unpadded = agg_loss(-adv_unpadded * torch.exp(log_prob_unpadded), real_mask, loss_agg_mode)
+    loss_unpadded.backward()
+
+    log_prob_padded = torch.zeros_like(padded_mask, requires_grad=True)
+    loss_padded = agg_loss(-adv_padded * torch.exp(log_prob_padded), padded_mask, loss_agg_mode)
+    loss_padded.backward()
+
+    assert torch.allclose(loss_padded, loss_unpadded)
+    assert log_prob_padded.grad is not None
+    assert not torch.isnan(log_prob_padded.grad).any()
+    assert torch.allclose(log_prob_padded.grad[:4], log_prob_unpadded.grad)
+    assert torch.equal(log_prob_padded.grad[4:], torch.zeros_like(log_prob_padded.grad[4:]))
+
+
+def test_opo_single_active_trajectory_with_zero_mask_siblings():
+    """When k - 1 trajectories in a group have zero response_mask (e.g. rejected by
+    rollout_rs or aborted), the sole active trajectory must retain the single-trajectory
+    zero baseline instead of self-canceling to zero.
+    """
+    mask = torch.tensor([[1.0, 1.0], [0.0, 0.0], [0.0, 0.0]])
+    # Rejected rows may still hold non-zero raw token_level_rewards before masking
+    rewards = torch.tensor([[0.0, 1.5], [0.0, 9.0], [0.0, -4.0]])
+    index = np.array(["g0", "g0", "g0"], dtype=object)
+
+    adv, ret = compute_opo_outcome_advantage(
+        token_level_rewards=rewards,
+        response_mask=mask,
+        index=index,
+    )
+    adv_single, ret_single = compute_opo_outcome_advantage(
+        token_level_rewards=rewards[:1],
+        response_mask=mask[:1],
+        index=index[:1],
+    )
+
+    assert torch.allclose(adv[:1], adv_single)
+    assert torch.allclose(ret[:1], ret_single)
+    assert torch.equal(adv[1:], torch.zeros_like(adv[1:]))
+
+
+@pytest.mark.parametrize("handle_zero_tail", [True, False])
+def test_optimal_token_baseline_skips_zero_mask_rows(handle_zero_tail: bool):
+    """OTB must ignore zero-mask padding/rejected rows both when appended as a
+    synthetic padding group and when sibling trajectories in a group are masked out.
+    """
+    mask_single = torch.tensor([[1.0, 1.0]])
+    rew_single = torch.tensor([[0.0, 1.5]])
+    old_lp_single = torch.full((1, 2), -1.0)
+    sum_pi2_single = torch.full((1, 2), 0.5)
+    idx_single = np.array(["g0"], dtype=object)
+
+    adv_expected, _ = compute_optimal_token_baseline_advantage(
+        token_level_rewards=rew_single,
+        response_mask=mask_single,
+        index=idx_single,
+        old_log_probs=old_lp_single,
+        sum_pi_squared=sum_pi2_single,
+        handle_zero_tail=handle_zero_tail,
+    )
+
+    # Add two zero-mask siblings in g0 plus two zero-mask synthetic padding rows in pad_uid
+    mask = torch.tensor([[1.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]])
+    rewards = torch.tensor([[0.0, 1.5], [0.0, 5.0], [0.0, -2.0], [0.0, 0.0], [0.0, 0.0]])
+    old_lp = torch.full((5, 2), -1.0)
+    sum_pi2 = torch.full((5, 2), 0.5)
+    index = np.array(["g0", "g0", "g0", "pad_uid", "pad_uid"], dtype=object)
+
+    adv, _ = compute_optimal_token_baseline_advantage(
+        token_level_rewards=rewards,
+        response_mask=mask,
+        index=index,
+        old_log_probs=old_lp,
+        sum_pi_squared=sum_pi2,
+        handle_zero_tail=handle_zero_tail,
+    )
+
+    assert torch.allclose(adv[:1], adv_expected)
+    assert torch.equal(adv[1:], torch.zeros_like(adv[1:]))
+
+
+def test_grpo_passk_skips_zero_mask_padding_and_validates_real_singletons():
+    """Pass@k must ignore zero-mask synthetic padding rows (including pad_size=1) and
+    zero-mask rejected siblings, while still raising ValueError on real singleton groups.
+    """
+    cfg = {"norm_adv_by_std_in_grpo": True}
+    real_mask = torch.tensor([[1.0], [1.0], [1.0], [1.0]])
+    real_rewards = torch.tensor([[1.0], [0.0], [2.0], [0.5]])
+    real_index = np.array(["g0", "g0", "g1", "g1"], dtype=object)
+
+    adv_unpadded, _ = compute_grpo_passk_outcome_advantage(
+        token_level_rewards=real_rewards,
+        response_mask=real_mask,
+        index=real_index,
+        config=cfg,
+    )
+
+    # 1. Appending a single zero-mask synthetic padding row (pad_size=1) must not raise ValueError
+    padded_mask = torch.cat([real_mask, torch.zeros((1, 1))], dim=0)
+    padded_rewards = torch.cat([real_rewards, torch.zeros((1, 1))], dim=0)
+    padded_index = np.array(["g0", "g0", "g1", "g1", "pad_uid"], dtype=object)
+    adv_padded, _ = compute_grpo_passk_outcome_advantage(
+        token_level_rewards=padded_rewards,
+        response_mask=padded_mask,
+        index=padded_index,
+        config=cfg,
+    )
+    assert torch.allclose(adv_padded[:4], adv_unpadded)
+    assert adv_padded[4, 0].item() == 0.0
+
+    # 2. A zero-mask rejected sibling with high raw reward must not steal i_max
+    rs_mask = torch.tensor([[1.0], [1.0], [0.0]])
+    rs_rewards = torch.tensor([[1.0], [0.2], [100.0]])
+    rs_index = np.array(["g0", "g0", "g0"], dtype=object)
+    adv_rs, _ = compute_grpo_passk_outcome_advantage(
+        token_level_rewards=rs_rewards,
+        response_mask=rs_mask,
+        index=rs_index,
+        config=cfg,
+    )
+    assert adv_rs[0, 0].item() > 0.0
+    assert adv_rs[1, 0].item() == 0.0
+    assert adv_rs[2, 0].item() == 0.0
+
+    # 3. A real group with only 1 total sample (e.g. rollout.n=1) must still raise ValueError
+    with pytest.raises(ValueError, match="Pass@k requires at least 2 samples per group"):
+        compute_grpo_passk_outcome_advantage(
+            token_level_rewards=torch.tensor([[1.0]]),
+            response_mask=torch.tensor([[1.0]]),
+            index=np.array(["singleton"], dtype=object),
+            config=cfg,
+        )
 
 
 if __name__ == "__main__":
