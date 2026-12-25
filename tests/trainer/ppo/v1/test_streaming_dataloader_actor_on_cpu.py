@@ -786,6 +786,68 @@ def test_cancelled_sample_respects_outstanding_group_cap(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("poll_before_retry", [False, True])
+def test_cancelled_validation_sample_drops_leftovers_and_waits_for_new_uids(poll_before_retry):
+    async def run():
+        polled = asyncio.Event()
+        ready = set()
+        cleared = []
+        dispatched = []
+
+        def poll(_step, _partition, target):
+            polled.set()
+            return set(ready), {}, len(ready) >= target
+
+        actor = _async_rpc_stub(poll)
+        actor.input_exhausted = False
+        actor.poll_interval = 60
+        actor._submit_batch_to_rollout = lambda batch, pid: dispatched.append((pid, list(batch["uid"]))) or len(batch)
+
+        def clear_groups(pid, uids):
+            cleared.append((pid, set(uids)))
+            ready.difference_update(uids)
+
+        actor._clear_groups = clear_groups
+
+        def materialize(_step, _pid, sampleable, batch_size):
+            selected = sorted(sampleable)[:batch_size]
+            ready.difference_update(selected)
+            return selected
+
+        actor.materialize_sampleable = materialize
+        try:
+            first = asyncio.create_task(
+                actor.sample(global_steps=4, batch_size=1, partition_id="val", prompts={"uid": ["A"]})
+            )
+            await asyncio.wait_for(polled.wait(), timeout=1)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            ready.add("A")
+            if poll_before_retry:
+                actor._coordinator_step()
+
+            second = asyncio.create_task(
+                actor.sample(global_steps=4, batch_size=1, partition_id="val", prompts={"uid": ["B"]})
+            )
+            await asyncio.sleep(0)
+            actor._coordinator_step()
+            assert cleared == [("val", {"A"})]
+            assert not second.done()
+
+            ready.add("B")
+            actor._coordinator_step()
+            batch, _, count = await asyncio.wait_for(second, timeout=1)
+            assert batch == ["B"]
+            assert count == 1
+            assert dispatched == [("val", ["A"]), ("val", ["B"])]
+        finally:
+            actor.shutdown()
+
+    asyncio.run(run())
+
+
 def test_count_sampleable_keeps_eviction_metrics_for_next_request():
     async def run():
         eviction = {"training/rollout_failure/evicted_samples": 1}
