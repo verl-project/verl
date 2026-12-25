@@ -352,30 +352,18 @@ class vLLMColocateWorkerExtension:
         """Share vLLM's native lifecycle across IPC and in-worker pulls."""
         from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
-<<<<<<< HEAD
-        for model, _ in models:
-            start_reload(model)
-
-        yield self._should_copy_bucket_views(models)
-
-        for model, model_config in models:
-            finish_reload(model, model_config, device)
-        if is_quantized_model(self.model_runner.vllm_config):
-            for model, _ in models:
-                reset_uncalibrated_kv_cache_scales(model)
-=======
         vllm_config = getattr(self.model_runner, "vllm_config", None)
         with _vllm_config_context(vllm_config):
-            for model in self._iter_all_models():
+            for model, _ in models:
                 start_reload(model)
-            yield
-            for model, model_config in self._iter_all_models_with_config():
+
+            yield self._should_copy_bucket_views(models)
+
+            for model, model_config in models:
                 finish_reload(model, model_config, device)
             if is_quantized_model(vllm_config):
-                for model in self._iter_all_models():
+                for model, _ in models:
                     reset_uncalibrated_kv_cache_scales(model)
-                    refresh_rocm_attention_weight_caches(model)
->>>>>>> b5ea7fc8f1 ([veomni, tokenizer, vllm] fix: stabilize VeOmniOmniEngine RL lifecycle, DeepSeek-V4.1 tokenizer/tool parser, and vLLM reload context)
 
     def update_weights_from_ipc(
         self,
