@@ -16,6 +16,16 @@ jobs:
     uses: ./.github/workflows/e2e_ascend.yml
     with:
       coverage_mode: true
+  e2e_ppo_trainer_megatron_sglang_2_ascend:
+    if: github.repository_owner == 'verl-project'
+    uses: ./.github/workflows/e2e_ppo_trainer_megatron_sglang_2_ascend.yml
+    with:
+      coverage_mode: true
+  e2e_ppo_trainer_megatron_sglang_ascend:
+    if: github.repository_owner == 'verl-project'
+    uses: ./.github/workflows/e2e_ppo_trainer_megatron_sglang_ascend.yml
+    with:
+      coverage_mode: true
   e2e_ppo_trainer_megatron_vllm_2_ascend:
     if: github.repository_owner == 'verl-project'
     uses: ./.github/workflows/e2e_ppo_trainer_megatron_vllm_2_ascend.yml
@@ -51,9 +61,19 @@ jobs:
     uses: ./.github/workflows/npu_unit_tests.yml
     with:
       coverage_mode: true
+  reward_model_sglang_ascend:
+    if: github.repository_owner == 'verl-project'
+    uses: ./.github/workflows/reward_model_sglang_ascend.yml
+    with:
+      coverage_mode: true
   reward_model_vllm_ascend:
     if: github.repository_owner == 'verl-project'
     uses: ./.github/workflows/reward_model_vllm_ascend.yml
+    with:
+      coverage_mode: true
+  sgl_ascend:
+    if: github.repository_owner == 'verl-project'
+    uses: ./.github/workflows/sgl_ascend.yml
     with:
       coverage_mode: true
   vllm_ascend:
@@ -68,6 +88,8 @@ jobs:
     if: ${{ always() && github.repository_owner == 'verl-project' }}
     needs:
       - e2e_ascend
+      - e2e_ppo_trainer_megatron_sglang_2_ascend
+      - e2e_ppo_trainer_megatron_sglang_ascend
       - e2e_ppo_trainer_megatron_vllm_2_ascend
       - e2e_ppo_trainer_megatron_vllm_ascend
       - e2e_ppo_trainer_veomni_vllm_ascend
@@ -75,7 +97,9 @@ jobs:
       - e2e_v1_separate_async_ascend
       - model_ascend
       - npu_unit_tests
+      - reward_model_sglang_ascend
       - reward_model_vllm_ascend
+      - sgl_ascend
       - vllm_ascend
     runs-on: ubuntu-latest
     timeout-minutes: 30

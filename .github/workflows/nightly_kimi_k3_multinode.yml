@@ -1,0 +1,266 @@
+name: nightly_kimi_k3_multinode
+
+on:
+  schedule:
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/nightly_kimi_k3_multinode.yml"
+      - "tests/special_npu/nightly_ci_ascend/multinode/submit_and_wait_rayjob.sh"
+      - "tests/special_npu/nightly_ci_ascend/kimi_k3_fsdpturbo_multinode_patches.json"
+      - "tests/special_npu/nightly_ci_ascend/kimi_k3_kda_layout.patch"
+      - "tests/special_npu/nightly_ci_ascend/prepare_kimi_k3_nodes.py"
+      - "tests/special_npu/nightly_ci_ascend/run_kimi_k3_fsdpturbo_npu_multinode.sh"
+
+# Declare permissions just read content.
+permissions:
+  contents: read
+
+env:
+  SUBMITTER_URL: http://rayjob-submitter.ci-system.svc.cluster.local
+  IMAGE: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+  # Four worker nodes (16 NPU each), all used by the synchronous hybrid
+  # trainer/rollout engine (FSDP=64 / EP=16 / rollout TP=16).
+  WORKER_REPLICAS: "4"
+  KIMI_CI_ROOT: /root/.cache/verl_ci/kimi-k3
+  KIMI_MODEL_PATH: /root/.cache/modelscope/hub/models/wangdongleix/Kimi-K3-expert16-top8-100B-CountBenchQA
+  KIMI_SOURCE_FILE: /root/.cache/modelscope/hub/datasets/wangdongleix/CountBenchQA/train_448.parquet
+
+jobs:
+  kimi-k3-rayjob-e2e:
+    if: github.repository_owner == 'verl-project' || github.repository_owner == 'renjunying2'
+    name: E2E Kimi-K3 RayJob multinode (4 nodes sync, 93 layers)
+    runs-on: linux-aarch64-a3-800i-0
+    timeout-minutes: 360
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+      # Resolve the in-cluster submitter using CoreDNS only in this job container.
+      options: --dns 10.247.3.10
+    # Container jobs default to `sh` (dash), so `set -o pipefail` and bash-only
+    # syntax such as [[ ... ]] fail. Run every step with bash explicitly.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check image and NPU info
+        run: |
+          echo "Runner arch=$RUNNER_ARCH, job container arch=$(uname -m)"
+          cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info || true
+          npu-smi info || true
+          python3 -m pip list 2>/dev/null \
+            | grep -iE '^(vllm|vllm-ascend|torch|torch-npu|triton|triton-ascend|transformers|fsdp)' || true
+          python3 -c "import torch, torch_npu; print('torch', torch.__version__, 'torch_npu', torch_npu.__version__)" || true
+          python3 -c "import vllm, vllm_ascend; print('vllm', vllm.__version__); print('vllm_ascend', vllm_ascend.__file__)" || true
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+
+      - name: Prepare Kimi-K3 shared directory
+        run: |
+          rm -rf -- "${KIMI_CI_ROOT:?}"
+          mkdir -p "$KIMI_CI_ROOT"
+
+      - name: Apply Kimi-K3 patches
+        run: |
+          set -euxo pipefail
+          rm -rf /tmp/verl-ascend-recipe
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/verl-project/verl-ascend-recipe.git /tmp/verl-ascend-recipe
+          git -C /tmp/verl-ascend-recipe sparse-checkout set Kimi-K3/patch
+          PATCH_DIR=/tmp/verl-ascend-recipe/Kimi-K3/patch
+          ls -l "$PATCH_DIR"
+          git -C /tmp/verl-ascend-recipe rev-parse HEAD
+          sha256sum "$PATCH_DIR"/{verl,fsdpturbo,vllm-ascend}.patch
+
+          # The recipe patches are `git format-patch` series, not flat diffs:
+          # `git apply --3way` cannot handle files created by earlier commits
+          # in the series and leaves a partially applied tree behind.
+          apply_patch() {
+              local root="$1" patch="$2"
+              if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+                  if ! git -C "$root" -c user.name='Kimi CI' -c user.email='kimi-ci@localhost' \
+                          am --keep "$patch"; then
+                      echo "git am failed in $root; retrying with patch -p1" >&2
+                      git -C "$root" am --abort || true
+                      patch -p1 -d "$root" --forward --batch --fuzz=3 < "$patch"
+                  fi
+              else
+                  patch -p1 -d "$root" --forward --batch --fuzz=3 < "$patch"
+              fi
+          }
+
+          # The pinned recipe baseline predates the CI files. Keep the launcher
+          # in the shared cache and the submitter inputs local to the runner.
+          VERL_PATCH_BASELINE=3c6d9b43b67c74ec343d77874cd8fa6e841523da
+          CI_DIR="$GITHUB_WORKSPACE/tests/special_npu/nightly_ci_ascend"
+          install -m 0755 "$CI_DIR/run_kimi_k3_fsdpturbo_npu_multinode.sh" "$KIMI_CI_ROOT/launch.sh"
+          install -m 0644 "$CI_DIR/prepare_kimi_k3_nodes.py" "$KIMI_CI_ROOT/"
+          cp "$CI_DIR/kimi_k3_kda_layout.patch" "$RUNNER_TEMP/"
+          cp "$CI_DIR/multinode/submit_and_wait_rayjob.sh" "$RUNNER_TEMP/"
+          cp "$CI_DIR/kimi_k3_fsdpturbo_multinode_patches.json" "$RUNNER_TEMP/"
+          git -C "$GITHUB_WORKSPACE" rev-parse --verify "$VERL_PATCH_BASELINE"
+          git -C "$GITHUB_WORKSPACE" checkout --detach "$VERL_PATCH_BASELINE"
+          apply_patch "$GITHUB_WORKSPACE" "$PATCH_DIR/verl.patch"
+
+          # FSDPTurbo is not installed in the runner image (the other Ascend
+          # workflows clone it at runtime as well). Pin the commit the patch
+          # series was generated against, then apply the series.
+          FSDP_TURBO_BASELINE=1fa40ad350eb681ed413ca64bffedc166c986e0f
+          if [[ -n "${FSDP_TURBO_ROOT:-}" ]]; then
+              FSDP_ROOT="$FSDP_TURBO_ROOT"
+          else
+              rm -rf /tmp/FSDPTurbo
+              git clone https://gitcode.com/Ascend/FSDPTurbo.git /tmp/FSDPTurbo
+              git -C /tmp/FSDPTurbo checkout --detach "$FSDP_TURBO_BASELINE"
+              FSDP_ROOT=/tmp/FSDPTurbo
+          fi
+
+          # vllm-ascend ships with the runner image. Use find_spec instead of
+          # importing it: importing activates the vllm platform plugin, whose
+          # INFO logs would be captured into the variable along with the path.
+          VLLM_ASCEND_ROOT="${VLLM_ASCEND_PATH:-$(python3 -c 'import importlib.util, pathlib; s = importlib.util.find_spec("vllm_ascend"); print(pathlib.Path(s.submodule_search_locations[0]).parent)')}"
+          echo "FSDP_ROOT=$FSDP_ROOT"
+          echo "VLLM_ASCEND_ROOT=$VLLM_ASCEND_ROOT"
+
+          apply_patch "$FSDP_ROOT" "$PATCH_DIR/fsdpturbo.patch"
+          # Check compatibility here, but keep the runner's native libraries out
+          # of the shared cache. Each Ray pod patches its own image's package.
+          apply_patch "$VLLM_ASCEND_ROOT" "$PATCH_DIR/vllm-ascend.patch"
+          vendor="$VLLM_ASCEND_ROOT/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+          readelf -h "$vendor/op_api/lib/libcust_opapi.so" | grep Machine || true
+          install -m 0644 "$PATCH_DIR/vllm-ascend.patch" "$KIMI_CI_ROOT/"
+
+          mkdir -p "$KIMI_CI_ROOT/FSDPTurbo"
+          cp -a "$FSDP_ROOT/fsdp_turbo" "$KIMI_CI_ROOT/FSDPTurbo/"
+          # Adapt the recipe's fused backward to the fla_npu API in each training pod.
+          # Keep the checkout untouched and fail here if the recipe changes unexpectedly.
+          git -C "$KIMI_CI_ROOT/FSDPTurbo" apply "$RUNNER_TEMP/kimi_k3_kda_layout.patch"
+          sha256sum "$KIMI_CI_ROOT/FSDPTurbo/fsdp_turbo/ops/npu/chunk_kda_ascendc.py"
+
+          test -f "$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py"
+          KIMI_TRAINER="$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh"
+          grep -q "enable_mc2_hierarchy_comm" "$KIMI_TRAINER" || {
+              echo "verl.patch did not produce the patched run_kimi_k3_fsdpturbo.sh" >&2
+              echo "Check the checkout base: the patch expects verl $VERL_PATCH_BASELINE." >&2
+              exit 1
+          }
+
+          # The recipe restores AIV and a host-specific NIC before building Ray's
+          # runtime_env. Keep the CI launcher and pod network settings instead.
+          sed -E -i '/^export (HCCL_OP_EXPANSION_MODE|HCCL_SOCKET_IFNAME|GLOO_SOCKET_IFNAME)=/d' "$KIMI_TRAINER"
+          # In CI vllm_path points at site-packages, which may also contain an
+          # unpatched vllm_ascend. Search the pod-local patched package first.
+          sed -i 's|:${vllm_path}:${vllm_ascend_path}:|:${vllm_ascend_path}:${vllm_path}:|' "$KIMI_TRAINER"
+
+      - name: Stage Kimi-K3 Triton kernels
+        run: |
+          set -euo pipefail
+          # The A3 recipe pins these Python kernels separately from the Triton
+          # compiler. Keep the image's torch, torch_npu and triton-ascend versions.
+          commit=3365d7053f6743fa4399e0ea3819c5342812b559
+          repo="$RUNNER_TEMP/triton-ascend-kernels"
+          runtime_site="$KIMI_CI_ROOT/kimi_backend/.runtime-site"
+          git init -q "$repo"
+          git -C "$repo" fetch --depth=1 https://gitcode.com/Ascend/triton-ascend-kernels.git "$commit"
+          mkdir -p "$runtime_site"
+          git -C "$repo" archive "${commit}:src" triton_ascend_kernels | tar -xf - -C "$runtime_site"
+
+      - name: Prepare CountBenchQA dataset
+        env:
+          HF_DATASETS_CACHE: /tmp/kimi_ci_cache/datasets
+          HF_HUB_OFFLINE: "1"
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          import pyarrow.parquet as pq
+
+          source = Path(os.environ["KIMI_SOURCE_FILE"])
+          dataset = pq.ParquetFile(source)
+          rows = dataset.metadata.num_rows
+          columns = set(dataset.schema_arrow.names)
+          print(f"CountBenchQA input: {source}, {rows} rows, columns={sorted(columns)}")
+          if not rows:
+              raise SystemExit(f"Empty CountBenchQA dataset: {source}")
+
+          required = {"prompt", "images", "data_source", "reward_model"}
+          train_file = source
+          if not required.issubset(columns):
+              # vLLM also installs an examples package. Run the patched verl script by path.
+              converter = Path(os.environ["GITHUB_WORKSPACE"]) / "examples/data_preprocess/prepare_countbenchqa_lite_parquet.py"
+              train_file = Path(os.environ["KIMI_CI_ROOT"]) / "countbenchqa.parquet"
+              subprocess.run(
+                  [sys.executable, converter, "--input", source, "--output", train_file, "--split", "train"],
+                  check=True,
+              )
+              converted = pq.ParquetFile(train_file)
+              if converted.metadata.num_rows != rows or not required.issubset(converted.schema_arrow.names):
+                  raise SystemExit(f"Invalid converted CountBenchQA dataset: {train_file}")
+
+          print(f"CountBenchQA training and validation file: {train_file}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"KIMI_TRAIN_FILE={train_file}", file=env)
+          PY
+
+      - name: Copy checkout to shared cache
+        run: |
+          mkdir -p "$KIMI_CI_ROOT/verl"
+          tar -C "$GITHUB_WORKSPACE" \
+            --exclude=.git \
+            --exclude=.venv \
+            --exclude=__pycache__ \
+            --exclude=.pytest_cache \
+            -cf - . | tar -xf - -C "$KIMI_CI_ROOT/verl"
+          chmod -R a+rX "$KIMI_CI_ROOT"
+          df -P "$KIMI_CI_ROOT"
+          ls -l "$KIMI_CI_ROOT"
+
+      - name: Check RayJob submitter health
+        run: |
+          curl -sS --fail "${SUBMITTER_URL}/healthz"
+
+      - name: Run Kimi-K3 multinode RayJob
+        run: |
+          for file in launch.sh prepare_kimi_k3_nodes.py vllm-ascend.patch \
+              kimi_backend/.runtime-site/triton_ascend_kernels/attention/fla/kda/chunk.py \
+              verl/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh \
+              verl/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py \
+              FSDPTurbo/fsdp_turbo/__init__.py; do
+            test -r "$KIMI_CI_ROOT/$file" || { echo "Missing shared file: $KIMI_CI_ROOT/$file" >&2; exit 1; }
+          done
+          test -s "$KIMI_CI_ROOT/launch.sh"
+          bash -n "$KIMI_CI_ROOT/launch.sh"
+
+          env_json="$(jq -n \
+            --arg root "$KIMI_CI_ROOT" \
+            --arg model "${KIMI_MODEL_PATH}" \
+            --arg train "${KIMI_TRAIN_FILE}" \
+            '{KIMI_MODEL_PATH:$model, KIMI_TRAIN_FILE:$train,
+              KIMI_REPO_ROOT:($root + "/verl"),
+              KIMI_BACKEND_ROOT:($root + "/kimi_backend"),
+              KIMI_FSDP_BACKEND_ROOT:($root + "/FSDPTurbo"),
+              KIMI_VLLM_ASCEND_PATCH:($root + "/vllm-ascend.patch"),
+              HCCL_INTER_HCCS_DISABLE:"TRUE",
+              NNODES:"4", NPUS_PER_NODE:"16"}')"
+
+          bash "$RUNNER_TEMP/submit_and_wait_rayjob.sh" \
+            kimi-k3-4node-e2e \
+            "$KIMI_CI_ROOT/launch.sh" \
+            '[]' \
+            "${env_json}" \
+            "$RUNNER_TEMP/kimi_k3_fsdpturbo_multinode_patches.json"
+
+      - name: Cleanup RayJobs
+        if: always()
+        run: |
+          curl -fsS -X DELETE \
+            "${SUBMITTER_URL}/api/v1/workflows/${GITHUB_RUN_ID}?attempt=${GITHUB_RUN_ATTEMPT:-1}"

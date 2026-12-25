@@ -368,6 +368,79 @@ def _estimate_qwen3_5_flops(config, tokens_sum, batch_seqlens, delta_time, **kar
     return flops_achieved
 
 
+def _qwen4_qsa_pairs(batch_seqlens, compress_ratio, token_budget):
+    """Count causal QSA token pairs and forward-only indexer block scores per sequence."""
+    if compress_ratio <= 0 or token_budget <= 0:
+        raise ValueError("QSA compression ratio and token budget must be positive")
+
+    def complete_blocks(length):
+        # Sum floor(prefix / compress_ratio) for prefix lengths 1 through length.
+        blocks = length // compress_ratio
+        return blocks * (length + 1) - compress_ratio * blocks * (blocks + 1) // 2
+
+    budget = token_budget // compress_ratio * compress_ratio
+    attention_pairs = indexer_pairs = 0
+    for length in batch_seqlens:
+        indexer_pairs += complete_blocks(length)
+        # Remove only excess complete blocks. The unfinished tail stays visible.
+        dropped = complete_blocks(max(0, length - budget))
+        attention_pairs += length * (length + 1) // 2 - compress_ratio * dropped
+    return attention_pairs, indexer_pairs
+
+
+def _estimate_qwen4_moe_flops(config, tokens_sum, batch_seqlens, delta_time, *, forward_only=False, **kargs):
+    """Estimate Qwen4 MoE TFLOP/s with GDN, indexed attention, gated residuals and PLE."""
+    text = getattr(config, "text_config", None) or config
+    hidden = text.hidden_size
+    layers = text.num_hidden_layers
+    linear_layers = text.layer_types.count("linear_attention")
+    qsa_layers = layers - linear_layers
+
+    # QSA projects queries and their gates, keys, values and the attention output.
+    heads = text.num_attention_heads
+    head_dim = getattr(text, "head_dim", hidden // heads)
+    qsa_params = hidden * head_dim * (3 * heads + 2 * text.num_key_value_heads)
+
+    # GDN applies a depthwise convolution to QKV, plus z, beta, decay and output projections.
+    key_dim = text.linear_num_key_heads * text.linear_key_head_dim
+    value_dim = text.linear_num_value_heads * text.linear_value_head_dim
+    qkv_dim = 2 * key_dim + value_dim
+    gdn_params = hidden * (qkv_dim + 2 * value_dim + 2 * text.linear_num_value_heads)
+    gdn_params += text.linear_conv_kernel_dim * qkv_dim
+    attn_params = qsa_layers * qsa_params + linear_layers * gdn_params
+
+    # Count the active routed experts, the shared expert and both gates.
+    expert_dim = text.num_experts_per_tok * text.moe_intermediate_size + text.shared_expert_intermediate_size
+    moe_params = layers * hidden * (3 * expert_dim + text.num_experts + 1)
+
+    # Two gated residual mappings per layer and one final mixer without block injection.
+    width = hidden * text.hc_count
+    mixer = 2 * width * text.hc_lowrank
+    residual_params = 2 * layers * (mixer + width * text.hc_count) + mixer
+
+    # PLE rows are lookups. Only the key/value projections and depthwise convolution are dense.
+    ple_params = len(text.ple_layer_ids) * (text.ple_embed_dim * (width + hidden) + width * text.ple_conv_kernel_size)
+    # Keep verl's Qwen3.5 convention for the token embedding and output head.
+    params = attn_params + moe_params + residual_params + ple_params + 2 * hidden * text.vocab_size
+    flops = 6 * tokens_sum * params
+    flops += _compute_qwen3_5_gdn_recurrence_flops(text, tokens_sum, linear_layers)
+
+    indexer_flops = 0
+    if qsa_layers:
+        pairs, scores = _qwen4_qsa_pairs(batch_seqlens, text.indexer_compress_ratio, text.indexer_budget)
+        flops += 12 * pairs * head_dim * heads * qsa_layers
+        # The discrete top-k selection gives the QSA indexer no backward pass in GRPO.
+        indexer_proj = hidden * (text.indexer_n_heads + text.indexer_kv_heads) * text.indexer_head_dim
+        indexer_scores = scores * text.indexer_n_heads * text.indexer_head_dim
+        indexer_flops = 2 * qsa_layers * (tokens_sum * indexer_proj + indexer_scores)
+
+    if kargs.get("images_seqlens") is not None:
+        flops += _estimate_qwen3_vit_flop(kargs["images_seqlens"], getattr(config, "vision_config", None))
+    if forward_only:
+        flops /= 3.0
+    return (flops + indexer_flops) / delta_time / 1e12
+
+
 def _estimate_deepseek_v3_flops(config, tokens_sum, batch_seqlens, delta_time):
     hidden_size = config.hidden_size
     vocab_size = config.vocab_size
@@ -697,6 +770,8 @@ ESTIMATE_FUNC = {
     "qwen3_5_text": _estimate_qwen3_5_flops,
     "qwen3_5_moe": _estimate_qwen3_5_flops,
     "qwen3_5_moe_text": _estimate_qwen3_5_flops,
+    "qwen4_moe": _estimate_qwen4_moe_flops,
+    "qwen4_moe_text": _estimate_qwen4_moe_flops,
     "deepseek_v3": _estimate_deepseek_v3_flops,
     "minicpmv": _estimate_qwen2_flops,
     "minicpmo": _estimate_qwen2_flops,
@@ -732,7 +807,7 @@ class FlopsCounter:
         self.config = config
 
     # TODO: actually we can make this a static method
-    def estimate_flops(self, batch_seqlens, delta_time, **kargs):
+    def estimate_flops(self, batch_seqlens, delta_time, *, forward_only=False, **kargs):
         """
         Estimate the FLOPS based on the number of valid tokens in the current batch and the time taken.
 
@@ -740,6 +815,7 @@ class FlopsCounter:
             batch_seqlens (List[int]): A list where each element represents the number of valid tokens in the
                 current batch.
             delta_time (float): The time taken to process the batch, in seconds.
+            forward_only (bool): Count only the forward pass for inference.
 
         Returns:
             estimated_flops (float): The estimated FLOPS based on the input tokens and time.
@@ -748,9 +824,13 @@ class FlopsCounter:
         tokens_sum = sum(batch_seqlens)
         func = ESTIMATE_FUNC.get(self.config.model_type, _estimate_unknown_flops)
         sig = inspect.signature(func)
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-            estimated_flops = func(self.config, tokens_sum, batch_seqlens, delta_time, **kargs)
-        else:
-            estimated_flops = func(self.config, tokens_sum, batch_seqlens, delta_time)
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kargs = {}
+        if "forward_only" in sig.parameters:
+            kargs["forward_only"] = forward_only
+        estimated_flops = func(self.config, tokens_sum, batch_seqlens, delta_time, **kargs)
+        # Estimators without an explicit forward mode report training FLOPs.
+        if forward_only and "forward_only" not in sig.parameters:
+            estimated_flops /= 3.0
         promised_flops = get_device_flops()
         return estimated_flops, promised_flops
