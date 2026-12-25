@@ -46,8 +46,7 @@ Wire encodings: ``indices`` (int32/int64 positions + values; every steady sync) 
 protocol continuity with the receiver's delta_loader.
 
 Ascend (NPU): the delta protocol itself is platform-agnostic; only the flush
-transport is not. :class:`HCCLDeltaShardedCheckpointEngine`
-(:mod:`verl.checkpoint_engine.delta_checkpoint_engine_npu`) subclasses this
+transport is not. :class:`HCCLDeltaShardedCheckpointEngine` subclasses this
 engine and overrides the transport seam (``_bcast_send`` / ``_bcast_recv``,
 ``init_process_group``) with HCCL over a vLLM ``StatelessProcessGroup`` -- the
 same scheme :class:`HCCLCheckpointEngine` uses.
@@ -64,7 +63,7 @@ from dataclasses import dataclass
 import torch
 import zmq
 
-from verl.utils.distributed.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_torch_npu_available
 from verl.utils.distributed.net_utils import get_free_port
 
 from .base import CheckpointEngineRegistry
@@ -82,8 +81,8 @@ try:
         import cupy as cp
 except ImportError:
     # Ascend has neither cupy nor ray's NCCL collective. The module must still
-    # import there: HCCLDeltaShardedCheckpointEngine (delta_checkpoint_engine_npu)
-    # subclasses this engine and registers the "delta_sharded" backend on NPU.
+    # import there so HCCLDeltaShardedCheckpointEngine can subclass this engine
+    # and register the "delta_sharded" backend on NPU.
     cp = None
     collective = None
 
@@ -241,7 +240,6 @@ class _GatherQueue:
                     self._consume(name, dtype_str, tuple(shape), _prodshape(shape), aidx, aval)
 
 
-@CheckpointEngineRegistry.register("delta_sharded")
 class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
     """Sparse delta weight sync over NCCL, diffed on each rank's local shard.
 
@@ -706,7 +704,6 @@ class HCCLDeltaMasterMetadata(MasterMetadata):
     dist_port: int = 0
 
 
-@CheckpointEngineRegistry.register("delta_sharded")
 class HCCLDeltaShardedCheckpointEngine(DeltaShardedCheckpointEngine):
     """``delta_sharded`` backend on Ascend: HCCL transport, inherited delta protocol."""
 
@@ -778,3 +775,15 @@ class HCCLDeltaShardedCheckpointEngine(DeltaShardedCheckpointEngine):
 
     def _bcast_recv(self, t: torch.Tensor) -> None:
         self.pyhccl.broadcast(t, src=0)
+
+
+def _register_delta_sharded_engine() -> type[DeltaShardedCheckpointEngine]:
+    """Register the active platform's ``delta_sharded`` checkpoint engine."""
+    engine_cls = (
+        HCCLDeltaShardedCheckpointEngine if is_torch_npu_available(check_device=False) else DeltaShardedCheckpointEngine
+    )
+    CheckpointEngineRegistry.register("delta_sharded")(engine_cls)
+    return engine_cls
+
+
+_register_delta_sharded_engine()
