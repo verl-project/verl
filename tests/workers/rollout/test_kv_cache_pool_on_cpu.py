@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -762,6 +763,22 @@ def test_materialize_mooncake_config_user_file_missing_master(tmp_path):
     )
     with pytest.raises(ValueError, match="master_server_address"):
         materialize_mooncake_config(config, {})
+
+
+def test_validate_gpu_store_missing_vllm_module_raises_version_hint(tmp_path, monkeypatch):
+    path = tmp_path / "user.json"
+    path.write_text('{"master_server_address": "10.0.0.1:50051"}')
+    config = SimpleNamespace(
+        kv_cache_pool=KVCachePoolConfig(
+            enabled=True,
+            mooncake_master={"auto_start": False},
+            mooncake_store={"config_path": str(path)},
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "vllm.distributed.mooncake_store", None)
+    with patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="cuda"):
+        with pytest.raises(RuntimeError, match=r"vLLM >= 0\.35\.0"):
+            materialize_mooncake_config(config, {})
 
 
 def test_materialize_does_not_write_destination_in_place(tmp_path):

@@ -312,7 +312,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _validate_gpu_store(config, path: Path, environ) -> None:
     # Read the actual node-local file using the engine's defaults and size parser.
-    from vllm.distributed.mooncake_store import MooncakeStoreConfig as VllmStoreConfig
+    try:
+        from vllm.distributed.mooncake_store import MooncakeStoreConfig as VllmStoreConfig
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("vllm", "vllm.distributed", "vllm.distributed.mooncake_store"):
+            raise
+        raise RuntimeError(
+            "GPU kv_cache_pool requires vLLM >= 0.35.0 (missing vllm.distributed.mooncake_store)"
+        ) from exc
 
     store = VllmStoreConfig.from_file(str(path))
     if not store.master_server_address:
