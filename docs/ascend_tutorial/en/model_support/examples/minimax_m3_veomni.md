@@ -49,7 +49,7 @@ The reference script runs full-parameter GRPO on the 128-expert MiniMax M3.1-Fla
 
 ## Model and data
 
-Use shared paths accessible from every node. Training uses EP32 and requires a routed expert count divisible by 32 (for example, 128 experts in MiniMax M3.1-Flash).
+This recipe supports image inputs only. Use shared paths accessible from every node. Training uses EP32 and requires a routed expert count divisible by 32 (for example, 128 experts in MiniMax M3.1-Flash).
 
 ```bash
 export MODEL_PATH=/path/to/minimax-m3
@@ -116,12 +116,3 @@ Validated with `examples/grpo_trainer/run_minimax_m3_veomni.sh` on **4 × 8 Asce
 - **Host RAM**: `~1.9 TiB` used per node (`~310–360 GiB` available out of `2.2 TiB`).
 - **Step timing**: `~243.8 s / step` steady state (`gen 78.1 s`, `old_log_prob 53.0 s`, `update_actor 69.0 s`, `update_weights 43.3 s` with `~32.9 s` worker weight sync).
 - **Rollout throughput**: `2,564 tok/s` output (`80.1 tok/s/NPU`, 79-step avg `2,777 tok/s` / `86.8 tok/s/NPU`); `3,828 tok/s` total prompt + response (`119.6 tok/s/NPU`).
-
-## Optional image token alignment check
-
-This recipe supports images only. To compare training and rollout image token IDs, run this test on an idle node with sufficient accelerator memory.
-
-```bash
-VERL_M3_MODEL_PATH="$MODEL_PATH" VERL_M3_TP_SIZE=8 \
-    python -m pytest -q tests/workers/rollout/rollout_vllm/test_m3_prompt_alignment.py
-```

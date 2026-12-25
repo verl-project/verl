@@ -49,7 +49,7 @@ PY
 
 ## 准备模型和数据
 
-使用各节点可访问的共享路径。训练采用 EP32，模型的路由专家数必须能被 32 整除（例如 MiniMax M3.1-Flash 的 128 个专家）。
+本示例仅支持图像输入。使用各节点可访问的共享路径。训练采用 EP32，模型的路由专家数必须能被 32 整除（例如 MiniMax M3.1-Flash 的 128 个专家）。
 
 ```bash
 export MODEL_PATH=/path/to/minimax-m3
@@ -116,12 +116,3 @@ bash examples/grpo_trainer/run_minimax_m3_veomni.sh trainer.total_training_steps
 - **主机内存占用**：单机约 `1.9 TiB`（2.2 TiB 总内存中稳定剩余约 `310–360 GiB`）。
 - **单步稳态耗时**：约 `243.8 s / step`（`gen 78.1 s`、`old_log_prob 53.0 s`、`update_actor 69.0 s`、`update_weights 43.3 s`，其中 worker 权重同步约 `32.9 s`）。
 - **Rollout 吞吐**：纯输出 `2,564 tok/s`（`80.1 tok/s/卡`，全 79 步均值 `2,777 tok/s` / `86.8 tok/s/卡`）；Prompt + Response 总计 `3,828 tok/s`（`119.6 tok/s/卡`）。
-
-## 可选的图像 Token 对齐检查
-
-本示例仅支持图像输入。需要检查训练和推理的图像 Token 是否对齐时，在有足够显存的空闲节点运行以下测试。
-
-```bash
-VERL_M3_MODEL_PATH="$MODEL_PATH" VERL_M3_TP_SIZE=8 \
-    python -m pytest -q tests/workers/rollout/rollout_vllm/test_m3_prompt_alignment.py
-```
