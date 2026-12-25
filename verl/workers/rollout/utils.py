@@ -226,8 +226,13 @@ def validate_ranked_topk_rows(ids: np.ndarray, logprobs: np.ndarray, *, rank_ato
     previous = logprobs[..., :-1]
     if rank_atol:
         previous = previous + rank_atol
-    if np.any(previous < logprobs[..., 1:]):
-        raise ValueError("sampler top-k log-probs must be ordered by rank")
+    out_of_order = previous < logprobs[..., 1:]
+    if np.any(out_of_order):
+        max_inversion = float(np.max(logprobs[..., 1:][out_of_order] - logprobs[..., :-1][out_of_order]))
+        raise ValueError(
+            f"sampler top-k log-probs must be ordered by rank "
+            f"(max_inversion={max_inversion:.3e}, rank_atol={rank_atol})"
+        )
     sorted_ids = np.sort(ids, axis=-1)
     if np.any(sorted_ids[..., :-1] == sorted_ids[..., 1:]):
         raise ValueError("sampler top-k ids must be unique within each row")

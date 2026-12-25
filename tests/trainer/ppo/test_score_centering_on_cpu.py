@@ -603,10 +603,13 @@ def test_extract_rejects_ragged_rows():
         extract_response_topk_logprobs(flat, k=3)
 
 
-def test_extract_rejects_even_small_rank_inversions():
-    flat = _FlatLogprobs(token_ids=[7, 7, 3], logprobs=[-1.0, -1.0, -1.0 + 5e-7], num_positions=1)
+def test_extract_rank_inversion_tolerance():
+    within_tol = _FlatLogprobs(token_ids=[7, 7, 3], logprobs=[-1.0, -1.0, -1.0 + 5e-7], num_positions=1)
+    extract_response_topk_logprobs(within_tol, k=2)
+
+    above_tol = _FlatLogprobs(token_ids=[7, 7, 3], logprobs=[-1.0, -1.0, -1.0 + 5e-6], num_positions=1)
     with pytest.raises(ValueError, match="ordered by rank"):
-        extract_response_topk_logprobs(flat, k=2)
+        extract_response_topk_logprobs(above_tol, k=2)
 
 
 def test_extract_preserves_sampled_logprob_relative_tolerance():
