@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import gc
 import json
 import os
 
@@ -79,6 +80,7 @@ def offload_veomni_model_to_cpu(model, empty_cache: bool = True):
 
     model.reshard()
     model.cpu()
+    gc.collect()
     if empty_cache:
         get_torch_device().empty_cache()
 
