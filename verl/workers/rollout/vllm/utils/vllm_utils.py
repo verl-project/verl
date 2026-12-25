@@ -21,6 +21,7 @@ import platform
 import re
 import signal
 import threading
+import traceback
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
@@ -394,9 +395,14 @@ class vLLMColocateWorkerExtension:
             and cfg.speculative_config is None
             and os.path.isdir(cfg.model_config.model)
         ):
+            from vllm.model_executor.model_loader.reload import direct
+
             from verl.workers.rollout.rank_local_bake import RankLocalBakeSource, bake
 
-            self._box_source = RankLocalBakeSource(model, bake(model, cfg.model_config.model))
+            # vLLM 0.35 tracks direct writes by parameter name. 0.34 has no hook.
+            self._box_source = RankLocalBakeSource(
+                model, bake(model, cfg.model_config.model), mark_loaded=getattr(direct, "mark_loaded", None)
+            )
             return self._box_source
         return None
 
@@ -469,6 +475,19 @@ class vLLMColocateWorkerExtension:
                 box_source=source,
             )
 
+        # The sender waits for an ACK per bucket. Drain the stream on the
+        # first loader failure, then raise before finishing the reload.
+        load_error = None
+
+        def consume(weights, is_last):
+            nonlocal load_error
+            if load_error is None:
+                try:
+                    on_bucket_received(weights, is_last)
+                except Exception:
+                    # Traceback frames (including chained exceptions) retain IPC views.
+                    load_error = RuntimeError(f"Failed to load weight bucket:\n{traceback.format_exc()}")
+
         reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
         with reload_context as copy_bucket_views:
             source = None
@@ -483,11 +502,11 @@ class vLLMColocateWorkerExtension:
                     source = self._get_box_source()
                 if source is not None:
                     source.begin()
-            except Exception:
-                # The sender waits for a reply on each bucket. Drain it before failing the RPC.
-                receiver.receive_weights(on_bucket_received=lambda weights, is_last: None)
-                raise
-            receiver.receive_weights(on_bucket_received=on_bucket_received)
+            except Exception as exc:
+                load_error = exc
+            receiver.receive_weights(on_bucket_received=consume)
+            if load_error is not None:
+                raise load_error
             if lora_weights is None:
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
 

@@ -27,7 +27,7 @@ from __future__ import annotations
 import glob
 import logging
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 import torch
@@ -153,12 +153,23 @@ class RankLocalBakeSource(BoxSource):
 
     name = "rank_local_bake"
 
-    def __init__(self, model: torch.nn.Module, plan: RankLocalPlan):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        plan: RankLocalPlan,
+        *,
+        mark_loaded: Callable[[torch.nn.Module, str], None] | None = None,
+    ):
         super().__init__(model)
+        self._mark_loaded = mark_loaded
         self.scatters = plan.scatters
         for name, spec in plan.slices.items():
             self.full_shapes[name] = tuple(spec["full_shape"])
             self.boxes[name] = tuple((start, length) for start, length in spec["box"])
+
+    def mark_loaded(self, name: str) -> None:
+        if self._mark_loaded is not None:
+            self._mark_loaded(self.model, self.scatters[name].param)
 
     def targets(self, names: Iterable[str] | None = None) -> dict[str, torch.Tensor]:
         params = dict(self.model.named_parameters())
@@ -174,4 +185,4 @@ class RankLocalBakeSource(BoxSource):
 
 def apply(model: torch.nn.Module, plan: RankLocalPlan, weights):
     """Compatibility entry point for callers with an unbound bake result."""
-    return RankLocalBakeSource(model, plan).apply(weights)
+    return RankLocalBakeSource(model, plan).apply(list(weights))

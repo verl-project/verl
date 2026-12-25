@@ -36,8 +36,9 @@ class PlanLoadsSource(BoxSource):
         super().__init__(model)
         self.metadata = {meta.name: meta for meta in metadata}
         self.plan = None
-        self.pending = True
+        self.pending = not self.metadata
         self._layout = None
+        self._next_layout = None
         self._targets = {}
         self._learning = {}
         self._invalidated = False
@@ -52,6 +53,7 @@ class PlanLoadsSource(BoxSource):
             return
         # A plan holds live views. Rebind when the backing storage changes.
         layout = {n: (t.data_ptr(), t.shape, t.stride(), t.dtype) for n, t in loadable_tensors(self.model)}
+        self._next_layout = layout
         if layout == self._layout:
             return
         plan = plan_loads(self.model, self.metadata.values())
@@ -74,9 +76,11 @@ class PlanLoadsSource(BoxSource):
                 continue  # reshaping with a copy would silently lose the write
             boxes[name] = box
 
-        if self.plan is not None and boxes != self.boxes:
+        if not self.pending and self.plan is not None and boxes != self.boxes:
             raise RuntimeError("vLLM checkpoint slices changed after planning; restart weight sync")
-        self.plan, self._layout = plan, layout
+        # Keep the binding provisional until the outer finish_reload succeeds.
+        # A failed attempt never calls end(), so a retry must trace again.
+        self.plan, self._layout = plan, None
         self.boxes, self._targets = boxes, targets
         self.full_shapes = {n: meta.shape for n, meta in self.metadata.items()}
 
@@ -95,10 +99,10 @@ class PlanLoadsSource(BoxSource):
         from vllm.distributed.weight_transfer.base import ParamMeta
         from vllm.model_executor.model_loader.reload import load_planned
 
-        if self.plan is None:
+        if self.pending:
             for name, tensor in weights:
                 self._learning[name] = ParamMeta(name, tensor.dtype, tuple(tensor.shape))
-        elif not self._invalidated:
+        if self.plan is not None and not self._invalidated:
             for name, tensor in weights:
                 meta = self.metadata.get(name)
                 if meta is None or meta.shape != tensor.shape or meta.dtype != tensor.dtype:
@@ -111,9 +115,15 @@ class PlanLoadsSource(BoxSource):
         self.model.load_weights(weights)
 
     def end(self) -> None:
-        if self.plan is None:
+        # IPC sends whole tensors until publication. Never advertise slices from
+        # a stale manifest if the stream changed during the first trace.
+        if self.pending and self._learning != self.metadata:
             self.metadata, self._learning = self._learning, {}
-        else:
-            # Keep negotiated boxes on full-tensor fallback. A later bucket may
-            # still contain a slice, and the trainer caches these offsets.
-            self.pending = False
+            self.plan = self._layout = None
+            self.boxes.clear()
+            self._targets.clear()
+            self.full_shapes.clear()
+            return
+        self._learning.clear()
+        self._layout = self._next_layout
+        self.pending = False

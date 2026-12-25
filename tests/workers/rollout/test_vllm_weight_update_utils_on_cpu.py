@@ -15,6 +15,7 @@
 import importlib.util
 import sys
 import types
+import weakref
 from collections import namedtuple
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -1105,14 +1106,24 @@ def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local, i
     worker.model_runner = _FakeModelRunner(model)
     worker.model_runner.vllm_config.model_config = None
     plan = bake.RankLocalPlan(scatters={name: bake.Scatter(name, 0, (2, 4), (4, 1))})
-    worker._box_source = bake.RankLocalBakeSource(model, plan)
+    direct = sys.modules["vllm.model_executor.model_loader.reload.direct"]
+    direct.mark_loaded = Mock()
+    cfg = worker.model_runner.vllm_config
+    cfg.model_config = types.SimpleNamespace(model=str(_REPO_ROOT))
+    cfg.parallel_config = types.SimpleNamespace(tensor_parallel_size=2, pipeline_parallel_size=1)
+    cfg.lora_config = None
+    monkeypatch.setattr(bake, "bake", lambda *_: plan)
+    worker._get_box_source(for_layout=True)
     worker._rank_local_names = frozenset([name])
     monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
     worker.update_weights_from_ipc()
 
     expected = torch.ones(4, 4)
     if rank_local:
+        direct.mark_loaded.assert_called_once_with(model, name)
         expected[2:] = 0
+    else:
+        direct.mark_loaded.assert_not_called()
     param = model.model.layers[0].linear.weight
     assert (param.data_ptr(), param.shape, param.stride(), param.dtype) == original_layout
     torch.testing.assert_close(param, expected)
@@ -1120,6 +1131,16 @@ def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local, i
     assert events == (
         ["start_reload", "finish_reload"] if rank_local else ["start_reload", "load_full", "finish_reload"]
     )
+
+
+def test_rank_local_bake_apply_accepts_an_iterator():
+    from verl.workers.rollout import rank_local_bake as bake
+
+    model = torch.nn.Linear(4, 2, bias=False)
+    plan = bake.RankLocalPlan(scatters={"shard": bake.Scatter("weight", 0, (2, 4), (4, 1))})
+    weights = [("shard", torch.ones(2, 4)), ("whole", torch.zeros(4))]
+    assert bake.apply(model, plan, iter(weights)) == weights[1:]
+    torch.testing.assert_close(model.weight, torch.ones_like(model.weight))
 
 
 def test_ipc_load_plan_switches_from_whole_to_rank_local(monkeypatch):
@@ -1284,6 +1305,87 @@ def test_ipc_load_plan_failure_does_not_publish_cache(monkeypatch):
     assert events == ["start_reload", "ack", "ack"]
     assert loader.load_weights.call_count == 2
     loader.end.assert_not_called()
+
+
+@pytest.mark.parametrize("fail_at", [0, 1])
+def test_ipc_acknowledges_buckets_after_loader_failure(monkeypatch, fail_at):
+    events = []
+    _install_fake_reload(monkeypatch, events)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(_ToyModel())
+    worker.model_runner.vllm_config.model_config = None
+    source = Mock()
+    loads = []
+
+    def load_weights(weights):
+        loads.append(weakref.ref(weights[0][1]))
+        if len(loads) == fail_at + 1:
+            try:
+                raise ValueError("copy failed")
+            except ValueError as exc:
+                raise RuntimeError("bad destination") from exc
+
+    source.load_weights = load_weights
+    monkeypatch.setattr(worker, "_get_box_source", lambda: source)
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+
+    def receive_weights(on_bucket_received):
+        for last in (False, True):
+            on_bucket_received([("a", torch.ones(1))], last)
+            assert loads[-1]() is None
+            events.append("ack")
+
+    receiver = Mock()
+    receiver.receive_weights.side_effect = receive_weights
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Mock(return_value=receiver))
+    with pytest.raises(RuntimeError, match="bad destination") as error:
+        worker.update_weights_from_ipc()
+    assert "copy failed" in str(error.value)
+    assert events == ["start_reload", "ack", "ack"]
+    assert len(loads) == fail_at + 1
+    source.end.assert_not_called()
+
+
+def test_load_plan_retry_traces_again_and_relearns_changed_manifest(monkeypatch):
+    _install_fake_reload(monkeypatch, [])
+    reload = sys.modules["vllm.model_executor.model_loader.reload"]
+    direct = sys.modules[reload.__name__ + ".direct"]
+    direct.loadable_tensors = lambda model: model.named_parameters()
+    base = types.ModuleType("vllm.distributed.weight_transfer.base")
+    base.ParamMeta = namedtuple("ParamMeta", "name dtype shape")
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.load_weights = Mock()
+    source = _vllm_rollout_utils.PlanLoadsSource(model)
+    weights = [("proj", torch.arange(4, dtype=torch.float32))]
+    reload.load_planned = Mock()
+
+    def plan_loads(target, metadata):
+        box = ((offset, offset + 2),)
+        return types.SimpleNamespace(get_boxes=lambda _: (box,), get_dest=lambda _: [(box, target.weight)])
+
+    reload.plan_loads = Mock(side_effect=plan_loads)
+    source.begin()
+    source.load_weights(weights)
+    source.end()
+    offset = 0
+    source.begin()
+    source.load_weights(weights)
+    # finish_reload failed. No end(), and the retry has the same backing storage.
+    offset = 2
+    source.begin()
+    assert reload.plan_loads.call_count == 2
+    assert source.boxes["proj"] == ((2, 2),)
+    changed = [("proj", weights[0][1].half())]
+    source.load_weights(changed)
+    source.end()
+    assert source.pending and not source.slices
+    source.begin()
+    assert source.metadata["proj"].dtype == torch.float16
+    source.load_weights(changed)
+    source.end()
+    assert not source.pending and source.slices["proj"]["box"] == [[2, 2]]
 
 
 def test_ipc_load_plan_eligibility(monkeypatch):
