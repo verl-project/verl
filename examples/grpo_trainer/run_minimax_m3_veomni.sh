@@ -6,9 +6,10 @@
 set -euo pipefail
 
 : "${MODEL_PATH:?Set MODEL_PATH to the full MiniMax M3 VL checkpoint (training EP32, not the 8-expert test model)}"
+# examples/data_preprocess/geo3k.py sets data_source=hiyouga/geometry3k for verl's built-in Geo3K reward.
 DATA_DIR=${DATA_DIR:-$HOME/data/geo3k}
 TRAIN_FILE=${TRAIN_FILE:-$DATA_DIR/train.parquet}
-VAL_FILE=${VAL_FILE:-$DATA_DIR/val.parquet}
+VAL_FILE=${VAL_FILE:-$DATA_DIR/test.parquet}
 RAY_ADDRESS=${RAY_ADDRESS:-auto}
 
 # Ray workers inherit their own network interfaces and device visibility from each node.

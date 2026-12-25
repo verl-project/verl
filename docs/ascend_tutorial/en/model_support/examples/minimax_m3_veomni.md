@@ -1,5 +1,7 @@
 # MiniMax M3 VL on 32 Ascend 950 (144G) NPUs
 
+Last updated: 12/25/2026.
+
 ## Installation
 
 Prepare each node using the [Ascend 950 installation guide](../../get_start/install_guidance_950.rst).
@@ -54,13 +56,14 @@ export MODEL_PATH=/path/to/minimax-m3
 export DATA_DIR=/path/to/geo3k
 ```
 
-Skip preprocessing if you already have `train.parquet` and `val.parquet`.
+Skip preprocessing if you already have `train.parquet` and `test.parquet`. To use a different validation file, set `VAL_FILE`.
 
 ```bash
 mkdir -p "$DATA_DIR"
 python examples/data_preprocess/geo3k.py --local_save_dir "$DATA_DIR"
-export VAL_FILE="$DATA_DIR/test.parquet"
 ```
+
+The preprocessing script sets `data_source` to `hiyouga/geometry3k`, so verl automatically uses the [built-in Geo3K scorer](https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score/geo3k.py). A correct `\boxed{}` answer earns 0.9 even when M3 uses `<mm:think>` instead of the `<think>` tags required for the 0.1 format bonus.
 
 ## Launch training
 
@@ -114,14 +117,7 @@ Validated with `examples/grpo_trainer/run_minimax_m3_veomni.sh` on **4 × 8 Asce
 - **Step timing**: `~243.8 s / step` steady state (`gen 78.1 s`, `old_log_prob 53.0 s`, `update_actor 69.0 s`, `update_weights 43.3 s` with `~32.9 s` worker weight sync).
 - **Rollout throughput**: `2,564 tok/s` output (`80.1 tok/s/NPU`, 79-step avg `2,777 tok/s` / `86.8 tok/s/NPU`); `3,828 tok/s` total prompt + response (`119.6 tok/s/NPU`).
 
-## Optional settings and checks
-
-The launcher uses the built-in reward by default. To enable M3 format scoring for Geo3K, append these arguments and make the file accessible to reward workers.
-
-```bash
-reward.custom_reward_function.path="$(pwd)/examples/rewards/custome_reward_fn/m3_geo3k_reward.py" \
-reward.custom_reward_function.name=compute_score
-```
+## Optional image token alignment check
 
 This recipe supports images only. To compare training and rollout image token IDs, run this test on an idle node with sufficient accelerator memory.
 

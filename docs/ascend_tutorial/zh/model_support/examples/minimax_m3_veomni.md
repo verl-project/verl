@@ -1,5 +1,7 @@
 # MiniMax M3 VL 在昇腾 950（144G）32 卡上的 GRPO 训练指南
 
+Last updated: 12/25/2026.
+
 ## 安装环境
 
 按[昇腾 950 安装指南](../../get_start/install_guidance_950.rst)准备各节点的运行环境。
@@ -54,13 +56,14 @@ export MODEL_PATH=/path/to/minimax-m3
 export DATA_DIR=/path/to/geo3k
 ```
 
-已有 `train.parquet` 和 `val.parquet` 时跳过以下步骤。
+已有 `train.parquet` 和 `test.parquet` 时可跳过预处理。如需使用其他验证文件，可设置 `VAL_FILE`。
 
 ```bash
 mkdir -p "$DATA_DIR"
 python examples/data_preprocess/geo3k.py --local_save_dir "$DATA_DIR"
-export VAL_FILE="$DATA_DIR/test.parquet"
 ```
+
+预处理脚本将 `data_source` 设为 `hiyouga/geometry3k`，verl 会自动调用[内置 Geo3K 奖励函数](https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score/geo3k.py)。当 M3 使用 `<mm:think>` 标签时，正确的 `\boxed{}` 答案仍可获得 0.9 分。额外的 0.1 分格式奖励要求使用 `<think>` 标签。
 
 ## 启动训练
 
@@ -114,14 +117,7 @@ bash examples/grpo_trainer/run_minimax_m3_veomni.sh trainer.total_training_steps
 - **单步稳态耗时**：约 `243.8 s / step`（`gen 78.1 s`、`old_log_prob 53.0 s`、`update_actor 69.0 s`、`update_weights 43.3 s`，其中 worker 权重同步约 `32.9 s`）。
 - **Rollout 吞吐**：纯输出 `2,564 tok/s`（`80.1 tok/s/卡`，全 79 步均值 `2,777 tok/s` / `86.8 tok/s/卡`）；Prompt + Response 总计 `3,828 tok/s`（`119.6 tok/s/卡`）。
 
-## 可选配置与检查
-
-脚本默认使用内置奖励。要启用 M3 的 Geo3K 格式评分，请在启动命令末尾追加以下参数，并确保奖励进程能访问该文件。
-
-```bash
-reward.custom_reward_function.path="$(pwd)/examples/rewards/custome_reward_fn/m3_geo3k_reward.py" \
-reward.custom_reward_function.name=compute_score
-```
+## 可选的图像 Token 对齐检查
 
 本示例仅支持图像输入。需要检查训练和推理的图像 Token 是否对齐时，在有足够显存的空闲节点运行以下测试。
 
