@@ -24,11 +24,12 @@ memory footprint is ``O(1)`` per token with respect to the vocabulary size.
 
 For ``p_v = exp(z_{p,v}) / Z_p`` and ``Z_p = sum_v exp(z_{p,v})``::
 
-    KL(P || Q) = sum_v p_v (z_{p,v} - z_{q,v}) + LSE(z_q) - LSE(z_p)
+    KL(P || Q) = sum_v p_v ((z_{p,v} - m_p) - (z_{q,v} - m_q))
+        + log s_q - log s_p
 
-which only needs the running quantities
-``m = max_v z_v``, ``s = sum_v exp(z_v - m)`` and
-``acc = sum_v exp(z_{p,v} - m_p) (z_{p,v} - z_{q,v})``.
+where ``m = max_v z_v`` and ``s = sum_v exp(z_v - m)``. The weighted logit
+difference stays in centered coordinates, so a large shared logit offset
+cancels before it can lose precision in the log-sum-exp values.
 """
 
 import torch
@@ -81,9 +82,10 @@ if HAVE_TRITON:
         BLOCK_K: tl.constexpr,
     ):
         pid_m = tl.program_id(0)
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_v = tl.arange(0, BLOCK_V)
-        offs_k = tl.arange(0, BLOCK_K)
+        # int64 offsets: vocab_size * hidden can exceed 2**31 for large models.
+        offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+        offs_v = tl.arange(0, BLOCK_V).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
         mask_m = offs_m < N
 
         neg_inf = float("-inf")
@@ -109,34 +111,46 @@ if HAVE_TRITON:
                 wp = tl.load(W_P + v[:, None] * stride_wp_v + k[None, :] * stride_wp_d, mask=mask_wk, other=0.0)
                 hq = tl.load(H_Q + offs_m[:, None] * stride_hq_n + k[None, :] * stride_hq_d, mask=mask_hk, other=0.0)
                 wq = tl.load(W_Q + v[:, None] * stride_wq_v + k[None, :] * stride_wq_d, mask=mask_wk, other=0.0)
-                z_p = tl.dot(hp, tl.trans(wp), z_p)
-                z_q = tl.dot(hq, tl.trans(wq), z_q)
+                z_p = tl.dot(hp, tl.trans(wp), z_p, input_precision="ieee")
+                z_q = tl.dot(hq, tl.trans(wq), z_q, input_precision="ieee")
 
             # Invalid vocabulary columns must not contribute to max/sum.
             z_p = tl.where(mask_v[None, :], z_p, neg_inf)
             z_q = tl.where(mask_v[None, :], z_q, neg_inf)
-            diff = tl.where(mask_v[None, :], z_p - z_q, 0.0)
 
-            # Online log-sum-exp for P and the weighted logit difference.
+            # Online log-sum-exp for P and Q with the weighted logit difference
+            # kept in centered coordinates (see the module docstring).
             m_p_new = tl.maximum(m_p, tl.max(z_p, axis=1))
-            alpha = tl.exp(m_p - m_p_new)
-            w_p = tl.exp(z_p - m_p_new[:, None])
-            s_p = s_p * alpha + tl.sum(w_p, axis=1)
-            acc = acc * alpha + tl.sum(w_p * diff, axis=1)
-            m_p = m_p_new
-
-            # Online log-sum-exp for Q and the weighted logit difference (reverse KL).
             m_q_new = tl.maximum(m_q, tl.max(z_q, axis=1))
-            beta = tl.exp(m_q - m_q_new)
+            alpha_p = tl.exp(m_p - m_p_new)
+            alpha_q = tl.exp(m_q - m_q_new)
+            dp = m_p - m_p_new
+            dq = m_q - m_q_new
+            acc = alpha_p * (acc + tl.where(s_p > 0, s_p * (dp - dq), 0.0))
+            acc_q = alpha_q * (acc_q + tl.where(s_q > 0, s_q * (dq - dp), 0.0))
+            s_p = s_p * alpha_p
+            s_q = s_q * alpha_q
+
+            w_p = tl.exp(z_p - m_p_new[:, None])
             w_q = tl.exp(z_q - m_q_new[:, None])
-            s_q = s_q * beta + tl.sum(w_q, axis=1)
-            acc_q = acc_q * beta - tl.sum(w_q * diff, axis=1)
+            diff = tl.where(
+                mask_v[None, :],
+                (z_p - m_p_new[:, None]) - (z_q - m_q_new[:, None]),
+                0.0,
+            )
+            s_p = s_p + tl.sum(w_p, axis=1)
+            s_q = s_q + tl.sum(w_q, axis=1)
+            acc = acc + tl.sum(w_p * diff, axis=1)
+            acc_q = acc_q - tl.sum(w_q * diff, axis=1)
+            m_p = m_p_new
             m_q = m_q_new
 
-        lse_p = m_p + tl.log(s_p)
-        lse_q = m_q + tl.log(s_q)
-        kl_pq = acc / s_p + lse_q - lse_p
-        kl_qp = acc_q / s_q + lse_p - lse_q
+        log_s_p = tl.log(s_p)
+        log_s_q = tl.log(s_q)
+        lse_p = m_p + log_s_p
+        lse_q = m_q + log_s_q
+        kl_pq = acc / s_p + (log_s_q - log_s_p)
+        kl_qp = acc_q / s_q + (log_s_p - log_s_q)
         if IS_REVERSE:
             kl = kl_qp
         else:

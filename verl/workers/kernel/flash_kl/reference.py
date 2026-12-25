@@ -38,10 +38,12 @@ def flash_kl_reference(
     """Chunked online KL divergence over the vocabulary dimension.
 
     .. math::
-        \\mathrm{KL}(P \\| Q) = \\sum_v p_v (z_{p,v} - z_{q,v})
-            + \\mathrm{LSE}(z_q) - \\mathrm{LSE}(z_p)
+        \\mathrm{KL}(P \\| Q) = \\sum_v p_v \\big((z_{p,v} - m_p) - (z_{q,v} - m_q)\\big)
+            + \\log s_q - \\log s_p
 
-    where ``z_p = hidden_p @ weight_p.T`` and ``z_q = hidden_q @ weight_q.T``.
+    where ``z_p = hidden_p @ weight_p.T``, ``z_q = hidden_q @ weight_q.T``,
+    ``m = max_v z_v`` and ``s = sum_v exp(z_v - m)``. Working with centered
+    logits avoids cancellation when both distributions share a large offset.
 
     Args:
         hidden_p: ``[num_tokens, hidden]`` hidden states of distribution ``P``.
@@ -76,23 +78,37 @@ def flash_kl_reference(
         z_q = hq @ weight_q[start:end].float().t()
 
         m_p_new = torch.maximum(m_p, z_p.max(dim=1).values)
-        alpha = torch.exp(m_p - m_p_new)
-        w_p = torch.exp(z_p - m_p_new[:, None])
-        s_p = s_p * alpha + w_p.sum(dim=1)
-        acc = acc * alpha + (w_p * (z_p - z_q)).sum(dim=1)
-        m_p = m_p_new
-
         m_q_new = torch.maximum(m_q, z_q.max(dim=1).values)
-        beta = torch.exp(m_q - m_q_new)
+        alpha_p = torch.exp(m_p - m_p_new)
+        alpha_q = torch.exp(m_q - m_q_new)
+        dp = m_p - m_p_new
+        dq = m_q - m_q_new
+
+        # Re-center the accumulated sums on the new maxima. Keeping the
+        # weighted logit difference centered means a large shared logit offset
+        # cancels in ``dp - dq`` instead of losing precision inside the
+        # rounded log-sum-exp values.
+        acc = alpha_p * (acc + torch.where(s_p > 0, s_p * (dp - dq), torch.zeros_like(s_p)))
+        acc_q = alpha_q * (acc_q + torch.where(s_q > 0, s_q * (dq - dp), torch.zeros_like(s_q)))
+        s_p = s_p * alpha_p
+        s_q = s_q * alpha_q
+
+        w_p = torch.exp(z_p - m_p_new[:, None])
         w_q = torch.exp(z_q - m_q_new[:, None])
-        s_q = s_q * beta + w_q.sum(dim=1)
-        acc_q = acc_q * beta + (w_q * (z_q - z_p)).sum(dim=1)
+        diff = (z_p - m_p_new[:, None]) - (z_q - m_q_new[:, None])
+        s_p = s_p + w_p.sum(dim=1)
+        s_q = s_q + w_q.sum(dim=1)
+        acc = acc + (w_p * diff).sum(dim=1)
+        acc_q = acc_q - (w_q * diff).sum(dim=1)
+        m_p = m_p_new
         m_q = m_q_new
 
-    lse_p = m_p + torch.log(s_p)
-    lse_q = m_q + torch.log(s_q)
-    kl_pq = acc / s_p + lse_q - lse_p
-    kl_qp = acc_q / s_q + lse_p - lse_q
+    log_s_p = torch.log(s_p)
+    log_s_q = torch.log(s_q)
+    lse_p = m_p + log_s_p
+    lse_q = m_q + log_s_q
+    kl_pq = acc / s_p + (log_s_q - log_s_p)
+    kl_qp = acc_q / s_q + (log_s_p - log_s_q)
 
     if return_both:
         return kl_pq, kl_qp, lse_p, lse_q

@@ -87,3 +87,72 @@ def test_identical_distributions_have_zero_kl():
     weight = torch.randn(53, 16, device=device)
     kl, _, _ = flash_kl(hidden, weight, hidden, weight)
     torch.testing.assert_close(kl, torch.zeros(6, device=device), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("is_reverse", [False, True])
+def test_large_shared_logit_offset_is_centered(is_reverse):
+    # Both distributions are uniform. At 2**27 float32 rounds
+    # lse_q = 2**27 + log(2) up to 2**27, so KL has to be assembled from
+    # centered terms instead of subtracting the log-sum-exp values.
+    pytest.importorskip("triton")
+    from verl.workers.kernel.flash_kl.triton import flash_kl
+
+    hidden = torch.tensor([[1.0]], device="cuda", dtype=torch.float32)
+    weight_p = torch.tensor([[0.0], [0.0]], device="cuda", dtype=torch.float32)
+    weight_q = torch.tensor([[2.0**27], [2.0**27]], device="cuda", dtype=torch.float32)
+
+    kl, _, _ = flash_kl(hidden, weight_p, hidden, weight_q, is_reverse=is_reverse)
+    torch.testing.assert_close(kl, torch.zeros(1, device="cuda"), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("is_reverse", [False, True])
+def test_representable_large_offset_keeps_small_logit_spread(is_reverse):
+    # z_p = [0, 1] and z_q = [2**21, 2**21 + 1]: float32 lse values sit on a
+    # 0.25 grid at this offset, yet both distributions are identical.
+    pytest.importorskip("triton")
+    from verl.workers.kernel.flash_kl.triton import flash_kl
+
+    hidden = torch.tensor([[1.0, 0.0]], device="cuda", dtype=torch.float32)
+    weight_p = torch.tensor([[0.0, 1.0], [1.0, 0.0]], device="cuda", dtype=torch.float32)
+    weight_q = weight_p + 2.0**21
+
+    kl, _, _ = flash_kl(hidden, weight_p, hidden, weight_q, is_reverse=is_reverse)
+    torch.testing.assert_close(kl, torch.zeros(1, device="cuda"), atol=1e-5, rtol=0)
+
+
+def test_float32_inputs_keep_full_precision():
+    # tl.dot defaults to TF32 for float32 inputs, which drops the 2**-12
+    # increments below and returns KL == 0 instead of ~0.110944.
+    pytest.importorskip("triton")
+    from verl.workers.kernel.flash_kl.triton import flash_kl
+
+    hidden = torch.ones(1, 8192, device="cuda", dtype=torch.float32)
+    hidden[:, 1::2] = -1.0
+    weight_p = torch.ones(2, 8192, device="cuda", dtype=torch.float32)
+    weight_p[1, 0::2] = 1.0 + 2.0**-12
+    weight_q = torch.ones(2, 8192, device="cuda", dtype=torch.float32)
+
+    kl, lse_p, _ = flash_kl(hidden, weight_p, hidden, weight_q)
+    ref_kl, ref_lse_p, _ = flash_kl_reference(hidden, weight_p, hidden, weight_q)
+    torch.testing.assert_close(kl, ref_kl, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(lse_p, ref_lse_p, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(kl, torch.full_like(kl, 0.110944), atol=1e-4, rtol=0)
+
+
+def test_large_vocab_offsets_do_not_overflow_int32():
+    # Row 131072 * stride 16384 = 2**31 would wrap in int32 and read out of
+    # bounds; the kernel must widen offsets to int64.
+    pytest.importorskip("triton")
+    from verl.workers.kernel.flash_kl.triton import flash_kl
+
+    vocab_size, hidden_size = 131073, 16384
+    if torch.cuda.get_device_properties(0).total_memory < 16 * 1024**3:
+        pytest.skip("needs ~9 GiB for the two weight matrices")
+
+    device = "cuda"
+    hidden = torch.zeros(4, hidden_size, device=device, dtype=torch.bfloat16)
+    weight_p = torch.zeros(vocab_size, hidden_size, device=device, dtype=torch.bfloat16)
+    weight_q = torch.zeros(vocab_size, hidden_size, device=device, dtype=torch.bfloat16)
+
+    kl, _, _ = flash_kl(hidden, weight_p, hidden, weight_q)
+    torch.testing.assert_close(kl, torch.zeros(4, device=device), atol=1e-5, rtol=0)

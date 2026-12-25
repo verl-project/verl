@@ -81,3 +81,33 @@ def test_reference_is_chunk_size_invariant():
         out = flash_kl_reference(hidden_p, weight_p, hidden_q, weight_q, chunk_size=chunk_size)
         for a, b in zip(base, out, strict=True):
             torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 1024])
+def test_large_shared_logit_offset_is_centered(chunk_size):
+    # Both distributions are uniform. At 2**27 float32 rounds
+    # lse_q = 2**27 + log(2) up to 2**27, so KL has to be assembled from
+    # centered terms instead of subtracting the log-sum-exp values.
+    hidden = torch.tensor([[1.0]])
+    weight_p = torch.tensor([[0.0], [0.0]])
+    weight_q = torch.tensor([[2.0**27], [2.0**27]])
+
+    kl_pq, kl_qp, _, _ = flash_kl_reference(hidden, weight_p, hidden, weight_q, chunk_size=chunk_size, return_both=True)
+
+    torch.testing.assert_close(kl_pq, torch.zeros(1), atol=1e-5, rtol=0)
+    torch.testing.assert_close(kl_qp, torch.zeros(1), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 1024])
+def test_representable_large_offset_keeps_small_logit_spread(chunk_size):
+    # z_p = [0, 1] and z_q = [2**21, 2**21 + 1]: the offset is large enough
+    # that float32 lse values sit on a 0.25 grid, but both distributions are
+    # identical, so both KL directions must still be zero.
+    hidden = torch.tensor([[1.0, 0.0]])
+    weight_p = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+    weight_q = weight_p + 2.0**21
+
+    kl_pq, kl_qp, _, _ = flash_kl_reference(hidden, weight_p, hidden, weight_q, chunk_size=chunk_size, return_both=True)
+
+    torch.testing.assert_close(kl_pq, torch.zeros(1), atol=1e-5, rtol=0)
+    torch.testing.assert_close(kl_qp, torch.zeros(1), atol=1e-5, rtol=0)
