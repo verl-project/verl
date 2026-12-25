@@ -13,6 +13,8 @@
 # limitations under the License.
 """The FSDP engine exports weights under the names and shapes of the checkpoint they were loaded from."""
 
+import json
+import shutil
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -110,6 +112,23 @@ def test_exported_weights_equal_the_checkpoint(checkpoint, monkeypatch, merge_lo
     assert weights.keys() == expected.keys()
     for name, tensor in weights.items():
         torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+
+
+def test_records_a_checkpoint_given_as_model_id(checkpoint, tmp_path, monkeypatch):
+    """The index beside the single file is what an earlier ``save_pretrained`` with more files leaves."""
+    _, model = checkpoint
+    expected = model.__dict__.pop("_checkpoint_sources", None)
+    cache = tmp_path / "models--org--name"
+    shutil.copytree(tmp_path, cache / "snapshots" / "0")
+    index = {"weight_map": {"lm_head.weight": "model-00001-of-00002.safetensors"}}
+    (cache / "snapshots" / "0" / "model.safetensors.index.json").write_text(json.dumps(index))
+    (cache / "refs").mkdir()
+    (cache / "refs" / "main").write_text("0")
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(tmp_path))
+
+    record_checkpoint_sources(model, "org/name")
+
+    assert getattr(model, "_checkpoint_sources", None) == expected
 
 
 def test_lora_base_weights_equal_the_checkpoint(checkpoint):

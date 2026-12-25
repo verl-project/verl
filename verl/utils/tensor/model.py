@@ -25,6 +25,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Optional
 
+import huggingface_hub
 import numpy as np
 import torch
 from safetensors import safe_open
@@ -242,6 +243,17 @@ def compute_position_id_with_mask(mask):
     return torch.clip(torch.cumsum(mask, dim=-1) - 1, min=0, max=None)
 
 
+def _checkpoint_file(checkpoint_path: str, name: str) -> Optional[str]:
+    """The path of a file in a checkpoint folder or in the cache of a model ID, None if there is no such file."""
+    if os.path.isdir(checkpoint_path):
+        file = os.path.join(checkpoint_path, name)
+        return file if os.path.exists(file) else None
+    try:
+        return huggingface_hub.hf_hub_download(checkpoint_path, name, local_files_only=True)
+    except FileNotFoundError:
+        return None
+
+
 def record_checkpoint_sources(model: PreTrainedModel, checkpoint_path: str) -> None:
     """Record which tensors of its checkpoint each parameter of a freshly loaded ``model`` comes from.
 
@@ -253,14 +265,14 @@ def record_checkpoint_sources(model: PreTrainedModel, checkpoint_path: str) -> N
     conversions = getattr(model, "_weight_conversions", None)
     if not conversions:
         return
-    index_file = os.path.join(checkpoint_path, "model.safetensors.index.json")
-    weights_file = os.path.join(checkpoint_path, "model.safetensors")
-    if os.path.exists(index_file):
+    weights_file = _checkpoint_file(checkpoint_path, "model.safetensors")
+    index_file = _checkpoint_file(checkpoint_path, "model.safetensors.index.json")
+    if weights_file:  # transformers prefers it too: save_pretrained leaves the index of an earlier save
+        weights_files = [weights_file]
+    elif index_file:
         with open(index_file) as f:
             files = sorted(set(json.load(f)["weight_map"].values()))
-        weights_files = [os.path.join(checkpoint_path, file) for file in files]
-    elif os.path.exists(weights_file):
-        weights_files = [weights_file]
+        weights_files = [os.path.join(os.path.dirname(index_file), file) for file in files]
     else:
         return
 
