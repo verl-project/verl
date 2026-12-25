@@ -136,8 +136,11 @@ def test_build_process_group_fails_fast_when_init_stalls(ray_local, monkeypatch,
     manager.actor_wg = _FakeWorkerGroup(world_size=2, stall_init=stalled_side == "actor")
     rollout = _FakeWorkerGroup(world_size=2, stall_init=stalled_side == "rollout")
 
+    start = time.monotonic()
     with pytest.raises(CheckpointEngineInitError):
         manager.build_process_group(rollout)
+    # Well above the 0.5s bound for slow CI, well below the 10s stall.
+    assert time.monotonic() - start < 5
 
 
 if __name__ == "__main__":

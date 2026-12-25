@@ -91,7 +91,7 @@ def wait_for_group_init(refs: list, *, timeout_s: float | None = None) -> Any:
     except ray.exceptions.GetTimeoutError as e:
         raise CheckpointEngineInitError(
             f"checkpoint-engine process-group init did not complete within "
-            f"{timeout_s:.0f}s; the first weight sync appears hung (verl issue "
-            f"#6967). Aborting instead of hanging indefinitely. If this was a "
+            f"{timeout_s:.0f}s; the weight sync appears hung (verl issue #6967). "
+            f"Aborting instead of hanging indefinitely. If this was a "
             f"slow-but-healthy init, raise {INIT_TIMEOUT_ENV}."
         ) from e
