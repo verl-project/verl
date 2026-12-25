@@ -45,8 +45,8 @@ def create_box_source(model: torch.nn.Module, cfg, *, for_layout: bool, is_engra
             check_plannable(model)
         except RuntimeError as exc:
             logger.warning("Skipping vLLM load plan: %s", exc)
-        else:
-            return PlanLoadsSource(model)
+            return None
+        return PlanLoadsSource(model)
 
     if (
         for_layout
@@ -66,6 +66,10 @@ def create_box_source(model: torch.nn.Module, cfg, *, for_layout: bool, is_engra
     return None
 
 
+class LoadPlanError(RuntimeError):
+    """Incoming weights cannot be loaded using the agreed checkpoint manifest."""
+
+
 class PlanLoadsSource(BoxSource):
     """Learn the manifest from IPC or accept a manifest from a pull receiver.
 
@@ -79,7 +83,8 @@ class PlanLoadsSource(BoxSource):
         super().__init__(model)
         self.metadata = {meta.name: meta for meta in metadata}
         self.plan = None
-        self.pending = not self.metadata
+        self.fixed_manifest = bool(self.metadata)
+        self.pending = True
         self._layout = None
         self._next_layout = None
         self._targets = {}
@@ -119,7 +124,7 @@ class PlanLoadsSource(BoxSource):
                 continue  # reshaping with a copy would silently lose the write
             boxes[name] = box
 
-        if not self.pending and self.plan is not None and boxes != self.boxes:
+        if not self.pending and boxes != self.boxes:
             raise RuntimeError("vLLM checkpoint slices changed after planning; restart weight sync")
         # Keep the binding provisional until the outer finish_reload succeeds.
         # A failed attempt never calls end(), so a retry must trace again.
@@ -132,6 +137,14 @@ class PlanLoadsSource(BoxSource):
             return self._targets
         return {n: self._targets[n] for n in names if n in self._targets}
 
+    def _copy_slice(self, name: str, target: torch.Tensor, tensor: torch.Tensor) -> None:
+        expected = self.metadata[name].dtype
+        if tensor.dtype != expected:
+            raise LoadPlanError(
+                f"Checkpoint slice {name} has dtype {tensor.dtype}, expected {expected}. Restart weight sync."
+            )
+        super()._copy_slice(name, target, tensor)
+
     def mark_loaded(self, name: str) -> None:
         from vllm.model_executor.model_loader.reload.direct import mark_loaded
 
@@ -142,13 +155,15 @@ class PlanLoadsSource(BoxSource):
         from vllm.distributed.weight_transfer.base import ParamMeta
         from vllm.model_executor.model_loader.reload import load_planned
 
-        if self.pending:
+        if self.pending and not self.fixed_manifest:
             for name, tensor in weights:
                 self._learning[name] = ParamMeta(name, tensor.dtype, tuple(tensor.shape))
         if self.plan is not None and not self._invalidated:
             for name, tensor in weights:
                 meta = self.metadata.get(name)
                 if meta is None or meta.shape != tensor.shape or meta.dtype != tensor.dtype:
+                    if self.fixed_manifest:
+                        raise LoadPlanError(f"Checkpoint metadata changed for {name}. Restart weight sync.")
                     logger.warning("vLLM load plan metadata changed for %s, reverting to load_weights", name)
                     self._invalidated = True
                     break
@@ -158,9 +173,10 @@ class PlanLoadsSource(BoxSource):
         self.model.load_weights(weights)
 
     def end(self) -> None:
-        # IPC sends whole tensors until publication. Never advertise slices from
-        # a stale manifest if the stream changed during the first trace.
-        if self.pending and self._learning != self.metadata:
+        # During warm-up we saw a complete manifest. A later change may occur
+        # mid-stream, so learn a fresh manifest on the next full update.
+        if self._invalidated or (self.pending and not self.fixed_manifest and self._learning != self.metadata):
+            self.pending = True
             self.metadata, self._learning = self._learning, {}
             self.plan = self._layout = None
             self.boxes.clear()

@@ -30,6 +30,7 @@ class BoxSource:
 
     name = "none"
     pending = False
+    fixed_manifest = False  # Set once the sender can rely on the advertised slices.
 
     def __init__(self, model: torch.nn.Module):
         self.model = model
@@ -58,6 +59,10 @@ class BoxSource:
     def mark_loaded(self, name: str) -> None:
         """Report an out-of-loader write to a backend tracking reload completeness."""
 
+    def _copy_slice(self, name: str, target: torch.Tensor, tensor: torch.Tensor) -> None:
+        target.copy_(tensor)
+        self.mark_loaded(name)
+
     @torch.no_grad()
     def apply(self, weights: list[Weight], names: frozenset[str] | None = None) -> list[Weight]:
         """Copy received slices and return the whole tensors for the backend loader."""
@@ -68,8 +73,7 @@ class BoxSource:
             if target is None or target.shape != tensor.shape:
                 whole.append((name, tensor))
             else:
-                target.copy_(tensor)
-                self.mark_loaded(name)
+                self._copy_slice(name, target, tensor)
         return whole
 
     def load_weights(self, weights: list[Weight]) -> None:

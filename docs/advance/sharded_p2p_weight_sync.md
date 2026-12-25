@@ -151,10 +151,12 @@ Use a stable checkpoint stream. This option defaults to off.
    P2P has no per-name skip marker, so vLLM skips unused names on receipt.
 
 The worker rebinds views if storage moves. Changed boxes require restarting weight sync.
-If full-tensor metadata changes, the regular loader handles the affected bucket and remaining
-whole tensors in that update. Other IPC users can reuse the plan with whole tensors throughout.
-Layerwise reload, LoRA, speculative decoding, Engram and configurations rejected by
-``check_plannable`` keep their existing paths.
+Before slices are advertised, a change to whole-tensor metadata sends the affected and remaining
+buckets through the regular loader. The worker then learns a fresh manifest. Once slices are
+advertised, a checkpoint dtype or shape change requires restarting weight sync. The destination
+dtype can still differ from the checkpoint dtype when the native plan calls for a conversion.
+If ``check_plannable`` rejects the requested plan (for example, under Layerwise Reload), the
+worker requests whole tensors. The default bake path is unchanged when the option is off.
 
 ## Limitations and roadmap
 

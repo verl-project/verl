@@ -179,6 +179,7 @@ class vLLMColocateWorkerExtension:
     _is_engram_model: bool = False
     _engram_weights_loaded: bool = False
     _box_source: BoxSource | None = None
+    _box_source_miss: tuple[torch.nn.Module, bool] | None = None
     _rank_local_names: frozenset[str] = frozenset()
 
     def __new__(cls, **kwargs):
@@ -360,9 +361,14 @@ class vLLMColocateWorkerExtension:
             if self._rank_local_names:
                 raise RuntimeError("Model changed after negotiating TP slices; restart weight sync")
 
+        # A plain IPC miss must still allow a subsequent ownership query to bake.
+        miss = self._box_source_miss
+        if miss is not None and miss[0] is model and (not for_layout or miss[1]):
+            return None
         self._box_source = vllm_box_source.create_box_source(
             model, self.model_runner.vllm_config, for_layout=for_layout, is_engram=self._is_engram_model
         )
+        self._box_source_miss = (model, for_layout) if self._box_source is None else None
         return self._box_source
 
     def update_weights_from_ipc(
@@ -395,9 +401,12 @@ class vLLMColocateWorkerExtension:
             pin_memory = is_pin_memory_available()
 
         received_engram_from_ipc = False
+        plan_error = None
 
         def on_bucket_received(weights: list[tuple[str, torch.Tensor]], is_last: bool) -> None:
-            nonlocal received_engram_from_ipc
+            nonlocal received_engram_from_ipc, plan_error
+            if plan_error is not None:
+                return
             if lora_weights is not None:
                 # Copy: add_lora keeps these past the callback (reused IPC buffer, #6454). One CPU block per
                 # bucket in vLLM's LoRA dtype turns vLLM's per-tensor cast and pin_memory into no-ops.
@@ -427,12 +436,16 @@ class vLLMColocateWorkerExtension:
                 and any(is_engram_table_param(name) for name, _ in weights)
             ):
                 received_engram_from_ipc = True
-            self._update_weights(
-                weights,
-                peft_config=peft_config,
-                base_sync_done=base_sync_done,
-                box_source=source,
-            )
+            try:
+                self._update_weights(
+                    weights,
+                    peft_config=peft_config,
+                    base_sync_done=base_sync_done,
+                    box_source=source,
+                )
+            except vllm_box_source.LoadPlanError as exc:
+                # Let the sender finish its ACKs without retaining IPC tensor views.
+                plan_error = str(exc)
 
         reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
         with reload_context as copy_bucket_views:
@@ -448,9 +461,14 @@ class vLLMColocateWorkerExtension:
                     source.begin()
             except Exception:
                 # Planning failed before the sender received its first ACK.
-                receiver.receive_weights(on_bucket_received=lambda weights, is_last: None)
+                try:
+                    receiver.receive_weights(on_bucket_received=lambda weights, is_last: None)
+                except Exception:
+                    logger.warning("Failed to drain IPC buckets after load plan failure", exc_info=True)
                 raise
             receiver.receive_weights(on_bucket_received=on_bucket_received)
+            if plan_error is not None:
+                raise vllm_box_source.LoadPlanError(plan_error)
             if lora_weights is None:
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
 
@@ -581,6 +599,7 @@ class vLLMColocateWorkerExtension:
             elif slices := source.slices:
                 out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
                 out["slices"] = slices
+                source.fixed_manifest = True
                 self._rank_local_names = frozenset(slices)
         return out
 
