@@ -245,8 +245,8 @@ class NPUQwen3VLMoeTextExperts(nn.Module):
     ) -> torch.Tensor:
         """
         Reuse training's routed SwiGLU path for SiLU evaluation with matching
-        FP16 or BF16 inputs and weights. Otherwise keep the dense path and its
-        autocast behavior.
+        FP16 or BF16 inputs and weights and int64 routing indices. Otherwise
+        keep the dense path and its autocast behavior.
 
         Args:
             hidden_states (torch.Tensor): (batch_size * token_num, hidden_size)
@@ -259,6 +259,7 @@ class NPUQwen3VLMoeTextExperts(nn.Module):
         hidden_states = hidden_states.reshape(-1, self.hidden_size)  # (num_tokens, hidden_size)
         if self.training or (
             self.use_swiglu
+            and router_indices.dtype == torch.int64
             and hidden_states.dtype in (torch.float16, torch.bfloat16)
             and hidden_states.dtype == self.gate_up_proj.dtype == self.down_proj.dtype == routing_weights.dtype
         ):

@@ -25,16 +25,17 @@ from transformers.activations import ACT2FN
 
 
 @pytest.mark.parametrize(
-    ("activation", "input_dtype", "weight_dtype", "routed"),
+    ("activation", "input_dtype", "weight_dtype", "index_dtype", "routed"),
     [
-        ("silu", torch.bfloat16, torch.bfloat16, True),
-        ("silu", torch.float16, torch.float16, True),
-        ("gelu", torch.bfloat16, torch.bfloat16, False),
-        ("silu", torch.float32, torch.float32, False),
-        ("silu", torch.float32, torch.bfloat16, False),
+        ("silu", torch.bfloat16, torch.bfloat16, torch.int64, True),
+        ("silu", torch.float16, torch.float16, torch.int64, True),
+        ("silu", torch.bfloat16, torch.bfloat16, torch.int32, False),
+        ("gelu", torch.bfloat16, torch.bfloat16, torch.int64, False),
+        ("silu", torch.float32, torch.float32, torch.int64, False),
+        ("silu", torch.float32, torch.bfloat16, torch.int64, False),
     ],
 )
-def test_qwen3_vl_expert_eval(monkeypatch, activation, input_dtype, weight_dtype, routed):
+def test_qwen3_vl_expert_eval(monkeypatch, activation, input_dtype, weight_dtype, index_dtype, routed):
     """Eval must preserve the dense result and only route compatible SiLU inputs."""
     rows = []
 
@@ -74,7 +75,7 @@ def test_qwen3_vl_expert_eval(monkeypatch, activation, input_dtype, weight_dtype
     with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=input_dtype != weight_dtype):
         for param in layer.parameters():
             param.normal_(std=0.2, generator=generator)
-        actual = layer(x, weights, indices)
+        actual = layer(x, weights, indices.to(index_dtype))
         gate, up = (x.flatten(0, 1) @ layer.gate_up_proj).chunk(2, dim=-1)
         projected = (ACT2FN[activation](gate) * up) @ layer.down_proj
         expected = (projected * weights.T.unsqueeze(-1)).sum(0).view_as(x)
