@@ -21,7 +21,6 @@ import platform
 import re
 import signal
 import threading
-import traceback
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
@@ -29,7 +28,7 @@ from typing import Any, Literal, Optional, get_args
 import torch
 from vllm.outputs import RequestOutput
 
-from verl.utils.distributed.device import get_device_name, is_cuda_available, is_npu_available
+from verl.utils.distributed.device import get_device_name, is_npu_available
 from verl.utils.tokenizer import get_processor_token_id
 from verl.workers.rollout.box_source import BoxSource
 from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest, VLLMHijack, resolve_weight_name
@@ -46,7 +45,7 @@ from verl.workers.rollout.vllm.patch.quant_patch import (
     reset_uncalibrated_kv_cache_scales,
 )
 from verl.workers.rollout.vllm.patch.rocm_patch import rocm_weight_reload
-from verl.workers.rollout.vllm.utils.box_source import PlanLoadsSource
+from verl.workers.rollout.vllm.utils import box_source as vllm_box_source
 from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
 from verl.workers.rollout.vllm.utils.engram import (
     extract_engram_layer_ids,
@@ -179,6 +178,7 @@ class vLLMColocateWorkerExtension:
     _nvfp4_per_token_config = None
     _is_engram_model: bool = False
     _engram_weights_loaded: bool = False
+    _box_source: BoxSource | None = None
     _rank_local_names: frozenset[str] = frozenset()
 
     def __new__(cls, **kwargs):
@@ -354,57 +354,16 @@ class vLLMColocateWorkerExtension:
     def _get_box_source(self, *, for_layout: bool = False) -> BoxSource | None:
         """Select one worker-local source for both ownership queries and IPC updates."""
         model = self.model_runner.model
-        source = getattr(self, "_box_source", None)
-        if source is not None:
-            if source.model is model:
-                return source
+        if self._box_source is not None:
+            if self._box_source.model is model:
+                return self._box_source
             if self._rank_local_names:
                 raise RuntimeError("Model changed after negotiating TP slices; restart weight sync")
-            self._box_source = None
 
-        cfg = self.model_runner.vllm_config
-        extra = getattr(cfg, "additional_config", None)
-        if (
-            isinstance(extra, Mapping)
-            and extra.get("use_load_plan", False)
-            and is_cuda_available
-            and not is_npu_available
-            and torch.version.hip is None
-            and getattr(cfg, "lora_config", None) is None
-            and cfg.speculative_config is None
-            and not self._is_engram_model
-        ):
-            from vllm.model_executor.model_loader.reload import check_plannable
-
-            try:
-                check_plannable(model)
-            except RuntimeError as exc:
-                logger.warning("Skipping vLLM load plan: %s", exc)
-            else:
-                self._box_source = PlanLoadsSource(model)
-                return self._box_source
-
-        # The PyTorch dry run only serves plain TP models with local safetensors.
-        # Ordinary IPC does not need it unless the trainer asks for ownership.
-        if (
-            for_layout
-            and cfg.parallel_config.tensor_parallel_size > 1
-            and cfg.parallel_config.pipeline_parallel_size == 1
-            and cfg.quant_config is None
-            and cfg.lora_config is None
-            and cfg.speculative_config is None
-            and os.path.isdir(cfg.model_config.model)
-        ):
-            from vllm.model_executor.model_loader.reload import direct
-
-            from verl.workers.rollout.rank_local_bake import RankLocalBakeSource, bake
-
-            # vLLM 0.35 tracks direct writes by parameter name. 0.34 has no hook.
-            self._box_source = RankLocalBakeSource(
-                model, bake(model, cfg.model_config.model), mark_loaded=getattr(direct, "mark_loaded", None)
-            )
-            return self._box_source
-        return None
+        self._box_source = vllm_box_source.create_box_source(
+            model, self.model_runner.vllm_config, for_layout=for_layout, is_engram=self._is_engram_model
+        )
+        return self._box_source
 
     def update_weights_from_ipc(
         self,
@@ -475,22 +434,8 @@ class vLLMColocateWorkerExtension:
                 box_source=source,
             )
 
-        # The sender waits for an ACK per bucket. Drain the stream on the
-        # first loader failure, then raise before finishing the reload.
-        load_error = None
-
-        def consume(weights, is_last):
-            nonlocal load_error
-            if load_error is None:
-                try:
-                    on_bucket_received(weights, is_last)
-                except Exception:
-                    # Traceback frames (including chained exceptions) retain IPC views.
-                    load_error = RuntimeError(f"Failed to load weight bucket:\n{traceback.format_exc()}")
-
         reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
         with reload_context as copy_bucket_views:
-            source = None
             receiver = BucketedWeightReceiver(
                 zmq_handle=self._get_zmq_handle(),
                 device=device,
@@ -498,15 +443,14 @@ class vLLMColocateWorkerExtension:
                 copy_bucket_views=copy_bucket_views,
             )
             try:
-                if peft_config is None:
-                    source = self._get_box_source()
+                source = self._get_box_source() if peft_config is None else None
                 if source is not None:
                     source.begin()
-            except Exception as exc:
-                load_error = exc
-            receiver.receive_weights(on_bucket_received=consume)
-            if load_error is not None:
-                raise load_error
+            except Exception:
+                # Planning failed before the sender received its first ACK.
+                receiver.receive_weights(on_bucket_received=lambda weights, is_last: None)
+                raise
+            receiver.receive_weights(on_bucket_received=on_bucket_received)
             if lora_weights is None:
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
 

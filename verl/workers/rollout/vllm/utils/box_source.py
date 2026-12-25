@@ -14,13 +14,56 @@
 """Adapt the native vLLM direct reload plan to verl's BoxSource."""
 
 import logging
-from collections.abc import Iterable
+import os
+from collections.abc import Iterable, Mapping
 
 import torch
 
+from verl.utils.distributed.device import is_cuda_available, is_npu_available
 from verl.workers.rollout.box_source import BoxSource, Weight
 
 logger = logging.getLogger(__name__)
+
+
+def create_box_source(model: torch.nn.Module, cfg, *, for_layout: bool, is_engram: bool) -> BoxSource | None:
+    """Prefer a native plan when requested. Only ownership queries need a bake."""
+    if getattr(cfg, "lora_config", None) is not None or getattr(cfg, "speculative_config", None) is not None:
+        return None
+
+    extra = getattr(cfg, "additional_config", None)
+    if (
+        isinstance(extra, Mapping)
+        and extra.get("use_load_plan", False)
+        and is_cuda_available
+        and not is_npu_available
+        and torch.version.hip is None
+        and not is_engram
+    ):
+        from vllm.model_executor.model_loader.reload import check_plannable
+
+        try:
+            check_plannable(model)
+        except RuntimeError as exc:
+            logger.warning("Skipping vLLM load plan: %s", exc)
+        else:
+            return PlanLoadsSource(model)
+
+    if (
+        for_layout
+        and cfg.parallel_config.tensor_parallel_size > 1
+        and cfg.parallel_config.pipeline_parallel_size == 1
+        and cfg.quant_config is None
+        and os.path.isdir(cfg.model_config.model)
+    ):
+        from vllm.model_executor.model_loader.reload import direct
+
+        from verl.workers.rollout.rank_local_bake import RankLocalBakeSource, bake
+
+        # vLLM 0.35 tracks direct writes by parameter name. 0.34 has no hook.
+        return RankLocalBakeSource(
+            model, bake(model, cfg.model_config.model), mark_loaded=getattr(direct, "mark_loaded", None)
+        )
+    return None
 
 
 class PlanLoadsSource(BoxSource):

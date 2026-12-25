@@ -15,7 +15,6 @@
 import importlib.util
 import sys
 import types
-import weakref
 from collections import namedtuple
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -1133,21 +1132,12 @@ def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local, i
     )
 
 
-def test_rank_local_bake_apply_accepts_an_iterator():
-    from verl.workers.rollout import rank_local_bake as bake
-
-    model = torch.nn.Linear(4, 2, bias=False)
-    plan = bake.RankLocalPlan(scatters={"shard": bake.Scatter("weight", 0, (2, 4), (4, 1))})
-    weights = [("shard", torch.ones(2, 4)), ("whole", torch.zeros(4))]
-    assert bake.apply(model, plan, iter(weights)) == weights[1:]
-    torch.testing.assert_close(model.weight, torch.ones_like(model.weight))
-
-
 def test_ipc_load_plan_switches_from_whole_to_rank_local(monkeypatch):
     """Two full updates learn and trace the manifest before P2P can send TP slices."""
     events = []
     _install_fake_reload(monkeypatch, events)
-    monkeypatch.setattr(_vllm_rollout_utils, "is_cuda_available", True)
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_cuda_available", True)
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_npu_available", False)
     monkeypatch.setattr(torch.version, "hip", None)
     reload = sys.modules["vllm.model_executor.model_loader.reload"]
     reload.check_plannable = Mock()
@@ -1258,7 +1248,7 @@ def test_plan_loads_source_with_explicit_metadata(monkeypatch):
     }
     reload.plan_loads = Mock(return_value=types.SimpleNamespace(get_boxes=parts.get, get_dest=dest.get))
     metadata = [types.SimpleNamespace(name=n, shape=(4, 8), dtype=torch.float32) for n in parts]
-    source = _vllm_rollout_utils.PlanLoadsSource(model, metadata)
+    source = _vllm_rollout_utils.vllm_box_source.PlanLoadsSource(model, metadata)
     source.begin()
     assert source.boxes == {"skip": None, "col": ((0, 4), (4, 4))}
     assert source.slices == {"col": {"full_shape": [4, 8], "box": [[0, 4], [4, 4]]}}
@@ -1307,46 +1297,6 @@ def test_ipc_load_plan_failure_does_not_publish_cache(monkeypatch):
     loader.end.assert_not_called()
 
 
-@pytest.mark.parametrize("fail_at", [0, 1])
-def test_ipc_acknowledges_buckets_after_loader_failure(monkeypatch, fail_at):
-    events = []
-    _install_fake_reload(monkeypatch, events)
-    worker = object.__new__(vLLMColocateWorkerExtension)
-    worker.device = torch.device("cpu")
-    worker.model_runner = _FakeModelRunner(_ToyModel())
-    worker.model_runner.vllm_config.model_config = None
-    source = Mock()
-    loads = []
-
-    def load_weights(weights):
-        loads.append(weakref.ref(weights[0][1]))
-        if len(loads) == fail_at + 1:
-            try:
-                raise ValueError("copy failed")
-            except ValueError as exc:
-                raise RuntimeError("bad destination") from exc
-
-    source.load_weights = load_weights
-    monkeypatch.setattr(worker, "_get_box_source", lambda: source)
-    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
-
-    def receive_weights(on_bucket_received):
-        for last in (False, True):
-            on_bucket_received([("a", torch.ones(1))], last)
-            assert loads[-1]() is None
-            events.append("ack")
-
-    receiver = Mock()
-    receiver.receive_weights.side_effect = receive_weights
-    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Mock(return_value=receiver))
-    with pytest.raises(RuntimeError, match="bad destination") as error:
-        worker.update_weights_from_ipc()
-    assert "copy failed" in str(error.value)
-    assert events == ["start_reload", "ack", "ack"]
-    assert len(loads) == fail_at + 1
-    source.end.assert_not_called()
-
-
 def test_load_plan_retry_traces_again_and_relearns_changed_manifest(monkeypatch):
     _install_fake_reload(monkeypatch, [])
     reload = sys.modules["vllm.model_executor.model_loader.reload"]
@@ -1357,7 +1307,7 @@ def test_load_plan_retry_traces_again_and_relearns_changed_manifest(monkeypatch)
     monkeypatch.setitem(sys.modules, base.__name__, base)
     model = torch.nn.Linear(2, 1, bias=False)
     model.load_weights = Mock()
-    source = _vllm_rollout_utils.PlanLoadsSource(model)
+    source = _vllm_rollout_utils.vllm_box_source.PlanLoadsSource(model)
     weights = [("proj", torch.arange(4, dtype=torch.float32))]
     reload.load_planned = Mock()
 
@@ -1390,7 +1340,7 @@ def test_load_plan_retry_traces_again_and_relearns_changed_manifest(monkeypatch)
 
 def test_ipc_load_plan_eligibility(monkeypatch):
     _install_fake_reload(monkeypatch, [])
-    monkeypatch.setattr(_vllm_rollout_utils, "is_cuda_available", True)
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_cuda_available", True)
     monkeypatch.setattr(torch.version, "hip", None)
     reload = sys.modules["vllm.model_executor.model_loader.reload"]
     reload.check_plannable = Mock(side_effect=RuntimeError("EPLB is not supported"))
@@ -1401,10 +1351,10 @@ def test_ipc_load_plan_eligibility(monkeypatch):
     worker.model_runner.vllm_config.lora_config = object()
     assert worker._get_box_source() is None
     worker.model_runner.vllm_config.lora_config = None
-    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", True)
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_npu_available", True)
     assert worker._get_box_source() is None
     reload.check_plannable.assert_not_called()
-    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_npu_available", False)
     assert worker._get_box_source() is None
     reload.check_plannable.assert_called_once_with(worker.model_runner.model)
 

@@ -181,8 +181,3 @@ class RankLocalBakeSource(BoxSource):
             param = params[sc.param]
             views[name] = param.detach().as_strided(sc.shape, sc.stride, param.storage_offset() + sc.offset)
         return views
-
-
-def apply(model: torch.nn.Module, plan: RankLocalPlan, weights):
-    """Compatibility entry point for callers with an unbound bake result."""
-    return RankLocalBakeSource(model, plan).apply(list(weights))
