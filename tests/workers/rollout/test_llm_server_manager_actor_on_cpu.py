@@ -1277,10 +1277,14 @@ def test_supervised_pool_state_calls_skip_unsyncable_replicas_and_fail_on_a_reac
     assert calls == []  # the unsyncable sibling was not reached
     asyncio.run(manager.resume_generation_pool(manager.STANDALONE_POOL))
     assert calls == [("resume_generation", 0)]
+    # The calls that drain every replica first keep to the same replicas, step by step.
+    for pool_call, finish in ((manager.sleep_pool, "sleep"), (manager.release_kv_cache_pool, "release_kv_cache")):
+        asyncio.run(pool_call(manager.STANDALONE_POOL))
+        assert calls[-3:] == [("drain", 0), ("disconnect", 0), (finish, 0)]
 
     # Another pool is not supervised: every replica is reached and failures propagate.
     hybrid_calls = _record_pool(manager, manager.HYBRID_POOL)
-    manager._pools[manager.HYBRID_POOL].replicas[0].sleep = fail
+    manager._pools[manager.HYBRID_POOL].replicas[0].sleep_engines = fail
     with pytest.raises(RuntimeError, match="engine gone"):
         asyncio.run(manager.sleep_pool(manager.HYBRID_POOL))
     assert ("sleep", 3) in hybrid_calls  # the failing replica's sibling was reached as well
