@@ -1,7 +1,7 @@
 Adding DeepSeek V4 support
 ==========================
 
-Last updated: 12/23/2026.
+Last updated: 12/25/2026.
 
 This guide describes the DeepSeek-V4-Flash integration for a Megatron actor and
 a vLLM rollout model. Most of the model-specific work is at two boundaries:
@@ -14,23 +14,6 @@ Weight synchronization is required for online training. Router replay is a
 separate feature and is required only when R2 or R3 is enabled. DeepSeek V4
 also needs a few independent compatibility fixes for model construction and
 fused kernels.
-
-Flash Vision with context parallelism
--------------------------------------
-
-For a DeepSeek V4 Flash Vision checkpoint (``vision_dim`` set), register the
-MindSpeed-Bridge Vision provider and set ``DSV4_VISION_RL=1`` before importing it.
-Enable static CP2 on the unfused THD actor with ``context_parallel_size=2``
-and ``context_parallel_algo=kvallgather_cp_algo``.
-
-The provider declares ``packed_cp_layout="contiguous"``. Its ``prepare_packed_images``
-hook receives the original sequences and packed offsets so it can encode each
-image in full and write only the part on this rank. Token IDs, labels and decoder
-outputs follow the same contiguous partition.
-
-On Megatron Core builds without ``PackedSeqParams.cp_partition_mode``, use
-this layout for standard GRPO only. Top-k distillation and score centering
-pack their inputs separately and require that field for contiguous CP.
 
 Synchronizing quantized weights
 -------------------------------
@@ -77,6 +60,23 @@ while leaving the expert layout or scales incorrect. In that case, the visible
 symptom is a severe regression in rollout/actor log-probability correlation.
 A successful load is therefore not sufficient evidence that synchronization
 is correct.
+
+Flash Vision with context parallelism
+-------------------------------------
+
+For a DeepSeek V4 Flash Vision checkpoint (``vision_dim`` set), register the
+MindSpeed-Bridge Vision provider and set ``DSV4_VISION_RL=1`` before importing it.
+Enable static CP2 on the unfused THD actor with ``context_parallel_size=2``
+and ``context_parallel_algo=kvallgather_cp_algo``.
+
+The provider declares ``packed_cp_layout="contiguous"``. Its ``prepare_packed_images``
+hook receives the original sequences and packed offsets so it can encode each
+image in full and write only the part on this rank. Token IDs, labels and decoder
+outputs follow the same contiguous partition.
+
+On Megatron Core builds without ``PackedSeqParams.cp_partition_mode``, use
+this layout for standard GRPO only. Top-k distillation and score centering
+pack their inputs separately and require that field for contiguous CP.
 
 Replaying expert routes
 -----------------------

@@ -18,13 +18,16 @@ import logging
 import math
 import os
 from dataclasses import fields, is_dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from megatron.core import parallel_state as mpu
 from megatron.core.packed_seq_params import PackedSeqParams
 
 from verl.utils.distributed.device import is_npu_available
+
+if TYPE_CHECKING:
+    from megatron.core.transformer.transformer_config import TransformerConfig
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -46,9 +49,15 @@ def _packed_seq_params_supports(field_name: str) -> bool:
     return field_name in getattr(PackedSeqParams, "__dataclass_fields__", {})
 
 
-def get_thd_cp_layout(model, tf_config=None) -> tuple[ContextParallelLayout, bool]:
-    """Return the row layout and whether the backend handles contiguous CP without MCore."""
-    if isinstance(model, (list, tuple)):
+def get_thd_cp_layout(
+    model: torch.nn.Module | list[torch.nn.Module] | tuple[torch.nn.Module, ...] | None,
+    tf_config: "TransformerConfig | None" = None,
+) -> tuple[ContextParallelLayout, bool]:
+    """Read the first model chunk's layout and whether the backend implements contiguous CP.
+
+    Only an explicit backend declaration bypasses MCore's cp_partition_mode requirement.
+    """
+    if isinstance(model, list | tuple):
         model = model[0] if model else None
     layout = getattr(model, "packed_cp_layout", "zigzag")
     if layout == "contiguous":
