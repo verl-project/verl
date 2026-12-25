@@ -1411,9 +1411,26 @@ class LLMServerManager:
         finally:
             call.cancel()  # nothing once the call has ended; ends the local wait if the caller is cancelled
 
+    async def _finish_pool_after_drain(self, name: str, finish_method: str) -> None:
+        """Drain every replica of a pool, disconnect its KV peers, then run ``finish_method``.
+
+        Without ``rollout.fault_tolerance`` this is :func:`finish_replicas_after_drain`. With it
+        each step reaches only the replicas a weight update can use, one replica at a time, so a
+        replica convicted while a step is pending on it is dropped from that step (see
+        :meth:`_call_replica`) and the others still drain, disconnect and finish.
+        """
+        replicas = self._pool(name).replicas
+        supervisor = self.fault_supervisor
+        if name != self.STANDALONE_POOL or supervisor is None:
+            await finish_replicas_after_drain(replicas, finish_method)
+            return
+        reached = [replica for replica in replicas if supervisor.is_syncable(replica)]
+        for step in ("drain_requests", "disconnect_kv_transfer_peers", finish_method):
+            await asyncio.gather(*[self._call_replica(replica, step) for replica in reached if hasattr(replica, step)])
+
     async def sleep_pool(self, name: str) -> None:
         """Sleep the engines of a pool: free weight and KV cache device memory."""
-        await finish_replicas_after_drain(self._pool(name).replicas, "sleep_engines")
+        await self._finish_pool_after_drain(name, "sleep_engines")
 
     async def wake_up_pool(self, name: str) -> None:
         """Wake the engines of a pool: recover KV cache and weights device memory."""
@@ -1434,7 +1451,7 @@ class LLMServerManager:
 
     async def release_kv_cache_pool(self, name: str) -> None:
         """Release only the KV cache memory of a pool, keeping its model weights in place."""
-        await finish_replicas_after_drain(self._pool(name).replicas, "release_kv_cache_engines")
+        await self._finish_pool_after_drain(name, "release_kv_cache_engines")
 
     async def resume_kv_cache_pool(self, name: str) -> None:
         """Restore the KV cache memory of a pool after a weight sync."""
