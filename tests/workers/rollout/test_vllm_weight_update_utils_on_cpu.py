@@ -880,7 +880,7 @@ def test_non_engram_model_skips_name_matching_and_parameter_scan(monkeypatch, tm
         raise AssertionError("non-Engram models must not enter Engram matching")
 
     monkeypatch.setattr(_vllm_rollout_utils, "is_engram_table_param", _unexpected)
-    monkeypatch.setattr(_vllm_rollout_utils, "find_model_engram_parameters", _unexpected)
+    monkeypatch.setattr(_vllm_rollout_utils, "sync_engram_weights", _unexpected)
     worker.sleep(level=2)
     worker.update_weights_from_ipc()
 
@@ -1044,6 +1044,54 @@ def test_rollout_does_not_overwrite_trainable_engram_sent_over_ipc(monkeypatch, 
 
     assert worker._engram_weights_loaded is True
     assert torch.all(model.layers["2"].ple.ple_embedding.ngram_embedding.weight == 42.0)
+
+
+def test_rollout_streams_engram_via_bound_checkpoint_loader_after_reload(monkeypatch, tmp_path):
+    events: list[str] = []
+    _install_fake_reload(monkeypatch, events)
+
+    ipc_payload: list[tuple[str, torch.Tensor]] = [
+        ("layers.1.engram.q_weight", torch.full((4, 8), 5.0, dtype=torch.bfloat16))
+    ]
+
+    class _Receiver:
+        def __init__(self, **kwargs):
+            pass
+
+        def receive_weights(self, on_bucket_received):
+            on_bucket_received(ipc_payload, True)
+
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", _Receiver)
+
+    model = _FakeEngramRolloutModel(include_layer1=True, include_layer2=False)
+    embed = model.layers["1"].engram.embed_tokens
+    embed._checkpoint_path = str(tmp_path)
+    embed._checkpoint_key = "layers.1.engram.embed.weight"
+    load_calls: list[tuple[str, str]] = []
+
+    def _load_checkpoint(path: str, key: str) -> None:
+        events.append("load_checkpoint")
+        load_calls.append((path, key))
+
+    embed.load_checkpoint = _load_checkpoint
+
+    worker = _make_engram_worker(model, tmp_path, load_format="dummy")
+    assert worker._engram_weights_loaded is False
+
+    # Initial sync runs bound streaming checkpoint load AFTER finish_reload without opening safetensors shards.
+    worker.update_weights_from_ipc()
+    assert worker._engram_weights_loaded is True
+    assert load_calls == [(str(tmp_path), "layers.1.engram.embed.weight")]
+    assert events == ["start_reload", "finish_reload", "load_checkpoint"]
+
+    # Subsequent sleep(level=2) + refit preserves CPU-offloaded Engram tables without reloading.
+    events.clear()
+    load_calls.clear()
+    worker.sleep(level=2)
+    assert worker._engram_weights_loaded is True
+    worker.update_weights_from_ipc()
+    assert load_calls == []
+    assert events == ["start_reload", "finish_reload"]
 
 
 def test_engram_safetensors_requires_local_index_json(tmp_path):

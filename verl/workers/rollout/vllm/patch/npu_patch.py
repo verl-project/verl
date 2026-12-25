@@ -342,7 +342,12 @@ def _preserve_mxfp4_buffers(layer, direct):
                 dst = dst.transpose(-1, -2).detach()
                 src = src.transpose(-1, -2).detach()
                 untransposed = True
-            elif name.endswith("weight_scale") and e8m0_dtype is not None and dst.dtype == e8m0_dtype and not dst.is_contiguous():
+            elif (
+                name.endswith("weight_scale")
+                and e8m0_dtype is not None
+                and dst.dtype == e8m0_dtype
+                and not dst.is_contiguous()
+            ):
                 # Ascend 950 AICPU Transpose fails (507018) on non-contiguous float8_e8m0fnu copy_.
                 # Untranspose back to the contiguous (g, n, k//2, 2) base view for the in-place copy.
                 dst = dst.transpose(-3, -2).detach()
@@ -488,34 +493,40 @@ def ascend_weight_reload(runner, models, reload_context):
     # ``expert_ids_per_ep_rank.numel()``, preventing layerwise processing from ever
     # firing and causing every MoE layer's buffered experts (~7.2 GiB/layer) to
     # accumulate until NPU OOM.
-    from vllm.model_executor.model_loader.reload import meta as reload_meta
+    try:
+        from vllm.model_executor.model_loader.reload import meta as reload_meta
+    except ImportError:
+        reload_meta = None
 
-    reload_meta.SKIP_LOAD_TENSORS.add("expert_ids_per_ep_rank")
-    reload_meta.SKIP_TENSORS.add("expert_ids_per_ep_rank")
+    if reload_meta is not None:
+        for attr in ("SKIP_LOAD_TENSORS", "SKIP_TENSORS"):
+            skip_set = getattr(reload_meta, attr, None)
+            if isinstance(skip_set, set):
+                skip_set.add("expert_ids_per_ep_rank")
 
-    # Ascend aclnnInplaceZero rejects DT_FLOAT8_E8M0 (EZ1001). Patch
-    # materialize_meta_tensor so E8M0 scale tensors are zeroed via a uint8 view.
-    if not getattr(reload_meta.materialize_meta_tensor, "_verl_npu_e8m0_patched", False):
-        _orig_materialize = reload_meta.materialize_meta_tensor
+        # Ascend aclnnInplaceZero rejects DT_FLOAT8_E8M0 (EZ1001). Patch
+        # materialize_meta_tensor so E8M0 scale tensors are zeroed via a uint8 view.
+        _orig_materialize = getattr(reload_meta, "materialize_meta_tensor", None)
+        if callable(_orig_materialize) and not getattr(_orig_materialize, "_verl_npu_e8m0_patched", False):
 
-        @wraps(_orig_materialize)
-        def _npu_materialize_meta_tensor(meta_tensor: torch.Tensor) -> torch.Tensor:
-            e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
-            if e8m0_dtype is not None and meta_tensor.dtype == e8m0_dtype:
-                tensor = torch.empty_strided(
-                    size=tuple(meta_tensor.size()),
-                    stride=tuple(meta_tensor.stride()),
-                    dtype=meta_tensor.dtype,
-                    requires_grad=False,
-                )
-                tensor.view(torch.uint8).zero_()
-                tensor.__class__ = meta_tensor.__class__
-                tensor.__dict__ = meta_tensor.__dict__.copy()
-                return tensor
-            return _orig_materialize(meta_tensor)
+            @wraps(_orig_materialize)
+            def _npu_materialize_meta_tensor(meta_tensor: torch.Tensor) -> torch.Tensor:
+                e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+                if e8m0_dtype is not None and isinstance(meta_tensor, torch.Tensor) and meta_tensor.dtype == e8m0_dtype:
+                    tensor = torch.empty_strided(
+                        size=tuple(meta_tensor.size()),
+                        stride=tuple(meta_tensor.stride()),
+                        dtype=meta_tensor.dtype,
+                        requires_grad=False,
+                    )
+                    tensor.view(torch.uint8).zero_()
+                    tensor.__class__ = meta_tensor.__class__
+                    tensor.__dict__ = meta_tensor.__dict__.copy()
+                    return tensor
+                return _orig_materialize(meta_tensor)
 
-        _npu_materialize_meta_tensor._verl_npu_e8m0_patched = True
-        reload_meta.materialize_meta_tensor = _npu_materialize_meta_tensor
+            _npu_materialize_meta_tensor._verl_npu_e8m0_patched = True
+            reload_meta.materialize_meta_tensor = _npu_materialize_meta_tensor
 
     with ExitStack() as patches:
         direct_mxfp4 = _prepare_quantized_reload(models, patches) if runner.vllm_config.quant_config is not None else ()
