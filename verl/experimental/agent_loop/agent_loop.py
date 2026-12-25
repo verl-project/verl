@@ -551,8 +551,11 @@ class AgentLoopBase(ABC):
             else:
                 merged.append((start, end, version_int))
 
+        # Preserve an explicitly empty span list (e.g. unversioned tokens
+        # followed by a 0-token retry with scalar global_steps) rather than
+        # falling back to the legacy scalar version path.
         raw_spans = extra_fields.get("token_version_spans")
-        if raw_spans:
+        if raw_spans is not None:
             for start, end, version in raw_spans:
                 s = max(0, min(int(start), appended_token_count))
                 e = max(0, min(int(end), appended_token_count))

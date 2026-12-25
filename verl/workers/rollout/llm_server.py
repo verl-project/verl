@@ -465,7 +465,7 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                     min_global_steps = start if min_global_steps is None else min(min_global_steps, start)
                     max_global_steps = global_steps if max_global_steps is None else max(max_global_steps, global_steps)
                 seg_spans = output.extra_fields.get("token_version_spans")
-                if seg_spans:
+                if seg_spans is not None:
                     for seg_start, seg_end, version in seg_spans:
                         s_clamped = max(0, min(int(seg_start), seg_len))
                         e_clamped = max(0, min(int(seg_end), seg_len))
