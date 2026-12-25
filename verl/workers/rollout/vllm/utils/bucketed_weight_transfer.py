@@ -19,6 +19,7 @@ Not recommended depending on vllm for this file.
 
 import logging
 import os
+import traceback
 from multiprocessing import shared_memory
 from typing import Callable, TypedDict
 
@@ -350,7 +351,9 @@ class BucketedWeightReceiver:
             self._init_socket()
             self._init_buffer()
 
-            # receive bucket and update weights
+            # The sender waits for every ACK before checking the worker RPC.
+            # After a load failure, finish the exchange without further writes.
+            load_error = None
             while True:
                 metadata = self.socket.recv_pyobj()
                 self._raise_if_aborted(metadata)
@@ -367,7 +370,12 @@ class BucketedWeightReceiver:
                         tensor = tensor.to(self.device, copy=self.copy_bucket_views)
                     weights.append((name, tensor))
                 is_last = metadata["is_last"]
-                on_bucket_received(weights, is_last)
+                if load_error is None:
+                    try:
+                        on_bucket_received(weights, is_last)
+                    except Exception:
+                        # Retaining the traceback would keep IPC views alive past the ACK.
+                        load_error = traceback.format_exc()
                 get_torch_device().synchronize()
                 del weights, tensor
                 if not is_last:
@@ -375,6 +383,8 @@ class BucketedWeightReceiver:
                 else:
                     self._ack_pending = True
                     break
+            if load_error is not None:
+                raise RuntimeError(f"Failed to load weight bucket:\n{load_error}")
         finally:
             self._cleanup()
 
