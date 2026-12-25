@@ -146,7 +146,7 @@ def test_large_vocab_offsets_do_not_overflow_int32():
     from verl.workers.kernel.flash_kl.triton import flash_kl
 
     vocab_size, hidden_size = 131073, 16384
-    if torch.cuda.get_device_properties(0).total_memory < 16 * 1024**3:
+    if torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory < 16 * 1024**3:
         pytest.skip("needs ~9 GiB for the two weight matrices")
 
     device = "cuda"
@@ -156,3 +156,17 @@ def test_large_vocab_offsets_do_not_overflow_int32():
 
     kl, _, _ = flash_kl(hidden, weight_p, hidden, weight_q)
     torch.testing.assert_close(kl, torch.zeros(4, device=device), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("is_reverse", [False, True])
+def test_extreme_finite_logits_do_not_nan(is_reverse):
+    # Centering the -2e38 logit overflows to -inf; identical finite-logit
+    # distributions must still return zero rather than NaN.
+    pytest.importorskip("triton")
+    from verl.workers.kernel.flash_kl.triton import flash_kl
+
+    hidden = torch.tensor([[1.0]], device="cuda", dtype=torch.float32)
+    weight = torch.tensor([[-2e38], [2e38]], device="cuda", dtype=torch.float32)
+
+    kl, _, _ = flash_kl(hidden, weight, hidden, weight, is_reverse=is_reverse)
+    torch.testing.assert_close(kl, torch.zeros(1, device="cuda"), atol=1e-5, rtol=0)

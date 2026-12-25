@@ -111,3 +111,16 @@ def test_representable_large_offset_keeps_small_logit_spread(chunk_size):
 
     torch.testing.assert_close(kl_pq, torch.zeros(1), atol=1e-5, rtol=0)
     torch.testing.assert_close(kl_qp, torch.zeros(1), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2])
+@pytest.mark.parametrize("is_reverse", [False, True])
+def test_extreme_finite_logits_do_not_nan(chunk_size, is_reverse):
+    # Centering the -2e38 logit overflows to -inf; identical finite-logit
+    # distributions must still return zero rather than NaN.
+    hidden = torch.tensor([[1.0]])
+    weight = torch.tensor([[-2e38], [2e38]])
+
+    kl, _, _ = flash_kl_reference(hidden, weight, hidden, weight, is_reverse=is_reverse, chunk_size=chunk_size)
+
+    torch.testing.assert_close(kl, torch.zeros(1), atol=1e-5, rtol=0)

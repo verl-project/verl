@@ -87,15 +87,24 @@ def flash_kl_reference(
         # Re-center the accumulated sums on the new maxima. Keeping the
         # weighted logit difference centered means a large shared logit offset
         # cancels in ``dp - dq`` instead of losing precision inside the
-        # rounded log-sum-exp values.
-        acc = alpha_p * (acc + torch.where(s_p > 0, s_p * (dp - dq), torch.zeros_like(s_p)))
-        acc_q = alpha_q * (acc_q + torch.where(s_q > 0, s_q * (dq - dp), torch.zeros_like(s_q)))
+        # rounded log-sum-exp values. Terms whose rescaling factor underflows
+        # to zero are discarded instead of being multiplied by a possibly
+        # non-finite shift (0 * inf = NaN).
+        shift_p = torch.where(s_p > 0, s_p * (dp - dq), torch.zeros_like(s_p))
+        shift_q = torch.where(s_q > 0, s_q * (dq - dp), torch.zeros_like(s_q))
+        acc = torch.where(alpha_p > 0, alpha_p * (acc + shift_p), torch.zeros_like(acc))
+        acc_q = torch.where(alpha_q > 0, alpha_q * (acc_q + shift_q), torch.zeros_like(acc_q))
         s_p = s_p * alpha_p
         s_q = s_q * alpha_q
 
-        w_p = torch.exp(z_p - m_p_new[:, None])
-        w_q = torch.exp(z_q - m_q_new[:, None])
-        diff = (z_p - m_p_new[:, None]) - (z_q - m_q_new[:, None])
+        zp = z_p - m_p_new[:, None]
+        zq = z_q - m_q_new[:, None]
+        w_p = torch.exp(zp)
+        w_q = torch.exp(zq)
+        # A centered logit can overflow to -inf for extreme finite inputs; that
+        # column has zero weight, so replace its (possibly NaN) difference with
+        # zero instead of contaminating the accumulators.
+        diff = torch.where(torch.isinf(zp) | torch.isinf(zq), torch.zeros_like(zp), zp - zq)
         s_p = s_p + w_p.sum(dim=1)
         s_q = s_q + w_q.sum(dim=1)
         acc = acc + (w_p * diff).sum(dim=1)

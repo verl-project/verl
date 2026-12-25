@@ -126,18 +126,22 @@ if HAVE_TRITON:
             alpha_q = tl.exp(m_q - m_q_new)
             dp = m_p - m_p_new
             dq = m_q - m_q_new
-            acc = alpha_p * (acc + tl.where(s_p > 0, s_p * (dp - dq), 0.0))
-            acc_q = alpha_q * (acc_q + tl.where(s_q > 0, s_q * (dq - dp), 0.0))
+            shift_p = tl.where(s_p > 0, s_p * (dp - dq), 0.0)
+            shift_q = tl.where(s_q > 0, s_q * (dq - dp), 0.0)
+            # Discard terms whose rescaling factor underflows to zero instead
+            # of multiplying them by a possibly non-finite shift.
+            acc = tl.where(alpha_p > 0, alpha_p * (acc + shift_p), 0.0)
+            acc_q = tl.where(alpha_q > 0, alpha_q * (acc_q + shift_q), 0.0)
             s_p = s_p * alpha_p
             s_q = s_q * alpha_q
 
-            w_p = tl.exp(z_p - m_p_new[:, None])
-            w_q = tl.exp(z_q - m_q_new[:, None])
-            diff = tl.where(
-                mask_v[None, :],
-                (z_p - m_p_new[:, None]) - (z_q - m_q_new[:, None]),
-                0.0,
-            )
+            zp = z_p - m_p_new[:, None]
+            zq = z_q - m_q_new[:, None]
+            w_p = tl.exp(zp)
+            w_q = tl.exp(zq)
+            # Columns whose centered logit overflowed to -inf carry zero
+            # weight; give them a zero difference instead of -inf - -inf.
+            diff = tl.where((zp > neg_inf) & (zq > neg_inf), zp - zq, 0.0)
             s_p = s_p + tl.sum(w_p, axis=1)
             s_q = s_q + tl.sum(w_q, axis=1)
             acc = acc + tl.sum(w_p * diff, axis=1)
