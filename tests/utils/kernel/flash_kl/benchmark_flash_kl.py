@@ -49,6 +49,7 @@ def _bench(fn, warmup: int, iters: int, device: str):
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
@@ -58,7 +59,8 @@ def _bench(fn, warmup: int, iters: int, device: str):
     end.record()
     torch.cuda.synchronize()
     time_ms = start.elapsed_time(end) / iters
-    peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
+    # Extra memory allocated on top of the inputs held before the call.
+    peak_gb = (torch.cuda.max_memory_allocated() - base) / (1024**3)
     return time_ms, peak_gb
 
 
@@ -94,7 +96,8 @@ def main():
             out = fn()
             diff = ""
             if check:
-                diff = f"{(out[0] - ref_kl).abs().max().item():.3e}"
+                kl = out[0] if isinstance(out, tuple) else out
+                diff = f"{(kl - ref_kl).abs().max().item():.3e}"
             rows.append((name, time_ms, peak_gb, diff))
         except torch.OutOfMemoryError:
             rows.append((name, float("inf"), float("inf"), "OOM"))
@@ -114,7 +117,7 @@ def main():
         rows.append(("triton", float("nan"), float("nan"), f"unavailable: {exc}"))
 
     print(f"shape: tokens={args.num_tokens} vocab={args.vocab_size} hidden={args.hidden_size} dtype={args.dtype}")
-    print(f"{'impl':<10} {'time(ms)':>10} {'peak(GiB)':>10} {'max|diff|':>10}")
+    print(f"{'impl':<10} {'time(ms)':>10} {'extra(GiB)':>10} {'max|diff|':>10}")
     for name, time_ms, peak_gb, diff in rows:
         print(f"{name:<10} {time_ms:>10.2f} {peak_gb:>10.3f} {diff:>10}")
 
