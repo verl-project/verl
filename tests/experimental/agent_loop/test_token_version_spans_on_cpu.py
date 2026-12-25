@@ -227,6 +227,62 @@ def _agent_config(response_length: int = 32):
 
 
 @pytest.mark.asyncio
+async def test_explicit_empty_spans_preserved_over_scalar_global_steps(monkeypatch):
+    """Explicitly empty token_version_spans=[] must not fall back to scalar global_steps."""
+    # Reproduce aborted unversioned tokens followed by a 0-token completion at step 5.
+    _install_async_segments(
+        monkeypatch,
+        [
+            TokenOutput(token_ids=[101, 102], stop_reason="aborted", extra_fields={}),
+            TokenOutput(token_ids=[], stop_reason="completed", extra_fields={"global_steps": 5}),
+        ],
+    )
+    client = FullyAsyncLLMServerClient(config=SimpleNamespace(), load_balancer_handle=None)
+    token_out = await client.generate(request_id="req-unversioned-then-empty", prompt_ids=[1], sampling_params={})
+
+    assert token_out.token_ids == [101, 102]
+    assert token_out.extra_fields["global_steps"] == 5
+    assert token_out.extra_fields["token_version_spans"] == []
+
+    # SingleTurnAgentLoop must preserve [] (missing version -1) instead of tagging tokens as version 5.
+    config = _agent_config(response_length=16)
+    single_loop = SingleTurnAgentLoop(
+        trainer_config=DictConfigWrap(config),
+        server_manager=_SequenceServerManager([token_out]),
+        tokenizer=_FakeTokenizer(),
+        processor=None,
+        dataset_cls=RLHFDataset,
+        data_config=DictConfigWrap(config.data),
+    )
+    single_out = await single_loop.run(sampling_params={}, raw_prompt=[{"role": "user", "content": "hi"}])
+    assert single_out.extra_fields["token_version_spans"] == []
+
+    # Staleness masking with default mask_missing_versions=False must keep these unversioned tokens.
+    versions = build_token_weight_versions([single_out.extra_fields["token_version_spans"]], response_length=2)
+    assert versions.tolist() == [[-1, -1]]
+    filtered, _ = compute_span_staleness_mask(
+        response_mask=torch.tensor([[1, 1]], dtype=torch.int64),
+        token_weight_versions=versions,
+        current_step=7,
+        max_token_staleness=1,
+    )
+    assert filtered.tolist() == [[1, 1]]
+
+    # Legacy outputs that omit token_version_spans still fall back to scalar global_steps.
+    legacy_out = TokenOutput(token_ids=[101, 102], stop_reason="completed", extra_fields={"global_steps": 5})
+    legacy_loop = SingleTurnAgentLoop(
+        trainer_config=DictConfigWrap(config),
+        server_manager=_SequenceServerManager([legacy_out]),
+        tokenizer=_FakeTokenizer(),
+        processor=None,
+        dataset_cls=RLHFDataset,
+        data_config=DictConfigWrap(config.data),
+    )
+    legacy_res = await legacy_loop.run(sampling_params={}, raw_prompt=[{"role": "user", "content": "hi"}])
+    assert legacy_res.extra_fields["token_version_spans"] == [(0, 2, 5)]
+
+
+@pytest.mark.asyncio
 async def test_single_turn_agent_loop_clips_and_shifts_token_version_spans():
     """SingleTurnAgentLoop shifts spans past CT boundary tokens, clips to response_length, and avoids mutating input."""
     raw_extra = {"global_steps": 4, "token_version_spans": [(0, 2, 2), (2, 6, 4)]}
