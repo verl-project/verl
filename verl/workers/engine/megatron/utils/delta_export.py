@@ -55,12 +55,17 @@ import copy
 import logging
 import math
 import re
+from collections import deque
 from dataclasses import dataclass, replace
-from typing import Any, Optional
+from itertools import groupby
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
 from verl.workers.engine.spec import ShardSpec, derive_dtensor_placement
+
+if TYPE_CHECKING:
+    from .sparse_layout import CoordinatePlan
 
 logger = logging.getLogger(__name__)
 
@@ -422,6 +427,76 @@ class McoreParamExport:
     # A separate run cache and slot table only for fused experts whose checkpoint
     # axes differ from the per-expert Linear weights consumed by sharded_nixl.
     shard_view: Optional[McoreParamExport] = None
+    # Only used by the opt-in steady sparse path; independent of shard_runs.
+    coordinate_plan: CoordinatePlan | None = None
+
+
+def _coordinate_mapping_types():
+    from megatron.bridge.models.conversion import param_mapping as pm
+
+    # Exact classes only. A model-specific subclass may have state or perform
+    # value math even if its parent is a layout-only converter.
+    names = (
+        "AutoMapping",
+        "ColumnParallelMapping",
+        "RowParallelMapping",
+        "ReplicatedMapping",
+        "QKVMapping",
+        "GatedMLPMapping",
+    )
+    return pm.MegatronParamMapping, tuple(getattr(pm, name) for name in names if hasattr(pm, name))
+
+
+def _copy_coordinate_probe(probe, mapping_base, allowed):
+    from .sparse_layout import UnsupportedLayout
+
+    if type(probe) not in allowed or getattr(probe, "fused_export_spec", None) is not None:
+        raise UnsupportedLayout(f"uncertified Bridge mapping: {type(probe).__name__}")
+    if "megatron_to_hf" in vars(probe) or (type(probe).__name__ == "AutoMapping" and probe._mapping is None):
+        raise UnsupportedLayout("expected an unmodified mapping with resolved delegates")
+    clone = copy.copy(probe)
+    for name, value in vars(probe).items():
+        if isinstance(value, mapping_base):
+            setattr(clone, name, _copy_coordinate_probe(value, mapping_base, allowed))
+        elif isinstance(value, dict):
+            setattr(clone, name, value.copy())
+
+    def gather(tensor):
+        chunks = [tensor.placeholder()] * clone.tp_size
+        chunks[clone.tp_rank] = tensor
+        return chunks
+
+    clone.gather_from_tp_ranks = gather
+    return clone
+
+
+def prepare_sparse_delta_plans(index: list[McoreParamExport], local_slot_cache: dict) -> None:
+    """After the slot exchange, compile supported rows once at delta seeding."""
+    from .sparse_layout import CoordinatePlan, UnsupportedLayout
+
+    mapping_base, allowed = _coordinate_mapping_types()
+    prepared = 0
+    for rec in index:
+        local_slots = local_slot_cache.get(rec.megatron_name)
+        if rec.param is None or not rec.param.is_floating_point() or rec.grouped_export is not None or not local_slots:
+            continue
+        spec = rec.spec
+        contributes = spec.contributes if spec.place is not None else derive_dtensor_placement(spec)[1]
+        if not contributes:
+            continue
+        try:
+            probe = _copy_coordinate_probe(rec.probe, mapping_base, allowed)
+            rec.coordinate_plan = CoordinatePlan.compile(
+                lambda tensor, probe=probe, module=rec.module: probe.megatron_to_hf(tensor, module),
+                rec.param.shape,
+                torch.bfloat16,  # dtype of the existing Megatron shard delta
+                rec.param.device,
+                local_slots,
+            )
+            prepared += 1
+        except (UnsupportedLayout, AssertionError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("%s: keeping the NaN delta path: %s", rec.megatron_name, exc)
+    logger.info("Prepared Megatron sparse delta layouts for %d/%d directory rows", prepared, len(index))
 
 
 @dataclass
@@ -857,8 +932,10 @@ def mcore_hf_delta_entry(
     slot_cache: dict,
     *,
     transposed: Optional[set[str]] = None,
+    use_coordinate_plan: bool = False,
+    coordinate_sort=None,
 ):
-    """Probe one mcore param's shard-local delta into its final HF-coordinate
+    """Convert one mcore param's shard-local delta into its final HF-coordinate
     entry ``(slots, dtype_str, counts, hf_idx, hf_val)``.
 
     Scatters the delta into a NaN buffer of the LOCAL shard shape (exactly what
@@ -867,12 +944,14 @@ def mcore_hf_delta_entry(
     TP>1 code paths -- and extracts each output slot's surviving positions.
     The slot list is cached after the first call (the converter's output names
     are deterministic, so every rank's cache agrees and the batched gather
-    stays aligned).
+    stays aligned). Steady callers may opt into a prepared coordinate plan,
+    which builds the same entry without a dense probe.
 
     ``lidx=None`` means "the full shard, HF positions not needed" (the caller
     planned its writes already): values are replayed from cached source runs,
     ``hf_idx`` is None and no probe runs."""
     dtype_str = str(lval.dtype).replace("torch.", "")
+    steady_delta = use_coordinate_plan and lidx is not None and transposed is None
     assert lval.numel() == 0 or lval.is_floating_point(), (
         f"{rec.megatron_name}: NaN sentinels require a floating-point param, got {lval.dtype}"
     )
@@ -903,6 +982,31 @@ def mcore_hf_delta_entry(
             torch.empty(0, dtype=idx_dtype, device=lval.device),
             torch.empty(0, dtype=lval.dtype, device=lval.device),
         )
+
+    plan = rec.coordinate_plan
+    if steady_delta and plan is not None and lval.dtype == torch.bfloat16 and cached is not None:
+        assert tuple(rec.param.shape) == plan.shape, "Megatron shard shape changed after compilation"
+        sort_order = None
+        if coordinate_sort is not None:
+            slot_shapes = dict(cached)
+
+            def sort_order(name, indices):
+                return coordinate_sort(indices, math.prod(slot_shapes[name]))
+
+        outputs = plan.execute(lidx, lval, sort_order=sort_order)
+        idx_dtype = _slot_idx_dtype(cached)
+        counts = torch.zeros(len(cached), dtype=torch.int64)
+        idx_pieces, val_pieces = [], []
+        for i, (name, _) in enumerate(cached):
+            if name in outputs:
+                idx, val = outputs[name]
+                if idx.numel():
+                    counts[i] = idx.numel()
+                    idx_pieces.append(idx.to(idx_dtype))
+                    val_pieces.append(val)
+        hf_idx = torch.cat(idx_pieces) if idx_pieces else lidx[:0].to(idx_dtype)
+        hf_val = torch.cat(val_pieces) if val_pieces else lval[:0]
+        return cached, dtype_str, counts, hf_idx, hf_val
 
     buf = torch.full(tuple(rec.param.shape), float("nan"), dtype=lval.dtype, device=lval.device)
     if lidx.numel():
@@ -966,6 +1070,15 @@ def mcore_hf_delta_entry(
         hf_idx = torch.empty(0, dtype=idx_dtype, device=lval.device)
         hf_val = torch.empty(0, dtype=lval.dtype, device=lval.device)
     return slots, dtype_str, counts, hf_idx, hf_val
+
+
+def export_mcore_delta_entries(rows, slot_cache, *, batch=None, metrics=None):
+    """Common steady exporter for already-computed local Megatron deltas."""
+    if batch is not None:
+        yield from batch.export(rows, slot_cache, metrics=metrics)
+    else:
+        for rec, place, indices, values, pg in rows:
+            yield (*mcore_hf_delta_entry(rec, place, indices, values, slot_cache), pg)
 
 
 def _mcore_etp_coalesced_entry(
@@ -1125,18 +1238,42 @@ def _fused_delta_entry(group, local, snaps, contributes):
     return entry
 
 
-def mcore_hf_delta_export(gen, records_by_name: dict[str, McoreExportRow], slot_cache: dict, snaps: dict):
+def mcore_hf_delta_export(
+    gen, records_by_name: dict[str, McoreExportRow], slot_cache: dict, snaps: dict, *, batch=None, metrics=None
+):
     """Build one sparse HF entry per logical row, retaining member-level diff bases."""
-    from verl.workers.engine.utils import _diff_shard
+    from verl.workers.engine.utils import _compute_shard_delta
 
-    for name, local, spec in gen:
-        place, contributes, pg = _shard_placement(spec)
-        rec = records_by_name[name]
-        if isinstance(rec, _FusedExportGroup):
-            yield (*_fused_delta_entry(rec, local, snaps, contributes), pg)
+    def is_group(shard):
+        return isinstance(records_by_name[shard[0]], _FusedExportGroup)
+
+    def export_individual(shards):
+        # Keep only references to live shards. Rows read ahead are not committed
+        # until their HF entries have been built and are about to be yielded.
+        pending = deque()
+
+        def rows():
+            for name, local, spec in shards:
+                place, contributes, pg = _shard_placement(spec)
+                local = local.contiguous()
+                lidx, lval = _compute_shard_delta(name, local, snaps, contributes)
+                pending.append((local, snaps[name]))
+                yield records_by_name[name], place, lidx, lval, pg
+
+        for entry in export_mcore_delta_entries(rows(), slot_cache, batch=batch, metrics=metrics):
+            local, snap = pending.popleft()
+            snap.copy_(local, non_blocking=True)
+            yield entry
+
+    # Preserve logical row order. Finish the current individual batch before
+    # converting a many-to-one group, which owns its member snapshots itself.
+    for fused_group, shards in groupby(gen, key=is_group):
+        if not fused_group:
+            yield from export_individual(shards)
         else:
-            lidx, lval = _diff_shard(name, local.contiguous(), snaps, contributes)
-            yield (*mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg)
+            for name, local, spec in shards:
+                _, contributes, pg = _shard_placement(spec)
+                yield (*_fused_delta_entry(records_by_name[name], local, snaps, contributes), pg)
 
 
 def mcore_hf_shard_export(
