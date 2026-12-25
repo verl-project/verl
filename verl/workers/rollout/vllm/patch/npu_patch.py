@@ -130,7 +130,8 @@ def patch_vllm_ascend_sched_yield():
 
     On ARM hosts (e.g. Atlas A2 machines) the scheduler busy-wait with
     sched_yield degrades badly, so USE_SCHED_YIELD must stay disabled.
-    Drop this patch once the fix is included in the installed vllm-ascend release.
+    TODO: Remove this patch once the upstream issue
+    https://github.com/vllm-project/vllm/issues/52916 is resolved.
     """
     import sys
 
