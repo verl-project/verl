@@ -23,7 +23,7 @@ import torch
 
 
 def _load_npu_vllm_patch_module():
-    module_path = Path(__file__).parents[2] / "verl" / "utils" / "vllm" / "npu_vllm_patch.py"
+    module_path = Path(__file__).parents[2] / "verl" / "workers" / "rollout" / "vllm" / "patch" / "npu_patch.py"
     spec = importlib.util.spec_from_file_location("test_npu_vllm_patch", module_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -32,6 +32,15 @@ def _load_npu_vllm_patch_module():
 
 
 normalize_deepseek_v4_weight_names = _load_npu_vllm_patch_module().normalize_deepseek_v4_weight_names
+
+
+def test_non_npu_does_not_install_npu_patches(monkeypatch):
+    patch_module = _load_npu_vllm_patch_module()
+    install = Mock()
+    monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: False)
+    monkeypatch.setattr(patch_module, "patch_npu_rotary_emb", install)
+    patch_module.apply_npu_vllm_patches()
+    install.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -180,17 +189,14 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
     monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: True)
     patches = {}
     for name in (
-        "patch_vllm_ascend_v030_sched_yield",
-        "patch_vllm_ascend_v030_fia_decode_mask",
+        "patch_vllm_ascend_sched_yield",
         "patch_vllm_ascend_deepseek_v4_weight_loader",
-        "patch_vllm030_rotary_emb",
+        "patch_npu_rotary_emb",
     ):
         patches[name] = Mock()
         monkeypatch.setattr(patch_module, name, patches[name])
     monkeypatch.setattr(patch_module, "_glm52_patch_enabled", lambda: False)
-    vllm = ModuleType("vllm")
-    vllm.__version__ = "0.30.0"
-    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
 
     patch_module.apply_npu_vllm_patches()
 

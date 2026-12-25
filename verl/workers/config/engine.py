@@ -20,13 +20,13 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional
 
 from verl.base_config import BaseConfig
-from verl.trainer.config import CheckpointConfig
 
 from ...utils.profiler import ProfilerConfig
 from .model import HFModelConfig
 from .optimizer import OptimizerConfig
 
 __all__ = [
+    "CheckpointConfig",
     "FSDPEngineConfig",
     "McoreEngineConfig",
     "TrainingWorkerConfig",
@@ -38,9 +38,37 @@ __all__ = [
     "QATEngineConfig",
 ]
 
-
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+@dataclass
+class CheckpointConfig(BaseConfig):
+    """Configuration for model checkpointing.
+
+    The inheritance from BaseConfig provides omegaconf.DictConfig-like interface for a dataclass config.
+
+    Keep this base class limited to fields every backend understands.
+
+    Args:
+        save_contents (list[str]): What to include in saved checkpoints.
+            Options: 'model', 'optimizer', 'extra', 'hf_model'.
+        load_contents (list[str]): Contents to load from checkpoint. Defaults to same as save_contents.
+        async_save (bool): Whether to save checkpoints asynchronously. Only implemented for Megatron as of now.
+        strict (bool): Whether to perform strict validation during weight export
+        save_lora_only (bool): When True and the model has LoRA adapters, only
+            save LoRA adapter weights instead of the full model state dict.
+            Dramatically reduces checkpoint size (e.g. ~150 MiB vs ~54 GiB for a
+            27B model). Loaded LoRA-only checkpoints are auto-detected and merged
+            into the current model state. Has no effect when the model has no LoRA
+            adapters.
+    """
+
+    save_contents: list[str] = field(default_factory=lambda: ["model", "optimizer", "extra"])
+    load_contents: list[str] = field(default_factory=lambda: ["model", "optimizer", "extra"])
+    async_save: bool = False
+    strict: bool = True
+    save_lora_only: bool = False
 
 
 # TODO: rename to RouterReplayConfig after removing the legacy implementation
@@ -212,7 +240,7 @@ class McoreEngineConfig(EngineConfig):
         """config validation logics go here"""
         assert self.strategy == "megatron"
         assert self.dtype in ["bfloat16", "float16"], f"dtype {self.dtype} not supported"
-        from verl.utils.real_nvfp4 import real_nvfp4_enabled
+        from verl.workers.qat.low_precision import real_nvfp4_enabled
 
         if real_nvfp4_enabled(self.override_transformer_config):
             if self.qat.enable:
@@ -345,10 +373,9 @@ class VeOmniEngineConfig(EngineConfig):
             7. `native-sparse`
             default "flash_attention_2"
             Note: In case VeOmni add more attn_implementation, please check https://github.com/ByteDance-Seed/VeOmni/
-        moe_implementation (str): MoE implementation to use.
-            1. `eager`
-            2. `fused`
-            default "fused"
+        moe_implementation (Optional[str]): MoE implementation to use.
+            Default None lets VeOmni select its platform-compatible kernel.
+            Explicit choices include `eager`, `fused_triton`, and `fused_quack` (SM90+).
             Note: In case VeOmni add more moe_implementation, please check https://github.com/ByteDance-Seed/VeOmni/
         cross_entropy_loss_implementation (str): Cross-entropy kernel selected via VeOmni's
             ``OpsImplementationConfig``. Common values: ``"eager"`` (default), ``"liger_kernel"``,
@@ -437,8 +464,10 @@ class VeOmniEngineConfig(EngineConfig):
     strategy: str = "veomni"
     fsdp_size: int = -1
     ulysses_parallel_size: int = 1
+    context_parallel_size: int = 1
     expert_parallel_size: int = 1
     ple_parallel_size: int = 1
+    emb_parallel_size: int = 1
     freeze_ple_embeddings: bool = False
     frozen_ple_dtype: Optional[str] = None
     seed: int = 42
@@ -454,7 +483,7 @@ class VeOmniEngineConfig(EngineConfig):
     broadcast_model_weights_from_rank0: bool = False
     ep_sharded_stream_load: bool = True
     attn_implementation: str = "flash_attention_2"
-    moe_implementation: str = "fused"
+    moe_implementation: Any = None
     # Kernel-backend selectors for VeOmni's per-model patches; passed into
     # OpsImplementationConfig and consumed by apply_per_model_patches in each
     # model's device_patch.py. Defaults match VeOmni's OpsImplementationConfig
@@ -462,7 +491,9 @@ class VeOmniEngineConfig(EngineConfig):
     cross_entropy_loss_implementation: str = "eager"
     rms_norm_implementation: str = "eager"
     swiglu_mlp_implementation: str = "eager"
-    gated_mlp_implementation: str = "eager"
+    gated_mlp_implementation: Any = "eager"
+    linear_implementation: Any = "eager"
+    kv_round_implementation: Any = "none"
     rotary_pos_emb_implementation: str = "eager"
     rotary_pos_emb_vision_implementation: str = "eager"
     load_balancing_loss_implementation: str = "eager"
@@ -472,7 +503,10 @@ class VeOmniEngineConfig(EngineConfig):
     qsa_attention_implementation: str = "eager"
     dsa_indexer_implementation: str = "eager"
     dsa_attention_implementation: str = "eager"
+    minimax_sparse_attention_implementation: str = "eager"
     mhc_implementation: str = "eager"
+    engram_implementation: str = "eager"
+    moe_router_implementation: str = "eager"
     qat_implementation: str = "none"
     force_use_huggingface: bool = False
     enable_async_activation_offload: bool = False
@@ -489,6 +523,24 @@ class VeOmniEngineConfig(EngineConfig):
 
         if self.batch_invariant:
             raise ValueError("batch_invariant is not supported by the VeOmni engine")
+
+        if self.ulysses_parallel_size < 1:
+            raise ValueError(f"ulysses_parallel_size must be >= 1, got {self.ulysses_parallel_size}.")
+        if self.context_parallel_size < 1:
+            raise ValueError(f"context_parallel_size must be >= 1, got {self.context_parallel_size}.")
+        if self.ulysses_parallel_size > 1 and self.context_parallel_size > 1:
+            raise ValueError(
+                "VeOmni does not support combining ulysses_parallel_size > 1 and context_parallel_size > 1 "
+                f"(got ulysses_parallel_size={self.ulysses_parallel_size}, "
+                f"context_parallel_size={self.context_parallel_size})."
+            )
+        if self.emb_parallel_size < 1:
+            raise ValueError(f"emb_parallel_size must be >= 1, got {self.emb_parallel_size}.")
+        if self.emb_parallel_size > 1 and (self.broadcast_model_weights_from_rank0 or not self.ep_sharded_stream_load):
+            raise ValueError(
+                "emb_parallel_size > 1 requires broadcast_model_weights_from_rank0=False and "
+                "ep_sharded_stream_load=True."
+            )
 
         if self.ple_parallel_size < 1:
             raise ValueError(f"ple_parallel_size must be >= 1, got {self.ple_parallel_size}.")

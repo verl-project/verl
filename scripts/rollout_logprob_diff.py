@@ -61,7 +61,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import DictConfig
 
 import verl
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.agent_loop import AgentLoopManager
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.protocol import DataProto
@@ -69,13 +69,13 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, Res
 from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.ppo.rollout_corr_helper import compute_offpolicy_metrics
 from verl.trainer.ppo.utils import Role
+from verl.trainer.utils.debug.metrics import calculate_debug_metrics
 from verl.utils import omega_conf_to_dataclass
-from verl.utils import tensordict_utils as tu
-from verl.utils.debug.metrics import calculate_debug_metrics
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
 from verl.workers.engine_workers import ActorRolloutRefWorker
 from verl.workers.rollout.llm_server import LLMServerManager
-from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
 QUESTIONS = [
     "Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. "
@@ -273,16 +273,17 @@ def init_workers(config: DictConfig) -> tuple[AgentLoopManager, RayWorkerGroup, 
     actor_rollout_wg.init_model()
 
     reward_loop_manager = RewardLoopManager(config=config, rm_resource_pool=None)
-    llm_server_manager = LLMServerManager.create(config=config, worker_group=actor_rollout_wg)
+    llm_server_manager = LLMServerManager.create(config=config)
+    ray.get(llm_server_manager.init_hybrid_pool.remote(worker_handles=actor_rollout_wg.workers))
     agent_loop_manager = AgentLoopManager.create(
         config=config,
-        llm_client=llm_server_manager.get_client(),
+        llm_client=LLMServerManager.build_client(llm_server_manager, config),
         reward_loop_worker_handles=reward_loop_manager.reward_loop_workers,
     )
     checkpoint_manager = CheckpointEngineManager(
         config=omega_conf_to_dataclass(config.actor_rollout_ref.rollout.checkpoint_engine),
         actor_wg=actor_rollout_wg,
-        replicas=llm_server_manager.get_replicas(),
+        rollout=RolloutPoolHandle(llm_server_manager, LLMServerManager.HYBRID_POOL),
     )
     checkpoint_manager.sleep_replicas()
     checkpoint_manager.update_weights()

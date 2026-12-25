@@ -20,7 +20,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 
-from verl.utils.fsdp_utils import collect_lora_params
+from verl.workers.engine.fsdp.utils.fsdp_utils import collect_lora_params
 
 peft = pytest.importorskip("peft")
 

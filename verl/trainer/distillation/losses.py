@@ -22,10 +22,10 @@ from tensordict import TensorDict
 from verl.base_config import BaseConfig
 from verl.trainer.distillation.tail_kl import compute_tail_bucket_kl
 from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
-from verl.utils.metric import AggregationType, Metric
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import no_padding_2_padding
 
 DistillationLossFn = Callable[
     [

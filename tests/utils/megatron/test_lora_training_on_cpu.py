@@ -28,7 +28,7 @@ def test_lora_plus_without_bridge_helper_preserves_native_groups(monkeypatch, mi
     from megatron.bridge.peft.lora_layers import LinearAdapter
     from megatron.core.optimizer import OptimizerConfig, _get_param_groups
 
-    from verl.utils.megatron import optimizer as opt
+    from verl.workers.engine.megatron.utils import optimizer as opt
 
     monkeypatch.delattr(lora, "get_lora_plus_config_overrides", raising=False)
     monkeypatch.setattr(opt, "get_megatron_optimizer_native", lambda **kwargs: kwargs)
@@ -94,7 +94,7 @@ def _adapter_model(adapter_cls, *, grouped=True, ep=2):
 def test_legacy_bridge_expert_grad_hooks(legacy_bridge, adapter_cls, grouped, ep, train_in, expected):
     from megatron.core.distributed import finalize_model_grads
 
-    from verl.utils.megatron_utils import _get_megatron_grad_finalizer
+    from verl.workers.engine.megatron.utils.megatron_utils import _get_megatron_grad_finalizer
 
     model = _adapter_model(adapter_cls, grouped=grouped, ep=ep)
     a, b = model[0].linear_in, model[0].linear_out
@@ -125,7 +125,7 @@ def test_legacy_bridge_shared_outer_group(
     from megatron.core import parallel_state
     from megatron.core.distributed import finalize_model_grads
 
-    from verl.utils.megatron_utils import _get_megatron_grad_finalizer
+    from verl.workers.engine.megatron.utils.megatron_utils import _get_megatron_grad_finalizer
 
     model = _adapter_model("SharedOuterGroupedExpertAdapter", ep=ep)
     adapter = model[0]
@@ -151,7 +151,7 @@ def test_legacy_bridge_shared_outer_group(
 def test_native_bridge_expert_grad_finalizer(monkeypatch, replicated):
     from megatron.core.distributed import finalize_model_grads
 
-    from verl.utils.megatron_utils import _get_megatron_grad_finalizer
+    from verl.workers.engine.megatron.utils.megatron_utils import _get_megatron_grad_finalizer
 
     model = _adapter_model("SharedOuterGroupedExpertAdapter")
     monkeypatch.setattr(

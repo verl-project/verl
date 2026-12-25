@@ -13,7 +13,7 @@
 #   - expert tensor parallel 1 (ACTOR_ETP): with the default ETP = TP = 2 each rank holds 768 / 2 = 384 columns of
 #     every expert, and the expert dgrad / wgrad GEMMs go to rocRoller whatever the token padding;
 #   - each expert's tokens padded to 256 (moe_router_padding_for_fp8; verl raises Megatron's MXFP8 alignment from
-#     32 to 256 on ROCm, apply_patch_rocm_mxfp8_expert_alignment in verl/models/mcore/rocm_patch.py);
+#     32 to 256 on ROCm, apply_patch_rocm_mxfp8_expert_alignment in verl/workers/engine/megatron/patch/rocm_patch.py);
 #   - the packed sequence padded to a multiple of PAD_TO_LENGTH_BUCKET tokens (actor pad_to_length) for the dense
 #     attention GEMMs; verl alone pads it to 128;
 #   - experts on HipKittens' grouped MXFP8 GEMM (NVTE_USE_HIPKITTENS_GROUPED_GEMM=1) instead of one GEMM per expert.
@@ -26,6 +26,8 @@
 # vLLM's per-row MXFP8 scales so weight refit works; system python (the uv extras in uv.lock are CUDA builds). The
 # MXFP8 MoE rollout uses vLLM's Triton kernel; export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 before running
 # to put it on AITER.
+#
+# Rollout: four TP1 vLLM engines, one per GPU, with AITER's unified attention and gpu_memory_utilization 0.6.
 
 set -xeuo pipefail
 export CUDA_DEVICE_MAX_CONNECTIONS=1
@@ -70,8 +72,10 @@ optimizer_cpu_offload=${OPTIMIZER_CPU_OFFLOAD:-True}
 recompute=${RECOMPUTE:-selective}
 recompute_modules=${RECOMPUTE_MODULES:-"[core_attn,moe_act]"}
 
-rollout_tp=${ROLLOUT_TP:-2}
-rollout_gpu_mem_util=${ROLLOUT_GPU_MEM_UTIL:-0.4}
+rollout_tp=${ROLLOUT_TP:-1}
+rollout_gpu_mem_util=${ROLLOUT_GPU_MEM_UTIL:-0.6}
+# vLLM attention backend of the rollout; "auto" lets vLLM choose
+rollout_attn_backend=${ROLLOUT_ATTN_BACKEND:-ROCM_AITER_UNIFIED_ATTN}
 rollout_max_num_seqs=${ROLLOUT_MAX_NUM_SEQS:-256}
 rollout_n=${ROLLOUT_N:-8}
 
@@ -211,6 +215,16 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${logprob_max_token_len_per_gpu}
 )
+attn_key=actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend
+# add the default unless the caller appends the key itself ("+key=..."): Hydra cannot append a key twice; plain and
+# "++" overrides from the caller still apply on top of the default
+add_attn_default=1
+for arg in "$@"; do
+    if [[ "${arg}" == "+${attn_key}="* ]]; then add_attn_default=0; fi
+done
+if [ "${rollout_attn_backend}" != auto ] && [ "${add_attn_default}" = 1 ]; then
+    ROLLOUT+=(+${attn_key}=${rollout_attn_backend})
+fi
 
 REF=(
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2

@@ -14,7 +14,7 @@
 
 import torch
 
-from verl.utils.torch_functional import logprobs_from_logits, logprobs_from_logits_v2
+from verl.utils.tensor.torch_functional import logprobs_from_logits, logprobs_from_logits_v2
 
 # more rows than one log_softmax chunk
 _ROWS = 2100

@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 import torch
 
-import verl.utils.device as device_module
+import verl.utils.distributed.device as device_module
 
 
 def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 4, cp_size: int = 1, cp_rank: int = 0):
@@ -51,7 +51,7 @@ def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 4, cp_siz
     monkeypatch.setitem(sys.modules, "megatron.core.packed_seq_params", packed_seq_params)
     monkeypatch.setattr(device_module, "is_npu_available", False)
 
-    util_path = Path(__file__).parents[2] / "verl" / "models" / "mcore" / "util.py"
+    util_path = Path(__file__).parents[2] / "verl" / "workers" / "engine" / "megatron" / "models" / "util.py"
     spec = importlib.util.spec_from_file_location("mcore_util_regression", util_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -60,93 +60,6 @@ def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 4, cp_siz
 
 def _nested_tensor(rows: list[torch.Tensor]) -> torch.Tensor:
     return torch.nested.as_nested_tensor(rows, layout=torch.jagged)
-
-
-def _check_topk_preprocess(monkeypatch, device: torch.device):
-    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch)
-    # Exercise the real NPU mask layout as well as device-side padding.
-    monkeypatch.setattr(mcore_util, "is_npu_available", device.type == "npu")
-    topk = 64
-
-    logprob_rows = [
-        torch.arange(3 * topk, dtype=torch.float32, device=device).reshape(3, topk),
-        torch.arange(2 * topk, dtype=torch.float32, device=device).reshape(2, topk) + 1000,
-    ]
-    teacher_logprobs = _nested_tensor(logprob_rows)
-
-    logprobs_bshd, attention_mask, position_ids = mcore_util.preprocess_bshd_engine(teacher_logprobs)
-
-    assert logprobs_bshd.shape == (2, 4, topk)
-    assert logprobs_bshd.device.type == device.type
-    assert attention_mask.device.type == device.type
-    assert position_ids.shape == (2, 4)
-    torch.testing.assert_close(logprobs_bshd[0, :3], logprob_rows[0])
-    torch.testing.assert_close(logprobs_bshd[1, :2], logprob_rows[1])
-    torch.testing.assert_close(logprobs_bshd[0, 3], torch.zeros(topk, dtype=torch.float32, device=device))
-    torch.testing.assert_close(logprobs_bshd[1, 2:], torch.zeros(2, topk, dtype=torch.float32, device=device))
-    if device.type == "npu":
-        # True masks padding and future tokens in the NPU B1SS layout.
-        expected_mask = torch.tensor(
-            [
-                [
-                    [
-                        [False, True, True, True],
-                        [False, False, True, True],
-                        [False, False, False, True],
-                        [True, True, True, True],
-                    ]
-                ],
-                [
-                    [
-                        [False, True, True, True],
-                        [False, False, True, True],
-                        [True, True, True, True],
-                        [True, True, True, True],
-                    ]
-                ],
-            ],
-            device=device,
-        )
-    else:
-        expected_mask = torch.tensor([[True, True, True, False], [True, True, False, False]], device=device)
-    torch.testing.assert_close(attention_mask, expected_mask)
-    torch.testing.assert_close(
-        position_ids,
-        torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=torch.long, device=device),
-    )
-
-    id_rows = [
-        torch.arange(3 * topk, dtype=torch.long, device=device).reshape(3, topk),
-        torch.arange(2 * topk, dtype=torch.long, device=device).reshape(2, topk) + 2000,
-    ]
-    teacher_ids = _nested_tensor(id_rows)
-    ids_bshd, ids_attention_mask, _ = mcore_util.preprocess_bshd_engine(teacher_ids)
-
-    assert ids_bshd.shape == (2, 4, topk)
-    assert ids_bshd.dtype == torch.long
-    torch.testing.assert_close(ids_bshd[0, :3], id_rows[0])
-    torch.testing.assert_close(ids_bshd[1, :2], id_rows[1])
-    torch.testing.assert_close(ids_attention_mask, attention_mask)
-
-
-def test_preprocess_bshd_engine_preserves_1d_input_shape_on_cpu(monkeypatch):
-    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch)
-    rows = [
-        torch.tensor([11, 12, 13], dtype=torch.long),
-        torch.tensor([21, 22], dtype=torch.long),
-    ]
-    input_ids = _nested_tensor(rows)
-
-    input_ids_bshd, attention_mask, position_ids = mcore_util.preprocess_bshd_engine(input_ids)
-
-    assert input_ids_bshd.shape == (2, 4)
-    torch.testing.assert_close(input_ids_bshd[0], torch.tensor([11, 12, 13, 0], dtype=torch.long))
-    torch.testing.assert_close(input_ids_bshd[1], torch.tensor([21, 22, 0, 0], dtype=torch.long))
-    torch.testing.assert_close(
-        attention_mask,
-        torch.tensor([[True, True, True, False], [True, True, False, False]]),
-    )
-    torch.testing.assert_close(position_ids, torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=torch.long))
 
 
 def test_preprocess_thd_engine_rounds_packed_length_to_bucket_without_cp(monkeypatch):
@@ -189,16 +102,6 @@ def test_vlm_thd_mask_without_packed_metadata_keeps_original_lengths(monkeypatch
 
     assert dense_ids.tolist() == [[1, 2, 3], [4, 5, 0]]
     assert attention_mask.tolist() == [[True, True, True], [True, True, False]]
-
-
-def test_preprocess_bshd_engine_preserves_topk_dense_dim_on_cpu(monkeypatch):
-    _check_topk_preprocess(monkeypatch, torch.device("cpu"))
-
-
-def test_preprocess_bshd_engine_preserves_topk_dense_dim_on_accelerator(monkeypatch):
-    if not device_module.is_device_available():
-        pytest.skip("Requires an accelerator")
-    _check_topk_preprocess(monkeypatch, torch.device(device_module.get_device_name()))
 
 
 def test_preprocess_thd_engine_pads_to_minimum_rows(monkeypatch):

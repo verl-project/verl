@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry
+from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry, RolloutPoolHandle
 from verl.checkpoint_engine.vllm_weight_transfer import (
     VLLM_NATIVE_BACKENDS,
     VerlEngineWeightSource,
@@ -33,6 +33,7 @@ from verl.checkpoint_engine.vllm_weight_transfer import (
     resolve_vllm_weight_transfer_backend,
 )
 from verl.workers.config import CheckpointEngineConfig
+from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
 
 
 class _FakeRemoteMethod:
@@ -390,47 +391,147 @@ def test_vllm_sparse_nccl_seed_steady_and_empty_delta(monkeypatch):
     assert any(e[0] == "trainer_init" for e in events)
 
 
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
+def test_sparse_nccl_large_expert_seed_and_delta(monkeypatch, projection, transpose):
+    from verl.checkpoint_engine import vllm_weight_transfer as wt
+
+    _install_fake_vllm_weight_transfer(monkeypatch)
+    monkeypatch.setattr(wt, "_SPARSE_INDEX_LIMIT", 32)
+    name = f"model.layers.0.mlp.experts.{projection}"
+    shape = (2, 8, 6) if projection == "gate_up_proj" else (2, 6, 4)
+    ref = torch.arange(torch.Size(shape).numel(), dtype=torch.bfloat16).reshape(shape)
+    hf = ref.transpose(1, 2).contiguous() if transpose else ref
+    indices = torch.arange(hf.numel(), dtype=torch.int64)[1::3].flip(0)
+    values = hf.flatten()[indices] + 100
+    row = ([(name, tuple(hf.shape))], "bfloat16", torch.tensor([indices.numel()]), indices, values, None)
+    actor = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(text_config=SimpleNamespace(hidden_size=6))),
+        get_per_tensor_param=lambda **kw: (iter([(name, hf)]), None),
+        prime_delta_snapshots=lambda: None,
+        get_per_tensor_param_delta_shard=lambda: (iter([row]), None),
+    )
+    ce = CheckpointEngineRegistry.new("vllm_sparse_nccl", bucket_size=1024, is_master=True)
+    ce._client = SimpleNamespace(start_weight_update=lambda: None, finish_weight_update=lambda: None)
+    got = {}
+
+    def apply(patches):
+        for p in patches:
+            assert p.indices.dtype == torch.int32
+            dest = got.setdefault(p.name, torch.full(p.full_shape, float("nan"), dtype=torch.bfloat16))
+            dest.view(-1).index_copy_(0, p.indices.long(), p.values)
+
+    for step in range(2):
+        ce._send_sparse_weights(actor, SimpleNamespace(send_weight_chunk=apply))
+        if step:
+            hf.view(-1)[indices] = values
+        expected = hf.transpose(1, 2) if transpose else hf
+        for expert, weight in enumerate(expected):
+            prefix = f"model.layers.0.mlp.experts.{expert}."
+            if projection == "down_proj":
+                assert torch.equal(got[prefix + "down_proj.weight"], weight)
+            else:
+                gate, up = weight.chunk(2)
+                assert torch.equal(got[prefix + "gate_proj.weight"], gate)
+                assert torch.equal(got[prefix + "up_proj.weight"], up)
+
+
+def test_sparse_nccl_rebases_actual_int64_expert_index():
+    from verl.checkpoint_engine.vllm_weight_transfer import _large_expert_layout, _split_large_expert_delta
+
+    shape = (256, 4096, 4096)
+    key = "model.layers.0.mlp.experts.gate_up_proj"
+    parts, transpose = _large_expert_layout(key, shape, torch.bfloat16, SimpleNamespace(hidden_size=4096))
+    idx = torch.tensor([4_278_190_090, 2**32 - 1])
+    patches = list(_split_large_expert_delta(parts, transpose, shape, idx, torch.ones(2)))
+    assert [(name, pos.item()) for name, _, pos, _ in patches] == [
+        ("model.layers.0.mlp.experts.255.gate_proj.weight", 10),
+        ("model.layers.0.mlp.experts.255.up_proj.weight", 2048 * 4096 - 1),
+    ]
+    with pytest.raises(ValueError, match="cannot split"):
+        _large_expert_layout("embed.weight", (2**20, 4096), torch.bfloat16, None)
+
+
+class _FakeActorWG:
+    def __init__(self, trace: list, world_size: int = 2) -> None:
+        self.world_size = world_size
+        self._trace = trace
+
+    def execute_checkpoint_engine(self, method, **kwargs):
+        self._trace.append(("actor.exec", method[0], kwargs))
+        return [_DoneAwaitable(None) for _ in range(self.world_size)]
+
+    def update_weights(self, global_steps=None, mode="auto"):
+        self._trace.append(("actor.update_weights", mode, global_steps))
+        return [_DoneAwaitable({"checkpoint_engine/sync_time_s": 0.1}) for _ in range(self.world_size)]
+
+
+class _FakeReplica:
+    def __init__(self, trace: list, server_log: list, name: str, world_size: int, pd: bool = False) -> None:
+        self._trace = trace
+        self.world_size = world_size
+        self.config = SimpleNamespace(free_cache_engine=True, external_kv_cache_invalidation="reset")
+        self.workers = [SimpleNamespace(name=f"{name}_w{index}") for index in range(world_size)]
+        self.servers = [_FakeServerHandle(f"{name}_s0", server_log)]
+        self._pd = pd
+        if pd:
+            self.servers.append(_FakeServerHandle(f"{name}_d0", server_log))
+
+    def get_weight_transfer_targets(self):
+        if self._pd:
+            return [(self.servers[0], 2), (self.servers[1], 4)]
+        return [(self.servers[0], self.world_size)]
+
+    async def abort_all_requests(self, reject_request: bool = False):
+        self._trace.append("replica.abort")
+
+    async def release_kv_cache(self):
+        self._trace.append("replica.release_kv")
+
+    async def resume_kv_cache(self):
+        self._trace.append("replica.resume_kv")
+
+    async def resume_generation(self):
+        self._trace.append("replica.resume_gen")
+
+
+class _FakePoolManager:
+    """Stands in for the LLMServerManager actor. It records every RPC and, like the actor, runs
+    the pool calls on the replicas it holds; the targets come from the real collector."""
+
+    REPLICA_METHODS = {
+        "sleep_pool": "sleep",
+        "wake_up_pool": "wake_up",
+        "abort_pool": "abort_all_requests",
+        "resume_generation_pool": "resume_generation",
+        "release_kv_cache_pool": "release_kv_cache",
+        "resume_kv_cache_pool": "resume_kv_cache",
+    }
+
+    def __init__(self, replicas: list) -> None:
+        self.replicas = replicas
+        self.calls: list[tuple[str, str, dict]] = []
+
+    def __getattr__(self, method: str):
+        if method == "get_pool_weight_transfer_targets":
+
+            def remote(name):
+                self.calls.append((method, name, {}))
+                return _DoneAwaitable(collect_rollout_pool_targets(self.replicas))
+
+        elif method in self.REPLICA_METHODS:
+
+            def remote(name, **kwargs):
+                self.calls.append((method, name, kwargs))
+                replica_method = self.REPLICA_METHODS[method]
+                return asyncio.gather(*[getattr(replica, replica_method)(**kwargs) for replica in self.replicas])
+
+        else:
+            raise AttributeError(method)
+        return SimpleNamespace(remote=remote)
+
+
 def test_checkpoint_engine_manager_vllm_native_colocated_and_disaggregated():
-    class _FakeActorWG:
-        def __init__(self, trace: list, world_size: int = 2) -> None:
-            self.world_size = world_size
-            self._trace = trace
-
-        def execute_checkpoint_engine(self, method, **kwargs):
-            self._trace.append(("actor.exec", method[0], kwargs))
-            return [_DoneAwaitable(None) for _ in range(self.world_size)]
-
-        def update_weights(self, global_steps=None, mode="auto"):
-            self._trace.append(("actor.update_weights", mode, global_steps))
-            return [_DoneAwaitable({"checkpoint_engine/sync_time_s": 0.1}) for _ in range(self.world_size)]
-
-    class _FakeReplica:
-        def __init__(self, trace: list, server_log: list, name: str, world_size: int, pd: bool = False) -> None:
-            self._trace = trace
-            self.world_size = world_size
-            self.config = SimpleNamespace(free_cache_engine=True, external_kv_cache_invalidation="reset")
-            self.servers = [_FakeServerHandle(f"{name}_s0", server_log)]
-            self._pd = pd
-            if pd:
-                self.servers.append(_FakeServerHandle(f"{name}_d0", server_log))
-
-        def get_weight_transfer_targets(self):
-            if self._pd:
-                return [(self.servers[0], 2), (self.servers[1], 4)]
-            return [(self.servers[0], self.world_size)]
-
-        async def abort_all_requests(self, reject_request: bool = False):
-            self._trace.append("replica.abort")
-
-        async def release_kv_cache(self):
-            self._trace.append("replica.release_kv")
-
-        async def resume_kv_cache(self):
-            self._trace.append("replica.resume_kv")
-
-        async def resume_generation(self):
-            self._trace.append("replica.resume_gen")
-
     # 1. Colocated vllm_ipc lifecycle.
     trace, server_log = [], []
     mgr_ipc = CheckpointEngineManager(
@@ -477,12 +578,148 @@ def test_checkpoint_engine_manager_vllm_native_colocated_and_disaggregated():
         mgr_nccl.close()
 
 
+def test_rollout_pool_handle_sends_each_call_to_the_pool():
+    """Every method of the trainer-side handle is one remote call on the pool, with the flags
+    it was given."""
+    pool = _FakePoolManager([])
+    handle = RolloutPoolHandle(pool, "hybrid")
+
+    asyncio.run(handle.sleep())
+    asyncio.run(handle.wake_up())
+    asyncio.run(handle.abort_all_requests(reject_request=True))
+    asyncio.run(handle.resume_generation())
+    asyncio.run(handle.release_kv_cache())
+    asyncio.run(handle.resume_kv_cache())
+    assert asyncio.run(handle.weight_transfer_targets()) == RolloutPoolTargets([], [], [], [], False)
+
+    assert pool.calls == [
+        ("sleep_pool", "hybrid", {}),
+        ("wake_up_pool", "hybrid", {}),
+        ("abort_pool", "hybrid", {"reject_request": True}),
+        ("resume_generation_pool", "hybrid", {}),
+        ("release_kv_cache_pool", "hybrid", {}),
+        ("resume_kv_cache_pool", "hybrid", {}),
+        ("get_pool_weight_transfer_targets", "hybrid", {}),
+    ]
+
+
+def test_pool_manager_forwards_the_abort_flag_to_the_pool():
+    """Aborting through the manager reaches the pool with its flag: a pool that is about to
+    sleep rejects late requests instead of parking them."""
+    pool = _FakePoolManager([])
+    manager = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend="vllm_nccl"),
+        actor_wg=_FakeActorWG([]),
+        rollout=RolloutPoolHandle(pool, "hybrid"),
+    )
+    try:
+        manager.abort_replicas(reject_request=True)
+        manager.abort_replicas()
+    finally:
+        manager.close()
+
+    assert pool.calls == [
+        ("abort_pool", "hybrid", {"reject_request": True}),
+        ("abort_pool", "hybrid", {"reject_request": False}),
+    ]
+
+
+@pytest.mark.parametrize("backend", ["vllm_ipc", "vllm_nccl"])
+def test_checkpoint_engine_manager_vllm_native_through_a_pool_handle(backend):
+    """A manager that works on a pool asks the actor for the rollout targets before the update
+    and drives abort, release and resume through the actor, which applies them to the replicas
+    it holds: the rollout side sees the same sequence as with a replica list."""
+    colocated = backend == "vllm_ipc"
+    trace, server_log = [], []
+    replica = _FakeReplica(trace, server_log, "r0", 2, pd=not colocated)
+    pool = _FakePoolManager([replica])
+    manager = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend=backend),
+        actor_wg=_FakeActorWG(trace),
+        rollout=RolloutPoolHandle(pool, "hybrid"),
+    )
+    try:
+        metrics = manager.update_weights(global_steps=7)
+    finally:
+        manager.close()
+
+    assert metrics == {"checkpoint_engine/sync_time_s": 0.1}
+    handles, world_sizes = ([replica.servers[0]], [2]) if colocated else (replica.servers[:2], [2, 4])
+    pool_calls = [("get_pool_weight_transfer_targets", "hybrid", {})]
+    replica_trace = []
+    server_calls = [("clear_kv_cache", {})] * len(replica.servers)
+    server_calls += [("set_global_steps", {})] * len(replica.servers)
+    if colocated:
+        server_calls = [("wake_up", {"tags": ["weights"]}), *server_calls, ("wake_up", {"tags": ["kv_cache"]})]
+    else:
+        pool_calls += [
+            ("abort_pool", "hybrid", {"reject_request": False}),
+            ("release_kv_cache_pool", "hybrid", {}),
+            ("resume_kv_cache_pool", "hybrid", {}),
+            ("resume_generation_pool", "hybrid", {}),
+        ]
+        replica_trace = ["replica.abort", "replica.release_kv", "replica.resume_kv", "replica.resume_gen"]
+
+    assert pool.calls == pool_calls
+    configure = {"server_handles": [handles] * 2, "replica_world_sizes": [world_sizes] * 2}
+    assert trace == [
+        *replica_trace[:2],
+        ("actor.exec", "configure_targets", configure),
+        ("actor.update_weights", backend, 7),
+        ("actor.exec", "finalize", {}),
+        *replica_trace[2:],
+    ]
+    assert [(name, kwargs) for _, name, _, kwargs in server_log] == server_calls
+
+
+def test_pool_manager_refuses_an_update_without_global_steps_when_a_replica_salts_its_cache():
+    """The requirement is read from the pool: one replica that tells weight versions apart by
+    ``global_steps`` makes the manager refuse an update that carries none, before the pool is touched."""
+    replica = _FakeReplica([], [], "r0", 2)
+    replica.config.external_kv_cache_invalidation = "salt"
+    pool = _FakePoolManager([replica])
+    trace = []
+    manager = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend="vllm_nccl"),
+        actor_wg=_FakeActorWG(trace),
+        rollout=RolloutPoolHandle(pool, "hybrid"),
+    )
+    try:
+        with pytest.raises(ValueError, match="requires global_steps"):
+            manager.update_weights()
+    finally:
+        manager.close()
+
+    assert pool.calls == [("get_pool_weight_transfer_targets", "hybrid", {})]
+    assert trace == []
+
+
+def test_collect_rollout_pool_targets_sums_up_the_replicas():
+    """The rollout-side actors of a pool come in replica order: every worker, every transfer
+    target with its world size (both PD roles), the engines to wake and whether
+    ``global_steps`` are required."""
+    plain = _FakeReplica([], [], "r0", 2)
+    pd = _FakeReplica([], [], "r1", 6, pd=True)
+    pd.config.free_cache_engine = False
+
+    targets = collect_rollout_pool_targets([plain, pd])
+
+    assert targets.worker_handles == plain.workers + pd.workers
+    assert targets.server_handles == [plain.servers[0], *pd.servers[:2]]
+    assert targets.replica_world_sizes == [2, 2, 4]
+    assert targets.wake_server_handles == [plain.servers[0]]
+    assert targets.requires_global_steps is False
+
+    pd.config.external_kv_cache_invalidation = "salt"
+    assert collect_rollout_pool_targets([plain, pd]).requires_global_steps is True
+
+
 def _load_vllm_async_server_with_stubs(monkeypatch):
     """Import vllm_async_server, stubbing vllm only in CPU-only environments without vllm."""
     try:
         import vllm  # noqa: F401
 
-        from verl.workers.rollout.vllm_rollout import vllm_async_server
+        from verl.workers.rollout.vllm import vllm_async_server
 
         return vllm_async_server
     except ImportError:
@@ -506,6 +743,7 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
         "vllm.lora",
         "vllm.lora.request",
         "vllm.outputs",
+        "vllm.sampling_params",
         "vllm.usage",
         "vllm.usage.usage_lib",
         "vllm.utils",
@@ -516,8 +754,9 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
         "vllm.v1.engine.exceptions",
         "vllm.v1.metrics",
         "vllm.v1.metrics.loggers",
-        "verl.workers.rollout.vllm_rollout",
-        "verl.workers.rollout.vllm_rollout.utils",
+        "verl.workers.rollout.vllm",
+        "verl.workers.rollout.vllm.utils",
+        "verl.workers.rollout.vllm.utils.vllm_utils",
     ]
     for name in stub_names:
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
@@ -532,12 +771,13 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
     sys.modules["vllm.lora.request"].LoRARequest = object
     sys.modules["vllm.outputs"].STREAM_FINISHED = None
     sys.modules["vllm.outputs"].RequestOutput = object
+    sys.modules["vllm.sampling_params"].RequestOutputKind = SimpleNamespace(CUMULATIVE=0, DELTA=1, FINAL_ONLY=2)
     sys.modules["vllm.usage.usage_lib"].UsageContext = object
     sys.modules["vllm.utils.argparse_utils"].FlexibleArgumentParser = object
     sys.modules["vllm.v1.engine.async_llm"].AsyncLLM = object
     sys.modules["vllm.v1.engine.exceptions"].EngineDeadError = RuntimeError
     sys.modules["vllm.v1.metrics.loggers"].PrometheusStatLogger = object
-    fake_utils = sys.modules["verl.workers.rollout.vllm_rollout.utils"]
+    fake_utils = sys.modules["verl.workers.rollout.vllm.utils.vllm_utils"]
     for attr, val in [
         ("VLLM_LORA_INT_ID", 123),
         ("VLLM_LORA_NAME", "123"),
@@ -546,14 +786,16 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
         ("build_cli_args_from_config", lambda cfg: []),
         ("build_mtp_speculative_config", lambda *a, **k: {}),
         ("extract_prompt_logprobs", lambda *a, **k: None),
+        ("get_vision_placeholder_token_ids", lambda p: []),
         ("get_vllm_max_lora_rank", lambda r: r),
     ]:
         setattr(fake_utils, attr, val)
 
     repo_root = Path(__file__).resolve().parents[2]
-    path = repo_root / "verl" / "workers" / "rollout" / "vllm_rollout" / "vllm_async_server.py"
-    # Keep lightweight sibling modules such as pd_ports importable from the stub package.
-    sys.modules["verl.workers.rollout.vllm_rollout"].__path__ = [str(path.parent)]
+    path = repo_root / "verl" / "workers" / "rollout" / "vllm" / "vllm_async_server.py"
+    # Keep lightweight submodules importable from the stub package.
+    sys.modules["verl.workers.rollout.vllm"].__path__ = [str(path.parent)]
+    sys.modules["verl.workers.rollout.vllm.utils"].__path__ = [str(path.parent / "utils")]
     spec = importlib.util.spec_from_file_location("_test_vllm_async_server", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -630,15 +872,15 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     hybrid_server.rollout_mode = mod.RolloutMode.HYBRID
     hybrid_server._preprocess_engine_kwargs({})
 
-    # sharded_nixl keeps direct reload and rejects dynamically rebalanced expert ownership.
+    # sharded_p2p keeps direct reload and rejects dynamically rebalanced expert ownership.
     monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
     ek = {}
-    _make_server("sharded_nixl")._preprocess_engine_kwargs(ek)
+    _make_server("sharded_p2p")._preprocess_engine_kwargs(ek)
     assert "weight_transfer_config" not in ek
     assert os.environ.get("VLLM_RELOAD_MODE") == "direct"
     for key in ("enable_eplb", "enable-eplb"):
         with pytest.raises(NotImplementedError, match="EPLB"):
-            _make_server("sharded_nixl")._preprocess_engine_kwargs({key: True})
+            _make_server("sharded_p2p")._preprocess_engine_kwargs({key: True})
 
 
 def test_vllm_pd_replica_lifecycle_fans_out_to_all_servers(monkeypatch):
@@ -646,9 +888,9 @@ def test_vllm_pd_replica_lifecycle_fans_out_to_all_servers(monkeypatch):
     from pathlib import Path
 
     async_mod = _load_vllm_async_server_with_stubs(monkeypatch)
-    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm_rollout.vllm_async_server", async_mod)
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm.vllm_async_server", async_mod)
     repo_root = Path(__file__).resolve().parents[2]
-    pd_path = repo_root / "verl" / "workers" / "rollout" / "vllm_rollout" / "vllm_pd_replica.py"
+    pd_path = repo_root / "verl" / "workers" / "rollout" / "vllm" / "vllm_pd_replica.py"
     spec = importlib.util.spec_from_file_location("_test_vllm_pd_replica", pd_path)
     pd_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(pd_mod)
@@ -705,26 +947,18 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
     import importlib.util
     from pathlib import Path
 
-    # Stub verl.utils.vllm package so loading vllm_quant_utils.py does not import vllm on CPU-only CI.
-    pkg = types.ModuleType("verl.utils.vllm")
-    pkg.__path__ = []
-    monkeypatch.setitem(sys.modules, "verl.utils.vllm", pkg)
-    for sub in ("vllm_fp4_utils", "vllm_nvfp4_per_token_utils"):
-        m = types.ModuleType(f"verl.utils.vllm.{sub}")
-        m.install_mxfp4_mxfp8_compressed_tensors_patch = lambda: None
-        m.is_deepseek_v4_model = lambda model: False
-        m.install_nvfp4_per_token_compressed_tensors_patch = lambda: None
-        monkeypatch.setitem(sys.modules, f"verl.utils.vllm.{sub}", m)
-
-    path = Path(__file__).resolve().parents[2] / "verl" / "utils" / "vllm" / "vllm_quant_utils.py"
-    spec = importlib.util.spec_from_file_location("_test_vllm_quant_utils", path)
+    # Load quant_patch.py by path so this test does not import vllm on CPU-only CI.
+    path = Path(__file__).resolve().parents[2] / "verl" / "workers" / "rollout" / "vllm" / "patch" / "quant_patch.py"
+    spec = importlib.util.spec_from_file_location("_test_vllm_quant_patch", path)
     vllm_quant_utils = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vllm_quant_utils)
 
     fp8_cfg = {"quant_method": "fp8", "weight_block_size": [128, 128]}
     monkeypatch.setattr(vllm_quant_utils, "_is_hopper", lambda: False)
+    monkeypatch.setattr(vllm_quant_utils, "is_torch_npu_available", lambda **_: False)
+    monkeypatch.setattr(torch.version, "hip", None)
 
-    # Normal models default to deep_gemm.
+    # Normal NVIDIA GPU models default to deep_gemm.
     monkeypatch.setattr(vllm_quant_utils, "_should_auto_disable_deep_gemm", lambda hf_config: False)
     ek: dict = {}
     vllm_quant_utils.set_default_vllm_quantization_backends(fp8_cfg, ek, hf_config=SimpleNamespace(model_type="qwen3"))
@@ -737,3 +971,52 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
         fp8_cfg, ek_excluded, hf_config=SimpleNamespace(text_config=SimpleNamespace(model_type="qwen3_5_moe_text"))
     )
     assert ek_excluded == {}
+
+    # Ascend NPU and AMD ROCm never select NVIDIA-only DeepGEMM defaults.
+    monkeypatch.setattr(vllm_quant_utils, "_should_auto_disable_deep_gemm", lambda hf_config: False)
+    monkeypatch.setattr(vllm_quant_utils, "is_torch_npu_available", lambda **_: True)
+    ek_npu: dict = {}
+    vllm_quant_utils.set_default_vllm_quantization_backends(
+        fp8_cfg, ek_npu, hf_config=SimpleNamespace(model_type="qwen3")
+    )
+    assert ek_npu == {}
+
+    monkeypatch.setattr(vllm_quant_utils, "is_torch_npu_available", lambda **_: False)
+    monkeypatch.setattr(torch.version, "hip", "6.2.0")
+    ek_rocm: dict = {}
+    vllm_quant_utils.set_default_vllm_quantization_backends(
+        fp8_cfg, ek_rocm, hf_config=SimpleNamespace(model_type="qwen3")
+    )
+    assert ek_rocm == {}
+
+
+@pytest.mark.parametrize(
+    ("is_npu", "hip_version", "expected"),
+    [
+        (False, None, ["mxfp4", "nvfp4", "kv_scale"]),
+        (False, "6.2.0", ["kv_scale"]),
+        (True, None, []),
+    ],
+)
+def test_apply_vllm_quant_patches_respects_platform(monkeypatch, is_npu, hip_version, expected):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "verl" / "workers" / "rollout" / "vllm" / "patch" / "quant_patch.py"
+    spec = importlib.util.spec_from_file_location("_test_vllm_quant_patch_platform", path)
+    quant_patch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(quant_patch)
+
+    called = []
+    monkeypatch.setattr(quant_patch, "is_torch_npu_available", lambda **_: is_npu)
+    monkeypatch.setattr(torch.version, "hip", hip_version)
+    monkeypatch.setattr(quant_patch, "install_mxfp4_mxfp8_compressed_tensors_patch", lambda: called.append("mxfp4"))
+    monkeypatch.setattr(quant_patch, "install_nvfp4_per_token_compressed_tensors_patch", lambda: called.append("nvfp4"))
+
+    class _FakePatcher:
+        def start(self):
+            called.append("kv_scale")
+
+    monkeypatch.setattr(quant_patch, "_build_compressed_tensors_kv_cache_scale_patcher", lambda: _FakePatcher())
+    quant_patch.apply_vllm_quant_patches()
+    assert called == expected

@@ -36,6 +36,19 @@ clip_grad: 1.0
 # LR scheduler type: "constant" or "cosine"
 lr_scheduler_type: cosine
 
-# Extra keyword arguments for VeOmni's build_optimizer, e.g. {fused: true}. With
-# actor.veomni.enable_fsdp_offload the AdamW step runs on host tensors and fused defaults to true.
+# Extra keyword arguments for VeOmni's build_optimizer, e.g. {fused: false}. fused defaults to
+# true, as in VeOmni's own trainer.
 override_optimizer_config: {}
+
+# VeOmni optimizer state offload: "none" keeps the AdamW moments on the device; "cpu" keeps them in
+# host buffers and streams them through the device in batches during the step (veomni>=0.1.14,
+# optimizer=adamw only). Not combinable with optimizer_offload or enable_fsdp_offload. With "cpu",
+# override_optimizer_config.fused has no effect: VeOmni uses the fused kernel on CUDA/NPU and the
+# elementwise one on other devices.
+state_offload: none
+
+# With state_offload=cpu: fraction of the currently free device memory each streamed batch may use
+state_offload_device_memory_fraction: 0.8
+
+# With state_offload=cpu: pin the host state buffers
+state_offload_pin_memory: true

@@ -18,9 +18,9 @@
 #
 # LLM credentials (shared with schedule_doc_translate.yaml):
 #   secret    TRANSLATION_ASCEND       default LLM API key (Volcengine deepseek-v4-flash)
-#   secret    LLM_API_URL              default LLM API endpoint URL (Volcengine gateway)
+#   secret    ASCEND_LLM_API_URL              default LLM API endpoint URL (Volcengine gateway)
 #   secret    LLM_API_KEY              used when api_base/model are overridden
-#   secret    DOC_QUALITY_TOKEN       gitcode.com access token for the private
+#   secret    ASCEND_DOC_QUALITY_TOKEN       gitcode.com access token for the private
 #                                      doc-quality repo (read-only scope)
 #   variable  DOC_REVIEW_LLM_API_BASE  optional override LLM API endpoint
 #   variable  DOC_REVIEW_LLM_MODEL     optional override model name
@@ -135,13 +135,13 @@ jobs:
         timeout-minutes: 5
         continue-on-error: true
         env:
-          DOC_QUALITY_TOKEN: ${{ secrets.DOC_QUALITY_TOKEN }}
+          ASCEND_DOC_QUALITY_TOKEN: ${{ secrets.ASCEND_DOC_QUALITY_TOKEN }}
         run: |
           set -euo pipefail
           # Private repo: authenticate via https://<token>@gitcode.com/...
-          # DOC_QUALITY_TOKEN is a read-only access token created under the
+          # ASCEND_DOC_QUALITY_TOKEN is a read-only access token created under the
           # gitcode.com account that owns gh_55/doc-quality.
-          CLONE_URL="https://oauth2:${DOC_QUALITY_TOKEN}@gitcode.com/gh_55/doc-quality.git"
+          CLONE_URL="https://oauth2:${ASCEND_DOC_QUALITY_TOKEN}@gitcode.com/gh_55/doc-quality.git"
           git clone --depth 1 "${CLONE_URL}" /tmp/doc-quality
           echo "doc-quality HEAD: $(git -C /tmp/doc-quality rev-parse HEAD)"
           python docs/ascend_tutorial/doc_review/generate_rule.py /tmp/doc-quality /tmp/doc-quality-rule.json
@@ -154,24 +154,24 @@ jobs:
         shell: bash
         env:
           TRANSLATION_ASCEND: ${{ secrets.TRANSLATION_ASCEND }}
-          LLM_API_URL: ${{ secrets.LLM_API_URL }}
+          ASCEND_LLM_API_URL: ${{ secrets.ASCEND_LLM_API_URL }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_API_BASE: ${{ vars.DOC_REVIEW_LLM_API_BASE }}
           LLM_MODEL: ${{ vars.DOC_REVIEW_LLM_MODEL }}
         run: |
           set -euo pipefail
-          # Default: TRANSLATION_ASCEND key + LLM_API_URL secret (Volcengine
+          # Default: TRANSLATION_ASCEND key + ASCEND_LLM_API_URL secret (Volcengine
           # gateway, model deepseek-v4-flash).
           # Override: when LLM_API_BASE/LLM_MODEL vars are set, use LLM_API_KEY
           # and the override endpoint/model.
           if [ -z "${LLM_API_BASE}" ] && [ -z "${LLM_MODEL}" ]; then
             API_KEY="${TRANSLATION_ASCEND}"
-            API_URL="${LLM_API_URL}"
+            API_URL="${ASCEND_LLM_API_URL}"
             MODEL="deepseek-v4-flash"
-            echo "Using default provider (TRANSLATION_ASCEND key, endpoint from LLM_API_URL secret)"
+            echo "Using default provider (TRANSLATION_ASCEND key, endpoint from ASCEND_LLM_API_URL secret)"
           else
             API_KEY="${LLM_API_KEY}"
-            API_URL="${LLM_API_BASE:-${LLM_API_URL}}"
+            API_URL="${LLM_API_BASE:-${ASCEND_LLM_API_URL}}"
             MODEL="${LLM_MODEL:-deepseek-v4-flash}"
             echo "Using override provider (model=${MODEL}) with LLM_API_KEY"
           fi
@@ -180,7 +180,7 @@ jobs:
             exit 1
           fi
           if [ -z "${API_URL}" ]; then
-            echo "::error::No LLM API endpoint available. Set the LLM_API_URL secret (default) or the DOC_REVIEW_LLM_API_BASE variable (override)."
+            echo "::error::No LLM API endpoint available. Set the ASCEND_LLM_API_URL secret (default) or the DOC_REVIEW_LLM_API_BASE variable (override)."
             exit 1
           fi
           echo "url=${API_URL}" >> "$GITHUB_OUTPUT"

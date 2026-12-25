@@ -22,14 +22,19 @@ actor_rollout_ref:
       clip_grad: 1.0
       lr_scheduler_type: cosine
       override_optimizer_config: {}
+      state_offload: none
+      state_offload_device_memory_fraction: 0.8
+      state_offload_pin_memory: true
     veomni:
       _target_: verl.workers.config.VeOmniEngineConfig
       param_offload: false
       optimizer_offload: false
       fsdp_size: -1
       ulysses_parallel_size: 1
+      context_parallel_size: 1
       expert_parallel_size: 1
       ple_parallel_size: 1
+      emb_parallel_size: 1
       freeze_ple_embeddings: false
       frozen_ple_dtype: null
       mixed_precision: true
@@ -51,11 +56,13 @@ actor_rollout_ref:
       broadcast_model_weights_from_rank0: false
       ep_sharded_stream_load: true
       attn_implementation: flash_attention_2
-      moe_implementation: fused
+      moe_implementation: null
       cross_entropy_loss_implementation: eager
       rms_norm_implementation: eager
       swiglu_mlp_implementation: eager
       gated_mlp_implementation: eager
+      linear_implementation: eager
+      kv_round_implementation: none
       rotary_pos_emb_implementation: eager
       rotary_pos_emb_vision_implementation: eager
       rms_norm_gated_implementation: eager
@@ -65,7 +72,10 @@ actor_rollout_ref:
       load_balancing_loss_implementation: eager
       dsa_indexer_implementation: eager
       dsa_attention_implementation: eager
+      minimax_sparse_attention_implementation: eager
       mhc_implementation: eager
+      engram_implementation: eager
+      moe_router_implementation: eager
       qat_implementation: none
       force_use_huggingface: false
       enable_async_activation_offload: false
@@ -100,6 +110,19 @@ actor_rollout_ref:
       kl_cov_ratio: 0.0002
       ppo_kl_coef: 0.1
       dro_beta: null
+      triage:
+        _target_: verl.workers.config.TriageConfig
+        gate_segment_size: 64
+        gate_mean_gap_threshold: -0.15
+        gate_mean_gap_weight: 0.3
+        gate_severe_gap_threshold: -0.45
+        gate_severe_weight: 0.1
+        gate_tail_gap_threshold: -1.5
+        gate_tail_count: 2
+        repair_segment_size: 128
+        repair_gap_threshold: -0.03
+        repair_huber_beta: 0.022360679775
+        repair_coef: 0.015
     clip_ratio_c: 3.0
     loss_agg_mode: token-mean
     loss_scale_factor: null
@@ -107,7 +130,6 @@ actor_rollout_ref:
     calculate_entropy: false
     calculate_sum_pi_squared: false
     use_kl_loss: false
-    use_prefix_grouper: false
     use_torch_compile: true
     kl_loss_coef: 0.001
     kl_loss_type: low_var_kl
@@ -233,8 +255,10 @@ actor_rollout_ref:
       optimizer_offload: false
       fsdp_size: ${oc.select:actor_rollout_ref.actor.veomni.fsdp_size,-1}
       ulysses_parallel_size: ${oc.select:actor_rollout_ref.actor.veomni.ulysses_parallel_size,1}
+      context_parallel_size: 1
       expert_parallel_size: ${oc.select:actor_rollout_ref.actor.veomni.expert_parallel_size,1}
       ple_parallel_size: 1
+      emb_parallel_size: 1
       freeze_ple_embeddings: false
       frozen_ple_dtype: null
       mixed_precision: true
@@ -256,11 +280,13 @@ actor_rollout_ref:
       broadcast_model_weights_from_rank0: false
       ep_sharded_stream_load: true
       attn_implementation: ${oc.select:actor_rollout_ref.actor.veomni.attn_implementation,flash_attention_2}
-      moe_implementation: ${oc.select:actor_rollout_ref.actor.veomni.moe_implementation,fused}
+      moe_implementation: ${oc.select:actor_rollout_ref.actor.veomni.moe_implementation,null}
       cross_entropy_loss_implementation: ${oc.select:actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation,eager}
       rms_norm_implementation: ${oc.select:actor_rollout_ref.actor.veomni.rms_norm_implementation,eager}
       swiglu_mlp_implementation: ${oc.select:actor_rollout_ref.actor.veomni.swiglu_mlp_implementation,eager}
       gated_mlp_implementation: ${oc.select:actor_rollout_ref.actor.veomni.gated_mlp_implementation,eager}
+      linear_implementation: eager
+      kv_round_implementation: none
       rotary_pos_emb_implementation: ${oc.select:actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation,eager}
       rotary_pos_emb_vision_implementation: ${oc.select:actor_rollout_ref.actor.veomni.rotary_pos_emb_vision_implementation,eager}
       rms_norm_gated_implementation: ${oc.select:actor_rollout_ref.actor.veomni.rms_norm_gated_implementation,eager}
@@ -270,7 +296,10 @@ actor_rollout_ref:
       load_balancing_loss_implementation: ${oc.select:actor_rollout_ref.actor.veomni.load_balancing_loss_implementation,eager}
       dsa_indexer_implementation: eager
       dsa_attention_implementation: eager
+      minimax_sparse_attention_implementation: ${oc.select:actor_rollout_ref.actor.veomni.minimax_sparse_attention_implementation,eager}
       mhc_implementation: eager
+      engram_implementation: eager
+      moe_router_implementation: eager
       qat_implementation: none
       force_use_huggingface: false
       enable_async_activation_offload: false
@@ -441,6 +470,27 @@ actor_rollout_ref:
       transfer_backend: nixl
       bootstrap_port: null
       ib_device: null
+    kv_cache_pool:
+      enabled: false
+      extra_config: {}
+      mooncake_master:
+        auto_start: true
+        address: null
+        port: null
+        eviction_high_watermark_ratio: 0.9
+        eviction_ratio: 0.1
+        default_kv_lease_ttl: 60000
+        client_ttl: 120
+        log_output: false
+      mooncake_store:
+        config_path: null
+        protocol: null
+        global_segment_size: 4GB
+        local_buffer_size: 4GB
+        device_name: ''
+      kv_connector:
+        load_async: null
+        save_decode_cache: true
   model:
     _target_: verl.workers.config.HFModelConfig
     path: ~/models/deepseek-llm-7b-chat
@@ -463,9 +513,6 @@ actor_rollout_ref:
     use_fused_kernels: true
     fused_kernel_options:
       impl_backend: auto
-    tiled_mlp:
-      enabled: false
-      num_shards: 4
     mtp:
       _target_: verl.workers.config.MtpConfig
       enable: false
@@ -566,14 +613,19 @@ critic:
     clip_grad: 1.0
     lr_scheduler_type: cosine
     override_optimizer_config: {}
+    state_offload: none
+    state_offload_device_memory_fraction: 0.8
+    state_offload_pin_memory: true
   veomni:
     _target_: verl.workers.config.VeOmniEngineConfig
     param_offload: false
     optimizer_offload: false
     fsdp_size: -1
     ulysses_parallel_size: 1
+    context_parallel_size: 1
     expert_parallel_size: 1
     ple_parallel_size: 1
+    emb_parallel_size: 1
     freeze_ple_embeddings: false
     frozen_ple_dtype: null
     mixed_precision: true
@@ -595,11 +647,13 @@ critic:
     broadcast_model_weights_from_rank0: false
     ep_sharded_stream_load: true
     attn_implementation: flash_attention_2
-    moe_implementation: fused
+    moe_implementation: null
     cross_entropy_loss_implementation: eager
     rms_norm_implementation: eager
     swiglu_mlp_implementation: eager
     gated_mlp_implementation: eager
+    linear_implementation: eager
+    kv_round_implementation: none
     rotary_pos_emb_implementation: eager
     rotary_pos_emb_vision_implementation: eager
     rms_norm_gated_implementation: eager
@@ -609,7 +663,10 @@ critic:
     load_balancing_loss_implementation: eager
     dsa_indexer_implementation: eager
     dsa_attention_implementation: eager
+    minimax_sparse_attention_implementation: eager
     mhc_implementation: eager
+    engram_implementation: eager
+    moe_router_implementation: eager
     qat_implementation: none
     force_use_huggingface: false
     enable_async_activation_offload: false
@@ -717,9 +774,6 @@ critic:
     use_fused_kernels: false
     fused_kernel_options:
       impl_backend: auto
-    tiled_mlp:
-      enabled: false
-      num_shards: 4
     mtp:
       _target_: verl.workers.config.MtpConfig
       enable: false
@@ -895,6 +949,7 @@ algorithm:
   gamma: 1.0
   lam: 1.0
   adv_estimator: gae
+  adv_extra_fields: []
   norm_adv_by_std_in_grpo: true
   filter_groups:
     _target_: verl.trainer.config.FilterGroupsConfig
@@ -1014,13 +1069,16 @@ trainer:
   device: cuda
   use_v1: true
   v1:
+    mini_batch_mode: fixed_trajectory
     trainer_mode: sync
     sync: {}
     colocate_async:
-      num_warmup_batches: 1
+      watermark_batches: 2
     separate_async:
-      num_warmup_batches: 1
+      watermark_batches: 2
+      max_outstanding_batches: 4
       parameter_sync_step: 4
+      parallel_rollout_init: true
       hybrid_rollout:
         _target_: verl.trainer.config.HybridRolloutSwitchConfig
         enable_switch: false
@@ -1078,7 +1136,7 @@ global_profiler:
       stages: null
       strict: false
 skip:
-  _target_: verl.utils.skip.SkipManagerConfig
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
   rollout_tq:
     enable: false
     dump_dir: ~/.verl/rollout_dump

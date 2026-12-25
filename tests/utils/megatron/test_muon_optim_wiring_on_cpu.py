@@ -16,7 +16,7 @@
 """CPU wiring test for verl -> Megatron Muon optimizer passthrough.
 
 Megatron-Core is not importable in the lightweight CPU CI image, so we stub the two
-``megatron.core`` modules that ``verl.utils.megatron.optimizer`` imports. This lets us assert
+``megatron.core`` modules that ``verl.workers.engine.megatron.utils.optimizer`` imports. This lets us assert
 verl's own logic: that ``init_megatron_optim_config`` forwards the ``muon_*`` hyperparameters onto
 the Megatron ``OptimizerConfig`` when ``optimizer=muon``, only forwards fields the installed
 ``OptimizerConfig`` declares, and fails loudly (rather than silently falling back to Adam) when the
@@ -34,7 +34,7 @@ import pytest
 def _install_stub_megatron(monkeypatch, optimizer_config_fields):
     """Register stub ``megatron.core`` optimizer modules exposing ``optimizer_config_fields``.
 
-    Returns the freshly (re)imported ``verl.utils.megatron.optimizer`` module bound to the stubs.
+    Returns the freshly (re)imported ``verl.workers.engine.megatron.utils.optimizer`` module bound to the stubs.
     """
     field_defaults = {
         "optimizer": "adam",
@@ -75,8 +75,8 @@ def _install_stub_megatron(monkeypatch, optimizer_config_fields):
     monkeypatch.setitem(sys.modules, "megatron.core.optimizer", opt_mod)
     monkeypatch.setitem(sys.modules, "megatron.core.optimizer_param_scheduler", sched_mod)
 
-    monkeypatch.delitem(sys.modules, "verl.utils.megatron.optimizer", raising=False)
-    return importlib.import_module("verl.utils.megatron.optimizer")
+    monkeypatch.delitem(sys.modules, "verl.workers.engine.megatron.utils.optimizer", raising=False)
+    return importlib.import_module("verl.workers.engine.megatron.utils.optimizer")
 
 
 _ALL_MUON_FIELDS = (

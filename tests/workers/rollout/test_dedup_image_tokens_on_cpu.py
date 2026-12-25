@@ -42,12 +42,24 @@ def test_qwen_image_and_video_pads_collapse_to_one_pad():
     prompt_ids = [1, START, IMAGE_PAD, IMAGE_PAD, IMAGE_PAD, END, START, VIDEO_PAD, VIDEO_PAD, END, 2]
 
     assert dedup_image_tokens(prompt_ids, processor) == [1, START, IMAGE_PAD, END, START, VIDEO_PAD, END, 2]
+    mixed = [IMAGE_PAD, IMAGE_PAD, VIDEO_PAD, VIDEO_PAD, 7, 7]
+    assert dedup_image_tokens(mixed, processor) == [IMAGE_PAD, VIDEO_PAD, 7, 7]
 
 
 def test_each_gemma4_image_block_collapses_to_one_image_token():
     prompt_ids = [1, 2] + image_block(256) + image_block(256) + [3]
 
     assert dedup_image_tokens(prompt_ids, make_gemma4_processor()) == [1, 2, IMAGE, IMAGE, 3]
+
+
+def test_sglang_preserves_gemma4_boundaries_for_each_image():
+    trajectory = [1] + image_block(3) + image_block(2) + [7, 7]
+    compact = dedup_image_tokens(trajectory, make_gemma4_processor(), preserve_image_boundaries=True)
+    assert compact == [1, BOI, IMAGE, EOI, BOI, IMAGE, EOI, 7, 7]
+
+    widths = iter([3, 2])
+    expanded = [token for token in compact for _ in range(next(widths) if token == IMAGE else 1)]
+    assert expanded == trajectory
 
 
 def test_other_processors_are_untouched():
