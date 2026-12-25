@@ -1,6 +1,6 @@
 # Sharded P2P Weight Sync (``sharded_p2p``)
 
-Last updated: 12/24/2026.
+Last updated: 12/25/2026.
 
 Design doc for the ``sharded_p2p`` checkpoint engine: trainer-to-rollout weight sync in which every trainer
 rank writes the shards it holds straight into the rollout workers' buffers over a pluggable L0 ``P2PEngine``
@@ -61,8 +61,8 @@ in parallel. Staging buffers live in accelerator memory (GPUDirect RDMA / HCCS) 
 
 **Rank-local TP slices.** When every rollout worker advertises ``rank_local_named_tensors`` with a table
 of the slices it keeps, the engine plans a second layout over those local shapes, and each TP rank
-receives only its slices; pieces that several workers need are packed once. The slices come from vLLM
-itself: a dry run of ``model.load_weights`` feeds each checkpoint tensor as a storage-less stand-in that
+receives only its slices; pieces that several workers need are packed once. By default the slices come from
+a dry run of ``model.load_weights`` that feeds each checkpoint tensor as a storage-less stand-in that
 records ``narrow()`` calls and catches the final ``copy_``. A name copied as one strict sub-box of one
 parameter gets a slice; anything else is sent whole and goes through ``load_weights``. Received slices
 are copied straight into their parameter views.
@@ -130,27 +130,37 @@ actor_rollout_ref:
 It needs a platform P2P transport (``pip install nixl`` on CUDA/ROCm, or CANN ``hixl`` on Ascend NPU) and a
 trainer mode with a separate rollout, such as v1 ``separate_async``.
 
-### Optional vLLM load plan for full tensors
+### Rollout box sources
 
-With vLLM 0.35 on CUDA, enable planned loading on the rollout worker with
-``+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.use_load_plan=true`` (off by default).
-This also works with other checkpoint engines that feed the bucketed IPC receiver.
-The transport, wire format and rank-local TP slice copies stay unchanged.
+A rollout backend supplies a ``BoxSource`` on each inference worker. Its ``boxes`` map uses
+``(start, length)`` per dimension. An absent name requests a whole tensor and ``None``
+means this worker can skip it. Only serializable slice descriptions cross the worker boundary.
+The writable views from ``targets()`` stay local and are used only during weight reload.
+The default ``RankLocalBakeSource`` wraps the existing PyTorch dry run.
 
-The first successful Direct Reload loads normally and records the names, shapes and dtypes of
-full checkpoint tensors across all buckets. The next reload traces the model loader once and
-uses vLLM's ``load_planned`` per bucket. Later reloads reuse the plan while the destination layout
-is stable. A new name, shape or dtype sends the affected bucket and the rest of that update
-through ``load_weights`` and discards the plan. Use this option with a stable full-weight stream.
+With vLLM 0.35 CUDA Direct Reload, opt into ``PlanLoadsSource`` with
+``+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.use_load_plan=true``.
+Use a stable checkpoint stream. This option defaults to off.
 
-Layerwise reload, LoRA, speculative decoding, Engram and configurations rejected by vLLM's
-``check_plannable`` (including EPLB and online quantization) keep their existing behavior.
+1. The first update loads whole tensors and records names, shapes and dtypes across buckets.
+2. The next update traces the loader after ``start_reload`` and loads whole tensors with
+   ``load_planned``. Both updates use the ordinary reload lifecycle.
+3. Before the third update, the trainer can negotiate TP slices using the existing layout digest.
+   A single rectangular 1-D or 2-D slice with one writable view can travel directly.
+   Multi-target writes and other unsupported slices still receive whole tensors.
+   P2P has no per-name skip marker, so vLLM skips unused names on receipt.
+
+The worker rebinds views if storage moves. Changed boxes require restarting weight sync.
+If full-tensor metadata changes, the regular loader handles the affected bucket and remaining
+whole tensors in that update. Other IPC users can reuse the plan with whole tensors throughout.
+Layerwise reload, LoRA, speculative decoding, Engram and configurations rejected by
+``check_plannable`` keep their existing paths.
 
 ## Limitations and roadmap
 
 - LoRA, quantized rollouts / QAT and vLLM EPLB (redundant/rebalanced experts) are rejected at startup
   until shard export and dynamic expert ownership support them.
-- Rank-local slices need vLLM with plain bf16, TP>1 and a local checkpoint; quantization, LoRA,
+- The default rank-local bake needs vLLM with plain bf16, TP>1 and a local checkpoint; quantization, LoRA,
   speculative decoding and PP fall back to full tensors.
 - The fail-closed marker lives in ``CheckpointEngineManager``, so a replica resumed through another
   handle (the ``fully_async`` rollouter's rebalance) bypasses it; moving it onto the rollout server actors

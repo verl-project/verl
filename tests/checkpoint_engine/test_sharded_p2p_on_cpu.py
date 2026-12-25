@@ -280,6 +280,43 @@ def test_sharded_p2p_rank_local_tp2_and_buffer_growth(num_trainers: int):
             e.close()
 
 
+def test_sharded_p2p_refreshes_pending_slices_once_ready():
+    """Switch the same peers from whole tensors to TP slices and cache the final layout."""
+    from unittest.mock import AsyncMock
+
+    from verl.checkpoint_engine.base import CheckpointEngineWorker
+
+    full = {"proj.weight": torch.arange(64, dtype=torch.bfloat16).view(8, 8)}
+    trainers, gens = _make_engines(num_trainers=1, num_generators=2)
+    models = [_FakeFSDPTrainer(full, 0, 1)]
+    workers = []
+    for rank, gen in enumerate(gens):
+        pending = RolloutLayout(tp_size=2, tp_rank=rank, slices_pending=True)
+        ready = RolloutLayout(
+            tp_size=2,
+            tp_rank=rank,
+            wire_formats=["named_tensors", "rank_local_named_tensors"],
+            slices={"proj.weight": {"full_shape": [8, 8], "box": [[0, 8], [rank * 4, 4]]}},
+        )
+        adapter = SimpleNamespace(get_weight_ownership=AsyncMock(side_effect=[pending, pending, ready]))
+        workers.append(SimpleNamespace(server_adapter=adapter, checkpoint_engine=gen, _rollout_layout_sent=False))
+    try:
+        for step in range(4):
+            for worker in workers:
+                asyncio.run(CheckpointEngineWorker.fetch_rollout_layout(worker))
+            metrics, received = asyncio.run(_run_sync_round(trainers, models, gens, step=step))
+            assert metrics[0]["checkpoint_engine/rank_local"] == float(step >= 2)
+            for rank, weights in enumerate(received):
+                expected = full["proj.weight"]
+                if step >= 2:
+                    expected = expected[:, rank * 4 : rank * 4 + 4]
+                assert torch.equal(weights["proj.weight"], expected)
+        assert all(worker.server_adapter.get_weight_ownership.await_count == 3 for worker in workers)
+    finally:
+        for engine in [*trainers, *gens]:
+            engine.close()
+
+
 def test_sharded_p2p_moe_ep_ownership_and_megatron_hf_export():
     """FSDP fused MoE expansion + EP=2 ownership filtering, plus Megatron indexed HF-shard export."""
     torch.manual_seed(19)
