@@ -51,8 +51,8 @@ and a non-empty `kv_cache_pool.mooncake_store.device_name`, or
 `device_name_per_gpu` in a hand-written JSON. `protocol: tcp` with sleep left
 on is rejected before the engine starts. Set `enable_sleep_mode: false`, or
 `engine_kwargs.vllm.enable_sleep_mode: false`, to keep an empty device name.
-The hyphenated `enable-sleep-mode` key overrides the same flag, and on PD so
-do `disaggregation.prefill_engine_kwargs` / `decode_engine_kwargs`. NPU does
+In PD mode, `disaggregation.prefill_engine_kwargs` and `decode_engine_kwargs`
+can override the flag for each role. NPU does
 not use this check. In CUDA Mooncake PD, the Store borrows the P2P
 TransferEngine by default. Only when borrowing the engine does vLLM ignore
 the Store JSON's protocol and device for sleep compatibility. A flat Store has
