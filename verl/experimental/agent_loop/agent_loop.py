@@ -62,6 +62,7 @@ from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
     collapse_vision_tokens,
     get_processor_token_id,
+    normalize_token_ids,
 )
 from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
 from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
@@ -1003,6 +1004,21 @@ class AgentLoopWorker:
             # cannot be fed back as separate videos. Only rebuild media features:
             # use one placeholder per media item and keep the trajectory IDs.
             current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
+            sequence_input = {"text": [current_text]}
+        elif callable(collapse_media_blocks := getattr(self.processor, "collapse_media_blocks", None)):
+            # Adjacent image blocks collapse to distinct placeholders, even when their IDs match.
+            collapsed_ids = normalize_token_ids(collapse_media_blocks(input_ids.reshape(-1).tolist()))
+            image_token_id = get_processor_token_id(self.processor, "image")
+            num_images = len(images) if images is not None else 0
+            if image_token_id is not None:
+                placeholders = collapsed_ids.count(image_token_id)
+                if placeholders != num_images:
+                    raise RuntimeError(f"Found {placeholders} image placeholders for {num_images} images.")
+            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+            if image_token_id is not None:
+                roundtrip_ids = normalize_token_ids(self.tokenizer.encode(current_text, add_special_tokens=False))
+                if roundtrip_ids.count(image_token_id) != num_images:
+                    raise RuntimeError("Decoding changed the number of image placeholders.")
             sequence_input = {"text": [current_text]}
         else:
             sequence_input = {

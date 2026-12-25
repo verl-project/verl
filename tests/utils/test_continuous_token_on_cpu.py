@@ -39,7 +39,7 @@ from verl.utils.tokenizer.continuous_token_wiring import (
     list_continuous_token_builder_families,
     resolve_continuous_token_model_family,
 )
-from verl.utils.tokenizer.deepseek import DeepSeekV4ContinuousTokenBuilder
+from verl.utils.tokenizer.deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV4VLContinuousTokenBuilder
 from verl.utils.tokenizer.deepseek_v41 import (
     DeepSeekV41ContinuousTokenBuilder,
     DeepSeekV41VLContinuousTokenBuilder,
@@ -494,6 +494,7 @@ def test_builtin_family_surface():
         "glm4v",
         "deepseekvl2",
         "deepseekv4",
+        "deepseekv4vl",
         "deepseekv41",
         "deepseekv41vl",
     )
@@ -524,6 +525,7 @@ def test_builtin_family_surface():
         (ContinuousTokenModelFamily.GLM4V, GLM46VContinuousTokenBuilder),
         (ContinuousTokenModelFamily.DEEPSEEK_VL2, DeepSeekVL2ContinuousTokenBuilder),
         (ContinuousTokenModelFamily.DEEPSEEKV4, DeepSeekV4ContinuousTokenBuilder),
+        (ContinuousTokenModelFamily.DEEPSEEKV4_VL, DeepSeekV4VLContinuousTokenBuilder),
         (ContinuousTokenModelFamily.DEEPSEEKV41, DeepSeekV41ContinuousTokenBuilder),
         (ContinuousTokenModelFamily.DEEPSEEKV41_VL, DeepSeekV41VLContinuousTokenBuilder),
     ],
