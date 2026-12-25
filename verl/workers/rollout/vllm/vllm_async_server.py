@@ -26,7 +26,6 @@ from typing import Any, Callable, Optional
 
 import ray
 import vllm.entrypoints.cli.serve
-from packaging import version
 from ray.actor import ActorHandle
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -92,8 +91,6 @@ from verl.workers.rollout.vllm.utils.vllm_utils import (
     get_vision_placeholder_token_ids,
     get_vllm_max_lora_rank,
 )
-
-_VLLM_VERSION = version.parse(vllm.__version__)
 
 # vLLM args that verl sets from its own config, and the config that controls each one.
 # rollout.engine_kwargs.vllm passes everything else through but may not set these.
@@ -419,7 +416,10 @@ class vLLMHttpServer:
         hf_overrides = self._apply_quantization()
         hf_quantization_config = getattr(self.model_config.hf_config, "quantization_config", None)
         effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
-        from verl.workers.rollout.vllm.patch.quant_patch import set_default_vllm_quantization_backends
+        from verl.workers.rollout.vllm.patch.quant_patch import (
+            check_nvfp4_per_token_rollout,
+            set_default_vllm_quantization_backends,
+        )
 
         set_default_vllm_quantization_backends(
             effective_quantization_config, engine_kwargs, hf_config=self.model_config.hf_config
@@ -428,8 +428,6 @@ class vLLMHttpServer:
         compilation_config = engine_kwargs.pop("compilation_config", None) or {}
         if isinstance(compilation_config, str):
             compilation_config = json.loads(compilation_config)
-        from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import check_nvfp4_per_token_rollout
-
         check_nvfp4_per_token_rollout(self.config, effective_quantization_config, compilation_config, engine_kwargs)
         compilation_config.setdefault("cudagraph_mode", "FULL_AND_PIECEWISE")
 
@@ -476,17 +474,13 @@ class vLLMHttpServer:
         # the engine profiler everywhere makes every replica log that profiling is enabled while
         # only the selected one is ever started.
         if self._should_profile():
-            # vLLM >= 0.13.0 takes the profiler config as a CLI arg and warns about the legacy
-            # VLLM_TORCH_PROFILER_* environment variables it no longer reads.
-            use_cli_args = _VLLM_VERSION >= version.parse("0.13.0")
             profiler_args = build_vllm_profiler_args(
                 self.profiler_controller.config,
                 self.profiler_controller.tool_config,
                 self.replica_rank,
-                legacy_env=not use_cli_args,
+                legacy_env=False,
             )
-            if use_cli_args:
-                args.update(profiler_args)
+            args.update(profiler_args)
 
         if self.config.prometheus.enable:
             if self.config.prometheus.served_model_name:
@@ -1577,18 +1571,13 @@ class vLLMHttpServer:
                 "rollout.engine_kwargs.vllm may not set args that verl derives from its config: "
                 + "; ".join(f"{key} (set {_VERL_MANAGED_VLLM_ARGS[key.replace('-', '_')]})" for key in managed)
             )
-        if _VLLM_VERSION >= version.parse("0.27.1") and is_torch_npu_available(check_device=False):
+        if is_torch_npu_available(check_device=False):
             # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.
             additional_config = dict(engine_kwargs.get("additional_config") or {})
             rl_config = dict(additional_config.get("rl_config") or {})
             rl_config.setdefault("enabled", True)
             additional_config["rl_config"] = rl_config
             engine_kwargs["additional_config"] = additional_config
-
-        if _VLLM_VERSION < version.parse("0.22.0"):
-            # Work around multimodal processor cache desync across pause/resume.
-            # See: https://github.com/vllm-project/vllm/pull/43001/
-            engine_kwargs.setdefault("mm_processor_cache_gb", 0)
 
         from verl.checkpoint_engine.vllm_weight_transfer import resolve_vllm_weight_transfer_backend
 
@@ -1626,7 +1615,11 @@ class vLLMHttpServer:
             and not engine_kwargs.get("quantization")
             and not lora_enabled
         ):
-            # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
+            # GPU/ROCm (vLLM >= 0.35): refits update weights in place (direct reload);
+            # sharded_rdt, LoRA, and online quant use layerwise.
+            # Ascend NPU (vLLM 0.34 / vllm-ascend 0.34) stays on layerwise by default
+            # until vllm-ascend >= 0.35 ships replace_parameter across quantized PWAL
+            # and vLLM's auto-fallback direct reload (users may still opt in via env).
             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
 
     def _get_override_generation_config(self) -> dict:
@@ -1689,8 +1682,7 @@ class vLLMHttpServer:
         to be restored by actor weight sync after level 2 sleep discards them.
         LoRA normally updates only adapter weights, so it requires level 1.
         With resync_base, hybrid mode restores discarded base weights on every
-        update and can use level 2. vllm-ascend < 0.30.0 requires level 1 to
-        avoid EP precision issues.
+        update and can use level 2.
         """
         mtp_config = getattr(self.config, "mtp", None)
         mtp_rollout_enabled = (
@@ -1710,8 +1702,6 @@ class vLLMHttpServer:
             isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
         )
         if mtp_rollout_enabled or sparse_update:
-            return 1
-        if _VLLM_VERSION < version.parse("0.30.0") and is_torch_npu_available(check_device=False):
             return 1
         if self.lora_as_adapter:
             return 2 if self.model_config.lora.get("resync_base", False) else 1

@@ -1208,7 +1208,7 @@ class PPOTrainer(ABC):
                     self.checkpoint_manager.sleep_replicas()
                 batch = self._compute_reward_colocate(batch)
                 if self.checkpoint_manager is not None:
-                    self.checkpoint_manager.update_weights()
+                    self.checkpoint_manager.update_weights(global_steps=self.global_steps)
 
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.
