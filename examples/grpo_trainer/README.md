@@ -103,12 +103,13 @@ Scale / hardware-specific demos (e.g. `run_qwen3_8b_fsdp_gb200.sh`, FP8 variants
 
 ## Qwen4-35B-A3B on Ascend A3
 
-The [VeOmni launcher](../ascend_extras/grpo_trainer/run_qwen4_35b_veomni.sh) runs 10 GRPO steps on one node with 16 logical NPUs. It uses frozen BF16 PLE tables, [R3](../router_replay/README.md#enabling-r3-mode) and four TP4 rollout replicas.
-Each step samples five responses per prompt for 16 prompts. Input and output are capped at 1024 and 2048 tokens.
+The [VeOmni example](../ascend_extras/grpo_trainer/run_qwen4_35b_veomni.sh) runs 10 GRPO steps on 16 logical NPUs with frozen BF16 PLE tables, [R3](../router_replay/README.md#enabling-r3-mode) and four TP4 vLLM replicas.
+Each step samples five responses for each of 16 prompts. The prompt and response limits are 1024 and 2048 tokens.
 
-Tested with Transformers 5.26.0, [VeOmni 7780f636](https://github.com/ByteDance-Seed/VeOmni/pull/1616/commits/7780f63605e7d2a9caf47abef73ca730b2bb6b3c), [vLLM 99330f37](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871) and [vLLM-Ascend 60eefc2a](https://github.com/vllm-project/vllm-ascend/commit/60eefc2ac81d8a907aa4bee3c2fc4047f2082037).
+Use [VeOmni with Qwen4 MoE support](https://github.com/ByteDance-Seed/VeOmni/commit/6534aae35e474e5379877a2ec7b637bbabcd3892).
+We checked the configuration with [verl 0cdfe250](https://github.com/verl-project/verl/commit/0cdfe250d1318722924b2d517f823770f4296776), Transformers 5.27.0, [vLLM 62d4bc3c](https://github.com/vllm-project/vllm/commit/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca) and [vLLM-Ascend 2bd343b5](https://github.com/vllm-project/vllm-ascend/commit/2bd343b55984c764cc87fb78adde47ec9d3c68c1).
 
-From the verl root, set the paths to the indexed [checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B) and the [DAPO-Math](../../docs/data/dapo_math_variants.md) and [AIME](../../docs/data/aime_variants.md) datasets.
+From the verl root, set the paths to the indexed [checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B), [DAPO-Math](../../docs/data/dapo_math_variants.md) and [AIME](../../docs/data/aime_variants.md).
 The validation loader needs `TEST_FILE` even though this example skips evaluation.
 
 ```bash
@@ -120,7 +121,8 @@ export TRUST_REMOTE_CODE=True
 bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_veomni.sh
 ```
 
-Append `--cfg job` to inspect the configuration without training. For the 10-step check, verify `training/rollout_probs_diff_valid=1`, `training/rollout_logprobs_diff_mean < 0.01` and `actor/old_logprobs_mismatch_count=0` at every step.
+Set the variables in **Quick Config** through the environment. Append `--cfg job` to check the configuration without training.
+For the 10-step check, verify `training/rollout_probs_diff_valid=1`, `training/rollout_logprobs_diff_mean < 0.01` and `actor/old_logprobs_mismatch_count=0` at every step.
 
 ## Reference
 
