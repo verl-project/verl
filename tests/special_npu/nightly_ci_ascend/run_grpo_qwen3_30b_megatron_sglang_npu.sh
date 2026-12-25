@@ -1,12 +1,6 @@
 #!/bin/bash
-set -x
+set -exo pipefail
 # Project Configuration
-
-# This is a temporary fix for https://github.com/sgl-project/sglang/issues/26032
-FILE="/sglang/python/sglang/srt/layers/quantization/unquant.py"
-sed -i '314,318s/^/        # /' "$FILE"
-sed -i 's/weight=\[layer\.w13_weight\]/weight=[layer.w13_weight.transpose(1, 2)]/' "$FILE"
-sed -i 's/weight=\[layer\.w2_weight\]/weight=[layer.w2_weight.transpose(1, 2)]/' "$FILE"
 
 project_name='GRPO-Qwen3-30b-A3B'
 exp_name='GRPO-Qwen3-30B-Megatron-SGLang-NPU'
@@ -32,11 +26,11 @@ NPUS_PER_NODE=${NPUS_PER_NODE:-16}
 
 # Model Weights Paths
 MODEL_ID=${MODEL_ID:-Qwen/Qwen3-30B-A3B-Instruct-2507}
-MODEL_PATH=${MODEL_PATH:-${HOME}/.cache/models/${MODEL_ID}}
+MODEL_PATH=${MODEL_PATH:-${HOME}/.cache/modelscope/hub/models/${MODEL_ID}}
 
 # File System Paths
-TRAIN_FILE=$HOME/.cache/datasets/dapo-math-17k.parquet
-TEST_FILE=$HOME/.cache/datasets/dapo-math-17k.parquet
+TRAIN_FILE=$HOME/.cache/modelscope/dataset/dapo-math-17k.parquet
+TEST_FILE=$HOME/.cache/modelscope/dataset/dapo-math-17k.parquet
 
 # Data Length Configuration
 max_prompt_length=$((1024 * 2))
@@ -95,6 +89,7 @@ DATA_CONFIG=(
 MODEL_CONFIG=(
     # Model Path
     actor_rollout_ref.model.path="${MODEL_PATH}"
+    actor_rollout_ref.model.use_fused_kernels=False
     # Model Processing
     actor_rollout_ref.model.use_remove_padding=True
 )
@@ -132,7 +127,6 @@ ACTOR_CONFIG=(
     # Memory Optimization
     actor_rollout_ref.actor.megatron.param_offload=${all_offload}
     actor_rollout_ref.actor.megatron.optimizer_offload=${all_offload}
-    actor_rollout_ref.actor.megatron.grad_offload=${all_offload}
     # Model Weights Management
     actor_rollout_ref.actor.megatron.use_dist_checkpointing=False
     actor_rollout_ref.actor.megatron.use_mbridge=True
@@ -166,6 +160,7 @@ REF_CONFIG=(
 ROLLOUT_CONFIG=(
     # Rollout Engine
     actor_rollout_ref.rollout.name=sglang
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.device=npu
     +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend="ascend"
     # Generation Parameters
     actor_rollout_ref.rollout.n=${n_resp_per_prompt}
@@ -182,7 +177,6 @@ ROLLOUT_CONFIG=(
     actor_rollout_ref.rollout.tensor_model_parallel_size=${gen_tp}
     actor_rollout_ref.rollout.data_parallel_size=${gen_dp}
     actor_rollout_ref.rollout.expert_parallel_size=${gen_ep}
-    +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=False
     # Performance Optimization
     +actor_rollout_ref.rollout.engine_kwargs.sglang.chunked_prefill_size=-1
     actor_rollout_ref.rollout.enforce_eager=False

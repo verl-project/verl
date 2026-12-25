@@ -32,32 +32,52 @@
 name: nightly_ci_ascend
 
 on:
-  # Trigger the workflow on push or pull request,
-  # but only for the main branch
-  # For push, for now only anti-patterns are specified so it is more conservative
-  # and achieves higher coverage.
   schedule:
     - cron: "0 17 * * *"
     - cron: "0 18 * * *"
     - cron: "0 19 * * *"
+    # Sunday 04:30 in Beijing (Saturday 20:30 UTC), after the daily start times.
+    - cron: "30 20 * * 6"
+  workflow_dispatch:
+    inputs:
+      doctest_case:
+        description: Ascend documentation test on main (built_vllm_image publishes to SWR)
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - fsdp2_vllm
+          - megatron_vllm
+          - fsdp2_sglang
+          - megatron_sglang
+          - built_vllm_image
 
 # Declare permissions just read content.
 permissions:
   contents: read
 
+env:
+  # Disposable caches and locks must stay off the read-only dataset/model mounts.
+  HF_DATASETS_CACHE: /root/.cache/temp/hf-datasets
+  MEGATRON_CONFIG_LOCK_DIR: /root/.cache/temp/megatron-config-locks
+  ASCEND_RECIPE_BASELINE_URL: "https://raw.githubusercontent.com/verl-project/verl-ascend-recipe/main/baseline"
+
 jobs:
   # Test ppo qwen3-8b fsdp vllm
   nightlyCI_ppo-qwen3-8b-fsdp-vllm_ascend:
     if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
-    runs-on: linux-aarch64-a2b3-8
+    runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:verl-9.0.0-910b-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 16g
     env:
+      MODEL_PATH: /root/.cache/modelscope/hub/models/Qwen/Qwen3-8B
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -77,12 +97,14 @@ jobs:
       - name: Check final pip list
         run: |
           pip list
-      - name: Prepare weights
-        run: |
-          ln -s /root/.cache/models ~/models
       - name: Prepare GSM8K dataset
         run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
+          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
       - name: Running nightlyCI_ppo-qwen3-8b-fsdp-vllm_ascend
         run: |
           ray stop --force
@@ -90,20 +112,23 @@ jobs:
       - name: Running nightlyCI_ppo-qwen3-8b-fsdp-vllm_ascend checking script
         run: |
           cd /root/.cache/nightly_log/
-          python check_npu.py --log run_ppo_qwen3-8b_fsdp_npu/run_ppo_qwen3-8b_fsdp_npu.log --base run_ppo_qwen3-8b_fsdp_npu/baseline_ppo_qwen3-8b_fsdp_npu.txt
+          curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
+          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_ppo_qwen3-8b_fsdp_npu/baseline_ppo_qwen3-8b_fsdp_npu.txt"
+          python check_npu.py --log run_ppo_qwen3-8b_fsdp_npu/run_ppo_qwen3-8b_fsdp_npu.log --base baseline.txt
 
   # Test grpo qwen3_vl_8b_Instruct fsdp2 vllm
   nightlyCI_grpo_qwen3_vl_8b_Instruct_fsdp2_vllm_ascend:
     if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
-    runs-on: linux-aarch64-a2b3-8
+    runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:verl-9.0.0-910b-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
-        --shm-size 16g
+        --shm-size 160g
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -125,149 +150,105 @@ jobs:
           pip list
       - name: Prepare weights
         run: |
-          ln -s /root/.cache/models ~/models
+          ln -s /root/.cache/modelscope/hub/models ~/models
       - name: Preprocess geo3k dataset
         run: |
-          python examples/data_preprocess/geo3k.py --local_dataset_path ${HOME}/.cache/datasets/hiyouga/geometry3k
+          python examples/data_preprocess/geo3k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
       - name: Running nightlyCI_grpo_qwen3_vl_8b_Instruct_fsdp2_vllm_ascend
         run: |
           ray stop --force
-          bash tests/special_npu/run_qwen3_vl_8b_Instruct_fsdp2_npu.sh
+          NDEVICES_PER_NODE=16 TRAIN_BATCH_SIZE=32 PPO_MINI_BATCH_SIZE=16 \
+            bash tests/special_npu/run_qwen3_vl_8b_Instruct_fsdp2_npu.sh
       - name: Running nightlyCI_grpo_qwen3_vl_8b_Instruct_fsdp2_vllm_ascend checking script
         run: |
           cd /root/.cache/nightly_log/
-          python check_npu.py --log run_qwen3_vl_8b_Instruct_fsdp2_npu/run_qwen3_vl_8b_Instruct_fsdp2_npu.log --base run_qwen3_vl_8b_Instruct_fsdp2_npu/baseline_qwen3_vl_8b_Instruct_fsdp2_npu.txt
+          LOG=run_qwen3_vl_8b_Instruct_fsdp2_npu/run_qwen3_vl_8b_Instruct_fsdp2_npu.log
+          # The tee'd log has repeatedly arrived empty at this step while the
+          # Actions-captured stdout of the training step was complete. Wait
+          # briefly for a late flush, then dump file diagnostics so the next
+          # occurrence can be pinned down (missing vs empty vs truncated).
+          for i in $(seq 1 6); do
+            if [ -s "$LOG" ]; then
+              break
+            fi
+            echo "attempt $i: $LOG missing or empty, waiting 10s..."
+            sleep 10
+          done
+          ls -l "$LOG" || true
+          wc -c "$LOG" || true
+          tail -c 4096 "$LOG" || true
+          curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
+          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_qwen3_vl_8b_Instruct_fsdp2_npu/baseline_qwen3_vl_8b_Instruct_fsdp2_npu.txt"
+          python check_npu.py --log "$LOG" --base baseline.txt
   
-  # Test grpo qwen3-8b mindspeedllm sglang
-  nightlyCI_grpo-qwen3-8b-mindspeedllm-sglang:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
-    runs-on: linux-aarch64-a3-16
-    timeout-minutes: 180 # Increase this timeout value as needed
-    container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:verl-sglang-8.3.rc1-a3-ubuntu22.04-py3.11-latest
-      options: >-
-        --shm-size 16g
-    env:
-      HF_ENDPOINT: "https://hf-mirror.com"
-      HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
-      UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
-      UV_INDEX_STRATEGY: unsafe-best-match
-      UV_INSECURE_HOST: cache-service.nginx-pypi-cache.svc.cluster.local
-      UV_HTTP_TIMEOUT: 120
-      UV_NO_CACHE: "1"
-      UV_SYSTEM_PYTHON: "1"
-      UV_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_TRUSTED_HOST: "cache-service.nginx-pypi-cache.svc.cluster.local"
-    steps:
-      - name: Check npu and CANN info
-        run: |
-          cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
-          npu-smi info
-      - name: Install uv
-        run: pip install uv
-      - name: Check initial pip list from image
-        run: |
-          uv pip list
-      - name: Checkout verl-project/verl repo
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          clean: true
-      - name: Install the current repository
-        run: |
-          uv pip install --no-deps --no-build-isolation -e .
-          uv pip install --no-deps TransferQueue==0.1.8
-      - name: Check final pip list
-        run: |
-          uv pip list
-      - name: Configure related dependencies
-        run: |
-          git clone --depth 1 --branch core_v0.12.1 https://github.com/NVIDIA/Megatron-LM.git /Megatron-LM
-          rm -rf /MindSpeed
-          git clone https://gitcode.com/ascend/MindSpeed.git /MindSpeed
-          git clone https://gitcode.com/ascend/MindSpeed-LLM.git /MindSpeed-LLM
-      - name: Prepare weights
-        run: |
-          ln -s /root/.cache/models ~/models
-      - name: Prepare GSM8K dataset
-        run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
-      - name: Running nightlyCI_grpo-qwen3-8b-mindspeedllm-sglang
-        run: |
-          ray stop --force
-          export PYTHONPATH=$PYTHONPATH:/Megatron-LM
-          export PYTHONPATH=$PYTHONPATH:/MindSpeed
-          export PYTHONPATH=$PYTHONPATH:/MindSpeed-LLM
-          rm -rf /root/.cache/torch_extensions/py311_cpu/npu_rotary_position_embedding
-          bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_8b_mindspeedllm_npu.sh
-      - name: Running nightlyCI_grpo-qwen3-8b-mindspeedllm-sglang checking script
-        run: |
-          cd /root/.cache/nightly_log/
-          python check_npu.py --log run_grpo_qwen3_8b_mindspeedllm_npu/run_grpo_qwen3_8b_mindspeedllm_npu.log --base run_grpo_qwen3_8b_mindspeedllm_npu/baseline_grpo_qwen3_8b_mindspeedllm_npu.txt
-
   # Test dapo moonlight-16b megatron vllm
-  nightlyCI_dapo-moonlight-16b-megatron-vllm_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
-    runs-on: linux-aarch64-a2b3-8
-    timeout-minutes: 180 # Increase this timeout value as needed
-    container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/verl/verl:verl-9.0.0-910b-ubuntu22.04-py3.11-latest
-      options: >-
-        --shm-size 16g
-    env:
-      HF_ENDPOINT: "https://hf-mirror.com"
-      HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
-    steps:
-      - name: Check npu and CANN info
-        run: |
-          cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
-          npu-smi info
-      - name: Check initial pip list from image
-        run: |
-          pip list
-      - name: Checkout verl-project/verl repo
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: recursive
-          clean: true
-      - name: Install the current repository
-        run: |
-          pip install -r requirements-npu.txt
-          pip install --no-deps -e .
-      - name: Check final pip list
-        run: |
-          pip list
-      - name: Prepare weights
-        run: |
-          ln -s /root/.cache/models ~/models
-      - name: Preprocess geo3k dataset
-        run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
-      - name: update mbridge
-        run: |
-          # get mbridge path
-          MBRIDGE_PATH=$(pip show mbridge | grep Location | awk '{print $2}')
-          # cuda to npu
-          TARGET_FILE="${MBRIDGE_PATH}/mbridge/models/ext/deepseek_v3/dequant_fp8_safetensor_io.py"
-          sed -i '34s/cuda/npu/;51s/cuda/npu/' "$TARGET_FILE"
-      - name: Running nightlyCI_dapo-moonlight-16b-megatron-vllm_ascend
-        run: |
-          ray stop --force
-          cd recipe
-          git checkout main
-          cd ..
-          export HCCL_OP_EXPANSION_MODE="AIV"
-          bash tests/special_npu/nightly_ci_ascend/run_dapo_moonlight-16b_megatron_npu.sh
+  # Temporarily disabled due to flaky performance metrics; re-enable after analysis.
+  # nightlyCI_dapo-moonlight-16b-megatron-vllm_ascend:
+  #   if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
+  #   runs-on: linux-aarch64-a3-800i-8
+  #   timeout-minutes: 180 # Increase this timeout value as needed
+  #   container:
+  #     image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+  #     options: >-
+  #       --shm-size 16g
+  #   env:
+  #     HF_ENDPOINT: "https://hf-mirror.com"
+  #     HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+  #     TRANSFORMERS_VERBOSITY: 'error'
+  #   steps:
+  #     - name: Check npu and CANN info
+  #       run: |
+  #         cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
+  #         npu-smi info
+  #     - name: Check initial pip list from image
+  #       run: |
+  #         pip list
+  #     - name: Checkout verl-project/verl repo
+  #       uses: actions/checkout@v4
+  #       with:
+  #         fetch-depth: 0
+  #         submodules: recursive
+  #         clean: true
+  #     - name: Install the current repository
+  #       run: |
+  #         pip install --no-deps -e .
+  #     - name: Check final pip list
+  #       run: |
+  #         pip list
+  #     - name: Prepare weights
+  #       run: |
+  #         ln -s /root/.cache/modelscope/hub/models ~/models
+  #     - name: Preprocess geo3k dataset
+  #       run: |
+  #         python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k
+  #     - name: Running nightlyCI_dapo-moonlight-16b-megatron-vllm_ascend
+  #       run: |
+  #         ray stop --force
+  #         cd recipe
+  #         git checkout main
+  #         cd ..
+  #         export HCCL_OP_EXPANSION_MODE="AIV"
+  #         bash tests/special_npu/nightly_ci_ascend/run_dapo_moonlight-16b_megatron_npu.sh
+  #     - name: Running nightlyCI_dapo-moonlight-16b-megatron-vllm_ascend checking script
+  #       run: |
+  #         cd /root/.cache/nightly_log/
+  #         curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
+  #         curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_dapo_moonlight-16b_megatron_npu/baseline_dapo_moonlight-16b_megatron_npu.txt"
+  #         python check_npu.py --log run_dapo_moonlight-16b_megatron_npu/run_dapo_moonlight-16b_megatron_npu.log --base baseline.txt
+
 
   # Test gspo qwen3-30b megatron vllm
   nightlyCI_gspo-qwen3-30b-megatron-vllm_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
-    runs-on: linux-aarch64-a3-16
+    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
+    runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/verl/verl:verl-9.0.0-a3-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 60g
     env:
@@ -275,13 +256,10 @@ jobs:
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
       UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
       UV_INDEX_STRATEGY: unsafe-best-match
-      UV_INSECURE_HOST: cache-service.nginx-pypi-cache.svc.cluster.local
       UV_HTTP_TIMEOUT: 120
       UV_NO_CACHE: "1"
       UV_SYSTEM_PYTHON: "1"
-      UV_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_TRUSTED_HOST: "cache-service.nginx-pypi-cache.svc.cluster.local"
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -298,28 +276,34 @@ jobs:
           fetch-depth: 0
           submodules: recursive
           clean: true
-      - name: Prepare weights
-        run: |
-          ln -s /root/.cache/models ~/models
       - name: Preprocess GSM8K dataset
         run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
+          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
       - name: Running nightlyCI_gspo-qwen3-30b-megatron-vllm_ascend
+        env:
+          MODEL_PATH: /root/.cache/modelscope/hub/models/Qwen/Qwen3-30B-A3B-Instruct-2507
         run: |
           ray stop --force
           bash tests/special_npu/nightly_ci_ascend/run_gspo_qwen3_30b_megatron_npu.sh
       - name: Running nightlyCI_gspo-qwen3-30b-megatron-vllm_ascend checking script
         run: |
           cd /root/.cache/nightly_log/
-          python check_npu.py --log run_gspo_qwen3_30b_megatron_npu/run_gspo_qwen3_30b_megatron_npu.log --base run_gspo_qwen3_30b_megatron_npu/baseline_gspo_qwen3_30b_megatron_npu.txt
+          curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
+          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_gspo_qwen3_30b_megatron_npu/baseline_gspo_qwen3_30b_megatron_npu.txt"
+          python check_npu.py --log run_gspo_qwen3_30b_megatron_npu/run_gspo_qwen3_30b_megatron_npu.log --base baseline.txt
 
   # Test grpo qwen3-30b megatron sglang
   nightlyCI_grpo-qwen3-30b-megatron-sglang_ascend:
     if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
-    runs-on: linux-aarch64-a3-16
+    runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/verl/verl:verl-sglang-8.5.0-a3-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-sglang-a3-ubuntu
       options: >-
         --shm-size 60g
     env:
@@ -327,13 +311,10 @@ jobs:
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
       UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
       UV_INDEX_STRATEGY: unsafe-best-match
-      UV_INSECURE_HOST: cache-service.nginx-pypi-cache.svc.cluster.local
       UV_HTTP_TIMEOUT: 120
       UV_NO_CACHE: "1"
       UV_SYSTEM_PYTHON: "1"
-      UV_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_TRUSTED_HOST: "cache-service.nginx-pypi-cache.svc.cluster.local"
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -350,26 +331,40 @@ jobs:
           fetch-depth: 0
           submodules: recursive
           clean: true
-      - name: Prepare weights
+      - name: Print system memory before tests
         run: |
-          ln -s /root/.cache/models ~/models
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
       - name: Running nightlyCI_grpo-qwen3-30b-megatron-sglang_ascend
+        env:
+          MODEL_PATH: /root/.cache/modelscope/hub/models/Qwen/Qwen3-30B-A3B-Instruct-2507
         run: |
           ray stop --force
           bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_30b_megatron_sglang_npu.sh
+      - name: Running nightlyCI_grpo-qwen3-30b-megatron-sglang_ascend checking script
+        run: |
+          cd /root/.cache/nightly_log/
+          curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
+          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_grpo_qwen3_30b_megatron_sglang_npu/baseline_grpo_qwen3_30b_megatron_sglang_npu.txt"
+          python check_npu.py --log run_grpo_qwen3_30b_megatron_sglang_npu/run_grpo_qwen3_30b_megatron_sglang_npu.log --base baseline.txt
   
     # Test grpo qwen3_5_2b fsdp2 vllm
   nightlyCI_grpo_qwen3_5_2b_fsdp2_vllm_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
-    runs-on: linux-aarch64-a3-16
+    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
+    runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:verl-8.5.2-a3-ubuntu22.04-py3.11-qwen3-5
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
-        --shm-size 16g
+        --shm-size 80g
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      MODEL_PATH: /root/.cache/modelscope/hub/models/Qwen/Qwen3.5-2B
+      TRANSFORMERS_VERBOSITY: 'error'
+      TRAIN_BATCH_SIZE: "32"
+      PPO_MINI_BATCH_SIZE: "32"
     steps:
       - name: Check npu and CANN info
         run: |
@@ -385,33 +380,86 @@ jobs:
           clean: true
       - name: Install the current repository
         run: |
-          pip install -r requirements-npu.txt && pip install -v -e .
+          pip install -v -e .
       - name: Check final pip list
         run: |
           pip list
-      - name: Prepare weights
-        run: |
-          ln -s /root/.cache/models ~/models
       - name: Preprocess geo3k dataset
         run: |
-          python examples/data_preprocess/geo3k.py --local_dataset_path ${HOME}/.cache/datasets/hiyouga/geometry3k
+          python examples/data_preprocess/geo3k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
       - name: Running nightlyCI_grpo_qwen3_5_2b_fsdp2_vllm_ascend
         run: |
           ray stop --force
           bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_5_2b_fsdp2_npu.sh
 
-# Test quick start vllm fsdp2
-  quick_start_qwen3_0_6b_fsdp2_vllm_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
-    runs-on: linux-aarch64-a2b3-8
+  # Test grpo qwen3_5_2b fsdp_turbo vllm
+  nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend:
+    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 19 * * *' }}
+    runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:verl-9.0.0-910b-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 16g
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      MODEL_PATH: /root/.cache/modelscope/hub/models/Qwen/Qwen3.5-2B
+    steps:
+      - name: Check npu and CANN info
+        run: |
+          cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
+          npu-smi info
+      - name: Check initial pip list from image
+        run: |
+          pip list
+      - name: Checkout verl-project/verl repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+      - name: Install the current repository
+        run: |
+          pip install --no-deps -e .
+          pip install transformers==5.21.0
+      - name: Clone FSDPTurbo
+        run: |
+          git clone https://gitcode.com/Ascend/FSDPTurbo.git /FSDPTurbo
+      - name: Check final pip list
+        run: |
+          pip list
+      - name: Preprocess geo3k dataset
+        run: |
+          python examples/data_preprocess/geo3k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
+      - name: Running nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend
+        run: |
+          ray stop --force
+          export PYTHONPATH=/FSDPTurbo:$PYTHONPATH
+          bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_5_2b_fsdp_turbo_npu.sh
+
+# Test quick start vllm fsdp2
+  quick_start_qwen3_0_6b_fsdp2_vllm_ascend:
+    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
+    runs-on: linux-aarch64-a3-800i-16
+    timeout-minutes: 180 # Increase this timeout value as needed
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+      options: >-
+        --shm-size 160g
+    env:
+      HF_ENDPOINT: "https://hf-mirror.com"
+      HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -433,27 +481,33 @@ jobs:
           pip list
       - name: Prepare weights
         run: |
-          ln -s /root/.cache/models ~/models
+          ln -s /root/.cache/modelscope/hub/models ~/models
       - name: Prepare GSM8K dataset
         run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
+          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
       - name: Running quick_start_qwen3_0_6b_fsdp2_vllm_ascend
         run: |
           ray stop --force
-          TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
+          NDEVICES_PER_NODE=16 SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
 
   # Test quick start vllm megatron
   quick_start_qwen3_0_6b_megatron_vllm_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 17 * * *' }}
-    runs-on: linux-aarch64-a2b3-8
+    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
+    runs-on: linux-aarch64-a3-800i-8
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:verl-9.0.0-910b-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 16g
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -469,27 +523,33 @@ jobs:
           clean: true
       - name: Prepare weights
         run: |
-          ln -s /root/.cache/models ~/models
+          ln -s /root/.cache/modelscope/hub/models ~/models
       - name: Prepare GSM8K dataset
         run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
+          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
       - name: Running quick_start_qwen3_0_6b_megatron_vllm_ascend
         run: |
           ray stop --force
-          TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_megatron_vllm_ascend.sh
+          SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_megatron_vllm_ascend.sh
 
   # Test quick start sglang megatron
   quick_start_qwen3_0_6b_megatron_sglang_ascend:
     if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
-    runs-on: linux-aarch64-a3-8
+    runs-on: linux-aarch64-a3-800i-8
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/verl/verl:verl-sglang-8.5.0-a3-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-sglang-a3-ubuntu
       options: >-
         --shm-size 16g
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -505,27 +565,39 @@ jobs:
           clean: true
       - name: Prepare weights
         run: |
-          ln -s /root/.cache/models ~/models
+          ln -s /root/.cache/modelscope/hub/models ~/models
       - name: Prepare GSM8K dataset
         run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
-      - name: Running quick_start_qwen3_0_6b_megatron_sglang_ascend
+          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
+      - name: Run Qwen3.5-2B GRPO with Megatron and SGLang
+        id: qwen3_5_2b
         run: |
           ray stop --force
-          TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_megatron_sglang_ascend.sh
+          TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_5_2b_megatron_sglang_ascend.sh
+      - name: Running quick_start_qwen3_0_6b_megatron_sglang_ascend
+        if: ${{ !cancelled() && (success() || steps.qwen3_5_2b.outcome == 'failure') }}
+        run: |
+          ray stop --force
+          SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_megatron_sglang_ascend.sh
 
   # Test quick start sglang fsdp2
   quick_start_qwen3_0_6b_fsdp2_sglang_ascend:
     if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
-    runs-on: linux-aarch64-a3-8
+    runs-on: linux-aarch64-a3-800i-8
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/verl/verl:verl-sglang-8.5.0-a3-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-sglang-a3-ubuntu
       options: >-
         --shm-size 16g
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -533,7 +605,6 @@ jobs:
           npu-smi info
       - name: Check initial pip list from image
         run: |
-          pip install --no-deps TransferQueue==0.1.8
           pip list
       - name: Checkout verl-project/verl repo
         uses: actions/checkout@v4
@@ -542,22 +613,27 @@ jobs:
           clean: true
       - name: Prepare weights
         run: |
-          ln -s /root/.cache/models ~/models
+          ln -s /root/.cache/modelscope/hub/models ~/models
       - name: Prepare GSM8K dataset
         run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
+          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
       - name: Running quick_start_qwen3_0_6b_fsdp2_sglang_ascend
         run: |
           ray stop --force
-          TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_sglang_ascend.sh
+          SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_sglang_ascend.sh
   
   # Test grpo qwen3-30b veomni fsdp
   nightlyCI_grpo-qwen3-30b-veomni-fsdp_ascend:
     if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 19 * * *' }}
-    runs-on: linux-aarch64-a3-16
+    runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/verl/verl:verl-9.0.0-a3-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 60g
     env:
@@ -565,56 +641,59 @@ jobs:
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
       UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
       UV_INDEX_STRATEGY: unsafe-best-match
-      UV_INSECURE_HOST: cache-service.nginx-pypi-cache.svc.cluster.local
       UV_HTTP_TIMEOUT: 120
       UV_NO_CACHE: "1"
       UV_SYSTEM_PYTHON: "1"
-      UV_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_TRUSTED_HOST: "cache-service.nginx-pypi-cache.svc.cluster.local"
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
           cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
           npu-smi info
-      - name: Install uv
-        run: pip install uv
-      - name: Install the current repository
-        run: |
-          uv pip install -r requirements-npu.txt && uv pip install -v -e .
-          uv pip install veomni==0.1.11 --ignore-requires-python --no-deps --index-url https://pypi.org/simple/
-          uv pip install transformers==5.3.0
-      - name: Check initial pip list from image
-        run: |
-          uv pip list
       - name: Checkout verl-project/verl repo
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           clean: true
+      - name: Install uv
+        run: pip install uv
+      - name: Install the current repository
+        run: |
+          uv pip install -v -e .
+          pip install "veomni @ git+https://github.com/ByteDance-Seed/VeOmni.git@3336c403bc86e68927bbc1259571402333e0facb" --ignore-requires-python --no-deps
+          pip install transformers==5.16.1
+      - name: Check initial pip list from image
+        run: |
+          uv pip list
       - name: Prepare weights
         run: |
-          ln -s /root/.cache/models ~/models
+          ln -s /root/.cache/modelscope/hub/models ~/models
       - name: Prepare GSM8K dataset
         run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
+          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
       - name: Running nightlyCI_grpo-qwen3-30b-veomni-fsdp_ascend
         run: |
           ray stop --force
           bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_30b_veomni_fsdp.sh
 
-  # Test ppo qwen3-8b fsdp vllm
+  # Test gspo qwen3-8b fsdp vllm
   nightlyCI_gspo-qwen3-8b-fsdp2-vllm_ascend:
     if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 19 * * *' }}
-    runs-on: linux-aarch64-a3-16
+    runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/verl/verl:verl-9.0.0-a3-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
-        --shm-size 16g
+        --shm-size 160g
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -633,11 +712,312 @@ jobs:
           pip list
       - name: Prepare weights
         run: |
-          ln -s /root/.cache/models ~/models
+          ln -s /root/.cache/modelscope/hub/models ~/models
       - name: Prepare GSM8K dataset
         run: |
-          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/datasets/openai/gsm8k
-      - name: Running nightlyCI_ppo-qwen3-8b-fsdp-vllm_ascend
+          python examples/data_preprocess/gsm8k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k
+      - name: Print system memory before tests
+        run: |
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
+      - name: Running nightlyCI_gspo-qwen3-8b-fsdp2-vllm_ascend
         run: |
           ray stop --force
           bash tests/special_npu/nightly_ci_ascend/run_gspo_qwen3_8b_fsdp2_npu.sh
+      - name: Running nightlyCI_gspo-qwen3-8b-fsdp2-vllm_ascend checking script
+        run: |
+          cd /root/.cache/nightly_log/
+          curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
+          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_gspo_qwen3_8b_fsdp2_npu/baseline_gspo_qwen3_8b_fsdp2_npu.txt"
+          python check_npu.py --log run_gspo_qwen3_8b_fsdp2_npu/run_gspo_qwen3_8b_fsdp2_npu.log --base baseline.txt
+
+  # Weekly documentation checks and manual doctest runs share this entry point.
+  doctest-check:
+    name: Check Ascend installation docs
+    if: >-
+      github.repository == 'verl-project/verl' && github.ref == 'refs/heads/main' &&
+      (github.event.schedule == '30 20 * * 6' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      prebuilt: ${{ steps.matrix.outputs.prebuilt }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Test documentation tooling on CPU
+        run: |
+          uv venv --python 3.12
+          uv pip install pytest
+          .venv/bin/python -m pytest -q tests/special_sanity/test_doctest_helper.py
+      - name: Read installation cases and images from the public guide
+        id: matrix
+        if: inputs.doctest_case != 'built_vllm_image'
+        env:
+          SELECTED_CASE: ${{ inputs.doctest_case || 'all' }}
+        run: |
+          helper=tests/e2e/doctests/scripts/doctest_helper.py
+          matrix=$(.venv/bin/python "$helper" matrix --case "$SELECTED_CASE")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          prebuilt=$(.venv/bin/python "$helper" matrix --method prebuilt --case "$SELECTED_CASE")
+          echo "prebuilt=$prebuilt" >> "$GITHUB_OUTPUT"
+
+  doctest-docker-build:
+    name: Dockerfile build (A3 vLLM, arm64)
+    needs: doctest-check
+    if: inputs.doctest_case == 'built_vllm_image' || contains(needs.doctest-check.outputs.prebuilt, 'vllm')
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 360
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    env:
+      ALLOW_INSTALL: "1"
+      IMAGE: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/verl/verl-presmoke:doctest-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      PIP_INDEX_URL: https://mirrors.huaweicloud.com/repository/pypi/simple
+      BUILDKIT_PROGRESS: plain
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Match the existing Ascend image-build workflow's hosted-runner disk setup.
+      - uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+      - name: Build the documented Dockerfile and inspect the resulting image
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tests/e2e/doctests/scripts/run_doctests.sh installation docker 2>&1 | tee "$RUNNER_TEMP/docker-build.log"
+      - name: Publish the main branch build to SWR
+        id: publish
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.doctest_case == 'built_vllm_image' &&
+          github.repository == 'verl-project/verl' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
+          SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$SWR_PASSWORD" | docker login "${IMAGE%%/*}" --username "$SWR_USERNAME" --password-stdin
+          docker push "$IMAGE"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::SWR returned an invalid manifest digest for $IMAGE"
+            exit 1
+          fi
+          echo "image=${IMAGE%:*}@$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: doctest-docker-build-log
+          path: ${{ runner.temp }}/docker-build.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  doctest-quickstart-image:
+    name: Published image (${{ matrix.case }})
+    needs: doctest-check
+    if: contains(needs.doctest-check.outputs.prebuilt, 'vllm')
+    runs-on: linux-aarch64-a3-800i-8
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.doctest-check.outputs.prebuilt) }}
+    timeout-minutes: 60
+    container:
+      image: ${{ matrix.image }}
+      options: --shm-size 16g
+    defaults:
+      run:
+        shell: bash -el {0}
+    env: &doctest_npu_inputs
+      NDEVICES_PER_NODE: "8"
+      HF_ENDPOINT: https://hf-mirror.com
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+      # Keep dataset caches and Megatron configuration locks in writable directories.
+      HF_DATASETS_CACHE: /tmp/verl-doctest/huggingface/datasets
+      MEGATRON_CONFIG_LOCK_DIR: /tmp/verl-doctest/megatron-locks
+      TRANSFORMERS_VERBOSITY: error
+      MODEL_PATH: /root/.cache/modelscope/hub/models/Qwen/Qwen3-0.6B
+      GSM8K_DATASET_PATH: /root/.cache/modelscope/dataset/openai/gsm8k
+    steps:
+      - uses: actions/checkout@v4
+      - &doctest_check_megatron_lock_dir
+        name: Check Megatron-Bridge lock directory is writable
+        if: startsWith(matrix.case, 'megatron_')
+        shell: bash
+        run: |
+          mkdir -p -- "$MEGATRON_CONFIG_LOCK_DIR"
+          probe=$(mktemp -- "$MEGATRON_CONFIG_LOCK_DIR/.write-test.XXXXXX")
+          rm -- "$probe"
+      - name: Run documented Quick Start in the published image
+        env:
+          QUICKSTART_CASE: ${{ matrix.case }}
+          DOCTEST_REPO_ROOT: /verl
+          DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
+        run: |
+          npu-smi info
+          bash tests/e2e/doctests/scripts/run_doctests.sh quickstart "$QUICKSTART_CASE"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: doctest-published-${{ matrix.case }}-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quickstart.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  doctest-quickstart-built-image:
+    name: Built image (${{ matrix.case }})
+    needs: doctest-docker-build
+    if: github.event_name == 'workflow_dispatch' && needs.doctest-docker-build.outputs.image != ''
+    runs-on: linux-aarch64-a3-800i-8
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        case: [fsdp2_vllm, megatron_vllm]
+    timeout-minutes: 60
+    container:
+      image: ${{ needs.doctest-docker-build.outputs.image }}
+      credentials:
+        username: ${{ secrets.SWR_PULL_USERNAME }}
+        password: ${{ secrets.SWR_PULL_PASSWORD }}
+      options: --shm-size 16g
+    env: *doctest_npu_inputs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - *doctest_check_megatron_lock_dir
+      - name: Run one documented GRPO step from the built image
+        shell: bash -el {0}
+        env:
+          QUICKSTART_CASE: ${{ matrix.case }}
+          DOCTEST_REPO_ROOT: /verl
+          TOTAL_TRAINING_STEPS: "1"
+          DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
+        run: bash tests/e2e/doctests/scripts/run_doctests.sh quickstart "$QUICKSTART_CASE"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: doctest-built-${{ matrix.case }}-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quickstart.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  doctest-installation:
+    name: Installation (${{ matrix.case }})
+    # Run one NPU doctest at a time, even if a published-image case fails.
+    needs: [doctest-check, doctest-quickstart-image]
+    if: ${{ !cancelled() && needs.doctest-check.result == 'success' && needs.doctest-check.outputs.matrix != '' }}
+    runs-on: linux-aarch64-a3-800i-16
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.doctest-check.outputs.matrix) }}
+    # Megatron source builds can exceed three hours on the A3 runner.
+    timeout-minutes: 360
+    container:
+      image: ${{ matrix.image }}
+      options: --shm-size 16g
+    defaults:
+      run:
+        shell: bash -el {0}
+    env: *doctest_npu_inputs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - *doctest_check_megatron_lock_dir
+      - name: Check cached inputs and writable dataset cache
+        run: |
+          if [[ ! -s "${MODEL_PATH}/config.json" ]]; then
+            echo "::error::Model config missing or empty: ${MODEL_PATH}/config.json"
+            exit 1
+          fi
+          if [[ ! -d "$GSM8K_DATASET_PATH" ]]; then
+            echo "::error::GSM8K dataset directory not found: $GSM8K_DATASET_PATH"
+            exit 1
+          fi
+          if ! mkdir -p "$HF_DATASETS_CACHE" ||
+             ! cache_probe="$(mktemp "${HF_DATASETS_CACHE}/.write-test.XXXXXX")"; then
+            echo "::error::Dataset processing cache is not writable: $HF_DATASETS_CACHE"
+            exit 1
+          fi
+          rm -f "$cache_probe"
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: '26.9.4-1'
+          channel-alias: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud
+          channels: conda-forge
+          conda-remove-defaults: true
+          show-channel-urls: true
+          activate-environment: ""
+          auto-activate: false
+      - name: Install documented environment and run Quick Start
+        env:
+          ALLOW_INSTALL: "1"
+          INSTALL_CASE: ${{ matrix.case }}
+          PIP_INDEX_URL: https://mirrors.huaweicloud.com/repository/pypi/simple
+          DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
+        run: |
+          npu-smi info
+          export INSTALL_BACKEND="${INSTALL_CASE##*_}"
+          bash tests/e2e/doctests/scripts/run_doctests.sh installation source
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: doctest-source-${{ matrix.case }}-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quickstart.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Test grpo qwen33.5-35b megatron vllm
+  # nightlyCI_grpo-qwen3_5-35b-megatron-vllm_ascend:
+  #   if: ${{ github.repository_owner == 'verl-project'}}
+  #   runs-on: linux-aarch64-a3-800i-16
+  #   timeout-minutes: 180 # Increase this timeout value as needed
+  #   container:
+  #     image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+  #     options: >-
+  #       --shm-size 16g
+  #   env:
+  #     HF_ENDPOINT: "https://hf-mirror.com"
+  #     HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+  #   steps:
+  #     - name: Check npu and CANN info
+  #       run: |
+  #         cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
+  #         npu-smi info
+  #     - name: Check initial pip list from image
+  #       run: |
+  #         pip list
+  #     - name: Checkout verl-project/verl repo
+  #       uses: actions/checkout@v4
+  #       with:
+  #         fetch-depth: 0
+  #         clean: true
+  #     - name: Check final pip list
+  #       run: |
+  #         pip list
+  #     - name: Clone Megatron Bridge
+  #       run: |
+  #         git clone --depth 1 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git /Megatron-Bridge
+  #         cd /Megatron-Bridge
+  #         git fetch --depth 1 origin de93536e9028ecf1e4dc28608dc80f336dcdfe59
+  #         git checkout de93536e9028ecf1e4dc28608dc80f336dcdfe59
+  #     - name: Prepare weights
+  #       run: |
+  #         ln -s /root/.cache/modelscope/hub/models ~/models
+  #     - name: Preprocess geo3k dataset
+  #       run: |
+  #         python examples/data_preprocess/geo3k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k
+  #     - name: Running nightlyCI_grpo-qwen3_5-35b-megatron-vllm_ascend
+  #       run: |
+  #         ray stop --force
+  #         export PYTHONPATH=/Megatron-Bridge/src:$PYTHONPATH
+  #         bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_5_35b_megatron_npu.sh

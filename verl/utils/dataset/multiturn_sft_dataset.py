@@ -30,12 +30,11 @@ from omegaconf import DictConfig, ListConfig
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer, ProcessorMixin
 
-from verl.models.transformers.qwen2_vl import get_rope_index
 from verl.utils import hf_tokenizer
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.dataset.vision_utils import process_image, process_video
-from verl.utils.fs import copy_local_path_from_hdfs
-from verl.utils.py_functional import convert_nested_value_to_list_recursive
+from verl.utils.dataset.vision_utils import get_rope_index, process_image, process_video
+from verl.utils.misc.fs import copy_local_path_from_hdfs
+from verl.utils.misc.py_functional import convert_nested_value_to_list_recursive
 from verl.utils.tokenizer.chat_template import apply_chat_template, extract_system_prompt_and_generation
 
 logger = logging.getLogger(__file__)
@@ -177,8 +176,9 @@ class MultiTurnSFTDataset(Dataset):
 
         # system prompt: <|im_start|>system\nYou are a helpful assistant.<|im_end|>\n
         # generation prompt: <|im_start|>assistant\n
+        chat_processor = self.processor if self.processor is not None else self.tokenizer
         self.system_prompt, self.generation_prompt = extract_system_prompt_and_generation(
-            self.tokenizer, **self.apply_chat_template_kwargs
+            chat_processor, **self.apply_chat_template_kwargs
         )
 
     def __len__(self):
@@ -321,7 +321,14 @@ class MultiTurnSFTDataset(Dataset):
             f"Shape mismatch: {input_ids.shape}, {loss_mask.shape}, {attention_mask.shape}"
         )
 
-        print_assembled_message(self.tokenizer, messages, input_ids, loss_mask, attention_mask, tools)
+        print_assembled_message(
+            self.processor if self.processor is not None else self.tokenizer,
+            messages,
+            input_ids,
+            loss_mask,
+            attention_mask,
+            tools,
+        )
         self.sanity_check(input_ids, messages, tools, enable_thinking)
 
         # Since the tokenizer may return user-customized results, we need to filter out inconsistent tensor shapes
