@@ -17,6 +17,8 @@ The Triton kernel itself is covered by ``test_flash_kl_on_gpu.py``; this file
 checks the online log-sum-exp / KL math of the reference used as the oracle.
 """
 
+import math
+
 import pytest
 import torch
 
@@ -124,3 +126,29 @@ def test_extreme_finite_logits_do_not_nan(chunk_size, is_reverse):
     kl, _, _ = flash_kl_reference(hidden, weight, hidden, weight, is_reverse=is_reverse, chunk_size=chunk_size)
 
     torch.testing.assert_close(kl, torch.zeros(1), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2])
+def test_extreme_asymmetric_logits(chunk_size):
+    # p = [0.5, 0.5] and q = [0, 1]: the centered q logit overflows to -inf,
+    # so KL(P || Q) is +inf in float32 while KL(Q || P) = log 2.
+    hidden = torch.tensor([[1.0]])
+    weight_p = torch.tensor([[0.0], [0.0]])
+    weight_q = torch.tensor([[-2e38], [2e38]])
+
+    kl_pq, kl_qp, _, _ = flash_kl_reference(hidden, weight_p, hidden, weight_q, chunk_size=chunk_size, return_both=True)
+
+    assert torch.isinf(kl_pq).all() and (kl_pq > 0).all()
+    torch.testing.assert_close(kl_qp, torch.tensor([math.log(2.0)]), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2])
+def test_swapped_extreme_logits_are_infinite(chunk_size):
+    hidden = torch.tensor([[1.0]])
+    weight_p = torch.tensor([[-2e38], [2e38]])
+    weight_q = torch.tensor([[2e38], [-2e38]])
+
+    kl_pq, kl_qp, _, _ = flash_kl_reference(hidden, weight_p, hidden, weight_q, chunk_size=chunk_size, return_both=True)
+
+    assert torch.isinf(kl_pq).all() and (kl_pq > 0).all()
+    assert torch.isinf(kl_qp).all() and (kl_qp > 0).all()

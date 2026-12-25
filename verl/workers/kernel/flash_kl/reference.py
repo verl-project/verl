@@ -101,14 +101,16 @@ def flash_kl_reference(
         zq = z_q - m_q_new[:, None]
         w_p = torch.exp(zp)
         w_q = torch.exp(zq)
-        # A centered logit can overflow to -inf for extreme finite inputs; that
-        # column has zero weight, so replace its (possibly NaN) difference with
-        # zero instead of contaminating the accumulators.
-        diff = torch.where(torch.isinf(zp) | torch.isinf(zq), torch.zeros_like(zp), zp - zq)
+        # Mask zero-weight terms separately per direction: a zero weight makes
+        # a -inf - -inf difference harmless (contribution 0), while a nonzero
+        # weight next to an overflowed -inf on the other side is a genuine
+        # +inf difference.
+        diff_p = torch.where(w_p > 0, zp - zq, torch.zeros_like(zp))
+        diff_q = torch.where(w_q > 0, zq - zp, torch.zeros_like(zq))
         s_p = s_p + w_p.sum(dim=1)
         s_q = s_q + w_q.sum(dim=1)
-        acc = acc + (w_p * diff).sum(dim=1)
-        acc_q = acc_q - (w_q * diff).sum(dim=1)
+        acc = acc + (w_p * diff_p).sum(dim=1)
+        acc_q = acc_q + (w_q * diff_q).sum(dim=1)
         m_p = m_p_new
         m_q = m_q_new
 

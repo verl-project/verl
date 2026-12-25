@@ -139,13 +139,15 @@ if HAVE_TRITON:
             zq = z_q - m_q_new[:, None]
             w_p = tl.exp(zp)
             w_q = tl.exp(zq)
-            # Columns whose centered logit overflowed to -inf carry zero
-            # weight; give them a zero difference instead of -inf - -inf.
-            diff = tl.where((zp > neg_inf) & (zq > neg_inf), zp - zq, 0.0)
+            # Mask zero-weight terms separately per direction: a zero weight
+            # makes a -inf - -inf difference harmless, while a nonzero weight
+            # next to an overflowed -inf on the other side is a genuine +inf.
+            diff_p = tl.where(w_p > 0, zp - zq, 0.0)
+            diff_q = tl.where(w_q > 0, zq - zp, 0.0)
             s_p = s_p + tl.sum(w_p, axis=1)
             s_q = s_q + tl.sum(w_q, axis=1)
-            acc = acc + tl.sum(w_p * diff, axis=1)
-            acc_q = acc_q - tl.sum(w_q * diff, axis=1)
+            acc = acc + tl.sum(w_p * diff_p, axis=1)
+            acc_q = acc_q + tl.sum(w_q * diff_q, axis=1)
             m_p = m_p_new
             m_q = m_q_new
 

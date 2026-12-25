@@ -13,6 +13,8 @@
 # limitations under the License.
 """GPU tests for the FlashKL Triton kernel."""
 
+import math
+
 import pytest
 import torch
 
@@ -170,3 +172,35 @@ def test_extreme_finite_logits_do_not_nan(is_reverse):
 
     kl, _, _ = flash_kl(hidden, weight, hidden, weight, is_reverse=is_reverse)
     torch.testing.assert_close(kl, torch.zeros(1, device="cuda"), atol=1e-5, rtol=0)
+
+
+def test_extreme_asymmetric_logits():
+    # p = [0.5, 0.5] and q = [0, 1]: the centered q logit overflows to -inf,
+    # so KL(P || Q) is +inf in float32 while KL(Q || P) = log 2.
+    pytest.importorskip("triton")
+    from verl.workers.kernel.flash_kl.triton import flash_kl
+
+    hidden = torch.tensor([[1.0]], device="cuda", dtype=torch.float32)
+    weight_p = torch.tensor([[0.0], [0.0]], device="cuda", dtype=torch.float32)
+    weight_q = torch.tensor([[-2e38], [2e38]], device="cuda", dtype=torch.float32)
+
+    kl_pq, _, _ = flash_kl(hidden, weight_p, hidden, weight_q)
+    kl_qp, _, _ = flash_kl(hidden, weight_p, hidden, weight_q, is_reverse=True)
+
+    assert torch.isinf(kl_pq).all() and (kl_pq > 0).all()
+    torch.testing.assert_close(kl_qp, torch.tensor([math.log(2.0)], device="cuda"), atol=1e-5, rtol=1e-5)
+
+
+def test_swapped_extreme_logits_are_infinite():
+    pytest.importorskip("triton")
+    from verl.workers.kernel.flash_kl.triton import flash_kl
+
+    hidden = torch.tensor([[1.0]], device="cuda", dtype=torch.float32)
+    weight_p = torch.tensor([[-2e38], [2e38]], device="cuda", dtype=torch.float32)
+    weight_q = torch.tensor([[2e38], [-2e38]], device="cuda", dtype=torch.float32)
+
+    kl_pq, _, _ = flash_kl(hidden, weight_p, hidden, weight_q)
+    kl_qp, _, _ = flash_kl(hidden, weight_p, hidden, weight_q, is_reverse=True)
+
+    assert torch.isinf(kl_pq).all() and (kl_pq > 0).all()
+    assert torch.isinf(kl_qp).all() and (kl_qp > 0).all()
