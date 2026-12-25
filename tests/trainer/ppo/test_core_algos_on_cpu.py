@@ -543,7 +543,20 @@ def test_grpo_passk_skips_zero_mask_padding_and_validates_real_singletons():
     assert adv_rs[1, 0].item() == 0.0
     assert adv_rs[2, 0].item() == 0.0
 
-    # 3. A real group with only 1 total sample (e.g. rollout.n=1) must still raise ValueError
+    # 3. When a configured group has >= 2 rows (e.g. rollout.n=2) and runtime masking leaves
+    #    only 1 active trajectory, it must receive 0.0 advantage rather than crashing mid-run
+    one_surviving_mask = torch.tensor([[1.0], [0.0]])
+    one_surviving_rewards = torch.tensor([[1.0], [0.0]])
+    one_surviving_index = np.array(["g0", "g0"], dtype=object)
+    adv_one_surviving, _ = compute_grpo_passk_outcome_advantage(
+        token_level_rewards=one_surviving_rewards,
+        response_mask=one_surviving_mask,
+        index=one_surviving_index,
+        config=cfg,
+    )
+    assert torch.equal(adv_one_surviving, torch.zeros_like(adv_one_surviving))
+
+    # 4. A real group with only 1 configured sample (e.g. rollout.n=1) must still raise ValueError
     with pytest.raises(ValueError, match="Pass@k requires at least 2 samples per group"):
         compute_grpo_passk_outcome_advantage(
             token_level_rewards=torch.tensor([[1.0]]),

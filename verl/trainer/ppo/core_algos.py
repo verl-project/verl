@@ -551,9 +551,13 @@ def compute_grpo_passk_outcome_advantage(
         for idx in id2scores:
             rewards = torch.stack(id2scores[idx])  # (k,)
             if rewards.numel() < 2:
+                # Raise only when the configured prompt group itself has < 2 samples (e.g. rollout.n=1).
+                # When id2total[idx] >= 2 but runtime masking (e.g. rollout_rs or empty responses) left
+                # only 1 active trajectory, no second active sample exists for r_max - r_second_max, so
+                # leave its Pass@k margin advantage at 0.0 instead of crashing mid-run.
                 if id2total[idx] < 2:
                     raise ValueError(
-                        f"Pass@k requires at least 2 samples per group. Got {rewards.numel()} for group {idx}."
+                        f"Pass@k requires at least 2 samples per group. Got {id2total[idx]} for group {idx}."
                     )
                 continue
             topk, topk_idx = torch.topk(rewards, 2)
