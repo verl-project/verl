@@ -420,16 +420,16 @@ class vLLMColocateWorkerExtension:
         with ExitStack() as stack:
             try:
                 copy_bucket_views = stack.enter_context(reload_context)
-                receiver = BucketedWeightReceiver(
-                    zmq_handle=zmq_handle,
-                    device=device,
-                    use_shm=use_shm,
-                    copy_bucket_views=copy_bucket_views,
-                )
             except Exception as exc:
                 # The sender waits for the buffer ACK before it can observe an RPC failure.
                 BucketedWeightReceiver.reject(zmq_handle, str(exc) or type(exc).__name__)
                 raise
+            receiver = BucketedWeightReceiver(
+                zmq_handle=zmq_handle,
+                device=device,
+                use_shm=use_shm,
+                copy_bucket_views=copy_bucket_views,
+            )
             receiver.receive_weights(on_bucket_received=on_bucket_received)
             if lora_weights is None:
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
