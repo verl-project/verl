@@ -79,6 +79,19 @@ def test_reward_loop_construct_with_overlong_buffer_disabled():
         (1, 3, 3, {"actor_rollout_ref": {"rollout": {"response_length": 4}}}, False),
         (1, 4, 4, {"actor_rollout_ref": {"rollout": {"response_length": 4}}}, True),
         (1, 3, 3, {"reward": {"reward_kwargs": {"max_resp_len": 4}}}, False),
+        # The rollout limit wins over max_resp_len.
+        (
+            1,
+            3,
+            3,
+            {
+                "actor_rollout_ref": {"rollout": {"response_length": 4}},
+                "reward": {"reward_kwargs": {"max_resp_len": 3}},
+            },
+            False,
+        ),
+        # Padded, at the limit, ending in EOS: the last valid token is read, not the last column.
+        (_DummyTokenizer.eos_token_id, 4, 5, {"actor_rollout_ref": {"rollout": {"response_length": 4}}}, False),
     ],
     ids=[
         "full_length_without_eos",
@@ -87,6 +100,8 @@ def test_reward_loop_construct_with_overlong_buffer_disabled():
         "unpadded_shorter_than_rollout_limit",
         "unpadded_at_rollout_limit",
         "unpadded_shorter_than_max_resp_len",
+        "rollout_limit_wins_over_max_resp_len",
+        "padded_at_rollout_limit_with_eos",
     ],
 )
 def test_reward_loop_passes_truncated_to_compute_score(last_token, valid_len, width, config, truncated):
@@ -108,7 +123,7 @@ def test_reward_loop_passes_truncated_to_compute_score(last_token, valid_len, wi
         return await reward_manager.run_single(data)
 
     assert asyncio.run(score())["reward_score"] == 0.5
-    assert seen == [{"index": 0, "truncated": truncated}]
+    assert seen == [{"index": 0, "response_truncated": truncated}]
     assert data.non_tensor_batch["extra_info"][0] == {"index": 0}
 
 
@@ -144,7 +159,28 @@ def test_reward_loop_truncated_through_agent_loop_worker(response_ids, truncated
         return output
 
     assert asyncio.run(score()).reward_score == 0.5
-    assert seen == [{"index": 0, "truncated": truncated}]
+    assert seen == [{"index": 0, "response_truncated": truncated}]
+
+
+def test_reward_loop_keeps_dataset_truncated_key():
+    """A dataset's own extra_info["truncated"] reaches compute_score unchanged, next to the manager's flag."""
+    seen = []
+
+    def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kwargs):
+        seen.append(extra_info)
+        return 0.5
+
+    data = _make_data(batch_size=1, seq_len=4)
+    data.non_tensor_batch["extra_info"] = np.array([{"truncated": "prompt"}], dtype=object)
+
+    async def score():
+        reward_manager = DAPORewardManager(
+            config=OmegaConf.create({"reward": {}}), tokenizer=_DummyTokenizer(), compute_score=compute_score
+        )
+        return await reward_manager.run_single(data)
+
+    asyncio.run(score())
+    assert seen == [{"truncated": "prompt", "response_truncated": True}]
 
 
 def test_reward_loop_empty_response():
@@ -175,4 +211,4 @@ def test_reward_loop_empty_response():
         return await reward_manager.run_single(data)
 
     assert asyncio.run(score())["reward_score"] == 0.5
-    assert seen == [{"truncated": False}]
+    assert seen == [{"response_truncated": False}]

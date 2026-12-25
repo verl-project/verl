@@ -69,8 +69,9 @@ class DAPORewardManager(RewardManagerBase):
         # Copy: the rollouts of a prompt share one extra_info dict, and run_single runs them concurrently.
         extra_info = dict(data_item.non_tensor_batch.get("extra_info") or {})
         # The response hit the length limit without emitting EOS; compute_score may treat it as unfinished.
+        # The key names the response, so a dataset's own "truncated" field (say, a cut prompt) is left alone.
         limit = self.response_length_limit or response_length
-        extra_info["truncated"] = bool(
+        extra_info["response_truncated"] = bool(
             valid_response_length >= limit
             and valid_response_ids.numel() > 0
             and int(valid_response_ids[-1]) != self.tokenizer.eos_token_id
