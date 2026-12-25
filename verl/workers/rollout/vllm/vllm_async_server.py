@@ -795,7 +795,7 @@ class vLLMHttpServer:
             warned_signatures=budget_warnings,
         )
         self._topk_budget_warnings = budget_warnings
-        prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
+        prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor, image_count=len(image_data or []))
         multi_modal_data = {}
         if image_data is not None:
             multi_modal_data["image"] = image_data
