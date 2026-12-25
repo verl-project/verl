@@ -46,8 +46,8 @@ _SPARSE_INDEX_LIMIT = 1 << 31
 
 
 def _large_expert_layout(name: str, shape: tuple[int, ...], dtype: torch.dtype, hf_config: Any):
-    """vLLM requires int32 positions. Use the same 2-D Linear names as sharded_nixl."""
-    from verl.checkpoint_engine.sharded_nixl_layout import expand_fused_moe_entry
+    """vLLM requires int32 positions. Use the same 2-D Linear names as sharded_p2p."""
+    from verl.checkpoint_engine.sharded_p2p_layout import expand_fused_moe_entry
 
     model_type = getattr(hf_config, "model_type", None)
     hidden = getattr(getattr(hf_config, "text_config", hf_config), "hidden_size", None)

@@ -159,7 +159,9 @@ def test_processor_hook_error_is_not_swallowed(tokenizer):
         _recompute_inputs(processor, IMAGE_SPAN, ["image-0"])
 
 
-@pytest.mark.parametrize("images, strip_image", [(None, False), ([], False), (["a", "b"], False), (["a"], True)])
+@pytest.mark.parametrize(
+    "images, strip_image", [(None, False), ([], False), (None, True), ([], True), (["a", "b"], False), (["a"], True)]
+)
 def test_processor_hook_rejects_mismatched_placeholders(tokenizer, images, strip_image):
     if strip_image:
         tokenizer.add_tokens(["<image>"], special_tokens=True)

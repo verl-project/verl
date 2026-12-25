@@ -37,6 +37,7 @@ from .continuous_token import (
     VLContinuousTokenBuilder,
 )
 from .deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV4VLContinuousTokenBuilder
+from .deepseek_v41 import DeepSeekV41ContinuousTokenBuilder, DeepSeekV41VLContinuousTokenBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,8 @@ class ContinuousTokenModelFamily(str, Enum):
     DEEPSEEK_VL2 = "deepseekvl2"
     DEEPSEEKV4 = "deepseekv4"
     DEEPSEEKV4_VL = "deepseekv4vl"
+    DEEPSEEKV41 = "deepseekv41"
+    DEEPSEEKV41_VL = "deepseekv41vl"
 
 
 _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]] = {
@@ -103,6 +106,8 @@ _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]] 
     ContinuousTokenModelFamily.DEEPSEEK_VL2: DeepSeekVL2ContinuousTokenBuilder,
     ContinuousTokenModelFamily.DEEPSEEKV4: DeepSeekV4ContinuousTokenBuilder,
     ContinuousTokenModelFamily.DEEPSEEKV4_VL: DeepSeekV4VLContinuousTokenBuilder,
+    ContinuousTokenModelFamily.DEEPSEEKV41: DeepSeekV41ContinuousTokenBuilder,
+    ContinuousTokenModelFamily.DEEPSEEKV41_VL: DeepSeekV41VLContinuousTokenBuilder,
 }
 
 CONTINUOUS_TOKEN_BUILDER_FAMILIES = tuple(family.value for family in _CONTINUOUS_TOKEN_BUILDER_REGISTRY)
@@ -134,6 +139,7 @@ _MODEL_TYPE_TO_FAMILY: dict[str, ContinuousTokenModelFamily] = {
     "deepseek_v2": ContinuousTokenModelFamily.DEEPSEEK,
     "deepseek_v3": ContinuousTokenModelFamily.DEEPSEEK,
     "deepseek_v4": ContinuousTokenModelFamily.DEEPSEEKV4,
+    "deepseek_v41": ContinuousTokenModelFamily.DEEPSEEKV41,
     # Vision-language models. The processor is still required at construction.
     "qwen2_vl": ContinuousTokenModelFamily.QWEN_VL,
     "qwen2_5_vl": ContinuousTokenModelFamily.QWEN25_VL,
@@ -153,6 +159,7 @@ _TEXT_TO_VL_FAMILY: dict[ContinuousTokenModelFamily, ContinuousTokenModelFamily]
     ContinuousTokenModelFamily.GEMMA4: ContinuousTokenModelFamily.GEMMA4_VL,
     ContinuousTokenModelFamily.QWEN35: ContinuousTokenModelFamily.QWEN3_VL,
     ContinuousTokenModelFamily.DEEPSEEKV4: ContinuousTokenModelFamily.DEEPSEEKV4_VL,
+    ContinuousTokenModelFamily.DEEPSEEKV41: ContinuousTokenModelFamily.DEEPSEEKV41_VL,
 }
 
 

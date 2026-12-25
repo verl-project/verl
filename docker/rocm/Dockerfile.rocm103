@@ -152,6 +152,11 @@ print('transformers', transformers.__version__, 'tokenizers', tokenizers.__versi
 #   HSA_ENABLE_IPC_MODE_LEGACY=1        CUDA-IPC style weight hand-off between the trainer and colocated vLLM
 #   VLLM_ROCM_MXFP8_BLOCK32_SCALES=0    vLLM keeps per-row MXFP8 weight scales (section 1b), so verl's MXFP8
 #                                       refit works after vLLM starts on dummy weights
+#   CU_NUM=0                            AITER reads the CU count from the device (256 on MI350X / MI355X). The base
+#                                       image sets CU_NUM=304, the MI300X count, for its Transformer Engine build;
+#                                       at run time AITER keys its tuned configs and JIT kernel registries on it, and
+#                                       a BF16 GEMM routed to OPUS fails with "unregistered OPUS namespace
+#                                       a16w16/gfx950/304"
 # The base image exports NVTE_FLASH_ATTN=0 / NVTE_FUSED_ATTN=1; Megatron asserts these agree with
 # attention_backend, so run Megatron with
 #   actor_rollout_ref.actor.megatron.override_transformer_config.attention_backend=fused
@@ -160,6 +165,7 @@ print('transformers', transformers.__version__, 'tokenizers', tokenizers.__versi
 # ---------------------------------------------------------------------------------------------------------
 ENV HSA_ENABLE_IPC_MODE_LEGACY=1 \
     VLLM_ROCM_MXFP8_BLOCK32_SCALES=0 \
+    CU_NUM=0 \
     NCCL_DEBUG=WARN \
     ROCPROFILER_LOG_LEVEL=fatal
 

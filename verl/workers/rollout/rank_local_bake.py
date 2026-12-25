@@ -13,7 +13,7 @@
 # limitations under the License.
 """Which part of each HF tensor this vLLM TP rank keeps, for ``rank_local_named_tensors``.
 
-With it the ``sharded_nixl`` trainer sends a TP rank only its own box of a tensor. Instead of
+With it the ``sharded_p2p`` trainer sends a TP rank only its own box of a tensor. Instead of
 per-model rules, a dry run of ``model.load_weights`` feeds each checkpoint name as a storage-less
 fake tensor that only records ``narrow`` calls, and catches the loader's final ``copy_``. A name
 whose loader copied exactly one strict sub-box into exactly one parameter view gets a ``slices``

@@ -74,6 +74,7 @@ jobs:
       UV_NO_CACHE: "1"
       UV_SYSTEM_PYTHON: "1"
       TRANSFORMERS_VERBOSITY: 'error'
+      VLLM_PROCESS_NAME_PREFIX: "VLLM_llm_${{ github.run_id }}_${{ github.run_attempt }}"
     steps:
       - name: Check npu and CANN info
         run: |
@@ -117,27 +118,37 @@ jobs:
           bash .github/scripts/run_with_hccl_diagnostics.sh \
             bash tests/special_npu/run_qwen3_06b_ppo.sh trainer.n_gpus_per_node=16
           rm -rf $HOME/ckpts
+      - &cleanup_llm
+        name: Release NPUs before the next LLM workload
+        run: |
+          ray stop --force
+          # Orphaned engine and worker processes can outlive Ray and retain the previous KV cache.
+          if pkill -KILL -e -f "^${VLLM_PROCESS_NAME_PREFIX}::"; then
+            sleep 5
+          else
+            [ "$?" -eq 1 ]  # No matching processes.
+          fi
+          npu-smi info
       - name: Running gsm8k e2e training tests with GRPO on ASCEND NPU (FSDP backend)
         shell: python scripts/ci/coverage/collect.py run step-02 {0}
         run: |
-          ray stop --force
           PROFILE_RANKS='[2,4,10,12]' bash .github/scripts/run_with_hccl_diagnostics.sh \
             bash tests/special_npu/run_qwen3_8b_grpo_profiling.sh trainer.n_gpus_per_node=16
           python3 "tests/utils/test_check_profiler_output.py" --profiler_dir="./profiler_data-dis" --device="npu" \
             --stage actor_update actor_compute_log_prob '*_rollout_*'
           rm -rf ./profiler_data-dis
           rm -rf $HOME/ckpts
+      - *cleanup_llm
       - name: Running gsm8k e2e training tests with GRPO on ASCEND NPU (MindSpeed backend)
         shell: python scripts/ci/coverage/collect.py run step-03 {0}
         run: |
-          ray stop --force
           USE_DIST_CKPT=False bash .github/scripts/run_with_hccl_diagnostics.sh \
             bash tests/special_npu/run_qwen3_06b_grpo_mindspeed.sh trainer.n_gpus_per_node=16
           rm -rf $HOME/ckpts
+      - *cleanup_llm
       - name: Running gsm8k e2e training tests with GRPO on ASCEND NPU (MindSpeed backend, MoE Model)
         shell: python scripts/ci/coverage/collect.py run step-04 {0}
         run: |
-          ray stop --force
           USE_DIST_CKPT=False USE_DUMMY_MODEL=True DUMMY_MODEL_CONFIG_PATH=tests/special_e2e/ppo_trainer/expert_parallel/qwen3moe_minimal.json DUMMY_MODEL_PATH=$HOME/dist_ckpt/qwen3_30b_grpo_mindspeed bash .github/scripts/run_with_hccl_diagnostics.sh \
             bash tests/special_npu/run_qwen3_30b_grpo_mindspeed.sh trainer.n_gpus_per_node=16
 

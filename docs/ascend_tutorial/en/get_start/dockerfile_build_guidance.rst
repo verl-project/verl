@@ -1,7 +1,7 @@
 Ascend Image Description
 ===================================
 
-Last updated: 12/01/2026.
+Last updated: 12/22/2026.
 
 
 Obtaining Images and Public Image Addresses
@@ -24,33 +24,45 @@ The vLLM image for verl v0.9.1 uses CANN 9.1.0, Python 3.12, and vLLM 0.23.0, an
 Image hardware support
 -----------------------------------
 
+.. important::
+
+   The SGLang 1.0.0 images support A3 and A5 (950) only. On A2 (910B), use
+   ``latest-vllm-910b-ubuntu`` for vLLM. If you need SGLang on A2, pull the
+   verl v0.9.1 release image with SGLang 0.5.10:
+
+   .. code-block:: bash
+
+      docker pull quay.io/ascend/verl:verl-sglang-8.5.0-910b-ubuntu22.04-py3.11-v0.9.1
+
 Atlas A2 training products
-  Corresponds to ``Dockerfile.ascend_9.2.1_a2`` / ``latest-vllm-910b-ubuntu``
+  Corresponds to ``Dockerfile.ascend_9.3.0_a2`` / ``latest-vllm-910b-ubuntu``
 
 Atlas A3 training products
-  This corresponds to ``Dockerfile.ascend_9.2.1_a3`` / ``latest-vllm-a3-ubuntu``
+  * ``Dockerfile.ascend_9.3.0_a3`` / ``latest-vllm-a3-ubuntu``
+  * ``Dockerfile.ascend.sglang_9.1.0_a3`` / ``latest-sglang-a3-ubuntu``
 
 Ascend 950PR&950DT products
-  This corresponds to ``Dockerfile.ascend_9.2.1_a5`` / ``latest-vllm-950-ubuntu``
+  * ``Dockerfile.ascend_9.3.0_a5`` / ``latest-vllm-950-ubuntu``
+  * ``Dockerfile.ascend.sglang_9.1.0_a5`` / ``latest-sglang-950-ubuntu``
 
 Before building, check the minimum driver and firmware version requirements according to the corresponding CANN version.
 
 
 Currently, the Megatron build environment for A2/A3/950 vLLM is based on ``scripts/install_vllm_mcore_npu.sh``:
-Megatron-LM uses ``core_v0.18.2``, MindSpeed uses ``26.2.0_core_r0.18.0``,
-MegatronAdaptor uses ``26.2.0_core_r0.18.0``,
+Megatron-LM uses ``core_v0.18.2``, MindSpeed uses ``26.3.0_core_r0.18.0``,
+MegatronAdaptor uses ``26.3.0_core_r0.18.0``,
 Megatron-Bridge uses ``v0.5.0``; MindSpeed-Bridge uses ``26.3.0_v0.5.0``,
-TransformerEngineNPU uses ``26.2.0_release_v2.17``; MindSpeed-Ops uses ``26.2.0``.
+TransformerEngineNPU uses ``26.3.0_release_v2.17``; MindSpeed-Ops uses ``26.3.0``.
 
 The following table lists the target versions of the latest Dockerfile in this branch. You must rebuild and verify the images.
 The ``_v0.9.1`` build entry and corresponding image tags retain the original dependencies and install the verl ``release/v0.9.1`` source code. The existing published images and historical release versions remain unchanged.
 
-The current A2/A3/950 vLLM latest Dockerfile uses the ``requirements-npu.txt`` file from the cloned repository and installs ``triton-ascend==3.6.0.post2`` after installing verl.
-For example, you can run the build in the repository root directory: ``docker build -f docker/ascend/Dockerfile.ascend_9.2.1_a2 .``.
+The current A2/A3/950 vLLM latest Dockerfile uses the ``requirements-npu.txt`` file from the cloned repository and installs ``triton-ascend==3.6.0.post3`` after installing verl.
+For example, you can run the build in the repository root directory: ``docker build -f docker/ascend/Dockerfile.ascend_9.3.0_a2 .``.
 
 .. note::
 
-   The CANN 9.2.1 A2/A3/950 vLLM Dockerfile applies the
+   The CANN 9.3.0 A2/A3/950 vLLM Dockerfile applies the
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_
    to Megatron-Bridge ``v0.5.0``. When Transformers already provides native
    Qwen3-ASR configuration, the patch skips the built-in AutoConfig, AutoModel,
@@ -69,28 +81,31 @@ Component                    A2/A3 version         Ascend 950PR&950DT products
 ============================ ===================== =============================
 base image                   Ubuntu 22.04          Ubuntu 22.04                 
 Python                       3.12                  3.12                         
-CANN                         9.2.1                 9.2.1                        
-torch                        2.10.0                2.10.0                       
-torch_npu                    2.10.0.post7          2.10.0.post7                 
-torchvision                  0.25.0                0.25.0                       
-torchaudio                   2.10.0                2.10.0                       
-transformers                 5.16.1                5.16.1                       
-xgrammar                     >=0.2.1,<1.0.0        >=0.2.1,<1.0.0               
-vLLM                         0.30.0                0.30.0                       
-vLLM-ascend                  0.30.0                0.30.0                       
+CANN                         9.3.0                 9.3.0
+torch                        2.13.0                2.13.0
+torch_npu                    2.13.0.post1          2.13.0.post1
+torchvision                  0.28.0                0.28.0
+torchaudio                   2.11.0                2.11.0
+transformers                 5.19.0                5.19.0
+xgrammar                     0.2.8                 0.2.8
+vLLM                         0.34.0                0.34.0
+vLLM-ascend                  0.34.0rc1             0.34.0rc1
 Megatron-LM                  core_v0.18.2          core_v0.18.2                 
-MindSpeed                    26.2.0_core_r0.18.0   26.2.0_core_r0.18.0          
+MindSpeed                    26.3.0_core_r0.18.0   26.3.0_core_r0.18.0
 Megatron-Bridge              0.5.0                 0.5.0                        
-triton-ascend                3.6.0.post2           3.6.0.post2                  
-flash-linear-attention-npu   26.10.0               26.10.0                      
+triton-ascend                3.6.0.post3           3.6.0.post3
+flash-linear-attention-npu   26.11.0.dev20261126   26.11.0.dev20261126
 ============================ ===================== =============================
 
 
-The A2/A3 SGLang image uses CANN ``8.5.0``, Python ``3.11``, torch ``2.8.0``,
-torch_npu ``2.8.0.post2``, SGLang ``v0.5.10``, and sgl-kernel-npu ``2026.02.01``.
-The training components of this SGLang image retain the original Dockerfile and are not included in this upgrade; transformers uses version ``5.10.4``.
+SGLang image versions
+----------------------
 
+The latest A3 and A5 images use SGLang ``1.0.0``, CANN ``9.1.0``, Python ``3.12``,
+torch ``2.10.0``, torch_npu ``2.10.0.post7``, and sgl-kernel-npu ``2026.11.0.post8``.
 
+The verl v0.9.1 release images for A2 and A3 use SGLang ``0.5.10``, CANN ``8.5.0``,
+Python ``3.11``, torch ``2.8.0``, torch_npu ``2.8.0.post2``, and sgl-kernel-npu ``2026.02.01``.
 
 
 .. _ascend-dockerfile-list:
@@ -103,16 +118,19 @@ Dockerfile image build script list
 ============= ========================= =================== ===========================================================================================================================================
 Device type   CANN Base Image Version   Inference backend   Reference files                                                                                                                            
 ============= ========================= =================== ===========================================================================================================================================
-A2            9.2.1                     vLLM                `Dockerfile.ascend_9.2.1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a2>`_                    
-A3            9.2.1                     vLLM                `Dockerfile.ascend_9.2.1_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a3>`_                    
-950PR&950DT   9.2.1                     vLLM                `Dockerfile.ascend_9.2.1_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a5>`_                    
+A2            9.3.0                     vLLM                `Dockerfile.ascend_9.3.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.3.0_a2>`_
+A3            9.3.0                     vLLM                `Dockerfile.ascend_9.3.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.3.0_a3>`_
+950PR&950DT   9.3.0                     vLLM                `Dockerfile.ascend_9.3.0_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.3.0_a5>`_
+A2            9.2.1                     vLLM                `Dockerfile.ascend_9.2.1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a2>`_
+A3            9.2.1                     vLLM                `Dockerfile.ascend_9.2.1_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a3>`_
+950PR&950DT   9.2.1                     vLLM                `Dockerfile.ascend_9.2.1_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a5>`_
 A2            9.1.0                     vLLM                `Dockerfile.ascend_9.1.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a2>`_                    
 A3            9.1.0                     vLLM                `Dockerfile.ascend_9.1.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a3>`_                    
 950PR&950DT   9.1.0                     vLLM                `Dockerfile.ascend_9.1.0_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5>`_                    
+A3            9.1.0                     SGLang              `Dockerfile.ascend.sglang_9.1.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a3>`_
+950PR&950DT   9.1.0                     SGLang              `Dockerfile.ascend.sglang_9.1.0_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a5>`_
 A2            8.5.0                     vLLM                `Dockerfile.ascend_8.5.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2>`_                    
 A3            8.5.0                     vLLM                `Dockerfile.ascend_8.5.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a3>`_                    
-A2            8.5.0                     SGLang              `Dockerfile.ascend.sglang_8.5.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2>`_      
-A3            8.5.0                     SGLang              `Dockerfile.ascend.sglang_8.5.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3>`_      
 A2            8.3.RC1                   vLLM                `Dockerfile.ascend_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a2>`_                
 A3            8.3.RC1                   vLLM                `Dockerfile.ascend_8.3.rc1_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a3>`_                
 A2            8.3.RC1                   SGLang              `Dockerfile.ascend.sglang_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a2>`_  
@@ -158,7 +176,7 @@ A3            8.5.2                     vLLM                Qwen3.5   `Dockerfil
 
 .. note::
 
-   This document describes the Dockerfile in the current checkout. It does not represent the package list of any running container. Old images might not contain the current installation script or Dockerfile. Use the source code that matches this document. The previously mentioned v0.9.1 release image retains vLLM 0.23.0, while the current latest target version table uses vLLM 0.30.0. ``vllm-ascend`` is a separate and required component. Triton cannot replace it. After installation, check it using ``pip show vllm-ascend``.
+   This document describes the Dockerfile in the current checkout. It does not represent the package list of any running container. Old images might not contain the current installation script or Dockerfile. Use the source code that matches this document. The previously mentioned v0.9.1 release image retains vLLM 0.23.0, while the current latest target version table uses vLLM 0.34.0 and the v0.10.0 images keep vLLM 0.30.0. ``vllm-ascend`` is a separate and required component. Triton cannot replace it. After installation, check it using ``pip show vllm-ascend``.
 
    After you enter the container, source the ``set_env.sh`` script of the installed CANN, and run
    ``python -c "import torch, torch_npu; assert torch.npu.is_available()"`` to verify.
@@ -173,7 +191,7 @@ Image build command samples
    # Build the latest vLLM image from the root directory of the repository
    # {verl-root-path} is the absolute path of the verl source repository on your local machine. If you have not obtained it yet, run git clone https://github.com/verl-project/verl.git first.
    cd {verl-root-path}
-   docker build -f docker/ascend/Dockerfile.ascend_9.2.1_a2 -t verl-ascend:9.2.1-a2 .
+   docker build -f docker/ascend/Dockerfile.ascend_9.3.0_a2 -t verl-ascend:9.3.0-a2 .
 
    # The release and SGLang images retain the original build context
    cd {verl-root-path}/docker/ascend
@@ -187,7 +205,7 @@ Image build command samples
 
 **Description:**
 
-* Using the vLLM image as an example, ``Dockerfile.ascend_9.2.1_a2`` is the Dockerfile name. In ``verl-ascend:9.2.1-a2``, verl-ascend is the custom image name, and 9.2.1-a2 is the custom image tag.
+* Using the vLLM image as an example, ``Dockerfile.ascend_9.3.0_a2`` is the Dockerfile name. In ``verl-ascend:9.3.0-a2``, verl-ascend is the custom image name, and 9.3.0-a2 is the custom image tag.
 * When building the verl v0.9.1 image, use the Dockerfile with the ``_v0.9.1`` suffix. A3 and 950PR&950DT use the corresponding ``a3`` and ``a5`` files in the list, respectively.
 
 Container startup command template

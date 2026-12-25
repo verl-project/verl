@@ -40,6 +40,10 @@ from verl.utils.tokenizer.continuous_token_wiring import (
     resolve_continuous_token_model_family,
 )
 from verl.utils.tokenizer.deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV4VLContinuousTokenBuilder
+from verl.utils.tokenizer.deepseek_v41 import (
+    DeepSeekV41ContinuousTokenBuilder,
+    DeepSeekV41VLContinuousTokenBuilder,
+)
 
 
 class _DummyTokenizer:
@@ -491,6 +495,8 @@ def test_builtin_family_surface():
         "deepseekvl2",
         "deepseekv4",
         "deepseekv4vl",
+        "deepseekv41",
+        "deepseekv41vl",
     )
     assert list_continuous_token_builder_families() == CONTINUOUS_TOKEN_BUILDER_FAMILIES
 
@@ -520,6 +526,8 @@ def test_builtin_family_surface():
         (ContinuousTokenModelFamily.DEEPSEEK_VL2, DeepSeekVL2ContinuousTokenBuilder),
         (ContinuousTokenModelFamily.DEEPSEEKV4, DeepSeekV4ContinuousTokenBuilder),
         (ContinuousTokenModelFamily.DEEPSEEKV4_VL, DeepSeekV4VLContinuousTokenBuilder),
+        (ContinuousTokenModelFamily.DEEPSEEKV41, DeepSeekV41ContinuousTokenBuilder),
+        (ContinuousTokenModelFamily.DEEPSEEKV41_VL, DeepSeekV41VLContinuousTokenBuilder),
     ],
 )
 def test_builtin_family_class_mapping(family, builder_cls):
@@ -1669,6 +1677,9 @@ def test_model_specific_builders_validate_required_special_tokens():
     with pytest.raises(ValueError, match="required token '<｜end▁of▁sentence｜>'"):
         DeepSeekV4ContinuousTokenBuilder(_MissingSpecialTokenTokenizer())
 
+    with pytest.raises(ValueError, match="required token '<｜end▁of▁sentence｜>'"):
+        DeepSeekV41ContinuousTokenBuilder(_MissingSpecialTokenTokenizer())
+
 
 def test_model_specific_builders_validate_special_token_id_shape():
     builder = QwenContinuousTokenBuilder(_ListSpecialTokenQwenTokenizer())
@@ -1721,6 +1732,49 @@ def test_deepseek_v4_inserts_missing_eos_after_assistant():
 def test_deepseek_v4_does_not_duplicate_existing_assistant_eos():
     tokenizer = _DeepSeekToolAppendTokenizer()
     builder = DeepSeekV4ContinuousTokenBuilder(tokenizer)
+
+    result = builder._merge_context_token_ids(
+        [10, tokenizer.eos_id],
+        [30, 40],
+        previous_messages=[{"role": "assistant", "content": "generated"}],
+    )
+
+    assert result.token_ids == [10, tokenizer.eos_id, 30, 40]
+    assert result.inserted_token_ids == []
+
+
+@pytest.mark.parametrize("previous_role", ["user", "tool"])
+def test_deepseek_v41_only_inserts_eos_after_assistant(previous_role):
+    tokenizer = _DeepSeekToolAppendTokenizer()
+    builder = DeepSeekV41ContinuousTokenBuilder(tokenizer)
+
+    result = builder._merge_context_token_ids(
+        [10, 20],
+        [30, 40],
+        previous_messages=[{"role": previous_role, "content": "previous"}],
+    )
+
+    assert result.token_ids == [10, 20, 30, 40]
+    assert result.inserted_token_ids == []
+
+
+def test_deepseek_v41_inserts_missing_eos_after_assistant():
+    tokenizer = _DeepSeekToolAppendTokenizer()
+    builder = DeepSeekV41ContinuousTokenBuilder(tokenizer)
+
+    result = builder._merge_context_token_ids(
+        [10, 20],
+        [30, 40],
+        previous_messages=[{"role": "assistant", "content": "generated"}],
+    )
+
+    assert result.token_ids == [10, 20, tokenizer.eos_id, 30, 40]
+    assert result.inserted_token_ids == [tokenizer.eos_id]
+
+
+def test_deepseek_v41_does_not_duplicate_existing_assistant_eos():
+    tokenizer = _DeepSeekToolAppendTokenizer()
+    builder = DeepSeekV41ContinuousTokenBuilder(tokenizer)
 
     result = builder._merge_context_token_ids(
         [10, tokenizer.eos_id],

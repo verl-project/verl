@@ -1,7 +1,7 @@
 Adding DeepSeek V4 support
 ==========================
 
-Last updated: 12/18/2026.
+Last updated: 12/25/2026.
 
 This guide describes the DeepSeek-V4-Flash integration for a Megatron actor and
 a vLLM rollout model. Most of the model-specific work is at two boundaries:
@@ -25,9 +25,9 @@ turns. Without it, automatic selection keeps the text builder. The explicit
 
 For expanded image blocks, implement ``collapse_media_blocks(input_ids)`` on
 the processor. Return one placeholder per image, including adjacent images.
-When the image token ID is available, the agent loop checks that decoding
-with ``skip_special_tokens=True`` and re-encoding preserves the image count.
-A leftover placeholder with no image also raises an error.
+When the image token ID is available, the agent loop checks the placeholder
+count against the supplied images both before decoding and after re-encoding.
+This catches missing images even if decoding drops a special placeholder.
 
 Synchronizing quantized weights
 -------------------------------

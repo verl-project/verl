@@ -4,7 +4,7 @@
 
 Ascend fully supports the usage and development of verl. This document comprehensively describes how to use verl on Huawei Ascend NPUs.
 
-Last updated: 05/14/2026.
+Last updated: 12/22/2026.
 
 ## Directory structure
 
@@ -24,6 +24,9 @@ zh/
 - [verl on Ascend 2026Q2 roadmap](https://github.com/verl-project/verl/issues/5526) - Published the 2026Q2 roadmap
 
 ## Quick Start
+
+> The SGLang 1.0.0 images support A3 and A5 (950) only. On A2 (910B), use
+> `latest-vllm-910b-ubuntu` or the [verl v0.9.1 image with SGLang 0.5.10](./get_start/dockerfile_build_guidance.rst).
 
 - [Ascend Image Guide](./get_start/dockerfile_build_guidance.rst) - Build and use a Docker image for the Ascend environment  
 - [Ascend Installation Guide](./get_start/install_guidance.rst) - Customize the installation of verl on Ascend NPUs                                                    
