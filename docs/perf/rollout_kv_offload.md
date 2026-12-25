@@ -1,6 +1,6 @@
 # Rollout KV Cache Offload via Mooncake-Store
 
-Last updated: 12/21/2026.
+Last updated: 12/24/2026.
 
 Offload prefix KV blocks from the vLLM rollout engine to a shared
 [Mooncake](https://github.com/kvcache-ai/Mooncake) store so long shared
@@ -51,11 +51,12 @@ and a non-empty `kv_cache_pool.mooncake_store.device_name`, or
 `device_name_per_gpu` in a hand-written JSON. `protocol: tcp` with sleep left
 on is rejected before the engine starts. Set `enable_sleep_mode: false`, or
 `engine_kwargs.vllm.enable_sleep_mode: false`, to keep an empty device name.
-The hyphenated `enable-sleep-mode` key overrides the same flag, and on PD so
-do `disaggregation.prefill_engine_kwargs` / `decode_engine_kwargs`. NPU does
-not use this check. `kv_cache_pool.extra_config.reuse_pd_transfer_engine: true`
-borrows the PD TransferEngine; vLLM then ignores the store JSON's protocol and
-device name, so this check is skipped.
+In PD mode, `disaggregation.prefill_engine_kwargs` and `decode_engine_kwargs`
+can override the flag for each role. NPU does
+not use this check. In CUDA Mooncake PD, the Store borrows the P2P
+TransferEngine by default. Only when borrowing the engine does vLLM ignore
+the Store JSON's protocol and device for sleep compatibility. A flat Store has
+no P2P engine to borrow.
 
 Non-PD rollout attaches one Store connector with `kv_role=kv_both`. GPU uses
 `MooncakeStoreConnector` (protocol defaults to `rdma`). NPU uses
@@ -82,14 +83,39 @@ replicas, do not join the store and do not need this setting.
 With PD enabled, GPU and NPU both require `disaggregation.transfer_backend: mooncake`.
 The default `nixl` is rejected while `kv_cache_pool` is on. Each prefill and each
 decode gets a `MultiConnector`: the P2P connector first, then the Store connector.
-GPU P2P stays `MooncakeConnector`. Ascend P2P is `MooncakeConnectorV2`. GPU still
-defaults to `enable_sleep_mode: true`, so `mooncake_store.device_name` is required
-there as well. Field comments live in `verl/trainer/config/rollout/rollout.yaml`.
+GPU P2P stays `MooncakeConnector`. By default, the Store reuses its engine to
+avoid registering GPU KV memory twice. Set `kv_cache_pool.extra_config.reuse_pd_transfer_engine: false`
+to use a separate Store engine; verl logs a warning about the extra registration. Ascend P2P stays
+`MooncakeConnectorV2` and uses its own Store lifecycle. Field comments live in `verl/trainer/config/rollout/rollout.yaml`.
 
 On Ascend with `kv_cache_pool.enabled=true`, vLLM `sleep()` and
 `release_kv_cache()` disconnect Mooncake peers before the engine unregisters
 KV memory. A pool drains every replica, then disconnects every replica that
 supports it, and only then sleeps or releases them.
+
+## Use an external GPU Store
+
+For a non-PD vLLM rollout, provision the Store first and put each node's Mooncake
+JSON at the same path. Use a Python environment with the CUDA 13 SDK on the driver
+and rollout nodes (`uv sync --locked --extra fsdp --extra vllm --extra mooncake`).
+From the verl root, activate that environment and pass four overrides to the existing GRPO script:
+
+```bash
+VERL_USE_UV=0 bash examples/grpo_trainer/run_qwen2_5_32b_fsdp.sh \
+  actor_rollout_ref.rollout.kv_cache_pool.enabled=true \
+  actor_rollout_ref.rollout.kv_cache_pool.mooncake_master.auto_start=false \
+  actor_rollout_ref.rollout.kv_cache_pool.mooncake_store.config_path=/etc/mooncake/store.json \
+  actor_rollout_ref.rollout.external_kv_cache_invalidation=salt
+```
+
+`VERL_USE_UV=0` keeps the script in the prepared environment. `salt` keeps one replica's
+weight update from clearing the shared Store; direct OpenAI HTTP requests bypass this salt.
+
+In the worker JSON, set `global_segment_size` to `0` for `standalone-store`, or to a positive
+per-rank size for `embedded` (this memory stays pinned during sleep). Both need a positive
+`local_buffer_size`. For RDMA, map physical GPU IDs to NUMA-local HCAs with `device_name_per_gpu`;
+on dual-socket storage hosts, bind one storage client per socket. Lookup prefetch and NIC affinity
+are optional tuning, not prerequisites.
 
 ## Manual `kv_transfer_config`
 
