@@ -148,7 +148,25 @@ def dedup_image_tokens(
             if count != image_count:
                 raise ValueError(f"Prompt has {count} image placeholders but received {image_count} images")
             return tokens
+        case "DeepseekV41Processor":
+            tokens = collapse_vision_tokens(prompt_ids, processor)
+            if image_count is not None:
+                image = get_processor_token_id(processor, "image")
+                count = tokens.count(image)
+                if count != image_count:
+                    raise ValueError(
+                        f"Prompt has {count} image placeholders but received {image_count} images "
+                        "(DeepSeek-V4.1 has no image boundary tokens, so adjacent images without "
+                        "separating tokens cannot be collapsed by run-length deduplication)"
+                    )
+            return tokens
         case _:
+            if image_count:
+                raise NotImplementedError(
+                    f"dedup_image_tokens does not support processor {type(processor).__name__!r} "
+                    f"for multimodal requests (received image_count={image_count}). "
+                    "Add explicit placeholder deduplication to avoid silent double expansion in vLLM."
+                )
             return prompt_ids
 
 
