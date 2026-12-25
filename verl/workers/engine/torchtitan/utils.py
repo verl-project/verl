@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import dataclasses
 import importlib
 import logging
 import re
@@ -32,6 +33,8 @@ from torchtitan.models.common.attention import (
     create_attention_mask,
     get_causal_mask_mod,
 )
+from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.nn_modules import RMSNorm
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +68,8 @@ class NoOpDataLoader(BaseDataLoader):
 # Torchtitan models not mapped here:
 #   - flux: diffusion model, not applicable to verl's RL/SFT workflows
 #   - llama3_ft: fault-tolerant variant of llama3, same HF models (mapped via "llama")
+#   - gpt_oss: the HuggingFace names of its expert weights do not match in torchtitan 0.3.0, so they
+#     would silently stay at random initialization and be missing from the export (fixed in 0.4.0)
 _HF_MODEL_TYPE_TO_TORCHTITAN_NAME = {
     "qwen2": "qwen3",
     "qwen3": "qwen3",
@@ -73,7 +78,6 @@ _HF_MODEL_TYPE_TO_TORCHTITAN_NAME = {
     "llama": "llama3",
     "llama4": "llama4",
     "deepseek_v3": "deepseek_v3",
-    "gpt_oss": "gpt_oss",
 }
 
 
@@ -146,6 +150,83 @@ def derive_torchtitan_name_and_flavor(hf_config) -> tuple[str, str]:
         f"vocab_size={vocab_size}). "
         f"Available flavors for '{name}': {flavor_names}."
     )
+
+
+def apply_hf_config(model_config, hf_config) -> None:
+    """Make a torchtitan flavor compute the model that the HuggingFace config describes.
+
+    A flavor is matched by size, and loading fails if a weight has another shape. Settings that no shape
+    shows would silently stay at those of torchtitan's own pretraining recipe, while the rollout engine
+    and the exported checkpoint follow the HuggingFace config.
+
+    Args:
+        model_config: The flavor's model config, changed in place.
+        hf_config: A HuggingFace AutoConfig object.
+
+    Raises:
+        ValueError: If the HuggingFace config asks for something the flavor cannot be changed to.
+    """
+    attention = model_config.layers[0].attention
+    moe_configs = [moe for _, moe, _, _ in model_config.traverse(MoE.Config)]
+
+    fixed = {
+        "num_attention_heads": attention.n_heads,
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "mlp_bias": False,
+        "use_sliding_window": False,
+    }
+    if moe_configs:
+        router = moe_configs[0].router
+        fixed["num_experts_per_tok"] = router.top_k
+        fixed["norm_topk_prob"] = router.route_norm
+        fixed["routed_scaling_factor"] = router.route_scale
+        fixed["n_group"] = router.num_expert_groups or 1
+        fixed["topk_group"] = router.num_limited_groups or 1
+    # HuggingFace configs only have the fields that their architecture knows.
+    unsupported = [
+        f"{name}={getattr(hf_config, name)} (flavor: {value})"
+        for name, value in fixed.items()
+        if getattr(hf_config, name, value) != value
+    ]
+
+    hf_rope = hf_config.rope_parameters
+    scaling = {"default": "none", "llama3": "llama", "yarn": "yarn"}.get(hf_rope["rope_type"])
+    # A model implements plain RoPE and the scaling of its own flavors, e.g. only DeepSeek-V3's attention
+    # applies the attention factor that belongs to YaRN.
+    if scaling not in ("none", attention.rope.scaling):
+        unsupported.append(f"rope_type={hf_rope['rope_type']} (flavor: {attention.rope.scaling})")
+    if unsupported:
+        raise ValueError(
+            f"The torchtitan flavor of this size is not the model that the HuggingFace config describes: "
+            f"{', '.join(unsupported)}."
+        )
+
+    rope = {"theta": hf_rope["rope_theta"], "scaling": scaling}
+    if scaling == "llama":
+        rope["scaling_factor"] = hf_rope["factor"]
+        rope["low_freq_factor"] = hf_rope["low_freq_factor"]
+        rope["high_freq_factor"] = hf_rope["high_freq_factor"]
+        rope["original_max_position_embeddings"] = hf_rope["original_max_position_embeddings"]
+    elif scaling == "yarn":
+        rope["rope_factor"] = hf_rope["factor"]
+        rope["beta_fast"] = hf_rope.get("beta_fast") or 32.0
+        rope["beta_slow"] = hf_rope.get("beta_slow") or 1.0
+        rope["original_seq_len"] = hf_rope["original_max_position_embeddings"]
+        rope["truncate"] = hf_rope.get("truncate", True)
+    for layer in model_config.layers:
+        layer.attention.rope = dataclasses.replace(layer.attention.rope, **rope)
+
+    for _, norm, _, _ in model_config.traverse(RMSNorm.Config):
+        norm.eps = hf_config.rms_norm_eps
+    model_config.enable_weight_tying = hf_config.tie_word_embeddings
+
+    # torchtitan balances the experts with a routing bias that moves at every optimizer step, whatever the
+    # learning rate. Only DeepSeek-V3 has a HuggingFace tensor for it (e_score_correction_bias). For the
+    # others the export would drop it, and the rollout engine would route to other experts than the trainer.
+    if hf_config.model_type != "deepseek_v3":
+        for moe in moe_configs:
+            moe.load_balance_coeff = None
 
 
 def enable_fsdp_gradient_division(model: nn.Module, dp_size: int) -> None:
