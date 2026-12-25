@@ -483,6 +483,109 @@ def _prepare_quantized_reload(models, patches):
     return direct_mxfp4
 
 
+def _decode_e8m0_to_fp32(tensor: torch.Tensor) -> torch.Tensor:
+    return (tensor.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
+
+
+def _wrap_npu_e8m0_weight_loader(weight_loader):
+    """Adapt NPU E8M0 scale tensors inside vLLM weight loaders during RL reload.
+
+    vLLM-Ascend allocates dense DeepSeek-V4/V4.1 FP8 ``weight_scale`` as float32
+    and routed-expert MXFP4 ``w13/w2_weight_scale`` as ``float8_e8m0fnu``.
+    Cold-start safetensors loading succeeds because PyTorch casts CPU E8M0 to
+    float32 before H2D copy, whereas RL IPC supplies device tensors and CANN's
+    ``aclnnInplaceCopy`` rejects NPU ``DT_FLOAT8_E8M0 -> DT_FLOAT`` (and
+    ``DT_UINT8 -> DT_FLOAT8_E8M0`` when a loader bypasses ``copy_weight_``).
+    """
+    if getattr(weight_loader, "_verl_npu_e8m0_loader_wrapped", False):
+        return weight_loader
+
+    @wraps(weight_loader)
+    def _loader(*args, **kwargs):
+        e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+        if e8m0_dtype is not None:
+            param = args[0] if len(args) >= 1 else kwargs.get("param")
+            loaded_weight = args[1] if len(args) >= 2 else kwargs.get("loaded_weight")
+            if isinstance(param, torch.Tensor) and isinstance(loaded_weight, torch.Tensor) and not param.is_meta:
+                converted = None
+                if param.dtype == torch.float32 and loaded_weight.dtype == e8m0_dtype:
+                    converted = _decode_e8m0_to_fp32(loaded_weight)
+                elif param.dtype == e8m0_dtype and loaded_weight.dtype == torch.uint8:
+                    converted = loaded_weight.view(e8m0_dtype)
+                if converted is not None:
+                    if len(args) >= 2:
+                        args = (args[0], converted, *args[2:])
+                    else:
+                        kwargs = {**kwargs, "loaded_weight": converted}
+        return weight_loader(*args, **kwargs)
+
+    _loader._verl_npu_e8m0_loader_wrapped = True
+    return _loader
+
+
+@contextmanager
+def _patch_layerwise_npu_e8m0_loaders():
+    """Wrap layerwise-reloaded loaders so E8M0 scales copy cleanly on NPU."""
+    try:
+        from vllm.model_executor.model_loader.reload import layerwise as reload_layerwise
+    except ImportError:
+        yield
+        return
+
+    orig_get_original = getattr(reload_layerwise, "_get_original_loader", None)
+    if not callable(orig_get_original):
+        yield
+        return
+
+    @wraps(orig_get_original)
+    def _patched_get_original_loader(tensor: torch.Tensor):
+        loader = orig_get_original(tensor)
+        if callable(loader):
+            return _wrap_npu_e8m0_weight_loader(loader)
+        return loader
+
+    reload_layerwise._get_original_loader = _patched_get_original_loader
+    try:
+        yield
+    finally:
+        reload_layerwise._get_original_loader = orig_get_original
+
+
+@contextmanager
+def _wrap_direct_npu_e8m0_loaders(models):
+    """Wrap direct-reloaded float32/E8M0 parameter loaders during Ascend reload."""
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0_dtype is None:
+        yield
+        return
+    try:
+        from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+    except ImportError:
+        default_weight_loader = None
+
+    patched: list[tuple[torch.nn.Parameter, bool, object]] = []
+    for model, _ in models:
+        if not _reloads_directly(model):
+            continue
+        for param in model.parameters():
+            if param.dtype not in (torch.float32, e8m0_dtype):
+                continue
+            had_loader = "weight_loader" in param.__dict__
+            orig_loader = param.__dict__.get("weight_loader")
+            base_loader = orig_loader if callable(orig_loader) else default_weight_loader
+            if callable(base_loader):
+                param.weight_loader = _wrap_npu_e8m0_weight_loader(base_loader)
+                patched.append((param, had_loader, orig_loader))
+    try:
+        yield
+    finally:
+        for param, had_loader, orig_loader in patched:
+            if had_loader:
+                param.weight_loader = orig_loader
+            else:
+                param.__dict__.pop("weight_loader", None)
+
+
 @contextmanager
 def ascend_weight_reload(runner, models, reload_context):
     """Adapt Ascend quantization around the native vLLM reload lifecycle."""
@@ -529,8 +632,9 @@ def ascend_weight_reload(runner, models, reload_context):
             reload_meta.materialize_meta_tensor = _npu_materialize_meta_tensor
 
     with ExitStack() as patches:
+        patches.enter_context(_patch_layerwise_npu_e8m0_loaders())
         direct_mxfp4 = _prepare_quantized_reload(models, patches) if runner.vllm_config.quant_config is not None else ()
-        with reload_context as copy_views:
+        with reload_context as copy_views, _wrap_direct_npu_e8m0_loaders(models):
             for layer in direct_mxfp4:
                 _materialize_mxfp4(layer)
             yield copy_views

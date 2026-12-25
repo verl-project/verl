@@ -503,6 +503,75 @@ def test_ascend_mxfp8_list_experts_restore_only_for_direct(monkeypatch, direct):
         assert events == (["restore"] if direct else []) + ["start_reload", "finish_reload"]
 
 
+@pytest.mark.parametrize("direct", [False, True])
+def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch, direct):
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0_dtype is None:
+        pytest.skip("PyTorch build does not support float8_e8m0fnu")
+
+    events = []
+    _install_fake_reload(monkeypatch, events, is_npu=True, direct=direct)
+    seen: list[tuple[torch.dtype, torch.dtype]] = []
+
+    def strict_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        seen.append((param.dtype, loaded_weight.dtype))
+        if not param.is_meta:
+            assert param.dtype == loaded_weight.dtype
+            param.data.view(torch.uint8).copy_(loaded_weight.view(torch.uint8))
+
+    layer = torch.nn.Module()
+    layer.dense_scale = torch.nn.Parameter(torch.zeros((2, 2), dtype=torch.float32), requires_grad=False)
+    layer.dense_scale.weight_loader = strict_loader
+    layer.expert_scale = torch.nn.Parameter(
+        torch.zeros((2, 2), dtype=torch.uint8).view(e8m0_dtype), requires_grad=False
+    )
+    layer.expert_scale.weight_loader = strict_loader
+
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(layer)
+    worker.model_runner.vllm_config.model_config = object()
+    worker.model_runner.vllm_config.quant_config = object()
+
+    prefix = "vllm.model_executor.model_loader.reload"
+    orig_get_original = lambda tensor: getattr(tensor, "weight_loader", strict_loader)  # noqa: E731
+    layerwise_mod = types.SimpleNamespace(_get_original_loader=orig_get_original)
+    monkeypatch.setitem(sys.modules, prefix + ".layerwise", layerwise_mod)
+
+    e8m0_bytes = torch.tensor([[127, 128], [126, 0]], dtype=torch.uint8)
+    e8m0_src = e8m0_bytes.view(e8m0_dtype)
+    expert_u8_src = torch.tensor([[120, 127], [130, 131]], dtype=torch.uint8)
+
+    with worker._weight_reload_context():
+        dense_loader = (
+            layer.dense_scale.weight_loader if direct else layerwise_mod._get_original_loader(layer.dense_scale)
+        )
+        expert_loader = (
+            layer.expert_scale.weight_loader if direct else layerwise_mod._get_original_loader(layer.expert_scale)
+        )
+
+        # Meta dry-run (CopyCounter) must not allocate/convert before materialization.
+        meta_dense = torch.empty((2, 2), dtype=torch.float32, device="meta")
+        dense_loader(meta_dense, e8m0_src)
+        assert seen[-1] == (torch.float32, e8m0_dtype)
+
+        # Materialized float32 param receives unpacked float32 whose exponent bits round-trip to e8m0_bytes.
+        dense_loader(layer.dense_scale, e8m0_src)
+        assert seen[-1] == (torch.float32, torch.float32)
+        roundtrip = ((layer.dense_scale.data.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
+        assert torch.equal(roundtrip, e8m0_bytes)
+
+        # Materialized E8M0 param receives uint8 reinterpreted as float8_e8m0fnu.
+        expert_loader(layer.expert_scale, expert_u8_src)
+        assert seen[-1] == (e8m0_dtype, e8m0_dtype)
+        assert torch.equal(layer.expert_scale.data.view(torch.uint8), expert_u8_src)
+
+    # All patched hooks are cleanly restored upon exiting reload context.
+    assert layer.dense_scale.weight_loader is strict_loader
+    assert layer.expert_scale.weight_loader is strict_loader
+    assert layerwise_mod._get_original_loader is orig_get_original
+
+
 @pytest.mark.parametrize("is_npu", [False, True])
 def test_weight_reload_context_rejects_dynamic_eplb(monkeypatch, is_npu):
     events = []
