@@ -14,14 +14,25 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from verl.workers.rollout.utils import dedup_image_tokens
 
 START, END, IMAGE_PAD, VIDEO_PAD = 151652, 151653, 151655, 151656
 BOI, IMAGE, EOI = 255999, 258880, 258882
+GLM_BOI, GLM_EOI, GLM_IMAGE, GLM_VIDEO = 151339, 151340, 151343, 151344
 
 
 class Qwen2_5_VLProcessor(SimpleNamespace):
     """Stands in for transformers' Qwen2_5_VLProcessor, which the dedup matches by class name."""
+
+
+class Glm4vProcessor(SimpleNamespace):
+    """Stands in for transformers' Glm4vProcessor (GLM-4.1V, GLM-4.5V)."""
+
+
+class Glm46VProcessor(SimpleNamespace):
+    """Stands in for transformers' Glm46VProcessor (GLM-4.6V)."""
 
 
 class Gemma4Processor(SimpleNamespace):
@@ -44,6 +55,15 @@ def test_qwen_image_and_video_pads_collapse_to_one_pad():
     assert dedup_image_tokens(prompt_ids, processor) == [1, START, IMAGE_PAD, END, START, VIDEO_PAD, END, 2]
     mixed = [IMAGE_PAD, IMAGE_PAD, VIDEO_PAD, VIDEO_PAD, 7, 7]
     assert dedup_image_tokens(mixed, processor) == [IMAGE_PAD, VIDEO_PAD, 7, 7]
+
+
+@pytest.mark.parametrize("processor_cls", [Glm4vProcessor, Glm46VProcessor])
+def test_glm_image_runs_collapse_to_one_token_inside_their_boundaries(processor_cls):
+    processor = processor_cls(image_token_id=GLM_IMAGE, video_token_id=GLM_VIDEO)
+    prompt_ids = [1, GLM_BOI] + [GLM_IMAGE] * 154 + [GLM_EOI, GLM_BOI] + [GLM_IMAGE] * 391 + [GLM_EOI, 7, 7]
+
+    expected = [1, GLM_BOI, GLM_IMAGE, GLM_EOI, GLM_BOI, GLM_IMAGE, GLM_EOI, 7, 7]
+    assert dedup_image_tokens(prompt_ids, processor) == expected
 
 
 def test_each_gemma4_image_block_collapses_to_one_image_token():

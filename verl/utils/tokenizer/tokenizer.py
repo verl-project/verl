@@ -20,7 +20,9 @@ from functools import lru_cache
 
 import numpy as np
 
-_VISION_PAD_PROCESSORS = frozenset({"Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor"})
+_VISION_PAD_PROCESSORS = frozenset(
+    {"Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor", "Glm4vProcessor", "Glm46VProcessor"}
+)
 
 __all__ = [
     "hf_tokenizer",
