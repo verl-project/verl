@@ -157,3 +157,32 @@ def test_align_reward_extra_infos_keeps_compatible_columns_untouched():
     merged = DataProto.concat([a, b])
     assert merged.non_tensor_batch["acc"].tolist() == [1.0, 0.0, 0.5, 0.5]
     assert merged.non_tensor_batch["detail"].tolist() == [2, 4, None, 1]
+
+
+def test_align_reward_extra_infos_excludes_rollout_owned_names():
+    # a column can be rollout-owned in one shard (present without being advertised as a
+    # reward key) and reward-owned in another; the rollout values must win and the name
+    # must not be published as a reward diagnostic
+    a = _make_shard(
+        2, ["acc"], {"acc": np.array([1.0, 0.0]), "quality": np.array(["good", "bad"], dtype=object)}
+    )
+    b = _make_shard(
+        2, ["acc", "quality"], {"acc": np.array([0.5, 0.5]), "quality": np.array([7, 8], dtype=object)}
+    )
+    keys = align_reward_extra_infos([a, b])
+    assert keys == ["acc"]
+    assert "reward_extra_keys" not in a.meta_info and "reward_extra_keys" not in b.meta_info
+    assert a.non_tensor_batch["quality"].tolist() == ["good", "bad"]  # rollout values untouched
+    merged = DataProto.concat([a, b])  # every shard carries the column, so concat succeeds
+    assert merged.batch["rm_scores"].shape[0] == 4
+
+
+def test_align_reward_extra_infos_excludes_names_rollout_owned_in_any_shard():
+    # the rollout ownership only needs to exist in one shard to keep the name out of the
+    # published reward keys; shards without the column still get a None fill so the
+    # concatenation stays length-consistent
+    a = _make_shard(1, ["acc"], {"acc": np.array([1.0]), "raw_prompt": np.array(["p"], dtype=object)})
+    b = _make_shard(1, ["acc"], {"acc": np.array([0.0])})
+    keys = align_reward_extra_infos([a, b])
+    assert keys == ["acc"]
+    assert a.non_tensor_batch["raw_prompt"].tolist() == ["p"]

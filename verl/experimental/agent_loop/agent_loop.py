@@ -1265,12 +1265,12 @@ class AgentLoopWorker:
             reward_extra_keys = [key for key in reward_extra_keys if key not in colliding_keys]
         non_tensor_batch.update(reward_extra_columns)
 
-        # Only include reward_extra_keys in meta_info if rm_scores is in batch
-        # This avoids conflicts when reward_tensor is merged later in trainer_base.py
-        if "rm_scores" in batch.keys():
-            meta_info = {"metrics": metrics, "reward_extra_keys": reward_extra_keys}
-        else:
-            meta_info = {"metrics": metrics}
+        # Always advertise the (filtered) reward extra keys so the manager-side
+        # alignment can reconcile the worker-local union columns before concatenation,
+        # even when rm_scores is absent (deferred scoring). The public contract is
+        # unchanged: AgentLoopManager.generate_sequences publishes the aligned union in
+        # meta_info only when rm_scores is in the concatenated batch.
+        meta_info = {"metrics": metrics, "reward_extra_keys": reward_extra_keys}
 
         return DataProto(
             batch=batch,

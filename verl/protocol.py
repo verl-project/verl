@@ -215,12 +215,30 @@ def align_reward_extra_infos(data: list["DataProto"]) -> list[str]:
     across shards (one shard stacks equal-length lists into an (n, k) array while another's
     ragged / None-filled column stays (n,)); such keys are normalized to one-dimensional
     object arrays in every shard, since ``DataProto.concat`` would otherwise fail on
-    ``np.concatenate``. Returns the global union in first-seen order.
+    ``np.concatenate``.
+
+    A name that some shard owns as a rollout column (present in its ``non_tensor_batch``
+    without being advertised as a reward key) is not a reward diagnostic: it keeps its
+    rollout values untouched and is excluded from the returned key set, so the concatenated
+    column is never advertised as mixed-source reward data. Every shard still carries a
+    column for such a name (None-filled where missing) so the concatenation stays
+    length-consistent. Returns the publishable global union in first-seen order.
     """
     keys = list(dict.fromkeys(key for d in data for key in d.meta_info.get("reward_extra_keys", [])))
+    rollout_owned = set()
+    for d in data:
+        advertised = set(d.meta_info.get("reward_extra_keys", []))
+        rollout_owned |= set(d.non_tensor_batch) - advertised
+    published_keys = [key for key in keys if key not in rollout_owned]
     for d in data:
         d.meta_info.pop("reward_extra_keys", None)
         for key in keys:
+            if key not in d.non_tensor_batch:
+                d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
+                d.non_tensor_batch[key][:] = None
+        # rollout-owned names keep their owning shard's values; shards without the column
+        # get a None fill so the concatenation stays length-consistent
+        for key in rollout_owned:
             if key not in d.non_tensor_batch:
                 d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
                 d.non_tensor_batch[key][:] = None
@@ -234,7 +252,7 @@ def align_reward_extra_infos(data: list["DataProto"]) -> list[str]:
                 for i, value in enumerate(d.non_tensor_batch[key]):
                     flattened[i] = value
                 d.non_tensor_batch[key] = flattened
-    return keys
+    return published_keys
 
 
 def fold_batch_dim(data: "DataProto", new_batch_size):
