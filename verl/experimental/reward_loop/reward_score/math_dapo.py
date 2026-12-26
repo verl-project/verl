@@ -121,6 +121,7 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
+_HARMONY_FINAL_MARKER = "assistantfinal"
 _DEFAULT_ANSWER_PATTERN = r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|(?<!\*)Answer\s*:)\s*([^\n]+)"
 _MATH_SPAN_RE = re.compile(
     r"\$\$([^$]+)\$\$|(?<!\$)\$([^$]+)\$(?!\$)|\\\((.+?)\\\)|\\\[(.+?)\\\]",
@@ -405,7 +406,10 @@ def verify(
         return correct == 1, pred
 
     # Prefer Minerva (`Answer: ...`); fall back to `\boxed{}` when it fails.
-    correct, pred = is_correct_minerva(solution_str, answer)
+    # gpt-oss decoded with skip_special_tokens=True loses the break between its analysis and final
+    # messages (`...answer: $\boxed{588}$.assistantfinal\boxed{588}`); restore it so the line-based
+    # `Answer:` capture stops at the end of the analysis line.
+    correct, pred = is_correct_minerva(solution_str.replace(_HARMONY_FINAL_MARKER, "\n"), answer)
     if pred != "[INVALID]":
         return correct, pred
 

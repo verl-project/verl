@@ -86,6 +86,9 @@ def test_normalize_final_answer_unwraps_single_math_delimiters(raw, expected):
         ("Answer: -$$\n\\boxed{42}\n$$", "42"),
         ("Answer: \\frac{1}{2} + \\boxed{42}", "42"),
         ("**Answer:** The solutions are $\\boxed{0}$ and $\\boxed{1}$.", "0"),
+        # gpt-oss analysis/final break restored by verify(): the analysis line is still checked as before
+        ("Thus answer: $42$ + $99$.assistantfinal\\boxed{42}", "42"),
+        ("Thus answer: $42$ or $99$.assistantfinal\\boxed{42}", "42"),
     ],
 )
 def test_multi_span_and_outer_math_do_not_false_positive(solution_str, gt):
@@ -125,3 +128,30 @@ def test_display_math_and_multiline_blocks_scored_correctly(solution_str, gt, ex
 
     res = compute_score(solution_str, gt)
     assert res == {"score": 1.0, "acc": True, "pred": expected_pred}
+
+
+# gpt-oss decoded with skip_special_tokens=True: "analysis...assistantfinal..." (MathArena gpt-oss-20b/120b outputs)
+@pytest.mark.parametrize(
+    "solution_str, gt, expected_acc",
+    [
+        ("So answer: $\\boxed{588}$.assistantfinal\\boxed{588}", "588", True),
+        (
+            "Thus final answer: $\\boxed{3 + 2\\sqrt{2}}$.assistantfinal\\[\n\\boxed{3+2\\sqrt2}\n\\]",
+            "3+2\\sqrt{2}",
+            True,
+        ),
+        (
+            "Let's produce final answer: $\\frac{1}{3}$.assistantfinal\\(\\displaystyle \\frac13\\)",
+            "\\frac{1}{3}",
+            True,
+        ),
+        ("Thus final answer: \\boxed{113}.assistantfinal\\boxed{113}", "113", True),
+        ("So answer: $\\boxed{587}$.assistantfinal\\boxed{587}", "588", False),
+        ("Thus answer: $\\boxed{99}$.assistantfinal\\boxed{42}", "42", False),
+        ("no answer here.assistantfinal\\boxed{41}", "42", False),
+    ],
+)
+def test_gpt_oss_final_channel_marker(solution_str, gt, expected_acc):
+    res = compute_score(solution_str, gt)
+    assert res["acc"] is expected_acc
+    assert res["score"] == (1.0 if expected_acc else -1.0)
