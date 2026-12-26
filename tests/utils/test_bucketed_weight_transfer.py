@@ -202,6 +202,36 @@ def test_shm_reservation_failure_notifies_receiver(monkeypatch):
     assert fake_device.synchronize_calls == 1
 
 
+def test_receiver_defers_error_ack_until_cleanup(monkeypatch):
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    class _ErrorSocket:
+        def __init__(self):
+            self.sent = []
+            self.closed = False
+
+        def recv_pyobj(self):
+            return {"error": "sender failed"}
+
+        def send(self, payload):
+            self.sent.append(payload)
+
+        def close(self):
+            self.closed = True
+
+    socket = _ErrorSocket()
+    receiver = transfer.BucketedWeightReceiver(_unique_zmq_handle(), torch.device("cpu"), use_shm=True)
+    monkeypatch.setattr(receiver, "_init_socket", lambda: setattr(receiver, "socket", socket))
+    monkeypatch.setattr(receiver, "_init_buffer", lambda: None)
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: _FakeTorchDevice())
+
+    with pytest.raises(RuntimeError, match="sender failed"):
+        receiver.receive_weights(lambda _weights, _is_last: None)
+
+    assert socket.sent == [b""]
+    assert socket.closed
+
+
 @pytest.mark.parametrize("endpoint", ["sender", "receiver"])
 @pytest.mark.parametrize(("use_shm", "ipc_supported"), [(True, True), (False, True), (False, False)])
 def test_cleanup_collects_device_ipc_only_for_supported_ipc_transfers(monkeypatch, endpoint, use_shm, ipc_supported):

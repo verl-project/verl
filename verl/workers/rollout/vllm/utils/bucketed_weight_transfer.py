@@ -332,7 +332,9 @@ class BucketedWeightReceiver:
             while True:
                 metadata = self.socket.recv_pyobj()
                 if "error" in metadata:
-                    self.socket.send(b"")
+                    # Defer the ACK until cleanup releases the mapping. The sender may
+                    # reclaim the shared-memory segment as soon as this response arrives.
+                    self._ack_pending = True
                     raise RuntimeError(f"sender failed during weight transfer: {metadata['error']}")
                 weights, tensor = [], None
                 for name, meta in metadata["bucket_meta"].items():
