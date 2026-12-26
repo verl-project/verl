@@ -61,6 +61,7 @@ tracking metrics to diagnose and correct off-policy issues.
 """
 
 import math
+from collections.abc import Sequence
 from typing import Any, Optional
 
 import torch
@@ -1151,3 +1152,132 @@ def compute_rollout_corr_metrics_from_logprobs(
             metrics_with_prefix[f"rollout_corr/{key}"] = value
 
     return metrics_with_prefix
+
+
+def build_token_weight_versions(
+    token_version_spans: Sequence[Sequence[tuple[int, int, int]] | None],
+    response_length: int,
+    *,
+    device: Optional[torch.device] = None,
+    missing_version: int = -1,
+) -> torch.Tensor:
+    """Expand per-sample ``(start, end, weight_version)`` spans into a dense token version matrix.
+
+    Args:
+        token_version_spans: Batch of per-sample span lists in response-token coordinates
+            (half-open ``[start, end)``), or ``None`` for samples without version metadata.
+            Accepts Python sequences as well as 1-D NumPy object arrays from ``non_tensor_batch``.
+        response_length: Response sequence length ``T`` of the output tensor.
+        device: Optional target device for the returned tensor.
+        missing_version: Fill value for tokens not covered by any span (default: ``-1``).
+
+    Returns:
+        ``torch.int64`` tensor of shape ``(batch_size, response_length)``.
+    """
+    if response_length < 0:
+        raise ValueError(f"response_length must be non-negative; got {response_length}.")
+
+    batch_size = len(token_version_spans)
+    versions = torch.full(
+        (batch_size, response_length),
+        int(missing_version),
+        dtype=torch.int64,
+        device=device,
+    )
+    if batch_size == 0 or response_length == 0:
+        return versions
+
+    for row_idx, spans in enumerate(token_version_spans):
+        if spans is None:
+            continue
+        for start, end, version in spans:
+            s = max(0, int(start))
+            e = min(response_length, int(end))
+            if e > s:
+                versions[row_idx, s:e] = int(version)
+    return versions
+
+
+def compute_span_staleness_mask(
+    response_mask: torch.Tensor,
+    token_weight_versions: torch.Tensor,
+    current_step: int,
+    max_token_staleness: int,
+    *,
+    mask_missing_versions: bool = False,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Mask response tokens whose weight-version lag exceeds ``max_token_staleness``.
+
+    In asynchronous RL with partial rollout or multi-turn continuations, a single trajectory
+    can mix stale prefix tokens with fresh suffix tokens. Rather than discarding the entire
+    sequence, this helper zeros out only tokens whose ``current_step - weight_version`` exceeds
+    ``max_token_staleness`` while preserving fresher tokens on the same trajectory.
+
+    Args:
+        response_mask: Valid token mask of shape ``(batch_size, response_length)``.
+        token_weight_versions: Per-token policy weight versions of matching shape, where
+            negative values denote missing version metadata (e.g. from ``build_token_weight_versions``).
+        current_step: Current training policy weight version.
+        max_token_staleness: Maximum allowed version lag ``current_step - weight_version`` (>= 0).
+        mask_missing_versions: If ``True``, also mask valid tokens whose version is negative
+            (missing). Defaults to ``False`` for backward compatibility with unversioned batches.
+
+    Returns:
+        Tuple of ``(filtered_response_mask, metrics)`` where ``filtered_response_mask`` preserves
+        ``response_mask``'s dtype and device, and ``metrics`` carries ``"rollout_corr/"`` diagnostics.
+    """
+    if max_token_staleness < 0:
+        raise ValueError(f"max_token_staleness must be non-negative; got {max_token_staleness}.")
+    if response_mask.shape != token_weight_versions.shape:
+        raise ValueError(
+            "response_mask and token_weight_versions must have identical shapes; "
+            f"got {tuple(response_mask.shape)} vs {tuple(token_weight_versions.shape)}."
+        )
+
+    valid_tokens = response_mask.bool()
+    versions = token_weight_versions.to(device=response_mask.device)
+    has_version = versions >= 0
+    staleness = (int(current_step) - versions).clamp(min=0)
+    within_budget = staleness <= int(max_token_staleness)
+
+    if mask_missing_versions:
+        keep_tokens = valid_tokens & has_version & within_budget
+    else:
+        keep_tokens = valid_tokens & (~has_version | within_budget)
+
+    filtered_mask = torch.where(keep_tokens, response_mask, torch.zeros_like(response_mask))
+
+    total_valid = int(valid_tokens.sum().item())
+    kept_valid = int(keep_tokens.sum().item())
+    masked_valid = total_valid - kept_valid
+
+    valid_versioned = valid_tokens & has_version
+    versioned_count = int(valid_versioned.sum().item())
+
+    seq_valid = valid_tokens.any(dim=-1)
+    num_valid_seqs = int(seq_valid.sum().item())
+    if num_valid_seqs > 0:
+        seq_any_masked = (valid_tokens & ~keep_tokens).any(dim=-1)
+        seq_masked_fraction = float((seq_any_masked & seq_valid).sum().item() / num_valid_seqs)
+    else:
+        seq_masked_fraction = 0.0
+
+    if versioned_count > 0:
+        valid_staleness = staleness[valid_versioned].float()
+        staleness_mean = float(valid_staleness.mean().item())
+        staleness_max = float(valid_staleness.max().item())
+    else:
+        staleness_mean = 0.0
+        staleness_max = 0.0
+
+    metrics = {
+        "rollout_corr/span_staleness_masked_token_fraction": float(masked_valid / total_valid) if total_valid else 0.0,
+        "rollout_corr/span_staleness_kept_token_fraction": float(kept_valid / total_valid) if total_valid else 0.0,
+        "rollout_corr/span_staleness_versioned_token_fraction": (
+            float(versioned_count / total_valid) if total_valid else 0.0
+        ),
+        "rollout_corr/span_staleness_seq_masked_fraction": seq_masked_fraction,
+        "rollout_corr/span_staleness_mean": staleness_mean,
+        "rollout_corr/span_staleness_max": staleness_max,
+    }
+    return filtered_mask, metrics

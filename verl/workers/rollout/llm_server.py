@@ -240,12 +240,33 @@ class LLMServerClient:
             global_steps = output.extra_fields.get("global_steps")
             output.extra_fields.setdefault("min_global_steps", global_steps)
             output.extra_fields.setdefault("max_global_steps", global_steps)
+            if "token_version_spans" not in output.extra_fields:
+                if global_steps is not None and len(output.token_ids) > 0:
+                    output.extra_fields["token_version_spans"] = [(0, len(output.token_ids), int(global_steps))]
+                else:
+                    output.extra_fields["token_version_spans"] = []
             return output
         finally:
             self._release_server(
                 server_id,
                 request_id=request_id,
             )
+
+
+def _append_token_version_span(
+    spans: list[tuple[int, int, int]],
+    start: int,
+    end: int,
+    version: int,
+) -> None:
+    """Append a half-open ``(start, end, version)`` span, coalescing adjacent identical versions."""
+    if end <= start:
+        return
+    version_int = int(version)
+    if spans and spans[-1][1] == start and spans[-1][2] == version_int:
+        spans[-1] = (spans[-1][0], end, version_int)
+    else:
+        spans.append((start, end, version_int))
 
 
 class FullyAsyncLLMServerClient(LLMServerClient):
@@ -359,6 +380,7 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             num_preempted=0,
         )
         min_global_steps, max_global_steps = None, None
+        token_version_spans: list[tuple[int, int, int]] = []
         # Prefix-cache hits are reported per prefill. The base client returns the
         # server's TokenOutput directly (so sync mode surfaces num_cached_tokens),
         # but here we rebuild a fresh TokenOutput across resume iterations, so we
@@ -380,6 +402,7 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             )
 
             # 2. merge output into final_output
+            span_start = len(final_output.token_ids)
             final_output.token_ids.extend(output.token_ids)
             if output.log_probs is not None:
                 final_output.log_probs.extend(output.log_probs)
@@ -420,9 +443,30 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             # update model weights version (only when this attempt generated tokens,
             # and keep min/max monotonic across retries that may hit an older replica)
             global_steps = output.extra_fields.get("global_steps", None)
-            if global_steps is not None and len(output.token_ids) > 0:
-                min_global_steps = global_steps if min_global_steps is None else min(min_global_steps, global_steps)
-                max_global_steps = global_steps if max_global_steps is None else max(max_global_steps, global_steps)
+            seg_len = len(output.token_ids)
+            if seg_len > 0:
+                if global_steps is not None:
+                    min_global_steps = global_steps if min_global_steps is None else min(min_global_steps, global_steps)
+                    max_global_steps = global_steps if max_global_steps is None else max(max_global_steps, global_steps)
+                seg_spans = output.extra_fields.get("token_version_spans")
+                if seg_spans is not None:
+                    for start, end, version in seg_spans:
+                        s_clamped = max(0, min(int(start), seg_len))
+                        e_clamped = max(0, min(int(end), seg_len))
+                        if e_clamped > s_clamped:
+                            _append_token_version_span(
+                                token_version_spans,
+                                span_start + s_clamped,
+                                span_start + e_clamped,
+                                version,
+                            )
+                elif global_steps is not None:
+                    _append_token_version_span(
+                        token_version_spans,
+                        span_start,
+                        span_start + seg_len,
+                        global_steps,
+                    )
 
             # 3. update max_new_tokens
             if original_max_tokens is not None:
@@ -445,6 +489,7 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             max_global_steps = global_steps
         final_output.extra_fields["min_global_steps"] = min_global_steps
         final_output.extra_fields["max_global_steps"] = max_global_steps
+        final_output.extra_fields["token_version_spans"] = token_version_spans
         final_output.extra_fields["num_cached_tokens"] = num_cached_tokens
         return final_output
 
