@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import copy, deepcopy
 from functools import wraps
 
 import torch
 import torch.nn.functional as F
 
+from verl.utils.distributed.device import get_device_id
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.torch_dtypes import PrecisionType
 from verl.workers.config.model import get_hf_head_dtype
@@ -70,6 +72,7 @@ def _enable_fp32_projection(module):
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+    _defer_sharded_load = False
     _fp32_head = False
     _freeze_vocab = False
 
@@ -131,6 +134,27 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._process_cp_config()
 
     def _init_language_model(self, model_cls, torch_dtype):
+        if getattr(model_cls, "requires_standard_logits", False) and (
+            self.model_config.use_fused_kernels or self.model_config.use_liger
+        ):
+            raise ValueError(
+                "This model requires the standard logits forward. Disable use_fused_kernels and use_liger."
+            )
+
+        init_for_fsdp = getattr(model_cls, "from_pretrained_for_fsdp", None)
+        self._defer_sharded_load = callable(init_for_fsdp) and not self._is_lora
+        if callable(init_for_fsdp):
+            if self._freeze_vocab:
+                raise ValueError("FSDP model initialization is incompatible with frozen vocabulary loading")
+            if self._defer_sharded_load and not callable(getattr(model_cls, "load_sharded_hf_weights", None)):
+                raise ValueError("Deferred weight loading requires a model with load_sharded_hf_weights")
+            # LoRA needs base weights before wrapping. Otherwise load local shards after wrapping.
+            return init_for_fsdp(
+                config=self.model_config.hf_config,
+                dtype=torch_dtype,
+                checkpoint_dir=self.model_config.local_path if self._is_lora else None,
+            )
+
         if not self._freeze_vocab:
             return super()._init_language_model(model_cls, torch_dtype)
 
@@ -150,9 +174,13 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
 
-        set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
         if model_cls is None:
             model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
+        if callable(getattr(model_cls, "from_pretrained_for_fsdp", None)):
+            # Fused overrides mutate nested HF configs shared with colocated workers.
+            self.model_config = copy(self.model_config)
+            self.model_config.hf_config = deepcopy(self.model_config.hf_config)
+        set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
 
         # FSDP-Turbo performs the CP split after fusion.
         cp_size = self.ulysses_sequence_parallel_size
@@ -173,7 +201,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             # FSDP wraps both the head and the root; preserve native output dtypes.
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
-        full_state = module.state_dict()
+        full_state = None if self._defer_sharded_load else module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -185,7 +213,18 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if self._defer_sharded_load:
+            use_cpu_offload = bool(
+                offload_policy or self._is_offload_param or self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload
+            )
+            module.load_sharded_hf_weights(
+                self.model_config.local_path,
+                device=get_device_id(),
+                cpu_offload=use_cpu_offload,
+            )
+        else:
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+
         return module
 
     def prepare_model_inputs(self, micro_batch):

@@ -313,6 +313,10 @@ def hf_processor(name_or_path, **kwargs):
                 from transformers.models.auto.modeling_auto import MODEL_MAPPING
 
                 model_class = MODEL_MAPPING[CONFIG_MAPPING[config.model_type]]
+            case _ if getattr(processor, "uses_standard_position_ids", False) is True and not hasattr(
+                processor, "get_rope_index"
+            ):
+                return processor
             case _:
                 raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
 

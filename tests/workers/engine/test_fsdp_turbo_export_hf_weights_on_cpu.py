@@ -168,7 +168,8 @@ def test_build_fsdp_module_retains_turbo_instance_and_head_dtype(monkeypatch, he
     monkeypatch.setitem(sys.modules, "fsdp_turbo", fake_root)
     monkeypatch.setitem(sys.modules, "fsdp_turbo.fsdp_turbo", fake_mod)
     monkeypatch.setattr(fsdp_turbo_impl, "supports_packed_cu_seqlens", lambda _m: False)
-    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", lambda *a, **kw: None)
+    loads = []
+    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", lambda *args: loads.append(args))
 
     engine = object.__new__(FSDPTurboEngineWithLMHead)
     plan = SimpleNamespace(output_dtype="bf16")
@@ -184,6 +185,8 @@ def test_build_fsdp_module_retains_turbo_instance_and_head_dtype(monkeypatch, he
     assert out is module
     assert len(created) == 1
     assert engine._turbo is created[0]
+    assert len(loads) == 1
+    torch.testing.assert_close(loads[0][1], module.state_dict())
     assert out.lm_head(torch.ones(1, 2, dtype=torch.bfloat16)).dtype == expected
     assert plan.output_dtype == (None if expected == torch.float32 else "bf16")
 
@@ -234,6 +237,117 @@ def test_lora_hf_checkpoint_export_delegates_once_to_export_hf_weights(monkeypat
     assert peft_config is None
     assert [name for name, _ in ckpt_weights] == ["hf.merged.w"]
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("option", ["use_fused_kernels", "use_liger"])
+def test_standard_logits_model_rejects_incompatible_kernels(option):
+    engine = _make_engine()
+    engine.model_config = SimpleNamespace(use_fused_kernels=False, use_liger=False)
+    setattr(engine.model_config, option, True)
+    with pytest.raises(ValueError, match="standard logits forward"):
+        engine._init_language_model(SimpleNamespace(requires_standard_logits=True), torch.float32)
+
+
+def test_fsdp_init_rejects_frozen_vocab_or_missing_shard_loader():
+    engine = _make_engine()
+    model_cls = SimpleNamespace(from_pretrained_for_fsdp=lambda: None)
+    with pytest.raises(ValueError, match="load_sharded_hf_weights"):
+        engine._init_language_model(model_cls, torch.float32)
+
+    engine._freeze_vocab = True
+    with pytest.raises(ValueError, match="frozen vocabulary"):
+        engine._init_language_model(model_cls, torch.float32)
+
+
+def test_fsdp_init_loads_base_weights_before_lora_wrapping():
+    engine = _make_engine()
+    engine._is_lora = True
+    shared = SimpleNamespace(hf_config=object(), local_path="/tmp/checkpoint")
+    engine.model_config = shared
+    model_cls = SimpleNamespace(from_pretrained_for_fsdp=lambda **kwargs: kwargs)
+    args = engine._init_language_model(model_cls, torch.bfloat16)
+    assert args == {"config": shared.hf_config, "dtype": torch.bfloat16, "checkpoint_dir": shared.local_path}
+    assert not engine._defer_sharded_load
+    assert engine.model_config is shared
+
+
+def test_fsdp_init_keeps_fused_overrides_local_to_engine(monkeypatch):
+    pytest.importorskip("fsdp_turbo", exc_type=ModuleNotFoundError)
+    engine = _make_engine()
+    shared = SimpleNamespace(hf_config=SimpleNamespace(text_config=SimpleNamespace()))
+    engine.model_config = shared
+    engine.ulysses_sequence_parallel_size = 1
+    engine.fsdp_turbo_config = SimpleNamespace(model=SimpleNamespace(use_fused_indexer_kl_loss=True))
+    monkeypatch.setattr(transformer_impl.FSDPEngineWithLMHead, "_build_module", lambda self, model_cls: None)
+    with patch("fsdp_turbo.ops.flash_attention.flash_attention.register_flash_attention"):
+        engine._build_module(SimpleNamespace(from_pretrained_for_fsdp=lambda: None))
+    assert engine.model_config.hf_config.text_config.use_fused_indexer_kl_loss
+    assert not hasattr(shared.hf_config.text_config, "use_fused_indexer_kl_loss")
+
+
+def test_shard_loader_alone_does_not_change_regular_hf_loading():
+    engine = _make_engine()
+    engine.model_config = SimpleNamespace(hf_config=object(), local_path="/tmp/checkpoint", trust_remote_code=False)
+    model_cls = SimpleNamespace(from_pretrained=lambda **kwargs: kwargs, load_sharded_hf_weights=lambda: None)
+    args = engine._init_language_model(model_cls, torch.float32)
+    assert args["pretrained_model_name_or_path"] == engine.model_config.local_path
+    assert args["config"] is engine.model_config.hf_config
+    assert not engine._defer_sharded_load
+
+
+def test_fsdp_turbo_engine_delegates_sharded_load(monkeypatch):
+    calls = []
+
+    class DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.empty(2, 2, device="meta"))
+
+        @classmethod
+        def from_pretrained_for_fsdp(cls, *, config, dtype, checkpoint_dir):
+            calls.append(("init", config, dtype, checkpoint_dir))
+            return cls()
+
+        def state_dict(self, *args, **kwargs):
+            raise AssertionError("Deferred loading must skip state_dict")
+
+        def load_sharded_hf_weights(self, local_path, *, device, cpu_offload):
+            calls.append(("load", local_path, device, cpu_offload))
+
+    class DummyTurbo:
+        def __init__(self, cfg, model):
+            calls.append(("turbo_init",))
+            self.model = model
+
+    fake_mod = types.ModuleType("fsdp_turbo.fsdp_turbo")
+    fake_mod.FSDPTurbo = DummyTurbo
+    monkeypatch.setitem(sys.modules, "fsdp_turbo.fsdp_turbo", fake_mod)
+    monkeypatch.setattr(fsdp_turbo_impl, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(fsdp_turbo_impl, "supports_packed_cu_seqlens", lambda m: True)
+
+    def _forbidden_full_load(*args, **kwargs):
+        raise AssertionError("fsdp2_load_full_state_dict must not be called for deferred loading")
+
+    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", _forbidden_full_load)
+
+    engine = _make_engine()
+    engine.model_config = SimpleNamespace(local_path="/tmp/checkpoint", hf_config=SimpleNamespace())
+    engine.engine_config = SimpleNamespace(offload_policy=False, forward_only=False)
+    engine.fsdp_turbo_config = SimpleNamespace(
+        distributed=SimpleNamespace(fsdp_plan=SimpleNamespace(cpu_offload=False))
+    )
+    engine._is_offload_param = True
+    engine._is_offload_optimizer = False
+
+    dummy = engine._init_language_model(DummyModel, torch.float32)
+    assert engine._defer_sharded_load
+    built = engine._build_fsdp_module(dummy)
+    assert built is dummy
+    assert calls == [
+        ("init", engine.model_config.hf_config, torch.float32, None),
+        ("turbo_init",),
+        ("load", "/tmp/checkpoint", "cpu", True),
+    ]
 
 
 def test_frozen_vocab_only_requested_for_standalone_hf_export(monkeypatch):

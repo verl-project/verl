@@ -795,7 +795,13 @@ class vLLMHttpServer:
             warned_signatures=budget_warnings,
         )
         self._topk_budget_warnings = budget_warnings
-        prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor, image_count=len(image_data or []))
+        # Use the expanded length above. vLLM needs one placeholder per image.
+        processor = self.model_config.processor
+        collapse = getattr(processor, "collapse_image_tokens", None)
+        if image_data and not (video_data or audio_data) and callable(collapse):
+            prompt_ids = collapse(prompt_ids)
+        else:
+            prompt_ids = dedup_image_tokens(prompt_ids, processor, image_count=len(image_data or []))
         multi_modal_data = {}
         if image_data is not None:
             multi_modal_data["image"] = image_data

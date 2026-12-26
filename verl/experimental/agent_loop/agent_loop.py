@@ -1004,6 +1004,13 @@ class AgentLoopWorker:
             # use one placeholder per media item and keep the trajectory IDs.
             current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
             sequence_input = {"text": [current_text]}
+        elif (
+            images
+            and not (videos or audios)
+            and getattr(self.processor, "image_inputs_independent_of_text", False) is True
+        ):
+            # Keep generated special tokens out of image preprocessing.
+            sequence_input = {}
         else:
             sequence_input = {
                 "input_ids": collapse_vision_tokens(input_ids.reshape(-1).tolist(), self.processor),
