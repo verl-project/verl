@@ -34,7 +34,11 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch, roundup_divisible
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
-from verl.workers.engine.megatron.models.util import get_thd_padding_alignment, get_thd_quant_align_size
+from verl.workers.engine.megatron.models.util import (
+    get_thd_padding_alignment,
+    get_thd_quant_align_size,
+    preprocess_thd_engine,
+)
 from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
 from verl.workers.engine.megatron.patch.router_replay_patch import (
     RouterReplay,
@@ -850,16 +854,48 @@ class MegatronEngine(BaseEngine):
         if self._is_offload_optimizer:
             offload_megatron_optimizer(self.optimizer)
 
+    def _supports_synthetic_padding_mask(self) -> bool:
+        """Restrict V1 masking to text MoE z-loss paths that accept a THD router mask."""
+        config = self.tf_config
+        # Legacy replay ignores the mask for balancing losses. Native MCore 0.19 can
+        # divide by zero when a balancing group contains only synthetic samples.
+        balancing_types = getattr(config, "moe_router_load_balancing_type", "none")
+        coeffs = getattr(config, "moe_aux_loss_coeff", 0.0)
+        if isinstance(balancing_types, str):
+            balancing_types, coeffs = [balancing_types], [coeffs]
+        has_aux_loss = any(
+            kind in ("aux_loss", "seq_aux_loss", "global_aux_loss") and coeff > 0
+            for kind, coeff in zip(balancing_types, coeffs, strict=True)
+        )
+        # MCore 0.19 cannot roll SP-sharded MTP masks or broadcast flattened masks in expert-bias updates.
+        return (
+            self.model_config.model_type != "value_model"
+            and not self.model_config.mtp.enable
+            and not hasattr(self.model_config.hf_config, "vision_config")
+            and bool(getattr(config, "num_moe_experts", None))
+            and bool(getattr(config, "moe_z_loss_coeff", None))
+            and not getattr(config, "moe_router_enable_expert_bias", False)
+            and "quantile_balancing" not in balancing_types
+            and not has_aux_loss
+        )
+
     def _routed_num_tokens(self, data: TensorDict) -> torch.Tensor:
         """Real (unpadded) tokens fed to the MoE router: attention_mask in the padded RL
         path, else the packed input_ids count in the no-padding SFT path. Not loss_mask,
         which counts response tokens only and would under-normalize the router loss."""
         attention_mask = data.get("attention_mask", None)
+        padding_rows = data.get(tu.SYNTHETIC_PADDING, None)
         if attention_mask is not None:
+            if padding_rows is not None:
+                return attention_mask.sum(dim=-1).masked_fill(padding_rows, 0).sum()
             return attention_mask.sum()
         input_ids = data["input_ids"]
         if input_ids.is_nested:
+            if padding_rows is not None:
+                return input_ids.offsets().diff().masked_fill(padding_rows, 0).sum()
             return input_ids.offsets()[-1]
+        if padding_rows is not None:
+            return (~padding_rows).sum() * input_ids.size(-1)
         return torch.tensor(input_ids.numel(), device=input_ids.device)
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
@@ -869,6 +905,10 @@ class MegatronEngine(BaseEngine):
         tu.assign_non_tensor(data, sp_size=self.engine_config.context_parallel_size)
 
         _check_dcp_unsupported_features(self.engine_config, self.model_config, batch=data)
+
+        # Select once so the router mask, global count and micro-batch counts always agree.
+        if tu.SYNTHETIC_PADDING in data and (forward_only or not self._supports_synthetic_padding_mask()):
+            data = data.exclude(tu.SYNTHETIC_PADDING)
 
         # compute num_tokens in global batch for loss normalization
         loss_mask = data["loss_mask"]
@@ -1366,6 +1406,23 @@ class MegatronEngineWithLMHead(MegatronEngine):
             if getattr(self.tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
             else None
         )
+        if tu.SYNTHETIC_PADDING in batch and router_padding_mask is None:
+            # Pack validity just like input_ids. Real prompts and masked responses remain router inputs.
+            valid = verl_F.expand_as_nested(~batch[tu.SYNTHETIC_PADDING], input_ids)
+            packed_valid, _, _ = preprocess_thd_engine(
+                valid,
+                quant_align_size=get_thd_quant_align_size(self.tf_config),
+                min_local_rows=min_local_rows if use_fused_kernels else None,
+                pad_to_length_bucket=pad_to_length_bucket,
+                cp_layout=cp_layout,
+            )
+            router_padding_mask = ~packed_valid
+        if tu.SYNTHETIC_PADDING in batch and self.tf_config.sequence_parallel and not unwrapped_model.pre_process:
+            # Only the embedding stage scatters the mask in GPTModel._preprocess.
+            tp_size = mpu.get_tensor_model_parallel_world_size()
+            tp_rank = mpu.get_tensor_model_parallel_rank()
+            router_padding_mask = router_padding_mask.chunk(tp_size, dim=1)[tp_rank].contiguous()
+
         if hasattr(unwrapped_model, "vp_stage"):
             vp_rank = unwrapped_model.vp_stage
         else:
@@ -1410,7 +1467,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         if use_fused_kernels:
             from verl.workers.engine.megatron.models import get_mcore_forward_fused_model_engine_fn
-            from verl.workers.engine.megatron.models.util import get_thd_quant_align_size
 
             fused_forward_fn = get_mcore_forward_fused_model_engine_fn(self.model_config.hf_config)
             topk_labels = None
