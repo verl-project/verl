@@ -80,7 +80,7 @@ def iter_groups(value):
         yield value
     elif isinstance(value, dict):
         yield from iter_groups(tuple(value.values()))
-    elif isinstance(value, (tuple, list)):
+    elif isinstance(value, tuple | list):
         for item in value:
             yield from iter_groups(item)
     elif isinstance(value, dist.DeviceMesh):
@@ -161,6 +161,23 @@ def _switch(backend, suspend, *, domain, group):
     )
 
 
+def _disjoint_batches(keys):
+    """Build identical batches on every rank, with at most one group per rank in each batch."""
+    pending = sorted(keys)
+    while pending:
+        occupied = set()
+        batch, deferred = [], []
+        for key in pending:
+            ranks = key[1]
+            if occupied.isdisjoint(ranks):
+                batch.append(key)
+                occupied.update(ranks)
+            else:
+                deferred.append(key)
+        yield batch
+        pending = deferred
+
+
 class TrainingCommCoordinator:
     """Switch only live communicators reported by every member of a group."""
 
@@ -218,11 +235,12 @@ class TrainingCommCoordinator:
         if incomplete and not suspend:
             raise RuntimeError(f"Inconsistent resume set for {incomplete}")
         local_plan = candidates.keys() - incomplete
-        # All ranks agree after each group. A failed rank must not leave peers
-        # entering a later, overlapping communicator without it.
-        for key in sorted(members.keys() - incomplete):
+        # Disjoint groups can switch concurrently. All ranks must agree on the
+        # outcome before any rank enters an overlapping group in the next batch.
+        for batch in _disjoint_batches(members.keys() - incomplete):
+            key = next((key for key in batch if key in local_plan), None)
             try:
-                if key in local_plan:
+                if key is not None:
                     backend = candidates[key]
                     _switch(backend, suspend, domain=self.domain, group=key[0])
                     self.platform.synchronize()

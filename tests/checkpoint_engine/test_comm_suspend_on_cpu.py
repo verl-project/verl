@@ -50,6 +50,17 @@ def group(name, backend):
     return SimpleNamespace(group_name=name, size=lambda: 2, backend=backend)
 
 
+def test_disjoint_batches_are_independent_of_group_discovery_order():
+    a = ("a", (0, 1))
+    b = ("b", (1, 2))
+    c = ("c", (2, 3))
+    d = ("d", (0, 3))
+    world = ("world", (0, 1, 2, 3))
+    expected = [[a, c], [b, d], [world]]
+    assert list(comm._disjoint_batches([a, b, c, d, world])) == expected
+    assert list(comm._disjoint_batches([world, d, c, b, a])) == expected
+
+
 def test_same_members_distinct_groups_and_aliases(coordinator):
     a, b = Backend(), Backend()
     coordinator.transition(True, [group("actor", a), group("ref", a), group("other", b)])
