@@ -383,9 +383,7 @@ class RolloutReplica(ABC):
             start_bundle = getattr(pool, "start_bundle_index", 0)
             resource_name = get_resource_name()
             probe_opts = (
-                get_platform().ray_resource_options(0.01)
-                if get_platform().supports_colocated_worker_groups()
-                else {}
+                get_platform().ray_resource_options(0.01) if get_platform().supports_colocated_worker_groups() else {}
             )
             refs = [
                 _probe_bundle_placement.options(
