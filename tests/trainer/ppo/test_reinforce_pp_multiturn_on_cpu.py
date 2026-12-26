@@ -147,3 +147,50 @@ class TestReinforcePPMultiTurn:
         # All positions should see the cumulative return
         for t in range(5):
             assert returns[0, t].item() == 3.0
+
+    @pytest.mark.parametrize("gamma", [0.0, 0.5, 0.99, 1.0])
+    @pytest.mark.parametrize("mask_dtype", [torch.bool, torch.long, torch.float32])
+    def test_dense_rewards_match_compacted_trajectories(self, gamma, mask_dtype):
+        """Only assistant tokens count as discount steps, even with dense KL rewards."""
+        mask = torch.tensor(
+            [
+                [1, 1, 0, 0, 1, 0, 1, 1, 0],
+                [0, 1, 0, 1, 1, 1, 0, 0, 1],
+                [0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ],
+            dtype=mask_dtype,
+        )
+        valid = mask.bool()
+        rewards = torch.randn(3, 18, generator=torch.Generator().manual_seed(42))[:, ::2]
+        rewards[~valid] = float("nan")
+        original = rewards.clone()
+        original_mask = mask.clone()
+
+        expected = torch.zeros_like(rewards)
+        for row, keep, result in zip(rewards, valid, expected, strict=True):
+            compact = row[keep].double()
+            for t in reversed(range(len(compact) - 1)):
+                compact[t] += gamma * compact[t + 1]
+            result[keep] = compact.float()
+        values = expected[valid]
+        whitened = (values - values.mean()) / torch.sqrt(values.var() + 1e-8)
+
+        advantages, returns = compute_reinforce_plus_plus_outcome_advantage(rewards, mask, config=_config(gamma))
+        torch.testing.assert_close(rewards, original, equal_nan=True)
+        torch.testing.assert_close(mask, original_mask)
+        torch.testing.assert_close(returns, expected)
+        torch.testing.assert_close(advantages[valid], whitened)
+        assert not advantages[~valid].any()
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+    def test_long_horizon_discount_near_one(self, dtype):
+        """Compare a terminal reward with closed-form discounts across an observation span."""
+        gamma = 0.9999
+        rewards = torch.zeros(1, 8193, dtype=dtype)
+        rewards[0, -1] = 1
+        mask = torch.ones_like(rewards, dtype=torch.long)
+        mask[:, 1024:2048] = 0
+
+        _, returns = compute_reinforce_plus_plus_outcome_advantage(rewards, mask, config=_config(gamma))
+        steps = torch.arange(mask.sum() - 1, -1, -1, dtype=torch.float64)
+        torch.testing.assert_close(returns[mask.bool()], (gamma**steps).to(dtype))

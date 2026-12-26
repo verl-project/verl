@@ -1,6 +1,6 @@
 # Proximal Policy Optimization (PPO)
 
-Last updated: 06/19/2025.
+Last updated: 12/26/2026.
 
 Proximal Policy Optimization (PPO) is a family of policy gradient methods for reinforcement learning, proposed by OpenAI in 2017. PPO strikes a balance between simplicity, stability, and performance, making it one of the most widely used algorithms in modern RL applications, including large-scale language model fine-tuning.
 
@@ -41,7 +41,9 @@ Most critic configs are similar to those of actors. Note that the critic model i
 
 - `critic.ppo_epochs`: Number of epochs for PPO updates on one set of sampled trajectories for critic. Defaults to `actor_rollout_ref.actor.ppo_epochs`
 
-- `algorithm.gemma`: discount factor
+- `algorithm.gamma`: Discount factor (default `1.0`). With `reinforce_plus_plus`, only tokens with `response_mask=1` advance the discount.
+  For example, with `gamma=0.5`, rewards `[0, 0, 0, 2]` and mask `[1, 0, 0, 1]` give returns `[1, 0, 0, 2]`.
+  The terminal reward is discounted once across the two observation tokens.
 
 - `algorithm.lam`: The lambda term that trades off between bias and variance in the GAE estimator
 
