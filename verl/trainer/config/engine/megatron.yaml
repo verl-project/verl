@@ -34,8 +34,7 @@ use_distributed_optimizer: True
 # Whether to use distributed checkpointing
 use_dist_checkpointing: False
 
-# Megatron dist checkpoint to load the initial weights from when use_dist_checkpointing=True.
-# null loads them from the HF model path.
+# distributed checkpointing path
 dist_checkpointing_path: null
 
 # Whether to use dynamic context parallel scheduling

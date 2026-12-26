@@ -219,10 +219,9 @@ Megatron model weights are controlled by two booleans on
 - **``use_dist_checkpointing``** -- when ``True``, Megatron ``dist_checkpointing`` shards for the
   ``model`` slot are written/read under ``global_step_${i}/${role}/model/dist_ckpt/``.
 
-  To also start training from a Megatron checkpoint, set ``dist_checkpointing_path``. If it is ``null``
-  (default), the initial weights come from the HuggingFace model path. If the keys in that checkpoint carry
-  a prefix, set ``dist_checkpointing_prefix``, e.g. ``'module.'`` for NeMo 2 checkpoints. The prefix
-  applies only to this initial load, not to the checkpoints verl saves and resumes from.
+  If the keys in the checkpoint at ``dist_checkpointing_path`` carry a prefix, set
+  ``dist_checkpointing_prefix``, e.g. ``'module.'`` for NeMo 2 checkpoints. The prefix applies only to
+  loading the initial weights, not to the checkpoints verl saves and resumes from.
 
 The two flags are **independent**: both may be ``True`` to persist resume-friendly shards **and**
 an HF tree in the same step. Setting ``use_mbridge=False`` disables HF export/load via megatron-bridge;

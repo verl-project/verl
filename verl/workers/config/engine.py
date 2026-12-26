@@ -189,8 +189,7 @@ class McoreEngineConfig(EngineConfig):
         sequence_parallel (bool): Whether to enable sequence parallelism.
         use_distributed_optimizer (bool): Whether to use distributed optimizer.
         use_dist_checkpointing (bool): Whether to use distributed checkpointing.
-        dist_checkpointing_path (Optional[str]): Megatron dist checkpoint to load the initial weights from when
-            use_dist_checkpointing is enabled. None loads them from the HF model path.
+        dist_checkpointing_path (Optional[str]): Path for distributed checkpointing.
         dist_checkpointing_prefix (str): Prefix of the state dict keys in dist_checkpointing_path,
             e.g. "module." for NeMo 2 checkpoints.
         dist_ckpt_optim_fully_reshardable (bool): Use fully reshardable optimizer checkpoints.

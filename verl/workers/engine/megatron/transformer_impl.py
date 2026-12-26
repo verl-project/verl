@@ -484,21 +484,7 @@ class MegatronEngine(BaseEngine):
         self.tf_config = updated_tf_config
         print(f"module: {len(module)}")
 
-        self._load_initial_weights(module)
-
-        if torch.distributed.get_rank() == 0:
-            print_model_size(module[0])
-
-        if self.enable_routing_replay:
-            print(f"routing replay layers: {len(RouterReplay.router_instances)}")
-
-        return module
-
-    def _load_initial_weights(self, module):
-        """Load the starting weights from a Megatron dist checkpoint if one is configured, else from HF."""
-        # use_dist_checkpointing also selects the format of the checkpoints verl saves, so it can be on
-        # without a Megatron checkpoint to start from.
-        if self.engine_config.use_dist_checkpointing and self.engine_config.dist_checkpointing_path is not None:
+        if self.engine_config.use_dist_checkpointing:
             load_mcore_dist_weights(
                 module,
                 self.engine_config.dist_checkpointing_path,
@@ -510,6 +496,14 @@ class MegatronEngine(BaseEngine):
             self.bridge.load_hf_weights(
                 module, self.model_config.local_path, allowed_mismatched_params=allowed_mismatched_params
             )
+
+        if torch.distributed.get_rank() == 0:
+            print_model_size(module[0])
+
+        if self.enable_routing_replay:
+            print(f"routing replay layers: {len(RouterReplay.router_instances)}")
+
+        return module
 
     def _maybe_enable_fused_kernels(self):
         if not self.engine_config.use_fused_kernels:
