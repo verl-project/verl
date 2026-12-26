@@ -185,6 +185,23 @@ def test_shm_reserves_only_payload(monkeypatch, mode):
         shared_memory.SharedMemory(name=socket.messages[0]["name"])
 
 
+def test_shm_reservation_failure_notifies_receiver(monkeypatch):
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    fake_device = _FakeTorchDevice()
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: fake_device)
+    monkeypatch.setattr(os, "posix_fallocate", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+    sender = transfer.BucketedWeightSender(_unique_zmq_handle(), bucket_size_mb=1, use_shm=True)
+    socket = _FakeSocket()
+    monkeypatch.setattr(sender, "_init_socket", lambda: setattr(sender, "socket", socket))
+
+    with pytest.raises(OSError, match="full"):
+        asyncio.run(sender.async_send_weights(iter([("weight", torch.ones(4))])))
+
+    assert socket.messages[-1]["error"] == "OSError: [Errno 28] full"
+    assert fake_device.synchronize_calls == 1
+
+
 @pytest.mark.parametrize("endpoint", ["sender", "receiver"])
 @pytest.mark.parametrize(("use_shm", "ipc_supported"), [(True, True), (False, True), (False, False)])
 def test_cleanup_collects_device_ipc_only_for_supported_ipc_transfers(monkeypatch, endpoint, use_shm, ipc_supported):

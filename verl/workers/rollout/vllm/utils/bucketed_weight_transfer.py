@@ -170,6 +170,7 @@ class BucketedWeightSender:
                             if exc.errno not in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
                                 # A previous device copy may still reference the mapping.
                                 get_torch_device().synchronize()
+                                self._notify_receiver_error(exc)
                                 raise
                             reserve = None
                         reserved_until = end
@@ -183,6 +184,22 @@ class BucketedWeightSender:
             self.socket.recv()
         finally:
             self._cleanup()
+
+    def _notify_receiver_error(self, error: BaseException):
+        """Wake a receiver blocked between buckets before propagating an error."""
+        if self.socket is None:
+            return
+        try:
+            self.socket.send_pyobj(
+                {
+                    "bucket_meta": {},
+                    "is_last": True,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            )
+            self.socket.recv()
+        except Exception:
+            logger.exception("Failed to notify receiver about weight-transfer failure")
 
     def _init_socket(self):
         """Initialize ZMQ REQ socket and bind."""
@@ -314,6 +331,9 @@ class BucketedWeightReceiver:
             # receive bucket and update weights
             while True:
                 metadata = self.socket.recv_pyobj()
+                if "error" in metadata:
+                    self.socket.send(b"")
+                    raise RuntimeError(f"sender failed during weight transfer: {metadata['error']}")
                 weights, tensor = [], None
                 for name, meta in metadata["bucket_meta"].items():
                     shape, dtype, offset, handle = meta["shape"], meta["dtype"], meta["offset"], meta["handle"]
