@@ -613,3 +613,30 @@ def test_qwen3_5_hub_kernel_fallback_detection_through_callable_module_wrapper()
     assert _is_hub_kernel_fallback(kernelized) is False
     assert _call_accepts_kwarg(kernelized, "cu_seqlens") is True
     assert _call_accepts_kwarg(kernelized, "cp_context") is False
+
+
+def test_ulysses_slice_explicit_group_and_3d_mrope_position_ids(monkeypatch):
+    """slice_input_tensor must use group's rank and ulysses_pad_and_slice_inputs must slice 3D MRoPE along dim=-1."""
+    import torch
+    import torch.distributed as dist
+
+    from verl.workers.engine.fsdp.utils import ulysses
+
+    custom_group = object()
+    monkeypatch.setattr(ulysses, "get_ulysses_sequence_parallel_group", lambda: None)
+    monkeypatch.setattr(ulysses, "get_ulysses_sequence_parallel_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2 if group is custom_group else 1)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 1 if group is custom_group else 0)
+
+    out = ulysses.slice_input_tensor(torch.tensor([[0, 1, 2, 3]]), dim=1, padding=False, group=custom_group)
+    assert out.tolist() == [[2, 3]]
+
+    # 3D MRoPE position_ids_rmpad of shape (4, 1, 8) sliced across sp_size=2, rank=1
+    monkeypatch.setattr(ulysses, "get_ulysses_sequence_parallel_group", lambda: custom_group)
+    input_ids = torch.arange(8).unsqueeze(0)
+    pos_3d = torch.arange(8).view(1, 1, 8).repeat(4, 1, 1)
+    ids_sliced, pos_sliced, pad_size = ulysses.ulysses_pad_and_slice_inputs(input_ids, pos_3d, sp_size=2)
+    assert pad_size == 0
+    assert ids_sliced.tolist() == [[4, 5, 6, 7]]
+    assert pos_sliced.shape == (4, 1, 4)
+    assert pos_sliced[0, 0].tolist() == [4, 5, 6, 7]
