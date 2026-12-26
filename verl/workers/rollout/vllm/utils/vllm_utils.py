@@ -435,13 +435,16 @@ class vLLMColocateWorkerExtension:
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")
 
-    @staticmethod
-    def _is_vllm_layerwise_reload() -> bool:
+    def _is_vllm_layerwise_reload(self) -> bool:
         try:
             from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
         except ImportError:
             return False
-        return not bool(direct_reload_enabled())
+        try:
+            from vllm.model_executor.model_loader.reload.lifecycle import reloads_directly
+        except ImportError:
+            return not bool(direct_reload_enabled())
+        return not all(reloads_directly(model) for model in self._iter_all_models())
 
     def _get_sharded_p2p_layout(self) -> Optional[dict]:
         """Return RolloutLayout for sharded_p2p planning, or None when EPLB / layerwise reload disables it."""
@@ -471,23 +474,17 @@ class vLLMColocateWorkerExtension:
         from verl.checkpoint_engine.sharded_p2p_receiver import ShardedP2PWeightReceiver
 
         receiver: Optional[ShardedP2PWeightReceiver] = getattr(self, "_sharded_p2p_receiver", None)
-        if receiver is None and op not in ("finalize", "close"):
+        if op in ("finalize", "close"):
+            if receiver is not None:
+                receiver.dispatch_control_op(op, payload)
+                if op == "close":
+                    self._sharded_p2p_receiver = None
+            return None
+        if receiver is None:
             receiver = ShardedP2PWeightReceiver()
             self._sharded_p2p_receiver = receiver
-
-        if op == "prepare":
-            return receiver.prepare(
-                bucket_size=int(payload["bucket_size"]),
-                engine_kwargs=payload.get("engine_kwargs"),
-            )
-        if op == "init":
-            receiver.init(
-                world_size=int(payload["world_size"]),
-                num_trainers=int(payload["num_trainers"]),
-                peer_metas=payload["peer_metas"],
-                peer_rank_map=payload["peer_rank_map"],
-            )
-            return None
+        if op in ("prepare", "init"):
+            return receiver.dispatch_control_op(op, payload)
         if op == "apply":
             device = self._ensure_device()
             received_engram = False
@@ -511,18 +508,8 @@ class vLLMColocateWorkerExtension:
                     on_bucket=on_bucket,
                     global_steps=payload.get("global_steps"),
                     clone_device_views=bool(copy_bucket_views),
-                    timeout_s=payload.get("timeout_s"),
                 )
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram)
-            return None
-        if op == "finalize":
-            if receiver is not None:
-                receiver.finalize()
-            return None
-        if op == "close":
-            if receiver is not None:
-                receiver.close()
-                self._sharded_p2p_receiver = None
             return None
         raise ValueError(f"Unknown sharded_p2p_rpc op: {op!r}")
 

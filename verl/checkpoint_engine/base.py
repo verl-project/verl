@@ -529,6 +529,7 @@ class CheckpointEngineManager:
         self.actor_wg = actor_wg
         self.replicas = replicas
         self._rollout = rollout
+        self._direct_sync_step = 0
 
         self._update_ticket = None
         self._background_loop = asyncio.new_event_loop()
@@ -889,10 +890,17 @@ class CheckpointEngineManager:
         )
 
         # Step 4: Stream weights directly into rollout workers.
-        trainer_refs = self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
+        # When global_steps is omitted, assign a shared monotonic sync ID so trainers and newly
+        # joined rollout pools agree on the hello sync ID instead of diverging on per-process counters.
+        if global_steps is not None:
+            sync_step = global_steps
+        else:
+            self._direct_sync_step = getattr(self, "_direct_sync_step", 0) + 1
+            sync_step = self._direct_sync_step
+        trainer_refs = self.actor_wg.update_weights(global_steps=sync_step, mode=self.backend)
         trainer_results, _ = await asyncio.gather(
             asyncio.gather(*trainer_refs),
-            pool_targets.sharded_p2p_rpc("apply", {"global_steps": global_steps}),
+            pool_targets.sharded_p2p_rpc("apply", {"global_steps": sync_step}),
         )
 
         # Step 5: Finalize trainers before receivers (so ephemeral receiver buffers are only freed

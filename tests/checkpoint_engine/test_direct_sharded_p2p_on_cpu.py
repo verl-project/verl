@@ -483,15 +483,18 @@ def test_prepare_standalone_skips_ceworker_on_plain_and_sub_resource_pools(monke
 
 
 def test_vllm_worker_extension_layerwise_reload_clones_views_and_disables_layout():
+    from contextlib import nullcontext
+
     pytest.importorskip("vllm")
     from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtension
 
     ext = object.__new__(vLLMColocateWorkerExtension)
     ext._is_engram_model = False
     ext._ensure_device = lambda: torch.device("cpu")
-    ext._weight_reload_context = lambda: _NullCtx()
-    ext._mtp_load_context = lambda *, lora_sync=False: _NullCtx
-    ext._is_vllm_layerwise_reload = staticmethod(lambda: True)
+    ext._weight_reload_context = lambda: nullcontext(
+        vLLMColocateWorkerExtension._should_copy_bucket_views([(m, None) for m in ext._iter_all_models()])
+    )
+    ext._is_vllm_layerwise_reload = lambda: True
     ext._sync_engram_weights_if_needed = lambda **kw: None
     ext._update_weights = lambda *a, **kw: None
 
@@ -509,10 +512,47 @@ def test_vllm_worker_extension_layerwise_reload_clones_views_and_disables_layout
     rx = _RecordingReceiver()
     ext._sharded_p2p_receiver = rx
 
+    # Layerwise reload (direct_reload_active == False) must clone ring views and skip layout.
+    ext._iter_all_models = lambda: [SimpleNamespace(_direct_reload_begun=False)]
     env = ext.sharded_p2p_rpc("apply", {"global_steps": 1})
     assert env == {"ok": True, "result": None}
     assert rx.layout_bound_val is None
     assert rx.apply_kwargs["clone_device_views"] is True
+
+    # Mixed main (direct) + MTP drafter (layerwise) must still clone ring views.
+    ext._iter_all_models = lambda: [
+        SimpleNamespace(_direct_reload_begun=True),
+        SimpleNamespace(_direct_reload_begun=False),
+    ]
+    env = ext.sharded_p2p_rpc("apply", {"global_steps": 2})
+    assert env == {"ok": True, "result": None}
+    assert rx.apply_kwargs["clone_device_views"] is True
+
+    # All models in direct reload mode avoid cloning views.
+    ext._iter_all_models = lambda: [SimpleNamespace(_direct_reload_begun=True)]
+    env = ext.sharded_p2p_rpc("apply", {"global_steps": 3})
+    assert env == {"ok": True, "result": None}
+    assert rx.apply_kwargs["clone_device_views"] is False
+
+
+def test_direct_sharded_p2p_omitted_global_steps_uses_shared_monotonic_sync_id():
+    srv0 = _FakeRolloutServer("s0", world_size=2)
+    reps = [_FakeReplica(srv0, RolloutMode.STANDALONE)]
+    actor_wg = _FakeActorWG(world_size=2)
+    mgr = _make_manager(actor_wg, reps)
+
+    mgr.update_weights()
+    mgr.update_weights()
+
+    apply_payloads = [payload for name, payload in srv0.events if name == "rpc:apply"]
+    assert [p["global_steps"] for p in apply_payloads] == [1, 2]
+    assert not any(name == "set_global_steps" for name, _ in srv0.events)
+
+
+def test_receiver_dispatch_control_op_rejects_unknown_op():
+    rx = ShardedP2PWeightReceiver()
+    with pytest.raises(ValueError, match="Unknown sharded_p2p control op"):
+        rx.dispatch_control_op("bogus", {})
 
 
 def test_vllm_server_dispatch_envelopes_and_hybrid_backend_resolution():

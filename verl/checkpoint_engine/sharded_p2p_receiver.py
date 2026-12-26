@@ -113,6 +113,29 @@ class ShardedP2PWeightReceiver:
                 ce.set_rollout_layout(layout)
             self._layout_bound = True
 
+    def dispatch_control_op(self, op: str, payload: dict[str, Any]) -> Any:
+        """Dispatch framework-agnostic receiver control ops (``prepare``/``init``/``finalize``/``close``)."""
+        if op == "prepare":
+            return self.prepare(
+                bucket_size=int(payload["bucket_size"]),
+                engine_kwargs=payload.get("engine_kwargs"),
+            )
+        if op == "init":
+            self.init(
+                world_size=int(payload["world_size"]),
+                num_trainers=int(payload["num_trainers"]),
+                peer_metas=payload["peer_metas"],
+                peer_rank_map=payload["peer_rank_map"],
+            )
+            return None
+        if op == "finalize":
+            self.finalize()
+            return None
+        if op == "close":
+            self.close()
+            return None
+        raise ValueError(f"Unknown sharded_p2p control op: {op!r}")
+
     def apply(
         self,
         *,
@@ -120,7 +143,6 @@ class ShardedP2PWeightReceiver:
         on_bucket: Callable[[list[tuple[str, torch.Tensor]]], None],
         global_steps: Optional[int] = None,
         clone_device_views: bool = False,
-        timeout_s: Optional[float] = None,
     ) -> None:
         """Receive P2P weight buckets into the staging ring and hand each bucket to ``on_bucket``."""
         ce = self._engine
@@ -135,10 +157,7 @@ class ShardedP2PWeightReceiver:
                 batch = [(name, tensor.clone()) for name, tensor in batch]
             on_bucket(batch)
 
-        coro = ce.receive_buckets(global_steps, _handle_bucket)
-        if timeout_s is not None:
-            coro = asyncio.wait_for(coro, timeout=float(timeout_s))
-        self._event_loop().run_until_complete(coro)
+        self._event_loop().run_until_complete(ce.receive_buckets(global_steps, _handle_bucket))
 
     def finalize(self) -> None:
         """Quiesce in-flight transfers and release ephemeral staging pools after a sync step."""
