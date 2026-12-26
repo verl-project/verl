@@ -715,15 +715,15 @@ def test_collect_rollout_pool_targets_sums_up_the_replicas():
 
 
 def _load_vllm_async_server_with_stubs(monkeypatch):
-    """Import vllm_async_server, stubbing vllm only in CPU-only environments without vllm."""
-    try:
-        import vllm  # noqa: F401
+    """Load the real server code without probing Triton targets on CPU-only hosts."""
+    # A device-enabled vLLM wheel can be installed even when no accelerator is mounted.
+    if torch.cuda.is_available() or (hasattr(torch, "npu") and torch.npu.is_available()):
+        try:
+            from verl.workers.rollout.vllm import vllm_async_server
 
-        from verl.workers.rollout.vllm import vllm_async_server
-
-        return vllm_async_server
-    except ImportError:
-        pass
+            return vllm_async_server
+        except ImportError:
+            pass
 
     import importlib.util
     from pathlib import Path

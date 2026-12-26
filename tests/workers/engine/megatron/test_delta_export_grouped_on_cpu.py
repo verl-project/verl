@@ -232,3 +232,70 @@ def test_mcore_hf_shard_export_etp_coalesce_single_contiguous_run(monkeypatch, g
             assert got == slots and counts == [expected.numel()]
             assert torch.equal(values, expected)
             assert idx.tolist() == list(range(start, start + expected.numel())) if indexed else idx is None
+
+
+def test_primed_hf_shard_export_replays_updated_values_without_repeating_nan_probe():
+    weight = torch.arange(12, dtype=BF16).view(3, 4)
+    probe_dtypes = []
+
+    def probe(buf, module):
+        probe_dtypes.append(buf.dtype)
+        return {"weight": buf.T}
+
+    rec = _record(weight, probe=SimpleNamespace(megatron_to_hf=probe), slots=[("weight", (4, 3))])
+    records = {rec.megatron_name: rec}
+    gen = [(rec.megatron_name, weight.flatten(), rec.spec)]
+    (entry,) = de.mcore_hf_shard_export(gen, records, {}, with_indices=True, prime_runs=True)
+    assert probe_dtypes == [BF16, torch.int64]
+    assert rec.shard_runs is not None
+    assert torch.equal(entry[5], weight.T.flatten())
+
+    weight.add_(7)
+    gen = [(rec.megatron_name, weight.flatten(), rec.spec)]
+    (entry,) = de.mcore_hf_shard_export(gen, records, {}, with_indices=False)
+    assert probe_dtypes == [BF16, torch.int64]
+    assert entry[4] is None
+    assert torch.equal(entry[5], weight.T.flatten())
+
+
+def test_layout_rebuild_replaces_cached_source_runs():
+    weight = torch.arange(16, dtype=BF16).view(4, 4)
+    transpose = False
+
+    def probe(buf, module):
+        return {"weight": buf.T if transpose else buf}
+
+    rec = _record(weight, probe=SimpleNamespace(megatron_to_hf=probe), slots=[("weight", (4, 4))])
+    for transpose in (False, True):
+        gen = [(rec.megatron_name, weight.flatten(), rec.spec)]
+        (entry,) = de.mcore_hf_shard_export(gen, {rec.megatron_name: rec}, {}, prime_runs=True)
+        expected = weight.T if transpose else weight
+        assert torch.equal(entry[5], expected.flatten())
+        weight.add_(1)
+        assert torch.equal(_shard(rec, False)[3], expected.flatten())
+
+
+def test_layout_export_skips_noncontributing_pipeline_placeholder():
+    rec = _record(None, slots=[("weight", (4, 4))])
+    for indexed in (True, False):
+        gen = [(rec.megatron_name, torch.empty(0, dtype=BF16), rec.spec)]
+        (entry,) = de.mcore_hf_shard_export(gen, {rec.megatron_name: rec}, {}, with_indices=indexed, prime_runs=True)
+        assert entry[3].tolist() == [0]
+        assert entry[5].numel() == 0
+        assert rec.shard_runs is None
+
+
+def test_layout_export_falls_back_when_position_marker_is_unsupported():
+    weight = torch.arange(12, dtype=BF16).view(3, 4)
+
+    def probe(buf, module):
+        if not buf.is_floating_point():
+            raise TypeError("unsupported marker")
+        return {"weight": buf.T}
+
+    rec = _record(weight, probe=SimpleNamespace(megatron_to_hf=probe), slots=[("weight", (4, 3))])
+    gen = [(rec.megatron_name, weight.flatten(), rec.spec)]
+    list(de.mcore_hf_shard_export(gen, {rec.megatron_name: rec}, {}, prime_runs=True))
+    assert rec.shard_runs[1] is None
+    weight.add_(7)
+    assert torch.equal(_shard(rec, False)[3], weight.T.flatten())

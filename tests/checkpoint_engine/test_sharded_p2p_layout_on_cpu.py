@@ -419,6 +419,45 @@ def test_plan_rank_local_indexed_writes_matches_boxes():
         assert torch.equal(got, expected)
 
 
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16, torch.int32])
+@pytest.mark.parametrize("columns", [(0, 2), (2, 3), (6, 2), (0, 5)])
+@pytest.mark.parametrize("regular", [True, False])
+def test_indexed_row_block_matches_general_planner(monkeypatch, dtype, columns, regular):
+    import sys
+
+    planner = sys.modules[plan_rank_local_indexed_writes.__module__]
+
+    entry = ParamEntry("w", (7, 8), dtype, "w")
+    box = ((2, 4), columns)
+    builder = LayoutBuilder(bucket_size=16, align=8)
+    builder.add(local_entry(entry, box))
+    layout = builder.build()
+    boxes = normalize_slices({"w": {"full_shape": [7, 8], "box": [list(b) for b in box]}})
+    runs = [(row * 8 + 1, (row - 1) * 4, 4) for row in range(1, 7)]
+    if not regular:
+        runs.pop(2)
+    shape = {"w": [entry]}
+    indexed = {"w": [runs]}
+    values = bytes(range(24 * entry.itemsize))
+
+    def writes():
+        data = {}
+        for part in plan_rank_local_indexed_writes(shape, indexed, layout, boxes).get("w", []):
+            for index, byte in enumerate(_gather(values, part.segments)):
+                data[(part.bucket_id, part.dst_offset + index)] = byte
+        return data
+
+    result = planner._indexed_row_block(entry, box, runs)
+    if regular and columns in ((2, 3), (6, 2)):
+        assert result is not None
+        assert len(result) == (1 if columns == (2, 3) else 0)
+    else:
+        assert result is None
+    actual = writes()
+    monkeypatch.setattr(planner, "_indexed_row_block", lambda *args: None)
+    assert actual == writes()
+
+
 def test_plan_rank_local_indexed_writes_strided_box_is_one_segment():
     """A box narrower than the trainer's column shard (vLLM TP=8 against trainer TP=4) arrives as
     one HF run per row; the rows must coalesce into one strided segment, not one copy per row."""

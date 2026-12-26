@@ -49,6 +49,7 @@ import os
 import struct
 import time
 from collections import defaultdict, deque
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Callable, Optional
 from unittest.mock import patch
@@ -220,6 +221,12 @@ class _ZmqSideChannel:
             self._route_packet(packet)
         return self.get_new_notifs()
 
+    def drop_all(self) -> None:
+        """Drain and discard control-plane traffic left by a failed sync."""
+        self._drain_nonblocking()
+        self.messages.clear()
+        self.notifs.clear()
+
     def close(self) -> None:
         for peer_id in list(self.clients):
             self.disconnect_peer(peer_id)
@@ -240,6 +247,7 @@ class ShardedP2PWorkerMeta:
     zmq_port: int
     bucket_size: int
     num_buffers: int
+    attempt: int = 0
 
 
 @dataclass
@@ -348,6 +356,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self.reg_mems: list[Any] = []
         self.regions: list[RemoteRegion] = []
         self.peers: dict[str, _Peer] = {}
+        self._pending_peer_restore: set[str] = set()
         self.peer_order: list[str] = []
         self.role: Optional[str] = None
         self.rank: Optional[int] = None
@@ -361,6 +370,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self._uses_hf_shard_export = False
         self._hf_runs: dict[str, list[list[tuple[int, int, int]]]] = {}  # src_name -> index_runs per entry
         self._sync_counter = 0
+        self._attempt = 0
         self._layouts_by_digest: dict[str, tuple[Optional[RolloutLayout], Any, Optional[str]]] = {}
         self._rollout_layout: Optional[RolloutLayout] = None
         self._rollout_layout_digest = ""
@@ -372,6 +382,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self._named_need: Optional[int] = None
         self.active_wire_format = NAMED
         # per sync
+        self._adapter_task: Optional[asyncio.Task] = None
+        self._sync_task: Optional[asyncio.Task] = None  # the running send_weights / receive
         self._inflight: dict[int, list[asyncio.Task]] = {}  # bucket -> in-flight WRITE+SNX tasks
         self._notifs: dict[tuple, bytes] = {}  # (peer, kind, sync, bucket) -> parked notification
 
@@ -401,11 +413,14 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     self.device,
                 )
                 self.device = "cpu"
+        else:
+            self._drop_stale_traffic()
         if not self.bufs:
             self._alloc_buffers(self._alloc_size)
         peer_id = self.regions[0].peer
         if self.channel is None:
             self.channel = _ZmqSideChannel(peer_id)
+        self._attempt += 1
         return ShardedP2PWorkerMeta(
             peer_id=peer_id,
             p2p_info=self.p2p.connect_info(),
@@ -414,7 +429,44 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             zmq_port=self.channel.listen_port,
             bucket_size=self.bucket_size,
             num_buffers=self.num_buffers,
+            attempt=self._attempt,
         )
+
+    @contextmanager
+    def _sync_scope(self):
+        """Track the active sender or receiver until it exits, including early generator close."""
+        task = asyncio.current_task()
+        self._sync_task = task
+        try:
+            yield
+        finally:
+            if self._sync_task is task:
+                self._sync_task = None
+
+    @contextmanager
+    def adapter_update_scope(self):
+        """Keep the rollout update cancellable after IPC drains the stream and before server commit."""
+        task = asyncio.current_task()
+        self._adapter_task = task
+        try:
+            yield
+        finally:
+            if self._adapter_task is task:
+                self._adapter_task = None
+
+    def _drop_stale_traffic(self) -> None:
+        """Quiesce leftover transfers and drop stale messages/notifications from a failed sync.
+
+        Unlike :meth:`finalize`, this intentionally keeps existing staging buffers registered so a
+        concurrent retry ``prepare()`` on a receiver cannot unregister memory targeted by a remote
+        trainer's still-draining one-sided WRITE. Each retry advances ``_attempt`` so delayed
+        notifications or ZMQ messages cannot match the new sync.
+        """
+        # prepare runs on the actor's event loop, so the old task cannot poll again before it unwinds
+        self._quiesce_sync()
+        drop_all = getattr(self.channel, "drop_all", None) if self.channel is not None else None
+        if drop_all is not None:
+            drop_all()
 
     def _is_host_only_p2p(self) -> bool:
         """True when the active P2P engine only supports host memory (e.g. Ascend 950 Host RoCE)."""
@@ -458,6 +510,20 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         )
 
     def _alloc_buffers(self, nbytes: int) -> None:
+        if self.reg_mems:
+            # A prior rollback may still own registrations that did not deregister.
+            self._free_buffers()
+        try:
+            self._register_buffers(nbytes)
+        except BaseException:
+            # prepare() must never publish a partially registered staging ring on retry.
+            try:
+                self._free_buffers()
+            except Exception:
+                logger.exception("Staging rollback failed, retained registrations will be retried on prepare")
+            raise
+
+    def _register_buffers(self, nbytes: int) -> None:
         assert self.p2p is not None
         platform = get_platform()
         is_loopback = self.p2p_backend == "loopback" or type(self.p2p).__name__ == "LoopbackEngine"
@@ -490,6 +556,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             platform.synchronize()
 
     def _free_buffers(self) -> None:
+        failed = []
+        first_error = None
         if self.p2p is not None:
             while self.reg_mems:
                 mem = self.reg_mems.pop()
@@ -497,13 +565,34 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     self.p2p.unregister(mem)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("sharded_p2p: unregister staging buffer failed: %s", exc)
-                del mem
-        self.reg_mems, self.bufs, self.regions, self._buf_keepalive = [], [], [], []
-        if self._cupy_pool is not None:
+                    failed.append(mem)
+                    if first_error is None:
+                        first_error = exc
+                else:
+                    del mem
+        self.reg_mems, self.bufs, self.regions = failed, [], []
+        if self._cupy_pool is not None and first_error is None:
             try:
                 self._cupy_pool.free_all_blocks()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("sharded_p2p: private cupy pool cleanup failed: %s", exc)
+        if first_error is None:
+            self._buf_keepalive.clear()
+        if first_error is not None:
+            # Withdraw the entire ring while keeping failed handles and allocator references.
+            raise first_error
+
+    def _invalidate_peer(self, name: str) -> None:
+        # HIXL can withdraw the registration before native disconnect fails.
+        self._pending_peer_restore.add(name)
+        self.p2p.invalidate_peer(name)
+
+    def _restore_peers(self) -> None:
+        for name in tuple(self._pending_peer_restore):
+            added = self.p2p.add_peer(self.peers[name].meta.p2p_info)
+            if added != name:
+                raise RuntimeError(f"sharded_p2p: peer id mismatch {added!r} != {name!r}")
+            self._pending_peer_restore.remove(name)
 
     def _ensure_send_capacity(self, nbytes: int) -> None:
         """Trainer only: grow the staging buffers to ``nbytes``.
@@ -515,26 +604,43 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         buffers, so the advertised ``bucket_size`` is unchanged.
         """
         if self.bufs and self.bufs[0].numel() >= nbytes:
+            if self._pending_peer_restore:
+                self._restore_peers()
             return
         assert not self._inflight, "sharded_p2p: cannot resize staging buffers with transfers in flight"
         new = align_up(nbytes, 1 << 20)
         old = self.bufs[0].numel() if self.bufs else 0
         logger.warning(f"sharded_p2p: growing trainer staging buffers {old} -> {new} bytes ({self.active_wire_format})")
         self._alloc_size = max(self._alloc_size, new)
-        self._free_buffers()
-        self._alloc_buffers(new)
+        assert self.p2p is not None
+        refresh = self.p2p.refresh_peers_after_local_registration()
+        try:
+            if refresh:
+                for name in self.peers:
+                    self._invalidate_peer(name)
+            self._free_buffers()
+            self._alloc_buffers(new)
+        except BaseException:
+            try:
+                self._restore_peers()
+            except Exception:
+                logger.exception("Peer restoration deferred until retry")
+            raise
+        self._restore_peers()
 
     @classmethod
     def build_topology(cls, actor_wg_world_size: int, rollout_world_size: int, metadata: list[ShardedP2PWorkerMeta]):
         """Full bipartite topology: every trainer gets every generator's metadata and vice versa."""
         T, G = actor_wg_world_size, rollout_world_size
         trainer_meta, rollout_meta = list(metadata[:T]), list(metadata[T : T + G])
+        attempt = max((m.attempt for m in metadata), default=1)
         actor_wg_kwargs = {
             "role": ["trainer"] * T,
             "rank": list(range(T)),
             "world_size": [T] * T,
             "peers": [rollout_meta] * T,
             "num_trainers": [T] * T,
+            "attempt": [attempt] * T,
         }
         rollout_kwargs = {
             "role": ["rollout"] * G,
@@ -542,6 +648,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             "world_size": [G] * G,
             "peers": [trainer_meta] * G,
             "num_trainers": [T] * G,
+            "attempt": [attempt] * G,
         }
         return actor_wg_kwargs, rollout_kwargs
 
@@ -552,26 +659,35 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         world_size: int,
         peers: list[ShardedP2PWorkerMeta],
         num_trainers: int,
+        attempt: int = 0,
     ) -> None:
         """Adds new peers and drops vanished ones; existing connections are kept."""
         assert self.p2p is not None and self.channel is not None
         self.role, self.rank, self.world_size, self.num_trainers = role, rank, world_size, num_trainers
+        if attempt:
+            self._attempt = max(self._attempt, int(attempt))
         new_order = []
         seen = set()
         for i, meta in enumerate(peers):
             name = meta.peer_id
             seen.add(name)
             new_order.append(name)
-            prev = self.peers.get(name)
-            if prev is not None and prev.meta.p2p_info != meta.p2p_info:
-                self.p2p.invalidate_peer(name)
-            added = self.p2p.add_peer(meta.p2p_info)
-            assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
-            self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
-            if prev is not None:
-                prev.meta = meta
-                prev.rank = i
+            if name in self.peers:
+                prev_meta = self.peers[name].meta
+                if prev_meta.p2p_info != meta.p2p_info:
+                    self._invalidate_peer(name)
+                # Re-add is idempotent for healthy transports and repairs a peer that was
+                # invalidated internally without updating our pending set.
+                added = self.p2p.add_peer(meta.p2p_info)
+                assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
+                self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
+                self._pending_peer_restore.discard(name)
+                self.peers[name].meta = meta
+                self.peers[name].rank = i
             else:
+                added = self.p2p.add_peer(meta.p2p_info)
+                assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
+                self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
                 self.peers[name] = _Peer(meta=meta, name=name, rank=i)
             if meta.num_buffers != self.num_buffers or meta.bucket_size != self.bucket_size:
                 raise ValueError(
@@ -580,19 +696,36 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 )
         for name in list(self.peers):
             if name not in seen:
-                self.p2p.invalidate_peer(name)
+                self._invalidate_peer(name)
                 self.channel.disconnect_peer(name)
+                self._pending_peer_restore.discard(name)
                 del self.peers[name]
         self.peer_order = new_order
         logger.info(
             f"sharded_p2p init_process_group role={role} rank={rank}/{world_size} peers={len(self.peers)}, "
-            f"num_trainers={num_trainers}, new_order={new_order}"
+            f"num_trainers={num_trainers}, attempt={self._attempt}, new_order={new_order}"
         )
+
+    def _quiesce_sync(self) -> None:
+        """Cancel active sync/adaptor tasks and fence local transfers before retrying."""
+        current = None
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            pass
+        for task in {self._sync_task, self._adapter_task}:
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+        if self._sync_task is not current:
+            self._sync_task = None
+        if self._adapter_task is not current:
+            self._adapter_task = None
+        self._quiesce_inflight()
+        self._notifs = {}
 
     def finalize(self) -> None:
         """Quiesce local transfers and release ephemeral staging buffers when supported by the transport."""
-        self._quiesce_inflight()
-        self._notifs = {}
+        self._quiesce_sync()
         if self.ephemeral_buffers and self.bufs:
             if self.p2p is not None and not self.p2p.supports_reregister:
                 if not self._warned_ephemeral_unsupported:
@@ -620,8 +753,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
 
     def close(self) -> None:
         """Release registered memory, P2P transport, and ZMQ sockets."""
-        self._quiesce_inflight()
-        self._notifs = {}
+        if self.p2p is not None or self.channel is not None:
+            self._drop_stale_traffic()
         self._free_buffers()
         if self.p2p is not None:
             self.p2p.close()
@@ -630,14 +763,15 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             self.channel.close()
             self.channel = None
         self.peers.clear()
+        self._pending_peer_restore.clear()
         self.peer_order.clear()
         self._layouts_by_digest.clear()
 
     def _next_sync_id(self, global_steps: int | None) -> int:
-        """Return the sync ID for this step."""
+        """Return a sync ID that changes when a failed update is retried."""
         step = (global_steps if global_steps is not None else self._sync_counter) + self._debug_sync_offset
         self._sync_counter += 1
-        return step
+        return ((self._attempt & 0xFFFFFFFF) << 32) | (step & 0xFFFFFFFF)
 
     # ------------------------------------------------------------------ ownership
     def set_rollout_layout(self, layout) -> None:
@@ -713,20 +847,26 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
 
     # ------------------------------------------------------------------ side channel helpers
     async def _read(self, peer: str, typ: str, timeout: float) -> dict:
-        """The next ZMQ message from ``peer``, which must be of type ``typ``."""
+        """Read the next message for this retry attempt from ``peer``."""
         assert self.channel is not None
-        try:
-            msg = await asyncio.wait_for(self.channel.read_message(peer), timeout=timeout)
-        except asyncio.TimeoutError as e:
-            raise TimeoutError(f"sharded_p2p: timed out waiting for {typ!r} from {peer}") from e
-        if msg.get("type") != typ:
-            raise RuntimeError(f"sharded_p2p: expected {typ!r} from {peer}, got {msg.get('type')!r}")
-        return msg
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                msg = await asyncio.wait_for(self.channel.read_message(peer), timeout=remaining)
+            except asyncio.TimeoutError as e:
+                raise TimeoutError(f"sharded_p2p: timed out waiting for {typ!r} from {peer}") from e
+            if "sync" in msg and (int(msg["sync"]) >> 32) < self._attempt:
+                continue
+            if msg.get("type") != typ:
+                raise RuntimeError(f"sharded_p2p: expected {typ!r} from {peer}, got {msg.get('type')!r}")
+            return msg
 
     async def _wait_notif(self, peer: str, kind: bytes, sync: int, k: int, timeout: float) -> bytes:
         """Wait for side-channel notification ``(peer, kind, sync, k)``, parking others."""
         assert self.channel is not None
         key = (peer, kind, sync, k)
+        attempt = sync >> 32
         t0 = time.monotonic()
         has_async_wait = hasattr(self.channel, "wait_for_notif")
         while key not in self._notifs:
@@ -748,6 +888,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                         sync_k = _ACK_HDR.unpack_from(m, 3)
                     else:
                         logger.warning(f"sharded_p2p: ignoring unknown notification {m[:16]!r} from {remote}")
+                        continue
+                    if (sync_k[0] >> 32) < attempt:
                         continue
                     self._notifs[(remote, m[:3], *sync_k)] = m
             if key in self._notifs:
@@ -789,7 +931,11 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         return gen
 
     def _iter_hf_export(self, engine, with_indices: bool = True):
-        gen, _ = engine.get_per_tensor_param_hf_shard(with_indices=with_indices)
+        layout_export = getattr(engine, "get_per_tensor_param_hf_shard_for_layout", None) if with_indices else None
+        if layout_export is None:
+            gen, _ = engine.get_per_tensor_param_hf_shard(with_indices=with_indices)
+        else:
+            gen, _ = layout_export()
         return gen
 
     def _model_type(self, engine) -> Optional[str]:
@@ -938,6 +1084,22 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
     @torch.no_grad()
     async def send_weights(self, engine, global_steps: int | None = None) -> dict[str, float] | None:
         """Send this rank's shards; metrics are returned on rank 0 only."""
+        with self._sync_scope():
+            attempt = self._attempt
+            try:
+                return await self._send_weights(engine, global_steps)
+            except BaseException:
+                if self._attempt == attempt:
+                    # Other buckets may still have active WRITEs when one bucket or the exporter fails.
+                    tasks = [task for bucket in self._inflight.values() for task in bucket]
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                # finalize() still fences transport-level DMA before any buffer can be reused.
+                raise
+
+    async def _send_weights(self, engine, global_steps: int | None) -> dict[str, float] | None:
         assert self.role == "trainer", f"send_weights called on role={self.role}"
         assert self.p2p is not None and self.channel is not None
         t_start = time.time()
@@ -1036,6 +1198,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 self._named_need = self._named_staging_bytes()
             self._ensure_send_capacity(self._named_need)
 
+        attempt = self._attempt
+
         async def _write_and_notify(
             g_peer: _Peer,
             local_mem: Any,
@@ -1045,7 +1209,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         ) -> None:
             assert self.p2p is not None
             await self.p2p.write_ranges(local_mem, remote_region, ranges)
-            if self.channel is not None:
+            if self._attempt == attempt and self.channel is not None:
                 self.channel.send_notif(g_peer.name, snx)
 
         async def _flush(k: int, items: list[tuple[WriteSlice | BoxWriteSlice, torch.Tensor]]):
@@ -1233,8 +1397,13 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
     # ------------------------------------------------------------------ generator side
     @torch.no_grad()
     async def receive_weights(self, global_steps: int | None = None) -> AsyncGenerator[tuple[str, torch.Tensor], None]:
-        async for name, weight in merge_weight_chunks(self._receive_chunks(global_steps), self.bucket_size):
-            yield name, weight
+        with self._sync_scope():
+            async with (
+                aclosing(self._receive_chunks(global_steps)) as chunks,
+                aclosing(merge_weight_chunks(chunks, self.bucket_size)) as weights,
+            ):
+                async for name, weight in weights:
+                    yield name, weight
 
     async def _receive_chunks(self, global_steps: int | None) -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
         assert self.role == "rollout", f"receive_weights called on role={self.role}"

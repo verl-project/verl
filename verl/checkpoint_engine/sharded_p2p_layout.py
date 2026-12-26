@@ -104,7 +104,7 @@ class ParamEntry:
 
     @property
     def itemsize(self) -> int:
-        return torch.empty(0, dtype=self.dtype).element_size()
+        return self.dtype.itemsize
 
     @property
     def nbytes(self) -> int:
@@ -899,6 +899,39 @@ def _entry_box(e: ParamEntry, boxes: dict[str, tuple[tuple[int, ...], Box]]) -> 
     return None if box == full_box(e.shape) else box
 
 
+def _indexed_row_block(
+    entry: ParamEntry, box: Optional[Box], runs: list[tuple[int, int, int]]
+) -> Optional[tuple[BoxRun, ...]]:
+    """Combine one compact column shard's consecutive rows inside a fully covered box.
+
+    None requests the general planner. An empty tuple is a proven non-intersection.
+    """
+    if box is None or len(entry.shape) != 2 or len(runs) < 2:
+        return None
+    rows, cols = entry.shape
+    if cols <= 0:
+        return None
+    hf, value, width = runs[0]
+    row, col = divmod(hf, cols)
+    if row < 0 or value < 0 or width <= 0 or col + width > cols or row + len(runs) > rows:
+        return None
+    (box_row, box_rows), (box_col, box_cols) = box
+    start = max(row, box_row)
+    end = min(row + len(runs), box_row + box_rows)
+    overlaps = start < end and box_cols > 0 and box_col < col + width and col < box_col + box_cols
+    if overlaps and (box_col < col or box_col + box_cols > col + width):
+        return None
+    if not all(run == (hf + i * cols, value + i * width, width) for i, run in enumerate(runs)):
+        return None
+    if not overlaps:
+        return ()
+    size = entry.itemsize
+    row_bytes = box_cols * size
+    offset = (value + (start - row) * width + box_col - col) * size
+    segment = BoxSegment(offset, end - start, row_bytes, width * size)
+    return (BoxRun((start - box_row) * row_bytes, segment.nbytes, _coalesce([segment])),)
+
+
 def plan_rank_local_indexed_writes(
     entries_by_src: dict[str, list[ParamEntry]],
     runs_by_src: dict[str, list[list[tuple[int, int, int]]]],
@@ -918,6 +951,11 @@ def plan_rank_local_indexed_writes(
                 continue
             assert e.src_elem_offset == 0, e
             box, isz = _entry_box(e, boxes), e.itemsize
+            block = _indexed_row_block(e, box, runs)
+            if block is not None:
+                for run in block:
+                    ws.extend(split_box_run(run, slots_by_name[e.name], e.name, box))
+                continue
             groups: list[list] = []  # [dst_offset, length, segments]
             for hf, value, n in runs:
                 run = plan_box_writes(e, box, (hf * isz, n * isz))

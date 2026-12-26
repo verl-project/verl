@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -390,6 +391,376 @@ def test_sharded_p2p_write_failure_does_not_send_snx(monkeypatch):
     finally:
         for e in [*trainers, *gens]:
             e.close()
+
+
+@pytest.mark.parametrize("outcome", ["error", "cancel", "early_return", "pending_commit"])
+def test_worker_cancels_only_unfinished_updates_on_retry(outcome):
+    from verl.checkpoint_engine.base import CheckpointEngineWorker
+
+    trainers, gens = _make_engines(1, 1)
+    tx, rx = trainers[0], gens[0]
+    value = torch.ones(8, 8, dtype=torch.bfloat16)
+    model = _FakeFSDPTrainer({"w": value}, 0, 1)
+    streams = []
+    consumed = asyncio.Event()
+
+    async def consume(weights, **kwargs):
+        streams.append(weights)  # Hold a reference so GC cannot hide a leaked receive task.
+        name, actual = await anext(weights)
+        assert name == "w" and torch.equal(actual, value)
+        if outcome == "pending_commit":
+            assert [item async for item in weights] == []
+            consumed.set()
+            await asyncio.Future()  # IPC finished, server update still pending.
+        if outcome == "error":
+            raise RuntimeError("downstream failure")
+        if outcome == "cancel":
+            raise asyncio.CancelledError
+
+    async def run():
+        worker = SimpleNamespace(checkpoint_engine=rx, server_adapter=SimpleNamespace(update_weights=consume))
+        a, b = tx.build_topology(1, 1, [tx.prepare(), rx.prepare()])
+        tx.init_process_group(**{k: v[0] for k, v in a.items()})
+        rx.init_process_group(**{k: v[0] for k, v in b.items()})
+        sender = asyncio.create_task(tx.send_weights(model, global_steps=1))
+        try:
+            update = inspect.unwrap(CheckpointEngineWorker.update_weights)
+            if outcome == "pending_commit":
+                task = asyncio.create_task(update(worker, global_steps=1))
+                await consumed.wait()
+                await sender  # Isolate adapter cancellation from in-flight ZMQ traffic.
+                rx.prepare()
+                await asyncio.sleep(0)
+                assert task.cancelled()
+            elif outcome == "error":
+                with pytest.raises(RuntimeError, match="downstream failure"):
+                    await update(worker, global_steps=1)
+            elif outcome == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await update(worker, global_steps=1)
+            else:
+                await update(worker, global_steps=1)
+            assert rx._sync_task is None
+            rx.prepare()
+            await asyncio.sleep(0)
+        finally:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+            for stream in streams:
+                await stream.aclose()
+
+    try:
+        asyncio.run(asyncio.wait_for(run(), timeout=5))
+    finally:
+        tx.close()
+        rx.close()
+
+
+def test_worker_preserves_synchronous_weight_iterator():
+    from verl.checkpoint_engine.base import CheckpointEngineWorker
+
+    iterator = iter([("w", 1)])
+
+    async def consume(weights, **kwargs):
+        assert list(weights) == [("w", 1)]
+
+    worker = SimpleNamespace(
+        checkpoint_engine=SimpleNamespace(receive_weights=lambda **kwargs: iterator),
+        server_adapter=SimpleNamespace(update_weights=consume),
+    )
+    asyncio.run(inspect.unwrap(CheckpointEngineWorker.update_weights)(worker, global_steps=1))
+
+
+def test_sharded_p2p_reuse_calling_task():
+    """prepare() after a completed sync must not cancel the still-running caller."""
+    trainers, gens = _make_engines(1, 1)
+    trainer, gen = trainers[0], gens[0]
+    weight = torch.randn(16, 16, dtype=torch.bfloat16)
+    model = _FakeFSDPTrainer({"w": weight}, 0, 1)
+
+    async def receive():
+        async for _, w in gen.receive_weights(global_steps=1):
+            assert torch.equal(w, weight)
+        gen.prepare()
+        await asyncio.sleep(0)
+
+    async def run():
+        tkw, gkw = trainer.build_topology(1, 1, [trainer.prepare(), gen.prepare()])
+        trainer.init_process_group(**{k: v[0] for k, v in tkw.items()})
+        gen.init_process_group(**{k: v[0] for k, v in gkw.items()})
+        receiver = asyncio.create_task(receive())
+        await trainer.send_weights(model, global_steps=1)
+        trainer.prepare()
+        await asyncio.sleep(0)
+        await receiver
+
+    try:
+        asyncio.run(asyncio.wait_for(run(), timeout=5))
+    finally:
+        trainer.close()
+        gen.close()
+
+
+@pytest.mark.parametrize(("replicas", "rows"), [(1, 16), (2, 8)])
+def test_failed_write_drains_siblings_before_returning(monkeypatch, replicas, rows):
+    """Exercise both a second bucket and a second destination in the failing bucket."""
+    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+
+    trainers, gens = _make_engines(1, replicas, bucket_size=256)
+    models = [_FakeFSDPTrainer({"w": torch.randn(rows, 16, dtype=torch.bfloat16)}, 0, 1)]
+    entered, stopped = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def write(self, mem, region, ranges):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await entered.wait()
+            raise RuntimeError("first bucket failed")
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    async def run():
+        with pytest.raises(RuntimeError, match="first bucket failed"):
+            await _run_sync_round(trainers, models, gens, step=1)
+        assert calls == 2 and stopped.is_set()
+        assert trainers[0]._sync_task is None
+
+    monkeypatch.setattr(LoopbackEngine, "write_ranges", write)
+    try:
+        asyncio.run(asyncio.wait_for(run(), timeout=5))
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+
+
+def test_receive_close_clears_active_task_and_closes_chunks(monkeypatch):
+    trainers, gens = _make_engines(1, 1)
+    receiver = gens[0]
+    closed = False
+
+    async def chunks(step):
+        nonlocal closed
+        receiver._sync_task = asyncio.current_task()
+        try:
+            yield "w", torch.zeros(1)
+            await asyncio.Future()
+        finally:
+            closed = True
+
+    async def merge(source, bucket_size):
+        async for item in source:
+            yield item
+
+    monkeypatch.setattr(receiver, "_receive_chunks", chunks)
+    monkeypatch.setattr(sharded_p2p_checkpoint_engine, "merge_weight_chunks", merge)
+
+    async def run():
+        weights = receiver.receive_weights()
+        assert (await anext(weights))[0] == "w"
+        assert receiver._sync_task is asyncio.current_task()
+        await asyncio.create_task(weights.aclose())
+        assert receiver._sync_task is None
+        assert closed
+
+    try:
+        asyncio.run(run())
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+
+
+@pytest.mark.parametrize("slot", [0, 1])
+@pytest.mark.parametrize("grow", [False, True])
+def test_staging_registration_rolls_back_and_retries(monkeypatch, slot, grow):
+    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+
+    trainers, gens = _make_engines(1, 1)
+    trainer = trainers[0]
+    register = LoopbackEngine.register
+    unregister = LoopbackEngine.unregister
+    resize_bytes = 1 << 20
+    active = set()
+    calls = 0
+    fail = False
+
+    def inject(self, buf, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if fail and calls == slot + 1:
+            raise RuntimeError("injected registration failure")
+        handle = register(self, buf, *args, **kwargs)
+        if self is trainer.p2p:
+            active.add(id(handle))
+        return handle
+
+    def remove(self, handle):
+        if self is trainer.p2p:
+            active.remove(id(handle))
+        return unregister(self, handle)
+
+    monkeypatch.setattr(LoopbackEngine, "register", inject)
+    monkeypatch.setattr(LoopbackEngine, "unregister", remove)
+    try:
+        if grow:
+            trainer.prepare()
+        calls = 0
+        fail = True
+        with pytest.raises(RuntimeError, match="injected registration failure"):
+            trainer._ensure_send_capacity(resize_bytes) if grow else trainer.prepare()
+        assert not trainer.reg_mems and not trainer.bufs and not trainer.regions and not active
+        fail = False
+        if grow:
+            trainer._ensure_send_capacity(resize_bytes)
+            assert trainer.bufs[0].numel() == resize_bytes
+        else:
+            trainer.prepare()
+        assert len(active) == trainer.num_buffers
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+    assert not active
+
+
+@pytest.mark.parametrize("needs_refresh", [False, True])
+def test_staging_resize_refreshes_only_transport_that_caches_registrations(monkeypatch, needs_refresh):
+    trainers, gens = _make_engines(1, 1)
+    trainer, receiver = trainers[0], gens[0]
+    try:
+        tmeta, rmeta = trainer.prepare(), receiver.prepare()
+        trainer.init_process_group("trainer", 0, 1, [rmeta], 1)
+        receiver.init_process_group("rollout", 0, 1, [tmeta], 1)
+        calls = []
+        invalidate, add = trainer.p2p.invalidate_peer, trainer.p2p.add_peer
+
+        def remove(peer):
+            calls.append(("invalidate", peer))
+            return invalidate(peer)
+
+        def restore(info):
+            calls.append(("add", info))
+            return add(info)
+
+        monkeypatch.setattr(trainer.p2p, "refresh_peers_after_local_registration", lambda: needs_refresh, raising=False)
+        monkeypatch.setattr(trainer.p2p, "invalidate_peer", remove)
+        monkeypatch.setattr(trainer.p2p, "add_peer", restore)
+        expected = [("invalidate", rmeta.peer_id), ("add", rmeta.p2p_info)] if needs_refresh else []
+        # A failed resize must restore the peer information for the next attempt too.
+        with monkeypatch.context() as scoped:
+
+            def fail_alloc(*args):
+                raise RuntimeError("injected growth failure")
+
+            scoped.setattr(trainer, "_alloc_one_buffer", fail_alloc)
+            with pytest.raises(RuntimeError, match="injected growth failure"):
+                trainer._ensure_send_capacity(1 << 20)
+        assert calls == expected
+        assert not trainer.reg_mems
+        calls.clear()
+        trainer._ensure_send_capacity(1 << 20)
+        assert calls == expected
+        assert len(trainer.reg_mems) == trainer.num_buffers
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+
+
+@pytest.mark.parametrize("growth", [False, True])
+def test_disconnect_failure_retries_unchanged_peer(monkeypatch, growth):
+    trainers, gens = _make_engines(1, 1)
+    trainer, receiver = trainers[0], gens[0]
+    try:
+        trainer.prepare()
+        meta = receiver.prepare()
+        trainer.init_process_group("trainer", 0, 1, [meta], 1)
+        transport = trainer.p2p
+        invalidate = transport.invalidate_peer
+
+        def fail_after_removal(peer):
+            invalidate(peer)
+            raise RuntimeError("disconnect failed")
+
+        def fail_restore(info):
+            raise RuntimeError("restore failed")
+
+        monkeypatch.setattr(transport, "refresh_peers_after_local_registration", lambda: True)
+        with monkeypatch.context() as faults:
+            faults.setattr(transport, "invalidate_peer", fail_after_removal)
+            faults.setattr(transport, "add_peer", fail_restore)
+            with pytest.raises(RuntimeError, match="disconnect failed"):
+                if growth:
+                    trainer._ensure_send_capacity(1 << 20)
+                else:
+                    trainer.init_process_group("trainer", 0, 1, [], 1)
+        assert meta.peer_id not in transport._peers
+        if growth:
+            trainer._ensure_send_capacity(1)  # A smaller retry fits the retained ring.
+        else:
+            trainer.init_process_group("trainer", 0, 1, [meta], 1)
+        assert meta.peer_id in transport._peers
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+
+
+def test_reduced_roster_waits_for_unconfirmed_link_retirement(monkeypatch):
+    trainers, gens = _make_engines(1, 2)
+    trainer = trainers[0]
+    try:
+        trainer.prepare()
+        healthy, removed = [gen.prepare() for gen in gens]
+        trainer.init_process_group("trainer", 0, 1, [healthy, removed], 1)
+        invalidate = trainer.p2p.invalidate_peer
+
+        def fail_disconnect(peer):
+            assert peer == removed.peer_id
+            invalidate(peer)
+            raise RuntimeError("unconfirmed disconnect")
+
+        with monkeypatch.context() as faults:
+            faults.setattr(trainer.p2p, "invalidate_peer", fail_disconnect)
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="unconfirmed disconnect"):
+                    trainer.init_process_group("trainer", 0, 1, [healthy], 1)
+                assert healthy.peer_id in trainer.p2p._peers
+                assert removed.peer_id not in trainer.p2p._peers
+
+        trainer.init_process_group("trainer", 0, 1, [healthy], 1)
+        assert trainer.peer_order == [healthy.peer_id]
+        assert not trainer._pending_peer_restore
+    finally:
+        for engine in trainers + gens:
+            engine.close()
+
+
+def test_layout_export_hook_primes_once_and_replays_fresh_values():
+    calls = []
+
+    class Trainer(_FakeMegatronTrainer):
+        def get_per_tensor_param_hf_shard_for_layout(self):
+            calls.append("layout")
+            return super().get_per_tensor_param_hf_shard(with_indices=True)
+
+        def get_per_tensor_param_hf_shard(self, with_indices=True):
+            assert not with_indices
+            calls.append("values")
+            return super().get_per_tensor_param_hf_shard(with_indices=False)
+
+    trainers, gens = _make_engines(1, 1)
+    weight = torch.arange(128, dtype=torch.bfloat16)
+    model = Trainer({"w": weight}, 0, 1)
+    try:
+        for step in (1, 2):
+            weight.add_(1)
+            _, received = asyncio.run(_run_sync_round(trainers, [model], gens, step=step))
+            assert torch.equal(received[0]["w"], weight)
+        assert calls == ["layout", "values", "values"]
+    finally:
+        for engine in trainers + gens:
+            engine.close()
 
 
 def test_sharded_p2p_uses_remote_region_peer_and_platform_device_alloc(monkeypatch):
