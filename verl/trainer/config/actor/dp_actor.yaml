@@ -56,6 +56,9 @@ fsdp_config:
   # Chunk size used by chunked entropy computation
   entropy_from_logits_chunk_size: ${oc.select:actor_rollout_ref.actor.entropy_from_logits_chunk_size,2048}
 
+  # Whether to use torch.compile in fsdp
+  use_torch_compile: ${oc.select:actor_rollout_ref.actor.use_torch_compile,true}
+
   # Whether to recompute entropy
   entropy_checkpointing: ${oc.select:actor_rollout_ref.actor.entropy_checkpointing,False}
 
