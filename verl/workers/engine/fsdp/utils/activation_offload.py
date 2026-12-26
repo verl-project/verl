@@ -493,9 +493,10 @@ class ActivationHandler:
         def wrapped_method(model_self, *args, **kwargs):
             nonlocal handler
             handler.pre_forward(model_self)
-            out = handler.forward(model_self, orig_method, *args, **kwargs)
-            handler.post_forward(model_self)
-            return out
+            try:
+                return handler.forward(model_self, orig_method, *args, **kwargs)
+            finally:
+                handler.post_forward(model_self)
 
         module.forward = wrapped_method.__get__(module, type(module))
 
