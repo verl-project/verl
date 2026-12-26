@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import ray
 import torch
 import transfer_queue as tq
 from omegaconf import OmegaConf
@@ -123,6 +124,51 @@ def test_trainer_rejects_invalid_poll_interval(poll_interval):
 
     with pytest.raises(ValueError, match=r"poll_interval must be a finite number of seconds > 0"):
         _StubTrainer(config)
+
+
+def test_a_trainer_waiting_for_samples_fails_only_on_the_rollout_verdict(monkeypatch):
+    """Under rollout.fault_tolerance a sample request that is not ready makes the trainer ask
+    the pool for its verdict: a verdict fails the job, no verdict keeps it waiting, and so does
+    a manager that does not answer. A request that settles while the verdict is on its way is
+    answered. Without the switch the wait is one ray.get."""
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"fault_tolerance": {"enabled": True}}}})
+    trainer.llm_server_manager = SimpleNamespace(sample_wait_verdict=SimpleNamespace(remote=lambda: "verdict"))
+    verdicts = iter([ray.exceptions.GetTimeoutError(), None, "all rollout replicas are DEAD"])
+    timeouts = []
+
+    def wait(refs, timeout=None):
+        timeouts.append(timeout)
+        return [], refs
+
+    def get(ref, timeout=None):
+        timeouts.append(timeout)
+        verdict = next(verdicts)
+        if isinstance(verdict, Exception):
+            raise verdict
+        return verdict
+
+    fake_ray = SimpleNamespace(wait=wait, get=get, exceptions=ray.exceptions)
+    monkeypatch.setattr(trainer_module, "ray", fake_ray)
+    with pytest.raises(RuntimeError, match="ended the trainer's wait for samples: all rollout replicas are DEAD"):
+        trainer._wait_sample_request("sample")
+    # Each of the three rounds bounds both its wait and its verdict read by the same cadence:
+    # without it a sample that never comes, or a manager that never answers, waits for good.
+    assert timeouts == [trainer_module._SAMPLE_WAIT_VERDICT_POLL_S] * 6 + [0]
+
+    def settled(refs, timeout=None):
+        return (refs, []) if timeout == 0 else ([], refs)
+
+    monkeypatch.setattr(trainer_module, "ray", SimpleNamespace(wait=settled, get=lambda ref, timeout=None: ref))
+    # A request that settles while its verdict is on its way is answered, not discarded.
+    assert trainer._wait_sample_request("sample") == "sample"
+
+    def no_polling(*args):
+        pytest.fail("without fault tolerance the wait does not poll the pool")
+
+    trainer.config.actor_rollout_ref.rollout.fault_tolerance.enabled = False
+    monkeypatch.setattr(trainer_module, "ray", SimpleNamespace(wait=no_polling, get=lambda ref: "batch"))
+    assert trainer._wait_sample_request("sample") == "batch"
 
 
 def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured():
