@@ -84,6 +84,7 @@ class ModelMergerConfig:
     tie_word_embedding: bool = False
     is_value_model: bool = False
     hf_model_path: Optional[str] = None
+    lora_alpha: Optional[int] = None
     hf_upload: bool = field(init=False)
 
     def __post_init__(self):
@@ -188,9 +189,16 @@ class BaseModelMerger(ABC):
             lora_params[lora_key] = state_dict.pop(name)
 
         lora_rank = min(lora_params[lora_key].shape[0], lora_params[lora_key].shape[1])
+        if self.config.lora_alpha is None:
+            raise ValueError(
+                "LoRA parameters found in the checkpoint, but no lora_alpha was provided. The training-time "
+                "lora_alpha is not stored in verl checkpoints; pass the value used during training with "
+                "--lora_alpha. The adapter is scaled by lora_alpha / r, so exporting it with a zero alpha "
+                "would silently make the adapter a no-op."
+            )
         peft_dict = {
             "r": lora_rank,
-            "lora_alpha": 0,  # lora_alpha is not set. An error should be raised to inform the user to set it manually.
+            "lora_alpha": self.config.lora_alpha,
             "target_modules": list(target_modules),
         }
         peft_config = peft.LoraConfig(**peft_dict).to_dict()
@@ -753,6 +761,15 @@ def main():
     merge_parser.add_argument(
         "--private", action="store_true", help="Whether to upload the model to a private Hugging Face repository"
     )
+    merge_parser.add_argument(
+        "--lora_alpha",
+        default=None,
+        type=int,
+        help=(
+            "LoRA alpha used during training; required when the checkpoint contains LoRA parameters "
+            "(the exported adapter is scaled by lora_alpha / r). It is not stored in verl checkpoints."
+        ),
+    )
 
     test_parser = subparsers.add_parser(
         "test", parents=[base_op_parser], help="Test merged model against a reference Hugging Face model"
@@ -779,6 +796,7 @@ def main():
             target_dir=args.target_dir,
             hf_upload_path=args.hf_upload_path,
             private=args.private,
+            lora_alpha=args.lora_alpha,
             test_hf_dir=None,
         )
         os.makedirs(config.target_dir, exist_ok=True)
