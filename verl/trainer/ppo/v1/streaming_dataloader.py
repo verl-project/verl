@@ -362,6 +362,7 @@ class StreamingDataloader:
                 break
 
             self._maybe_log_progress(partition_id)
+            self._check_rollout_workers()
             await asyncio.sleep(self.poll_interval)
 
         selected_uids, partition_snapshot, _ = self._select_prompt_uids(partition_id, sampleable_keys, batch_size)
@@ -503,6 +504,13 @@ class StreamingDataloader:
         self._register_prompts(batch, partition_id)
         self.agent_loop_manager.generate_sequences(batch)
         return len(batch)
+
+    def _check_rollout_workers(self) -> None:
+        """Raise if a rollout worker died; call before waiting on prompts only that worker can finish."""
+        # Custom managers may not provide the check.
+        check_workers = getattr(getattr(self, "agent_loop_manager", None), "check_workers", None)
+        if check_workers is not None:
+            check_workers()
 
     def _refill_exact(self, num_prompts: int) -> int:
         if num_prompts <= 0:
@@ -1003,6 +1011,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
         while True:
             self._wakeup.clear()
             self._coordinator_step()
+            if self._pending_sample is not None:
+                self._check_rollout_workers()
             try:
                 await asyncio.wait_for(self._wakeup.wait(), timeout=self.poll_interval)
             except asyncio.TimeoutError:
