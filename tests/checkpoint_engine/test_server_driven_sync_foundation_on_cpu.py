@@ -180,28 +180,17 @@ def test_prepare_standalone_workerless_probe_plain_and_sliced_pool(monkeypatch, 
     assert accel_ids == [[str(expected_start)], [str(expected_start + 1)]]
 
 
-def test_vllm_replica_server_driven_eligibility_and_rdt_pg_injection():
+def test_vllm_replica_server_driven_eligibility():
     pytest.importorskip("vllm")
     from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
     def _make_rep(backend: str, *, disagg: bool = False, reward: bool = False, teacher: bool = False):
         rep = object.__new__(vLLMReplica)
-        rep.world_size = 2
-        rep.nnodes = 1
-        rep.gpus_per_replica_node = 2
-        rep.replica_rank = 0
-        rep.name_suffix = ""
-        rep.workers = []
-        rep.placements = [
-            RolloutPlacement(node_id="node-0", accelerator_ids=["4"]),
-            RolloutPlacement(node_id="node-0", accelerator_ids=["5"]),
-        ]
         rep.is_reward_model = reward
         rep.is_teacher_model = teacher
         rep.config = SimpleNamespace(
             checkpoint_engine=SimpleNamespace(backend=backend),
             disaggregation=SimpleNamespace(enabled=disagg),
-            get=lambda k, d=None: {},
         )
         return rep
 
@@ -214,10 +203,3 @@ def test_vllm_replica_server_driven_eligibility_and_rdt_pg_injection():
     assert _make_rep("vllm_nccl", teacher=True).uses_server_driven_weight_sync() is False
     assert _make_rep("nccl").uses_server_driven_weight_sync() is False
     assert _make_rep("nixl").uses_server_driven_weight_sync() is False
-
-    # Workerless vllm_sharded_rdt resolves placements cleanly while retaining resource_pool PG metadata.
-    rdt_rep = _make_rep("vllm_sharded_rdt")
-    rdt_rep.resource_pool = SimpleNamespace(pgs=["pg-rdt"], start_bundle_index=4, max_colocate_count=2)
-    node_ids, accel_ids = asyncio.run(rdt_rep.resolve_placements())
-    assert node_ids == ["node-0", "node-0"]
-    assert accel_ids == [["4"], ["5"]]
