@@ -107,7 +107,12 @@ def test_lora_alpha_is_persisted_and_base_keys_are_renamed(merger_module, tmp_pa
 
     adapter_tensors = load_file(str(Path(lora_path) / "adapter_model.safetensors"))
     assert len(adapter_tensors) == 2
-    assert all("lora_" in name for name in adapter_tensors)
+    # exact keys: the .default suffix must be stripped, and the base_model.model. prefix
+    # is kept in the exported adapter keys (only the in-memory state dict is renamed)
+    assert set(adapter_tensors) == {
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight",
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight",
+    }
 
     # the LoRA tensors are moved out of the base state dict, and base_layer names are stripped
     assert not any("lora_" in name for name in state_dict)
@@ -117,3 +122,19 @@ def test_lora_alpha_is_persisted_and_base_keys_are_renamed(merger_module, tmp_pa
 def test_no_lora_parameters_returns_none_without_requiring_alpha(merger_module, tmp_path):
     merger = _make_merger(merger_module, tmp_path, lora_alpha=None)
     assert merger.save_lora_adapter({"model.layers.0.self_attn.q_proj.weight": torch.zeros(64, 32)}) is None
+
+
+def test_merge_and_save_raises_before_merging_shards(merger_module, tmp_path):
+    # the alpha check must fire on the rank-zero keys before the expensive shard merge,
+    # not only in save_lora_adapter once everything is merged
+    merger = _make_merger(merger_module, tmp_path, lora_alpha=None)
+    ckpt = tmp_path / "ckpt"
+    for rank in range(2):
+        torch.save(_lora_state_dict(), ckpt / f"model_world_size_2_rank_{rank}.pt")
+
+    def _fail_if_called(*args, **kwargs):
+        raise AssertionError("_load_and_merge_state_dicts must not run before the lora_alpha check")
+
+    merger._load_and_merge_state_dicts = _fail_if_called
+    with pytest.raises(ValueError, match="--lora_alpha"):
+        merger.merge_and_save()
