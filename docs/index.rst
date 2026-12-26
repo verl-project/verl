@@ -163,6 +163,7 @@ verl is fast with:
    advance/dpo_extension
    examples/sandbox_fusion_example
    advance/rollout_trace.rst
+   advance/rollout_dump_checker.md
    advance/rl_insight.md
    advance/vllm_multi_pd.md
    advance/skip_manager.rst
