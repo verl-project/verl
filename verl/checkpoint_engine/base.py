@@ -21,6 +21,7 @@ from typing import Any, AsyncGenerator, Generator
 import ray
 import torch
 
+from verl.checkpoint_engine._group_init import resolve_init_timeout_s, wait_for_group_init
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
@@ -589,8 +590,10 @@ class CheckpointEngineManager:
         actor_wg_kwargs["method"] = ["init_process_group"] * actor_wg.world_size
         rollout_kwargs["method"] = ["init_process_group"] * rollout.world_size
 
-        # 3. init process group between all workers
-        ray.get(
+        # 3. init process group between all workers, bounded by a timeout so a
+        # hung first NCCL rendezvous fails fast with a clear error instead of
+        # hanging forever (verl issue #6967).
+        wait_for_group_init(
             actor_wg.execute_checkpoint_engine(**actor_wg_kwargs) + rollout.execute_checkpoint_engine(**rollout_kwargs)
         )
 
@@ -813,6 +816,10 @@ class CheckpointEngineManager:
         pool_targets = await self._pool_targets()
         if global_steps is None and self._requires_global_steps(pool_targets):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
+
+        # Reject an invalid init timeout before rollout is quiesced: build_process_group() below would
+        # only raise after the abort, leaving generation stopped and the KV cache released.
+        resolve_init_timeout_s()
 
         # 1. create a temporay worker group for all replicas
         if pool_targets is not None:
