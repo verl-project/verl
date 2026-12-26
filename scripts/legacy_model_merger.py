@@ -695,11 +695,19 @@ class MegatronModelMerger(BaseModelMerger):
         print(f"sharded_dirs: {sharded_dirs}, tp_size: {tp_size}, pp_size: {pp_size}, mp_size: {len(sharded_dirs)}")
 
         model_state_dict_lst = self._load_state_dicts(model_ckpt_path, sharded_dirs, tp_size, pp_size)
-        # fail before the (expensive) merge; the same LoRA keys exist across tp/pp/vpp
-        # ranks, so the first one is representative. Only the merge operation needs the
-        # alpha (it exports adapter_config.json); the test operation only compares
-        # tensors and its parser has no --lora_alpha flag.
-        if self.config.operation == "merge" and any("lora_" in key for key in model_state_dict_lst[0][0][0]):
+        # fail before the (expensive) merge. LoRA keys do NOT necessarily exist on every
+        # tp/pp/vpp rank: selective targets (e.g. the documented '*.layers.1.*.linear_qkv'
+        # wildcard) can put adapters only on later PP stages / VPP chunks, so scan every
+        # loaded shard. Only the merge operation needs the alpha (it exports
+        # adapter_config.json); the test operation only compares tensors and its parser
+        # has no --lora_alpha flag.
+        if self.config.operation == "merge" and any(
+            "lora_" in key
+            for pp_shards in model_state_dict_lst
+            for tp_shards in pp_shards
+            for vpp_state in tp_shards
+            for key in vpp_state
+        ):
             self._validate_lora_alpha()
         merged_state_dict = self._merge_state_dicts(model_state_dict_lst, tp_size, pp_size)
         del model_state_dict_lst
