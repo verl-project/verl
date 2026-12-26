@@ -199,6 +199,50 @@ async def _postprocess(monkeypatch, worker: _DummyWorker, output: AgentLoopOutpu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["error", "timeout", "zero", "custom"])
+async def test_rate_limited_failure_tag_only_for_fallback_scores(monkeypatch, case):
+    from verl.experimental.reward_loop.reward_manager.limited import RateLimitedRewardManager
+
+    async def score(**kwargs):
+        if case == "error":
+            raise ConnectionError("judge unavailable")
+        if case == "timeout":
+            await asyncio.Event().wait()
+        if case == "custom":
+            return {"score": 0.0, "error": "format", "timeout": True, "reward_failed": True}
+        return 0.0
+
+    # Isolate the manager's process-wide rate limiters from other tests.
+    class Manager(RateLimitedRewardManager):
+        _class_initialized = False
+
+    tokenizer = SimpleNamespace(decode=lambda *a, **k: "x")
+    manager = Manager(OmegaConf.create({"reward": {"timeout": 0.1}}), tokenizer, score)
+    worker = _DummyWorker(topk_log_probs=0)
+    worker.reward_loop_worker_handles = [SimpleNamespace(compute_score=SimpleNamespace(remote=manager.run_single))]
+    tags = []
+
+    async def put(**kwargs):
+        tags.extend(kwargs["tags"])
+
+    monkeypatch.setattr(agent_loop_tq.tq, "async_kv_batch_put", put)
+    output = _output({})
+    output.mm_processor_kwargs = {}
+    await _WorkerTQ._agent_loop_postprocess(
+        worker,
+        output,
+        False,
+        uid="u",
+        session_id=0,
+        global_steps=1,
+        data_source="test",
+        reward_model={"ground_truth": "x"},
+    )
+    assert output.reward_score == 0.0
+    assert tags[0].get("reward_failed", False) is (case in {"error", "timeout"})
+
+
+@pytest.mark.asyncio
 async def test_agent_loop_tq_postprocess_stores_unpadded_rollout_topk(monkeypatch):
     output = _output(
         {"response_topk_ids": [[11, 13], [12, 14]], "response_topk_log_probs": [[-0.1, -2.0], [-0.2, -1.5]]}

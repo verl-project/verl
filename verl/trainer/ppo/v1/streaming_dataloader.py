@@ -27,6 +27,7 @@ Modes:
 """
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -136,14 +137,6 @@ class StreamingDataloader:
 
         self._build_train_dataloader(tokenizer, processor)
 
-        self.agent_loop_manager = None
-        if llm_client is not None:
-            self.init_agent_loop_manager(
-                llm_client=llm_client,
-                teacher_client=teacher_client,
-                reward_loop_worker_handles=reward_loop_worker_handles,
-            )
-
         sampler_cfg = config.trainer.v1.sampler
         self._init_replay_state(
             max_off_policy_threshold=sampler_cfg.max_off_policy_threshold,
@@ -151,8 +144,17 @@ class StreamingDataloader:
             sampler_kwargs=sampler_cfg.sampler_kwargs,
             filter_groups_metric=filter_groups_metric,
             poll_interval=sampler_cfg.poll_interval,
+            max_reward_failure_groups=sampler_cfg.get("max_reward_failure_groups", 0),
         )
         self._init_refill_policy()
+
+        self.agent_loop_manager = None
+        if llm_client is not None:
+            self.init_agent_loop_manager(
+                llm_client=llm_client,
+                teacher_client=teacher_client,
+                reward_loop_worker_handles=reward_loop_worker_handles,
+            )
 
     def _build_train_dataloader(self, tokenizer, processor) -> None:
         config = self.config
@@ -208,7 +210,12 @@ class StreamingDataloader:
         sampler_kwargs,
         poll_interval: float,
         filter_groups_metric: str | None = None,
+        max_reward_failure_groups: int = 0,
     ) -> None:
+        if type(max_reward_failure_groups) is not int or max_reward_failure_groups < 0:
+            raise ValueError("trainer.v1.sampler.max_reward_failure_groups must be a non-negative integer")
+        self.max_reward_failure_groups = max_reward_failure_groups
+        self._reward_failures_since_batch = 0
         self.max_off_policy_threshold = max_off_policy_threshold
         self.max_off_policy_strategy = max_off_policy_strategy
         self.sampler_kwargs = sampler_kwargs
@@ -280,6 +287,12 @@ class StreamingDataloader:
         """Attach rollout, teacher, and reward clients after trainer/engine initialization."""
         manager_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
         manager_cls = load_class_from_fqn(manager_fqn, "AgentLoopManager") if manager_fqn else AgentLoopManagerTQ
+        # Even a subclass can replace the worker that publishes reward_failed to TransferQueue.
+        if self.max_reward_failure_groups and manager_cls is not AgentLoopManagerTQ:
+            raise ValueError(
+                "max_reward_failure_groups requires the built-in AgentLoopManagerTQ; "
+                "unset actor_rollout_ref.rollout.agent.agent_loop_manager_class or disable filtering"
+            )
         self.agent_loop_manager = manager_cls.create(
             config=self.config,
             llm_client=llm_client,
@@ -709,13 +722,32 @@ class StreamingDataloader:
     def _poll_and_evict(self, global_steps: int, partition_id: str) -> tuple[set[str], dict, int, int]:
         """Refresh TQ metadata, evict terminal groups, and return ``(sampleable, metrics, dapo_cnt, failed_cnt)``."""
         self._sync_metadata_from_transfer_queue()
+        # Only clear terminal prompts: a running sibling may still publish trajectories.
+        # Do this before DAPO so a fallback never counts as a real metric or earns double refill credit.
+        reward_failures = set()
+        if self.max_reward_failure_groups and partition_id != "val":
+            terminal = self.finished_keys[partition_id] | self.failure_keys[partition_id]
+            reward_failures = terminal.intersection(
+                tq_schema.uid_of(key) for key, tag in self.partitions[partition_id].items() if tag.get("reward_failed")
+            )
+            if reward_failures:
+                used = self._reward_failures_since_batch + len(reward_failures)
+                if used > self.max_reward_failure_groups:
+                    raise RuntimeError(
+                        f"Exceeded max_reward_failure_groups={self.max_reward_failure_groups} before the next "
+                        "training batch. Check the external reward service and its timeout."
+                    )
+                self._clear_groups(partition_id, reward_failures)
+                self._reward_failures_since_batch = used
         reasons = self._terminal_eviction_reasons(global_steps, partition_id)
         stale_uids, dapo_uids, failed_uids, _ = reasons
         sampleable_keys = (self.finished_keys[partition_id] | self.failure_keys[partition_id]) - (
             stale_uids | dapo_uids | failed_uids
         )
         _, _, dapo_count, metrics = self._evict_terminal_groups(global_steps, partition_id, reasons)
-        return sampleable_keys, metrics, dapo_count, len(failed_uids)
+        if reward_failures:
+            metrics["training/reward_failure/evicted_samples"] = len(reward_failures)
+        return sampleable_keys, metrics, dapo_count, len(failed_uids) + len(reward_failures)
 
     def _select_prompt_uids(
         self, partition_id: str, sampleable_keys: set[str], batch_size: int
@@ -747,6 +779,8 @@ class StreamingDataloader:
             if tq_schema.uid_of(key) in selected:
                 keys.append(key)
                 tags.append(tag)
+        if partition_id != "val":
+            self._reward_failures_since_batch = 0
         return KVBatchMeta(partition_id=partition_id, keys=keys, tags=tags)
 
 
@@ -883,13 +917,14 @@ class StreamingDataloaderAsync(StreamingDataloader):
     def save_checkpoint(self, local_global_step_folder: str, global_steps: int) -> None:
         if not self._save_dataloader_state(local_global_step_folder):
             return
-        tq.save_checkpoint(
-            os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue"),
-            metadata={"global_steps": global_steps},
-        )
+        metadata = {"global_steps": global_steps}
+        if self._reward_failures_since_batch:
+            metadata["reward_failures_since_batch"] = self._reward_failures_since_batch
+        tq.save_checkpoint(os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue"), metadata=metadata)
 
     def load_checkpoint(self, local_global_step_folder: str | None, global_steps: int) -> dict:
         self._train_state_ready = False
+        self._reward_failures_since_batch = 0
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
         if local_global_step_folder is not None:
@@ -897,6 +932,14 @@ class StreamingDataloaderAsync(StreamingDataloader):
             tq_path = os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue")
             if os.path.exists(tq_path):
                 tq.load_checkpoint(tq_path)
+                if self.max_reward_failure_groups:
+                    # TransferQueue 0.1.12 saves user metadata with the queue but returns None on load.
+                    with open(os.path.join(tq_path, "metadata.json")) as f:
+                        metadata = json.load(f).get("user_metadata", {})
+                    used = metadata.get("reward_failures_since_batch", 0)
+                    if type(used) is not int or used < 0:
+                        raise ValueError("Invalid reward_failures_since_batch in TransferQueue checkpoint")
+                    self._reward_failures_since_batch = used
             else:
                 logger.warning(
                     f"Skipping TransferQueue restore because {tq_path} does not exist; "

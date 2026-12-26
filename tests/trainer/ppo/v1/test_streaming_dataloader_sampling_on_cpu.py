@@ -64,6 +64,7 @@ def _make_rb(
     gen_batch_size: int = 1,
     max_inflight_gen_batches: int = 1,
     sync_refill_failed_groups: bool = False,
+    max_reward_failure_groups: int = 0,
 ) -> StreamingDataloader:
     """Build a dataloader actor implementation whose prompt source is ``refill_fn``."""
     actor_cls = StreamingDataloader if trainer_mode == "sync" else StreamingDataloaderAsync
@@ -77,6 +78,7 @@ def _make_rb(
         max_off_policy_strategy=max_off_policy_strategy,
         sampler_kwargs={},
         filter_groups_metric=filter_groups_metric,
+        max_reward_failure_groups=max_reward_failure_groups,
         poll_interval=poll_interval,
     )
     if trainer_mode == "sync":
@@ -906,6 +908,74 @@ def test_async_request_is_served_while_every_poll_evicts(tq_init, partition_id):
         assert _uids_of(batch.keys) == {spec.uid for spec in mixed}
         assert evictions_per_poll == [1]
         assert metrics["validation/filter_groups/evicted_samples"] == 1
+    finally:
+        _clear_partition(partition_id)
+
+
+@pytest.mark.parametrize("metric", [None, "acc", "reward"])
+@pytest.mark.parametrize("mode", ["sync", "separate_async"])
+def test_reward_failure_evicts_terminal_group_once(tq_init, partition_id, metric, mode):
+    scores = [1.0, 1.0, 1.0, 0.0]
+    failed = PromptSpec(uid=_uid(), status="running", sessions=4, rewards=scores, canonical_rewards=scores)
+    valid = PromptSpec(uid=_uid(), status="finished", sessions=4, rewards=scores, canonical_rewards=scores)
+    _produce(partition_id, [failed, valid]).join_and_check()
+    tq.kv_put(key=_trajectory_key(failed.uid, 3), partition_id=partition_id, tag={"reward_failed": True})
+    rb = _make_rb(trainer_mode=mode, filter_groups_metric=metric, max_reward_failure_groups=1)
+    try:
+        assert rb._poll_and_evict(1, partition_id) == ({valid.uid}, {}, 0, 0)
+        _set_prompt_status(partition_id, failed.uid, "finished", 0)
+        default = _make_rb(trainer_mode=mode, filter_groups_metric=metric)
+        assert default._poll_and_evict(1, partition_id)[0] == {valid.uid, failed.uid}
+        kept, metrics, dapo, failed_count = rb._poll_and_evict(1, partition_id)
+        assert kept == {valid.uid}
+        assert metrics == {"training/reward_failure/evicted_samples": 1}
+        assert (dapo, failed_count) == (0, 1)
+        assert rb._poll_and_evict(1, partition_id) == ({valid.uid}, {}, 0, 0)
+        assert _uids_of(list(rb.partitions[partition_id])) == {valid.uid}
+    finally:
+        _clear_partition(partition_id)
+
+
+def test_reward_failure_filter_preserves_validation(tq_init):
+    spec = PromptSpec(uid=_uid(), status="finished")
+    _produce("val", [spec]).join_and_check()
+    tq.kv_put(key=_trajectory_key(spec.uid), partition_id="val", tag={"reward_failed": True})
+    try:
+        rb = _make_rb(sync_refill_failed_groups=True, max_reward_failure_groups=1)
+        assert rb._poll_and_evict(1, "val") == ({spec.uid}, {}, 0, 0)
+    finally:
+        _clear_partition("val")
+
+
+def test_reward_failure_refill_is_bounded_per_batch(tq_init, partition_id):
+    def produce(failed):
+        spec = PromptSpec(uid=_uid(), status="finished", sessions=2)
+        _produce(partition_id, [spec]).join_and_check()
+        if failed:
+            tq.kv_put(key=_trajectory_key(spec.uid), partition_id=partition_id, tag={"reward_failed": True})
+        return spec.uid
+
+    calls = []
+
+    def refill(count):
+        calls.append(count)
+        assert len(calls) <= 2
+        produce(failed=len(calls) == 2)
+        return 1
+
+    rb = _make_rb(sync_refill_failed_groups=True, max_reward_failure_groups=1, refill_fn=refill)
+    try:
+        failed_uid = produce(failed=True)
+        batch, metrics = _run_sample(rb, global_steps=1, partition_id=partition_id, batch_size=1)
+        assert failed_uid not in _uids_of(batch.keys)
+        assert metrics["training/reward_failure/evicted_samples"] == 1
+        assert calls == [1]
+
+        # A new batch gets a fresh budget, but its replacement also fails.
+        produce(failed=True)
+        with pytest.raises(RuntimeError, match="max_reward_failure_groups=1"):
+            _sample(rb, partition_id, 1)
+        assert calls == [1, 1]
     finally:
         _clear_partition(partition_id)
 

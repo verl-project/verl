@@ -32,6 +32,7 @@ round-trip that backs checkpoint consistency (matching ``save_checkpoint``/
 """
 
 import uuid
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -249,6 +250,54 @@ def test_reissue_preserves_prompt_data_and_resets_global_steps(tq_init, partitio
 #
 # These call the real TransferQueue checkpoint APIs (matching save_checkpoint/load_checkpoint).
 # --------------------------------------------------------------------------- #
+
+
+def test_async_resume_preserves_reward_failure_budget(tq_init, tmp_path):
+    """Background evictions before a checkpoint count towards the same training batch after resume."""
+
+    def make_actor():
+        actor = _make_dataloader_stub(global_steps=4)
+        actor._init_replay_state(
+            max_off_policy_threshold=8,
+            max_off_policy_strategy="drop",
+            sampler_kwargs={},
+            poll_interval=0.01,
+            max_reward_failure_groups=1,
+        )
+        actor.train_dataloader = SimpleNamespace(state_dict=lambda: {}, load_state_dict=lambda state: None)
+        actor._train_state_ready = True
+        # Drive background polls explicitly; no generation, refill or batch consumption.
+        actor._ensure_coordinator = lambda: None
+        actor._refill_to_watermark = lambda: 0
+        return actor
+
+    def publish(failed):
+        uid = _uid()
+        _submit_prompt("train", uid, "finished", global_steps=4)
+        key = _add_trajectory("train", uid, session_id=0, global_steps=4)
+        if failed:
+            tq.kv_put(key=key, partition_id="train", tag={"reward_failed": True})
+        return uid
+
+    actor = make_actor()
+    try:
+        valid = publish(failed=False)
+        first = publish(failed=True)
+        actor._coordinator_step()
+        assert _prompt_status("train", first) is None
+        second = publish(failed=True)
+        actor.save_checkpoint(str(tmp_path), global_steps=4)
+        with pytest.raises(RuntimeError, match="max_reward_failure_groups=1"):
+            actor._coordinator_step()
+
+        _clear_partition("train")
+        restored = make_actor()
+        restored.load_checkpoint(str(tmp_path), global_steps=5)
+        assert _prompt_status("train", valid) == _prompt_status("train", second) == "finished"
+        with pytest.raises(RuntimeError, match="max_reward_failure_groups=1"):
+            restored._coordinator_step()
+    finally:
+        _clear_partition("train")
 
 
 def test_save_load_then_reissue_only_inflight(tq_init, partition_id, tmp_path):
