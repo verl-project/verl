@@ -24,7 +24,8 @@ rank copies agree, fail loudly when they do not.
 
 The tests drive ``_load_and_merge_state_dicts`` through real rank files; that
 method only reads ``model_world_size_N_rank_k.pt`` from disk, so no ray or
-torch.distributed setup is needed.
+torch.distributed setup is needed. The merger converts every entry to bfloat16
+before merging, so the merged outputs are compared against bfloat16 expectations.
 """
 
 import importlib.util
@@ -69,8 +70,9 @@ def test_world_size_one_checkpoint_keeps_zero_dim_buffer(merger_module, tmp_path
         world_size=1, total_shards=1, mesh_shape=(1,), mesh_dim_names=("fsdp",)
     )
 
-    assert torch.equal(merged["model.rotary_emb.inv_freq"], inv_freq)
-    assert torch.equal(merged["model.layers.0.weight"], param)
+    # the merger converts entries to bfloat16 before merging, so expectations follow
+    assert torch.equal(merged["model.rotary_emb.inv_freq"], inv_freq.bfloat16())
+    assert torch.equal(merged["model.layers.0.weight"], param.bfloat16())
 
 
 def test_replicated_entries_are_not_concatenated_across_ranks(merger_module, tmp_path):
@@ -96,11 +98,15 @@ def test_replicated_entries_are_not_concatenated_across_ranks(merger_module, tmp
         world_size=2, total_shards=2, mesh_shape=(2,), mesh_dim_names=("fsdp",)
     )
 
-    # one copy each - the old code produced a 2x-inv_freq and crashed on the scalar
-    assert torch.equal(merged["model.rotary_emb.inv_freq"], inv_freq)
+    # one copy each - the old code produced a 2x-inv_freq and crashed on the scalar.
+    # The merger converts entries to bfloat16 before merging, so expectations follow
+    # (0.061 is not bf16-exact; comparing to the float32 original would fail even on
+    # a correct merge)
+    assert torch.equal(merged["model.rotary_emb.inv_freq"], inv_freq.bfloat16())
     assert merged["model.rotary_emb.inv_freq"].numel() == 1
-    assert torch.equal(merged["model.buffer.scalar"], scalar_buffer)
-    assert torch.equal(merged["model.layers.0.weight"], replicated_weight)
+    assert merged["model.rotary_emb.inv_freq"].dtype == torch.bfloat16
+    assert torch.equal(merged["model.buffer.scalar"], scalar_buffer.bfloat16())
+    assert torch.equal(merged["model.layers.0.weight"], replicated_weight.bfloat16())
 
 
 def test_ranks_disagreeing_on_a_plain_entry_fails_loudly(merger_module, tmp_path):
