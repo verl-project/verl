@@ -375,6 +375,7 @@ actor_rollout_ref:
       tokenization_sanity_check_mode: strict
       format: hermes
       num_repeat_rollouts: null
+      continuation_priority_boost: 0
     calculate_log_probs: true
     topk_log_probs: 0
     agent:

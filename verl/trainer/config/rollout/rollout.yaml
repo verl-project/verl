@@ -247,6 +247,11 @@ multi_turn:
   # Number of repeat rollouts for each sample
   num_repeat_rollouts: null
 
+  # Priority boost subtracted per completed assistant turn on multi-turn continuations.
+  # Lower priority values are scheduled first in vLLM (requires rollout.scheduling_policy=priority).
+  # Set to 0 (default) to keep each sample's initial priority unchanged across turns.
+  continuation_priority_boost: 0
+
 # support logging rollout prob for debugging purpose
 # "Truncated importance sampling" requires rollout log probs, set to True when turning on Truncated importance sampling
 calculate_log_probs: True
