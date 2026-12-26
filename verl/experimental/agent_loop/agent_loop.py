@@ -1228,6 +1228,19 @@ class AgentLoopWorker:
         # (single-sample keying crashes or silently drops keys on heterogeneous outputs)
         reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
         reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
+        # diagnostics must not take rollout-owned slots: a scorer emitting e.g.
+        # "__num_turns__" in reward_extra_info would otherwise clobber the real turn counts
+        # assembled above. Drop such keys and keep the advertised key set consistent with
+        # the retained columns (fields merged later below, e.g. extra_fields and
+        # multi_modal_inputs, already overwrite reward columns themselves).
+        colliding_keys = [key for key in reward_extra_keys if key in non_tensor_batch]
+        if colliding_keys:
+            logger.warning(
+                f"reward_extra_info keys {colliding_keys} collide with rollout fields; dropping the columns"
+            )
+            for key in colliding_keys:
+                del reward_extra_columns[key]
+            reward_extra_keys = [key for key in reward_extra_keys if key not in colliding_keys]
         non_tensor_batch.update(reward_extra_columns)
 
         # Add multi_modal_inputs to non_tensor_batch if any samples have them

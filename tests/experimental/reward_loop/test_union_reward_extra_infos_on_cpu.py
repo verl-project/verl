@@ -121,3 +121,39 @@ def test_align_reward_extra_infos_without_published_keys_adds_no_columns():
     b = _make_shard(1, [], {})
     assert align_reward_extra_infos([a, b]) == []
     assert a.non_tensor_batch == {} and b.non_tensor_batch == {}
+
+
+def test_align_reward_extra_infos_reconciles_incompatible_column_shapes():
+    # one shard stacked equal-length lists into an (n, 2) array while the other's
+    # ragged/None-filled column stayed (n,): DataProto.concat would fail on
+    # np.concatenate, so both shards are normalized to 1-D object columns
+    a = _make_shard(2, ["detail"], {"detail": np.array([[1.0, 2.0], [3.0, 4.0]])})
+    b = _make_shard(2, ["detail"], {"detail": np.array([None, [5.0]], dtype=object)})
+    keys = align_reward_extra_infos([a, b])
+    assert keys == ["detail"]
+    merged = DataProto.concat([a, b])
+    values = merged.non_tensor_batch["detail"]
+    # object-array .tolist() keeps ndarray rows as ndarrays; normalize before comparing
+    assert [row.tolist() if isinstance(row, np.ndarray) else row for row in values] == [
+        [1.0, 2.0],
+        [3.0, 4.0],
+        None,
+        [5.0],
+    ]
+
+
+def test_align_reward_extra_infos_keeps_compatible_columns_untouched():
+    # shape-compatible columns keep their dtypes; only the incompatible ones are
+    # converted to object rows
+    a = _make_shard(2, ["acc", "detail"], {"acc": np.array([1.0, 0.0]), "detail": np.array([2, 4], dtype=np.int64)})
+    b = _make_shard(
+        2,
+        ["acc", "detail"],
+        {"acc": np.array([0.5, 0.5]), "detail": np.array([None, 1], dtype=object)},
+    )
+    keys = align_reward_extra_infos([a, b])
+    assert keys == ["acc", "detail"]
+    assert a.non_tensor_batch["detail"].dtype == np.int64  # np.concatenate([int64, object]) succeeds
+    merged = DataProto.concat([a, b])
+    assert merged.non_tensor_batch["acc"].tolist() == [1.0, 0.0, 0.5, 0.5]
+    assert merged.non_tensor_batch["detail"].tolist() == [2, 4, None, 1]

@@ -1630,11 +1630,13 @@ class PPOTrainer(ABC):
             layout=torch.jagged,
         )
         write_back = {"rm_scores": rm_scores}
+        # reward extra-info keys are scorer-chosen; never let a diagnostic take a
+        # trainer-owned slot (rm_scores itself, or a trajectory field read back from
+        # TransferQueue at step 1) or the stored rollout data the trainer depends on
+        # gets replaced by the column
+        reserved_fields = {"rm_scores"} | set(fields)
         for key in rm_output.meta_info.get("reward_extra_keys", []):
-            if key in write_back:
-                # reward extra-info keys are scorer-chosen; never let a diagnostic take a
-                # trainer-owned slot (e.g. one literally named "rm_scores") or the canonical
-                # score the trainer relies on is silently replaced
+            if key in reserved_fields:
                 logger.warning(f"reward_extra_key '{key}' collides with a trainer-owned field; dropping the column")
                 continue
             write_back[key] = rm_output.non_tensor_batch[key]

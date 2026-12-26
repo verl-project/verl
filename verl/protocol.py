@@ -211,7 +211,11 @@ def align_reward_extra_infos(data: list["DataProto"]) -> list[str]:
     rejects both: an unknown column fails ``list_of_dict_to_dict_of_list``, and differing
     ``reward_extra_keys`` meta_info fails its consistency assert. Union the advertised key
     sets, None-fill the columns missing from a shard, and drop the per-shard key lists so
-    the caller can publish the union once. Returns the global union in first-seen order.
+    the caller can publish the union once. Shared keys can still carry incompatible shapes
+    across shards (one shard stacks equal-length lists into an (n, k) array while another's
+    ragged / None-filled column stays (n,)); such keys are normalized to one-dimensional
+    object arrays in every shard, since ``DataProto.concat`` would otherwise fail on
+    ``np.concatenate``. Returns the global union in first-seen order.
     """
     keys = list(dict.fromkeys(key for d in data for key in d.meta_info.get("reward_extra_keys", [])))
     for d in data:
@@ -220,6 +224,16 @@ def align_reward_extra_infos(data: list["DataProto"]) -> list[str]:
             if key not in d.non_tensor_batch:
                 d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
                 d.non_tensor_batch[key][:] = None
+    for key in keys:
+        columns = [d.non_tensor_batch[key] for d in data]
+        try:
+            np.concatenate(columns, axis=0)
+        except ValueError:
+            for d in data:
+                flattened = np.empty(len(d), dtype=object)
+                for i, value in enumerate(d.non_tensor_batch[key]):
+                    flattened[i] = value
+                d.non_tensor_batch[key] = flattened
     return keys
 
 
