@@ -190,6 +190,8 @@ class McoreEngineConfig(EngineConfig):
         use_distributed_optimizer (bool): Whether to use distributed optimizer.
         use_dist_checkpointing (bool): Whether to use distributed checkpointing.
         dist_checkpointing_path (Optional[str]): Path for distributed checkpointing.
+        dist_checkpointing_prefix (str): Prefix of the state dict keys in dist_checkpointing_path,
+            e.g. "module." for NeMo 2 checkpoints.
         dist_ckpt_optim_fully_reshardable (bool): Use fully reshardable optimizer checkpoints.
         distrib_optim_fully_reshardable_mem_efficient (bool): Use memory-efficient fully reshardable format.
         seed (int): Random seed for reproducibility.
