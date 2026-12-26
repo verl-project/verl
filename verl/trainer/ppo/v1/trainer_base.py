@@ -53,6 +53,7 @@ from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
 from verl.trainer.ppo.core_algos import agg_loss
+from verl.trainer.ppo.learning_signal import NoLearningSignalMonitor
 from verl.trainer.ppo.metric_utils import (
     RolloutMoELoadBalanceMetricsAccumulator,
     compute_data_metrics,
@@ -158,6 +159,7 @@ class PPOTrainer(ABC):
         # replay_buffer is now integrated into streaming_dataloader
         self.streaming_dataloader = None
         self._resume_checkpoint_dir = None
+        self._learning_signal_monitor = None
         poll_interval = float(self.config.trainer.v1.sampler.get("poll_interval", 2.0))
         if not (math.isfinite(poll_interval) and poll_interval > 0):
             raise ValueError(
@@ -566,6 +568,9 @@ class PPOTrainer(ABC):
         self.next_step_profile = False
 
         self.on_train_begin()
+        self._learning_signal_monitor = NoLearningSignalMonitor.from_config(self.config)
+        if self._learning_signal_monitor is not None and self._resume_checkpoint_dir is not None:
+            self._learning_signal_monitor.load_state(self._resume_checkpoint_dir)
         last_val_metrics = None
         last_completed_step = None
         source_exhausted = False
@@ -576,6 +581,7 @@ class PPOTrainer(ABC):
             metrics = pending_resume_metrics
             pending_resume_metrics = {}
             self.timing_raw = {}
+            no_learning_signal = None
 
             # 1. perform rollout and actor/critic training
             with marked_timer("step", self.timing_raw):
@@ -590,6 +596,9 @@ class PPOTrainer(ABC):
                     break
                 else:
                     last_completed_step = self.global_steps
+                    if self._learning_signal_monitor is not None:
+                        # Before the checkpoint, so a resumed run continues the streak including this step.
+                        no_learning_signal = self._learning_signal_monitor.observe(self.global_steps, metrics)
 
                     # Read everything later stages need, then release the trained batch so checkpoints of the
                     # TransferQueue only hold untrained data.
@@ -636,6 +645,8 @@ class PPOTrainer(ABC):
                 self.dapo_filtered_reward_logger.log(
                     self.config.trainer.logger, dapo_filtered_reward_counts, self.global_steps
                 )
+            if no_learning_signal is not None:
+                raise no_learning_signal
             progress_bar.update(1)
             self.global_steps += 1
             SkipManager.set_step(self.global_steps)
@@ -665,6 +676,11 @@ class PPOTrainer(ABC):
             finally:
                 self.global_steps = next_step
                 SkipManager.set_step(self.global_steps)
+        if self._learning_signal_monitor is not None:
+            # A streak restored at the limit is never re-observed when the loop exits before its first step.
+            restored_error = self._learning_signal_monitor.limit_error(self.global_steps - 1)
+            if restored_error is not None:
+                raise restored_error
         self.on_train_end()
         self._shutdown_dump_executor()
 
@@ -1128,6 +1144,8 @@ class PPOTrainer(ABC):
             )
 
         local_mkdir_safe(local_global_step_folder)
+        if self._learning_signal_monitor is not None:
+            self._learning_signal_monitor.save_state(local_global_step_folder)
         ray.get(
             self.streaming_dataloader.save_checkpoint.remote(
                 local_global_step_folder,

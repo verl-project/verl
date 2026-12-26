@@ -1060,6 +1060,11 @@ trainer:
   val_only: false
   test_freq: -1
   critic_warmup: 0
+  no_learning_signal_check:
+    enable: false
+    warmup_steps: 20
+    grad_eps: 1.0e-09
+    max_consecutive_dead_steps: 50
   default_hdfs_dir: null
   del_local_ckpt_after_load: false
   default_local_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name}
