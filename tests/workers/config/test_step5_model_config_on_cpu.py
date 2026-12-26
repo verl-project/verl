@@ -141,6 +141,7 @@ def test_step5_config_loads_image_processor_and_turbo_model(tmp_path, step5_laun
     assert meta_model.model.layers[1].expert_merge_dtype == torch.bfloat16
     assert meta_model.model.layers[1].self_attn.indexer_projection_dtype == torch.float32
     assert meta_model.model.layers[1].self_attn.rope_compute_dtype == torch.float32
+    assert meta_model.model.layers[1].moe.gate.weight.dtype == torch.float32
     assert meta_model.model.norm.weight.dtype == torch.float32
     assert meta_model.lm_head.weight.dtype == torch.bfloat16
     assert not any(p.requires_grad for p in meta_model.vision_model.parameters())
@@ -198,6 +199,7 @@ def test_step5_turbo_plan(step5_launch_config):
     modules = parsed_turbo.distributed.fsdp_plan.apply_modules
     for pattern in modules:
         assert module_name_match(pattern, pattern.replace("{*}", "0"))
+    assert modules["model.layers.{*}.moe.gate"] == modules["model.norm"]
     for name in ("q_norm", "k_norm", "sparse_indexer_w"):
         assert modules[f"model.layers.{{*}}.self_attn.{name}"]["mp_policy"]["param_dtype"] == "fp32"
     for name in ("sparse_indexer_q_norm", "sparse_indexer_k_norm"):

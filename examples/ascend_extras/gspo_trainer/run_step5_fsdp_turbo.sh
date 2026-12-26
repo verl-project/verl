@@ -61,6 +61,7 @@ FSDP_APPLY_MODULES='{model.embed_tokens:{},'\
 'model.layers.\{*\}.self_attn.sparse_indexer_w:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
 'model.layers.\{*\}.input_layernorm:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
 'model.layers.\{*\}.post_attention_layernorm:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
+'model.layers.\{*\}.moe.gate:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
 'model.norm:{mp_policy:{param_dtype:fp32,reduce_dtype:fp32,output_dtype:null,cast_forward_inputs:false}},'\
 'lm_head:{}}'
 PREFETCH_MODULES="['model.embed_tokens','model.layers.{*}','lm_head']"
