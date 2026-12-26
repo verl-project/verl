@@ -48,6 +48,16 @@ def _validate_router_replay_config(actor_config: Any, rollout_correction: Any) -
         )
 
 
+def _validate_repo_r_config(config: DictConfig) -> None:
+    policy_loss = config.actor_rollout_ref.actor.policy_loss
+    if policy_loss.get("loss_mode", "vanilla") != "repo_r":
+        return
+    algorithm_rc = config.algorithm.get("rollout_correction") or {}
+    actor_rc = policy_loss.get("rollout_correction") or {}
+    if algorithm_rc.get("bypass_mode", False) or actor_rc.get("bypass_mode", False):
+        raise ValueError("REPO-R requires rollout_correction.bypass_mode=False.")
+
+
 def _validate_score_centering_config(config: DictConfig) -> None:
     algorithm_rc = config.algorithm.get("rollout_correction") or {}
     actor_rc = config.actor_rollout_ref.actor.policy_loss.get("rollout_correction") or {}
@@ -170,6 +180,7 @@ def validate_config(
     actor_config = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
+    _validate_repo_r_config(config)
     _validate_score_centering_config(config)
     _validate_triage_config(config)
 
