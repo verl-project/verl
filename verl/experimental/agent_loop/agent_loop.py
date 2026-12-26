@@ -1255,7 +1255,9 @@ class AgentLoopWorker:
         # and the advertised key set stays consistent with the retained columns.
         reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
         reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
-        colliding_keys = [key for key in reward_extra_keys if key in non_tensor_batch]
+        # both namespaces are rollout-owned: a scorer key named like a tensor column
+        # (e.g. "responses" or "rm_scores") must not publish a non-tensor column either
+        colliding_keys = [key for key in reward_extra_keys if key in non_tensor_batch or key in batch.keys()]
         if colliding_keys:
             logger.warning(
                 f"reward_extra_info keys {colliding_keys} collide with rollout fields; dropping the columns"
