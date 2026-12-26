@@ -541,6 +541,12 @@ def test_multiturn_sft_vlm_dataloader_on_cpu(model_path, vlm_data_file):
         ("Qwen2.5-0.5B", "thinking_suffix"),
         ("Qwen2.5-0.5B", "assistant_first"),
         ("Qwen2.5-0.5B", "standalone_header"),
+        ("Qwen2.5-0.5B", "partial_header"),
+        ("Qwen2.5-0.5B", "literal_thinking"),
+        ("Qwen2.5-0.5B", "literal_suffix"),
+        ("Qwen2.5-0.5B", "requires_metadata"),
+        ("Qwen2.5-0.5B", "conditional_header"),
+        ("Qwen2.5-0.5B", "literal_role"),
         ("Qwen2.5-0.5B", "implicit_system"),
         ("Qwen3-0.6B", "thinking_disabled"),
     ],
@@ -553,15 +559,38 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
         config.update(apply_chat_template_kwargs={"enable_thinking": False}, ignore_input_ids_mismatch=True)
     elif case != "implicit_system":
         # Model the DeepSeek BOS and extra generation suffix, or a TinyLlama-style
-        # role marker whose first token differs when rendered in isolation.
+        # role marker that differs when rendered in isolation.
         bos = "<|endoftext|>" if case == "assistant_first" else ""
-        space = " " if case == "standalone_header" else ""
+        prompt = "<|assistant|>\n thinking\n"
+        header = (" " if case == "standalone_header" else "") + "<|assistant|>\n"
+        content = "{{ message.content }}"
+        if case == "partial_header":
+            content = "{{ message.content | trim }}"
+            prompt, header = "<|im_start|>assistant\n thinking\n", "<|im_start|> assistant\n"
+        elif case == "conditional_header":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>{% if enable_thinking %}assistant\n{% endif %}"
+        elif case == "literal_role":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>{% if not message.content.startswith(' ') %} assistant\n{% endif %}"
+        elif case == "requires_metadata":
+            prompt = "<|im_start|>assistant\n"
+            header = (
+                "{% if message.reasoning_content is not defined %}{{ raise_exception('missing field') }}{% endif %}"
+                "<|im_start|>assistant\n"
+            )
+        elif case == "literal_suffix":
+            prompt, header = "<|im_start|>assistant\n<think>\n", "<|im_start|>assistant\n"
+        elif case == "literal_thinking":
+            config.update(enable_thinking_default=False)
+            prompt = "<|im_start|>assistant\n<think>\n"
+            header = "<|im_start|>assistant\n{% if enable_thinking is not false %} <think>\n{% endif %}"
         tokenizer.chat_template = (
             bos + "{% for message in messages %}"
             "{% if message.role == 'user' %}<|im_start|>user\n{{ message.content }}<|im_end|>\n"
-            "{% elif message.role == 'assistant' %}" + space + "<|assistant|>\n{{ message.content }}<|im_end|>\n"
+            "{% elif message.role == 'assistant' %}" + header + content + "<|im_end|>\n"
             "{% endif %}{% endfor %}"
-            "{% if add_generation_prompt %}<|assistant|>\n thinking\n{% endif %}"
+            "{% if add_generation_prompt %}" + prompt + "{% endif %}"
         )
 
     messages = [
@@ -572,11 +601,30 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
         {"role": "user", "content": "Result?"},
         {"role": "assistant", "content": "#### 72"},
     ]
+    if case == "requires_metadata":
+        for message in messages:
+            message["reasoning_content"] = "Test"
+    elif case == "literal_role":
+        messages[1]["content"] = " assistant"
+    elif case == "partial_header":
+        messages[1]["content"] = " B "
+    elif case == "literal_suffix":
+        messages[1]["content"] = "<think>\nB"
+    elif case == "literal_thinking":
+        messages[1]["content"] = " <think>\nB"
     if case in ("assistant_first", "implicit_system"):
         messages = messages[1:]
     data_file = tmp_path / "turns.parquet"
-    pd.DataFrame({"messages": [messages]}).to_parquet(data_file)
+    data = {"messages": [messages]}
+    if case == "conditional_header":
+        data["enable_thinking"] = [True]
+    pd.DataFrame(data).to_parquet(data_file)
     dataset = MultiTurnSFTDataset(parquet_files=str(data_file), tokenizer=tokenizer, config=config)
     item = dataset[0]
     supervised = tokenizer.decode(item["input_ids"][item["loss_mask"] == 1])
-    assert supervised == "B<|im_end|>\nYes.<|im_end|>\n#### 72<|im_end|>\n"
+    expected = "".join(
+        (m["content"].strip() if case == "partial_header" else m["content"]) + "<|im_end|>\n"
+        for m in messages
+        if m["role"] == "assistant"
+    )
+    assert supervised == expected

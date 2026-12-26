@@ -19,13 +19,14 @@ Multi-turn SFT dataset that supports training on conversation data with multiple
 import logging
 import os
 import re
-from functools import cached_property, wraps
+from functools import wraps
 from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
+from jinja2 import TemplateError
 from omegaconf import DictConfig, ListConfig
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer, ProcessorMixin
@@ -116,6 +117,7 @@ class MultiTurnSFTDataset(Dataset):
         self.tools_key = config.get("tools_key", "tools")
         self.enable_thinking_key = config.get("enable_thinking_key", "enable_thinking")
         self.enable_thinking_default = config.get("enable_thinking_default", None)
+        self._assistant_headers: dict[bool | None, list[int]] = {}
         self.apply_chat_template_kwargs = config.get("apply_chat_template_kwargs", {})
         self.shuffle = config.get("shuffle", False)
         self.seed = config.get("seed")
@@ -191,24 +193,33 @@ class MultiTurnSFTDataset(Dataset):
     def __len__(self):
         return len(self.messages)
 
-    @cached_property
-    def _standalone_assistant_header(self) -> list[int]:
+    def _standalone_assistant_header(self, enable_thinking: bool | None) -> list[int]:
+        if enable_thinking in self._assistant_headers:
+            return self._assistant_headers[enable_thinking]
+
         # Some tokenizers encode the first role token differently after a user turn
         # (e.g. TinyLlama). Vary the answer to isolate the header without its EOS.
+        kwargs = dict(self.apply_chat_template_kwargs)
+        if enable_thinking is not None:
+            kwargs["enable_thinking"] = enable_thinking
+
         def render(content: str) -> list[int]:
             tokens = apply_chat_template(
                 self.tokenizer,
                 messages=[{"role": "assistant", "content": content}],
                 add_generation_prompt=False,
-                **self.apply_chat_template_kwargs,
+                **kwargs,
             )
             return normalize_token_ids(tokens)[len(self.system_prompt) :]
 
-        first, second = render("A"), render("B")
-        if first == second:
-            # The template did not distinguish the probes. Do not mask the entire turn.
-            return []
-        return first[: _common_prefix_len(first, second)]
+        try:
+            first, second = render("A"), render("B")
+        except TemplateError:
+            # A real turn may supply extra fields required by the template.
+            first = second = []
+        header = first[: _common_prefix_len(first, second)] if first != second else []
+        self._assistant_headers[enable_thinking] = header
+        return header
 
     def _process_single_message(
         self,
@@ -264,13 +275,30 @@ class MultiTurnSFTDataset(Dataset):
             if index == 0 and input_ids[: len(self.system_prompt)].tolist() == self.system_prompt:
                 offset = len(self.system_prompt)
 
-            # A generation-only suffix (e.g. DeepSeek's <think> block) must not
-            # consume answer tokens, even when the first role token differs.
             prompt = self.generation_prompt
+            header = self._standalone_assistant_header(enable_thinking) if prompt else []
+            # A literal answer can start with the same tokens as a generation-only suffix.
+            if header and prompt[: len(header)] == header:
+                prompt = header
             prompt_len = _common_prefix_len(prompt, input_ids[offset : offset + len(prompt)].tolist())
-            if prompt and prompt_len == 0:
-                header = self._standalone_assistant_header
+            if prompt_len == 0:
                 prompt_len = _common_prefix_len(header, input_ids[offset : offset + len(header)].tolist())
+            elif prompt_len == 1 < len(prompt) and len(header) > 1 and prompt[0] in self.tokenizer.all_special_ids:
+                # A standalone ChatML role may have different leading whitespace.
+                role = self.tokenizer.decode(header[1:])
+                content = message.get("content")
+                if (
+                    header[0] == prompt[0]
+                    and role.lstrip(" \t") == "assistant\n"
+                    and self.tokenizer.decode(prompt[1:]).lstrip(" \t").startswith("assistant\n")
+                    and isinstance(content, str)
+                ):
+                    matched = _common_prefix_len(header, input_ids[offset : offset + len(header)].tolist())
+                    # A conditional template may omit the role when the answer looks like one.
+                    if not content.lstrip(" \t").startswith("assistant") or self.tokenizer.decode(
+                        input_ids[offset + matched :]
+                    ).lstrip(" \t").startswith(content.strip(" \t")):
+                        prompt_len = matched
             loss_mask[: offset + prompt_len] = 0
         else:
             loss_mask = torch.zeros_like(attention_mask)
