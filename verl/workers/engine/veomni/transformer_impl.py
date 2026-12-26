@@ -362,7 +362,7 @@ class VeOmniEngine(FSDPEngine):
             device="cpu",
             model=self._is_offload_param,
             optimizer=self._is_offload_optimizer,
-            grad=self._is_offload_optimizer,
+            grad=self._is_offload_param,
         )
 
         log_gpu_memory_usage("After offload model/optimizer/grad during init", logger=logger)

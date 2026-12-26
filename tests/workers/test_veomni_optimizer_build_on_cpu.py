@@ -168,3 +168,38 @@ def test_lr_warmup_steps_become_the_same_number_of_veomni_steps(warmup, total):
 @pytest.mark.parametrize("warmup", [None, -1, 0])
 def test_ratio_is_used_without_lr_warmup_steps(warmup):
     assert _warmup_ratio(warmup, 100, lr_warmup_steps_ratio=0.1) == 0.1
+
+
+@pytest.mark.parametrize(
+    ("param_offload", "optimizer_offload"),
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+def test_initialize_passes_param_offload_for_grad(param_offload, optimizer_offload):
+    engine = VeOmniEngine.__new__(VeOmniEngine)
+    engine._is_offload_param = param_offload
+    engine._is_offload_optimizer = optimizer_offload
+    engine.enable_routing_replay = False
+    engine.engine_config = SimpleNamespace(mixed_precision=False)
+    engine.model_config = SimpleNamespace(get_processor=lambda: None, trust_remote_code=False)
+    engine.checkpoint_config = SimpleNamespace()
+    engine.module = MagicMock()
+    engine.optimizer = MagicMock()
+    engine.lr_scheduler = MagicMock()
+    engine._build_model_optimizer = MagicMock()
+    engine.to = MagicMock()
+
+    with (
+        patch.object(transformer_impl, "MixedPrecisionConfig", lambda enable=False: SimpleNamespace(enable=enable)),
+        patch.object(transformer_impl, "get_checkpoint_tensor_converter", return_value=None),
+        patch.object(transformer_impl, "FSDPCheckpointManager", return_value=MagicMock()),
+        patch.object(transformer_impl, "log_gpu_memory_usage"),
+    ):
+        engine.initialize()
+
+    engine.to.assert_called_once_with(
+        device="cpu",
+        model=param_offload,
+        optimizer=optimizer_offload,
+        grad=param_offload,
+    )
+
