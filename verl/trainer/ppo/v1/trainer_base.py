@@ -2056,7 +2056,10 @@ class PPOTrainer(ABC):
             worker_group=self.critic_wg,
             mesh_name="train",
             metrics=metrics if report_seqlen else None,
-            extra_info={"temperature": self.config.actor_rollout_ref.rollout.temperature},
+            extra_info={
+                "rollout_response_length": self.config.actor_rollout_ref.rollout.get("response_length"),
+                "temperature": self.config.actor_rollout_ref.rollout.temperature,
+            },
         )
         output = rename_dict(output, "critic/")
         output["perf/mfu/critic"] = output.pop("critic/mfu")
@@ -2091,6 +2094,7 @@ class PPOTrainer(ABC):
             "distillation_use_topk": distillation_use_topk,
             "distillation_only": distillation_only,
             "score_centering": score_centering,
+            "rollout_response_length": self.config.actor_rollout_ref.rollout.get("response_length"),
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
         output = self._run_role_updates(
