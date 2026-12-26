@@ -64,6 +64,7 @@ from verl.workers.config.rollout import validate_vllm_head_dtype
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
+    extract_vllm_spec_decode_counters,
     get_max_position_embeddings,
     get_node_visible_devices,
     log_incomplete_topk_coverage,
@@ -921,18 +922,17 @@ class vLLMHttpServer:
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            spec_decode_stats = getattr(final_res.metrics, "request_spec_decode_stats", None)
-            if spec_decode_stats is None:
+            spec_decode_counters = extract_vllm_spec_decode_counters(final_res)
+            if not spec_decode_counters:
                 if not self._warned_missing_spec_decode_stats:
                     logger.warning(
-                        "vLLM MTP rollout metrics do not include request_spec_decode_stats; "
-                        "speculative decoding acceptance metrics will be skipped."
+                        "vLLM MTP rollout metrics do not include complete per-request speculative decoding stats; "
+                        "acceptance metrics for this request segment will be skipped. "
+                        "For native vLLM metrics, set engine_kwargs.vllm.per_request_spec_decode_metrics=summary."
                     )
                     self._warned_missing_spec_decode_stats = True
             else:
-                extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
-                extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
-                extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
+                extra_fields.update(spec_decode_counters)
         output = TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,

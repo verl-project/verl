@@ -2,7 +2,7 @@
 
 **Author**: `https://github.com/meituan-search`
 
-Last updated: 08/11/2026
+Last updated: 12/15/2026
 
 ## 1. Scope of Support
 
@@ -32,6 +32,46 @@ The MTP training process can be flexibly controlled through the following config
 | Full-Parameter MTP Training | `enable=True`<br>`enable_train=True`<br>`mtp_loss_scaling_factor=0.1`                                                                                                                                                                                                                              | MTP Loss will apply to all model parameters                            |
 | MTP Parameter-Only Training | `enable=True`<br>`enable_train=True`<br>`detach_encoder=True`                                                                                                                                                                                                                                      | Freeze the Encoder layer, update only MTP module parameters, MTP Loss applies only to MTP parameters |
 | MTP Accelerated Rollout | 1. vLLM configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`method="mtp"`<br>`num_speculative_tokens=1`<br>2. SGLang configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`speculative_algorithm="EAGLE"`<br>`speculative_num_steps=2`<br>`speculative_eagle_topk=2`<br>`speculative_num_draft_tokens=4` | Achieve inference acceleration during the Rollout phase based on MTP                      |
+
+### Rollout acceptance metrics
+
+Trainer V1 uses `actor_rollout_ref.rollout.mtp.enable` and
+`actor_rollout_ref.rollout.mtp.enable_rollout` to enable acceptance metrics.
+Training-side MTP may remain disabled. By default, `rollout.mtp` inherits
+`model.mtp`; set the rollout configuration separately when enabling speculation
+only for inference.
+
+For vLLM 0.30 and later with native per-request metrics, add these overrides to
+the launch command alongside the model's speculative-decoding configuration:
+
+```bash
+actor_rollout_ref.rollout.disable_log_stats=False \
+++actor_rollout_ref.rollout.engine_kwargs.vllm.per_request_spec_decode_metrics=summary \
+trainer.logger='["console","wandb"]'
+```
+
+`per_request_spec_decode_metrics` is an engine argument, not a member of
+`speculative_config`. No vLLM source patch is required. Backends exposing the
+older `RequestOutput.metrics.request_spec_decode_stats` interface remain
+supported.
+
+verl converts `CompletionOutput.spec_decode_metrics.num_draft_tokens` and its
+acceptance histogram into draft-token, accepted-token, and verification-step
+counts. Verification steps accepting zero draft tokens are included. Trainer V1
+logs the existing metrics through the configured loggers, including W&B:
+
+- `rollout/spec_accept_rate`: accepted draft tokens / proposed draft tokens.
+- `rollout/spec_accept_length`: 1 + accepted draft tokens / verification steps,
+  including the bonus token.
+
+The existing aggregation averages the ratios per request. The async client sums
+the available counters across backend request segments before computing those
+ratios. **Abort limitation:** if vLLM does not return metrics for an aborted
+segment, verl cannot recover its counts. Metrics for a resumed response then
+cover only segments that supplied statistics, not the complete response.
+Missing statistics are not replaced with zero-valued counters. If any response
+in the trainer batch has no counters, the existing trainer skips acceptance
+metrics for that batch.
 
 ## 3. Experimental Results
 
