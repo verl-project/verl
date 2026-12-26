@@ -1095,6 +1095,37 @@ trainer:
         switch_threshold_step_down: 0.03
         switch_threshold_release_steps: 2
         switch_cost_window_size: 3
+      elasticity:
+        _target_: verl.trainer.config.ElasticityConfig
+        mode: 'off'
+        min_train_replicas: 1
+        max_train_replicas: null
+        min_rollout_replicas: 1
+        max_rollout_replicas: null
+        eligible_devices: null
+        protected_devices: []
+        horizon_updates: 8
+        max_observation_age_seconds: 30.0
+        min_observations_for_steady_state: 3
+        safety_margin_seconds: 10.0
+        safety_margin_ratio: 0.05
+        low_gain_scale_factor: 0.25
+        low_gain_overhead_factor: 1.15
+        low_gain_donor_penalty: 1.4
+        early_clear_fraction: 0.25
+        trial_budget_seconds: 240.0
+        trial_budget_ratio: 0.85
+        sustained_pressure_steps: 2
+        tool_wait_discount_weight: 1.0
+        min_rollout_headroom_ratio: 0.15
+        scaling_efficiency: 0.96
+        default_expand_pause_seconds: 18.8
+        default_shrink_pause_seconds: 7.8
+        default_drain_seconds: 10.0
+        default_rollout_startup_seconds: 25.0
+        default_overlap_credit_ratio: 1.0
+        shadow_log_decisions: true
+        shadow_log_path: null
     sampler:
       max_off_policy_threshold: 8
       max_off_policy_strategy: drop

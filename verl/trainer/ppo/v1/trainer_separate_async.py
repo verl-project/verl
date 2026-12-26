@@ -52,6 +52,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     # replicas are enabled unless hybrid_rollout.enable_switch=False.
     _enable_hybrid_replicas = True
     _standalone_pool_ref = None
+    _elasticity_enabled = False
 
     def __init__(self, config: DictConfig):
         train_batch_size = config.data.train_batch_size
@@ -100,6 +101,68 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                     "step-boundary redistribution relies on paused replicas queueing new requests"
                 )
             self._init_hybrid_rollout_state()
+
+        raw_elasticity_cfg = self.config.trainer.v1.separate_async.get("elasticity", None)
+        raw_mode = raw_elasticity_cfg.get("mode", "off") if raw_elasticity_cfg is not None else "off"
+        if raw_mode == "off":
+            return
+        self._init_elasticity(raw_elasticity_cfg)
+
+    def _init_elasticity(self, raw_elasticity_cfg) -> None:
+        """Lazily initialize elasticity config, state, and validation callback only when mode != 'off'."""
+        from verl.trainer.config import ElasticityConfig
+        from verl.trainer.ppo.v1.elasticity import (
+            ElasticityHistory,
+            ShadowDecisionLogger,
+            validate_elasticity_config,
+        )
+
+        self.elasticity_config: ElasticityConfig = omega_conf_to_dataclass(raw_elasticity_cfg)
+        validate_elasticity_config(self.config, self.elasticity_config, self.hybrid_rollout_config)
+        self._elasticity_enabled = True
+        self._elasticity_generation = 0
+        self._elasticity_history = ElasticityHistory()
+        self._elasticity_shadow_logger = ShadowDecisionLogger(
+            enabled=self.elasticity_config.shadow_log_decisions,
+            log_path=self.elasticity_config.shadow_log_path,
+        )
+        self._elasticity_observer = None
+        self._elasticity_observer_handles = None
+        self._elasticity_clock = time.time
+        self._elasticity_validation_active = False
+        self._elasticity_warned_no_controller = False
+        self._last_step_sample_wait_seconds = 0.0
+        self._elasticity_last_actor_dispatch_metadata = None
+        self._elasticity_base_on_validate_end = self.on_validate_end
+        self._elasticity_base_balanced_batches = self._balanced_batches
+
+        def _elasticity_on_validate_end() -> None:
+            """Clear validation-active guard after base ``on_validate_end`` completes."""
+            try:
+                self._elasticity_base_on_validate_end()
+            finally:
+                self._elasticity_validation_active = False
+
+        def _elasticity_balanced_batches(
+            batch, *, worker_group, mesh_name, extra_info, model_config=None, metrics=None
+        ):
+            """Capture merged actor dispatch metadata read-only before delegating to ``_balanced_batches``."""
+            if mesh_name == "actor" and model_config is not None:
+                self._elasticity_last_actor_dispatch_metadata = {
+                    **(batch.extra_info or {}),
+                    **(extra_info or {}),
+                }
+            yield from self._elasticity_base_balanced_batches(
+                batch,
+                worker_group=worker_group,
+                mesh_name=mesh_name,
+                extra_info=extra_info,
+                model_config=model_config,
+                metrics=metrics,
+            )
+
+        self.on_validate_end = _elasticity_on_validate_end
+        self._balanced_batches = _elasticity_balanced_batches
 
     def _init_resource_pool_mgr(self):
         super()._init_resource_pool_mgr()
@@ -262,6 +325,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         self.standalone_checkpoint_manager.wait_for_weight_update()
 
     def on_validate_begin(self):
+        if getattr(self, "_elasticity_enabled", False):
+            self._elasticity_validation_active = True
         if self.current_mode == HybridEngineMode.TRAINER:
             logger.info("Switching hybrid engine to rollout mode for validation")
             self.switch_to_rollout()
@@ -438,6 +503,117 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                     logger.info("Switching hybrid engine to rollout mode for the next step")
                     self.switch_to_rollout(already_registered=True)
                 self._to_rollout_costs.append(prepare_seconds + time.perf_counter() - switch_start)
+
+        if getattr(self, "_elasticity_enabled", False):
+            try:
+                if hasattr(self, "_step_sample_wait_seconds"):
+                    self._last_step_sample_wait_seconds = self._step_sample_wait_seconds
+                elif "gen" in self.timing_raw:
+                    self._last_step_sample_wait_seconds = self.timing_raw["gen"]
+                else:
+                    self._last_step_sample_wait_seconds = None
+                self._run_elasticity_step_boundary()
+            except Exception as exc:
+                logger.warning(
+                    "[Elasticity:%s] Skipping step-end elasticity hook due to error: %s",
+                    getattr(getattr(self, "elasticity_config", None), "mode", "unknown"),
+                    exc,
+                )
+                hist = getattr(self, "_elasticity_history", None)
+                if hist is not None and hasattr(hist, "reset_pressure"):
+                    self._elasticity_history = hist.reset_pressure()
+
+    def _get_elasticity_observer(self):
+        dl_handle = getattr(self, "streaming_dataloader", None)
+        mgr_handle = getattr(self, "llm_server_manager", None)
+        handles = (dl_handle, mgr_handle)
+        prev_handles = getattr(self, "_elasticity_observer_handles", None)
+        observer = getattr(self, "_elasticity_observer", None)
+        if (
+            observer is None
+            or prev_handles is None
+            or prev_handles[0] is not dl_handle
+            or prev_handles[1] is not mgr_handle
+        ):
+            from verl.trainer.ppo.v1.elasticity import (
+                ElasticityObserver,
+                LLMServerManagerObserverAdapter,
+                SeparateAsyncTrainerObserverAdapter,
+                StreamingDataloaderObserverAdapter,
+            )
+
+            clock = getattr(self, "_elasticity_clock", time.time)
+            disagg_cfg = (
+                self.config.get("actor_rollout_ref", {}).get("rollout", {}).get("disaggregation", {})
+                if hasattr(self, "config")
+                else {}
+            )
+            disagg_enabled = bool(disagg_cfg.get("enabled", False)) if disagg_cfg else False
+            observer = ElasticityObserver(
+                dataloader_adapter=StreamingDataloaderObserverAdapter(
+                    dl_handle,
+                    consumption_version_getter=lambda: int(getattr(self, "global_steps", 0)) + 1,
+                    ray_get=ray.get,
+                ),
+                rollout_adapter=LLMServerManagerObserverAdapter(
+                    mgr_handle,
+                    pool_name=LLMServerManager.STANDALONE_POOL,
+                    disaggregation_enabled=disagg_enabled,
+                    ray_get=ray.get,
+                ),
+                trainer_adapter=SeparateAsyncTrainerObserverAdapter(self, self.elasticity_config, clock=clock),
+                clock=clock,
+            )
+            self._elasticity_observer = observer
+            self._elasticity_observer_handles = handles
+        return observer
+
+    def _run_elasticity_step_boundary(self) -> None:
+        """Observe, decide, and emit structured elasticity logs without mutating allocations."""
+        from verl.trainer.ppo.v1.elasticity import decide, decision_to_metrics, estimate_current_rates
+
+        if self.elasticity_config.mode in ("manual", "auto") and not self._elasticity_warned_no_controller:
+            logger.warning(
+                "elasticity.mode=%r has no resize controller attached in PR 1a; running read-only shadow logging only.",
+                self.elasticity_config.mode,
+            )
+            self._elasticity_warned_no_controller = True
+
+        try:
+            observer = self._get_elasticity_observer()
+            snapshot = observer.observe()
+            eval_now = float(getattr(self, "_elasticity_clock", time.time)())
+            decision = decide(snapshot, self._elasticity_history, self.elasticity_config, now=eval_now)
+            if not decision.telemetry_valid:
+                self._elasticity_history = self._elasticity_history.reset_pressure()
+            else:
+                _, supply_time, _, is_measured = estimate_current_rates(snapshot, self._elasticity_history)
+                self._elasticity_history = self._elasticity_history.record_snapshot(
+                    snapshot,
+                    bottleneck=decision.bottleneck,
+                    measured_supply_time_per_update=supply_time if is_measured else None,
+                    decision_step=snapshot.trainer.global_step,
+                )
+        except Exception as exc:
+            logger.warning(
+                "[Elasticity:%s] Skipping step observation due to telemetry error: %s", self.elasticity_config.mode, exc
+            )
+            self._elasticity_history = self._elasticity_history.reset_pressure()
+            return
+
+        try:
+            self._elasticity_shadow_logger.emit(snapshot, decision, mode=self.elasticity_config.mode)
+        except Exception as exc:
+            logger.warning(
+                "[Elasticity:%s] Failed to emit shadow decision record: %s", self.elasticity_config.mode, exc
+            )
+
+        try:
+            self._pending_sync_metrics.update(decision_to_metrics(decision, mode=self.elasticity_config.mode))
+        except Exception as exc:
+            logger.warning(
+                "[Elasticity:%s] Failed to update shadow decision metrics: %s", self.elasticity_config.mode, exc
+            )
 
     def _get_n_gpus_for_throughput(self) -> int:
         """Include standalone rollout GPUs in the throughput denominator."""

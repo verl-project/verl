@@ -339,6 +339,99 @@ trainer:
         # Window size for calculating average switch cost.
         switch_cost_window_size: 3
 
+      # Opt-in Auto elasticity policy and shadow decision logging for separate_async.
+      elasticity:
+
+        # Target dataclass for this configuration.
+        _target_: verl.trainer.config.ElasticityConfig
+
+        # Elasticity mode: "off", "shadow", "manual", or "auto".
+        mode: "off"
+
+        # Minimum number of training replicas to retain.
+        min_train_replicas: 1
+
+        # Maximum number of training replicas allowed; null means bounded by total devices.
+        max_train_replicas: null
+
+        # Minimum number of rollout replicas to retain.
+        min_rollout_replicas: 1
+
+        # Maximum number of rollout replicas allowed; null means bounded by total devices.
+        max_rollout_replicas: null
+
+        # Optional explicit list of device IDs eligible to switch roles; null means all devices.
+        eligible_devices: null
+
+        # Device IDs that must never be moved between training and rollout.
+        protected_devices: []
+
+        # Number of future optimizer updates simulated in the equal-work comparison.
+        horizon_updates: 8
+
+        # Maximum allowed age in seconds before an observation is treated as stale.
+        max_observation_age_seconds: 30.0
+
+        # Minimum observations per allocation before switching from trial to steady-state approval.
+        min_observations_for_steady_state: 3
+
+        # Absolute minimum expected time savings in seconds required to approve a resize.
+        safety_margin_seconds: 10.0
+
+        # Relative minimum expected time savings as a fraction of current-allocation time.
+        safety_margin_ratio: 0.05
+
+        # Fraction of expected speedup assumed realized in the low-gain scenario for untried allocations.
+        low_gain_scale_factor: 0.25
+
+        # Target-pool execution overhead multiplier applied in the low-gain scenario.
+        low_gain_overhead_factor: 1.15
+
+        # Donor-pool slowdown multiplier applied in the low-gain scenario.
+        low_gain_donor_penalty: 1.4
+
+        # Fraction of horizon updates before the bottleneck clears in the early-clear scenario.
+        early_clear_fraction: 0.25
+
+        # Upper bound in seconds on predicted downside loss allowed for an untried trial allocation.
+        trial_budget_seconds: 240.0
+
+        # Maximum ratio of forecast savings allowed as downside loss budget for an untried trial allocation.
+        trial_budget_ratio: 0.85
+
+        # Consecutive observations under the same bottleneck pressure required before approving a trial.
+        sustained_pressure_steps: 2
+
+        # Weight in [0, 1] applied to multi-turn tool-wait discounting when optional metrics are available.
+        tool_wait_discount_weight: 1.0
+
+        # Minimum fraction of remaining rollout capacity kept as headroom when shrinking rollout.
+        min_rollout_headroom_ratio: 0.15
+
+        # Parallel scaling efficiency assumed when estimating an untried training replica count.
+        scaling_efficiency: 0.96
+
+        # Default training pause in seconds when expanding training before handoff history is observed.
+        default_expand_pause_seconds: 18.8
+
+        # Default training pause in seconds when shrinking training before handoff history is observed.
+        default_shrink_pause_seconds: 7.8
+
+        # Default rollout drain duration in seconds before handoff history is observed.
+        default_drain_seconds: 10.0
+
+        # Default startup delay in seconds for newly added rollout replicas.
+        default_rollout_startup_seconds: 25.0
+
+        # Default fraction of drain cost overlapped with ongoing work in the forecast scenario.
+        default_overlap_credit_ratio: 1.0
+
+        # Whether shadow mode emits structured JSON decision logs.
+        shadow_log_decisions: true
+
+        # Optional path to append structured JSONL decision logs in shadow mode.
+        shadow_log_path: null
+
     # Replay buffer sampling strategy
     sampler:
 

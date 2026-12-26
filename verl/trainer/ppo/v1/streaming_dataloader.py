@@ -77,6 +77,29 @@ FILTER_GROUPS_REWARD_METRIC = "reward"
 # --------------------------------------------------------------------------- #
 
 
+def _is_elasticity_tracking_enabled(config: Any) -> bool:
+    """Return True only when separate_async elasticity mode is configured and not 'off'."""
+    if config is None:
+        return False
+    trainer = config.get("trainer") if hasattr(config, "get") else getattr(config, "trainer", None)
+    if trainer is None:
+        return False
+    v1 = trainer.get("v1") if hasattr(trainer, "get") else getattr(trainer, "v1", None)
+    if v1 is None:
+        return False
+    trainer_mode = v1.get("trainer_mode", "sync") if hasattr(v1, "get") else getattr(v1, "trainer_mode", "sync")
+    if trainer_mode != "separate_async":
+        return False
+    sep_cfg = v1.get("separate_async", None) if hasattr(v1, "get") else getattr(v1, "separate_async", None)
+    if sep_cfg is None:
+        return False
+    el_cfg = sep_cfg.get("elasticity", None) if hasattr(sep_cfg, "get") else getattr(sep_cfg, "elasticity", None)
+    if el_cfg is None:
+        return False
+    mode = el_cfg.get("mode", "off") if hasattr(el_cfg, "get") else getattr(el_cfg, "mode", "off")
+    return bool(mode != "off")
+
+
 def _accumulate_eviction_metrics(acc: dict, new: dict) -> None:
     """Merge one poll iteration's eviction metrics into ``acc`` in place."""
     stale_key = next((k for k in new if k.endswith("/off_policy/evicted_samples")), None)
@@ -115,6 +138,7 @@ class StreamingDataloader:
     _persist_prompt_fields = False
     _dispatch_order: dict[str, dict[str, int]] | None = None
     _dispatch_step: int | None = None
+    _elasticity_tracking_enabled = False
     input_exhausted: bool = False
 
     def __init__(
@@ -567,6 +591,8 @@ class StreamingDataloader:
             status_keys.clear()
 
         data = tq.kv_list()
+        if self._elasticity_tracking_enabled:
+            self._last_poll_time = time.time()
         if data is None:
             return
 
@@ -775,6 +801,10 @@ class StreamingDataloader:
 
             keys.sort(key=trajectory_order)
         tags = [partition_snapshot[key] for key in keys]
+        if self._elasticity_tracking_enabled:
+            self._consumed_groups_total[partition_id] = self._consumed_groups_total.get(partition_id, 0) + len(
+                selected_prompt_uids
+            )
         return KVBatchMeta(partition_id=partition_id, keys=keys, tags=tags)
 
 
@@ -808,7 +838,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
     _persist_prompt_fields = True
     _coordinator_exit_delay_s: float = 0.05
 
-    def _init_replay_state(self, **kwargs) -> None:
+    def _init_replay_state(self, *, enable_elasticity_metrics: bool | None = None, **kwargs) -> None:
         super()._init_replay_state(**kwargs)
         # Validation may start the coordinator before load_checkpoint establishes train state.
         self._train_state_ready = False
@@ -819,6 +849,15 @@ class StreamingDataloaderAsync(StreamingDataloader):
         self._coordinator_task: asyncio.Task | None = None
         self._coordinator_error: BaseException | None = None
         self._coordinator_exit_handle: asyncio.TimerHandle | None = None
+        track_elasticity = (
+            enable_elasticity_metrics
+            if enable_elasticity_metrics is not None
+            else _is_elasticity_tracking_enabled(getattr(self, "config", None))
+        )
+        if track_elasticity:
+            self._elasticity_tracking_enabled = True
+            self._last_poll_time: float | None = None
+            self._consumed_groups_total: dict[str, int] = {}
 
     def _init_refill_policy(self) -> None:
         if self.max_off_policy_strategy == "wait" and self.max_off_policy_threshold == 1:
@@ -936,6 +975,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
             self._dapo_classification_cache.clear()
         if hasattr(self, "_pending_metrics"):
             self._pending_metrics.clear()
+        if self._elasticity_tracking_enabled:
+            self._last_poll_time = None
+            self._consumed_groups_total.clear()
 
         skip = SkipManager.skip_instances.get("rollout_tq")
         replay_cached_prefix = False
@@ -1225,6 +1267,83 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 )
             total += default_rollout_n - completed
         return total
+
+    def get_elasticity_metrics(
+        self,
+        partition_id: str = "train",
+        consumption_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Return a strictly read-only queue counter snapshot without mutating any map or calling TQ.
+
+        ``consumption_version`` specifies the step version against which stale drop
+        eligibility is evaluated (e.g., ``global_steps + 1`` at step end) without
+        mutating ``self.global_steps``.
+        """
+        raw_rollout_n = getattr(self, "default_rollout_n", 1)
+        default_rollout_n = (
+            raw_rollout_n if isinstance(raw_rollout_n, int) and not isinstance(raw_rollout_n, bool) else 0
+        )
+        raw_global_steps = getattr(self, "global_steps", 0)
+        target_version = (
+            int(consumption_version)
+            if consumption_version is not None
+            else (int(raw_global_steps) if isinstance(raw_global_steps, int) else 0)
+        )
+
+        # Non-inserting .get() lookups prevent defaultdict auto-population.
+        pending = self.pending_keys.get(partition_id) or ()
+        running = self.running_keys.get(partition_id) or ()
+        finished = self.finished_keys.get(partition_id) or ()
+        failure = self.failure_keys.get(partition_id) or ()
+        prompt_steps = self.prompt_global_steps.get(partition_id) or {}
+        dapo_cache = self._dapo_classification_cache.get(partition_id) or {}
+        finished_sessions = self.finished_session_keys.get(partition_id) or ()
+        failure_sessions = self.failure_session_keys.get(partition_id) or ()
+
+        stale_uids: set[str] = set()
+        if (
+            partition_id != "val"
+            and getattr(self, "max_off_policy_threshold", None) is not None
+            and getattr(self, "max_off_policy_strategy", None) == "drop"
+        ):
+            threshold = self.max_off_policy_threshold
+            for uid in finished:
+                prompt_step = prompt_steps.get(uid)
+                if prompt_step is not None and (target_version - prompt_step + 1) > threshold:
+                    stale_uids.add(uid)
+
+        dapo_uids = {uid for uid, reward in dapo_cache.items() if reward is not None}
+        sampleable_groups = len(set(finished) - stale_uids - dapo_uids)
+        outstanding_groups = len(pending) + len(running) + len(finished) + len(failure)
+
+        unfinished_sessions: int | None = None
+        if default_rollout_n > 0:
+            terminal_sessions = set(finished_sessions) | set(failure_sessions)
+            completed_by_uid = Counter(tq_schema.uid_of(key) for key in terminal_sessions)
+            total_unfinished = 0
+            consistent = True
+            for uid in set(pending) | set(running):
+                completed = completed_by_uid.get(uid, 0)
+                if completed > default_rollout_n:
+                    consistent = False
+                    break
+                total_unfinished += default_rollout_n - completed
+            if consistent:
+                unfinished_sessions = total_unfinished
+
+        consumed_map = getattr(self, "_consumed_groups_total", None)
+        return {
+            "observed_at": getattr(self, "_last_poll_time", None),
+            "consumption_version": target_version,
+            "sampleable_groups": sampleable_groups,
+            "outstanding_groups": outstanding_groups,
+            "unfinished_sessions": unfinished_sessions,
+            "consumed_groups_total": consumed_map.get(partition_id, 0) if isinstance(consumed_map, dict) else None,
+            "evicted_groups_total": None,
+            "watermark_sessions": getattr(self, "watermark_sessions", None),
+            "max_outstanding_groups": getattr(self, "max_outstanding_groups", None),
+            "input_exhausted": bool(getattr(self, "input_exhausted", False)),
+        }
 
     # ------------------------------------------------------------------ #
     # In-flight checkpoint recovery

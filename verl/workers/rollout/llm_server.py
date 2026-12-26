@@ -19,8 +19,17 @@ Utility classes for manage and request LLM servers:
 """
 
 import asyncio
+import inspect
 import logging
+import math
 import os
+import re
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from typing import Any, Optional
 from uuid import uuid4
@@ -47,6 +56,562 @@ from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_c
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def _strict_int(val: Any, *, min_val: int = 0, allow_float: bool = False) -> int | None:
+    if type(val) is int:
+        return val if val >= min_val else None
+    if allow_float and isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        return int(val) if int(val) >= min_val else None
+    return None
+
+
+def _parse_strict_pg_index_key(raw: Any) -> int | None:
+    if type(raw) is int:
+        return raw if raw >= 0 else None
+    ok = isinstance(raw, str) and raw.isdigit() and (raw == "0" or not raw.startswith("0"))
+    return int(raw) if ok else None
+
+
+def _extract_worker_bundle_index(pg_id: str | None) -> tuple[str, int | None]:
+    if not isinstance(pg_id, str) or not pg_id.strip():
+        return "unavailable", None
+    try:
+        cw = ray._private.worker.global_worker.core_worker
+        res_ids = cw.resource_ids() if cw is not None else None
+    except Exception:
+        return "unavailable", None
+    if not isinstance(res_ids, dict) or not res_ids:
+        return "unavailable", None
+    suffix, matched = f"_{pg_id.strip()}", set()
+    for key in res_ids:
+        if not isinstance(key, str):
+            continue
+        if key.endswith(suffix):
+            prefix = key[: -len(suffix)]
+            if prefix.endswith("_group"):
+                continue
+            rname, sep, raw_idx = prefix.rpartition("_group_")
+            if sep and rname:
+                idx = _parse_strict_pg_index_key(raw_idx)
+                if idx is None:
+                    return "invalid", None
+                matched.add(idx)
+        elif re.fullmatch(r".+_group_.*_[0-9a-fA-F]+", key):
+            return "invalid", None
+    return (
+        ("ok", next(iter(matched))) if len(matched) == 1 else (("invalid", None) if matched else ("unavailable", None))
+    )
+
+
+def _read_worker_placement_info(_self: Any) -> tuple[str, tuple[str, ...], str | None, int | None]:
+    from verl.plugin.platform import get_platform
+
+    ctx = ray.get_runtime_context()
+    acc = (ctx.get_accelerator_ids() or {}).get(get_platform().ray_resource_name()) or ()
+    pg_id = ctx.get_placement_group_id()
+    st, idx = _extract_worker_bundle_index(pg_id.strip() if isinstance(pg_id, str) and pg_id.strip() else None)
+    return str(ctx.get_node_id()), tuple(str(x) for x in acc), pg_id, (-1 if st == "invalid" else idx)
+
+
+def _normalize_accel_id(raw: Any) -> tuple[int, int | str]:
+    if type(raw) is int and raw >= 0:
+        return (0, raw)
+    txt = str(raw).strip()
+    return (0, int(txt)) if txt.isdigit() else (1, txt)
+
+
+def _normalize_bundle_resources(raw: Any) -> tuple[tuple[str, float], ...] | None:
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    items = []
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip() or isinstance(v, bool) or not isinstance(v, int | float):
+            return None
+        fv = float(v)
+        if not math.isfinite(fv) or fv < 0.0:
+            return None
+        if fv > 0.0 and not k.startswith("node:"):
+            items.append((k, round(fv, 6)))
+    return tuple(sorted(items)) if items else None
+
+
+def _get_live_actor_state(worker: Any) -> tuple[str, str | None, tuple[str, int, int, int] | None]:
+    """Return ``(status, actor_id_hex, incarnation)`` via strict GCS actor-state validation."""
+    hex_fn = getattr(getattr(worker, "_actor_id", None), "hex", None)
+    try:
+        aid = hex_fn() if callable(hex_fn) else None
+    except Exception:
+        return "invalid", None, None
+    if not isinstance(aid, str) or not aid.strip():
+        return "invalid", None, None
+    try:
+        from ray._private.state import actors as ray_actors
+
+        info = ray_actors(aid)
+    except Exception:
+        return "invalid", aid, None
+    if not isinstance(info, dict) or not info:
+        return "dead", aid, None
+    st = info.get("State")
+    if st in ("DEAD", "OUT_OF_SCOPE"):
+        return "dead", aid, None
+    if st != "ALIVE":
+        return "invalid", aid, None
+    nr = _strict_int(info.get("NumRestarts"), min_val=0, allow_float=True)
+    pid = _strict_int(info.get("Pid"), min_val=1, allow_float=True)
+    start = _strict_int(info.get("StartTime"), min_val=0, allow_float=True)
+    if nr is None or pid is None or start is None:
+        return "invalid", aid, None
+    return "alive", aid, (aid, nr, pid, start)
+
+
+def _extract_pg_handle_bundle_count(pg: Any) -> tuple[str, int | None]:
+    """Read an already-populated PG ``bundle_cache`` statically without lazy RPCs or mutation."""
+    raw = inspect.getattr_static(pg, "bundle_cache", None)
+    if raw is None or isinstance(raw, property):
+        return "absent", None
+    if not isinstance(raw, list | tuple) or not raw or any(_normalize_bundle_resources(b) is None for b in raw):
+        return "invalid", None
+    return "ok", len(raw)
+
+
+def _parse_worker_placement_rows(
+    infos: Any, post_incs: tuple[tuple[str, int, int, int], ...]
+) -> tuple[bool, tuple[Any, ...]]:
+    if not isinstance(infos, list | tuple) or len(infos) != len(post_incs):
+        return False, ()
+    rows, lens = [], []
+    for info, inc in zip(infos, post_incs, strict=True):
+        if not isinstance(info, tuple) or len(info) not in (3, 4):
+            return False, ()
+        nid, acc, pid = info[0], info[1], info[2]
+        ridx = info[3] if len(info) == 4 else None
+        if (
+            not isinstance(nid, str)
+            or not nid
+            or not isinstance(acc, tuple)
+            or (pid is not None and not isinstance(pid, str))
+        ):
+            return False, ()
+        if ridx is not None and _strict_int(ridx) is None:
+            return False, ()
+        lens.append(len(acc))
+        tok = ("accel", nid, _normalize_accel_id(acc[0])) if len(acc) == 1 else None
+        rows.append((nid, pid.strip() if isinstance(pid, str) and pid.strip() else None, ridx, tok, inc))
+    ok = all(c == 0 for c in lens) or all(c == 1 for c in lens)
+    return (ok, tuple(rows)) if ok else (False, ())
+
+
+def _reconcile_workers_with_pg_slots(
+    records: tuple[Any, ...], exp_tokens: tuple[tuple[Any, ...], ...], pg_counts: dict[str, int | None] | None = None
+) -> tuple[bool, tuple[tuple[Any, ...], ...] | None, set[str], tuple[tuple[str, int, int, int], ...]]:
+    """Reconcile worker records against ordered PG slots by multiplicity and bundle bijection."""
+    if not records:
+        return False, None, set(), ()
+    accs = [r[3] for r in records]
+    all_none, all_set = all(a is None for a in accs), all(a is not None for a in accs)
+    if not (all_none or all_set) or (all_set and len(set(accs)) != len(accs)):
+        return False, None, set(), ()
+    obs_pgs = {r[1] for r in records if r[1] is not None}
+    if not exp_tokens:
+        return (
+            True,
+            (tuple(a for a in accs if a is not None) if all_set else None),
+            obs_pgs,
+            tuple(r[4] for r in records),
+        )
+    if len(exp_tokens) != len(records) or any(r[1] is None for r in records):
+        return False, None, set(), ()
+    slots = [
+        (t[1], t[2], t[3])
+        for t in exp_tokens
+        if isinstance(t, tuple)
+        and len(t) == 4
+        and t[0] == "pg_bundle"
+        and t[1]
+        and t[2]
+        and type(t[3]) is int
+        and t[3] >= 0
+    ]
+    if len(slots) != len(exp_tokens) or len(set(slots)) != len(slots):
+        return False, None, set(), ()
+    req = Counter((n, p) for n, p, _ in slots)
+    if Counter((r[0], r[1]) for r in records) != req:
+        return False, None, set(), ()
+    slot_set, matched, unidx = set(slots), {}, []
+    for rec in records:
+        if rec[2] is None:
+            unidx.append(rec)
+            continue
+        s = (rec[0], rec[1], rec[2])
+        if _strict_int(rec[2]) is None or s not in slot_set or s in matched:
+            return False, None, set(), ()
+        matched[s] = rec
+    for rec in unidx:
+        prov = pg_counts.get(rec[1]) if pg_counts else None
+        s = (rec[0], rec[1], 0)
+        if prov != 1 or req[(rec[0], rec[1])] != 1 or s not in slot_set or s in matched:
+            return False, None, set(), ()
+        matched[s] = rec
+    if set(matched) != slot_set:
+        return False, None, set(), ()
+    al = [matched[s] for s in slots]
+    return True, (tuple(r[3] for r in al if r[3] is not None) if all_set else None), obs_pgs, tuple(r[4] for r in al)
+
+
+def _extract_pg_bundle_placements_detailed(
+    pool: Any,
+    expected_ws: int,
+    bundle_indices: list[int] | tuple[int, ...] | None = None,
+    *,
+    pg_table_cache: dict[int, Any] | None = None,
+) -> tuple[str, tuple[tuple[Any, ...], ...], set[str], tuple[tuple[str, float], ...] | None, dict[str, int | None]]:
+    """Extract canonical PG bundle tokens, spec, and store-proven counts (non-mutating)."""
+    from ray.util.placement_group import placement_group_table
+
+    pgs = getattr(pool, "pgs", None) if pool is not None else None
+    if pgs is None:
+        return "absent", (), set(), None, {}
+    if (
+        not isinstance(pgs, list | tuple)
+        or not pgs
+        or expected_ws <= 0
+        or (bundle_indices is not None and not isinstance(bundle_indices, list | tuple))
+    ):
+        return "invalid", (), set(), None, {}
+    store = getattr(pool, "store", None)
+    if store is not None and (
+        not isinstance(store, list | tuple)
+        or len(store) != len(pgs)
+        or any(_strict_int(x, min_val=1) is None for x in store)
+    ):
+        return "invalid", (), set(), None, {}
+    tables, pg_ids, proven = [], set(), {}
+    for pi, pg in enumerate(pgs):
+        hs, hc = _extract_pg_handle_bundle_count(pg)
+        if hs == "invalid":
+            return "invalid", (), set(), None, {}
+        if pg_table_cache is not None and id(pg) in pg_table_cache:
+            tbl = pg_table_cache[id(pg)]
+        else:
+            try:
+                tbl = placement_group_table(pg)
+            except Exception:
+                return "invalid", (), set(), None, {}
+            if pg_table_cache is not None:
+                pg_table_cache[id(pg)] = tbl
+        pid = tbl.get("placement_group_id") if isinstance(tbl, dict) and tbl.get("state") == "CREATED" else None
+        b2n, bundles = (tbl.get("bundles_to_node_id"), tbl.get("bundles")) if isinstance(tbl, dict) else (None, None)
+        if not isinstance(pid, str) or not pid or pid in pg_ids or not isinstance(b2n, dict) or not b2n:
+            return "invalid", (), set(), None, {}
+        raw_id = inspect.getattr_static(pg, "id", None)
+        hex_fn = None if (raw_id is None or isinstance(raw_id, property)) else getattr(raw_id, "hex", None)
+        if callable(hex_fn):
+            try:
+                if hex_fn() != pid:
+                    return "invalid", (), set(), None, {}
+            except Exception:
+                return "invalid", (), set(), None, {}
+        pb2n = {_parse_strict_pg_index_key(k): v for k, v in b2n.items()}
+        if None in pb2n or len(pb2n) != len(b2n) or any(not isinstance(v, str) or not v for v in pb2n.values()):
+            return "invalid", (), set(), None, {}
+        if isinstance(bundles, dict) and bundles:
+            pspec = {_parse_strict_pg_index_key(k): _normalize_bundle_resources(v) for k, v in bundles.items()}
+        elif isinstance(bundles, list | tuple) and bundles:
+            pspec = {i: _normalize_bundle_resources(v) for i, v in enumerate(bundles)}
+        else:
+            return "invalid", (), set(), None, {}
+        nb, dom = len(pspec), set(range(len(pspec)))
+        if (
+            not nb
+            or None in pspec
+            or None in pspec.values()
+            or set(pspec) != dom
+            or set(pb2n) != dom
+            or len(pspec) != len(bundles)
+        ):
+            return "invalid", (), set(), None, {}
+        if (store is not None and nb != store[pi]) or (hc is not None and nb != hc):
+            return "invalid", (), set(), None, {}
+        pg_ids.add(pid)
+        proven[pid] = nb if store is not None else None
+        tables.append((pid, nb, pb2n, pspec))
+    if bundle_indices:
+        if (
+            len(bundle_indices) != expected_ws
+            or (len(pgs) > 1 and store is None)
+            or any(_strict_int(i) is None for i in bundle_indices)
+        ):
+            return "invalid", (), set(), None, {}
+        lw = store[0] if store is not None else tables[0][1]
+        coords = [(i // lw, i % lw) for i in bundle_indices]
+    elif hasattr(pool, "start_bundle_index"):
+        st_idx = getattr(pool, "start_bundle_index", None)
+        sub_ok = (not hasattr(pool, "subgroup_world_size")) or (
+            _strict_int(getattr(pool, "subgroup_world_size", None), min_val=1) == expected_ws
+        )
+        if _strict_int(st_idx) is None or store is None or not sub_ok:
+            return "invalid", (), set(), None, {}
+        coords = [(i // store[0], i % store[0]) for i in range(st_idx, st_idx + expected_ws)]
+    else:
+        coords = [(pi, bi) for pi, (_, nb, _, _) in enumerate(tables) for bi in range(nb)]
+    toks, used_pgs, used_prov, specs = [], set(), {}, []
+    for pi, bi in coords:
+        if not (0 <= pi < len(tables)) or bi not in tables[pi][2]:
+            return "invalid", (), set(), None, {}
+        pid = tables[pi][0]
+        toks.append(("pg_bundle", tables[pi][2][bi], pid, int(bi)))
+        specs.append(tables[pi][3][bi])
+        used_pgs.add(pid)
+        used_prov[pid] = proven[pid]
+    if len(toks) != expected_ws or len(set(toks)) != expected_ws or len(set(specs)) != 1:
+        return "invalid", (), set(), None, {}
+    return "ok", tuple(toks), used_pgs, specs[0], used_prov
+
+
+def _read_explicit_devices_static(rep: Any, pool: Any, ws: int) -> tuple[bool, tuple[tuple[int, ...], ...]]:
+    srcs, ok = [], True
+    for obj in (rep, pool):
+        for attr in ("device_ids", "accelerator_ids"):
+            raw = getattr(obj, attr, None) if obj is not None else None
+            if raw is None:
+                continue
+            parsed = [_strict_int(d) for d in raw] if isinstance(raw, list | tuple) and len(raw) == ws else [None]
+            if any(d is None for d in parsed) or len(set(parsed)) != ws:
+                ok = False
+            else:
+                srcs.append(tuple(d for d in parsed if d is not None))
+    return ok, tuple(srcs)
+
+
+def _parse_probed_placements(raw: Any, ws: int) -> tuple[str, tuple[tuple[Any, ...], ...] | None, tuple[str, ...]]:
+    """Parse #9546 workerless ``RolloutPlacement`` list into canonical accel tokens and node IDs."""
+    if raw is None or (isinstance(raw, list | tuple) and not raw):
+        return "absent", None, ()
+    if not isinstance(raw, list | tuple) or len(raw) != ws:
+        return "invalid", None, ()
+    nodes, accs, lens = [], [], []
+    for item in raw:
+        nid, ra = getattr(item, "node_id", None), getattr(item, "accelerator_ids", None)
+        if not isinstance(nid, str) or not nid.strip() or not isinstance(ra, list | tuple):
+            return "invalid", None, ()
+        nodes.append(nid)
+        lens.append(len(ra))
+        if len(ra) == 1:
+            if not ((type(ra[0]) is int and ra[0] >= 0) or (isinstance(ra[0], str) and ra[0].strip())):
+                return "invalid", None, ()
+            accs.append(("accel", nid, _normalize_accel_id(ra[0])))
+    if all(c == 0 for c in lens):
+        return "ok", None, tuple(nodes)
+    return (
+        ("ok", tuple(accs), tuple(nodes))
+        if (all(c == 1 for c in lens) and len(set(accs)) == ws)
+        else ("invalid", None, ())
+    )
+
+
+def _replica_sig(rep: Any) -> tuple[Any, ...]:
+    pool, ws = getattr(rep, "resource_pool", None), getattr(rep, "workers", None)
+    pgs = getattr(pool, "pgs", None) if pool is not None else None
+    pl, bi, st = getattr(rep, "placements", None), getattr(rep, "bundle_indices", None), getattr(pool, "store", None)
+    w_ids = (
+        tuple(w._actor_id.hex() if callable(getattr(getattr(w, "_actor_id", None), "hex", None)) else id(w) for w in ws)
+        if isinstance(ws, list | tuple)
+        else ws
+    )
+    p_sig = (
+        tuple(
+            (
+                getattr(pg, "id", None).hex()
+                if callable(getattr(inspect.getattr_static(pg, "id", None), "hex", None))
+                else id(pg),
+                _extract_pg_handle_bundle_count(pg),
+            )
+            for pg in pgs
+        )
+        if isinstance(pgs, list | tuple)
+        else pgs
+    )
+    pl_sig = (
+        tuple((getattr(p, "node_id", None), tuple(getattr(p, "accelerator_ids", ()) or ())) for p in pl)
+        if isinstance(pl, list | tuple)
+        else pl
+    )
+    return (
+        getattr(rep, "replica_rank", None),
+        getattr(rep, "world_size", None),
+        w_ids,
+        p_sig,
+        tuple(st) if isinstance(st, list | tuple) else st,
+        getattr(pool, "start_bundle_index", None),
+        getattr(pool, "subgroup_world_size", None),
+        tuple(bi) if isinstance(bi, list | tuple) else bi,
+        pl_sig,
+        getattr(rep, "healthy", None) if hasattr(rep, "healthy") else None,
+    )
+
+
+class _BoundedBlockingExecutor:
+    """Dedicated executor failing closed while any timed-out PG/GCS read remains unfinished."""
+
+    def __init__(self, max_workers: int = 2, prefix: str = "elasticity_gcs") -> None:
+        self._lock, self._max_workers, self._prefix = threading.Lock(), max_workers, prefix
+        self._pool: ThreadPoolExecutor | None = None
+        self._timed_out: set[Future[Any]] = set()
+
+    def _begin(self, fn: Callable[[], Any], deadline: float) -> tuple[Future[Any], float]:
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError("blocking placement/GCS read deadline expired")
+        with self._lock:
+            self._timed_out = {f for f in self._timed_out if not f.done()}
+            if self._timed_out:
+                raise TimeoutError("previous blocking placement/GCS read still unfinished")
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix=self._prefix)
+            return self._pool.submit(fn), rem
+
+    def _track_timeout(self, fut: Future[Any]) -> None:
+        with self._lock:
+            if not fut.done():
+                self._timed_out.add(fut)
+        fut.add_done_callback(self._discard)
+
+    def _discard(self, fut: Future[Any]) -> None:
+        with self._lock:
+            self._timed_out.discard(fut)
+
+    def run_sync(self, fn: Callable[[], Any], deadline: float) -> Any:
+        fut, rem = self._begin(fn, deadline)
+        try:
+            return fut.result(timeout=rem)
+        except (TimeoutError, FuturesTimeoutError):
+            self._track_timeout(fut)
+            raise TimeoutError("blocking placement/GCS read timed out") from None
+
+    async def run_async(self, fn: Callable[[], Any], deadline: float) -> Any:
+        fut, rem = self._begin(fn, deadline)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(fut), timeout=rem)
+        except (TimeoutError, asyncio.TimeoutError):
+            self._track_timeout(fut)
+            raise TimeoutError("blocking placement/GCS read timed out") from None
+        except asyncio.CancelledError:
+            if not fut.done():
+                self._track_timeout(fut)
+            raise
+
+
+async def _get_live_actor_states_bounded(
+    workers: list[Any] | tuple[Any, ...], deadline: float, executor: _BoundedBlockingExecutor
+) -> tuple[bool, list[tuple[str, str | None, tuple[str, int, int, int] | None]]]:
+    try:
+        return True, await executor.run_async(lambda: [_get_live_actor_state(w) for w in workers], deadline)
+    except TimeoutError:
+        return False, []
+
+
+async def _query_replica_workers_fresh(
+    workers: Any,
+    ws: int,
+    pg_st: str,
+    pg_toks: tuple[Any, ...],
+    pg_ids: set[str],
+    pg_spec: Any,
+    pg_cnts: dict[str, int | None],
+    pr_st: str,
+    pr_acc: Any,
+    pr_nodes: tuple[str, ...],
+    deadline: float,
+    executor: _BoundedBlockingExecutor,
+) -> tuple[
+    bool,
+    tuple[tuple[Any, ...], ...] | None,
+    tuple[tuple[str, int, int, int], ...],
+    tuple[tuple[Any, tuple[str, int, int, int]], ...],
+]:
+    if (
+        not isinstance(workers, list | tuple)
+        or len(workers) != ws
+        or not all(isinstance(w, ray.actor.ActorHandle) for w in workers)
+    ):
+        return False, None, (), ()
+    ok_pre, pre = await _get_live_actor_states_bounded(workers, deadline, executor)
+    if not ok_pre or any(s[0] != "alive" or not s[1] or not s[2] for s in pre) or len({s[1] for s in pre}) != ws:
+        return False, None, (), ()
+    rem, refs = deadline - time.monotonic(), []
+    if rem <= 0.0:
+        return False, None, (), ()
+
+    def _cancel_refs() -> None:
+        for ref in refs:
+            if isinstance(ref, ray.ObjectRef):
+                try:
+                    ray.cancel(ref, force=False)
+                except Exception:
+                    pass
+
+    try:
+        refs = [w.__ray_call__.remote(_read_worker_placement_info) for w in workers]
+        infos = await asyncio.wait_for(asyncio.gather(*refs), timeout=rem)
+    except asyncio.CancelledError:
+        _cancel_refs()
+        raise
+    except Exception:
+        _cancel_refs()
+        return False, None, (), ()
+    ok_post, post = await _get_live_actor_states_bounded(workers, deadline, executor)
+    if (
+        not ok_post
+        or any(s[0] != "alive" or not s[2] for s in post)
+        or tuple(s[2] for s in post) != tuple(s[2] for s in pre)
+    ):
+        return False, None, (), ()
+    ok_r, rows = _parse_worker_placement_rows(infos, tuple(s[2] for s in post))
+    if not ok_r:
+        return False, None, (), ()
+    ok, accs, obs_pgs, incs = _reconcile_workers_with_pg_slots(
+        rows, pg_toks if pg_st == "ok" else (), pg_cnts if pg_st == "ok" else None
+    )
+    has_acc = any(k != "CPU" for k, _ in (pg_spec or ())) if (pg_st == "ok" and pg_spec) else None
+    if (
+        not ok
+        or (pg_st == "ok" and not obs_pgs.issubset(pg_ids))
+        or (has_acc is not None and (accs is not None) != has_acc)
+    ):
+        return False, None, (), ()
+    if pr_st == "ok" and (pr_acc != accs or (pg_st != "ok" and pr_nodes != tuple(r[0] for r in rows))):
+        return False, None, (), ()
+    return True, accs, incs, tuple((w, s[2]) for w, s in zip(workers, post, strict=True))
+
+
+def _metrics_payload(
+    name: str, present: bool, disagg: bool | None, addrs: tuple[str, ...], inv: bool, **fields: Any
+) -> dict[str, Any]:
+    out = dict(
+        pool_name=name,
+        pool_present=present,
+        observed_at=(time.time() if present else None),
+        total_replicas=None,
+        active_replicas=None,
+        total_inflight_requests=None,
+        replica_ids=(),
+        replica_world_sizes=(),
+        inflight_by_replica=(),
+        replica_active=(),
+        replica_devices=(),
+        replica_capacities=(),
+        replica_health=(),
+        replica_placements=(),
+        replica_bundle_resources=(),
+        replica_actor_incarnations=(),
+        placement_invalid=inv,
+        server_addresses=addrs,
+        disaggregation_enabled=disagg,
+    )
+    out.update(fields)
+    return out
 
 
 def _as_actor(cls: type["LLMServerManager"]) -> "ray.actor.ActorClass":
@@ -1114,6 +1679,188 @@ class LLMServerManager:
         reaches the replicas the pool holds at that moment.
         """
         return collect_rollout_pool_targets(self._pool(name).replicas)
+
+    async def get_elasticity_metrics(
+        self, name: str = STANDALONE_POOL, timeout_seconds: float | None = None
+    ) -> dict[str, Any]:
+        """Return a stateless, fail-closed membership, placement, and load snapshot for one pool."""
+        pool = self._pools.get(name)
+        if pool is None:
+            return _metrics_payload(name, False, None, (), False)
+        valid_t = (
+            not isinstance(timeout_seconds, bool)
+            and isinstance(timeout_seconds, int | float)
+            and math.isfinite(float(timeout_seconds))
+            and float(timeout_seconds) > 0.0
+        )
+        budget = 5.0 if timeout_seconds is None else (float(timeout_seconds) if valid_t else 0.0)
+        deadline, timed_out = time.monotonic() + budget, False
+        exec_ = getattr(self, "_elasticity_blocking_executor", None)
+        if exec_ is None:
+            exec_ = _BoundedBlockingExecutor(max_workers=2, prefix="elasticity_ro_gcs")
+            self._elasticity_blocking_executor = exec_
+        disagg = bool(getattr(getattr(getattr(pool, "rollout_config", None), "disaggregation", None), "enabled", False))
+        addrs = tuple(getattr(pool, "server_addresses", ()) or ())
+        status = self.global_load_balancer.get_status() if hasattr(self, "global_load_balancer") else None
+        srv_map = status.get("servers") if isinstance(status, dict) else None
+        has_srv = isinstance(srv_map, dict)
+        replicas, pg_cache = list(pool.replicas), {}
+        pre_sigs = [_replica_sig(r) for r in replicas]
+        rids, wss, inf_by_r, act_by_r, devs, caps, health, pls, brs, incs = [], [], [], [], [], [], [], [], [], []
+        rep_pl_fallback: list[tuple[int, Any]] = []
+        worker_jobs: list[tuple[Any, ...]] = []
+        collected_workers: list[tuple[Any, tuple[str, int, int, int]]] = []
+        seen_r, seen_a, seen_pg, active_n, total_inf = set(), set(), set(), 0, 0
+        mem_ok, pl_inv, inf_ok = True, False, has_srv
+        for rep in replicas:
+            rid, ws = (
+                _strict_int(getattr(rep, "replica_rank", None)),
+                _strict_int(getattr(rep, "world_size", None), min_val=1),
+            )
+            if (
+                rid is None
+                or rid in seen_r
+                or ws is None
+                or (hasattr(rep, "healthy") and rep.healthy is not None and type(rep.healthy) is not bool)
+            ):
+                mem_ok, pl_inv = False, True
+                break
+            seen_r.add(rid)
+            rids.append(rid)
+            wss.append(ws)
+            if hasattr(rep, "healthy") and rep.healthy is not None:
+                health.append((rid, rep.healthy))
+            rp = getattr(rep, "resource_pool", None)
+            d_ok, d_srcs = _read_explicit_devices_static(rep, rp, ws)
+            if not d_ok or (d_srcs and any(set(s) != set(d_srcs[0]) for s in d_srcs[1:])):
+                pl_inv = True
+            elif d_srcs:
+                devs.append((rid, d_srcs[0]))
+            if rp is None or getattr(rp, "pgs", None) is None:
+                pg_st, pg_toks, pg_ids, pg_spec, pg_cnts = "absent", (), set(), None, {}
+            elif timed_out:
+                pl_inv, (pg_st, pg_toks, pg_ids, pg_spec, pg_cnts) = True, ("invalid", (), set(), None, {})
+            else:
+                try:
+                    bi = getattr(rep, "bundle_indices", None)
+                    pg_st, pg_toks, pg_ids, pg_spec, pg_cnts = await exec_.run_async(
+                        lambda _rp=rp, _ws=ws, _bi=bi: _extract_pg_bundle_placements_detailed(
+                            _rp, _ws, _bi, pg_table_cache=pg_cache
+                        ),
+                        deadline,
+                    )
+                except TimeoutError:
+                    timed_out, pl_inv = True, True
+                    pg_st, pg_toks, pg_ids, pg_spec, pg_cnts = "invalid", (), set(), None, {}
+            if pg_st == "invalid" or (pg_st == "ok" and any(t in seen_pg for t in pg_toks)):
+                pl_inv = True
+            elif pg_st == "ok":
+                seen_pg.update(pg_toks)
+                if pg_spec is not None:
+                    brs.append((rid, pg_spec))
+            pr_st, pr_acc, pr_nodes = _parse_probed_placements(getattr(rep, "placements", None), ws)
+            if pr_st == "invalid" or (
+                pr_st == "ok"
+                and pg_st == "ok"
+                and (
+                    pr_nodes != tuple(t[1] for t in pg_toks)
+                    or ((pr_acc is not None) != any(k != "CPU" for k, _ in (pg_spec or ())))
+                )
+            ):
+                pl_inv = True
+            workers = getattr(rep, "workers", None)
+            if workers is not None and not (isinstance(workers, list | tuple) and not workers):
+                worker_jobs.append(
+                    (rid, workers, ws, pg_st, pg_toks, pg_ids, pg_spec, pg_cnts, pr_st, pr_acc, pr_nodes)
+                )
+            rep_pl_fallback.append(
+                (rid, pr_acc if (pr_st == "ok" and pr_acc is not None) else (pg_toks if pg_st == "ok" else None))
+            )
+            cap = _strict_int(getattr(rep, "max_concurrent_requests", None), min_val=1)
+            if cap is not None:
+                caps.append((rid, cap))
+            if has_srv:
+                eps = [a for a, _ in rep.get_request_server_endpoints()]
+                is_act = bool(eps) and any(a in srv_map for a in eps)
+                act_by_r.append((rid, is_act))
+                active_n += int(is_act)
+                r_inf, r_ok = 0, True
+                for a in eps:
+                    if a in srv_map:
+                        c = _strict_int(srv_map[a])
+                        if c is None:
+                            r_ok = inf_ok = False
+                            break
+                        r_inf += c
+                if r_ok:
+                    inf_by_r.append((rid, r_inf))
+                    total_inf += r_inf
+        w_toks_by_rid: dict[int, tuple[tuple[Any, ...], ...]] = {}
+        if mem_ok and worker_jobs:
+            if timed_out or deadline - time.monotonic() <= 0.0:
+                timed_out = pl_inv = True
+            else:
+                w_results = await asyncio.gather(
+                    *[_query_replica_workers_fresh(*job[1:], deadline, exec_) for job in worker_jobs]
+                )
+                for job, (w_ok, w_toks, w_incs, w_pairs) in zip(worker_jobs, w_results, strict=True):
+                    if not w_ok or any(i[0] in seen_a for i in w_incs):
+                        pl_inv = True
+                        timed_out = timed_out or time.monotonic() >= deadline
+                    else:
+                        seen_a.update(i[0] for i in w_incs)
+                        incs.append((job[0], w_incs))
+                        collected_workers.extend(w_pairs)
+                        if w_toks is not None:
+                            w_toks_by_rid[job[0]] = w_toks
+        for rid, fb in rep_pl_fallback:
+            emitted = w_toks_by_rid.get(rid, fb)
+            if emitted is not None:
+                pls.append((rid, emitted))
+        if not pl_inv and collected_workers:
+            ok_re, re_states = await _get_live_actor_states_bounded([w for w, _ in collected_workers], deadline, exec_)
+            if (
+                not ok_re
+                or len(re_states) != len(collected_workers)
+                or any(
+                    st[0] != "alive" or st[2] != exp_inc
+                    for st, (_, exp_inc) in zip(re_states, collected_workers, strict=True)
+                )
+            ):
+                pl_inv = True
+        live = self._pools.get(name)
+        if (
+            live is not pool
+            or len(live.replicas) != len(replicas)
+            or [_replica_sig(r) for r in live.replicas] != pre_sigs
+        ):
+            pl_inv = True
+        if mem_ok and pls:
+            all_t = [t for _, ts in pls for t in ts]
+            if len(pls) != len(replicas) or len({t[0] for t in all_t}) != 1 or len(set(all_t)) != len(all_t):
+                pl_inv = True
+        if mem_ok and brs and (len(brs) != len(replicas) or len({s for _, s in brs}) != 1):
+            pl_inv = True
+        return _metrics_payload(
+            name,
+            True,
+            disagg,
+            addrs,
+            pl_inv,
+            total_replicas=(len(replicas) if mem_ok else None),
+            active_replicas=(active_n if (mem_ok and has_srv) else None),
+            total_inflight_requests=(total_inf if (mem_ok and inf_ok) else None),
+            replica_ids=(tuple(rids) if mem_ok else ()),
+            replica_world_sizes=(tuple(wss) if mem_ok else ()),
+            inflight_by_replica=(tuple(inf_by_r) if (mem_ok and inf_ok) else ()),
+            replica_active=(tuple(act_by_r) if (mem_ok and has_srv) else ()),
+            replica_devices=(() if pl_inv else tuple(devs)),
+            replica_capacities=(tuple(caps) if mem_ok else ()),
+            replica_health=(tuple(health) if mem_ok else ()),
+            replica_placements=(() if pl_inv else tuple(pls)),
+            replica_bundle_resources=(() if pl_inv else tuple(brs)),
+            replica_actor_incarnations=(() if pl_inv else tuple(incs)),
+        )
 
     # ── load-balancing plane: the embedded balancer's surface, exposed as
     # this actor's RPC methods ─────────────────────────────────────────────
