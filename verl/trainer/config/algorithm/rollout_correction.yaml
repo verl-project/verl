@@ -31,3 +31,13 @@ rollout_is_batch_normalize: false
 # Needs actor_rollout_ref.rollout.topk_log_probs > 0.
 # Aligns complete recorded support automatically; otherwise uses a trainer-proportional tail approximation.
 score_centering: false
+
+# Action when decoupled mode runs with rollout_is=null and rollout_rs=null while rollout_corr/kl
+# shows a lagging sampler and actor/pg_clipfrac stays near zero: "warn", "raise", or "ignore".
+idle_clip_action: warn
+
+# Minimum rollout_corr/kl (nat/token) above which the sampler counts as lagging for the idle-clip check.
+idle_clip_kl_threshold: 0.05
+
+# Consecutive training steps required before triggering idle_clip_action.
+idle_clip_consecutive_steps: 3
