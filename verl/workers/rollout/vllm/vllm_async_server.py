@@ -62,6 +62,7 @@ from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.config.rollout import validate_vllm_head_dtype
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.server import BaseRolloutHttpServer
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -150,7 +151,7 @@ def _build_mooncake_decode_kv_params(
     return params
 
 
-class vLLMHttpServer:
+class vLLMHttpServer(BaseRolloutHttpServer):
     """vLLM http server in single node, this is equivalent to launch server with command line:
     ```
     vllm serve --tensor-parallel-size=8 ...
@@ -227,15 +228,13 @@ class vLLMHttpServer:
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
 
+        super().__init__(node_rank=node_rank)
         self.rollout_mode = rollout_mode
         self.workers = workers
 
         self.replica_rank = replica_rank
-        self.node_rank = node_rank
         self.gpus_per_node = gpus_per_node
         self.nnodes = nnodes
-        # model weights version, set by ServerAdapter when update weights.
-        self.global_steps = None
         self._warned_missing_spec_decode_stats = False
 
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
@@ -1110,7 +1109,18 @@ class vLLMHttpServer:
         # weights; with no connector it is a no-op success. Under "salt" those entries
         # are unreachable through their old salt, so the store, which other replicas may
         # still be reading and writing, is left intact.
-        await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        ok = await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        if ok is False:
+            raise RuntimeError("vLLM engine.reset_prefix_cache() returned False")
+
+    @RLInsightLogger.trace_state_decorator(
+        "resume_weights", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
+    )
+    async def resume_weights(self):
+        """Restore model weight buffers while leaving KV cache asleep."""
+        if self.node_rank != 0 or not self.config.free_cache_engine:
+            return
+        await self.engine.wake_up(tags=["weights"])
 
     @RLInsightLogger.trace_state_decorator(
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1127,11 +1137,16 @@ class vLLMHttpServer:
     )
     async def release_kv_cache(self):
         """Free the kv_cache pool for the duration of a weight sync."""
-        # TODO: use the real release_kv_cache() method after vllm supports it (vllm#44890/46438)
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
         if self.rollout_mode == RolloutMode.COLOCATED:
             return
+        if hasattr(self.engine, "release_kv_cache_memory"):
+            await self.engine.release_kv_cache_memory(
+                reset_connector=self.config.external_kv_cache_invalidation == "reset"
+            )
+            return
+        # Fallback for older vLLM builds without release_kv_cache_memory().
         # This sync path never re-sends LoRA adapters, so keep adapter-mode weights even with lora.resync_base.
         await self._engine_sleep(level=1 if self.lora_as_adapter else self._resolve_sleep_level())
         await self.engine.wake_up(tags=["weights"])
@@ -1253,10 +1268,6 @@ class vLLMHttpServer:
                 self.replica_world_size,
                 self.profiler_keep_global_ranks,
             )
-
-    async def set_global_steps(self, global_steps: int):
-        """Set the global steps of the model weights."""
-        self.global_steps = global_steps
 
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
