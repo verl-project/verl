@@ -75,6 +75,7 @@ from verl.trainer.ppo.utils import (
     need_teacher_policy,
 )
 from verl.trainer.ppo.v1 import tq_schema
+from verl.trainer.ppo.v1.rollout_logging import ROLLOUT_LOG_REWARD_FIELD, load_rollout_log_function, log_rollout_samples
 from verl.trainer.ppo.v1.streaming_dataloader import (
     DAPO_FILTERED_REWARD_COUNTS_KEY,
     resolve_gen_batch_size,
@@ -122,6 +123,30 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+# Queue types protect existing tensors, but not trajectory metadata or PPO tensors
+# that can be absent when colocated scoring runs (before log probs and advantages).
+_TRAINER_OWNED_FIELDS = {
+    "uid",
+    "session_id",
+    "raw_prompt",
+    "extra_fields",
+    "reward_model",
+    "data_source",
+    "num_turns",
+    "multi_modal_inputs",
+    "rm_scores",
+    "rollout_log_probs",
+    "log_probs",
+    "old_log_probs",
+    "ref_log_prob",
+    "entropy",
+    "values",
+    "advantages",
+    "returns",
+    "token_level_rewards",
+    "rollout_is_weights",
+}
+
 
 def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | None:
     """Use the same static inference constraint for critic initialization and dispatch."""
@@ -139,8 +164,17 @@ class PPOTrainer(ABC):
         config: DictConfig from yaml config file.
     """
 
+    custom_rollout_log_function = None
+
     def __init__(self, config: DictConfig):
         self.config = config
+        self.custom_rollout_log_function = load_rollout_log_function(config.trainer.get("custom_rollout_log_function"))
+        if self.custom_rollout_log_function is not None and ROLLOUT_LOG_REWARD_FIELD in config.algorithm.get(
+            "adv_extra_fields", []
+        ):
+            raise ValueError(
+                f"{ROLLOUT_LOG_REWARD_FIELD} is reserved for sample logging, not algorithm.adv_extra_fields"
+            )
         self.checkpoint_callback = build_checkpoint_callback(config)
         self.use_critic = need_critic(self.config)
         self.use_reference_policy = need_reference_policy(self.config)
@@ -524,6 +558,7 @@ class PPOTrainer(ABC):
         self.validation_generations_logger = ValidationGenerationsLogger(
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
+            wandb_sample_slots=self.config.trainer.get("log_val_generations", 0),
         )
         self.dapo_filtered_reward_logger = DapoFilteredRewardTableLogger(
             project_name=self.config.trainer.project_name,
@@ -595,9 +630,11 @@ class PPOTrainer(ABC):
                     # TransferQueue only hold untrained data.
                     metric_data = self._fetch_metric_data(batch)
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-                    if rollout_data_dir:
-                        self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
-                    tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+                    try:
+                        if rollout_data_dir or self.custom_rollout_log_function is not None:
+                            self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
+                    finally:
+                        tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
                     # 2. save checkpoint
                     if self.config.trainer.save_freq > 0 and (
@@ -1170,6 +1207,9 @@ class PPOTrainer(ABC):
         dump_all_outputs: list[str] = []
         dump_all_keys: list[str] = []
         session_to_sample_idx: dict[str, int] = {}
+        # Scores for the default table can exclude batches handled by the custom hook.
+        hook = self.custom_rollout_log_function
+        table_scores = [] if hook is not None else sample_scores
         # To avoid failure sessions
         expected_acc_counts: dict[tuple[str, str], int] = {}
 
@@ -1240,17 +1280,17 @@ class PPOTrainer(ABC):
             all_outputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in text_data["responses"]]
 
             fields = ["uid", "rm_scores", "num_turns", "reward_model", "data_source", "extra_fields"]
+            if hook is not None and self.reward_loop_manager.reward_loop_worker_handles is None:
+                fields.append(ROLLOUT_LOG_REWARD_FIELD)
             data = tq.kv_batch_get(keys=final_keys, partition_id=batch.partition_id, select_fields=fields)
 
-            sample_uids.extend(data.pop("uid").tolist())
-            sample_outputs.extend(all_outputs[i] for i in final_indices)
-            sample_inputs.extend(all_inputs[i] for i in final_indices)
+            sample_uids.extend(data.get("uid").tolist())
             scores = data["rm_scores"].sum(dim=1).tolist()
             sample_scores.extend(scores)
-            sample_turns.extend(data.pop("num_turns").tolist())
+            sample_turns.extend(data.get("num_turns").tolist())
             reward_extra_infos_dict["reward"].extend(scores)
 
-            extra_fields_list = data.pop("extra_fields", None)
+            extra_fields_list = data.get("extra_fields", None)
             if extra_fields_list is not None:
                 n_prior = len(reward_extra_infos_dict["reward"]) - len(extra_fields_list.tolist())
                 for extra_field in extra_fields_list.tolist():
@@ -1266,31 +1306,51 @@ class PPOTrainer(ABC):
                         reward_extra_infos_dict[key].append(value)
                     n_prior += 1
 
-            reward_model = data.pop("reward_model", None)
+            reward_model = data.get("reward_model", None)
             if reward_model is not None:
                 sample_gts.extend([item.get("ground_truth", None) for item in reward_model.tolist()])
             else:
                 sample_gts.extend([None] * len(final_indices))
 
-            data_source = data.pop("data_source", None)
+            data_source = data.get("data_source", None)
             if data_source is not None:
                 data_sources.extend(data_source.tolist())
             else:
                 data_sources.extend(["unknown"] * len(final_indices))
 
+            # 5. The hook uses only fields already fetched above, so release the queue before calling user code.
+            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+            if hook is not None:
+                for field in ("prompts", "responses"):
+                    tokens = text_data[field]
+                    data[field] = tokens if len(final_indices) == len(batch) else tokens[final_indices]
+                if log_rollout_samples(
+                    hook,
+                    step=self.global_steps,
+                    config=self.config,
+                    timing=getattr(self, "timing_raw", {}),
+                    validate=True,
+                    keys=final_keys,
+                    data=data,
+                    inputs=[all_inputs[i] for i in final_indices],
+                    outputs=[all_outputs[i] for i in final_indices],
+                    scores=list(scores),
+                    gts=sample_gts[base_offset:],
+                ):
+                    continue
+                table_scores.extend(scores)
+            sample_outputs.extend(all_outputs[i] for i in final_indices)
+            sample_inputs.extend(all_inputs[i] for i in final_indices)
             dump_all_inputs.extend(all_inputs)
             dump_all_outputs.extend(all_outputs)
             dump_all_keys.extend(batch.keys)
 
-            # 5. cleanup transfer queue
-            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
-
-        # logger to wandb
-        self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
+        if table_scores or hook is None:
+            self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=table_scores)
 
         # dump to local dir
         val_data_dir = self.config.trainer.get("validation_data_dir", None)
-        if val_data_dir:
+        if val_data_dir and (dump_all_keys or hook is None):
             # Sort according to uid (so that generations in the same rollout are together)
             sort_keys = [tq_schema.parse_trajectory_key(key) or (key, 0, 0) for key in dump_all_keys]
             sorted_indices = sorted(range(len(dump_all_keys)), key=lambda i: sort_keys[i])
@@ -1418,24 +1478,44 @@ class PPOTrainer(ABC):
         self._dump_futures.clear()
         self._dump_executor.shutdown(wait=True)
 
-    def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str):
-        """Fetch rollout data from TransferQueue and dump sorted by uid."""
+    def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str | None):
+        """Log the training rollout before the trainer releases its TransferQueue rows."""
         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
             fields = ["uid", "prompts", "responses", "rm_scores", "reward_model"]
+            if self.custom_rollout_log_function is not None:
+                fields.extend(["data_source", "extra_fields"])
+                if self.reward_loop_manager.reward_loop_worker_handles is None:
+                    fields.append(ROLLOUT_LOG_REWARD_FIELD)
             data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
             data["prompts"] = data["prompts"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
             data["responses"] = data["responses"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
 
-            uids = data.pop("uid").tolist()
             inputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["prompts"]]
             outputs = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in data["responses"]]
             scores = data["rm_scores"].sum(dim=1).tolist()
+            reward_model = tu.get(data, "reward_model")
+            gts = (
+                [item.get("ground_truth") for item in reward_model] if reward_model is not None else [None] * len(batch)
+            )
 
-            reward_model = data.pop("reward_model", None)
-            if reward_model is not None:
-                gts = [item.get("ground_truth", None) for item in reward_model.tolist()]
-            else:
-                gts = [None] * len(uids)
+            if self.custom_rollout_log_function is not None:
+                real = [i for i, tag in enumerate(batch.tags) if not tag.get("is_padding", False)]
+                if real and log_rollout_samples(
+                    self.custom_rollout_log_function,
+                    step=self.global_steps,
+                    config=self.config,
+                    timing=timing_raw,
+                    validate=False,
+                    keys=[batch.keys[i] for i in real],
+                    data=data if len(real) == len(batch) else tu.index_select_tensor_dict(data, real),
+                    inputs=[inputs[i] for i in real],
+                    outputs=[outputs[i] for i in real],
+                    scores=[scores[i] for i in real],
+                    gts=[gts[i] for i in real],
+                ):
+                    return
+            if not rollout_data_dir:
+                return
 
             sort_keys = [tq_schema.parse_trajectory_key(key) or (key, 0, 0) for key in batch.keys]
             sorted_indices = sorted(range(len(sort_keys)), key=lambda i: sort_keys[i])
@@ -1630,8 +1710,15 @@ class PPOTrainer(ABC):
             layout=torch.jagged,
         )
         write_back = {"rm_scores": rm_scores}
-        for key in rm_output.meta_info.get("reward_extra_keys", []):
-            write_back[key] = rm_output.non_tensor_batch[key]
+        reward_keys = rm_output.meta_info.get("reward_extra_keys", [])
+        if reward_keys or self.custom_rollout_log_function is not None:
+            self._merge_colocated_reward_fields(batch, rm_output, reward_keys, write_back)
+        if self.custom_rollout_log_function is not None:
+            # Colocated scores arrive after the agent loop. Keep their per-row details
+            # aligned through rebalancing and combined mini-batches, even with sparse keys.
+            write_back[ROLLOUT_LOG_REWARD_FIELD] = [
+                {key: rm_output.non_tensor_batch[key][i] for key in reward_keys} for i in range(len(batch))
+            ]
         tq.kv_batch_put(
             keys=batch.keys,
             partition_id=batch.partition_id,
@@ -1639,6 +1726,62 @@ class PPOTrainer(ABC):
         )
 
         return batch
+
+    def _merge_colocated_reward_fields(
+        self, batch: KVBatchMeta, rm_output: DataProto, reward_keys: list[str], write_back: dict
+    ) -> None:
+        """Add whole columns to write_back and fill partial advantage columns in place."""
+        # Unlike batch_get, describe includes partial columns without fetching their payloads.
+        client = tq.get_client()
+        description = client.kv_describe(batch.keys, batch.partition_id)
+        rows = [description["rows"][key] for key in batch.keys]
+        if self.custom_rollout_log_function is not None and any(
+            ROLLOUT_LOG_REWARD_FIELD in row["fields"] for row in rows
+        ):
+            raise ValueError(f"TransferQueue field {ROLLOUT_LOG_REWARD_FIELD!r} is reserved for sample logging")
+        # Only training consumes advantage inputs. Validation must not require them.
+        advantage_fields = self.config.algorithm.get("adv_extra_fields", []) if batch.partition_id == "train" else ()
+        fills = defaultdict(dict)
+        for name in reward_keys:
+            if name in _TRAINER_OWNED_FIELDS:
+                continue
+            column = rm_output.non_tensor_batch[name]
+            missing = tuple(i for i, row in enumerate(rows) if name not in row["fields"])
+            if len(missing) == len(rows):
+                write_back[name] = column
+                continue
+            if name not in advantage_fields:
+                continue
+            if any(name in row["unfinalized"] for row in rows):
+                raise ValueError(f"Cannot use unfinalized advantage field {name!r} during colocated scoring")
+
+            # Linked cells are read-only. If all existing cells are links, only
+            # their public source carries the type needed to validate a partial fill.
+            links = [row["links"][name] for row in rows if name in row["links"]]
+            if links and not missing:
+                continue
+            schema = description["field_schema"].get(name)
+            if schema is None:
+                schema = client.kv_describe(links[:1], tq.PUBLIC_PARTITION)["field_schema"][name]
+            if not schema["is_non_tensor"]:
+                if missing:
+                    raise ValueError(
+                        f"Cannot fill missing rows of tensor advantage field {name!r} with reward metadata"
+                    )
+                continue
+
+            # Preserve legacy scorer precedence only for complete custom metadata.
+            # A sparse scorer must never replace an existing cell, even with None.
+            if not links and all(value is not None for value in column):
+                write_back[name] = column
+            elif missing:
+                fills[missing][name] = column[list(missing)]
+
+        # Write only the holes, batching fields that have the same missing rows.
+        for indices, fields in fills.items():
+            tq.kv_batch_put(
+                keys=[batch.keys[i] for i in indices], partition_id=batch.partition_id, fields=tu.get_tensordict(fields)
+            )
 
     @staticmethod
     def _lengths_to_mask(lengths: torch.Tensor, width: int) -> torch.Tensor:
