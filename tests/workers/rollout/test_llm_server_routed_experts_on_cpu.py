@@ -115,6 +115,32 @@ async def test_async_client_always_retries_aborted_even_with_legacy_partial_roll
 
 
 @pytest.mark.asyncio
+async def test_async_client_keeps_server_version_span_across_attempts(monkeypatch):
+    """A request preserved across a weight update reports the versions it actually ran on."""
+    _install_segments(
+        monkeypatch,
+        [
+            TokenOutput(
+                token_ids=[101],
+                stop_reason="aborted",
+                extra_fields={"global_steps": 7, "min_global_steps": 6, "max_global_steps": 7},
+            ),
+            TokenOutput(
+                token_ids=[102],
+                stop_reason="completed",
+                extra_fields={"global_steps": 8, "min_global_steps": 7, "max_global_steps": 8},
+            ),
+        ],
+    )
+
+    output = await _client().generate(request_id="req-span", prompt_ids=[1], sampling_params={})
+
+    assert output.token_ids == [101, 102]
+    assert output.extra_fields["min_global_steps"] == 6
+    assert output.extra_fields["max_global_steps"] == 8
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("global_steps", [0, 7])
 async def test_async_client_sets_global_steps_bounds_for_empty_completed_response(monkeypatch, global_steps):
     _install_segments(

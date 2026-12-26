@@ -218,6 +218,10 @@ class SGLangHttpServer:
         self.base_gpu_id = base_gpu_id
         # model weights version, set by ServerAdapter when update weights.
         self.global_steps = None
+        self._preserve_dispatch_hook_installed = False
+        self._tracked_dispatch_rids: set[str] = set()
+        self._dispatch_global_steps: dict[str, int | None] = {}
+        self._dispatch_cache_salts: dict[str, str | None] = {}
         self._topk_budget_warnings: set[tuple] = set()
         self._topk_coverage_warnings: set[tuple] = set()
         # Cleared before the tokenizer manager pauses, set after it resumes.
@@ -487,6 +491,7 @@ class SGLangHttpServer:
         if self.node_rank > 0:
             return
 
+        self._install_preserve_dispatch_hook()
         self.scheduler_info = scheduler_init_result.scheduler_infos[0]
         self.tokenizer_manager._subprocess_watchdog = subprocess_watchdog
         set_global_state(
@@ -753,6 +758,42 @@ class SGLangHttpServer:
             )
         return topk_cfg
 
+    def _install_preserve_dispatch_hook(self) -> None:
+        """Assign versioned cache salt after SGLang's own pause gate and before dispatch."""
+        if not self.config.preserve_kv_cache or self._preserve_dispatch_hook_installed:
+            return
+
+        def tag_tokenized_obj(tokenized_obj) -> None:
+            computed_salt = prefix_cache_salt(self.config, self.global_steps)
+            if computed_salt is not None:
+                tokenized_obj.cache_salt = getattr(tokenized_obj, "cache_salt", None) or computed_salt
+            else:
+                tokenized_obj.cache_salt = None
+            rid = getattr(tokenized_obj, "rid", None)
+            if rid in self._tracked_dispatch_rids:
+                self._dispatch_global_steps[rid] = self.global_steps
+                self._dispatch_cache_salts[rid] = tokenized_obj.cache_salt
+
+        original_send_one_request = self.tokenizer_manager._send_one_request
+
+        async def send_with_preserved_version(tokenized_obj):
+            tag_tokenized_obj(tokenized_obj)
+            return await original_send_one_request(tokenized_obj)
+
+        self.tokenizer_manager._send_one_request = send_with_preserved_version
+
+        original_send_batch_request = getattr(self.tokenizer_manager, "_send_batch_request", None)
+        if original_send_batch_request is not None:
+
+            async def send_batch_with_preserved_version(tokenized_objs):
+                for item in tokenized_objs:
+                    tag_tokenized_obj(item)
+                return await original_send_batch_request(tokenized_objs)
+
+            self.tokenizer_manager._send_batch_request = send_batch_with_preserved_version
+
+        self._preserve_dispatch_hook_installed = True
+
     async def _extract_topk_output(
         self,
         output: dict[str, Any],
@@ -843,6 +884,7 @@ class SGLangHttpServer:
         bootstrap_room: Optional[int] = None,
         session_id: Optional[str] = None,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        cache_salt: Optional[str] = None,
     ) -> TokenOutput:
         if isinstance(prompt_ids, torch.Tensor):
             prompt_ids = prompt_ids.tolist()
@@ -912,25 +954,47 @@ class SGLangHttpServer:
         if self.lora_as_adapter:
             generate_request.lora_path = SGLANG_LORA_NAME
 
-        if self.config.external_kv_cache_invalidation == "salt":
-            # A request submitted while paused waits inside generate_request() and then runs on
-            # the updated weights, so wait out the pause here and salt it with those weights.
+        if self.config.preserve_kv_cache or self.config.external_kv_cache_invalidation == "salt":
             # The gate closes before the tokenizer manager pauses, so a request that passes it
-            # either reaches the engine first and is aborted, or waits behind this gate. This
-            # relies on generate_request() not yielding before its own pause check.
+            # either reaches the engine first or waits behind this gate. Preserved mode assigns
+            # the version salt and start step at dispatch (after SGLang's own pause gate) in
+            # _install_preserve_dispatch_hook, so a parked request uses the weights it runs on.
             await self._generation_allowed.wait()
+        if not self.config.preserve_kv_cache and self.config.external_kv_cache_invalidation == "salt":
             generate_request.cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        elif self.config.preserve_kv_cache and cache_salt is not None:
+            generate_request.cache_salt = cache_salt
 
         with RLInsightLogger.trace_state(
             "sglang_generate",
             state_lane_id=ray.get_runtime_context().get_actor_name(),
         ):
-            output = await self.tokenizer_manager.generate_request(generate_request, None).__anext__()
+            if self.config.preserve_kv_cache:
+                self._tracked_dispatch_rids.add(request_id)
+            try:
+                output = await self.tokenizer_manager.generate_request(generate_request, None).__anext__()
+            except BaseException:
+                self._dispatch_global_steps.pop(request_id, None)
+                self._dispatch_cache_salts.pop(request_id, None)
+                raise
+            finally:
+                if self.config.preserve_kv_cache:
+                    self._tracked_dispatch_rids.discard(request_id)
 
         meta_info = output.get("meta_info", {})
         finish_reason = meta_info.get("finish_reason")
         finish_reason = finish_reason["type"] if finish_reason else None
         extra_fields = {"global_steps": self.global_steps}
+        if self.config.preserve_kv_cache:
+            start_global_steps = self._dispatch_global_steps.pop(request_id, self.global_steps)
+            versions = [step for step in (start_global_steps, self.global_steps) if step is not None]
+            extra_fields.update(
+                min_global_steps=min(versions) if versions else None,
+                max_global_steps=max(versions) if versions else None,
+            )
+            cache_salt = self._dispatch_cache_salts.pop(request_id, None)
+            if cache_salt is not None:
+                extra_fields["cache_salt"] = cache_salt
 
         # The PD prefill leg only materializes KV and hands off first-token state; its output is discarded.
         if is_pd_prefill_leg:
@@ -989,6 +1053,22 @@ class SGLangHttpServer:
         try:
             await self.tokenizer_manager.pause_generation(PauseGenerationReqInput(mode="abort"))
         except Exception:
+            # Not paused, so do not hold requests behind the gate.
+            self._generation_allowed.set()
+            raise
+
+    async def pause_generation(self):
+        """Pause the scheduler in place without aborting requests or releasing their KV."""
+        if self.node_rank != 0:
+            return
+        # Do NOT acquire model_update_lock.writer_lock here: in-flight generate_request()
+        # coroutines hold reader_lock until completion, so acquiring the writer lock would
+        # drain them instead of pausing in place. SGLang's pause_generation(mode="in_place")
+        # sets is_pause=True to gate new admissions and skips writer_lock during updates.
+        self._generation_allowed.clear()
+        try:
+            await self.tokenizer_manager.pause_generation(PauseGenerationReqInput(mode="in_place"))
+        except BaseException:
             # Not paused, so do not hold requests behind the gate.
             self._generation_allowed.set()
             raise
@@ -1149,6 +1229,21 @@ class SGLangReplica(RolloutReplica):
             ]
         )
 
+        if self.config.preserve_kv_cache:
+            self.is_multimodal, self.is_quantized = await self.servers[0].__ray_call__.remote(
+                lambda server: (
+                    bool(server.tokenizer_manager.model_config.is_multimodal),
+                    bool(
+                        getattr(server.tokenizer_manager.model_config, "quantization", None)
+                        or getattr(
+                            getattr(server.tokenizer_manager.model_config, "hf_config", None),
+                            "quantization_config",
+                            None,
+                        )
+                    ),
+                )
+            )
+
         # get http server address from first server
         server_address, server_port = await self.servers[0].get_server_address.remote()
         self._server_handle = self.servers[0]
@@ -1157,6 +1252,43 @@ class SGLangReplica(RolloutReplica):
             if is_valid_ipv6_address(server_address)
             else f"{server_address}:{server_port}"
         )
+
+    @property
+    def supports_preserved_weight_updates(self) -> bool:
+        """Restrict preservation to standalone, unquantized, non-LoRA full-weight replicas."""
+        engine_kwargs = self.config.engine_kwargs.get("sglang", {}) or {}
+        effective_dp = int(engine_kwargs.get("dp_size", self.config.data_parallel_size))
+        effective_pp = int(engine_kwargs.get("pp_size", self.config.pipeline_model_parallel_size))
+        effective_tp = int(
+            engine_kwargs.get("tp_size", self.config.tensor_model_parallel_size * self.config.data_parallel_size)
+        )
+        lora = getattr(self.model_config, "lora", None) or {}
+        lora_rank = getattr(self.model_config, "lora_rank", 0) or lora.get("rank", 0)
+        hf_config = getattr(self.model_config, "hf_config", None)
+        return (
+            self.config.data_parallel_size == 1
+            and self.config.pipeline_model_parallel_size == 1
+            and effective_dp == 1
+            and effective_pp == 1
+            and effective_tp == self.config.tensor_model_parallel_size
+            and not getattr(self.config.disaggregation, "enabled", False)
+            and not getattr(self, "is_multimodal", False)
+            and not engine_kwargs.get("enable_multimodal")
+            and not getattr(self, "is_quantized", False)
+            and not getattr(self.config.quantization, "enabled", False)
+            and not getattr(hf_config, "quantization_config", None)
+            and not engine_kwargs.get("quantization")
+            and not (self.config.mtp is not None and self.config.mtp.enable)
+            and not any(str(key).startswith("speculative") and value for key, value in engine_kwargs.items())
+            and not engine_kwargs.get("enable_lora")
+            and not engine_kwargs.get("lora_paths")
+            and not lora_rank
+            and "delta" not in str(self.config.checkpoint_engine.backend)
+        )
+
+    async def pause_generation(self):
+        """Pause the primary server's scheduler in place."""
+        await self.servers[0].pause_generation.remote()
 
     async def abort_all_requests(self, reject_request: bool = False):
         """Abort all ongoing generation requests on the primary server.

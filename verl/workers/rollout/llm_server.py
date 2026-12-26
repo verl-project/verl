@@ -378,6 +378,9 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 mm_processor_kwargs=mm_processor_kwargs,
                 **kwargs,
             )
+            if "cache_salt" in output.extra_fields:
+                kwargs["cache_salt"] = output.extra_fields["cache_salt"]
+                final_output.extra_fields["cache_salt"] = output.extra_fields["cache_salt"]
 
             # 2. merge output into final_output
             final_output.token_ids.extend(output.token_ids)
@@ -418,11 +421,21 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 num_cached_tokens = output.extra_fields.get("num_cached_tokens")
 
             # update model weights version (only when this attempt generated tokens,
-            # and keep min/max monotonic across retries that may hit an older replica)
+            # and keep min/max monotonic across retries that may hit an older replica).
+            # Preserved in-flight generation can span versions server-side, so keep its
+            # reported range instead of reducing it to the final global_steps.
             global_steps = output.extra_fields.get("global_steps", None)
-            if global_steps is not None and len(output.token_ids) > 0:
-                min_global_steps = global_steps if min_global_steps is None else min(min_global_steps, global_steps)
-                max_global_steps = global_steps if max_global_steps is None else max(max_global_steps, global_steps)
+            output_min_steps = output.extra_fields.get("min_global_steps", global_steps)
+            output_max_steps = output.extra_fields.get("max_global_steps", global_steps)
+            if len(output.token_ids) > 0:
+                if output_min_steps is not None:
+                    min_global_steps = (
+                        output_min_steps if min_global_steps is None else min(min_global_steps, output_min_steps)
+                    )
+                if output_max_steps is not None:
+                    max_global_steps = (
+                        output_max_steps if max_global_steps is None else max(max_global_steps, output_max_steps)
+                    )
 
             # 3. update max_new_tokens
             if original_max_tokens is not None:
@@ -1060,6 +1073,10 @@ class LLMServerManager:
                 instead of holding them until the next resume.
         """
         await self._call_pool(name, "abort_all_requests", reject_request=reject_request)
+
+    async def pause_generation_pool(self, name: str) -> None:
+        """Pause a pool in place without aborting requests or releasing KV cache."""
+        await self._call_pool(name, "pause_generation")
 
     async def resume_generation_pool(self, name: str) -> None:
         """Resume generation on the engines of a pool after :meth:`abort_pool`."""
