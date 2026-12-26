@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 import random
+import re
 import shutil
 from typing import TYPE_CHECKING
 
@@ -65,6 +67,7 @@ class BaseCheckpointManager:
             checkpoint_save_contents = ["model", "optimizer", "extra"]
         self.previous_global_step = None
         self.previous_saved_paths = []
+        self._loaded_checkpoint_path = None
 
         self.model = model
         self.optimizer = optimizer
@@ -194,12 +197,67 @@ class BaseCheckpointManager:
         checkpoints beyond max_ckpt_to_keep.
         """
         self.previous_saved_paths.append(new_path)
+        # A resumed SFT job must also protect each subsequent checkpoint
+        # until the handler publishes its successor, beyond the model save.
+        if max_ckpt_to_keep == 1 and self._loaded_checkpoint_path is not None:
+            return
         if not (max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0):
             return
         if len(self.previous_saved_paths) > max_ckpt_to_keep:
             keep_start = len(self.previous_saved_paths) - max_ckpt_to_keep
             self.remove_previous_save_local_path(self.previous_saved_paths[:keep_start])
             self.previous_saved_paths = self.previous_saved_paths[keep_start:]
+
+    def record_loaded_checkpoint(self, loaded_path: str):
+        """Remember an exact local checkpoint after it has loaded successfully."""
+        if loaded_path and not loaded_path.startswith("hdfs://") and os.path.isdir(loaded_path):
+            self._loaded_checkpoint_path = os.path.abspath(loaded_path)
+
+    def finalize_loaded_checkpoint_retention(self, new_path: str, max_ckpt_to_keep: int):
+        """Rotate known SFT checkpoints only after the handler publishes their replacement."""
+        loaded_path = self._loaded_checkpoint_path
+        new_path = os.path.abspath(new_path)
+        if (
+            max_ckpt_to_keep != 1
+            or loaded_path is None
+            or not self.previous_saved_paths
+            or os.path.abspath(self.previous_saved_paths[-1]) != new_path
+            or not os.path.isdir(new_path)
+            or os.path.islink(new_path)
+        ):
+            return
+
+        new_step = self._sft_checkpoint_series_step(new_path)
+        if new_step is None:
+            return
+        new_series, new_step_number = new_step
+        pending = []
+        candidates = {loaded_path, *(os.path.abspath(path) for path in self.previous_saved_paths[:-1])}
+        for path in candidates:
+            step = self._sft_checkpoint_series_step(path)
+            if step is None or step[0] != new_series or step[1] >= new_step_number or os.path.islink(path):
+                continue
+            try:
+                if os.path.samefile(path, new_path):
+                    continue
+                self.remove_previous_save_local_path(path)
+                if not os.path.lexists(path):
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            logging.warning("Checkpoint cleanup incomplete for %s; retrying after the next save", path)
+            pending.append(path)
+        self.previous_saved_paths = [*pending, self.previous_saved_paths[-1]]
+        self._loaded_checkpoint_path = new_path
+
+    @staticmethod
+    def _sft_checkpoint_series_step(path: str):
+        """Return the parent checkpoint series and step for an SFT checkpoint path."""
+        path = os.path.abspath(path)
+        match = re.fullmatch(r"global_step_(\d+)", os.path.basename(path))
+        return (os.path.dirname(path), int(match.group(1))) if match else None
 
     @staticmethod
     def get_rng_state():
