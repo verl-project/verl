@@ -30,7 +30,7 @@ from verl.trainer.constants_ppo import (
     get_ppo_ray_runtime_env,
 )
 from verl.trainer.ppo.utils import need_critic, need_reference_policy
-from verl.trainer.utils.config import validate_config
+from verl.trainer.utils.config import _validate_repo_r_config, validate_config
 from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.logger import configure_verl_logging
 
@@ -48,6 +48,9 @@ def run_ppo(config, task_runner_class) -> None:
                 model paths, and training hyperparameters.
         task_runner_class: For recipe to change TaskRunner.
     """
+    # Recipes can call run_ppo directly, skipping the CLI's validate_config.
+    _validate_repo_r_config(config)
+
     # Propagate determinism env vars from config before ray.init() so
     # get_ppo_ray_runtime_env() forwards them to all Ray actors.
     rollout_cfg = config.actor_rollout_ref.rollout

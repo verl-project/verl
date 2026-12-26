@@ -19,6 +19,7 @@ import torch
 from omegaconf import OmegaConf
 from torch.fx.experimental.proxy_tensor import make_fx
 
+from verl.trainer.main_ppo import run_ppo
 from verl.trainer.ppo.core_algos import (
     compute_policy_loss_dro,
     compute_policy_loss_vanilla,
@@ -41,6 +42,9 @@ def test_repo_r_requires_non_bypass_rollout_correction(algorithm_bypass, actor_b
     if algorithm_bypass or actor_bypass:
         with pytest.raises(ValueError, match="REPO-R requires rollout_correction.bypass_mode=False"):
             _validate_repo_r_config(config)
+        # Recipe callers may invoke run_ppo directly without CLI validation.
+        with pytest.raises(ValueError, match="REPO-R requires rollout_correction.bypass_mode=False"):
+            run_ppo(config, task_runner_class=None)
     else:
         _validate_repo_r_config(config)
 
@@ -118,7 +122,7 @@ def test_vanilla_metrics_as_tensors_matches_floats_and_traces():
 @pytest.mark.parametrize("zeta", [0.0, 0.025, -0.025])
 def test_repo_r_matches_rescaled_ppo_loss_and_gradient(zeta):
     old_logp = torch.tensor([[-4.0, -4.0, -50.0, -2.0]])
-    logp = old_logp.clone().requires_grad_()
+    logp = torch.tensor([[-3.9, -4.1, -50.0, -2.0]], requires_grad=True)
     advantages = torch.tensor([[1.0, -1.0, -1.0, 19.0]])
     mask = torch.tensor([[True, True, True, False]])
     rollout_weights = torch.tensor([[0.5, 1.2, 1.0, 0.0]])
@@ -127,7 +131,7 @@ def test_repo_r_matches_rescaled_ppo_loss_and_gradient(zeta):
     actual, actual_metrics = get_policy_loss_fn("repo_r")(
         old_logp, logp, advantages, mask, config=config, rollout_is_weights=rollout_weights, metrics_as_tensors=True
     )
-    expected_advantages = torch.tensor([[1 + 4 * zeta, -1 + 4 * zeta, min(0.0, -1 + 50 * zeta), 0.0]])
+    expected_advantages = torch.tensor([[1 + 3.9 * zeta, -1 + 4.1 * zeta, min(0.0, -1 + 50 * zeta), 0.0]])
     expected, expected_metrics = compute_policy_loss_vanilla(
         old_logp,
         logp,
