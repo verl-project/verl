@@ -18,13 +18,16 @@ import logging
 import math
 import os
 from dataclasses import fields, is_dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from megatron.core import parallel_state as mpu
 from megatron.core.packed_seq_params import PackedSeqParams
 
 from verl.utils.distributed.device import is_npu_available
+
+if TYPE_CHECKING:
+    from megatron.core.transformer.transformer_config import TransformerConfig
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -44,6 +47,27 @@ def _packed_seq_params_supports(field_name: str) -> bool:
     if is_dataclass(PackedSeqParams):
         return field_name in {field.name for field in fields(PackedSeqParams)}
     return field_name in getattr(PackedSeqParams, "__dataclass_fields__", {})
+
+
+def get_thd_cp_layout(
+    model: torch.nn.Module | list[torch.nn.Module] | tuple[torch.nn.Module, ...] | None,
+    tf_config: "TransformerConfig | None" = None,
+) -> tuple[ContextParallelLayout, bool]:
+    """Read the first model chunk's layout and whether the backend implements contiguous CP.
+
+    Only an explicit backend declaration bypasses MCore's cp_partition_mode requirement.
+    """
+    if isinstance(model, list | tuple):
+        model = model[0] if model else None
+    layout = getattr(model, "packed_cp_layout", "zigzag")
+    if layout == "contiguous":
+        return layout, True
+
+    # Text DeepSeek V4 still requires MCore's cp_partition_mode field.
+    config = getattr(model, "config", tf_config)
+    if getattr(config, "experimental_attention_variant", None) == "dsv4_hybrid":
+        return "contiguous", False
+    return layout, False
 
 
 def get_thd_quant_align_size(config) -> int | None:
@@ -289,6 +313,7 @@ def preprocess_thd_engine(
     min_local_rows: int | None = None,
     pad_to_length_bucket: int | None = None,
     cp_layout: ContextParallelLayout = "zigzag",
+    backend_contiguous_cp: bool = False,
 ) -> tuple[torch.Tensor, PackedSeqParams, torch.Tensor | None]:
     """Pack nested THD sequences and shard their rows across CP ranks.
 
@@ -296,7 +321,8 @@ def preprocess_thd_engine(
     chunk from both ends of every sequence. ``contiguous`` assigns each rank
     one consecutive interval of the *global padded THD buffer*. The latter is
     required by attention variants whose CP kernels address rows through one
-    rank-local ``global_start``.
+    rank-local ``global_start``. Set ``backend_contiguous_cp`` only if the backend
+    handles this layout without MCore's ``cp_partition_mode`` field.
     """
     if cp_layout not in ("zigzag", "contiguous"):
         raise ValueError(f"Unsupported context parallel layout: {cp_layout}")
@@ -483,7 +509,7 @@ def preprocess_thd_engine(
         # so without this an attention variant that requires a contiguous split (DeepSeek-V4)
         # raises "DSv4 THD CP requires a contiguous CP partition." on every forward.
         extra_packed_args["cp_partition_mode"] = cp_layout
-    elif cp_layout != "zigzag" and cp_size > 1:
+    elif cp_layout != "zigzag" and cp_size > 1 and not backend_contiguous_cp:
         raise ValueError(
             f"cp_layout='{cp_layout}' requires PackedSeqParams.cp_partition_mode, which this "
             "Megatron-core version does not provide. Upgrade Megatron-core or use the zigzag layout."

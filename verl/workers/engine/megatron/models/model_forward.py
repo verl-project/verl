@@ -21,6 +21,7 @@ from torch.nested._internal.nested_tensor import NestedTensor
 from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 
 from .util import (
+    get_thd_cp_layout,
     get_thd_quant_align_size,
     postprocess_thd_engine,
     preprocess_thd_engine,
@@ -149,18 +150,25 @@ def gptmodel_forward_model_engine(
 
     batch_size = input_ids.shape[0]
     attention_mask = None
+    _, backend_contiguous_cp = get_thd_cp_layout(unwrap_model(model))
     thd_kwargs = dict(
         quant_align_size=quant_align_size,
         local_cp_size=local_cp_size,
         pad_to_length_bucket=pad_to_length_bucket,
         cp_layout=cp_layout,
+        backend_contiguous_cp=backend_contiguous_cp,
     )
     # Rank-local THD rows + positions for every model and PP stage: rope LLMs only read positions
     # in MTP; MRoPE positions, when present, are read on every stage.
     input_ids_rmpad, packed_seq_params, position_ids_rmpad = preprocess_thd_engine(
         input_ids, pre_process=True, **thd_kwargs
     )
-    if vision_model:
+    prepare_images = getattr(unwrap_model(model), "prepare_packed_images", None)
+    if callable(prepare_images):
+        # A CP shard can cut through an image, so the backend needs the original sequences.
+        model_kwargs["images"] = prepare_images(multi_modal_inputs, input_ids, packed_seq_params)
+        position_ids_rmpad = None
+    elif vision_model:
         input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(
             model, input_ids, input_ids_rmpad, packed_seq_params, position_ids, pad_token_id, **thd_kwargs
         )
@@ -191,6 +199,7 @@ def gptmodel_forward_model_engine(
                 local_cp_size=local_cp_size,
                 pad_to_length_bucket=pad_to_length_bucket,
                 cp_layout=cp_layout,
+                backend_contiguous_cp=backend_contiguous_cp,
             )[0]
 
         model_kwargs["labels"] = args["label"].contiguous()
@@ -222,6 +231,7 @@ def gptmodel_forward_model_engine(
                 local_cp_size=local_cp_size,
                 pad_to_length_bucket=pad_to_length_bucket,
                 cp_layout=cp_layout,
+                backend_contiguous_cp=backend_contiguous_cp,
             )[0]
             for k, v in logits_processor_args.items()
         }

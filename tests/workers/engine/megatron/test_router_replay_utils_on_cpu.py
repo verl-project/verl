@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -140,6 +141,60 @@ def test_record_replay_roundtrip_uses_model_padding(monkeypatch, nested, precisi
         model=model,
     )
     torch.testing.assert_close(router.target_topk_idx, router.recorded_topk_idx.to(torch.int64))
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_record_and_replay_follow_model_contiguous_cp(monkeypatch, rank):
+    from verl.workers.engine.megatron.models import util
+    from verl.workers.engine.megatron.models.model_forward import gptmodel_forward_model_engine
+    from verl.workers.engine.megatron.transformer_impl import MegatronEngine
+
+    config = _config(num_layers=1)
+    model = Mock(config=config, packed_cp_layout="contiguous", post_process=False)
+    monkeypatch.setattr(util, "_PACKED_SEQ_PARAMS_HAS_CP_PARTITION_MODE", False)
+    monkeypatch.setattr(util, "is_npu_available", False)
+    monkeypatch.setattr(rr_utils.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(rr_utils.mpu, "get_context_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(rr_utils.mpu, "get_context_parallel_rank", lambda: rank)
+    monkeypatch.setattr(rr_utils.mpu, "get_context_parallel_group", lambda: None)
+    monkeypatch.setattr(rr_utils, "device_name", "cpu")
+    monkeypatch.setattr(rr_utils, "gather_from_sequence_parallel_region", lambda tensor, **kwargs: tensor)
+    monkeypatch.setattr(rr_utils, "scatter_to_sequence_parallel_region", lambda tensor: tensor)
+
+    # Eight rows give both layouts the same shape. Check token order before and after replay.
+    ids = torch.nested.as_nested_tensor([torch.arange(8)], layout=torch.jagged)
+    features = {"patches": torch.ones(1)}
+    layout = MegatronEngine._get_context_parallel_layout(model)
+    gptmodel_forward_model_engine(model, ids, features, cp_layout=layout)
+    inputs = model.call_args.kwargs
+    model.prepare_packed_images.assert_called_once_with(features, ids, inputs["packed_seq_params"])
+    assert inputs["images"] is model.prepare_packed_images.return_value
+    local_ids = inputs["input_ids"][0]
+    torch.testing.assert_close(local_ids, ids.values().chunk(2)[rank])
+
+    routes = torch.arange(16, dtype=torch.int16).reshape(8, 1, 2)
+    local = routes[local_ids, 0]
+    router = _FakeRouter(local)
+    monkeypatch.setattr(rr_utils, "iter_model_routers", lambda _: [(1, router)])
+
+    def gather(outputs, tensor, group):
+        outputs[1 - rank].copy_(routes.chunk(2)[1 - rank].unsqueeze(0).view(torch.uint8))
+
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    recorded = []
+    rr_utils.merge_router_topk_indices(None, ids, recorded, config, model=model)
+    torch.testing.assert_close(recorded[0].values(), routes)
+
+    mask = rr_utils.build_r3_replay_mask(ids, torch.ones(1, 3))
+    rr_utils.set_router_replay_data(recorded[0], None, config, replay_mask=mask, model=model)
+    torch.testing.assert_close(router.target_topk_idx, local.long())
+    torch.testing.assert_close(router.target_replay_mask, mask.values().chunk(2)[rank])
+
+    # Contiguous text CP alone must not bypass the legacy MCore check.
+    config.experimental_attention_variant = "dsv4_hybrid"
+    config.csa_window_size = 4
+    with pytest.raises(ValueError, match="requires PackedSeqParams.cp_partition_mode"):
+        rr_utils.set_router_replay_data(recorded[0], None, config, model=SimpleNamespace(config=config))
 
 
 def test_action_queries_use_forwarded_model_instead_of_global_registry(monkeypatch):
