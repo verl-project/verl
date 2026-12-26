@@ -13,14 +13,21 @@
 # limitations under the License.
 
 import argparse
+import copy
+import fnmatch
+import json
 import os
+import re
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
 from accelerate import init_empty_weights
+from safetensors.torch import save
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -28,11 +35,158 @@ from transformers import (
     AutoModelForTokenClassification,
     GenerationConfig,
 )
+from transformers.dynamic_module_utils import custom_object_save
 
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.tensor.model import copy_generation_config
 
 from .output_validation import validate_hf_model_output
+
+EXPORT_DTYPES: dict[str, torch.dtype] = {
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp16": torch.float16,
+    "float16": torch.float16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+}
+
+
+def resolve_export_dtype(dtype: str | torch.dtype | None) -> torch.dtype:
+    """Normalize a CLI/config export dtype selector into a ``torch.dtype``."""
+    if dtype is None:
+        return torch.bfloat16
+    if isinstance(dtype, torch.dtype):
+        if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            raise ValueError(f"Unsupported export dtype {dtype}; expected bfloat16, float16, or float32")
+        return dtype
+    key = str(dtype).strip().lower()
+    if key not in EXPORT_DTYPES:
+        raise ValueError(f"Unsupported export dtype {dtype!r}; choose from {sorted(EXPORT_DTYPES)}")
+    return EXPORT_DTYPES[key]
+
+
+def _set_hf_config_dtype(model_config, export_dtype: torch.dtype):
+    """Return a deep-copied HF config recording ``export_dtype`` across root and sub-configs."""
+    updated = copy.deepcopy(model_config)
+    sub_keys = getattr(updated, "sub_configs", None) or ()
+    for cfg in (updated, *(getattr(updated, k, None) for k in sub_keys)):
+        if cfg is not None:
+            cfg.dtype = export_dtype
+    return updated
+
+
+_SHARDED_SAFETENSORS_RE = re.compile(r"model-\d{5}-of-\d{5}\.safetensors")
+_REMOTE_WEIGHT_DELETE_PATTERNS: tuple[str, ...] = (
+    "model.safetensors",
+    "model.safetensors.index.json",
+    "model-*-of-*.safetensors",
+    "pytorch_model.bin",
+    "pytorch_model.bin.index.json",
+    "pytorch_model-*-of-*.bin",
+)
+
+
+class SafetensorsShardWriter:
+    """Write tensors into ``model-XXXXX-of-YYYYY.safetensors`` shards plus the index file.
+
+    Each shard is saved in the background so disk writes overlap with merging; at most one save is in flight,
+    which bounds host memory to about two shards.
+    """
+
+    def __init__(self, target_dir: str, max_shard_bytes: int = 5 * 1024**3):
+        self.target_dir = str(target_dir)
+        self.max_shard_bytes = max_shard_bytes
+        self.shard: dict[str, torch.Tensor] = {}
+        self.shard_bytes = 0
+        self.total_size = 0
+        self.tmp_shards: list[tuple[str, list[str]]] = []
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.pending: Optional[Future] = None
+        self._closed = False
+        self._weight_map: dict[str, str] = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            self._abort()
+            return False
+        if not self._closed:
+            self.close()
+        return False
+
+    def _abort(self) -> None:
+        self.shard.clear()
+        self.shard_bytes = 0
+        self.executor.shutdown(wait=True)
+        for tmp_path, _ in self.tmp_shards:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+        self._closed = True
+
+    def add(self, name: str, tensor: torch.Tensor):
+        nbytes = tensor.numel() * tensor.element_size()
+        if self.shard and self.shard_bytes + nbytes > self.max_shard_bytes:
+            self._flush()
+        self.shard[name] = tensor.detach().contiguous().cpu()
+        self.shard_bytes += nbytes
+        self.total_size += nbytes
+
+    @staticmethod
+    def _save(shard: dict[str, torch.Tensor], path: str):
+        # Serialize in memory and write sequentially: save_file seeks, which FUSE mounts like HDFS reject.
+        data = save(shard, metadata={"format": "pt"})
+        with open(path, "wb") as f:
+            f.write(data)
+
+    def _flush(self):
+        if self.pending is not None:
+            self.pending.result()
+        tmp_path = os.path.join(self.target_dir, f"model-{len(self.tmp_shards) + 1:05d}.safetensors.tmp")
+        self.tmp_shards.append((tmp_path, list(self.shard)))
+        self.pending = self.executor.submit(self._save, self.shard, tmp_path)
+        self.shard, self.shard_bytes = {}, 0
+
+    def close(self) -> dict[str, str]:
+        if self._closed:
+            return self._weight_map
+        try:
+            if self.shard:
+                self._flush()
+            if self.pending is not None:
+                self.pending.result()
+        except BaseException:
+            self._abort()
+            raise
+        self.executor.shutdown(wait=True)
+
+        weight_map = {}
+        for i, (tmp_path, names) in enumerate(self.tmp_shards, start=1):
+            file_name = f"model-{i:05d}-of-{len(self.tmp_shards):05d}.safetensors"
+            os.replace(tmp_path, os.path.join(self.target_dir, file_name))
+            weight_map.update(dict.fromkeys(names, file_name))
+        if weight_map:
+            with open(os.path.join(self.target_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+                json.dump({"metadata": {"total_size": self.total_size}, "weight_map": weight_map}, f, indent=2)
+            active_shards = set(weight_map.values())
+            for entry in os.listdir(self.target_dir):
+                full_path = os.path.join(self.target_dir, entry)
+                if not os.path.isfile(full_path):
+                    continue
+                is_stale = (
+                    entry in {"model.safetensors", "pytorch_model.bin", "pytorch_model.bin.index.json"}
+                    or fnmatch.fnmatch(entry, "pytorch_model-*-of-*.bin")
+                    or (_SHARDED_SAFETENSORS_RE.fullmatch(entry) is not None and entry not in active_shards)
+                )
+                if is_stale:
+                    os.unlink(full_path)
+        self._weight_map = weight_map
+        self._closed = True
+        return weight_map
 
 
 def drop_tied_target_keys(state_dict, model, model_config) -> None:
@@ -64,7 +218,7 @@ def drop_tied_target_keys(state_dict, model, model_config) -> None:
             canonical_by_id[pid] = name
 
 
-def parse_args():
+def parse_args(argv: Optional[list[str]] = None):
     parser = argparse.ArgumentParser(description="verl model merger")
     subparsers = parser.add_subparsers(dest="operation", required=True, help="Specify 'merge' or 'test' operation.")
 
@@ -83,6 +237,15 @@ def parse_args():
         default=None,
         help="Path to the HuggingFace model the training started from. Required by the veomni backend for models "
         "exported in their original quantized layout (DeepSeek-V4).",
+    )
+    base_op_parser.add_argument(
+        "--dtype",
+        dest="export_dtype",
+        type=str,
+        default="bf16",
+        choices=sorted(EXPORT_DTYPES),
+        help="Floating-point precision for exported HuggingFace weights (default: bf16; set fp32 to preserve "
+        "lossless FP32 master weights from training checkpoints).",
     )
     base_op_parser.add_argument(
         "--tie-word-embedding",
@@ -120,7 +283,7 @@ def parse_args():
         "--test_hf_dir", type=str, required=True, help="Path to the reference Hugging Face model directory for testing"
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     return args
 
 
@@ -145,6 +308,8 @@ class ModelMergerConfig:
         hf_upload (bool): Whether to upload to HuggingFace (computed automatically). Not for initialization.
         use_cpu_initialization (bool): Whether to use CPU initialization for large models. Defaults to False.
         base_model_path (Optional[str]): Path to the HuggingFace model the training started from. Defaults to None.
+        export_dtype (str): Floating-point precision for exported HuggingFace weights ('bf16', 'fp16', or 'fp32').
+            Defaults to 'bf16'.
     """
 
     operation: str  # 'merge' or 'test'
@@ -161,13 +326,19 @@ class ModelMergerConfig:
     hf_upload: bool = field(init=False)
     use_cpu_initialization: bool = False
     base_model_path: Optional[str] = None
+    export_dtype: str = "bf16"
 
     def __post_init__(self):
+        resolve_export_dtype(self.export_dtype)
         self.hf_upload = self.operation == "merge" and bool(self.hf_upload_path)
         if self.operation == "test":
             self.target_dir = None
             self.hf_upload_path = None
             self.private = False
+
+    @property
+    def resolved_export_dtype(self) -> torch.dtype:
+        return resolve_export_dtype(self.export_dtype)
 
 
 def _default_hf_model_config_path(backend: str, local_dir: str) -> str:
@@ -196,6 +367,7 @@ def generate_config_from_args(args: argparse.Namespace) -> ModelMergerConfig:
         "hf_model_config_path": _default_hf_model_config_path(args.backend, args.local_dir),
         "use_cpu_initialization": args.use_cpu_initialization,
         "base_model_path": args.base_model_path,
+        "export_dtype": getattr(args, "export_dtype", "bf16"),
     }
 
     if args.operation == "merge":
@@ -249,6 +421,14 @@ class BaseModelMerger(ABC):
         self.model_config = AutoConfig.from_pretrained(
             self.hf_model_config_path, trust_remote_code=self.config.trust_remote_code
         )
+
+    @property
+    def export_dtype(self) -> torch.dtype:
+        return resolve_export_dtype(getattr(self.config, "export_dtype", "bf16"))
+
+    def iter_hf_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        """Yield full HuggingFace-keyed tensors prior to export-dtype narrowing."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement streaming iter_hf_tensors()")
 
     def get_transformers_auto_model_class(self):
         has_remote_code = hasattr(self.model_config, "auto_map") and any(
@@ -306,7 +486,10 @@ class BaseModelMerger(ABC):
         """Preserve the pretrained generation config in a merged model directory."""
         generation_config = self.load_generation_config(warn_if_missing=False)
         if generation_config is not None:
-            generation_config.save_pretrained(target_dir)
+            try:
+                generation_config.save_pretrained(target_dir)
+            except ValueError:
+                copy_generation_config(self.hf_model_config_path, target_dir)
         else:
             stale_config_path = os.path.join(target_dir, "generation_config.json")
             if os.path.isfile(stale_config_path):
@@ -319,8 +502,6 @@ class BaseModelMerger(ABC):
         meta_path = os.path.join(self.config.local_dir, "lora_train_meta.json")
         if not os.path.exists(meta_path):
             return None
-
-        import json
 
         try:
             with open(meta_path, encoding="utf-8") as f:
@@ -368,7 +549,6 @@ class BaseModelMerger(ABC):
         if len(lora_params_names) == 0:
             return None
 
-        import json
         from typing import OrderedDict
 
         import peft
@@ -452,11 +632,76 @@ class BaseModelMerger(ABC):
 
         return lora_path
 
+    def save_hf_config_and_tokenizer(
+        self,
+        *,
+        model=None,
+        export_dtype: Optional[torch.dtype] = None,
+    ) -> None:
+        """Save HF ``config.json``, ``generation_config.json``, custom remote-code files, processor, and tokenizer."""
+        target_dtype = export_dtype or self.export_dtype
+        cfg_to_save = _set_hf_config_dtype(self.model_config, target_dtype)
+        if hasattr(cfg_to_save, "auto_map") and cfg_to_save.auto_map and None in cfg_to_save.auto_map:
+            cfg_to_save.auto_map = {k: v for k, v in cfg_to_save.auto_map.items() if k is not None}
+        os.makedirs(self.config.target_dir, exist_ok=True)
+        if model is not None:
+            save_obj = model.get_base_model() if hasattr(model, "get_base_model") else model
+            is_remote = (
+                save_obj.is_remote_code()
+                if hasattr(save_obj, "is_remote_code")
+                else (getattr(save_obj, "_auto_class", None) is not None)
+            )
+            if is_remote:
+                custom_object_save(save_obj, self.config.target_dir, config=cfg_to_save)
+        cfg_to_save.save_pretrained(self.config.target_dir)
+        self.save_generation_config(self.config.target_dir)
+
+        processor = hf_processor(self.hf_model_config_path, trust_remote_code=self.config.trust_remote_code)
+        tokenizer = hf_tokenizer(self.hf_model_config_path, trust_remote_code=self.config.trust_remote_code)
+        if processor is not None:
+            print(f"Saving processor to {self.config.target_dir}")
+            processor.save_pretrained(self.config.target_dir)
+        if tokenizer is not None:
+            print(f"Saving tokenizer to {self.config.target_dir}")
+            tokenizer.save_pretrained(self.config.target_dir)
+
+    def save_streamed_hf_model_and_tokenizer(
+        self,
+        weights: Iterator[tuple[str, torch.Tensor]],
+        *,
+        model=None,
+        tied_aliases: Optional[set[str]] = None,
+        preserved_names: Optional[set[str]] = None,
+        max_shard_bytes: int = 5 * 1024**3,
+    ) -> None:
+        """Stream merged ``(name, tensor)`` pairs to sharded safetensors in ``self.export_dtype``."""
+        target_dtype = self.export_dtype
+        skip_tied = tied_aliases or set()
+        keep_dtype = preserved_names or set()
+
+        os.makedirs(self.config.target_dir, exist_ok=True)
+        exported = 0
+        with SafetensorsShardWriter(self.config.target_dir, max_shard_bytes=max_shard_bytes) as writer:
+            for name, tensor in weights:
+                if name in skip_tied:
+                    continue
+                if tensor.is_floating_point() and tensor.dtype != target_dtype and name not in keep_dtype:
+                    tensor = tensor.to(target_dtype)
+                writer.add(name, tensor)
+                exported += 1
+            writer.close()
+        print(f"Saved {exported} tensors ({target_dtype}) to {self.config.target_dir}")
+
+        self.save_hf_config_and_tokenizer(model=model, export_dtype=target_dtype)
+        validate_hf_model_output(self.config.target_dir)
+
     def save_hf_model_and_tokenizer(self, state_dict: dict[str, torch.Tensor]):
+        target_dtype = self.export_dtype
+        cfg_for_save = _set_hf_config_dtype(self.model_config, target_dtype)
         auto_model_class = self.get_transformers_auto_model_class()
         with init_empty_weights():
             model = auto_model_class.from_config(
-                self.model_config, torch_dtype=torch.bfloat16, trust_remote_code=self.config.trust_remote_code
+                cfg_for_save, torch_dtype=target_dtype, trust_remote_code=self.config.trust_remote_code
             )
         model.to_empty(device="cpu")
         model = self.patch_model_generation_config(model)
@@ -465,7 +710,7 @@ class BaseModelMerger(ABC):
         if lora_path:
             print(f"Saving lora adapter to {lora_path}")
 
-        drop_tied_target_keys(state_dict, model, self.model_config)
+        drop_tied_target_keys(state_dict, model, cfg_for_save)
 
         print(f"Saving model to {self.config.target_dir}")
         refused_generation_config = False
@@ -519,8 +764,13 @@ class BaseModelMerger(ABC):
             raise ConnectionError("Network connection failed. Check your internet connection.") from e
 
         try:
-            # Attempt folder upload
-            api.upload_folder(folder_path=self.config.target_dir, repo_id=self.config.hf_upload_path, repo_type="model")
+            # Attempt folder upload, atomically deleting stale remote weight files not present in target_dir.
+            api.upload_folder(
+                folder_path=self.config.target_dir,
+                repo_id=self.config.hf_upload_path,
+                repo_type="model",
+                delete_patterns=list(_REMOTE_WEIGHT_DELETE_PATTERNS),
+            )
         except HfHubHTTPError as e:
             if e.response.status_code == 401:
                 raise PermissionError("Authentication failed during upload. Token may have expired.") from e
