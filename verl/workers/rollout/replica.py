@@ -106,6 +106,20 @@ class RolloutMode(Enum):
     STANDALONE = "standalone"
 
 
+class _RolloutWorkerClass(RayClassWithInitArgs):
+    """Apply the interpreter after RayWorkerGroup builds each rank's environment."""
+
+    def __init__(self, cls, *, py_executable: str, **kwargs):
+        super().__init__(cls, **kwargs)
+        self.py_executable = py_executable
+
+    def update_options(self, options: dict):
+        if "runtime_env" in options:
+            env = {**options["runtime_env"], "py_executable": self.py_executable}
+            options = {**options, "runtime_env": env}
+        super().update_options(options)
+
+
 class RolloutReplica(ABC):
     """Rollout replica is an individual server instance, which may be deployed on single or multiple nodes.
     It is equivalent to launch server in each node with command line:
@@ -345,18 +359,32 @@ class RolloutReplica(ABC):
         await self.prepare_standalone(resource_pool)
         await self.launch_servers()
 
+    def get_runtime_env(self, runtime_env: dict) -> dict:
+        """Select Python only for new rollout actors. Hybrid workers are borrowed."""
+        runtime = getattr(self.config, "runtime", None)
+        executable = getattr(runtime, "py_executable", None)
+        if executable is None:
+            return runtime_env
+        inherited = ray.get_runtime_context().runtime_env
+        for key in ("pip", "conda", "uv"):
+            if inherited.get(key) is not None or runtime_env.get(key) is not None:
+                raise ValueError(f"rollout.runtime.py_executable conflicts with runtime_env.{key}")
+        return {**runtime_env, "py_executable": executable}
+
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
         """Get rollout worker actor class for colocated and standalone mode."""
         from verl.checkpoint_engine.base import CheckpointEngineWorker
 
-        rollout_worker_actor_cls = ray.remote(CheckpointEngineWorker)
-
-        return RayClassWithInitArgs(
-            cls=rollout_worker_actor_cls,
-            rollout_config=self.config,
-            model_config=self.model_config,
-            replica_rank=self.replica_rank,
-        )
+        worker_args = {
+            "cls": ray.remote(CheckpointEngineWorker),
+            "rollout_config": self.config,
+            "model_config": self.model_config,
+            "replica_rank": self.replica_rank,
+        }
+        py_executable = self.get_runtime_env({}).get("py_executable")
+        if py_executable is None:
+            return RayClassWithInitArgs(**worker_args)
+        return _RolloutWorkerClass(py_executable=py_executable, **worker_args)
 
     @abstractmethod
     async def launch_servers(self):

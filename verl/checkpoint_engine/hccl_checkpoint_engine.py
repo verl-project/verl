@@ -15,12 +15,11 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import AsyncGenerator, Generator
+from typing import TYPE_CHECKING, AsyncGenerator, Generator
 
 import ray
 import torch
 import zmq
-from vllm.distributed.utils import StatelessProcessGroup
 
 from verl.checkpoint_engine.base import (
     CheckpointEngine,
@@ -31,6 +30,9 @@ from verl.checkpoint_engine.base import (
 )
 from verl.utils.distributed.distributed import stateless_init_process_group
 from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
+
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -59,7 +61,7 @@ class BroadcastOperation:
     def __init__(
         self,
         rank: int,
-        process_group: StatelessProcessGroup | str,
+        process_group: "PyHcclCommunicator",
         bucket: torch.Tensor,
         metadata: dict[str, TensorMeta],
         socket: zmq.Socket,

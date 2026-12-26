@@ -11,36 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from __future__ import annotations
+
 import argparse
 import asyncio
 import inspect
 import json
 import logging
 import os
+import sys
 import time
 import uuid
 import zlib
 from collections.abc import Mapping
 from pprint import pprint
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import ray
-import vllm.entrypoints.cli.serve
 from ray.actor import ActorHandle
-from vllm import SamplingParams
-from vllm.engine.arg_utils import AsyncEngineArgs
-from vllm.entrypoints.cli.serve import run_headless
-from vllm.entrypoints.openai.api_server import build_app, init_app_state
-from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
-from vllm.inputs import TokensPrompt
-from vllm.lora.request import LoRARequest
-from vllm.outputs import STREAM_FINISHED, RequestOutput
-from vllm.sampling_params import RequestOutputKind
-from vllm.usage.usage_lib import UsageContext
-from vllm.utils.argparse_utils import FlexibleArgumentParser
-from vllm.v1.engine.async_llm import AsyncLLM
-from vllm.v1.engine.exceptions import EngineDeadError
-from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
@@ -80,17 +68,13 @@ from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_sampled_logprobs,
     validate_topk_logprob_request,
 )
-from verl.workers.rollout.vllm.utils.vllm_utils import (
-    VLLM_LORA_INT_ID,
-    VLLM_LORA_NAME,
-    VLLM_LORA_PATH,
-    SuppressSignalInThread,
-    build_cli_args_from_config,
-    build_mtp_speculative_config,
-    extract_prompt_logprobs,
-    get_vision_placeholder_token_ids,
-    get_vllm_max_lora_rank,
-)
+
+# Ray inspects the server class in the controller, which may have no vLLM installation.
+if TYPE_CHECKING:
+    from vllm import SamplingParams
+    from vllm.lora.request import LoRARequest
+    from vllm.outputs import RequestOutput
+    from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 # vLLM args that verl sets from its own config, and the config that controls each one.
 # rollout.engine_kwargs.vllm passes everything else through but may not set these.
@@ -106,10 +90,6 @@ _VERL_MANAGED_VLLM_ARGS = {
 
 # Max wait for admissions already past the submission gate to reach the engine.
 _GATE_BARRIER_TIMEOUT_S = 60.0
-
-if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
-    get_encoding()
-
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -215,6 +195,14 @@ class vLLMHttpServer:
         os.environ["VERL_RAY_JOB_ID"] = ray.get_runtime_context().get_job_id()
 
         self.config = self._init_config(config)
+        runtime = getattr(self.config, "runtime", None)
+        if runtime is not None and runtime.py_executable is not None and sys.executable != runtime.py_executable:
+            raise RuntimeError(f"Expected rollout interpreter {runtime.py_executable}, got {sys.executable}")
+        if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
+            from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
+
+            get_encoding()
+
         self.model_config = self._init_model_config(model_config)
         self._validate_configs()
 
@@ -384,6 +372,15 @@ class vLLMHttpServer:
         self._pd_prefill_engine_id = prefill_engine_id
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
+        from vllm.engine.arg_utils import AsyncEngineArgs
+        from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+        from verl.workers.rollout.vllm.utils.vllm_utils import (
+            build_cli_args_from_config,
+            build_mtp_speculative_config,
+            get_vllm_max_lora_rank,
+        )
+
         if self.config.kv_cache_pool.enabled:
             materialize_mooncake_config(self.config, os.environ)
         if self.node_rank != 0:
@@ -605,6 +602,13 @@ class vLLMHttpServer:
             await self.run_headless(server_args)
 
     async def run_server(self, args: argparse.Namespace):
+        from vllm.engine.arg_utils import AsyncEngineArgs
+        from vllm.entrypoints.openai.api_server import build_app, init_app_state
+        from vllm.usage.usage_lib import UsageContext
+        from vllm.v1.engine.async_llm import AsyncLLM
+
+        from verl.workers.rollout.vllm.utils.vllm_utils import get_vision_placeholder_token_ids
+
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
@@ -663,6 +667,10 @@ class vLLMHttpServer:
 
     async def run_headless(self, args: argparse.Namespace):
         """Run headless server in a separate thread."""
+        from vllm.entrypoints.cli.serve import run_headless
+
+        from verl.workers.rollout.vllm.utils.vllm_utils import SuppressSignalInThread
+
         args.api_server_count = 0
 
         def run_headless_wrapper():
@@ -703,6 +711,18 @@ class vLLMHttpServer:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
         """
+        from vllm import SamplingParams
+        from vllm.inputs import TokensPrompt
+        from vllm.lora.request import LoRARequest
+        from vllm.sampling_params import RequestOutputKind
+
+        from verl.workers.rollout.vllm.utils.vllm_utils import (
+            VLLM_LORA_INT_ID,
+            VLLM_LORA_NAME,
+            VLLM_LORA_PATH,
+            extract_prompt_logprobs,
+        )
+
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,
@@ -1209,6 +1229,8 @@ class vLLMHttpServer:
 
     @property
     def _prometheus_logger(self) -> PrometheusStatLogger:
+        from vllm.v1.metrics.loggers import PrometheusStatLogger
+
         # vLLM has moved PrometheusStatLogger between logger_manager attributes.
         logger_manager = self.engine.logger_manager
         if logger_manager is None:
@@ -1438,6 +1460,9 @@ class vLLMHttpServer:
         queue = None
         admitted = False
         try:
+            from vllm.outputs import STREAM_FINISHED
+            from vllm.v1.engine.exceptions import EngineDeadError
+
             queue = await self.engine.add_request(
                 request_id,
                 prompt,
@@ -1665,6 +1690,8 @@ class vLLMHttpServer:
 
     def _get_cli_modules(self) -> list:
         """Return the list of CLI command modules used for argument parsing."""
+        import vllm.entrypoints.cli.serve
+
         return [vllm.entrypoints.cli.serve]
 
     def _get_cli_description(self) -> str:
@@ -1794,6 +1821,21 @@ class vLLMReplica(RolloutReplica):
         }
 
     async def launch_servers(self):
+        """Bound startup only for an explicit interpreter override."""
+        runtime = getattr(self.config, "runtime", None)
+        if runtime is None or runtime.py_executable is None:
+            return await self._launch_servers()
+        launch = asyncio.create_task(self._launch_servers())
+        try:
+            await asyncio.wait_for(launch, timeout=runtime.startup_timeout_s)
+        except asyncio.TimeoutError as exc:
+            if not launch.cancelled():
+                raise  # The server raised its own timeout.
+            raise TimeoutError(
+                f"Timed out launching vLLM replica {self.replica_rank} with {runtime.py_executable}"
+            ) from exc
+
+    async def _launch_servers(self):
         """Launch http server in each node."""
         assert len(self.workers) == self.world_size, (
             f"worker number {len(self.workers)} not equal to world size {self.world_size}"
@@ -1862,7 +1904,7 @@ class vLLMReplica(RolloutReplica):
                     node_id=node_id,
                     soft=False,
                 ),
-                runtime_env={"env_vars": env_vars},
+                runtime_env=self.get_runtime_env({"env_vars": env_vars}),
                 name=name,
                 max_concurrency=self.config.ray_actor_max_concurrency,
             ).remote(

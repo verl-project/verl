@@ -318,6 +318,10 @@ actor_rollout_ref:
     _target_: verl.workers.config.RolloutConfig
     name: ???
     mode: async
+    runtime:
+      _target_: verl.workers.config.RolloutRuntimeConfig
+      py_executable: null
+      startup_timeout_s: 600.0
     nnodes: 0
     n_gpus_per_node: ${oc.select:trainer.n_gpus_per_node,8}
     temperature: 1.0

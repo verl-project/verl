@@ -17,7 +17,7 @@ import sys
 import types
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -144,7 +144,8 @@ def _load_vllm_rollout_utils():
         spec = importlib.util.spec_from_file_location(module_name, module_path)
         module = importlib.util.module_from_spec(spec)
         assert spec is not None and spec.loader is not None
-        spec.loader.exec_module(module)
+        with patch("verl.workers.rollout.vllm.patch.npu_patch.apply_npu_vllm_patches"):
+            spec.loader.exec_module(module)
     finally:
         for name, prev in saved.items():
             if prev is None:

@@ -14,6 +14,7 @@
 import json
 import math
 import os
+import shlex
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -37,9 +38,36 @@ __all__ = [
     "ServerConfig",
     "PrometheusConfig",
     "RolloutConfig",
+    "RolloutRuntimeConfig",
     "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
 ]
+
+
+@dataclass
+class RolloutRuntimeConfig(BaseConfig):
+    """Interpreter for newly launched rollout processes. None preserves Ray inheritance."""
+
+    py_executable: str | None = None
+    startup_timeout_s: float = 600.0
+
+    def __post_init__(self):
+        timeout = self.startup_timeout_s
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, int | float)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("rollout.runtime.startup_timeout_s must be a finite positive number")
+
+        path = self.py_executable
+        if path is None:
+            return
+        # Ray accepts a command. Limit this interface to a single absolute path.
+        # Do not resolve symlinks: a venv's python often points at the base interpreter.
+        if not isinstance(path, str) or not path.startswith("/") or shlex.quote(path) != path:
+            raise ValueError("rollout.runtime.py_executable must be an absolute POSIX path without shell syntax")
 
 
 @dataclass
@@ -472,8 +500,45 @@ class RolloutConfig(BaseConfig):
 
     router_config_path: Optional[str] = None
 
+    runtime: RolloutRuntimeConfig = field(default_factory=RolloutRuntimeConfig)
+
+    def _validate_runtime(self) -> None:
+        if self.name != "vllm":
+            raise ValueError(f"rollout.runtime.py_executable requires rollout.name=vllm, got {self.name!r}")
+        if self.mode != "async":
+            raise ValueError(f"rollout.runtime.py_executable requires rollout.mode=async, got {self.mode!r}")
+        if self.disaggregation.get("enabled", False):
+            raise ValueError("rollout.runtime.py_executable does not support PD disaggregation")
+
+        # Only multiprocessing workers inherit the server interpreter on the supported launch path.
+        vllm_kwargs = (self.engine_kwargs or {}).get("vllm") or {}
+        executor_keys = ("distributed_executor_backend", "data_parallel_backend")
+        sharded_rdt = self.checkpoint_engine.get("backend") == "vllm_sharded_rdt"
+        for key, value in vllm_kwargs.items():
+            key = key.replace("-", "_")
+            if key in executor_keys and value not in (None, "mp"):
+                raise ValueError(f"rollout.runtime.py_executable requires vLLM {key}=mp, got {value!r}")
+            if key == "weight_transfer_config" and value is not None:
+                if not isinstance(value, Mapping):
+                    raise TypeError("rollout.engine_kwargs.vllm.weight_transfer_config must be a mapping")
+                sharded_rdt |= value.get("backend") == "sharded_rdt"
+        # vLLM implicitly switches to the Ray executor for sharded RDT weight transfer.
+        if sharded_rdt:
+            raise ValueError("rollout.runtime.py_executable does not support the sharded_rdt Ray executor")
+
     def __post_init__(self):
         """Validate the rollout config"""
+        # Direct callers can pass a mapping, while Hydra instantiates the nested target.
+        if not isinstance(self.runtime, RolloutRuntimeConfig):
+            if not isinstance(self.runtime, Mapping):
+                raise TypeError(
+                    f"rollout.runtime must be a mapping or RolloutRuntimeConfig, got {type(self.runtime).__name__}"
+                )
+            object.__setattr__(self, "runtime", RolloutRuntimeConfig(**self.runtime))
+
+        if self.runtime.py_executable is not None:
+            self._validate_runtime()
+
         # Deprecation warning for mode field - only async mode is supported
         if self.mode == "sync":
             raise ValueError(
