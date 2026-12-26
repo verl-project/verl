@@ -616,7 +616,8 @@ class TorchtitanEngineConfig(EngineConfig):
             ``pad_to_length_bucket`` tokens, so the packed shape only takes a handful of distinct
             values and torch.compile / kernel autotuning stop re-specializing every step. Only
             applies with ``use_remove_padding=True``. Under context parallelism the padded length
-            is additionally aligned to ``2 * context_parallel_size``. default False
+            is additionally aligned to ``2 * context_parallel_size``, and to
+            ``128 * context_parallel_size`` with the flex attention types. default False
         pad_to_length_bucket (int): Padding granularity in tokens on the packed sequence. Only
             read when ``pad_to_length=True``. default 1024
         strategy (str): Strategy to use for distributed training, default "torchtitan"
