@@ -331,6 +331,23 @@ def _sglang_pd_replica(
     return replica, spawned, port_calls, events
 
 
+def test_sglang_pd_metrics_include_decode_servers_without_routing_requests_to_them(monkeypatch):
+    monkeypatch.delenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", raising=False)
+    replica, spawned, _, _ = _sglang_pd_replica(3)
+    metrics = _load_functions(SGLANG_REPLICA, ["get_metrics_server_endpoints"], "SGLangPDReplica")
+    with pytest.raises(RuntimeError, match="metrics endpoints are not ready"):
+        metrics.get_metrics_server_endpoints(replica)
+
+    asyncio.run(replica.launch_servers())
+    requests = _load_functions(BASE_REPLICA, ["get_request_server_endpoints"], "RolloutReplica")
+    assert requests.get_request_server_endpoints(replica) == [("10.0.0.1:8000", spawned[0])]
+    assert metrics.get_metrics_server_endpoints(replica) == [
+        ("10.0.0.1:8000", {"replica": "3-prefill", "pd_role": "prefill", "pd_index": 0}),
+        ("10.0.0.1:8001", {"replica": "3-decode0", "pd_role": "decode", "pd_index": 0}),
+        ("10.0.0.1:8002", {"replica": "3-decode1", "pd_role": "decode", "pd_index": 1}),
+    ]
+
+
 @pytest.mark.parametrize("bootstrap_port", [None, 39500])
 def test_sglang_pd_launch_reserves_its_bootstrap_port_on_the_prefill_worker(monkeypatch, bootstrap_port):
     """The prefill server is launched first and every server is recorded before its engine
