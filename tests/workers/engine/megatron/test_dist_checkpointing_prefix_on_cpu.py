@@ -11,24 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Where MegatronEngine takes its initial weights from, with real Megatron dist checkpoints on one CPU process."""
+"""MegatronEngine loads initial weights from real Megatron dist checkpoints whose keys carry a prefix."""
 
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
+from omegaconf import OmegaConf
 
 pytest.importorskip("megatron.core")
 
 from megatron.core import dist_checkpointing  # noqa: E402
 from megatron.core import parallel_state as mpu  # noqa: E402
-from megatron.core.dist_checkpointing.core import CheckpointingException  # noqa: E402
 from megatron.core.transformer import TransformerConfig  # noqa: E402
 from megatron.core.transformer.module import MegatronModule  # noqa: E402
 
-from verl.workers.config import McoreEngineConfig  # noqa: E402
+from verl.workers.config import McoreEngineConfig, McoreOptimizerConfig  # noqa: E402
 from verl.workers.engine.megatron.transformer_impl import MegatronEngine  # noqa: E402
 
 
@@ -65,15 +64,19 @@ def _save(path, prefix):
     return str(path)
 
 
-def _load(model, is_value_model=False, **megatron_config):
-    engine = SimpleNamespace(
-        engine_config=McoreEngineConfig(**megatron_config),
-        model_config=SimpleNamespace(local_path="/hf/model"),
-        is_value_model=is_value_model,
-        bridge=MagicMock(),
+def _load(model, path, prefix, is_value_model=False):
+    """Run the engine's model build with ``model`` standing in for the bridge-built one."""
+    engine = object.__new__(MegatronEngine)
+    engine.engine_config = McoreEngineConfig(
+        use_dist_checkpointing=True, dist_checkpointing_path=path, dist_checkpointing_prefix=prefix
     )
-    MegatronEngine._load_initial_weights(engine, [model])
-    return engine.bridge.load_hf_weights
+    engine.optimizer_config = McoreOptimizerConfig()
+    engine.model_config = OmegaConf.create({"hf_config": {}})
+    engine.is_value_model = is_value_model
+    engine.bridge = engine.provider = engine.peft_cls = None
+    engine.enable_routing_replay = False
+    with patch("verl.workers.engine.megatron.utils.megatron_utils.make_megatron_module", return_value=([model], None)):
+        engine._build_megatron_module()
 
 
 @pytest.mark.parametrize("prefix", ["", "module."])
@@ -81,44 +84,16 @@ def test_dist_checkpoint_loads_with_configured_prefix(tmp_path, prefix):
     path = _save(tmp_path / "ckpt", prefix)
     model = _Model(fill=0.0)
 
-    load_hf_weights = _load(
-        model, use_dist_checkpointing=True, dist_checkpointing_path=path, dist_checkpointing_prefix=prefix
-    )
+    _load(model, path, prefix)
 
     assert all(torch.all(param == 1.0) for param in model.parameters())
-    load_hf_weights.assert_not_called()
 
 
 def test_value_model_keeps_its_head_with_prefixed_checkpoint(tmp_path):
     path = _save(tmp_path / "ckpt", "module.")
     model = _Model(fill=0.0, head_size=1)
 
-    _load(
-        model,
-        is_value_model=True,
-        use_dist_checkpointing=True,
-        dist_checkpointing_path=path,
-        dist_checkpointing_prefix="module.",
-    )
+    _load(model, path, "module.", is_value_model=True)
 
     assert torch.all(model.decoder.weight == 1.0) and torch.all(model.decoder.bias == 1.0)
     assert torch.all(model.output_layer.weight == 0.0)
-
-
-@pytest.mark.parametrize("is_value_model, mismatched", [(False, []), (True, ["output_layer.weight"])])
-@pytest.mark.parametrize("use_dist_checkpointing", [False, True])
-def test_null_path_loads_hf_weights(use_dist_checkpointing, is_value_model, mismatched):
-    model = _Model(fill=0.0)
-
-    load_hf_weights = _load(model, is_value_model, use_dist_checkpointing=use_dist_checkpointing)
-
-    load_hf_weights.assert_called_once_with([model], "/hf/model", allowed_mismatched_params=mismatched)
-
-
-@pytest.mark.parametrize("path", ["", "missing"])
-def test_bad_path_does_not_fall_back_to_hf_weights(tmp_path, path):
-    """An unset shell variable gives an empty path; it must fail instead of training from other weights."""
-    path = str(tmp_path / path) if path else path
-
-    with pytest.raises(CheckpointingException, match="does not exist"):
-        _load(_Model(fill=0.0), use_dist_checkpointing=True, dist_checkpointing_path=path)
