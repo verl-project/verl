@@ -374,6 +374,34 @@ class Qwen3XMLToolParser(ToolParser):
             return text, []
 
 
+def _parse_xml_arguments(
+    name: str, pairs: list[tuple[str, str]], tools: list[OpenAIFunctionToolSchema] | None
+) -> dict[str, Any]:
+    """Decode GLM, Seed, and MiniMax arguments, preserving explicitly typed strings."""
+    properties = {}
+    for tool in tools or []:
+        if tool.type == "function" and tool.function.name == name:
+            properties = tool.function.parameters.properties
+            break
+
+    arguments = {}
+    for key, raw_value in pairs:
+        key = key.strip()
+        value = raw_value.strip()
+        property_schema = properties.get(key)
+        # These templates write strings verbatim, so "10001" must stay a string. GLM and MiniMax render None as
+        # null (e.g. for an Optional[str] argument), so null still maps to None. Union types keep JSON decoding.
+        if property_schema is not None and property_schema.type == "string":
+            arguments[key] = None if value == "null" else value
+            continue
+
+        try:
+            arguments[key] = json.loads(value)
+        except Exception:
+            arguments[key] = value
+    return arguments
+
+
 @ToolParser.register("glm")
 class GLMToolParser(ToolParser):
     """Tool parser for GLM XML-style function calls."""
@@ -396,25 +424,17 @@ class GLMToolParser(ToolParser):
             return [token_id]
         return []
 
-    @staticmethod
-    def _convert_arg_value(raw_value: str) -> Any:
-        value = raw_value.strip()
-        try:
-            return json.loads(value)
-        except Exception:
-            return value
-
-    def _parse_tool_call(self, tool_call_text: str) -> FunctionCall:
+    def _parse_tool_call(
+        self, tool_call_text: str, tools: list[OpenAIFunctionToolSchema] | None = None
+    ) -> FunctionCall:
         first_arg_index = tool_call_text.find("<arg_key>")
         if first_arg_index < 0:
             name = tool_call_text.strip()
             arguments: dict[str, Any] = {}
         else:
             name = tool_call_text[:first_arg_index].strip()
-            arguments = {
-                key.strip(): self._convert_arg_value(value)
-                for key, value in self.arg_pair_regex.findall(tool_call_text[first_arg_index:])
-            }
+            pairs = self.arg_pair_regex.findall(tool_call_text[first_arg_index:])
+            arguments = _parse_xml_arguments(name, pairs, tools)
         return FunctionCall(name=name, arguments=json.dumps(arguments, ensure_ascii=False))
 
     @staticmethod
@@ -427,7 +447,6 @@ class GLMToolParser(ToolParser):
     async def extract_tool_calls(
         self, responses_ids: list[int], tools: list[OpenAIFunctionToolSchema] = None
     ) -> tuple[str, list[FunctionCall]]:
-        del tools
         loop = get_event_loop()
         text = await loop.run_in_executor(
             None,
@@ -440,7 +459,7 @@ class GLMToolParser(ToolParser):
         function_calls: list[FunctionCall] = []
         for match in matches:
             try:
-                function_calls.append(self._parse_tool_call(match))
+                function_calls.append(self._parse_tool_call(match, tools))
             except Exception as e:
                 logger.error(f"Failed to decode GLM tool call: {e}")
 
@@ -461,31 +480,22 @@ class SeedToolParser(ToolParser):
         self.function_regex = regex.compile(r"<function=([^>\n]+)>\s*(.*?)</function>", regex.DOTALL)
         self.parameter_regex = regex.compile(r"<parameter=([^>\n]+)>(.*?)</parameter>", regex.DOTALL)
 
-    @staticmethod
-    def _convert_parameter_value(raw_value: str) -> Any:
-        value = raw_value.strip()
-        try:
-            return json.loads(value)
-        except Exception:
-            return value
-
-    def _parse_tool_call(self, tool_call_text: str) -> FunctionCall | None:
+    def _parse_tool_call(
+        self, tool_call_text: str, tools: list[OpenAIFunctionToolSchema] | None = None
+    ) -> FunctionCall | None:
         match = self.function_regex.search(tool_call_text)
         if not match:
             return None
 
         name = match.group(1).strip()
         body = match.group(2)
-        arguments = {
-            key.strip(): self._convert_parameter_value(value) for key, value in self.parameter_regex.findall(body)
-        }
+        arguments = _parse_xml_arguments(name, self.parameter_regex.findall(body), tools)
         return FunctionCall(name=name, arguments=json.dumps(arguments, ensure_ascii=False))
 
     @rollout_trace_op
     async def extract_tool_calls(
         self, responses_ids: list[int], tools: list[OpenAIFunctionToolSchema] = None
     ) -> tuple[str, list[FunctionCall]]:
-        del tools
         loop = get_event_loop()
         text = await loop.run_in_executor(
             None,
@@ -497,7 +507,7 @@ class SeedToolParser(ToolParser):
         function_calls: list[FunctionCall] = []
         for match in self.tool_call_regex.findall(text):
             try:
-                function_call = self._parse_tool_call(match)
+                function_call = self._parse_tool_call(match, tools)
                 if function_call is not None:
                     function_calls.append(function_call)
             except Exception as e:
@@ -519,28 +529,20 @@ class MiniMaxToolParser(ToolParser):
         self.invoke_regex = regex.compile(r'<invoke name="([^"]+)">\s*(.*?)</invoke>', regex.DOTALL)
         self.parameter_regex = regex.compile(r'<parameter name="([^"]+)">(.*?)</parameter>', regex.DOTALL)
 
-    @staticmethod
-    def _convert_parameter_value(raw_value: str) -> Any:
-        value = raw_value.strip()
-        try:
-            return json.loads(value)
-        except Exception:
-            return value
-
-    def _parse_tool_calls(self, tool_call_text: str) -> list[FunctionCall]:
+    def _parse_tool_calls(
+        self, tool_call_text: str, tools: list[OpenAIFunctionToolSchema] | None = None
+    ) -> list[FunctionCall]:
         function_calls: list[FunctionCall] = []
         for name, body in self.invoke_regex.findall(tool_call_text):
-            arguments = {
-                key.strip(): self._convert_parameter_value(value) for key, value in self.parameter_regex.findall(body)
-            }
-            function_calls.append(FunctionCall(name=name.strip(), arguments=json.dumps(arguments, ensure_ascii=False)))
+            name = name.strip()
+            arguments = _parse_xml_arguments(name, self.parameter_regex.findall(body), tools)
+            function_calls.append(FunctionCall(name=name, arguments=json.dumps(arguments, ensure_ascii=False)))
         return function_calls
 
     @rollout_trace_op
     async def extract_tool_calls(
         self, responses_ids: list[int], tools: list[OpenAIFunctionToolSchema] = None
     ) -> tuple[str, list[FunctionCall]]:
-        del tools
         loop = get_event_loop()
         text = await loop.run_in_executor(
             None,
@@ -552,7 +554,7 @@ class MiniMaxToolParser(ToolParser):
         function_calls: list[FunctionCall] = []
         for match in self.tool_call_regex.findall(text):
             try:
-                function_calls.extend(self._parse_tool_calls(match))
+                function_calls.extend(self._parse_tool_calls(match, tools))
             except Exception as e:
                 logger.error(f"Failed to decode MiniMax tool call: {e}")
 
