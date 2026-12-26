@@ -49,7 +49,15 @@ from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.protocol import DataProto
 from verl.trainer.distillation import is_distillation_enabled
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
-from verl.utils.distributed.ray_utils import auto_await, get_event_loop
+from verl.utils.distributed.ray_utils import (
+    assign_loop_worker_nodes,
+    auto_await,
+    available_cpu_per_node,
+    get_event_loop,
+    get_loop_worker_node_resource,
+    loop_worker_node_affinity_resources,
+    schedulable_loop_worker_node_ids,
+)
 from verl.utils.logger.rollout_trace import (
     RolloutTraceConfig,
     rollout_trace_attr,
@@ -1329,17 +1337,34 @@ class AgentLoopManager:
         self.agent_loop_workers = []
         num_workers = self.rollout_config.agent.num_workers
 
-        node_ids = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("CPU", 0) > 0]
+        # Restrict candidate nodes to this job's node group when configured, so a
+        # shared/heterogeneous cluster never round-robins a worker onto a foreign
+        # node that lacks this job's runtime. See VERL_LOOP_WORKER_NODE_RESOURCE.
+        node_resource = get_loop_worker_node_resource()
+        node_ids = schedulable_loop_worker_node_ids(node_resource)
+        worker_resources = loop_worker_node_affinity_resources(node_resource)
+        num_cpus_per_worker = self.rollout_config.agent.num_cpus_per_worker
+        # Spread workers toward the nodes with the most available CPU so they do
+        # not all pile onto node_ids[0]; falls back to round-robin when Ray does
+        # not report per-node availability.
+        node_assignments = assign_loop_worker_nodes(
+            node_ids, num_workers, available_cpu_per_node(), num_cpus_per_worker
+        )
         for i in range(num_workers):
-            # Round-robin scheduling over the all nodes
-            node_id = node_ids[i % len(node_ids)]
+            node_id = node_assignments[i]
+            options = {
+                "name": f"agent_loop_worker_{i}" + f"_{uuid4().hex[:8]}",
+                "num_cpus": num_cpus_per_worker,
+                # Spill keeps a worker placeable when its preferred node is full;
+                # the node-group resource below still bounds where it may land.
+                "scheduling_strategy": ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
+                    node_id=node_id, soft=True, _spill_on_unavailable=True
+                ),
+            }
+            if worker_resources is not None:
+                options["resources"] = worker_resources
             self.agent_loop_workers.append(
-                self.agent_loop_workers_class.options(
-                    name=f"agent_loop_worker_{i}" + f"_{uuid4().hex[:8]}",
-                    scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
-                        node_id=node_id, soft=True
-                    ),
-                ).remote(
+                self.agent_loop_workers_class.options(**options).remote(
                     self.config,
                     self.llm_client,
                     self.teacher_client,
