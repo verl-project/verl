@@ -1107,7 +1107,8 @@ def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monk
     t1._compute_old_log_prob("b0", {})
     assert calls == [("super", 0)]
 
-    # parameter_sync_step > 1: snapshot 0 is saved at trigger 0 and restored at trigger 1.
+    # parameter_sync_step > 1: snapshot 0 is saved at trigger 0, restored at trigger 1,
+    # and released right after restore on the final trigger step.
     calls.clear()
     t2 = make_stub(parameter_sync_step=2)
     t2.local_trigger_step = 0
@@ -1119,10 +1120,101 @@ def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monk
         ("super", 0),
         ("save", 1),
         ("restore", 0),
+        ("clear", 0),
         ("super", 1),
         ("restore", 1),
         ("clear", 1),
     ]
+    assert t2._has_pi_old_snapshot is False
+
+    # parameter_sync_step == 4: slot 0 stays retained across triggers 1 and 2, cleared only on trigger 3.
+    calls.clear()
+    t4 = make_stub(parameter_sync_step=4)
+    for step in range(4):
+        t4.local_trigger_step = step
+        t4._compute_old_log_prob(f"b{step}", {})
+    assert [c for c in calls if c == ("clear", 0)] == [("clear", 0)]
+    assert calls == [
+        ("save", 0),
+        ("super", 0),
+        ("save", 1),
+        ("restore", 0),
+        ("super", 1),
+        ("restore", 1),
+        ("clear", 1),
+        ("save", 2),
+        ("restore", 0),
+        ("super", 2),
+        ("restore", 2),
+        ("clear", 2),
+        ("save", 3),
+        ("restore", 0),
+        ("clear", 0),
+        ("super", 3),
+        ("restore", 3),
+        ("clear", 3),
+    ]
+    assert t4._has_pi_old_snapshot is False
+
+    # bypass_mode=True: zero CPU snapshot calls.
+    calls.clear()
+    tb = make_stub(parameter_sync_step=4, bypass_mode=True)
+    for step in range(4):
+        tb.local_trigger_step = step
+        tb._compute_old_log_prob(f"b{step}", {})
+    assert calls == [("super", 0), ("super", 1), ("super", 2), ("super", 3)]
+
+    # Early exit before final trigger step: on_step_end() frees slot 0 once and subsequent calls are no-ops.
+    calls.clear()
+    te = make_stub(parameter_sync_step=4)
+    te.curr_step_profile = False
+    te.hybrid_rollout_config = SimpleNamespace(enable_switch=False)
+    te.standalone_checkpoint_manager = SimpleNamespace(update_weights=lambda step: {})
+    te.global_steps = 1
+    te.total_training_steps = 2
+    te.timing_raw = {}
+    te.local_trigger_step = 0
+    te._compute_old_log_prob("b0", {})
+    te.local_trigger_step = 1
+    te._compute_old_log_prob("b1", {})
+    assert te._has_pi_old_snapshot is True
+    assert ("clear", 0) not in calls
+    te.on_step_end()
+    te.on_step_end()
+    assert [c for c in calls if c == ("clear", 0)] == [("clear", 0)]
+    assert te._has_pi_old_snapshot is False
+
+
+def test_separate_async_step_releases_pi_old_snapshot_on_exception(monkeypatch):
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        trainer_module.PPOTrainer,
+        "_compute_old_log_prob",
+        lambda self, batch, metrics: calls.append(("super", self.local_trigger_step)) or batch,
+    )
+
+    def failing_super_step(self, metrics, timing_raw):
+        self.local_trigger_step = 0
+        self._compute_old_log_prob("b0", metrics)
+        raise RuntimeError("exhausted mid-cycle")
+
+    monkeypatch.setattr(trainer_module.PPOTrainer, "step", failing_super_step)
+
+    trainer = object.__new__(PPOTrainerSeparateAsync)
+    trainer.config = OmegaConf.create({"algorithm": {"rollout_correction": {"bypass_mode": False}}})
+    trainer.parameter_sync_step = 4
+    trainer._has_pi_old_snapshot = False
+    trainer.actor_rollout_wg = SimpleNamespace(
+        save_model_to_cpu=lambda slot: calls.append(("save", slot)),
+        restore_model_from_cpu=lambda slot: calls.append(("restore", slot)),
+        clear_cpu_model=lambda slot: calls.append(("clear", slot)),
+    )
+
+    with pytest.raises(RuntimeError, match="exhausted mid-cycle"):
+        trainer.step({}, {})
+
+    assert calls == [("save", 0), ("super", 0), ("clear", 0)]
+    assert trainer._has_pi_old_snapshot is False
 
 
 def test_detach_actor_worker_delegates_cpu_snapshot_to_engine(monkeypatch):
@@ -1150,6 +1242,19 @@ def test_detach_actor_worker_delegates_cpu_snapshot_to_engine(monkeypatch):
     engine.weight = 99
     worker.restore_model_from_cpu(0)
     assert engine.weight == 10
+    # Overwriting slot 0 must pop the previous entry before allocating the new snapshot.
+    saw_empty_slot: list[bool] = []
+    orig_save = engine.save_model_to_cpu
+
+    def checking_save():
+        saw_empty_slot.append(0 not in worker.cpu_saved_models)
+        return orig_save()
+
+    engine.save_model_to_cpu = checking_save
+    engine.weight = 42
+    worker.save_model_to_cpu(0)
+    assert saw_empty_slot == [True]
+    assert worker.cpu_saved_models[0] == ("snap", 42)
     worker.clear_cpu_model(0)
     assert 0 not in worker.cpu_saved_models
 

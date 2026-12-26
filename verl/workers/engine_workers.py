@@ -991,6 +991,8 @@ class DetachActorWorker(ActorRolloutRefWorker):
         if not hasattr(self, "cpu_saved_models"):
             self.cpu_saved_models = {}
 
+        # Release any previous snapshot in this slot before allocating the new copy.
+        self.cpu_saved_models.pop(n, None)
         self.cpu_saved_models[n] = self.actor.engine.save_model_to_cpu()
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
