@@ -34,7 +34,12 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
 from verl.trainer.ppo.score_centering import score_centering_ppo_loss
-from verl.utils.distributed.device import get_device_name, get_torch_device, set_expandable_segments
+from verl.utils.distributed.device import (
+    get_device_name,
+    get_expandable_segments_config,
+    get_torch_device,
+    set_expandable_segments,
+)
 from verl.utils.distributed.distributed import initialize_global_process_group_ray, set_numa_affinity
 from verl.utils.logger.metric import Metric
 from verl.utils.logger.tracking import RLInsightLogger
@@ -870,9 +875,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 )
             is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False))
             if is_colocated:
+                restore_expandable_segments = get_expandable_segments_config()
                 set_expandable_segments(False)
-                get_torch_device().empty_cache()
             try:
+                if is_colocated:
+                    get_torch_device().empty_cache()
                 if getattr(self.checkpoint_engine, "requires_engine", False) or getattr(
                     self.checkpoint_engine, "send_weights_takes_engine", False
                 ):
@@ -890,69 +897,75 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                         await asyncio.to_thread(torch.distributed.barrier)
             finally:
                 if is_colocated:
-                    set_expandable_segments(True)
+                    set_expandable_segments(restore_expandable_segments)
             return metrics or {}
 
+        restore_expandable_segments = get_expandable_segments_config()
         set_expandable_segments(False)
-        get_torch_device().empty_cache()
-        log_gpu_memory_usage("Before resume weights", logger=logger)
+        try:
+            get_torch_device().empty_cache()
+            log_gpu_memory_usage("Before resume weights", logger=logger)
 
-        # 1. resume rollout memory (weights were released during sleep)
-        # sleep_level=1 (adapter mode) in SGLang never released weights, so do not resume them.
-        # vLLM is different: its level-1 sleep goes through CuMemAllocator.sleep(offload_tags=("weights",))
-        is_sglang = self.config.rollout.get("name", "") == "sglang"
-        if is_sglang:
-            resume_weights = self.config.rollout.free_cache_engine and getattr(self.rollout, "sleep_level", 2) != 1
-        else:
-            # vLLM: level-1 sleep still unmaps weights → must resume.
-            resume_weights = self.config.rollout.free_cache_engine
-        if resume_weights:
-            await self.rollout.resume(tags=["weights"])
-        log_gpu_memory_usage("After resume weights", logger=logger)
+            # 1. resume rollout memory (weights were released during sleep)
+            # sleep_level=1 (adapter mode) in SGLang never released weights, so do not resume them.
+            # vLLM is different: its level-1 sleep goes through CuMemAllocator.sleep(offload_tags=("weights",))
+            is_sglang = self.config.rollout.get("name", "") == "sglang"
+            if is_sglang:
+                resume_weights = self.config.rollout.free_cache_engine and getattr(self.rollout, "sleep_level", 2) != 1
+            else:
+                # vLLM: level-1 sleep still unmaps weights → must resume.
+                resume_weights = self.config.rollout.free_cache_engine
+            if resume_weights:
+                await self.rollout.resume(tags=["weights"])
+            log_gpu_memory_usage("After resume weights", logger=logger)
 
-        # 2. determine if we need a base weight sync (adapter path only)
-        per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
-        )
-
-        do_lora_base_sync = (
-            not self.peft_merge and peft_config is not None and (self.lora_resync_base or not self.base_sync_done)
-        )
-
-        # 3. sync weights: For SGLang, we need base first (when needed), then adapter/merged
-        if do_lora_base_sync:
-            # The FSDP exporter rejects layered_summon for a base export; Megatron ignores the flag.
-            per_tensor_param_base, _base_peft_config = self.actor.engine.get_per_tensor_param(
-                layered_summon=self.layered_summon, base_sync_done=False
+            # 2. determine if we need a base weight sync (adapter path only)
+            per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+                layered_summon=self.layered_summon, base_sync_done=True
             )
+
+            do_lora_base_sync = (
+                not self.peft_merge and peft_config is not None and (self.lora_resync_base or not self.base_sync_done)
+            )
+
+            # 3. sync weights: For SGLang, we need base first (when needed), then adapter/merged
+            if do_lora_base_sync:
+                # The FSDP exporter rejects layered_summon for a base export; Megatron ignores the flag.
+                per_tensor_param_base, _base_peft_config = self.actor.engine.get_per_tensor_param(
+                    layered_summon=self.layered_summon, base_sync_done=False
+                )
+                await self.rollout.update_weights(
+                    per_tensor_param_base,
+                    peft_config=_base_peft_config,
+                    base_sync_done=False,
+                    global_steps=global_steps,
+                )
+
             await self.rollout.update_weights(
-                per_tensor_param_base, peft_config=_base_peft_config, base_sync_done=False, global_steps=global_steps
+                per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
             )
 
-        await self.rollout.update_weights(
-            per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
-        )
+            log_gpu_memory_usage("After update_weights", logger=logger)
 
-        log_gpu_memory_usage("After update_weights", logger=logger)
+            # 3. offload model to cpu
+            if self.actor.engine.is_param_offload_enabled:
+                self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
+            get_torch_device().synchronize()
+            get_torch_device().empty_cache()
+            log_gpu_memory_usage("After offload model to cpu", logger=logger)
 
-        # 3. offload model to cpu
-        if self.actor.engine.is_param_offload_enabled:
-            self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
-        get_torch_device().synchronize()
-        get_torch_device().empty_cache()
-        log_gpu_memory_usage("After offload model to cpu", logger=logger)
+            # 4. resume kv_cache
+            if self.config.rollout.free_cache_engine:
+                # All trainer ranks enter this naive sync path via ONE_TO_ALL. Wait for
+                # their offload and device cleanup before a leader wakes the rollout
+                # workers; local device synchronization alone cannot prevent OOM on peers.
+                await asyncio.to_thread(torch.distributed.barrier)
+                await self.rollout.resume(tags=["kv_cache"])
+            log_gpu_memory_usage("After resume kv_cache", logger=logger)
 
-        # 4. resume kv_cache
-        if self.config.rollout.free_cache_engine:
-            # All trainer ranks enter this naive sync path via ONE_TO_ALL. Wait for
-            # their offload and device cleanup before a leader wakes the rollout
-            # workers; local device synchronization alone cannot prevent OOM on peers.
-            await asyncio.to_thread(torch.distributed.barrier)
-            await self.rollout.resume(tags=["kv_cache"])
-        log_gpu_memory_usage("After resume kv_cache", logger=logger)
-
-        self.base_sync_done = True
-        set_expandable_segments(True)
+            self.base_sync_done = True
+        finally:
+            set_expandable_segments(restore_expandable_segments)
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):
