@@ -34,6 +34,7 @@ except ImportError:
     from torch.distributed._composable.fsdp import FSDPModule, register_fsdp_forward_method
 
 SUPPORTED_FUSED_BACKENDS = ("triton", "liger", "tilelang")
+FUSED_LCE_IGNORE_INDEX = -100
 
 # HF models where ``logits_scaling`` is a divisor: ``logits = logits / logits_scaling``
 # (or equivalently ``hidden_states = hidden_states / logits_scaling`` before ``lm_head``).
@@ -340,6 +341,93 @@ def resolve_effective_lce_params(
     return effective_temperature, effective_softcap
 
 
+def build_masked_unrolled_targets(
+    input_ids: torch.Tensor,
+    loss_mask: Optional[torch.Tensor],
+    data=None,
+    *,
+    ignore_index: int = FUSED_LCE_IGNORE_INDEX,
+) -> tuple[Optional[torch.Tensor], bool]:
+    """Mask non-supervised unrolled target IDs (prompts and tool observations) with ``ignore_index``.
+
+    Returns ``(masked_flat_ids, is_response_only_mask)`` when ``input_ids`` is a jagged
+    ``NestedTensor`` and ``loss_mask`` can be aligned to its sequence offsets, or ``(None, False)``
+    when no ``loss_mask`` is available (e.g. standalone forward calls without supervision masks).
+    """
+    if loss_mask is None or not input_ids.is_nested:
+        return None, False
+
+    flat_ids = input_ids.values()
+    offsets = input_ids.offsets().to(device=flat_ids.device, dtype=torch.long)
+    total_nnz = flat_ids.numel()
+    bsz = offsets.numel() - 1
+
+    if loss_mask.is_nested:
+        mask_offsets = loss_mask.offsets().to(device=flat_ids.device, dtype=torch.long)
+        if mask_offsets.numel() != offsets.numel():
+            return None, False
+        if torch.equal(mask_offsets, offsets):
+            flat_active = loss_mask.values().to(device=flat_ids.device, dtype=torch.bool)
+            masked_flat = torch.where(flat_active, flat_ids, torch.full_like(flat_ids, ignore_index))
+            return masked_flat, False
+
+        resp_lens = mask_offsets.diff()
+        flat_resp_mask = loss_mask.values().to(device=flat_ids.device, dtype=torch.bool)
+    else:
+        if loss_mask.ndim != 2 or loss_mask.shape[0] != bsz:
+            return None, False
+        resp_lens = None
+        if data is not None and "responses" in data and data["responses"].is_nested:
+            resp_lens = data["responses"].offsets().diff().to(device=flat_ids.device, dtype=torch.long)
+        elif (
+            data is not None
+            and "prompts" in data
+            and "attention_mask" in data
+            and not data["attention_mask"].is_nested
+            and not data["prompts"].is_nested
+        ):
+            prompt_width = data["prompts"].shape[1]
+            resp_lens = data["attention_mask"][:, prompt_width:].sum(dim=1, dtype=torch.long).to(flat_ids.device)
+        else:
+            return None, False
+
+        col_idx = torch.arange(loss_mask.shape[1], device=flat_ids.device).unsqueeze(0)
+        valid_slots = col_idx < resp_lens.unsqueeze(1)
+        flat_resp_mask = loss_mask.to(device=flat_ids.device, dtype=torch.bool)[valid_slots]
+
+    seq_lens = offsets.diff()
+    if bool(((resp_lens < 0) | (resp_lens > seq_lens)).any()):
+        return None, False
+
+    flat_active = torch.zeros(total_nnz, dtype=torch.bool, device=flat_ids.device)
+    total_resp = flat_resp_mask.numel()
+    if total_resp > 0:
+        resp_offsets_prefix = torch.zeros(bsz, dtype=torch.long, device=flat_ids.device)
+        if bsz > 1:
+            resp_offsets_prefix[1:] = resp_lens[:-1].cumsum(dim=0)
+        sample_idx = torch.repeat_interleave(torch.arange(bsz, device=flat_ids.device), resp_lens)
+        within_resp = torch.arange(total_resp, device=flat_ids.device) - resp_offsets_prefix[sample_idx]
+        resp_starts = (offsets[1:] - resp_lens)[sample_idx]
+        flat_active[resp_starts + within_resp] = flat_resp_mask
+
+    masked_flat = torch.where(flat_active, flat_ids, torch.full_like(flat_ids, ignore_index))
+    return masked_flat, True
+
+
+def build_masked_target_nested_ids(
+    input_ids: torch.Tensor,
+    loss_mask: Optional[torch.Tensor],
+    data=None,
+    *,
+    ignore_index: int = FUSED_LCE_IGNORE_INDEX,
+) -> torch.Tensor:
+    """Build a jagged ``NestedTensor`` matching ``input_ids`` with non-loss tokens set to ``ignore_index``."""
+    masked_flat, _ = build_masked_unrolled_targets(input_ids, loss_mask, data=data, ignore_index=ignore_index)
+    if masked_flat is None:
+        return input_ids.clone()
+    return torch.nested.nested_tensor_from_jagged(masked_flat, offsets=input_ids.offsets())
+
+
 def fused_linear_cross_entropy_forward(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -351,6 +439,7 @@ def fused_linear_cross_entropy_forward(
     topk_labels: Optional[torch.LongTensor] = None,
     head_spec: Optional[LMHeadPostprocessSpec] = None,
     dist_process_group: Optional[dist.ProcessGroup] = None,
+    ignore_index: int = FUSED_LCE_IGNORE_INDEX,
     kernel_fn=None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """Unified engine entry point for model-agnostic ``linear_cross_entropy`` execution."""
@@ -368,11 +457,13 @@ def fused_linear_cross_entropy_forward(
             raise ValueError("topk_labels must have target_labels.shape as its leading dimensions")
         kernel_labels = torch.cat((target_labels.unsqueeze(-1), topk_labels), dim=-1)
 
-    kernel_kwargs = {"impl_backend": backend}
+    kernel_kwargs: dict = {"impl_backend": backend}
     if bias is not None:
         kernel_kwargs["bias"] = bias
     if effective_softcap is not None:
         kernel_kwargs["softcap"] = effective_softcap
+    if ignore_index != FUSED_LCE_IGNORE_INDEX:
+        kernel_kwargs["ignore_index"] = ignore_index
 
     all_log_probs, entropy = kernel_fn(
         hidden_states,
@@ -396,6 +487,7 @@ def _fsdp_lm_head_fused_forward(
     backend: str,
     topk_labels: Optional[torch.LongTensor] = None,
     head_spec: Optional[LMHeadPostprocessSpec] = None,
+    ignore_index: int = FUSED_LCE_IGNORE_INDEX,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     validate_hf_lm_head_module(self)
     weight = self.weight
@@ -419,6 +511,7 @@ def _fsdp_lm_head_fused_forward(
         bias=bias,
         topk_labels=topk_labels,
         head_spec=head_spec,
+        ignore_index=ignore_index,
     )
 
 
@@ -431,6 +524,7 @@ def fused_lm_head_forward(
     *,
     topk_labels: Optional[torch.LongTensor] = None,
     head_spec: Optional[LMHeadPostprocessSpec] = None,
+    ignore_index: int = FUSED_LCE_IGNORE_INDEX,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """Run fused LM-head projection inside an FSDP2 module's forward/backward lifecycle.
 
@@ -446,7 +540,7 @@ def fused_lm_head_forward(
             # wrapper must still complete the shared schedule. Bind its input
             # so every fused output reloads decoder activations before use.
             hidden_states = commit(hidden_states)
-    args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec)
+    args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec, ignore_index)
     if isinstance(lm_head, FSDPModule):
         if not hasattr(lm_head, "_verl_fused_forward"):
             lm_head._verl_fused_forward = MethodType(_fsdp_lm_head_fused_forward, lm_head)
@@ -456,8 +550,11 @@ def fused_lm_head_forward(
 
 
 __all__ = [
+    "FUSED_LCE_IGNORE_INDEX",
     "LMHeadPostprocessSpec",
     "SUPPORTED_FUSED_BACKENDS",
+    "build_masked_target_nested_ids",
+    "build_masked_unrolled_targets",
     "fused_linear_cross_entropy_forward",
     "fused_lm_head_forward",
     "resolve_and_validate_fused_backend",

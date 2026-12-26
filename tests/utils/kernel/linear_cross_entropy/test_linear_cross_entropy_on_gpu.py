@@ -1663,3 +1663,73 @@ def test_triton_does_not_grow_cuda_stack_limit():
         if prev_limit > default_stack_limit:
             torch.cuda.synchronize()
             libcuda.cuCtxSetLimit(cu_limit_stack_size, ctypes.c_size_t(prev_limit))
+
+
+@pytest.mark.parametrize("impl_backend", ["triton", "tilelang"])
+@pytest.mark.parametrize("topk", [1, 5])
+def test_linear_cross_entropy_ignore_index_skips_observation_tokens(impl_backend: str, topk: int):
+    """Verify ignore_index skips non-active (prompt/observation/padding) tokens in forward and backward."""
+    _require_backend(impl_backend)
+    torch.manual_seed(123 + topk)
+    num_tokens, hidden_size, vocab_size = 517, 128, 2053
+    hidden = (torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.2).requires_grad_()
+    weight = (torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.2).requires_grad_()
+    bias = (torch.randn(vocab_size, device=DEVICE_NAME, dtype=torch.float32) * 0.1).requires_grad_()
+
+    label_shape = (num_tokens,) if topk == 1 else (num_tokens, topk)
+    raw_labels = torch.randint(0, vocab_size, label_shape, device=DEVICE_NAME, dtype=torch.int64)
+    # Simulate multi-turn agentic trajectory: ~10% active response tokens interspersed with observation spans.
+    active_mask = torch.zeros(num_tokens, dtype=torch.bool, device=DEVICE_NAME)
+    active_mask[64:83] = True
+    active_mask[210:235] = True
+    active_mask[440:455] = True
+    labels = raw_labels.clone()
+    if topk == 1:
+        labels[~active_mask] = -100
+    else:
+        labels[~active_mask, 0] = -100
+
+    lp, ent = linear_cross_entropy(
+        hidden,
+        weight,
+        labels,
+        0.8,
+        bias=bias,
+        softcap=25.0,
+        ignore_index=-100,
+        impl_backend=impl_backend,
+    )
+
+    h_ref = hidden.detach().float().requires_grad_()
+    w_ref = weight.detach().float().requires_grad_()
+    b_ref = bias.detach().float().requires_grad_()
+    ref_lp, ref_ent = _reference_linear_cross_entropy(h_ref, w_ref, raw_labels, 0.8, bias=b_ref, softcap=25.0)
+    ref_lp = ref_lp * (active_mask if topk == 1 else active_mask.unsqueeze(-1))
+    ref_ent = ref_ent * active_mask
+
+    torch.testing.assert_close(lp, ref_lp, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(ent, ref_ent, atol=2e-2, rtol=2e-2)
+    assert torch.all(lp[~active_mask] == 0)
+    assert torch.all(ent[~active_mask] == 0)
+
+    # Pass non-zero upstream gradients even on ignored positions to ensure kernel ignores them.
+    dlp = torch.randn_like(lp) * 0.1
+    dent = torch.randn_like(ent) * 0.1
+    dh, dw, db = torch.autograd.grad((lp, ent), (hidden, weight, bias), (dlp, dent))
+    ref_dh, ref_dw, ref_db = torch.autograd.grad((ref_lp, ref_ent), (h_ref, w_ref, b_ref), (dlp, dent))
+
+    assert torch.all(dh[~active_mask] == 0)
+    torch.testing.assert_close(dh.float(), ref_dh, atol=2e-2, rtol=3e-2)
+    torch.testing.assert_close(dw.float(), ref_dw, atol=2e-2, rtol=3e-2)
+    torch.testing.assert_close(db.float(), ref_db, atol=2e-2, rtol=3e-2)
+
+    # All-ignored edge case (e.g., prompt-only Context-Parallel / Sequence-Parallel shard)
+    all_ignored = torch.full_like(labels, -100)
+    lp_zero, ent_zero = linear_cross_entropy(
+        hidden, weight, all_ignored, 0.8, bias=bias, softcap=25.0, impl_backend=impl_backend
+    )
+    assert torch.all(lp_zero == 0) and torch.all(ent_zero == 0)
+    dh_z, dw_z, db_z = torch.autograd.grad(
+        (lp_zero, ent_zero), (hidden, weight, bias), (torch.ones_like(lp_zero), torch.ones_like(ent_zero))
+    )
+    assert torch.all(dh_z == 0) and torch.all(dw_z == 0) and torch.all(db_z == 0)

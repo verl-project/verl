@@ -209,22 +209,25 @@ def _chunked_fp32_reference(
 
         lbl_2d = labels[start:end].unsqueeze(-1) if labels.ndim == 1 else labels[start:end]
         dlp_2d = dlp[start:end].unsqueeze(-1) if labels.ndim == 1 else dlp[start:end]
+        valid_c = lbl_2d[:, 0] != -100
+        safe_lbl_2d = lbl_2d.clamp_min(0)
 
         if tp_size == 1:
             lse = torch.logsumexp(logits_f, dim=-1)
-            t_logits = logits_f.gather(-1, lbl_2d)
-            lp_c = t_logits - lse.unsqueeze(-1)
+            t_logits = logits_f.gather(-1, safe_lbl_2d)
+            lp_c = (t_logits - lse.unsqueeze(-1)) * valid_c.unsqueeze(-1)
             probs = torch.softmax(logits_f, dim=-1)
             mean_logits = (probs * logits_f).sum(dim=-1)
-            ent_c = lse - mean_logits
+            ent_c = (lse - mean_logits) * valid_c
 
             dl_f = (
                 -dlp_2d.float().sum(dim=-1, keepdim=True)
                 - dent[start:end].float().unsqueeze(-1) * (logits_f - mean_logits.unsqueeze(-1))
             ) * probs
-            dl_f.scatter_add_(1, lbl_2d, dlp_2d.float())
+            dl_f.scatter_add_(1, safe_lbl_2d, dlp_2d.float())
             if temperature != 1.0:
                 dl_f.mul_(rcp_temp)
+            dl_f.mul_(valid_c.unsqueeze(-1))
             dh_c = dl_f @ w_f
         else:
             local_max = logits_f.max(dim=-1).values
@@ -234,8 +237,8 @@ def _chunked_fp32_reference(
             local_sum = exp_l.sum(dim=-1)
             local_wsum = (exp_l * logits_f).sum(dim=-1)
 
-            local_lbl = lbl_2d - rank * local_vocab_size
-            in_shard = (local_lbl >= 0) & (local_lbl < local_vocab_size)
+            local_lbl = safe_lbl_2d - rank * local_vocab_size
+            in_shard = valid_c.unsqueeze(-1) & (local_lbl >= 0) & (local_lbl < local_vocab_size)
             local_tl = torch.where(in_shard, logits_f.gather(-1, local_lbl.clamp(0, local_vocab_size - 1)), 0.0)
 
             packed = torch.cat([local_sum.unsqueeze(-1), local_wsum.unsqueeze(-1), local_tl], dim=-1)
@@ -244,8 +247,8 @@ def _chunked_fp32_reference(
 
             lse = global_max + torch.log(g_sum)
             mean_logits = g_wsum / g_sum
-            ent_c = lse - mean_logits
-            lp_c = g_tl - lse.unsqueeze(-1)
+            ent_c = (lse - mean_logits) * valid_c
+            lp_c = (g_tl - lse.unsqueeze(-1)) * valid_c.unsqueeze(-1)
 
             probs = exp_l / g_sum.unsqueeze(-1)
             dl_f = (
@@ -259,6 +262,7 @@ def _chunked_fp32_reference(
             )
             if temperature != 1.0:
                 dl_f.mul_(rcp_temp)
+            dl_f.mul_(valid_c.unsqueeze(-1))
             dh_c = dl_f @ w_f
             dist.all_reduce(dh_c, op=dist.ReduceOp.SUM, group=tp_group)
 
@@ -712,6 +716,16 @@ def _run_tp_worker(
         torch.manual_seed(args.seed + 200 + topk)
         label_shape = (args.num_tokens,) if topk == 1 else (args.num_tokens, topk)
         labels = torch.randint(0, args.vocab_size, label_shape, device=device, dtype=torch.int64)
+        if args.active_ratio < 1.0:
+            num_active = int(round(args.num_tokens * args.active_ratio))
+            active_mask = torch.zeros((args.num_tokens,), dtype=torch.bool, device=device)
+            if num_active > 0:
+                perm = torch.randperm(args.num_tokens, device=device)[:num_active]
+                active_mask[perm] = True
+            if topk == 1:
+                labels = torch.where(active_mask, labels, torch.full_like(labels, -100))
+            else:
+                labels[:, 0] = torch.where(active_mask, labels[:, 0], torch.full_like(labels[:, 0], -100))
         dlp = torch.randn(label_shape, device=device, dtype=torch.float32) * 0.1
         dent = torch.randn((args.num_tokens,), device=device, dtype=torch.float32) * 0.1
         if tp_group is not None:
@@ -733,7 +747,7 @@ def _run_tp_worker(
 
         for backend in args.backends:
             label_str = backend_display[backend]
-            if not _backend_available(backend, device_name):
+            if not _backend_available(backend, device_name) or (backend == "eager" and args.active_ratio < 1.0):
                 perf_records.append(
                     PerfRecord(
                         arch=arch, tp=tp_size, shape_str=shape_str, topk=topk, backend_label=label_str, skipped=True
@@ -848,8 +862,17 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Use torch.compile on FSDP Eager entropy (default: True on CUDA, False on NPU).",
     )
+    parser.add_argument(
+        "--active-ratio",
+        type=float,
+        default=1.0,
+        help="Fraction of active (non-ignored) tokens in [0.0, 1.0] (default: 1.0).",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
-    return parser.parse_args()
+    parsed = parser.parse_args()
+    if not (0.0 <= parsed.active_ratio <= 1.0):
+        parser.error(f"--active-ratio must be in [0.0, 1.0], got {parsed.active_ratio}")
+    return parsed
 
 
 def main() -> None:

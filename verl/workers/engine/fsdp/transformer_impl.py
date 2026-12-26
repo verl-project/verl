@@ -1191,6 +1191,22 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         # for compute the log_prob
         input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1)  # (1, total_nnz)
+        fused_shift_labels_rmpad = None
+        if use_fused_kernels:
+            from verl.workers.engine.fused_lm_head import FUSED_LCE_IGNORE_INDEX, build_masked_unrolled_targets
+
+            masked_flat, _ = build_masked_unrolled_targets(
+                input_ids,
+                micro_batch.get("loss_mask", None),
+                data=micro_batch,
+                ignore_index=FUSED_LCE_IGNORE_INDEX,
+            )
+            if masked_flat is not None:
+                fused_shift_labels_rmpad = torch.roll(masked_flat.unsqueeze(0), shifts=-1, dims=1)
+                if packed_cu_seqlens.numel() > 1:
+                    fused_shift_labels_rmpad[0, packed_cu_seqlens[1:] - 1] = FUSED_LCE_IGNORE_INDEX
+            else:
+                fused_shift_labels_rmpad = input_ids_rmpad_rolled.clone()
         topk_labels_rmpad = topk_labels.values().unsqueeze(0) if topk_labels is not None else None
 
         # Optional bucket-aligned packed length. This has to happen after the roll (which must
@@ -1203,6 +1219,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 input_ids_rmpad, position_ids_rmpad, static_pad_size
             )
             input_ids_rmpad_rolled, _ = pad_packed_inputs(input_ids_rmpad_rolled, None, static_pad_size)
+            if fused_shift_labels_rmpad is not None:
+                fused_shift_labels_rmpad, _ = pad_packed_inputs(
+                    fused_shift_labels_rmpad, None, static_pad_size, pad_value=FUSED_LCE_IGNORE_INDEX
+                )
             temperature_rmpad, _ = pad_packed_inputs(temperature_rmpad, None, static_pad_size, pad_value=1)
             if topk_labels_rmpad is not None:
                 topk_labels_rmpad = torch.nn.functional.pad(topk_labels_rmpad, (0, 0, 0, static_pad_size), value=0)
@@ -1231,6 +1251,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 position_ids_rmpad=None,
                 sp_size=self.ulysses_sequence_parallel_size,
             )
+            if fused_shift_labels_rmpad is not None:
+                fused_shift_labels_rmpad, _, _ = ulysses_pad_and_slice_inputs(
+                    fused_shift_labels_rmpad,
+                    position_ids_rmpad=None,
+                    sp_size=self.ulysses_sequence_parallel_size,
+                    pad_value=FUSED_LCE_IGNORE_INDEX,
+                )
 
             temperature_rmpad, _, _ = ulysses_pad_and_slice_inputs(
                 temperature_rmpad, position_ids_rmpad=None, sp_size=self.ulysses_sequence_parallel_size, pad_value=1
@@ -1277,7 +1304,11 @@ class FSDPEngineWithLMHead(FSDPEngine):
             # `torch.roll` on the local SP shard, which would wrap around the
             # shard boundary rather than the global sequence (issue #6068). This
             # mirrors what the veomni engine already does for fused kernels.
-            extra_args["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+            extra_args["shift_labels"] = (
+                fused_shift_labels_rmpad
+                if fused_shift_labels_rmpad is not None
+                else output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+            )
             if topk_labels_rmpad is not None:
                 extra_args["topk_labels"] = topk_labels_rmpad
 
