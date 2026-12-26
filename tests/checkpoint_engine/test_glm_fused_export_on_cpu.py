@@ -289,6 +289,72 @@ def test_glm_fused_delta_snapshot_not_advanced_on_failure(monkeypatch, _gloo_wor
 
 
 @pytest.mark.parametrize("fusion", _FUSIONS)
+def test_ascend_batch_preserves_glm_group_boundary_and_retry(monkeypatch, _gloo_world1, fusion):
+    from verl.workers.engine.megatron.utils import delta_export as de
+    from verl.workers.engine.megatron.utils import sparse_batch as sb
+
+    engine, weights, calls = _engine_and_weights(monkeypatch, fusion)
+    tasks = engine.bridge.get_conversion_tasks(None)
+    prefix = []
+    for i in range(2):
+        task = copy(tasks[1])
+        task.global_param_name = f"prefix.{i}.weight"
+        task.mapping = copy(task.mapping)
+        task.mapping.hf_param = f"model.{task.global_param_name}"
+        task.param_weight = task.param_weight.clone()
+        prefix.append(task)
+    tasks[:0] = prefix
+
+    prepared = []
+    submissions = []
+
+    def submit(inputs, *, index_dtype, metrics, sort_order):
+        names = [next(iter(plan.outputs)) for plan, _, _ in inputs]
+        submissions.append(names)
+        out = [{name: (idx.to(index_dtype), vals)} for name, (_, idx, vals) in zip(names, inputs, strict=True)]
+        return SimpleNamespace(finish=lambda: out)
+
+    def prepare(index, cache):
+        prepared.extend(rec.megatron_name for rec in index)
+        assert all(isinstance(rec, de.McoreParamExport) for rec in index)
+        monkeypatch.setattr(de, "_coordinate_mapping_types", lambda: (_FakeNormMapping, (_FakeNormMapping,)))
+        de.prepare_sparse_delta_plans(index, cache)
+        return sb.NpuSparseDeltaBatch(index, submit)
+
+    monkeypatch.setenv("VERL_MEGATRON_SPARSE_DELTA_EXPORT", "1")
+    monkeypatch.setattr(sb, "prepare_npu_sparse_delta_batch", prepare)
+    engine.prime_delta_snapshots()
+    assert prepared == [task.global_param_name for task in prefix] + [_NORM_SRC]
+
+    old = {name: snap.clone() for name, snap in engine._delta_shard_snap.items()}
+    for task in prefix:
+        task.param_weight[0] = 21
+    weights[0][0, 0] = 123
+    tasks[-2].param_weight[1] = 22  # norm is after the logical GLM group
+    calls.clear()
+    engine._fused_fail["armed"] = True
+    entries, _ = engine.get_per_tensor_param_delta_shard()
+    for task in prefix:
+        _check_delta(next(entries), (task.mapping.hf_param, (3,)), torch.tensor([0]), task.param_weight, None)
+    with pytest.raises(RuntimeError, match="injected fused export failure"):
+        next(entries)
+    assert submissions == [[task.mapping.hf_param for task in prefix]]
+    assert all(torch.equal(engine._delta_shard_snap[name], old[name]) for name in (*_SRC_NAMES, _NORM_SRC))
+
+    # Retry the same model state: the emitted prefix is empty; the GLM group
+    # and the ordinary row after it have not lost their changes.
+    entries, _ = engine.get_per_tensor_param_delta_shard()
+    *unchanged, glm, norm = list(entries)
+    assert [entry[0][0][0] for entry in unchanged] == [task.mapping.hf_param for task in prefix]
+    assert all(entry[2].tolist() == [0] for entry in unchanged)
+    target, _, widths = fusion
+    ref = _full_reference(weights, widths)
+    _check_delta(glm, (target, tuple(ref.shape)), torch.tensor([0]), ref, None)
+    _check_delta(norm, _NORM_SLOT, torch.tensor([1]), tasks[-2].param_weight, None)
+    assert submissions[-1] == [_NORM_SLOT[0]]
+
+
+@pytest.mark.parametrize("fusion", _FUSIONS)
 def test_glm_fused_hf_shard_two_rounds(monkeypatch, _gloo_world1, fusion):
     engine, weights, _ = _engine_and_weights(monkeypatch, fusion)
     target, _, widths = fusion
