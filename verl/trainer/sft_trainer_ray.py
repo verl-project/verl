@@ -14,6 +14,7 @@
 
 
 import os
+import time
 from functools import partial
 
 from tensordict.tensorclass import NonTensorData
@@ -332,8 +333,10 @@ class SFTTrainer:
                     self.training_client.start_profile()
 
                 # train for on batch
+                step_start_time = time.perf_counter()
                 output = self.training_client.train_batch(data)
                 output = output.get()
+                train_time += time.perf_counter() - step_start_time
 
                 if global_step == self.end_profile_step:
                     self.training_client.stop_profile()
