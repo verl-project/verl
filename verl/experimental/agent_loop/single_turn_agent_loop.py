@@ -16,7 +16,7 @@ import os
 from typing import Any
 from uuid import uuid4
 
-from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, register
+from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, record_prefill, register
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
 from verl.workers.rollout.replica import TokenOutput
@@ -78,6 +78,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
                 mm_processor_kwargs=mm_processor_kwargs,
                 priority=priority,
             )
+        record_prefill(metrics, prompt_ids, output.extra_fields)
         if metrics.get("num_preempted") is None:
             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
 
