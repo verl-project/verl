@@ -59,6 +59,7 @@ from .utils.veomni_utils import (
     load_veomni_optimizer,
     offload_veomni_model_to_cpu,
     offload_veomni_optimizer,
+    require_checkpoint_weights,
 )
 
 logger = logging.getLogger(__file__)
@@ -526,24 +527,25 @@ class VeOmniEngine(FSDPEngine):
 
         # Applies parallel strategies to the model.
         log_gpu_memory_usage("Before parallelize model", logger=logger)
-        module = build_parallelize_model(
-            module,
-            init_device=self.engine_config.init_device,
-            weights_path=self.model_config.local_path,
-            enable_reshard_after_forward=self.engine_config.enable_full_shard,
-            mixed_precision=veomni_mixed_precision_config,
-            low_precision_reduce_scatter_comm=self.engine_config.low_precision_reduce_scatter_comm,
-            enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
-            enable_fsdp_offload=self.engine_config.enable_fsdp_offload,
-            basic_modules=_get_veomni_fsdp_basic_modules(module, self.engine_config.basic_modules),
-            enable_reentrant=self.engine_config.enable_reentrant,
-            enable_forward_prefetch=self.engine_config.forward_prefetch,
-            broadcast_model_weights_from_rank0=self.engine_config.broadcast_model_weights_from_rank0,
-            extra_parallel_stream_load=self.engine_config.ep_sharded_stream_load,
-            fqn_to_index_mapping=load_safetensors_index(self.model_config.local_path),
-            freeze_ple_embeddings=self.engine_config.freeze_ple_embeddings,
-            frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
-        )
+        with require_checkpoint_weights(is_value_model=self.model_config.model_type == "value_model"):
+            module = build_parallelize_model(
+                module,
+                init_device=self.engine_config.init_device,
+                weights_path=self.model_config.local_path,
+                enable_reshard_after_forward=self.engine_config.enable_full_shard,
+                mixed_precision=veomni_mixed_precision_config,
+                low_precision_reduce_scatter_comm=self.engine_config.low_precision_reduce_scatter_comm,
+                enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
+                enable_fsdp_offload=self.engine_config.enable_fsdp_offload,
+                basic_modules=_get_veomni_fsdp_basic_modules(module, self.engine_config.basic_modules),
+                enable_reentrant=self.engine_config.enable_reentrant,
+                enable_forward_prefetch=self.engine_config.forward_prefetch,
+                broadcast_model_weights_from_rank0=self.engine_config.broadcast_model_weights_from_rank0,
+                extra_parallel_stream_load=self.engine_config.ep_sharded_stream_load,
+                fqn_to_index_mapping=load_safetensors_index(self.model_config.local_path),
+                freeze_ple_embeddings=self.engine_config.freeze_ple_embeddings,
+                frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
+            )
         log_gpu_memory_usage("After parallelize model", logger=logger)
 
         if not self.engine_config.forward_only:
