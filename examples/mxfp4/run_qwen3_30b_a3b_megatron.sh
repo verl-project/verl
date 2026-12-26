@@ -6,8 +6,9 @@
 # PRECISION=mxfp4 quantizes the rollout's experts only (no QAT); PRECISION=bf16 runs the same job in BF16, as
 # the baseline. MXFP4 covers the routed experts only: dense layers, lm_head, embeddings and routers stay in BF16.
 # The rollout serves the experts through vLLM's DeepGEMM FP4 MoE kernel, which needs SM100/SM120; the W4A16 experts
-# are left to vLLM's compressed-tensors MXFP4 MoE method, untested with verl. The defaults were tested on one 4xB300
-# node (4xB200 untested) and run without a validation set. See docs/low_precision/mxfp4_qat.md.
+# are left to vLLM's compressed-tensors MXFP4 MoE method, which needs a newer vLLM than verl locks and is untested with
+# verl on NVIDIA GPUs. The defaults were tested on one 4xB300 node (4xB200 untested) and run without a validation set.
+# See docs/low_precision/mxfp4_qat.md.
 
 set -xeuo pipefail
 export CUDA_DEVICE_MAX_CONNECTIONS=1
