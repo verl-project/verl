@@ -15,6 +15,7 @@
 import importlib.util
 import sys
 import types
+from collections import namedtuple
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock
@@ -1103,13 +1104,26 @@ def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local, i
     worker.device = torch.device("cpu")
     worker.model_runner = _FakeModelRunner(model)
     worker.model_runner.vllm_config.model_config = None
-    worker._rank_local_plan = bake.RankLocalPlan(scatters={name: bake.Scatter(name, 0, (2, 4), (4, 1))})
+    plan = bake.RankLocalPlan(scatters={name: bake.Scatter(name, 0, (2, 4), (4, 1))})
+    direct = sys.modules["vllm.model_executor.model_loader.reload.direct"]
+    direct.mark_loaded = Mock()
+    cfg = worker.model_runner.vllm_config
+    cfg.model_config = types.SimpleNamespace(model=str(_REPO_ROOT))
+    cfg.parallel_config = types.SimpleNamespace(tensor_parallel_size=2, pipeline_parallel_size=1)
+    cfg.lora_config = None
+    monkeypatch.setattr(bake, "bake", lambda *_: plan)
+    assert worker._get_box_source() is None  # Ordinary IPC must not prevent a later bake.
+    assert worker._get_box_source(for_layout=True) is not None
+    worker._rank_local_names = frozenset([name])
     monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
     worker.update_weights_from_ipc()
 
     expected = torch.ones(4, 4)
     if rank_local:
+        direct.mark_loaded.assert_called_once_with(model, name)
         expected[2:] = 0
+    else:
+        direct.mark_loaded.assert_not_called()
     param = model.model.layers[0].linear.weight
     assert (param.data_ptr(), param.shape, param.stride(), param.dtype) == original_layout
     torch.testing.assert_close(param, expected)
@@ -1117,6 +1131,333 @@ def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local, i
     assert events == (
         ["start_reload", "finish_reload"] if rank_local else ["start_reload", "load_full", "finish_reload"]
     )
+
+
+@pytest.mark.parametrize("warmup_slices", [False, True])
+def test_ipc_load_plan_switches_to_native_slices(monkeypatch, tmp_path, warmup_slices):
+    """Learn full metadata from either baked TP slices or a whole-tensor stream."""
+    events = []
+    _install_fake_reload(monkeypatch, events)
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_cuda_available", True)
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_npu_available", False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    reload = sys.modules["vllm.model_executor.model_loader.reload"]
+    reload.check_plannable = Mock()
+    direct = sys.modules[reload.__name__ + ".direct"]
+    direct.loadable_tensors = lambda model: model.named_parameters()
+    direct.mark_loaded = Mock()
+    base = types.ModuleType("vllm.distributed.weight_transfer.base")
+    base.ParamMeta = namedtuple("ParamMeta", "name dtype shape")
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+    ps = types.SimpleNamespace(get_tensor_model_parallel_rank=lambda: 2)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", types.SimpleNamespace(parallel_state=ps))
+
+    model = _ToyModel()
+    model.register_parameter("a", torch.nn.Parameter(torch.zeros(2)))
+    model.register_parameter("b", torch.nn.Parameter(torch.zeros(2)))
+    buffer = "model.layers.0.e_score_correction_bias"
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(model)
+    cfg = worker.model_runner.vllm_config
+    cfg.model_config = None
+    cfg.additional_config = {"use_load_plan": True}
+    cfg.parallel_config = types.SimpleNamespace(tensor_parallel_size=3, pipeline_parallel_size=1)
+    if warmup_slices:
+        from verl.workers.rollout import rank_local_bake
+
+        cfg.model_config = types.SimpleNamespace(model=str(tmp_path))
+        baked = rank_local_bake.RankLocalPlan(
+            slices={"a": {"full_shape": [6], "box": [[4, 2]]}},
+            scatters={"a": rank_local_bake.Scatter("a", 0, (2,), (1,))},
+        )
+        monkeypatch.setattr(rank_local_bake, "bake", Mock(return_value=baked))
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+
+    def plan_loads(target, metadata):
+        events.append("plan")
+        assert list(metadata) == [base.ParamMeta("a", torch.float32, (6,)), base.ParamMeta("b", torch.float32, (2,))]
+        box = ((4, 6),)  # half-open, with a nonzero offset
+        view = target.a.detach()
+        return types.SimpleNamespace(
+            get_boxes=lambda name: (box,) if name == "a" else (((0, 2),),),
+            get_dest=lambda name: [(box, view)] if name == "a" else None,
+            entries={"a": types.SimpleNamespace(writes=[types.SimpleNamespace(module="", tensor="a")])},
+        )
+
+    def copy_full(weights):
+        for name, tensor in weights:
+            getattr(model, name).data.copy_(tensor[4:] if name == "a" else tensor)
+
+    def load_planned(target, plan, weights):
+        events.append("planned")
+        copy_full(weights)
+
+    def load_weights(weights):
+        events.append("normal")
+        copy_full(weights)
+
+    model.load_weights = load_weights
+    reload.plan_loads = plan_loads
+    reload.load_planned = load_planned
+
+    class Receiver:
+        def __init__(self, **kwargs):
+            assert not kwargs["copy_bucket_views"]
+
+        def receive_weights(self, on_bucket_received):
+            bucket = torch.arange(6, dtype=dtype) + value
+            on_bucket_received([("a", bucket[4:] if sliced else bucket)], False)
+            on_bucket_received([("b", bucket[:2].fill_(-value)), (buffer, torch.ones(4))], True)
+            bucket.zero_()
+
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
+    dtype = torch.float32
+    if warmup_slices:
+        worker.get_weight_ownership()
+        with pytest.raises(RuntimeError, match="Unexpected warm-up shape for a"):
+            worker._box_source.apply([("a", torch.zeros(3))])
+        direct.mark_loaded.assert_not_called()
+    for value, expected in enumerate(
+        [
+            ["normal"] if warmup_slices else ["normal", "normal"],
+            ["plan", "planned"] if warmup_slices else ["plan", "planned", "planned"],
+            ["planned"],
+            ["plan", "planned"],
+            ["planned", "planned"],  # trainer negotiated whole tensors
+        ],
+        start=1,
+    ):
+        layout = worker.get_weight_ownership()
+        assert layout.get("slices_pending", False) == (value <= 2)
+        if value <= 2 and not warmup_slices:
+            assert "slices" not in layout
+        else:
+            assert layout["slices"] == {"a": {"full_shape": [6], "box": [[4, 2]]}}
+        sliced = "slices" in layout and value != 5
+        if value == 4:
+            model.a.data = model.a.data.clone()
+        events.clear()
+        worker.update_weights_from_ipc()
+        assert events == ["start_reload", *expected, "finish_reload"]
+        torch.testing.assert_close(model.a, torch.arange(4, 6, dtype=torch.float32) + value)
+        torch.testing.assert_close(model.b, torch.full_like(model.b, -value))
+        torch.testing.assert_close(model.get_buffer(buffer), torch.ones(4))
+    # The sender can now rely on the advertised slices. Neither an incompatible
+    # slice nor a changed full weight can safely replace that manifest.
+    dtype = torch.float16
+    for sliced, reason in [(True, "slice a has dtype"), (False, "metadata changed for a")]:
+        events.clear()
+        with pytest.raises(RuntimeError, match=reason):
+            worker.update_weights_from_ipc()
+        assert events == ["start_reload"]  # No later loads or finish_reload.
+    if warmup_slices:
+        rank_local_bake.bake.assert_called_once_with(model, str(tmp_path))
+    assert direct.mark_loaded.call_count == (4 if warmup_slices else 2)
+    direct.mark_loaded.assert_called_with(model, "a")
+
+
+def test_plan_loads_source_with_explicit_metadata(monkeypatch):
+    """A pull receiver can supply a manifest without IPC or a warm-up update."""
+    _install_fake_reload(monkeypatch, [])
+    reload = sys.modules["vllm.model_executor.model_loader.reload"]
+    direct = sys.modules[reload.__name__ + ".direct"]
+    direct.loadable_tensors = lambda model: model.named_parameters()
+    model = _ToyModel()
+    target = model.model.layers[0].linear.weight.detach()
+    box = ((0, 4), (4, 8))
+    parts = {"skip": None, "fallback": (box,), "multi": (box,), "col": (box,), "reshape": (box,)}
+    dest = {
+        "fallback": None,
+        "multi": [(box, target), (box, target)],
+        "col": [(box, target)],
+        "reshape": [(box, torch.empty(2, 8).t())],
+    }
+    reload.plan_loads = Mock(return_value=types.SimpleNamespace(get_boxes=parts.get, get_dest=dest.get))
+    metadata = [types.SimpleNamespace(name=n, shape=(4, 8), dtype=torch.float32) for n in parts]
+    source = _vllm_rollout_utils.vllm_box_source.PlanLoadsSource(model, metadata)
+    assert source.pending and not source.slices
+    parts["col"] = None
+    source.begin()
+    # The first reload failed before end(). A retry may discover a new box.
+    parts["col"] = (box,)
+    source.begin()
+    assert source.pending
+    assert source.boxes == {"skip": None, "col": ((0, 4), (4, 4))}
+    assert source.slices == {"col": {"full_shape": [4, 8], "box": [[0, 4], [4, 4]]}}
+    assert source.targets()["col"].data_ptr() == target.data_ptr()
+    source.end()
+    assert not source.pending
+
+    # A trainer may still be sending the original offsets.
+    model.model.layers[0].linear.weight.data = target.clone()
+    parts["col"] = None
+    with pytest.raises(RuntimeError, match="slices changed"):
+        source.begin()
+
+
+def test_load_plan_slice_validates_checkpoint_dtype_before_copy(monkeypatch):
+    _install_fake_reload(monkeypatch, [])
+    reload = sys.modules["vllm.model_executor.model_loader.reload"]
+    direct = sys.modules[reload.__name__ + ".direct"]
+    direct.loadable_tensors = lambda model: model.named_parameters()
+    direct.mark_loaded = Mock()
+    model = torch.nn.Linear(2, 1, bias=False)
+    target = torch.zeros(2, dtype=torch.uint8)
+    box = ((0, 2),)
+    reload.plan_loads = Mock(
+        return_value=types.SimpleNamespace(
+            get_boxes=lambda _: (box,),
+            get_dest=lambda _: [(box, target)],
+            entries={"proj": types.SimpleNamespace(writes=[types.SimpleNamespace(module="", tensor="weight")])},
+        )
+    )
+    metadata = [types.SimpleNamespace(name="proj", shape=(4,), dtype=torch.int8)]
+    source = _vllm_rollout_utils.vllm_box_source.PlanLoadsSource(model, metadata)
+    source.begin()
+    with pytest.raises(RuntimeError, match="proj.*torch.int32.*torch.int8"):
+        source.apply([("proj", torch.tensor([256, 257], dtype=torch.int32))])
+    direct.mark_loaded.assert_not_called()
+    assert target.tolist() == [0, 0]
+    # The planned destination may legitimately differ from the checkpoint.
+    assert source.apply([("proj", torch.tensor([2, 3], dtype=torch.int8))]) == []
+    assert target.tolist() == [2, 3]
+    direct.mark_loaded.assert_called_once_with(model, "weight")
+
+
+def test_ipc_load_plan_failure_does_not_publish_cache(monkeypatch):
+    events = []
+    _install_fake_reload(monkeypatch, events)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(_ToyModel())
+    worker.model_runner.vllm_config.model_config = None
+    loader = Mock()
+    monkeypatch.setattr(worker, "_get_box_source", lambda *_: loader)
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+
+    def receive_weights(on_bucket_received):
+        for last in (False, True):
+            on_bucket_received([("weight", torch.ones(1))], last)
+            events.append("ack")
+
+    receiver = Mock()
+    receiver.receive_weights.side_effect = receive_weights
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Mock(return_value=receiver))
+    reload = sys.modules["vllm.model_executor.model_loader.reload"]
+    reload.finish_reload = Mock(side_effect=RuntimeError("incomplete update"))
+    with pytest.raises(RuntimeError, match="incomplete update"):
+        worker.update_weights_from_ipc()
+    loader.end.assert_not_called()
+    assert loader.load_weights.call_count == 2
+
+    events.clear()
+    loader.begin.side_effect = RuntimeError("trace failed")
+    with pytest.raises(RuntimeError, match="trace failed"):
+        worker.update_weights_from_ipc()
+    assert events == ["start_reload", "ack", "ack"]
+    assert loader.load_weights.call_count == 2
+    loader.end.assert_not_called()
+
+    receiver.receive_weights.side_effect = RuntimeError("sender aborted")
+    with pytest.raises(RuntimeError, match="trace failed"):
+        worker.update_weights_from_ipc()
+    loader.end.assert_not_called()
+
+
+def test_load_plan_retry_traces_again_and_relearns_changed_manifest(monkeypatch):
+    _install_fake_reload(monkeypatch, [])
+    reload = sys.modules["vllm.model_executor.model_loader.reload"]
+    direct = sys.modules[reload.__name__ + ".direct"]
+    direct.loadable_tensors = lambda model: model.named_parameters()
+    base = types.ModuleType("vllm.distributed.weight_transfer.base")
+    base.ParamMeta = namedtuple("ParamMeta", "name dtype shape")
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.load_weights = Mock()
+    source = _vllm_rollout_utils.vllm_box_source.PlanLoadsSource(model)
+    weights = [("proj", torch.arange(4, dtype=torch.float32))]
+    reload.load_planned = Mock()
+
+    def plan_loads(target, metadata):
+        box = ((offset, offset + 2),)
+        return types.SimpleNamespace(get_boxes=lambda _: (box,), get_dest=lambda _: [(box, target.weight)])
+
+    reload.plan_loads = Mock(side_effect=plan_loads)
+    source.begin()
+    source.load_weights(weights)
+    source.end()
+    offset = 0
+    source.begin()
+    source.load_weights(weights)
+    # finish_reload failed. No end(), and the retry has the same backing storage.
+    assert source.pending and not source.slices
+    offset = 2
+    source.begin()
+    assert reload.plan_loads.call_count == 2
+    assert source.boxes["proj"] == ((2, 2),)
+    changed = [("proj", weights[0][1].half())]
+    source.load_weights(changed)
+    source.end()
+    assert source.pending and not source.slices
+    source.begin()
+    assert source.metadata["proj"].dtype == torch.float16
+    source.load_weights(changed)
+    source.end()
+    assert not source.pending and source.slices["proj"]["box"] == [[2, 2]]
+
+    # No slices have been published. A late change during a storage rebind
+    # must discard that plan and learn a complete stream on the next update.
+    model.weight.data = model.weight.data.clone()
+    source.begin()
+    source.load_weights(changed)
+    source.load_weights([("new", torch.ones(2))])
+    source.end()
+    assert source.pending and source.plan is None and not source.slices
+    updated = changed + [("new", torch.ones(2))]
+    for _ in range(2):
+        source.begin()
+        source.load_weights(updated)
+        source.end()
+    assert not source.pending and set(source.metadata) == {"proj", "new"}
+    reload.load_planned.assert_called_with(model, source.plan, updated)
+
+
+def test_ipc_load_plan_eligibility(monkeypatch):
+    _install_fake_reload(monkeypatch, [])
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_cuda_available", True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    reload = sys.modules["vllm.model_executor.model_loader.reload"]
+    reload.check_plannable = Mock(side_effect=RuntimeError("requires direct reload"))
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.model_runner = _FakeModelRunner(_ToyModel())
+    cfg = worker.model_runner.vllm_config
+    cfg.parallel_config = types.SimpleNamespace(tensor_parallel_size=2, pipeline_parallel_size=1)
+    cfg.model_config = types.SimpleNamespace(model=str(_REPO_ROOT))
+    create = _vllm_rollout_utils.vllm_box_source.create_box_source
+
+    def select():
+        return create(worker.model_runner.model, cfg, for_layout=False, is_engram=False)
+
+    assert select() is None
+    cfg.additional_config = {"use_load_plan": True}
+    cfg.lora_config = object()
+    assert select() is None
+    cfg.lora_config = None
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_npu_available", True)
+    assert select() is None
+    reload.check_plannable.assert_not_called()
+
+    # Even with a local TP checkpoint, a rejected plan must not fall through to bake.
+    monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_npu_available", False)
+    assert worker._get_box_source(for_layout=True) is None
+    assert worker._get_box_source(for_layout=True) is None
+    assert worker._get_box_source() is None
+    reload.check_plannable.assert_called_once_with(worker.model_runner.model)
+    worker.model_runner.model = _ToyModel()
+    assert worker._get_box_source() is None
+    assert worker._get_box_source() is None
+    assert reload.check_plannable.call_count == 2
 
 
 def test_get_weight_ownership_rejects_eplb():
@@ -1154,7 +1495,6 @@ def test_get_weight_ownership_rejects_eplb():
             enable_eplb=enable_eplb,
         )
         worker = object.__new__(vLLMColocateWorkerExtension)
-        worker._rank_local_plan = None
         worker.model_runner = types.SimpleNamespace(
             model=model,
             vllm_config=types.SimpleNamespace(parallel_config=pc),
@@ -1224,7 +1564,6 @@ def test_bucketed_base_weight_sync_loads_fused_shards_across_buckets(monkeypatch
 
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
-    worker._rank_local_plan = None
     worker.model_runner = _FakeModelRunner(model)
     worker.model_runner.vllm_config.model_config = None
     worker.model_runner.vllm_config.speculative_config = None

@@ -1,6 +1,6 @@
 # Sharded P2P Weight Sync (``sharded_p2p``)
 
-Last updated: 12/15/2026.
+Last updated: 12/25/2026.
 
 Design doc for the ``sharded_p2p`` checkpoint engine: trainer-to-rollout weight sync in which every trainer
 rank writes the shards it holds straight into the rollout workers' buffers over a pluggable L0 ``P2PEngine``
@@ -61,8 +61,8 @@ in parallel. Staging buffers live in accelerator memory (GPUDirect RDMA / HCCS) 
 
 **Rank-local TP slices.** When every rollout worker advertises ``rank_local_named_tensors`` with a table
 of the slices it keeps, the engine plans a second layout over those local shapes, and each TP rank
-receives only its slices; pieces that several workers need are packed once. The slices come from vLLM
-itself: a dry run of ``model.load_weights`` feeds each checkpoint tensor as a storage-less stand-in that
+receives only its slices; pieces that several workers need are packed once. By default the slices come from
+a dry run of ``model.load_weights`` that feeds each checkpoint tensor as a storage-less stand-in that
 records ``narrow()`` calls and catches the final ``copy_``. A name copied as one strict sub-box of one
 parameter gets a slice; anything else is sent whole and goes through ``load_weights``. Received slices
 are copied straight into their parameter views.
@@ -130,11 +130,43 @@ actor_rollout_ref:
 It needs a platform P2P transport (``pip install nixl`` on CUDA/ROCm, or CANN ``hixl`` on Ascend NPU) and a
 trainer mode with a separate rollout, such as v1 ``separate_async``.
 
+### Rollout box sources
+
+A rollout backend supplies a ``BoxSource`` on each inference worker. Its ``boxes`` map uses
+``(start, length)`` per dimension. An absent name requests a whole tensor and ``None``
+means this worker can skip it. Only serializable slice descriptions cross the worker boundary.
+The writable views from ``targets()`` stay local and are used only during weight reload.
+The default ``RankLocalBakeSource`` wraps the existing PyTorch dry run.
+
+With vLLM 0.35 CUDA Direct Reload, opt into ``PlanLoadsSource`` with
+``+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.use_load_plan=true``.
+Use a stable checkpoint stream. This option defaults to off.
+
+1. When the worker can bake TP slices from local safetensors, the trainer can send those
+   slices from the first update. Other tensors travel whole. The worker records checkpoint
+   names, original shapes and received dtypes across buckets.
+2. The next update keeps the same wire layout while vLLM traces the loader after
+   ``start_reload``. The worker uses ``load_planned`` for whole tensors. Without a usable
+   bake, both warm-up updates use whole tensors.
+3. After ``finish_reload`` succeeds, the third update negotiates native slices using the
+   existing layout digest. Until then, ``slices_pending`` keeps layout discovery active.
+   A single rectangular 1-D or 2-D slice with one writable view can travel directly.
+   Multi-target writes and other unsupported slices still receive whole tensors.
+   P2P has no per-name skip marker, so vLLM skips unused names on receipt.
+
+The worker rebinds views if storage moves. Changed boxes require restarting weight sync.
+Before native slices are advertised, a change to whole-tensor metadata sends the affected and remaining
+buckets through the regular loader. The worker then learns a fresh manifest. Once native slices are
+advertised, a checkpoint dtype or shape change requires restarting weight sync. The destination
+dtype can still differ from the checkpoint dtype when the native plan calls for a conversion.
+If ``check_plannable`` rejects the requested plan (for example, under Layerwise Reload), the
+worker requests whole tensors. The default bake path is unchanged when the option is off.
+
 ## Limitations and roadmap
 
 - LoRA, quantized rollouts / QAT and vLLM EPLB (redundant/rebalanced experts) are rejected at startup
   until shard export and dynamic expert ownership support them.
-- Rank-local slices need vLLM with plain bf16, TP>1 and a local checkpoint; quantization, LoRA,
+- The default rank-local bake needs vLLM with plain bf16, TP>1 and a local checkpoint; quantization, LoRA,
   speculative decoding and PP fall back to full tensors.
 - The fail-closed marker lives in ``CheckpointEngineManager``, so a replica resumed through another
   handle (the ``fully_async`` rollouter's rebalance) bypasses it; moving it onto the rollout server actors

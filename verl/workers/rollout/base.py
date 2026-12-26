@@ -54,6 +54,8 @@ class RolloutLayout:
     wire_formats: list[str] = field(default_factory=lambda: ["named_tensors"])
     slices: Optional[dict[str, dict]] = None
     slice_digest: str = ""
+    # Query again before the next sync while a backend learns its slices from real updates.
+    slices_pending: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)

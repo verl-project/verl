@@ -147,7 +147,7 @@ class CheckpointEngine(ABC):
     send_weights_takes_engine: bool = False
 
     # True: ``CheckpointEngineWorker.fetch_rollout_layout`` passes the rollout worker's
-    # ``RolloutLayout`` to ``set_rollout_layout`` once, before its first receive.
+    # ``RolloutLayout`` to ``set_rollout_layout`` before receiving, until its slices are ready.
     needs_rollout_layout: bool = False
 
     def set_rollout_layout(self, layout) -> None:  # noqa: B027
@@ -384,7 +384,7 @@ class CheckpointEngineWorker(Worker):
         if getattr(self.checkpoint_engine, "needs_rollout_layout", False) and not self._rollout_layout_sent:
             layout = await self.server_adapter.get_weight_ownership()
             self.checkpoint_engine.set_rollout_layout(layout)
-            self._rollout_layout_sent = True
+            self._rollout_layout_sent = not (layout and layout.slices_pending)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Which part of each HF tensor this vLLM TP rank keeps, for ``rank_local_named_tensors``.
+"""Which part of each HF tensor this TP rank keeps, for ``rank_local_named_tensors``.
 
 With it the ``sharded_p2p`` trainer sends a TP rank only its own box of a tensor. Instead of
 per-model rules, a dry run of ``model.load_weights`` feeds each checkpoint name as a storage-less
@@ -27,9 +27,12 @@ from __future__ import annotations
 import glob
 import logging
 import os
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 import torch
+
+from verl.workers.rollout.box_source import BoxSource
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -145,18 +148,36 @@ def bake(model: torch.nn.Module, model_path: str) -> RankLocalPlan:
     return plan
 
 
-def apply(model: torch.nn.Module, plan: RankLocalPlan, weights):
-    """Copy every received box straight into its parameter view; return the rest for ``load_weights``.
+class RankLocalBakeSource(BoxSource):
+    """Expose the PyTorch dry-run layout to engines without a native planner."""
 
-    Dispatches on shape: a tensor with its box's local shape is rank-local, a full-shape one (a
-    ``named_tensors`` sync, or a name without a box) goes to the loader.
-    """
-    params, rest = dict(model.named_parameters()), []
-    for name, t in weights:
-        sc = plan.scatters.get(name)
-        if sc is None or tuple(t.shape) != sc.shape:
-            rest.append((name, t))
-            continue
-        p = params[sc.param]
-        p.data.as_strided(sc.shape, sc.stride, p.storage_offset() + sc.offset).copy_(t)
-    return rest
+    name = "rank_local_bake"
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        plan: RankLocalPlan,
+        *,
+        mark_loaded: Callable[[torch.nn.Module, str], None] | None = None,
+    ):
+        super().__init__(model)
+        self._mark_loaded = mark_loaded
+        self.scatters = plan.scatters
+        for name, spec in plan.slices.items():
+            self.full_shapes[name] = tuple(spec["full_shape"])
+            self.boxes[name] = tuple((start, length) for start, length in spec["box"])
+
+    def mark_loaded(self, name: str) -> None:
+        if self._mark_loaded is not None:
+            self._mark_loaded(self.model, self.scatters[name].param)
+
+    def targets(self, names: Iterable[str] | None = None) -> dict[str, torch.Tensor]:
+        params = dict(self.model.named_parameters())
+        views = {}
+        for name in self.scatters if names is None else names:
+            sc = self.scatters.get(name)
+            if sc is None:
+                continue
+            param = params[sc.param]
+            views[name] = param.detach().as_strided(sc.shape, sc.stride, param.storage_offset() + sc.offset)
+        return views

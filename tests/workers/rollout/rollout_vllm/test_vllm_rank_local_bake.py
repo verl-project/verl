@@ -67,7 +67,8 @@ def test_rank_local_bake_and_apply(monkeypatch):
         from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
         model = self.model_runner.model
-        plan = self._get_rank_local_plan()
+        source = self._get_box_source(for_layout=True)
+        slices = source.slices
         device = next(model.parameters()).device
         before = {n: p.detach().clone() for n, p in model.named_parameters()}
         for p in model.parameters():
@@ -77,10 +78,10 @@ def test_rank_local_bake_and_apply(monkeypatch):
             with safe_open(f, framework="pt", device=str(device)) as st:
                 for k in st.keys():
                     t = st.get_tensor(k).to(torch.bfloat16)
-                    if k in plan.slices:
-                        t = t[tuple(slice(s, s + n) for s, n in plan.slices[k]["box"])].contiguous()
+                    if k in slices:
+                        t = t[tuple(slice(s, s + n) for s, n in slices[k]["box"])].contiguous()
                     weights.append((k, t))
-            self._update_weights(weights, peft_config=None, base_sync_done=False)
+            self._update_weights(weights, peft_config=None, base_sync_done=False, box_source=source)
         process_weights_after_loading(model, self.model_runner.vllm_config.model_config, device)
         return [n for n, p in model.named_parameters() if not torch.equal(p, before[n])]
 
