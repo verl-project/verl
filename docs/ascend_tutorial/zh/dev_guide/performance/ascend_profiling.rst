@@ -1,7 +1,7 @@
 Profiling采集指导
 ==================================================================================
 
-Last updated: 11/17/2026.
+Last updated: 12/07/2026.
 
 这是一份在昇腾设备上基于FSDP或MindSpeed(Megatron)后端，使用GRPO或DAPO算法进行数据采集的教程。
 
@@ -60,26 +60,40 @@ Last updated: 11/17/2026.
 
 -  analysis: 是否启用自动数据解析。
 -  discrete: 是否使用离散模式。
--  schedule: 配置采集窗口。verl每完成一个Actor/Critic update mini-batch，
-   调用一次 ``profiler.step()`` 推进schedule，仅在 ``active > 0`` 时生效：
+-  schedule: 配置采集窗口。仅在 ``active > 0`` 时生效。Actor/Critic 更新时，
+   verl 按选定的 ``step_unit`` 每完成一个批次便推进一次调度。
+   下列批次数均按该单位计数，``repeat`` 则按周期计数：
 
-   -  skip_first: 在第一个周期开始前忽略的初始mini-batch数。
-   -  wait: 每个周期开始时空闲（不采集）的mini-batch数。
-   -  warmup: 每个周期中先追踪但丢弃的mini-batch数，用于让profiler稳定。
-   -  active: 每个周期实际记录的mini-batch数。设为 ``0``（默认）则关闭调度，不支持负值。
-   -  repeat: 记录的周期数。``0``（默认）表示持续重复直到profiling结束。
+   -  skip_first: 在第一个周期开始前跳过的批次数。
+   -  wait: 每个周期开始时不采集的批次数。
+   -  warmup: 每个周期中先追踪但丢弃的批次数，用于让 profiler 稳定。
+   -  active: 每个周期实际记录的批次数。设为 ``0``（默认）则关闭调度，不支持负值。
+   -  repeat: 记录的周期数。``0``（默认）表示持续重复直到 profiling 结束。
+   -  step_unit: 默认 ``mini_batch``。显式设置 ``micro_batch`` 切换为 micro-batch 采集计数，
+      仍要求 ``active > 0``。
 
-   当 ``discrete=False`` 时，带schedule的profiler在计算log-prob之前启动，
-   因而schedule会影响该profiler覆盖的所有阶段，而不仅是update mini-batch。
-   例如，设置 ``wait=1`` 时，最初的log-prob计算处于wait阶段，其trace不会被记录。
+   当 ``discrete=False`` 时，带 schedule 的 profiler 在计算 log-prob 之前启动，
+   因而 schedule 会影响该 profiler 覆盖的所有阶段，而不仅是更新批次。
+   例如，设置 ``wait=1`` 时，最初的 log-prob 计算处于 wait 阶段，其 trace 不会被记录。
    初始的 ``skip_first`` 或 ``warmup`` 阶段也可能使前面的阶段数据不被保留。
    当 ``discrete=True`` 时，仅Actor update使用schedule，log-prob阶段全量采集。
 
    对于Critic，仅在 ``discrete=False`` 时支持schedule。当 ``discrete=True`` 时，
    每个Critic mini-batch都会全量采集，即使 ``active > 0``，schedule也不会生效。
 
--  profile_token_start：仅在rollout role下生效，用于指定rollout解码阶段的采集起始response token；参数合法时生效（从0开始，满足 ``profile_token_end > profile_token_start``，且区间在response长度内）。
--  profile_token_end：仅在rollout role下生效，用于指定rollout解码阶段的采集结束response token（右边界不包含）；参数合法时生效（从0开始，满足 ``profile_token_end > profile_token_start``，且区间在response长度内）。
+   micro-batch 选项仅用于 NPU。FSDP（含 FSDP2/FSDP-turbo）、TorchTitan 和 VeOmni 在每个训练
+   micro-batch 成功结束后通知 profiler；训练上下文负责把通知交给 NPU profiler，不启动采集或重置计数。
+   Megatron/MindSpeed 拒绝这个可选分支。原有采集范围和上述 Critic 离散模式限制保持不变。
+   对于 ``discrete=True`` 的 Actor update，在下方 schedule 示例中增加 ``step_unit=micro_batch``，
+   即改为预热第一个训练 micro-batch、记录第二个。
+   索引在原有采集范围内跨 mini-batch 和 PPO epoch 连续累计，不在每个 mini-batch 开头归零。
+   例如每个 mini-batch 含 3 个 micro-batch 时，设置
+   ``skip_first=3, wait=0, warmup=1, active=1, repeat=1`` 会记录从 0 起算的索引 4，
+   即第二个 mini-batch 中的第二个 micro-batch。采集窗口也可能包含其间的 optimizer 和数据准备工作。
+   forward-only 不推进计数；单独设置粒度不会启用采集。
+
+-  profile_token_start：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集起始 response token；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。
+-  profile_token_end：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集结束 response token（右边界不包含）；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。
 
 示例
 ----
@@ -185,7 +199,7 @@ Last updated: 11/17/2026.
         # 禁用自动数据解析
         actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False
        # rollout 与 ref 均继承 actor 设置；如需单独控制 ref 的 compute_log_prob 采集，可设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
-       
+
 
 
 轻量化采集推理数据
@@ -382,7 +396,7 @@ Fully Async Policy 已从 verl 主仓移至 verl-recipe（固定 verl v0.9.1 + V
       # ... existing imports ...
   +   import os
   +   import torch_npu
-  
+
       class ModelRunner:
   
           def __init__(self, *args, **kwargs):
