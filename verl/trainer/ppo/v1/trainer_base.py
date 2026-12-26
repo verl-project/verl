@@ -132,6 +132,49 @@ def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | N
     )
 
 
+# TransferQueue fields owned by the training step: the union of the ``kv_batch_get``
+# select_fields lists in this module, plus the engine inputs the rollout stores into
+# TransferQueue (agent_loop_tq: ``as_dict`` fields, ``loss_mask`` / ``input_ids`` /
+# ``position_ids`` / ``multi_modal_inputs``, and the teacher OPD columns). Reward
+# extra-info write-back must never take any of these slots: a scorer-chosen key colliding
+# with one of them would replace rollout data the trainer and workers depend on (grouping,
+# masks, metrics, advantages, engine inputs). Keep in sync when adding a new
+# ``select_fields`` list or rollout-stored column.
+_TRAINER_OWNED_TQ_FIELDS = frozenset(
+    {
+        "prompts",
+        "responses",
+        "raw_prompt",
+        "uid",
+        "rm_scores",
+        "num_turns",
+        "reward_model",
+        "data_source",
+        "extra_fields",
+        "rollout_log_probs",
+        "entropy",
+        "log_probs",
+        "response_mask",
+        "values",
+        "old_log_probs",
+        "ref_log_prob",
+        "advantages",
+        "returns",
+        "token_level_rewards",
+        "rollout_is_weights",
+        "routed_experts",
+        "input_ids",
+        "position_ids",
+        "loss_mask",
+        "multi_modal_inputs",
+        "teacher_ids",
+        "teacher_logprobs",
+        "mm_processor_kwargs",
+        "mm_processor_output",
+    }
+)
+
+
 class PPOTrainer(ABC):
     """Base class for PPO trainer.
 
@@ -1630,7 +1673,16 @@ class PPOTrainer(ABC):
             layout=torch.jagged,
         )
         write_back = {"rm_scores": rm_scores}
+        # reward extra-info keys are scorer-chosen; never let a diagnostic take a
+        # trainer-owned slot or the stored rollout data the trainer depends on gets
+        # replaced by the column. Configured algorithm.adv_extra_fields are deliberately
+        # NOT reserved: when no rollout field owns the name, a scorer may legitimately be
+        # the producer of that advantage input (the merge-base write-back allowed it).
+        reserved_fields = _TRAINER_OWNED_TQ_FIELDS | set(fields)
         for key in rm_output.meta_info.get("reward_extra_keys", []):
+            if key in reserved_fields:
+                logger.warning(f"reward_extra_key '{key}' collides with a trainer-owned field; dropping the column")
+                continue
             write_back[key] = rm_output.non_tensor_batch[key]
         tq.kv_batch_put(
             keys=batch.keys,

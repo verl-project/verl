@@ -17,13 +17,12 @@ import logging
 import os
 
 import aiohttp
-import numpy as np
 import ray
 from omegaconf import DictConfig, open_dict
 from ray.actor import ActorHandle
 from tensordict import TensorDict
 
-from verl.protocol import DataProto, pad_dataproto_to_divisor
+from verl.protocol import DataProto, pad_dataproto_to_divisor, union_reward_extra_infos
 from verl.single_controller.ray.base import RayResourcePool
 from verl.trainer.ppo.reward import load_reward_manager, resolve_reward_manager_cls
 from verl.utils import hf_tokenizer
@@ -344,36 +343,60 @@ class RewardLoopManager:
         if self.reward_model_manager is not None:
             self.reward_model_manager.wake_up()
 
-        num_workers = len(self.reward_loop_workers)
-        padded_data, pad_size = pad_dataproto_to_divisor(data, num_workers)
-        chunks = padded_data.chunk(num_workers)
-        outputs = ray.get(
-            [
-                worker.compute_score_batch.remote(chunk)
-                for worker, chunk in zip(self.reward_loop_workers, chunks, strict=True)
-            ]
-        )
-        outputs_flat = [item for sublist in outputs for item in sublist]
-        if pad_size > 0:
-            outputs_flat = outputs_flat[: len(data)]
+        scoring_error = None
+        try:
+            num_workers = len(self.reward_loop_workers)
+            padded_data, pad_size = pad_dataproto_to_divisor(data, num_workers)
+            chunks = padded_data.chunk(num_workers)
+            outputs = ray.get(
+                [
+                    worker.compute_score_batch.remote(chunk)
+                    for worker, chunk in zip(self.reward_loop_workers, chunks, strict=True)
+                ]
+            )
+            outputs_flat = [item for sublist in outputs for item in sublist]
+            if pad_size > 0:
+                outputs_flat = outputs_flat[: len(data)]
 
-        # compute rm score
-        scores = [item["reward_score"] for item in outputs_flat]
-        rm_scores = self.reward_manager_cls.assemble_rm_scores(data, scores)
-        batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
+            # compute rm score
+            scores = [item["reward_score"] for item in outputs_flat]
+            rm_scores = self.reward_manager_cls.assemble_rm_scores(data, scores)
+            batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
 
-        reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
-        reward_extra_keys = list(reward_extra_infos[0].keys())
-        non_tensor_batch = {}
-        for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+            reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
+            # union the keys across samples instead of keying everything off the first sample
+            reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
+            # the tensor batch is trainer-owned: a scorer key named "rm_scores" would put the
+            # name in both namespaces and break DataProto.to_tensordict for direct callers
+            colliding_keys = [key for key in reward_extra_keys if key in batch.keys()]
+            if colliding_keys:
+                logger.warning(
+                    f"reward_extra_info keys {colliding_keys} collide with the tensor batch; dropping the columns"
+                )
+                for key in colliding_keys:
+                    del reward_extra_columns[key]
+                reward_extra_keys = [key for key in reward_extra_keys if key not in colliding_keys]
+            non_tensor_batch = dict(reward_extra_columns)
 
-        if self.reward_model_manager is not None:
-            self.reward_model_manager.sleep()
-
-        return DataProto(
-            batch=batch, non_tensor_batch=non_tensor_batch, meta_info={"reward_extra_keys": reward_extra_keys}
-        )
+            return DataProto(
+                batch=batch, non_tensor_batch=non_tensor_batch, meta_info={"reward_extra_keys": reward_extra_keys}
+            )
+        except BaseException as error:
+            scoring_error = error
+            raise
+        finally:
+            if self.reward_model_manager is not None:
+                # guarantee the colocated reward model is put back to sleep even when result
+                # assembly raises, otherwise it stays resident until the next call. A cleanup
+                # failure must not replace a propagating scoring exception and is only logged;
+                # when scoring succeeded, the sleep failure is the real error and propagates.
+                try:
+                    self.reward_model_manager.sleep()
+                except Exception as sleep_error:
+                    if scoring_error is not None:
+                        logger.exception("Failed to sleep the colocated reward model after scoring")
+                    else:
+                        raise sleep_error
 
     def _run_all(self, tasks: list[asyncio.Task]):
         async def run_all():

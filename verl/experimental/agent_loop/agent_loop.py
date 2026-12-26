@@ -46,7 +46,7 @@ from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
-from verl.protocol import DataProto
+from verl.protocol import DataProto, align_reward_extra_infos, union_reward_extra_infos
 from verl.trainer.distillation import is_distillation_enabled
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.distributed.ray_utils import auto_await, get_event_loop
@@ -1224,12 +1224,6 @@ class AgentLoopWorker:
         if self.reward_loop_worker_handles is None and input_non_tensor_batch:
             non_tensor_batch.update(input_non_tensor_batch)
 
-        # add reward_extra_info to non_tensor_batch
-        reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
-        reward_extra_keys = list(reward_extra_infos[0].keys())
-        for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
-
         # Add multi_modal_inputs to non_tensor_batch if any samples have them
         multi_modal_inputs_list = [input.multi_modal_inputs for input in inputs]
         if any(mmi is not None for mmi in multi_modal_inputs_list):
@@ -1254,12 +1248,31 @@ class AgentLoopWorker:
 
         non_tensor_batch.update(extra_fields)
 
-        # Only include reward_extra_keys in meta_info if rm_scores is in batch
-        # This avoids conflicts when reward_tensor is merged later in trainer_base.py
-        if "rm_scores" in batch.keys():
-            meta_info = {"metrics": metrics, "reward_extra_keys": reward_extra_keys}
-        else:
-            meta_info = {"metrics": metrics}
+        # add reward_extra_info to non_tensor_batch, unioning the keys across samples
+        # (single-sample keying crashes or silently drops keys on heterogeneous outputs).
+        # Runs after every rollout-owned block above (__num_turns__, input fields,
+        # multi_modal_inputs, extra_fields), so the collision filter sees the full set
+        # and the advertised key set stays consistent with the retained columns.
+        reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
+        reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
+        # both namespaces are rollout-owned: a scorer key named like a tensor column
+        # (e.g. "responses" or "rm_scores") must not publish a non-tensor column either
+        colliding_keys = [key for key in reward_extra_keys if key in non_tensor_batch or key in batch.keys()]
+        if colliding_keys:
+            logger.warning(
+                f"reward_extra_info keys {colliding_keys} collide with rollout fields; dropping the columns"
+            )
+            for key in colliding_keys:
+                del reward_extra_columns[key]
+            reward_extra_keys = [key for key in reward_extra_keys if key not in colliding_keys]
+        non_tensor_batch.update(reward_extra_columns)
+
+        # Always advertise the (filtered) reward extra keys so the manager-side
+        # alignment can reconcile the worker-local union columns before concatenation,
+        # even when rm_scores is absent (deferred scoring). The public contract is
+        # unchanged: AgentLoopManager.generate_sequences publishes the aligned union in
+        # meta_info only when rm_scores is in the concatenated batch.
+        meta_info = {"metrics": metrics, "reward_extra_keys": reward_extra_keys}
 
         return DataProto(
             batch=batch,
@@ -1370,6 +1383,12 @@ class AgentLoopManager:
                 for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True)
             ]
         )
+
+        # Workers union reward extra-info keys over their own shard only; align the columns
+        # and the advertised key set across shards before concatenation (DataProto.concat
+        # rejects unknown columns and conflicting reward_extra_keys meta_info).
+        reward_extra_keys = align_reward_extra_infos(outputs)
+
         output = DataProto.concat(outputs)
 
         # calculate performance metrics
@@ -1377,6 +1396,10 @@ class AgentLoopManager:
         timing = self._performance_metrics(metrics, output)
 
         output.meta_info = {"timing": timing, **outputs[0].meta_info}
+        # Only include reward_extra_keys in meta_info if rm_scores is in batch, mirroring
+        # the per-worker publication rule in AgentLoopWorker._postprocess.
+        if reward_extra_keys and "rm_scores" in output.batch.keys():
+            output.meta_info["reward_extra_keys"] = reward_extra_keys
         return output
 
     def _performance_metrics(self, metrics: list[list[dict[str, str]]], output: DataProto) -> dict[str, float]:
