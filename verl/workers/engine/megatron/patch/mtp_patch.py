@@ -121,6 +121,7 @@ def _megatron_gptmodel_postprocess(
     output_processor_context=None,
     is_spec_decode=None,
     mhc_multistream=None,
+    mtp_input_mask=None,
 ):
     """Postprocesses decoder hidden states to generate logits or compute loss.
 
@@ -139,6 +140,10 @@ def _megatron_gptmodel_postprocess(
             self.mtp._forward_has_padding_mask = "padding_mask" in signature(self.mtp.forward).parameters
         if self.mtp._forward_has_padding_mask:
             mtp_kwargs["padding_mask"] = padding_mask
+        if not hasattr(self.mtp, "_forward_has_mtp_input_mask"):
+            self.mtp._forward_has_mtp_input_mask = "mtp_input_mask" in signature(self.mtp.forward).parameters
+        if self.mtp._forward_has_mtp_input_mask:
+            mtp_kwargs["mtp_input_mask"] = mtp_input_mask
         if mhc_multistream is not None:
             mtp_kwargs["mhc_multistream"] = mhc_multistream
         hidden_states = self.mtp(
@@ -182,6 +187,7 @@ def _megatron_gptmodel_postprocess(
                 "packed_seq_params": packed_seq_params,
                 "scale_logits_fn": scale_logits_fn,
                 "input_ids": input_ids,
+                "mtp_input_mask": mtp_input_mask,
             }
             if "tp_group" in _PROCESS_MTP_LOSS_PARAMS:
                 process_mtp_loss_kwargs["tp_group"] = getattr(self, "tp_group", None) or (
@@ -418,7 +424,7 @@ def unpatch_mtp_layer_checkpointed_forward(model: torch.nn.Module):
     return False
 
 
-def _patched_get_embeddings_for_detach(
+def _patched_get_embeddings_legacy(
     self,
     input_ids: torch.Tensor,
     position_ids: torch.Tensor,
@@ -427,36 +433,21 @@ def _patched_get_embeddings_for_detach(
     packed_seq_params=None,
     padding_mask=None,
 ):
-    """
-    Patched version of _get_embeddings method for MultiTokenPredictionLayer.
-
-    This is a modified version that you can customize according to your needs.
-    The original implementation is preserved below with modifications.
-    """
-
-    # You can modify the logic here as needed
-    # For example, you could:
-    # - Change the shift amount in roll_tensor
-    # - Apply custom transformations to input_ids or position_ids
-    # - Add debugging information
-    # - Modify the embedding computation
-
-    # Original logic with custom modifications
+    """Legacy fallback for callers invoking ``_patched_get_embeddings_for_detach`` without a backup method."""
     from megatron.core.utils import make_viewless_tensor
 
     cp_group = _resolve_cp_group(self, packed_seq_params)
 
-    # Calc logits for the current Multi-Token Prediction (MTP) layers.
     input_ids, _ = roll_tensor(
         input_ids,
-        shifts=-1,  # You can modify this shift value
+        shifts=-1,
         dims=-1,
         cp_group=cp_group,
         packed_seq_params=packed_seq_params,
     )
     position_ids, _ = roll_tensor(
         position_ids,
-        shifts=-1,  # You can modify this shift value
+        shifts=-1,
         dims=-1,
         cp_group=cp_group,
         packed_seq_params=packed_seq_params,
@@ -472,20 +463,42 @@ def _patched_get_embeddings_for_detach(
             **roll_kwargs,
         )
 
-    # embedding computation - you can modify this part
     decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
-
-    # Apply custom transformations if needed
-    # For example: decoder_input = some_custom_function(decoder_input)
-
-    # Detach token embeddings and main-decoder hidden states for detach_encoder.
     decoder_input = decoder_input.detach()
-    hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=False)
+    detached_hidden = hidden_states.detach()
+    hidden_states = make_viewless_tensor(inp=detached_hidden, requires_grad=True, keep_graph=False)
+    if hidden_states.is_floating_point() and not hidden_states.requires_grad:
+        hidden_states = hidden_states.requires_grad_(True)
 
     if getattr(self, "_get_embeddings_has_padding_mask", False):
         return input_ids, position_ids, padding_mask, decoder_input, hidden_states
     return input_ids, position_ids, decoder_input, hidden_states
 
+
+def _patched_get_embeddings_for_detach(self, *args, **kwargs):
+    """Delegate to original Megatron ``_get_embeddings`` (preserving tuple layout and VLM SP scatter) and detach."""
+    from megatron.core.utils import make_viewless_tensor
+
+    get_embeddings = getattr(self, "_get_embeddings_backup", None)
+    if get_embeddings is None:
+        return _patched_get_embeddings_legacy(self, *args, **kwargs)
+
+    packed_seq_params = kwargs.get("packed_seq_params")
+    if packed_seq_params is None and len(args) >= 5:
+        packed_seq_params = args[4]
+    cp_group = _resolve_cp_group(self, packed_seq_params)
+    if cp_group is not getattr(self, "cp_group", None) and hasattr(get_embeddings, "__func__"):
+        layer = copy.copy(self)
+        layer.cp_group = cp_group
+        get_embeddings = get_embeddings.__func__.__get__(layer)
+
+    res = get_embeddings(*args, **kwargs)
+    decoder_input = res[-2].detach()
+    detached_hidden = res[-1].detach()
+    hidden_states = make_viewless_tensor(inp=detached_hidden, requires_grad=True, keep_graph=False)
+    if hidden_states.is_floating_point() and not hidden_states.requires_grad:
+        hidden_states = hidden_states.requires_grad_(True)
+    return (*res[:-2], decoder_input, hidden_states)
 
 def _patched_checkpointed_forward(self, forward_func, *args, **kwargs):
     """Checkpoint MTP forward while keeping non-tensor args out of saved tensors."""
