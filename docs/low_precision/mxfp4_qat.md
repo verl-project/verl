@@ -47,10 +47,13 @@ Notes:
 - QAT and Transformer Engine FP8 training are mutually exclusive; the engine refuses the combination.
 - `moe_activation: bf16` requests BF16 inputs for the MXFP4 experts (W4A16): the rollout scheme has no input
   quantization, and the QAT mode `mxfp4_w4a16` fake-quantizes only the expert weights. verl refuses a QAT mode that
-  does not match the rollout quantization; the example script runs this pair as `PRECISION=mxfp4_w4a16_qat`. vLLM's
-  own compressed-tensors MXFP4 MoE method serves such experts and picks their kernel, untested with verl on NVIDIA
-  GPUs. On ROCm, W4A16 needs vLLM and AITER versions with ROCm support for these experts, pending upstream, and is
-  unsupported without them.
+  does not match the rollout quantization; the example script runs this pair as `PRECISION=mxfp4_w4a16_qat`. verl
+  leaves such experts, those of a `config_file` included, to vLLM's own compressed-tensors MXFP4 MoE method and starts
+  vLLM with `quantization_config.moe.activation: null`, vLLM's explicit request for unquantized expert inputs: without
+  it, vLLM may quantize the inputs of these weight-only experts. A `quantization_config` set in
+  `rollout.engine_kwargs.vllm` replaces the request, and vLLM 0.34.0 gets none, since it refuses one under verl's
+  direct weight reload. W4A16 is untested with verl on NVIDIA GPUs. On ROCm, it needs vLLM and AITER versions with
+  ROCm support for these experts, pending upstream, and is unsupported without them.
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 
