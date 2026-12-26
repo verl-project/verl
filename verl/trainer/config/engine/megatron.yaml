@@ -34,7 +34,8 @@ use_distributed_optimizer: True
 # Whether to use distributed checkpointing
 use_dist_checkpointing: False
 
-# distributed checkpointing path
+# Megatron dist checkpoint to load the initial weights from when use_dist_checkpointing=True.
+# null loads them from the HF model path.
 dist_checkpointing_path: null
 
 # Whether to use dynamic context parallel scheduling
@@ -44,7 +45,7 @@ dynamic_context_parallel: False
 # when dynamic_context_parallel=True.
 max_seqlen_per_dp_cp_rank: null
 
-# distributed checkpointing prefix, e.g. Nemo2 will append prefix 'module.' to the state dict keys
+# Prefix of the state dict keys in dist_checkpointing_path, e.g. 'module.' for NeMo 2 checkpoints
 dist_checkpointing_prefix: ''
 
 # Make optimizer distributed checkpoint fully reshardable (TP/PP/EP/DP) as opposed to plain DP reshardability
