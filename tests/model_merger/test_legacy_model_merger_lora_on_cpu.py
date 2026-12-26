@@ -17,7 +17,7 @@
 The exported adapter is scaled by ``lora_alpha / r``; the script used to write a
 hardcoded ``lora_alpha: 0`` into adapter_config.json, silently making the adapter
 a no-op. These tests pin the new contract: exporting a checkpoint with LoRA
-parameters requires --lora_alpha, and the provided value is persisted.
+parameters requires a positive --lora_alpha, and the provided value is persisted.
 """
 
 import importlib.util
@@ -50,11 +50,29 @@ def _lora_state_dict():
 
 
 def _make_merger(module, tmp_path, lora_alpha):
+    # BaseModelMerger.__init__ loads the model config from hf_model_config_path via
+    # AutoConfig.from_pretrained, so the checkpoint dir must contain a config.json
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir(parents=True, exist_ok=True)
+    (ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "architectures": ["LlamaForCausalLM"],
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "vocab_size": 128,
+            }
+        )
+    )
     config = module.ModelMergerConfig(
         operation="merge",
         backend="fsdp",
-        local_dir=str(tmp_path / "ckpt"),
-        hf_model_config_path=str(tmp_path / "ckpt"),
+        local_dir=str(ckpt),
+        hf_model_config_path=str(ckpt),
         target_dir=str(tmp_path / "out"),
         lora_alpha=lora_alpha,
     )
@@ -63,6 +81,15 @@ def _make_merger(module, tmp_path, lora_alpha):
 
 def test_missing_lora_alpha_raises_with_actionable_message(merger_module, tmp_path):
     merger = _make_merger(merger_module, tmp_path, lora_alpha=None)
+    with pytest.raises(ValueError, match="--lora_alpha"):
+        merger.save_lora_adapter(_lora_state_dict())
+
+
+@pytest.mark.parametrize("alpha", [0, -4])
+def test_non_positive_lora_alpha_raises(merger_module, tmp_path, alpha):
+    # lora_alpha=0 reproduces the original silent no-op: PEFT scales the adapter delta by
+    # lora_alpha / r, so a zero (or negative) alpha must be rejected the same as a missing one
+    merger = _make_merger(merger_module, tmp_path, lora_alpha=alpha)
     with pytest.raises(ValueError, match="--lora_alpha"):
         merger.save_lora_adapter(_lora_state_dict())
 

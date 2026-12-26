@@ -189,12 +189,13 @@ class BaseModelMerger(ABC):
             lora_params[lora_key] = state_dict.pop(name)
 
         lora_rank = min(lora_params[lora_key].shape[0], lora_params[lora_key].shape[1])
-        if self.config.lora_alpha is None:
+        if self.config.lora_alpha is None or self.config.lora_alpha <= 0:
             raise ValueError(
-                "LoRA parameters found in the checkpoint, but no lora_alpha was provided. The training-time "
-                "lora_alpha is not stored in verl checkpoints; pass the value used during training with "
-                "--lora_alpha. The adapter is scaled by lora_alpha / r, so exporting it with a zero alpha "
-                "would silently make the adapter a no-op."
+                "LoRA parameters found in the checkpoint, but no positive lora_alpha was provided "
+                f"(got {self.config.lora_alpha!r}). The training-time lora_alpha is not stored in verl "
+                "checkpoints; pass the value used during training with --lora_alpha. The adapter is "
+                "scaled by lora_alpha / r, so exporting it with a zero or negative alpha would "
+                "silently make the adapter a no-op."
             )
         peft_dict = {
             "r": lora_rank,
@@ -766,8 +767,9 @@ def main():
         default=None,
         type=int,
         help=(
-            "LoRA alpha used during training; required when the checkpoint contains LoRA parameters "
-            "(the exported adapter is scaled by lora_alpha / r). It is not stored in verl checkpoints."
+            "LoRA alpha used during training; required (and must be positive) when the checkpoint "
+            "contains LoRA parameters (the exported adapter is scaled by lora_alpha / r). It is not "
+            "stored in verl checkpoints."
         ),
     )
 
