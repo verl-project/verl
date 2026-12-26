@@ -161,6 +161,10 @@ def _strip_markdown_emphasis(text: str, strip_leading_orphan: bool = False) -> s
     text = _MD_ITALIC_RE.sub(r"\1", text)
     if strip_leading_orphan and text.startswith("**") and not text.startswith("***"):
         text = text[2:]
+    # The closing half of a bold label that opened before the captured text (`**Final Answer: $\boxed{62}$**`).
+    trimmed = text.rstrip()
+    if strip_leading_orphan and trimmed.endswith("**") and not trimmed.endswith("***") and text.count("**") % 2 == 1:
+        text = trimmed[:-2]
     return text
 
 

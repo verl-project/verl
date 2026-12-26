@@ -112,6 +112,10 @@ def test_multi_span_and_outer_math_do_not_false_positive(solution_str, gt):
         ("Final Answer:\n$$\n\\boxed{\\frac{3}{4}}\n$$", "\\frac{3}{4}", "\\frac{3}{4}"),
         ("Answer:\n$$\n1,000\n$$", "1000", "1000"),
         ("Answer:\n\\[\n1,000\n\\]", "1000", "1000"),
+        # Bold label that closes after the answer (Qwen3 replies)
+        ("**Final Answer: $\\boxed{62}$**", "62", "62"),
+        ("So all is correct.\n\n---\n\n**Final Answer: $\\boxed{79}$**", "79", "79"),
+        ("✅ **Final Answer: $ \\boxed{277} $**", "277", "277"),
     ],
 )
 def test_display_math_and_multiline_blocks_scored_correctly(solution_str, gt, expected_pred):
