@@ -25,6 +25,7 @@ from omegaconf import OmegaConf
 
 import verl.experimental.agent_loop.agent_loop as agent_loop_module
 from verl.experimental.agent_loop.agent_loop import (
+    AgentLoopManager,
     AgentLoopMetrics,
     AgentLoopOutput,
     AgentLoopWorker,
@@ -32,6 +33,7 @@ from verl.experimental.agent_loop.agent_loop import (
     _InternalAgentLoopOutput,
 )
 from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
+from verl.protocol import DataProto
 from verl.utils.dataset.rl_dataset import RLHFDataset
 from verl.workers.rollout.replica import TokenOutput
 
@@ -574,3 +576,73 @@ async def test_agent_loop_pad_token_ids_empty_with_non_zero_pad_id():
     # attention_mask should be all zeros
     expected_attention_mask = torch.zeros((1, 8), dtype=torch.long)
     torch.testing.assert_close(result["attention_mask"], expected_attention_mask)
+
+
+def test_agent_loop_postprocess_mixed_optional_logprobs_is_order_independent_on_cpu():
+    """Regression test (issue #9052 / VD6): _postprocess must handle empty-response rows without response_logprobs
+    order-independently while rejecting missing logprobs on rows that have valid response_mask tokens."""
+    worker = type("_DummyWorker", (), {"reward_loop_worker_handles": None})()
+
+    def _make_internal(logprobs: Optional[torch.Tensor], *, valid_tokens: bool = True) -> _InternalAgentLoopOutput:
+        mask = [1, 1, 0, 0] if valid_tokens else [0, 0, 0, 0]
+        resp = [11, 12, 0, 0] if valid_tokens else [0, 0, 0, 0]
+        attn = [1, 1, 1, 1, 0, 0] if valid_tokens else [1, 1, 0, 0, 0, 0]
+        return _InternalAgentLoopOutput(
+            prompt_ids=torch.tensor([[101, 102]], dtype=torch.long),
+            response_ids=torch.tensor([resp], dtype=torch.long),
+            input_ids=torch.tensor([[101, 102, *resp]], dtype=torch.long),
+            position_ids=torch.arange(6, dtype=torch.long).unsqueeze(0),
+            response_mask=torch.tensor([mask], dtype=torch.long),
+            attention_mask=torch.tensor([attn], dtype=torch.long),
+            response_logprobs=logprobs,
+            num_turns=1,
+            metrics=AgentLoopMetrics(),
+            extra_fields={},
+        )
+
+    lp = torch.tensor([[-0.25, -0.5, 0.0, 0.0]], dtype=torch.float32)
+    with_lp = _make_internal(lp, valid_tokens=True)
+    empty_without_lp = _make_internal(None, valid_tokens=False)
+    valid_without_lp = _make_internal(None, valid_tokens=True)
+
+    batch_tensor_first = AgentLoopWorker._postprocess(worker, [with_lp, empty_without_lp])
+    batch_none_first = AgentLoopWorker._postprocess(worker, [empty_without_lp, with_lp])
+    batch_all_empty_none = AgentLoopWorker._postprocess(
+        worker, [empty_without_lp, _make_internal(None, valid_tokens=False)]
+    )
+    batch_all_valid_none = AgentLoopWorker._postprocess(
+        worker, [valid_without_lp, _make_internal(None, valid_tokens=True)]
+    )
+
+    assert "rollout_log_probs" in batch_tensor_first.batch
+    assert "rollout_log_probs" in batch_none_first.batch
+    assert "rollout_log_probs" not in batch_all_empty_none.batch
+    assert "rollout_log_probs" not in batch_all_valid_none.batch
+
+    torch.testing.assert_close(
+        batch_tensor_first.batch["rollout_log_probs"],
+        torch.cat([lp, torch.zeros_like(lp)], dim=0),
+    )
+    torch.testing.assert_close(
+        batch_none_first.batch["rollout_log_probs"],
+        torch.cat([torch.zeros_like(lp), lp], dim=0),
+    )
+
+    # Reject rows that have valid response_mask tokens but missing response_logprobs
+    # instead of silently fabricating log(1) = 0.0 rollout correction weights.
+    with pytest.raises(ValueError, match="missing response_logprobs despite having valid response_mask"):
+        AgentLoopWorker._postprocess(worker, [with_lp, valid_without_lp])
+    with pytest.raises(ValueError, match="missing response_logprobs despite having valid response_mask"):
+        AgentLoopWorker._postprocess(worker, [valid_without_lp, with_lp])
+
+    # Cross-worker alignment: zero-fill only when the missing worker chunk has no valid response tokens.
+    worker_chunks = [batch_none_first, batch_all_empty_none]
+    AgentLoopManager._align_optional_batch_keys(worker_chunks)
+    merged_across_workers = DataProto.concat(worker_chunks)
+    torch.testing.assert_close(
+        merged_across_workers.batch["rollout_log_probs"],
+        torch.cat([torch.zeros_like(lp), lp, torch.zeros_like(lp), torch.zeros_like(lp)], dim=0),
+    )
+
+    with pytest.raises(ValueError, match="missing 'rollout_log_probs' despite having valid response_mask"):
+        AgentLoopManager._align_optional_batch_keys([batch_none_first, batch_all_valid_none])
