@@ -174,6 +174,7 @@ class PromptSpec:
     status: str
     sessions: int = 1
     global_steps: int = 0
+    rollout_n: int | None = None
     rewards: list[float] | None = None
     canonical_rewards: list[float | list[float]] | None = None
     trajectory_keys: list[str] = field(default_factory=list)
@@ -209,10 +210,13 @@ class RolloutProducer(threading.Thread):
                         tag=tag,
                     )
                     spec.trajectory_keys.append(key)
+                prompt_tag = {"is_prompt": True, "status": spec.status, "global_steps": spec.global_steps}
+                if spec.rollout_n is not None:
+                    prompt_tag["rollout_n"] = spec.rollout_n
                 tq.kv_put(
                     key=spec.uid,
                     partition_id=self.partition_id,
-                    tag={"is_prompt": True, "status": spec.status, "global_steps": spec.global_steps},
+                    tag=prompt_tag,
                 )
         except Exception as e:  # surfaced to the test via join_and_check()
             self.error = e
@@ -1307,3 +1311,66 @@ def test_register_prompts_marks_pending_groups(tq_init, trainer_mode, persists_f
             assert list(stored["index"]) == [0, 1]
     finally:
         tq.kv_clear(keys=uids, partition_id="train")
+
+
+@pytest.mark.parametrize("strategy", ["drop", "wait"])
+def test_async_dapo_and_off_policy_strategies_under_variable_rollout_n(tq_init, partition_id, strategy):
+    # n=1 finished is kept by DAPO; n=3 (0.1*3) and n=4 constant are filtered; stale_inflight (n=6) blocks wait.
+    singleton = PromptSpec(uid=_uid(), status="finished", sessions=1, global_steps=5, rollout_n=1, rewards=[1.0])
+    const_three = PromptSpec(
+        uid=_uid(), status="finished", sessions=3, global_steps=5, rollout_n=3, rewards=[0.1, 0.1, 0.1]
+    )
+    const_four = PromptSpec(
+        uid=_uid(), status="finished", sessions=4, global_steps=5, rollout_n=4, rewards=[0.0, 0.0, 0.0, 0.0]
+    )
+    mixed_two = PromptSpec(uid=_uid(), status="finished", sessions=2, global_steps=5, rollout_n=2, rewards=[0.0, 1.0])
+    stale_finished = PromptSpec(
+        uid=_uid(), status="finished", sessions=2, global_steps=0, rollout_n=2, rewards=[0.0, 1.0]
+    )
+    stale_inflight = PromptSpec(
+        uid=_uid(), status="running", sessions=2, global_steps=0, rollout_n=6, rewards=[0.0, 1.0]
+    )
+    _produce(
+        partition_id, [singleton, const_three, const_four, mixed_two, stale_finished, stale_inflight]
+    ).join_and_check()
+    tq.kv_put(
+        key=tq_schema.session_key(stale_inflight.uid, 0),
+        partition_id=partition_id,
+        tag=tq_schema.session_tag(tq_schema.SESSION_FINISHED, 0),
+    )
+
+    rb = _make_rb(
+        trainer_mode="colocate_async",
+        max_off_policy_strategy=strategy,
+        max_off_policy_threshold=2,
+        filter_groups_metric="acc",
+    )
+    try:
+        sampleable, metrics, ready = rb.poll_once(global_steps=5, partition_id=partition_id, target_count=2)
+        assert metrics["validation/filter_groups/evicted_samples"] == 2
+        assert rb.unfinished_session_count(partition_id, default_rollout_n=2) == 5
+        assert not ({const_three.uid, const_four.uid} & rb.prompt_rollout_n[partition_id].keys())
+
+        if strategy == "drop":
+            assert sampleable == {singleton.uid, mixed_two.uid}
+            assert ready is True
+            assert metrics["validation/off_policy/evicted_samples"] == 1
+            batch = rb.materialize_sampleable(5, partition_id, sampleable, 2)
+            assert len(batch.keys) == 3
+            assert _uids_of(batch.keys) == {singleton.uid, mixed_two.uid}
+            assert not ({singleton.uid, mixed_two.uid} & rb.prompt_rollout_n[partition_id].keys())
+        else:
+            assert sampleable == {singleton.uid, mixed_two.uid, stale_finished.uid}
+            assert ready is False
+            assert "validation/off_policy/evicted_samples" not in metrics
+            tq.kv_put(
+                key=stale_inflight.uid,
+                partition_id=partition_id,
+                tag=tq_schema.prompt_tag(tq_schema.PROMPT_FINISHED, 0, rollout_n=6),
+            )
+            sampleable, _, ready = rb.poll_once(global_steps=5, partition_id=partition_id, target_count=2)
+            assert ready is True
+            batch = rb.materialize_sampleable(5, partition_id, sampleable, 2)
+            assert len(_uids_of(batch.keys)) == 2
+    finally:
+        _clear_partition(partition_id)

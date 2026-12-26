@@ -161,7 +161,7 @@ With `max_off_policy_strategy=wait`, stale groups are not evicted. Instead, samp
 
 With `max_off_policy_threshold=null` (set via `trainer.v1.sampler.max_off_policy_threshold=null`), off-policy version control is disabled entirely: no samples are dropped or awaited for staleness.
 
-When async trainer saves a checkpoint, pending and running groups have already consumed dataloader entries, so their missing sessions are reissued from saved prompts during `load_checkpoint` recovery. Finished sessions and their trajectories are preserved, even inside a partially completed group. During recovery, finished sessions are renumbered into the tail of each group, including their markers, trajectory keys and session ID fields. Partial writes from unfinished sessions are cleared. The empty prefix is regenerated using the existing per-prompt `__rollout_n__` override; the configured training group size is unchanged. A group becomes sampleable only after all its sessions finish. Normal watermark refill starts after recovery dispatch and counts only unfinished sessions, including those in pending groups.
+When async trainer saves a checkpoint, pending and running groups have already consumed dataloader entries, so their missing sessions are reissued from saved prompts during `load_checkpoint` recovery. Finished sessions and their trajectories are preserved, even inside a partially completed group. During recovery, finished sessions are renumbered into the tail of each group (relative to each prompt's persisted `rollout_n`, falling back to `actor_rollout_ref.rollout.n`), including their markers, trajectory keys and session ID fields. Partial writes from unfinished sessions are cleared. The empty prefix is regenerated using the per-prompt `__rollout_n__` override while preserving the prompt's original target `rollout_n` tag; groups whose sessions already completed are marked finished without reissuance. A group becomes sampleable only after all its sessions finish. Normal watermark refill starts after recovery dispatch and counts only unfinished sessions per prompt, including those in pending groups.
 
 ### StreamingDataloader actor
 
@@ -200,16 +200,14 @@ The async coordinator runs a pass on each `sample`, `count_sampleable`, `wait_sa
 Async rollout concurrency is measured in unfinished session slots:
 
 ```text
-pending_slots = pending_prompt_count * rollout.n
-running_slots = sum(rollout.n - completed_entries for running prompts)
+unfinished_slots = sum(rollout_n[uid] - completed_sessions[uid] for uid in pending | running)
 watermark_sessions = watermark_batches * train_batch_size * default_rollout.n
-free_slots = max(0, watermark_sessions - pending_slots - running_slots)
+free_slots = max(0, watermark_sessions - unfinished_slots)
 outstanding_groups = pending + running + finished/failed groups awaiting sampling
-admission = max(0, max_outstanding_batches * train_batch_size - outstanding_groups)  # separate_async only
-num_prompts = min(floor(free_slots / rollout.n), admission)
+max_groups = max(0, max_outstanding_batches * train_batch_size - outstanding_groups)  # separate_async only
 ```
 
-Each session creates one metadata-only `{uid}_{session_id}` entry with `status=running`, then updates it after all trajectory writes settle; `finished` and `failure` session statuses both release one slot. Finished and failed prompt groups occupy no rollout slots, but in `separate_async` they still count toward `max_outstanding_batches` until they are sampled or evicted. Async trainers require a fixed train `rollout.n` and fetch one prompt per dataloader call (other `data.gen_batch_size` values are overridden to `1`), so refill dispatches whole prompt groups.
+Each session creates one metadata-only `{uid}_{session_id}` entry with `status=running`, then updates it after all trajectory writes settle; `finished` and `failure` session statuses both release one slot. Finished and failed prompt groups occupy no rollout slots, but in `separate_async` they still count toward `max_outstanding_batches` until they are sampled or evicted. Async trainers support per-prompt `__rollout_n__` (falling back to `actor_rollout_ref.rollout.n`) and fetch one prompt per dataloader call (other `data.gen_batch_size` values are overridden to `1`), so refill dispatches whole prompt groups while `free_slots > 0` (and `max_groups` permits). Because the last admitted group may cross `watermark_sessions`, even an oversized prompt with `rollout_n > watermark_sessions` is admitted without staging or head-of-line deadlock.
 
 `colocate_async` has no outstanding cap: generation runs only while the trainer blocks in `sample`, so rollout can never outpace training. Groups left unconsumed after a sample are the ones that finished within the final poll interval, fewer than one watermark, so unconsumed groups won't grow endlessly.
 
