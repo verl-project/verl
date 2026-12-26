@@ -1,6 +1,6 @@
 # Rollout Dump Checker
 
-`scripts/rollout_dump_checker.py` checks that a V1 PPO rollout dump contains every rollout of every prompt before you spend time on metrics or training debugging with it.
+`scripts/rollout_dump_checker.py` checks that every prompt group present in a V1 PPO rollout dump is internally complete before you spend time on metrics or training debugging with it. Run it after the trainer has finished writing the dump: the checker validates the rows currently in the file and does not detect a dump that is still being written. Without `--expected-groups`, a prompt group that is wholly missing from the file is not reported.
 
 ## Background
 
@@ -34,7 +34,7 @@ python scripts/rollout_dump_checker.py rollout_data/1.jsonl --rollout-n 4 --allo
 | --- | --- |
 | `paths` | One or more dump files, or directories containing `*.jsonl` files. |
 | `--rollout-n` | Required. Expected number of rollouts per prompt (`rollout.n`). |
-| `--expected-groups` | Optional expected number of prompt groups per file. Leave it unset when dynamic filtering may drop prompts from the logged batch. |
+| `--expected-groups` | Optional expected number of prompt groups per file. Leave it unset when dynamic filtering may drop prompts from the logged batch. Without it, only prompt groups observed in the file are validated, so a wholly missing group is not reported. |
 | `--allow-multi-output` | Accept several trajectories per session with contiguous output indices `0..k-1`. Without this flag a session must have exactly one row with output index `0`. |
 | `-v`, `--verbose` | Print complete groups as well; by default only invalid groups are listed. |
 
@@ -57,7 +57,7 @@ Per prompt group (all rows sharing the same `prompt_uid`):
 - `nonzero_outputs` (default mode): rows whose output index is not `0`,
 - `non_contiguous_outputs` (`--allow-multi-output`): sessions whose output indices are not `0 .. k-1`.
 
-Exit status is `0` when every checked file is complete, `1` when any file is invalid, and `2` on argument or I/O errors.
+Exit status is `0` when every checked file is complete, `1` when any file is invalid, and `2` on argument or I/O errors. A file that cannot be decoded as UTF-8 is reported as invalid; a file that cannot be opened or read is reported as an I/O error with status `2`.
 
 ## Example output
 

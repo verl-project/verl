@@ -13,9 +13,12 @@
 # limitations under the License.
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[4] / "scripts" / "rollout_dump_checker.py"
 
@@ -153,3 +156,54 @@ def test_directory_input_and_missing_path(tmp_path):
     missing = _run(tmp_path / "missing.jsonl", "--rollout-n", 4)
     assert missing.returncode == 2
     assert "no such file or directory" in missing.stderr
+
+
+def test_invalid_utf8_file_is_reported_and_other_files_still_checked(tmp_path):
+    dumps = tmp_path / "dumps"
+    dumps.mkdir()
+    (dumps / "1.jsonl").write_bytes(b"\xff\xfe\n")
+    _write_dump(dumps / "2.jsonl", _single_turn_keys("p0"), step=2)
+
+    proc = _run(dumps, "--rollout-n", 4)
+
+    assert proc.returncode == 1
+    assert "1.jsonl: INVALID" in proc.stdout
+    assert "file is not valid UTF-8" in proc.stdout
+    assert "2.jsonl: OK" in proc.stdout
+    assert "1 ok, 1 invalid" in proc.stdout
+
+
+def test_huge_integer_json_is_reported_as_row_error(tmp_path):
+    dump = tmp_path / "1.jsonl"
+    huge = "1" * 5000
+    dump.write_text('{"uid": "p0_0_0", "step": 1, "value": ' + huge + "}\n", encoding="utf-8")
+
+    proc = _run(dump, "--rollout-n", 4)
+
+    assert proc.returncode == 1
+    assert "line 1: invalid JSON" in proc.stdout
+    assert "INVALID" in proc.stdout
+
+
+def test_unreadable_file_returns_io_error_status(tmp_path):
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root can read chmod 000 files")
+    dump = _write_dump(tmp_path / "1.jsonl", _single_turn_keys("p0"))
+    dump.chmod(0)
+
+    try:
+        proc = _run(dump, "--rollout-n", 4)
+    finally:
+        dump.chmod(0o600)
+
+    assert proc.returncode == 2
+    assert "failed to read" in proc.stderr
+
+
+def test_nonnumeric_superscript_filename_is_not_treated_as_step(tmp_path):
+    dump = _write_dump(tmp_path / "².jsonl", _single_turn_keys("p0"), step=1)
+
+    proc = _run(dump, "--rollout-n", 4)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "OK (step=1, groups=1, rows=4)" in proc.stdout

@@ -20,11 +20,16 @@ and writes the keys of the rows used for training to the ``uid`` field of
 slot ``0 .. rollout.n - 1`` of the prompt and ``output_index`` counts the
 trajectories emitted by that session.
 
-This script checks that every prompt group in a dump is complete: all
+This script checks that every prompt group observed in a dump is complete: all
 ``rollout.n`` sessions are present, queue keys are not duplicated and output
 indices follow the expected pattern. A single-turn run logs one row per session
 with output index 0; for agent loops that emit several trajectories per session,
 pass ``--allow-multi-output`` to accept contiguous output indices ``0 .. k - 1``.
+
+The checker validates the rows currently present in the file. Run it after the
+trainer has finished writing the dump; without ``--expected-groups``, a prompt
+group that is wholly missing from the file (for example a not-yet-written group)
+is not reported.
 
 Examples:
     python scripts/rollout_dump_checker.py rollout_data/1.jsonl --rollout-n 4 --expected-groups 8
@@ -124,45 +129,53 @@ def check_dump(
     keys_by_prompt: dict[str, Counter[tuple[int, int]]] = defaultdict(Counter)
     step: int | None = None
 
-    with path.open(encoding="utf-8-sig") as stream:
-        for line_number, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                result.errors.append(f"line {line_number}: invalid JSON ({exc.msg})")
-                continue
-            if not isinstance(row, dict):
-                result.errors.append(f"line {line_number}: expected a JSON object")
-                continue
+    try:
+        with path.open(encoding="utf-8-sig") as stream:
+            for line_number, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    result.errors.append(f"line {line_number}: invalid JSON ({exc.msg})")
+                    continue
+                except ValueError as exc:
+                    # e.g. Python's integer-string conversion limit on huge numbers
+                    result.errors.append(f"line {line_number}: invalid JSON ({exc})")
+                    continue
+                if not isinstance(row, dict):
+                    result.errors.append(f"line {line_number}: expected a JSON object")
+                    continue
 
-            parsed = parse_trajectory_key(row.get("uid"))
-            if parsed is None:
-                result.errors.append(
-                    f"line {line_number}: uid must look like <prompt_uid>_<session_id>_<output_index>, "
-                    f"got {row.get('uid')!r}"
-                )
-                continue
+                parsed = parse_trajectory_key(row.get("uid"))
+                if parsed is None:
+                    result.errors.append(
+                        f"line {line_number}: uid must look like <prompt_uid>_<session_id>_<output_index>, "
+                        f"got {row.get('uid')!r}"
+                    )
+                    continue
 
-            row_step = row.get("step")
-            if type(row_step) is not int or row_step < 0:
-                result.errors.append(f"line {line_number}: step must be a non-negative integer, got {row_step!r}")
-                continue
-            if step is None:
-                step = row_step
-            elif row_step != step:
-                result.errors.append(f"line {line_number}: expected step {step}, got {row_step}")
-                continue
+                row_step = row.get("step")
+                if type(row_step) is not int or row_step < 0:
+                    result.errors.append(f"line {line_number}: step must be a non-negative integer, got {row_step!r}")
+                    continue
+                if step is None:
+                    step = row_step
+                elif row_step != step:
+                    result.errors.append(f"line {line_number}: expected step {step}, got {row_step}")
+                    continue
 
-            prompt_uid, session_id, output_index = parsed
-            keys_by_prompt[prompt_uid][(session_id, output_index)] += 1
-            result.rows += 1
+                prompt_uid, session_id, output_index = parsed
+                keys_by_prompt[prompt_uid][(session_id, output_index)] += 1
+                result.rows += 1
+    except UnicodeDecodeError as exc:
+        result.errors.append(f"file is not valid UTF-8: {exc}")
+        return result
 
     result.step = step
     if result.rows == 0 and not result.errors:
         result.errors.append("dump contains no rows")
-    if step is not None and path.stem.isdigit() and int(path.stem) != step:
+    if step is not None and path.stem.isdecimal() and int(path.stem) != step:
         result.errors.append(f"file name implies step {path.stem}, but rows record step {step}")
 
     for prompt_uid, counts in keys_by_prompt.items():
@@ -198,7 +211,7 @@ def collect_dump_files(paths: Iterable[Path]) -> list[Path]:
     for path in paths:
         if path.is_dir():
             children = [child for child in path.glob("*.jsonl") if child.is_file()]
-            children.sort(key=lambda child: (0, int(child.stem)) if child.stem.isdigit() else (1, child.stem))
+            children.sort(key=lambda child: (0, int(child.stem)) if child.stem.isdecimal() else (1, child.stem))
             if not children:
                 raise FileNotFoundError(f"no *.jsonl files found in directory {path}")
             files.extend(children)
@@ -233,7 +246,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="rollout dump JSONL file(s), or directories containing *.jsonl files",
     )
     parser.add_argument("--rollout-n", type=int, required=True, help="expected rollouts per prompt (rollout.n)")
-    parser.add_argument("--expected-groups", type=int, help="optional expected number of prompt groups in a file")
+    parser.add_argument(
+        "--expected-groups",
+        type=int,
+        help=(
+            "optional expected number of prompt groups in a file; without it, "
+            "a wholly missing prompt group is not reported"
+        ),
+    )
     parser.add_argument(
         "--allow-multi-output",
         action="store_true",
@@ -256,9 +276,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    results = [check_dump(path, args.rollout_n, args.expected_groups, args.allow_multi_output) for path in files]
-    for result in results:
-        print_report(result, args.verbose)
+    results: list[DumpResult] = []
+    try:
+        for path in files:
+            result = check_dump(path, args.rollout_n, args.expected_groups, args.allow_multi_output)
+            results.append(result)
+            print_report(result, args.verbose)
+    except OSError as exc:
+        print(f"error: failed to read {path}: {exc}", file=sys.stderr)
+        return 2
 
     invalid = sum(not result.valid for result in results)
     print(
