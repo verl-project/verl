@@ -49,6 +49,7 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+    max_context_length: Optional[int] = None
 
 
 @dataclass
@@ -490,6 +491,35 @@ class RolloutConfig(BaseConfig):
 
         if self.prompt_length <= 0:
             raise ValueError(f"rollout.prompt_length must be positive; got {self.prompt_length}.")
+
+        val_context = self.val_kwargs.get("max_context_length")
+        if val_context is not None:
+            if type(val_context) is not int or val_context <= self.prompt_length:
+                raise ValueError("val_kwargs.max_context_length must be an integer greater than rollout.prompt_length")
+            if self.name not in ("vllm", "sglang"):
+                raise ValueError("val_kwargs.max_context_length requires vllm or sglang")
+            if self.max_model_len is None or val_context > self.max_model_len:
+                raise ValueError(
+                    "Set rollout.max_model_len explicitly to at least val_kwargs.max_context_length "
+                    f"({val_context}); validation reuses the rollout engine."
+                )
+            if self.name == "sglang" and self.max_model_len == val_context:
+                raise ValueError("SGLang requires rollout.max_model_len > val_kwargs.max_context_length by one token")
+
+            # The server merges backend arguments after max_model_len. vLLM drops nulls
+            # and accepts either CLI spelling; SGLang reserves one extra token.
+            overrides = (self.engine_kwargs or {}).get(self.name) or {}
+            keys = ("max_model_len", "max-model-len") if self.name == "vllm" else ("context_length",)
+            required = val_context + (1 if self.name == "sglang" else 0)
+            for key in keys:
+                if key not in overrides or (self.name == "vllm" and overrides[key] is None):
+                    continue
+                capacity = overrides[key]
+                if type(capacity) is not int or capacity < required:
+                    raise ValueError(
+                        f"rollout.engine_kwargs.{self.name}.{key} must be an integer >= {required} "
+                        f"for val_kwargs.max_context_length={val_context}; got {capacity!r}"
+                    )
 
         if self.name != "trtllm" and self.expert_parallel_size > 1:
             assert self.expert_parallel_size == (self.tensor_model_parallel_size * self.data_parallel_size), (

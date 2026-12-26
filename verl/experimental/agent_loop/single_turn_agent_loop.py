@@ -63,6 +63,15 @@ class SingleTurnAgentLoop(AgentLoopBase):
         # AgentLoopBase.build_sglang_video_payload); without this they are computed and dropped.
         mm_processor_output = self.build_sglang_video_payload(videos, mm_inputs)
 
+        # Sibling sessions can share sampling_params. Keep the grant local to this rendered prompt.
+        response_length = self.response_length
+        if "_val_context_length" in sampling_params:
+            sampling_params = dict(sampling_params)
+            response_length = sampling_params.pop("_val_context_length") - len(prompt_ids)
+            if response_length <= 0:
+                raise ValueError("No room for a response within val_kwargs.max_context_length")
+            sampling_params["max_tokens"] = response_length
+
         # 3. generate sequences
         metrics = {}
         with simple_timer("generate_sequences", metrics):
@@ -93,11 +102,11 @@ class SingleTurnAgentLoop(AgentLoopBase):
 
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,
-            response_ids=response_ids[: self.response_length],
-            response_mask=response_mask[: self.response_length],
-            response_logprobs=response_logprobs[: self.response_length] if response_logprobs else None,
+            response_ids=response_ids[:response_length],
+            response_mask=response_mask[:response_length],
+            response_logprobs=response_logprobs[:response_length] if response_logprobs else None,
             routed_experts=(
-                output.routed_experts[: len(prompt_ids) + self.response_length]
+                output.routed_experts[: len(prompt_ids) + response_length]
                 if output.routed_experts is not None
                 else None
             ),

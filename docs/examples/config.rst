@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/21/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -455,7 +455,35 @@ Reference model will be enabled when ``actor.use_kl_loss`` or/and ``algorithm.us
 - ``actor_rollout_ref.rollout.do_sample``: Whether to sample during training rollout. If set to False, the rollout model
   will perform greedy sampling.
 
-- ``actor_rollout_ref.rollout.val_kwargs```: Sampling parameters used specifically during validation.
+- ``actor_rollout_ref.rollout.val_kwargs``: Sampling parameters used specifically during validation.
+
+  - ``max_context_length``: Optional total token budget for V1 validation with the built-in
+    ``single_turn_agent``. The maximum number of new tokens is this budget minus the actual
+    rendered prompt length. This replaces the training response cap, not the shared prompt cap.
+    Leave it ``null`` to keep the current training limit. Set it above ``rollout.prompt_length``
+    so even the longest allowed prompt leaves room for a response.
+
+    For example, to train with at most 8,192 total tokens and validate with up to 32,768
+    on a model that supports that context, use these overrides:
+
+    .. code-block:: bash
+
+       data.max_prompt_length=2048 \
+       data.max_response_length=6144 \
+       actor_rollout_ref.rollout.name=vllm \
+       actor_rollout_ref.rollout.max_model_len=32768 \
+       actor_rollout_ref.rollout.val_kwargs.max_context_length=32768
+
+    The shared engine must be sized explicitly for the larger context. SGLang reserves one
+    additional token, so its ``max_model_len`` must exceed the validation budget. If you also
+    set ``rollout.engine_kwargs.vllm.max_model_len`` or ``rollout.engine_kwargs.sglang.context_length``,
+    the active backend's override must meet the same requirement. This option does not create a
+    second engine or support custom agent configurations, multi-turn validation or TensorRT-LLM.
+
+    The validation budget does not change reward settings. In particular, the DAPO overlong
+    penalty still uses ``reward.reward_kwargs.max_resp_len``. A longer validation response may
+    incur a penalty larger than ``penalty_factor``. Use the unpenalized ``acc`` metric when
+    evaluating correctness, rather than interpreting the penalized reward as accuracy.
 
   - ``top_k``: Top-k sampling parameter. Default to -1 for vLLM rollout or 0 for HF rollout.
   - ``top_p``: Top-p sampling parameter. Default is 1.0 (disabled).
