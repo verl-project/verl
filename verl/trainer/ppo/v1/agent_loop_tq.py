@@ -23,6 +23,7 @@ from typing import Any
 import ray
 import torch
 import transfer_queue as tq
+from ray.exceptions import ActorUnavailableError, RayError
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 
 from verl.experimental.agent_loop import (
@@ -284,6 +285,8 @@ class AgentLoopManagerTQ(AgentLoopManager):
         self.agent_loop_workers_class = AgentLoopWorkerTQ
         # Streaming refills dispatch a few prompts at a time, so rotate the first worker across calls.
         self._next_worker = 0
+        # Outstanding liveness ping per worker index, see ``check_workers``.
+        self._worker_pings: dict[int, ray.ObjectRef] = {}
         super().__init__(*args, **kwargs)
 
     @classmethod
@@ -312,3 +315,27 @@ class AgentLoopManagerTQ(AgentLoopManager):
                 for i, chunk in enumerate(chunks)
             ]
         )
+
+    def check_workers(self) -> None:
+        """Raise if a rollout worker has died. Never blocks.
+
+        Only the worker itself moves its prompts out of ``pending``/``running``, so whoever waits on prompt
+        status has to notice the death here. A worker that is merely slow leaves its ping outstanding.
+        """
+        for i, worker in enumerate(self.agent_loop_workers):
+            ping = self._worker_pings.get(i)
+            if ping is None:
+                self._worker_pings[i] = worker.__ray_ready__.remote()
+                continue
+            if not ray.wait([ping], timeout=0)[0]:
+                continue
+            del self._worker_pings[i]
+            try:
+                ray.get(ping)
+            except ActorUnavailableError:
+                continue  # possibly transient, ping again on the next call
+            except RayError as e:  # e.g. ActorDiedError, or OutOfMemoryError after a memory-monitor kill
+                raise RuntimeError(
+                    f"Rollout worker {i} of {len(self.agent_loop_workers)} died, its in-flight prompts will never "
+                    f"finish: {e}"
+                ) from e
