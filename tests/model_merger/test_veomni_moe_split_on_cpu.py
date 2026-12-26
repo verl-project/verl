@@ -79,7 +79,14 @@ def _run_split(moe_split, captured, monkeypatch, tmp_path, config):
         tmp_path / "merged", config.num_hidden_layers, getattr(config, "first_k_dense_replace", 0)
     )
     monkeypatch.setattr(moe_split, "AutoConfig", SimpleNamespace(from_pretrained=lambda path: config))
-    moe_split.main(str(merged_path), str(tmp_path / "split"))
+    # main() switches the process-wide default dtype to bfloat16; restore it in a
+    # finally block (also covering the RuntimeError path) so the change cannot leak
+    # into other tests running in the same pytest process.
+    previous_dtype = torch.get_default_dtype()
+    try:
+        moe_split.main(str(merged_path), str(tmp_path / "split"))
+    finally:
+        torch.set_default_dtype(previous_dtype)
     return captured["state_dict"]
 
 
