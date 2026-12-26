@@ -926,6 +926,8 @@ distillation:
     loss_max_clamp: null
     log_prob_min_clamp: null
     tail_mass_eps: 1.0e-06
+    use_chunked_topk: false
+    chunked_topk_chunk_size: 4096
     use_policy_gradient: false
     policy_loss_mode: vanilla
     clip_ratio: 0.2
