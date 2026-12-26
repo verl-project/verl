@@ -92,3 +92,34 @@ def test_always_recopy_flag(tmp_path, monkeypatch):
     # Subsequent normal call (always_recopy=False)
     fs.copy_to_local(hdfs_path, cache_dir=test_cache)
     assert copy_call_count == 2  # Should not increment
+
+
+def test_local_mkdir_safe_uses_deterministic_lock_name_across_processes(tmp_path):
+    import subprocess
+    import sys
+
+    target_dir = tmp_path / "ckpt_dir"
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    repo_root = Path(__file__).resolve().parents[2]
+
+    script = (
+        "import sys; "
+        f"sys.path.insert(0, {str(repo_root)!r}); "
+        "from verl.utils.misc.fs import local_mkdir_safe; "
+        f"local_mkdir_safe({str(target_dir)!r})"
+    )
+
+    for seed in ("1", "2"):
+        env = os.environ.copy()
+        env["PYTHONHASHSEED"] = seed
+        env["TMPDIR"] = str(lock_dir)
+        env["TEMP"] = str(lock_dir)
+        env["TMP"] = str(lock_dir)
+        subprocess.run([sys.executable, "-c", script], env=env, check=True)
+
+    lock_files = sorted(p.name for p in lock_dir.glob("ckpt_*.lock"))
+    assert len(lock_files) == 1
+    assert lock_files[0] == f"ckpt_{fs.md5_encode(str(target_dir))[:8]}.lock"
+    assert target_dir.is_dir()
+
