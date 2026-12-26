@@ -339,7 +339,23 @@ class TestIsIPCSupported(unittest.TestCase):
 
         platform = PlatformNPU()
         self.assertTrue(platform.is_ipc_supported())
+        self.assertTrue(platform.is_ipc_supported())
+        mock_get_versions.assert_called_once_with()
         mock_check.assert_not_called()
+
+    @patch("verl.utils.distributed.device.get_npu_versions")
+    def test_ipc_probe_retries_failures_and_caches_per_platform(self, mock_get_versions):
+        from verl.plugin.platform.platform_npu import PlatformNPU
+
+        versions = (AscendHardwareVersion.A5, "25.5.0", "8.3.0")
+        mock_get_versions.side_effect = [RuntimeError("driver unavailable"), versions, versions]
+        platform = PlatformNPU()
+        with self.assertRaisesRegex(RuntimeError, "driver unavailable"):
+            platform.is_ipc_supported()
+        self.assertTrue(platform.is_ipc_supported())
+        self.assertTrue(platform.is_ipc_supported())
+        self.assertTrue(PlatformNPU().is_ipc_supported())
+        self.assertEqual(mock_get_versions.call_count, 3)
 
     @patch("verl.utils.distributed.device.check_ipc_version_support", return_value=True)
     @patch("verl.utils.distributed.device.get_npu_versions")
@@ -359,6 +375,8 @@ class TestIsIPCSupported(unittest.TestCase):
 
         platform = PlatformNPU()
         self.assertFalse(platform.is_ipc_supported())
+        self.assertFalse(platform.is_ipc_supported())
+        mock_get_versions.assert_called_once_with()
         mock_check.assert_called_once_with("24.0.0", "7.0.0")
 
     def test_get_ray_init_kwargs_sets_noset_in_runtime_env(self):
