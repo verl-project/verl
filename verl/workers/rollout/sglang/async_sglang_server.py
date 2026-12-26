@@ -80,6 +80,7 @@ from verl.workers.rollout.sglang.utils.sglang_utils import (
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
+    get_sglang_spec_decode_fields,
     log_incomplete_topk_coverage,
     run_uvicorn,
     warn_topk_logprob_budget,
@@ -964,11 +965,7 @@ class SGLangHttpServer:
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            extra_fields["spec_num_draft_tokens"] = int(
-                meta_info.get("spec_draft_token_num", self.config.mtp.speculative_num_draft_tokens)
-            )
-            extra_fields["spec_num_accepted_tokens"] = int(meta_info.get("spec_accept_token_num", 0))
-            extra_fields["spec_num_verify_steps"] = int(meta_info.get("spec_verify_ct", 0))
+            extra_fields.update(get_sglang_spec_decode_fields(meta_info))
 
         return TokenOutput(
             token_ids=token_ids,

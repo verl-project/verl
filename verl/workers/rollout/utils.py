@@ -292,3 +292,46 @@ def log_incomplete_topk_coverage(
             *signature,
         )
         warned_signatures.add(signature)
+
+
+def _spec_decode_fields(drafted, accepted, steps) -> dict[str, int]:
+    # The trainer expects all three counters or none. Zero is a valid measurement.
+    if drafted is None or accepted is None or steps is None:
+        return {}
+    return {
+        "spec_num_draft_tokens": int(drafted),
+        "spec_num_accepted_tokens": int(accepted),
+        "spec_num_verify_steps": int(steps),
+    }
+
+
+def get_vllm_spec_decode_fields(result) -> dict[str, int]:
+    """Prefer the selected sequence's counters, falling back to older request-level stats."""
+    metrics = getattr(result.outputs[0], "spec_decode_metrics", None)
+    if metrics is not None:
+        stats = metrics.to_dict()
+        fields = _spec_decode_fields(
+            stats.get("num_draft_tokens"), stats.get("num_accepted_draft_tokens"), stats.get("num_spec_steps")
+        )
+        if fields:
+            return fields
+
+    legacy = getattr(getattr(result, "metrics", None), "request_spec_decode_stats", None)
+    return _spec_decode_fields(
+        getattr(legacy, "num_draft_tokens", None),
+        getattr(legacy, "num_accepted_tokens", None),
+        getattr(legacy, "num_verify_steps", None),
+    )
+
+
+def get_sglang_spec_decode_fields(meta_info: dict) -> dict[str, int]:
+    """Read a matching pair of per-request counters across SGLang versions."""
+    for proposed, accepted in (
+        ("spec_num_proposed_drafts", "spec_num_correct_drafts"),
+        ("spec_proposed_drafts", "spec_accepted_drafts"),
+        ("spec_draft_token_num", "spec_accept_token_num"),
+    ):
+        fields = _spec_decode_fields(meta_info.get(proposed), meta_info.get(accepted), meta_info.get("spec_verify_ct"))
+        if fields:
+            return fields
+    return {}
