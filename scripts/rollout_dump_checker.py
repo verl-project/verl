@@ -143,6 +143,9 @@ def check_dump(
                     # e.g. Python's integer-string conversion limit on huge numbers
                     result.errors.append(f"line {line_number}: invalid JSON ({exc})")
                     continue
+                except RecursionError as exc:
+                    result.errors.append(f"line {line_number}: invalid JSON (nesting too deep: {exc})")
+                    continue
                 if not isinstance(row, dict):
                     result.errors.append(f"line {line_number}: expected a JSON object")
                     continue
@@ -272,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         files = collect_dump_files(args.paths)
-    except FileNotFoundError as exc:
+    except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

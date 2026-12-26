@@ -173,7 +173,8 @@ def test_invalid_utf8_file_is_reported_and_other_files_still_checked(tmp_path):
     assert "1 ok, 1 invalid" in proc.stdout
 
 
-def test_huge_integer_json_is_reported_as_row_error(tmp_path):
+def test_huge_integer_json_is_reported_as_row_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONINTMAXSTRDIGITS", "4300")
     dump = tmp_path / "1.jsonl"
     huge = "1" * 5000
     dump.write_text('{"uid": "p0_0_0", "step": 1, "value": ' + huge + "}\n", encoding="utf-8")
@@ -207,3 +208,16 @@ def test_nonnumeric_superscript_filename_is_not_treated_as_step(tmp_path):
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "OK (step=1, groups=1, rows=4)" in proc.stdout
+
+
+def test_deeply_nested_json_is_reported_as_row_error(tmp_path):
+    dump = tmp_path / "1.jsonl"
+    nested = "[" * 10000 + "0" + "]" * 10000
+    dump.write_text('{"uid": "p0_0_0", "step": 1, "value": ' + nested + "}\n", encoding="utf-8")
+
+    proc = _run(dump, "--rollout-n", 4)
+
+    assert proc.returncode == 1
+    assert "line 1: invalid JSON" in proc.stdout
+    assert "nesting too deep" in proc.stdout
+    assert "INVALID" in proc.stdout
