@@ -123,6 +123,26 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+def _extract_reward_extra_info(extra_fields: Any) -> dict[str, np.ndarray]:
+    """Convert per-sample reward metadata to DataProto non-tensor fields."""
+    if extra_fields is None:
+        return {}
+    reward_extra_infos = [
+        extra_field.get("reward_extra_info", {}) if isinstance(extra_field, dict) else {}
+        for extra_field in extra_fields
+    ]
+    if not reward_extra_infos:
+        return {}
+    common_keys = set.intersection(*(set(info) for info in reward_extra_infos))
+    result = {}
+    for key in common_keys:
+        values = np.empty(len(reward_extra_infos), dtype=object)
+        for index, info in enumerate(reward_extra_infos):
+            values[index] = info[key]
+        result[key] = values
+    return result
+
+
 def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | None:
     """Use the same static inference constraint for critic initialization and dispatch."""
     return (
@@ -169,6 +189,16 @@ class PPOTrainer(ABC):
         )
         # track mini-batch index within a parameter_sync_step cycle for Decoupled PPO
         self.local_trigger_step = 0
+        self._codapo_enabled = config.algorithm.adv_estimator in (core_algos.AdvantageEstimator.CODAPO, "codapo")
+        self._codapo_prompt_batch: TensorDict | None = None
+        self._codapo_original_batch: TensorDict | None = None
+        self._codapo_resampled_batch: TensorDict | None = None
+        if self._codapo_enabled:
+            if self.trainer_mode != "sync" or self.parameter_sync_step != 1:
+                raise ValueError("CoDaPO requires the V1 sync trainer with parameter_sync_step=1")
+            filter_groups = config.algorithm.get("filter_groups")
+            if filter_groups is not None and filter_groups.get("enable", False):
+                raise ValueError("CoDaPO cannot be combined with algorithm.filter_groups")
 
     def _resolve_filter_groups_metric(self) -> str | None:
         """Resolve DAPO's group metric and verify that rollout computes it before sampling."""
@@ -701,7 +731,55 @@ class PPOTrainer(ABC):
             combined_partition_id = batch.partition_id
 
         metrics.update(metrics_aggregator.get_aggregated_metrics())
+        if getattr(self, "_codapo_original_batch", None) is not None:
+            self._codapo_resampled_batch = self._build_codapo_resampled_batch(
+                self._codapo_original_batch,
+                KVBatchMeta(partition_id=combined_partition_id, keys=combined_keys, tags=combined_tags),
+                metrics,
+            )
+            self._codapo_original_batch = None
+        if getattr(self, "_codapo_enabled", False):
+            self._codapo_prompt_batch = None
         return KVBatchMeta(partition_id=combined_partition_id, keys=combined_keys, tags=combined_tags)
+
+    def _build_codapo_resampled_batch(
+        self,
+        prompt_batch: TensorDict,
+        rollout_batch: KVBatchMeta,
+        metrics: dict,
+    ) -> TensorDict:
+        """Build CoDaPO's focused prompt batch from the original rollout values."""
+        data = tq.kv_batch_get(
+            keys=rollout_batch.keys,
+            partition_id=rollout_batch.partition_id,
+            select_fields=["uid", "codapo_values"],
+        )
+        value_by_uid = {
+            tu.unwrap_non_tensor_data(uid): value
+            for uid, value in zip(data["uid"], data["codapo_values"].detach().cpu().tolist(), strict=True)
+        }
+        prompt_values = torch.tensor(
+            [value_by_uid[tu.unwrap_non_tensor_data(uid)] for uid in prompt_batch["uid"]], dtype=torch.float32
+        )
+        top_k = self.config.algorithm.get("codapo_top_k", 4)
+        if not 0 < top_k <= len(prompt_batch):
+            raise ValueError(f"algorithm.codapo_top_k must be in [1, {len(prompt_batch)}], got {top_k}")
+        selected_indices = torch.topk(prompt_values, top_k).indices.tolist()
+        resample_indices = [selected_indices[i % top_k] for i in range(len(prompt_batch))]
+        resampled_batch = tu.index_select_tensor_dict(prompt_batch, resample_indices)
+        tu.assign_non_tensor_stack(
+            resampled_batch,
+            "uid",
+            [str(uuid.uuid4()) for _ in range(len(resampled_batch))],
+        )
+
+        metrics.update(
+            {
+                "codapo/value/mean": prompt_values.mean().item(),
+                "codapo/selected_value/mean": prompt_values[selected_indices].mean().item(),
+            }
+        )
+        return resampled_batch
 
     def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
         """Process one train batch through rollout post-processing and PPO updates.
@@ -716,6 +794,7 @@ class PPOTrainer(ABC):
                 global_steps=self.global_steps,
                 partition_id="train",
                 batch_size=sample_batch_size,
+                prompts=getattr(self, "_codapo_prompt_batch", None),
             )
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
@@ -851,7 +930,11 @@ class PPOTrainer(ABC):
         """Apply train dataset sizing reported by the StreamingDataloader actor."""
         steps_per_epoch = info.get("steps_per_epoch")
         train_dataset_size = info.get("train_dataset_size")
-        self.steps_per_epoch = steps_per_epoch
+        self.steps_per_epoch = (
+            steps_per_epoch * 2
+            if getattr(self, "_codapo_enabled", False) and steps_per_epoch is not None
+            else steps_per_epoch
+        )
         if not getattr(self, "_train_dataloader_info_logged", False):
             self._train_dataloader_info_logged = True
             if train_dataset_size is not None:
@@ -864,7 +947,7 @@ class PPOTrainer(ABC):
         if self.total_training_steps is None:
             if steps_per_epoch is None:
                 raise ValueError("Cannot derive trainer.total_training_steps without steps_per_epoch.")
-            self._set_total_training_steps(steps_per_epoch * self.config.trainer.total_epochs)
+            self._set_total_training_steps(self.steps_per_epoch * self.config.trainer.total_epochs)
 
     def _sync_train_dataloader_info(self) -> None:
         """Fetch train dataset sizing from StreamingDataloader when total_training_steps is unset."""
@@ -1579,6 +1662,20 @@ class PPOTrainer(ABC):
                 self.critic_wg.stop_profile(run_command=run_command)
 
     def prepare_step(self) -> dict:
+        if self._codapo_enabled:
+            is_focused_step = self._codapo_resampled_batch is not None
+            if is_focused_step:
+                self._codapo_prompt_batch = self._codapo_resampled_batch
+                self._codapo_resampled_batch = None
+                tu.assign_non_tensor_data(self._codapo_prompt_batch, "global_steps", self.global_steps)
+            else:
+                self._codapo_original_batch = ray.get(
+                    self.streaming_dataloader.next_codapo_prompt_batch.remote(
+                        self.global_steps, self.config.data.train_batch_size
+                    )
+                )
+                self._codapo_prompt_batch = self._codapo_original_batch
+            return {"codapo/is_focused_step": float(is_focused_step)}
         if self.config.data.get("custom_dataloader") is not None and self.trainer_mode != "sync":
             # Ensure EOF/refill cannot interrupt a parameter-sync cycle after weights have changed.
             return ray.get(
@@ -1971,14 +2068,24 @@ class PPOTrainer(ABC):
 
     def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the advantage of the batch."""
-        fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob"]
+        fields = [
+            "uid",
+            "response_mask",
+            "rm_scores",
+            "rollout_log_probs",
+            "old_log_probs",
+            "ref_log_prob",
+        ]
+        codapo_enabled = getattr(self, "_codapo_enabled", False)
+        if codapo_enabled:
+            fields.append("extra_fields")
         if self.use_critic:
             fields.append("values")
         extra_fields = self.config.algorithm.get("adv_extra_fields", [])
         fields = list(dict.fromkeys([*fields, *extra_fields]))
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
-        non_tensor_batch = {}
+        non_tensor_batch = _extract_reward_extra_info(data["extra_fields"].tolist()) if codapo_enabled else {}
         for name in dict.fromkeys(extra_fields):
             if name == "uid" or isinstance(data[name], torch.Tensor):
                 continue
@@ -2014,6 +2121,7 @@ class PPOTrainer(ABC):
             metrics.update(is_metrics)
 
         # 3. compute advantages
+        advantage_input_fields = set(data.batch.keys())
         data = compute_advantage_for_multi_trajectories(
             data,
             batch_keys=batch.keys,
@@ -2024,6 +2132,7 @@ class PPOTrainer(ABC):
             norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
             config=self.config.algorithm,
         )
+        advantage_output_fields = set(data.batch.keys()) - advantage_input_fields
 
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
@@ -2037,6 +2146,13 @@ class PPOTrainer(ABC):
         output = {}
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
+        for field in sorted(advantage_output_fields - set(output)):
+            value = data.batch[field]
+            output[field] = (
+                response_to_nested(value, response_mask)
+                if value.ndim == response_mask.ndim and value.shape == response_mask.shape
+                else value
+            )
         if rollout_correction:
             # Engines read the token-mean denominator from loss_mask: keep it in sync with the
             # RS-filtered response_mask (same sequence offsets).

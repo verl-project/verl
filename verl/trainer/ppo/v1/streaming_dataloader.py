@@ -497,6 +497,11 @@ class StreamingDataloader:
         tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
         return batch
 
+    def next_codapo_prompt_batch(self, global_steps: int, num_prompts: int) -> TensorDict:
+        """Fetch prompts for CoDaPO before dispatch so they can be resampled."""
+        self.global_steps = global_steps
+        return self._next_train_batch(num_prompts)
+
     def _submit_batch_to_rollout(self, batch: TensorDict, partition_id: str) -> int:
         if self.agent_loop_manager is None:
             raise RuntimeError("AgentLoopManager is not initialized; call init_agent_loop_manager() first.")
