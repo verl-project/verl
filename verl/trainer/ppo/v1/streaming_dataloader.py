@@ -769,6 +769,7 @@ class _SampleRequest:
     future: asyncio.Future
     batch_size: int = 0
     target_count: int = 0
+    prompt_uids: frozenset[str] | None = None
 
 
 class StreamingDataloaderAsync(StreamingDataloader):
@@ -787,6 +788,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
         self._validation_active = False
         self._pending_metrics: dict = {}
         self._pending_sample: _SampleRequest | None = None
+        self._abandoned_prompt_uids: dict[str, set[str]] = defaultdict(set)
         self._wakeup = asyncio.Event()
         self._coordinator_task: asyncio.Task | None = None
         self._coordinator_error: BaseException | None = None
@@ -908,6 +910,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
             self._dapo_classification_cache.clear()
         if hasattr(self, "_pending_metrics"):
             self._pending_metrics.clear()
+        if hasattr(self, "_abandoned_prompt_uids"):
+            self._abandoned_prompt_uids.clear()
 
         skip = SkipManager.skip_instances.get("rollout_tq")
         replay_cached_prefix = False
@@ -942,11 +946,21 @@ class StreamingDataloaderAsync(StreamingDataloader):
     ) -> tuple[Any, dict, int]:
         self._ensure_coordinator()
         if self._pending_sample is not None:
-            raise RuntimeError("Concurrent sample requests are not supported")
+            if not self._pending_sample.future.cancelled():
+                raise RuntimeError("Concurrent sample requests are not supported")
+            self._abandon_cancelled_request(self._pending_sample)
+            self._pending_sample = None
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
         self._validation_active = partition_id == "val"
+        prompt_uids: frozenset[str] | None = None
         if prompts is not None:
+            prompt_uids = frozenset(prompts["uid"])
+            abandoned = getattr(self, "_abandoned_prompt_uids", None)
+            if abandoned and partition_id in abandoned:
+                abandoned[partition_id].difference_update(prompt_uids)
+                if not abandoned[partition_id]:
+                    abandoned.pop(partition_id, None)
             self._submit_batch_to_rollout(prompts, partition_id)
 
         future = asyncio.get_running_loop().create_future()
@@ -957,6 +971,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
             future=future,
             batch_size=batch_size,
             target_count=target_count,
+            prompt_uids=prompt_uids,
         )
         self._wakeup.set()
         return await future
@@ -1008,15 +1023,68 @@ class StreamingDataloaderAsync(StreamingDataloader):
             except asyncio.TimeoutError:
                 pass
 
+    def _abandon_cancelled_request(self, request: _SampleRequest) -> None:
+        if not request.prompt_uids:
+            return
+        abandoned = getattr(self, "_abandoned_prompt_uids", None)
+        if abandoned is None:
+            abandoned = defaultdict(set)
+            self._abandoned_prompt_uids = abandoned
+        abandoned[request.partition_id].update(request.prompt_uids)
+
+    def _drop_abandoned_prompt_uids(
+        self,
+        partition_id: str,
+        sampleable: set[str],
+        keep_uids: frozenset[str] | None = None,
+    ) -> set[str]:
+        abandoned_by_partition = getattr(self, "_abandoned_prompt_uids", None)
+        if not abandoned_by_partition:
+            return sampleable
+        abandoned = abandoned_by_partition.get(partition_id)
+        if not abandoned:
+            return sampleable
+        candidates = abandoned - keep_uids if keep_uids else set(abandoned)
+        terminal = candidates & sampleable
+        if terminal:
+            self._clear_groups(partition_id, terminal)
+            abandoned.difference_update(terminal)
+            sampleable = sampleable - terminal
+        if hasattr(self, "pending_keys"):
+            tracked = (
+                self.pending_keys[partition_id]
+                | self.running_keys[partition_id]
+                | self.finished_keys[partition_id]
+                | self.failure_keys[partition_id]
+            )
+            abandoned.intersection_update(tracked)
+        if not abandoned:
+            abandoned_by_partition.pop(partition_id, None)
+        return sampleable
+
+    def _cleanup_abandoned_groups(self) -> None:
+        abandoned_by_partition = getattr(self, "_abandoned_prompt_uids", None)
+        if not abandoned_by_partition or not hasattr(self, "finished_keys"):
+            return
+        for pid in list(abandoned_by_partition):
+            terminal_pool = self.finished_keys[pid] | self.failure_keys[pid]
+            self._drop_abandoned_prompt_uids(pid, terminal_pool)
+
     def _coordinator_step(self) -> None:
         request = self._pending_sample
         if request is not None:
+            if request.future.cancelled():
+                # The next poll will refresh the queue counts before refill.
+                self._abandon_cancelled_request(request)
+                self._pending_sample = None
+                return
             self._serve_request(request)
             if not self._train_state_ready or request.partition_id != "train":
                 return
         elif self._train_state_ready and not self._validation_active:
             _, metrics, _ = self.poll_once(self.global_steps, "train", 0)
             _accumulate_eviction_metrics(self._pending_metrics, metrics)
+            self._cleanup_abandoned_groups()
         else:
             return
         self._refill_to_watermark()
@@ -1036,6 +1104,13 @@ class StreamingDataloaderAsync(StreamingDataloader):
             _RequestKind.COUNT: 0,
         }[request.kind]
         sampleable, metrics, ready = self.poll_once(request.global_steps, request.partition_id, target)
+        sampleable = self._drop_abandoned_prompt_uids(request.partition_id, sampleable, request.prompt_uids)
+        if request.prompt_uids is not None:
+            sampleable = sampleable & request.prompt_uids
+            if request.partition_id == "val":
+                ready = len(sampleable) >= target
+            else:
+                ready = ready and len(sampleable) >= target
         if request.partition_id == "train":
             _accumulate_eviction_metrics(self._pending_metrics, metrics)
 
