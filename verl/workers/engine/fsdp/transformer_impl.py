@@ -269,6 +269,10 @@ class FSDPEngine(BaseEngine):
             from verl.utils.tensor.model import get_hf_auto_model_class
 
             model_cls = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+        if self.engine_config.load_checkpoint_after_shard:
+            from .utils.hf_checkpoint import build_meta_model
+
+            return build_meta_model(model_cls, self.model_config, torch_dtype)
         return model_cls.from_pretrained(
             pretrained_model_name_or_path=self.model_config.local_path,
             torch_dtype=torch_dtype,
@@ -287,14 +291,23 @@ class FSDPEngine(BaseEngine):
 
         torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
-        init_context = get_init_weight_context_manager(
-            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
-        )
+        cfg = self.model_config
+        load_after_shard = self.engine_config.load_checkpoint_after_shard
+        if load_after_shard:
+            if self.engine_config.strategy not in ("fsdp2", "fsdp_turbo") or cfg.model_type != "language_model":
+                raise ValueError("load_checkpoint_after_shard requires an FSDP2 or FSDP-Turbo language model")
+            if self._is_lora or getattr(cfg.hf_config, "quantization_config", None) is not None:
+                raise ValueError("load_checkpoint_after_shard does not support LoRA or quantized checkpoints")
+            init_context = nullcontext
+        else:
+            init_context = get_init_weight_context_manager(
+                use_meta_tensor=not getattr(cfg.hf_config, "tie_word_embeddings", False), mesh=self.device_mesh
+            )
 
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
-            if self.model_config.model_type == "language_model":
+            if cfg.model_type == "language_model":
                 module = self._init_language_model(model_cls, torch_dtype)
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
@@ -485,9 +498,10 @@ class FSDPEngine(BaseEngine):
                 "offload_policy": offload_policy,
                 "reshard_after_forward": self.engine_config.reshard_after_forward,
             }
-            full_state = module.state_dict()
+            full_state = None if self.engine_config.load_checkpoint_after_shard else module.state_dict()
             apply_fsdp2(module, fsdp_kwargs, self.engine_config)
-            fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
+            if full_state is not None:
+                fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
         else:
             raise NotImplementedError(f"Unknown strategy {self.engine_config.strategy}")
 
@@ -572,6 +586,15 @@ class FSDPEngine(BaseEngine):
         # Wrap model with FSDP for distributed training (sharding, mixed precision, etc.)
         log_gpu_memory_usage("Before FSDP", logger=None)
         module = self._build_fsdp_module(module)
+        if self.engine_config.load_checkpoint_after_shard:
+            from .utils.hf_checkpoint import load_hf_checkpoint
+
+            load_hf_checkpoint(
+                module,
+                self.model_config.local_path,
+                device=get_device_id(),
+                cpu_offload=self._uses_fsdp2_cpu_offload_policy,
+            )
         log_gpu_memory_usage("After FSDP", logger=None)
 
         if not self.engine_config.forward_only:

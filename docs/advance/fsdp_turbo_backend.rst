@@ -1,7 +1,7 @@
 FSDP-Turbo backend
 ==================
 
-Last updated: 12/23/2026.
+Last updated: 12/24/2026.
 
 FSDP-Turbo (``fsdp_turbo``) is a high-performance FSDP training backend built
 on top of the `fsdp-turbo <https://gitcode.com/Ascend/FSDPTurbo.git>`_ library.
@@ -388,3 +388,27 @@ Qwen3.5 VLM models), then enable rollout capture and replay in verl:
    +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3
    +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.apply_modules='["model.layers.{*}.mlp.gate"]'
    +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.num_experts=128
+
+Pretrained weight initialization
+--------------------------------
+
+FSDP2 and FSDP-Turbo use Hugging Face ``from_pretrained`` by default.
+To reduce peak memory during initialization, enable sharded loading separately
+for the actor and reference model.
+
+.. code-block:: bash
+
+   actor_rollout_ref.actor.fsdp_config.load_checkpoint_after_shard=true
+   actor_rollout_ref.ref.fsdp_config.load_checkpoint_after_shard=true
+
+Each rank constructs the model on meta, shards it, then loads its local
+weights before optimizer creation. All ranks need access to the same HF
+safetensors. A single file takes precedence over a shard index.
+
+This option supports full-parameter, unquantized language models. FSDP-Turbo's
+frozen vocabulary feature has its own loader and cannot be combined with this
+option. Sharded loading bypasses
+``from_pretrained``, so models that transform weights there must implement
+``get_hf_weight_slice_loader`` for those conversions. The checkpoint supplies
+persistent buffers. The model must initialize nonpersistent buffers.
+Training checkpoint resume is unchanged.

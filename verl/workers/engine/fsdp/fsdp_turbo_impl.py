@@ -134,6 +134,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if not self._freeze_vocab:
             return super()._init_language_model(model_cls, torch_dtype)
 
+        if self.engine_config.load_checkpoint_after_shard:
+            raise ValueError("load_checkpoint_after_shard does not support a frozen vocabulary")
+
         from fsdp_turbo.distributed.vocab_parallel import load_frozen_vocab_model
 
         if model_cls is None or self._is_lora:
@@ -149,6 +152,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_module(self, model_cls=None):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
+
+        if self.engine_config.load_checkpoint_after_shard:
+            plan = self.fsdp_turbo_config.quantization.quantization_plan
+            if plan.converters or plan.quant_recipe:
+                raise ValueError("load_checkpoint_after_shard does not support FSDP-Turbo quantization")
 
         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
         if model_cls is None:
@@ -173,7 +181,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             # FSDP wraps both the head and the root; preserve native output dtypes.
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
-        full_state = module.state_dict()
+        full_state = None if self.engine_config.load_checkpoint_after_shard else module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -185,7 +193,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if full_state is not None:
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
         return module
 
     def prepare_model_inputs(self, micro_batch):

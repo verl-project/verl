@@ -32,6 +32,7 @@ actor_rollout_ref:
       optimizer_offload: false
       offload_policy: false
       reshard_after_forward: true
+      load_checkpoint_after_shard: false
       fsdp_size: -1
       forward_prefetch: false
       model_dtype: fp32
@@ -239,6 +240,7 @@ actor_rollout_ref:
       optimizer_offload: false
       offload_policy: false
       reshard_after_forward: true
+      load_checkpoint_after_shard: false
       fsdp_size: -1
       forward_prefetch: false
       model_dtype: fp32
@@ -587,6 +589,7 @@ critic:
     optimizer_offload: false
     offload_policy: false
     reshard_after_forward: true
+    load_checkpoint_after_shard: false
     fsdp_size: -1
     forward_prefetch: false
     model_dtype: fp32
