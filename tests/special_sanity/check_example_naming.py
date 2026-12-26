@@ -119,6 +119,9 @@ DEFAULT_IGNORE_FILES = (
     # HipKittens / CK grouped GEMMs). Migrate by folding ``_rocm`` into a platform env-var toggle of the canonical
     # script rather than in this PR.
     "examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh",
+    # ROCm (one node x 4 gfx950 GPUs) sibling of examples/mxfp4/run_qwen3_30b_a3b_megatron.sh, with the ROCm
+    # defaults of examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh above. Migrate the two ``_rocm`` scripts together.
+    "examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh",
     # Backend-agnostic Score Centering recipe script that selects its training
     # backend at runtime via the ``TRAIN_BACKEND`` env-var toggle (``megatron``,
     # ``veomni``, or ``fsdp2``).

@@ -143,3 +143,45 @@ Results and observations:
 - The MXFP4 rollout does not speed this job up: generation takes about as long as in BF16 (+6 s) and the expert
   export adds about 10 s per step.
 - Ten steps are enough for speed and mismatch, not for the score.
+
+## Example on ROCm: Qwen3-30B-A3B on DAPO-Math-17k
+
+[`examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh`](https://github.com/verl-project/verl/blob/main/examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh)
+is the ROCm version of the example above for one node with four gfx950 GPUs, with the defaults of the ROCm MXFP8
+example (see [MXFP8 RL on AMD ROCm](mxfp8_rocm.md)): training TP1 × EP4 × ETP1 with selective recompute of
+`core_attn` and `moe_act`, the whole optimizer on the CPU and the BF16 expert GEMMs on Transformer Engine's CK grouped
+GEMM (`NVTE_USE_CK_GROUPED_GEMM=1`); the rollout on four vLLM engines with TP1, `gpu_memory_utilization=0.6` and
+AITER's unified attention. `PRECISION` selects the arm: `mxfp4_qat`, `mxfp4_w4a16_qat`, `mxfp4` and `bf16` as above,
+and `mxfp4_w4a16` (W4A16 rollout experts without QAT). The `bf16` arm passes `main_ppo` the same arguments as the ROCm
+MXFP8 example's `bf16` arm, apart from the W&B project name. The MXFP4 arms export
+`VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1` unless they are set; the `bf16` arm leaves them to the caller, as
+the MXFP8 script does.
+
+Besides the gfx950 requirements above, the MXFP4 arms need:
+
+- W4A8 (`mxfp4_qat`, `mxfp4`): going by vLLM's source, the version verl locks is enough. vLLM 0.35.0 has the
+  compressed-tensors W4A8 MXFP4 method ([vllm-project/vllm#59815](https://github.com/vllm-project/vllm/pull/59815)) and
+  picks AITER's a8w4 fused MoE for it on gfx950, but has not been run there. The arm was tested on gfx950 with vLLM
+  built from source, at v0.36.0 and at `0ee82a2db9` of
+  [vllm-project/vllm#72541](https://github.com/vllm-project/vllm/pull/72541), and AITER main plus
+  [ROCm/aiter#9336](https://github.com/ROCm/aiter/pull/9336). vLLM's own 0.36.0 packages and images, and the AITER
+  release they pin, are untested.
+- W4A16 (`mxfp4_w4a16_qat`, `mxfp4_w4a16`): vLLM with
+  [vllm-project/vllm#72541](https://github.com/vllm-project/vllm/pull/72541), for vLLM to accept verl's request for
+  BF16 expert inputs, and AITER with [ROCm/aiter#9336](https://github.com/ROCm/aiter/pull/9336), for AITER to run SiLU
+  experts with BF16 inputs and MXFP4 weights on gfx950. Neither is merged yet, so no release of vLLM or AITER has
+  them; vLLM 0.36.0 stops with an error at startup.
+
+`docker/rocm/Dockerfile.rocm103` (vLLM 0.34.0, TileLang 0.1.15) does not meet these requirements yet.
+
+```bash
+export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1   # the MXFP4 arms default to these, the bf16 arm does not
+COMMON=(SEED=42 TOTAL_TRAINING_STEPS=10 MODEL_PATH=Qwen/Qwen3-30B-A3B TRAIN_FILE=$HOME/data/dapo-math-17k/train.parquet)
+env "${COMMON[@]}" PRECISION=mxfp4_qat bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+env "${COMMON[@]}" PRECISION=mxfp4_w4a16_qat bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+env "${COMMON[@]}" PRECISION=mxfp4 bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+env "${COMMON[@]}" PRECISION=mxfp4_w4a16 bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+env "${COMMON[@]}" PRECISION=bf16 bash examples/mxfp4/run_qwen3_30b_a3b_megatron_rocm.sh
+```
+
+`SEED` fixes the data order so steps pair across runs; as in the MXFP8 script, it is unset by default.
