@@ -562,6 +562,25 @@ def test_tail_aware_analytic_logit_gradient_matches_autograd():
     torch.testing.assert_close(analytic_grad, oracle_grad)
 
 
+def test_tail_aware_gradient_preserves_small_topk_updates_in_fp32():
+    """With one token in the tail, the coarse KL has the full softmax gradient."""
+    tail = 2.0**-19  # Exactly representable and just above the default clamp.
+    student = torch.tensor([0.5, 0.5 - tail, tail], dtype=torch.float32)
+    teacher = torch.tensor([0.499, 0.251, 0.25], dtype=torch.float32)
+
+    grad = compute_tail_aware_logit_gradient(
+        student_probs=student,
+        teacher_topk_probs=teacher[:2],
+        teacher_topk_indices=torch.tensor([0, 1]),
+        teacher_topk_mask=torch.tensor([True, True]),
+        student_topk_mass=student[:2].sum(),
+        teacher_topk_mass=teacher[:2].sum(),
+        tail_mass_eps=1e-6,
+    )
+
+    torch.testing.assert_close(grad, student - teacher)
+
+
 @pytest.mark.parametrize("topk", [1, 4, 16])
 def test_forward_kl_topk_tail_is_coarse_grained_lower_bound(topk):
     torch.manual_seed(2026 + topk)
