@@ -24,7 +24,7 @@ import numpy as np
 import torch
 import torch.distributed
 from megatron.core import dist_checkpointing, mpu, tensor_parallel
-from megatron.core.dist_checkpointing.mapping import ShardedObject
+from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedObject
 from packaging import version
 
 from verl.utils.distributed.device import get_device_name, get_torch_device, is_device_available
@@ -108,6 +108,15 @@ def _config_to_shallow_dict(config):
     if is_dataclass(config):
         return {field.name: getattr(config, field.name) for field in fields(config) if hasattr(config, field.name)}
     return vars(config)
+
+
+def _remove_local_hdo_steps(state: dict | list) -> None:
+    """Keep the step from param_groups instead of a dummy step in a DP bucket."""
+    if isinstance(state, dict) and "padding" in state and isinstance(state.get("step"), LocalNonpersistentObject):
+        del state["step"]
+    for value in state.values() if isinstance(state, dict) else state:
+        if isinstance(value, dict | list):
+            _remove_local_hdo_steps(value)
 
 
 class MegatronCheckpointManager(BaseCheckpointManager):
@@ -903,6 +912,25 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         ):
             model_sharded_state_dict = self._build_model_sharded_state_dict(metadata)
 
+        # HybridDeviceOptimizer can run a dummy step during state allocation.
+        # Build the template before restoring weights, in the same collective
+        # order on every rank (including ranks with no local optimizer).
+        if self.should_load_optimizer:
+            optim_sd = self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True)
+            config = getattr(self.optimizer, "config", None)
+            if (
+                metadata.get("distrib_optim_sharding_type") == "dp_reshardable"
+                and getattr(config, "optimizer_cpu_offload", False)
+                and getattr(config, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False)
+            ):
+                # Remove this workaround once our minimum MCore includes NVIDIA/Megatron-LM#7449.
+                # ChainedOptimizer only wraps the states if there are multiple optimizers.
+                optimizer_sd = optim_sd["optimizer"]
+                states = [optimizer_sd] if "param_state" in optimizer_sd else optimizer_sd.values()
+                for state in states:
+                    if isinstance(state, dict) and isinstance(state.get("param_state"), dict):
+                        _remove_local_hdo_steps(state["param_state"])
+
         # ── Load model weights ──────────────────────────────────────────────
         if self.should_load_dist_ckpt_model or (self.should_load_hf_model and self.peft_cls is not None):
             model_sd = self._maybe_filter_peft_state_dict(dict(model_sharded_state_dict))
@@ -933,7 +961,6 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         # ── Load optimizer / LR scheduler ───────────────────────────────────
         if self.should_load_optimizer:
-            optim_sd = self._build_optimizer_state_dict(model_sharded_state_dict, metadata, is_loading=True)
             loaded_optim = load_dist_checkpointing(
                 sharded_state_dict=optim_sd,
                 ckpt_dir=optim_dist_path,

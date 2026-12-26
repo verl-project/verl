@@ -29,6 +29,7 @@ import pytest
 import torch
 import torch.distributed as dist
 from megatron.core import parallel_state as mpu
+from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject
 
 from verl.trainer.config import CheckpointConfig
 from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
@@ -123,6 +124,7 @@ def _make_manager(
 
     model = _make_mock_model()
     optimizer = MagicMock()
+    optimizer.config.optimizer_cpu_offload = False
     optimizer.sharded_state_dict.return_value = {"step": 1, "param_state": MagicMock()}
     lr_scheduler = MagicMock()
     lr_scheduler.state_dict.return_value = {"last_epoch": 10}
@@ -446,6 +448,126 @@ class TestLoadCheckpointDispatch:
         os.makedirs(self.ckpt_path, exist_ok=True)
         yield
         shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    @pytest.mark.parametrize("chained", [False, True])
+    @pytest.mark.parametrize(
+        "offload, precision_aware, sharding",
+        [
+            (True, True, "dp_reshardable"),
+            (False, True, "dp_reshardable"),
+            (True, False, "dp_reshardable"),
+            (True, True, "fully_reshardable"),
+        ],
+    )
+    @patch(_PATCH_LOAD_META)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
+    def test_offload_resume_uses_checkpoint_step(
+        self, mock_load_dc, mock_meta, offload, precision_aware, sharding, chained
+    ):
+        """Only discard the local bucket step for precision-aware CPU offload."""
+        mock_meta.return_value = {"distrib_optim_sharding_type": sharding}
+        _make_v2_layout(self.ckpt_path, "optimizer")
+        mgr = _make_manager(load_contents=["optimizer"], use_distributed_optimizer=True)
+        mgr.optimizer.config.optimizer_cpu_offload = offload
+        mgr.optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8 = precision_aware
+        local_step = LocalNonpersistentObject(torch.tensor(1.0))
+        dtype = (torch.bfloat16, torch.float32)
+
+        def optimizer_state():
+            bucket = {"step": local_step, "padding": LocalNonpersistentObject(False)}
+            return {
+                "param_state": {0: {dtype: [[bucket]]}},
+                "step": local_step,
+                "other": dict(bucket),
+            }
+
+        mgr.optimizer.sharded_state_dict.return_value = (
+            {0: optimizer_state(), 1: optimizer_state()} if chained else optimizer_state()
+        )
+        mock_load_dc.return_value = {"optimizer": {"step": 7}}
+
+        mgr.load_checkpoint(self.ckpt_path)
+
+        template = mock_load_dc.call_args.kwargs["sharded_state_dict"]["optimizer"]
+        for state in template.values() if chained else [template]:
+            assert state["step"] is local_step
+            assert state["other"]["step"] is local_step
+            entry = state["param_state"][0][dtype][0][0]
+            assert "padding" in entry
+            if offload and precision_aware and sharding == "dp_reshardable":
+                assert "step" not in entry
+            else:
+                assert entry["step"] is local_step
+        mgr.optimizer.load_state_dict.assert_called_once_with({"step": 7})
+
+    @patch(_PATCH_LOAD_META, return_value={"distrib_optim_sharding_type": "fully_reshardable"})
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
+    def test_optimizer_allocation_sees_original_model_shards(self, mock_load_dc, _mock_meta):
+        """Fully reshardable optimizer metadata needs the parameter identities before DCP loads tensors."""
+        mgr = _make_manager(
+            load_contents=["model", "optimizer"], use_dist_checkpointing=True, use_distributed_optimizer=True
+        )
+        _make_v2_layout(self.ckpt_path, "model", "optimizer")
+        shard = mgr.model[0].sharded_state_dict.return_value["layer.weight"]
+
+        def allocate_state(model_sd, **kwargs):
+            assert model_sd["model"]["layer.weight"] is shard
+            return {"step": 0}
+
+        def fake_load(sharded_state_dict, ckpt_dir):
+            if "model" in sharded_state_dict:
+                sharded_state_dict["model"]["layer.weight"] = torch.ones(1)
+            return sharded_state_dict
+
+        mgr.optimizer.sharded_state_dict.side_effect = allocate_state
+        mock_load_dc.side_effect = fake_load
+        mgr.load_checkpoint(self.ckpt_path)
+        mgr.optimizer.sharded_state_dict.assert_called_once()
+
+    @pytest.mark.parametrize("use_dist, stub", [(True, False), (False, False), (True, True)])
+    @patch(_PATCH_LOAD_META, return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
+    def test_optimizer_allocation_preserves_restored_weights(self, mock_load_dc, _mock_meta, use_dist, stub):
+        """HybridDeviceOptimizer's state allocation can write back to the model."""
+        mgr = _make_manager(
+            load_contents=["model", "optimizer"], use_dist_checkpointing=use_dist, use_distributed_optimizer=True
+        )
+        if stub:
+            del mgr.optimizer.config  # An empty ChainedOptimizer on a rank with no trainable parameters.
+        else:
+            mgr.optimizer.config.optimizer_cpu_offload = True
+            mgr.optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8 = True
+        _make_v2_layout(self.ckpt_path, "model", "optimizer")
+        weight = torch.zeros(1, dtype=torch.bfloat16)
+        saved = torch.tensor([4.0], dtype=weight.dtype)
+
+        def allocate_state(model_sd, *, is_loading, **kwargs):
+            assert is_loading
+            # Mimic the dummy step used by MCore to materialize empty optimizer state.
+            if not stub:
+                weight.add_(1)
+            return {"step": 0}
+
+        def fake_load(sharded_state_dict, ckpt_dir):
+            if "model" in sharded_state_dict:
+                if stub:
+                    # Even a stub rank must make the same collective calls in the same order.
+                    mgr.optimizer.sharded_state_dict.assert_called_once()
+                return {"model": {"weight": saved}}
+            return {"optimizer": {"step": 7}}
+
+        mgr.optimizer.sharded_state_dict.side_effect = allocate_state
+        mock_load_dc.side_effect = fake_load
+        if use_dist:
+            mgr.model[0].load_state_dict.side_effect = lambda state, strict: weight.copy_(state["weight"])
+        else:
+            mgr.bridge.load_hf_weights.side_effect = lambda model, path: weight.copy_(saved)
+
+        mgr.load_checkpoint(self.ckpt_path)
+
+        torch.testing.assert_close(weight, saved, rtol=0, atol=0)
+        mgr.optimizer.sharded_state_dict.assert_called_once()
+        mgr.optimizer.load_state_dict.assert_called_once_with({"step": 7})
 
     @patch(_PATCH_LOAD_META, return_value=None)
     @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
