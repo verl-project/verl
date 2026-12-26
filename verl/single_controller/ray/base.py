@@ -24,6 +24,7 @@ import ray
 from ray.experimental.state.api import get_actor
 from ray.util.placement_group import PlacementGroup, placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
+from ray.util.state.exception import RayStateApiException
 
 from verl.plugin.platform import get_platform
 from verl.single_controller.base import ClassWithInitArgs, ResourcePool, Worker, WorkerGroup
@@ -518,7 +519,23 @@ class RayWorkerGroup(WorkerGroup):
         self.wg_dict = None
         self.method_names = []
 
-    def _is_worker_alive(self, worker: ray.actor.ActorHandle):
+    def _get_worker_state(self, worker: ray.actor.ActorHandle) -> str:
+        """Query the Ray state API for a worker actor's lifecycle state.
+
+        Args:
+            worker: Ray actor handle to inspect.
+
+        Returns:
+            str: The actor's Ray state string (for example ``"ALIVE"``,
+            ``"PENDING_CREATION"``, ``"RESTARTING"``, or ``"DEAD"``), or
+            ``"undefined"`` when ``get_actor`` returns ``None`` or omits
+            ``"state"``. State API exceptions raised by ``get_actor``
+            propagate unchanged.
+        """
+        worker_state_dict = get_actor(worker._actor_id.hex())
+        return worker_state_dict.get("state", "undefined") if worker_state_dict is not None else "undefined"
+
+    def _is_worker_alive(self, worker: ray.actor.ActorHandle) -> bool:
         """Check if a worker actor is still alive.
 
         Args:
@@ -527,8 +544,63 @@ class RayWorkerGroup(WorkerGroup):
         Returns:
             bool: True if the worker is alive, False otherwise
         """
-        worker_state_dict = get_actor(worker._actor_id.hex())
-        return worker_state_dict.get("state", "undefined") == "ALIVE" if worker_state_dict is not None else False
+        return self._get_worker_state(worker) == "ALIVE"
+
+    def _is_worker_dead(self, worker: ray.actor.ActorHandle) -> bool:
+        """Check if a worker actor is in Ray's terminal DEAD state.
+
+        Args:
+            worker: Ray actor handle to check
+
+        Returns:
+            bool: True if the worker actor state is DEAD, False otherwise
+        """
+        return self._get_worker_state(worker) == "DEAD"
+
+    def _get_worker_aliveness_state(self, worker: ray.actor.ActorHandle) -> str:
+        """Return startup aliveness state from a single Ray state query.
+
+        Defers to ``_is_worker_alive`` / ``_is_worker_dead`` when a subclass or
+        instance overrides either hook. For alive-only overrides, a successful
+        Ray ``"DEAD"`` lookup still fails fast, while ``RayStateApiException``
+        from the inherited dead-state lookup is logged and treated as
+        ``"pending"`` so custom polling continues.
+
+        Args:
+            worker: Ray actor handle to inspect.
+
+        Returns:
+            str: ``"alive"`` for ``ALIVE``, ``"dead"`` for ``DEAD``, or
+            ``"pending"`` for transient startup or restart states.
+        """
+        alive_overridden = (
+            type(self)._is_worker_alive is not RayWorkerGroup._is_worker_alive or "_is_worker_alive" in self.__dict__
+        )
+        dead_overridden = (
+            type(self)._is_worker_dead is not RayWorkerGroup._is_worker_dead or "_is_worker_dead" in self.__dict__
+        )
+        if alive_overridden or dead_overridden:
+            if self._is_worker_alive(worker):
+                return "alive"
+            if alive_overridden and not dead_overridden:
+                try:
+                    is_dead = self._is_worker_dead(worker)
+                except RayStateApiException as exc:
+                    logger.warning(
+                        "Ray State API lookup failed while checking dead state for worker %s: %s",
+                        worker,
+                        exc,
+                    )
+                    return "pending"
+                return "dead" if is_dead else "pending"
+            return "dead" if self._is_worker_dead(worker) else "pending"
+
+        state = self._get_worker_state(worker)
+        if state == "ALIVE":
+            return "alive"
+        if state == "DEAD":
+            return "dead"
+        return "pending"
 
     def _init_with_detached_workers(self, worker_names, worker_handles):
         # ray.get_actor holds a weak reference to the actor, which causes actors garbage collected unexpectedly
