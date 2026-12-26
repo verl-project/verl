@@ -49,6 +49,12 @@ def _require_backend(impl_backend: str):
             pytest.skip("tilelang linear_cross_entropy backend is only supported on NVIDIA CUDA and Ascend 950")
     elif impl_backend == "triton":
         pytest.importorskip("triton")
+    elif impl_backend == "gluon":
+        pytest.importorskip("triton.experimental.gluon")
+        if DEVICE_NAME != "cuda" or torch.version.hip is None:
+            pytest.skip("gluon linear_cross_entropy backend is only supported on ROCm GPUs")
+        if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950"):
+            pytest.skip("gluon linear_cross_entropy backend is only supported on AMD gfx950 GPUs")
 
 
 @pytest.fixture
@@ -108,7 +114,7 @@ def test_liger_selected_queries_match_pytorch(monkeypatch, ieee_matmul, dtype, s
         assert relative_error < (0.03 if dtype == torch.bfloat16 else 1e-4)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 @pytest.mark.parametrize("num_splits", [1, 5, 31, 32, 33, 297])
 def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
     _require_backend(impl_backend)
@@ -128,6 +134,10 @@ def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
 
     if impl_backend == "tilelang":
         from verl.workers.kernel.linear_cross_entropy.tilelang import _get_backend_kernels
+
+        backend_kernels = _get_backend_kernels(DEVICE_NAME)
+    elif impl_backend == "gluon":
+        from verl.workers.kernel.linear_cross_entropy.gluon import _get_backend_kernels
 
         backend_kernels = _get_backend_kernels(DEVICE_NAME)
     else:
@@ -152,10 +162,18 @@ def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
         expected_max = shifted_partial_max.max(dim=-1).values
         coefficients = torch.exp(shifted_partial_max - expected_max[:, None])
         expected_sum = torch.sum(coefficients * partial_sum, dim=-1)
-        expected_weighted_sum = torch.sum(
-            coefficients * partial_weighted_sum,
-            dim=-1,
-        )
+        if impl_backend == "gluon":
+            # Gluon keeps every weighted sum relative to its own max (sum p * (z - max)), so merging
+            # re-bases each split onto the merged max.
+            expected_weighted_sum = torch.sum(
+                coefficients * (partial_weighted_sum + (shifted_partial_max - expected_max[:, None]) * partial_sum),
+                dim=-1,
+            )
+        else:
+            expected_weighted_sum = torch.sum(
+                coefficients * partial_weighted_sum,
+                dim=-1,
+            )
         torch.testing.assert_close(actual_max, expected_max)
         torch.testing.assert_close(actual_sum, expected_sum, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(
@@ -166,7 +184,7 @@ def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
         )
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 def test_linear_cross_entropy_forward_matches_pytorch(impl_backend: str):
     _require_backend(impl_backend)
     torch.manual_seed(0)
@@ -254,7 +272,7 @@ def test_linear_cross_entropy_forward_matches_pytorch(impl_backend: str):
     torch.testing.assert_close(actual_entropy, expected_entropy_fp32, atol=2e-4, rtol=2e-5)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 def test_single_label_batched_backward_preserves_shape(impl_backend: str):
     _require_backend(impl_backend)
     torch.manual_seed(1)
@@ -310,7 +328,7 @@ def test_single_label_batched_backward_preserves_shape(impl_backend: str):
         linear_cross_entropy(hidden, weight, labels.transpose(0, 1), impl_backend=impl_backend)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 @pytest.mark.parametrize("use_entropy_grad", [False, True])
 def test_linear_cross_entropy_backward_matches_pytorch(impl_backend: str, use_entropy_grad: bool):
     _require_backend(impl_backend)
@@ -395,7 +413,7 @@ def test_linear_cross_entropy_backward_matches_pytorch(impl_backend: str, use_en
     )
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 @pytest.mark.parametrize("use_entropy_grad", [False, True])
 def test_linear_cross_entropy_single_label_and_unaligned_vocab_boundaries(
     impl_backend: str,
@@ -636,7 +654,7 @@ def _run_tensor_parallel_test(rank: int, world_size: int, init_file: str, impl_b
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 def test_linear_cross_entropy_matches_tensor_parallel_pytorch(impl_backend: str):
     _require_backend(impl_backend)
     world_size = 2
@@ -676,7 +694,7 @@ def _reference_linear_cross_entropy(
     return logprobs, entropy
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 @pytest.mark.parametrize(
     ("use_bias", "softcap"),
     [
@@ -784,7 +802,7 @@ def test_linear_cross_entropy_bias_and_softcap_matches_pytorch(
         torch.testing.assert_close(gw_f, actual_grads[1], atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 def test_linear_cross_entropy_strongly_negative_logits_no_nan(impl_backend: str):
     """Regression test for all-negative logit rows avoiding 0-initialized max underflow."""
     _require_backend(impl_backend)
@@ -893,7 +911,7 @@ def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str, vocab_si
         lce_backend.set_backward_method(prev_mode)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 def test_linear_cross_entropy_bias_and_softcap_validation(impl_backend: str):
     _require_backend(impl_backend)
 
@@ -1072,7 +1090,7 @@ def _run_tp_bias_softcap_test(rank: int, world_size: int, init_file: str, impl_b
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 def test_linear_cross_entropy_tp_bias_and_softcap(impl_backend: str):
     _require_backend(impl_backend)
     world_size = 2
@@ -1432,7 +1450,7 @@ def test_tilelang_tp_finalize_avoids_large_max_cancellation():
     torch.testing.assert_close(sum_exp, reduced_sum.squeeze(-1), atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon"])
 def test_linear_cross_entropy_large_logit_offset_avoids_cancellation(impl_backend: str):
     """Separating max and sum_exp preserves small log-probs and target gradients under large offsets."""
     _require_backend(impl_backend)
@@ -1663,3 +1681,219 @@ def test_triton_does_not_grow_cuda_stack_limit():
         if prev_limit > default_stack_limit:
             torch.cuda.synchronize()
             libcuda.cuCtxSetLimit(cu_limit_stack_size, ctypes.c_size_t(prev_limit))
+
+
+@pytest.mark.parametrize(
+    "num_tokens,hidden_size,topk",
+    [(300, 64, 1), (300, 96, 3), (257, 200, 1), (512, 1000, 12), (40000, 2880, 1)],
+)
+def test_gluon_unaligned_hidden_size_matches_pytorch(num_tokens: int, hidden_size: int, topk: int):
+    """Gluon zero-pads an unaligned H to its 128-wide K slices; results and grads must match PyTorch.
+
+    M=40000 > 32768 also covers the large-M backward plan (7168-wide vocab chunks).
+    """
+    _require_backend("gluon")
+    torch.manual_seed(0)
+    vocab_size, temperature = 4000, 0.9
+    hidden = (torch.randn(num_tokens, hidden_size, device=DEVICE_NAME) / hidden_size**0.25).to(torch.bfloat16)
+    weight = (torch.randn(vocab_size, hidden_size, device=DEVICE_NAME) / hidden_size**0.25).to(torch.bfloat16)
+    bias = (torch.randn(vocab_size, device=DEVICE_NAME) * 0.5).to(torch.bfloat16)
+    labels = torch.randint(vocab_size, (num_tokens, topk) if topk > 1 else (num_tokens,), device=DEVICE_NAME)
+    g_lp = torch.randn(labels.shape, device=DEVICE_NAME) * 0.1
+    g_ent = torch.randn(num_tokens, device=DEVICE_NAME) * 0.1
+
+    def run(fn):
+        x, w, b = (t.detach().clone().requires_grad_(True) for t in (hidden, weight, bias))
+        lp, ent = fn(x, w, b)
+        dx, dw, db = torch.autograd.grad((lp.float(), ent.float()), (x, w, b), (g_lp, g_ent))
+        return lp.float(), ent.float(), dx.float(), dw.float(), db.float()
+
+    out = run(
+        lambda x, w, b: linear_cross_entropy(x, w, labels, temperature, bias=b, softcap=30.0, impl_backend="gluon")
+    )
+    ref = run(lambda x, w, b: _reference_linear_cross_entropy(x, w, labels, temperature, bias=b, softcap=30.0))
+    assert out[2].shape == hidden.shape and out[3].shape == weight.shape
+    for name, a, r, tol in zip(("lp", "ent", "dX", "dW", "db"), out, ref, (1e-5, 1e-5, 5e-3, 5e-3, 5e-3), strict=True):
+        rel = ((a - r).norm() / r.norm().clamp_min(1e-30)).item()
+        assert torch.isfinite(a).all() and rel <= tol, f"{name}: RelL2 {rel:.3e} > {tol:.0e}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_gluon_rejects_non_bf16_inputs(dtype: torch.dtype):
+    """Gluon is verified for bf16 only; other dtypes must fail with a clear ValueError before any launch."""
+    _require_backend("gluon")
+    hidden = torch.randn(64, 256, device=DEVICE_NAME, dtype=dtype)
+    weight = torch.randn(512, 256, device=DEVICE_NAME, dtype=dtype)
+    labels = torch.randint(512, (64,), device=DEVICE_NAME)
+    with pytest.raises(ValueError, match="requires bfloat16"):
+        linear_cross_entropy(hidden, weight, labels, 1.0, impl_backend="gluon")
+
+
+@pytest.mark.parametrize("chunk", [7000, 0])
+def test_gluon_rejects_misaligned_large_m_bwd_chunk(monkeypatch, chunk: int):
+    """VERL_LCE_GLUON_BWD_CHUNK must be a positive multiple of the backward vocab tile (large-M plan)."""
+    _require_backend("gluon")
+    from verl.workers.kernel.linear_cross_entropy.gluon import lce_kernel
+
+    monkeypatch.setattr(lce_kernel, "_LARGE_M_VOCAB_CHUNK", chunk)
+    num_tokens = 32769  # > 32768 selects the large-M backward plan
+    hidden = torch.randn(num_tokens, 128, device=DEVICE_NAME, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(1024, 128, device=DEVICE_NAME, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(1024, (num_tokens,), device=DEVICE_NAME)
+    logprobs, entropy = linear_cross_entropy(hidden, weight, labels, 1.0, impl_backend="gluon")
+    with pytest.raises(ValueError, match="VERL_LCE_GLUON_BWD_CHUNK must be a positive multiple"):
+        (logprobs.sum() + entropy.sum()).backward()
+
+
+@pytest.mark.parametrize("topk", [1, 12])
+def test_gluon_confident_labels_non_positive_logprobs(topk: int):
+    """Gluon captures target logits from the same fp32 GEMM tile as max/sum, keeping log-probs <= 0."""
+    _require_backend("gluon")
+
+    torch.manual_seed(0)
+    num_tokens, vocab_size, hidden_size = 512, 4096, 1024
+    temperature = 1.3
+
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) / math.sqrt(hidden_size)
+    confident = torch.arange(0, num_tokens, 2, device=DEVICE_NAME)
+    weight[confident] = hidden[confident] * 0.04
+
+    if topk == 1:
+        labels = torch.randint(vocab_size, (num_tokens,), device=DEVICE_NAME)
+        labels[confident] = confident
+    else:
+        labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+        labels[confident, 0] = confident
+        labels[0, :] = labels[0, 0]
+
+    actual_logprobs, actual_entropy = linear_cross_entropy(
+        hidden,
+        weight,
+        labels,
+        temperature,
+        impl_backend="gluon",
+    )
+
+    assert (actual_logprobs <= 0).all(), f"Found positive logprobs: max={actual_logprobs.max().item():.3e}"
+    if topk > 1:
+        torch.testing.assert_close(actual_logprobs[0], actual_logprobs[0, 0].expand(topk), atol=0, rtol=0)
+
+    expected_logprobs, expected_entropy = _reference_linear_cross_entropy(hidden, weight, labels, temperature)
+    torch.testing.assert_close(actual_logprobs, expected_logprobs, atol=2e-3, rtol=2e-4)
+    torch.testing.assert_close(actual_entropy, expected_entropy, atol=2e-3, rtol=2e-4)
+
+
+def _run_gluon_tp_confident_labels_test(rank: int, world_size: int, init_file: str):
+    get_torch_device().set_device(rank)
+    dist.init_process_group(
+        backend=get_nccl_backend(),
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    tp_group = dist.group.WORLD
+    device = torch.device(f"{get_device_name()}:{rank}")
+    try:
+        num_tokens, global_vocab_size, hidden_size = 512, 8192, 1024
+        local_vocab_size = global_vocab_size // world_size
+        temperature = 1.3
+
+        torch.manual_seed(42)
+        hidden = torch.randn(num_tokens, hidden_size, device=device, dtype=torch.bfloat16)
+        weight_full = torch.randn(global_vocab_size, hidden_size, device=device, dtype=torch.bfloat16) / math.sqrt(
+            hidden_size
+        )
+        bias_full = torch.randn(global_vocab_size, device=device, dtype=torch.bfloat16) * 0.5
+        labels_1d = torch.randint(global_vocab_size, (num_tokens,), device=device)
+
+        conf0 = torch.arange(0, num_tokens // 2, 2, device=device)
+        conf1 = torch.arange(num_tokens // 2, num_tokens, 2, device=device)
+        labels_1d[conf0] = conf0
+        weight_full[conf0] = hidden[conf0] * 0.04
+        labels_1d[conf1] = local_vocab_size + conf1
+        weight_full[local_vocab_size + conf1] = hidden[conf1] * 0.04
+
+        weight_local = weight_full[rank * local_vocab_size : (rank + 1) * local_vocab_size].contiguous()
+        bias_local = bias_full[rank * local_vocab_size : (rank + 1) * local_vocab_size].contiguous()
+
+        for topk, use_bias, softcap in ((1, False, None), (12, True, 30.0)):
+            if topk == 1:
+                labels = labels_1d
+            else:
+                torch.manual_seed(100 + topk)
+                labels = torch.randint(global_vocab_size, (num_tokens, topk), device=device)
+                labels[:, 0] = labels_1d
+                labels[0, :] = labels[0, 0]
+                labels[1, :] = local_vocab_size + 7
+
+            actual_lp, actual_ent = linear_cross_entropy(
+                hidden,
+                weight_local,
+                labels,
+                temperature,
+                dist_process_group=tp_group,
+                bias=bias_local if use_bias else None,
+                softcap=softcap,
+                impl_backend="gluon",
+            )
+            assert (actual_lp <= 0).all(), f"rank={rank} topk={topk} max={actual_lp.max().item():.3e}"
+            expected_lp, expected_ent = _reference_linear_cross_entropy(
+                hidden,
+                weight_full,
+                labels,
+                temperature,
+                bias=bias_full if use_bias else None,
+                softcap=softcap,
+            )
+            torch.testing.assert_close(actual_lp, expected_lp, atol=2e-3, rtol=2e-4)
+            torch.testing.assert_close(actual_ent, expected_ent, atol=2e-3, rtol=2e-4)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gluon_tp_confident_labels_non_positive_logprobs():
+    """TP Gluon forward captures target logits from the GEMM tile (global labels) and avoids LSE cancellation."""
+    _require_backend("gluon")
+    world_size = 2
+    if get_torch_device().device_count() < world_size:
+        pytest.skip(f"TP test requires at least {world_size} accelerator devices")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        init_file = f"{temp_dir}/distributed_init"
+        mp.spawn(
+            _run_gluon_tp_confident_labels_test,
+            args=(world_size, init_file),
+            nprocs=world_size,
+            join=True,
+        )
+
+
+def test_gluon_tp_finalize_avoids_large_max_cancellation():
+    """Gluon TP finalize keeps (global_max, sum_exp) separate so tiny negative log-probs are preserved."""
+    _require_backend("gluon")
+
+    from verl.workers.kernel.linear_cross_entropy.gluon import _get_backend_kernels
+
+    num_tokens, topk = 64, 2
+    global_max = torch.full((num_tokens,), 40.0, device=DEVICE_NAME, dtype=torch.float32)
+    eps = 1e-6
+    reduced_sum = torch.full((num_tokens, 1), 1.0 + eps, device=DEVICE_NAME, dtype=torch.float32)
+    # Gluon's weighted sum is relative to the max: sum p * (z - max) (all mass at z = max here).
+    reduced_wsum = torch.zeros_like(reduced_sum)
+    target_logits = global_max[:, None].expand(num_tokens, topk).contiguous()
+    reduced = torch.cat([reduced_sum, reduced_wsum, target_logits], dim=-1).contiguous()
+
+    logprobs = torch.empty((num_tokens, topk), device=DEVICE_NAME, dtype=torch.float32)
+    entropy = torch.empty((num_tokens,), device=DEVICE_NAME, dtype=torch.float32)
+    sum_exp = torch.empty_like(entropy)
+    mean_shift = torch.empty_like(entropy)
+
+    kernels = _get_backend_kernels(DEVICE_NAME)
+    kernels.linear_cross_entropy_fwd_finalize(topk)(global_max, reduced, logprobs, entropy, sum_exp, mean_shift)
+
+    expected = -torch.log(reduced_sum).expand(num_tokens, topk)
+    assert (logprobs < 0).all()
+    torch.testing.assert_close(logprobs, expected, atol=1e-7, rtol=1e-5)
+    torch.testing.assert_close(sum_exp, reduced_sum.squeeze(-1), atol=0, rtol=0)
+    torch.testing.assert_close(entropy, torch.log(reduced_sum).squeeze(-1), atol=1e-7, rtol=1e-5)

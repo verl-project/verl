@@ -33,7 +33,7 @@ try:
 except ImportError:
     from torch.distributed._composable.fsdp import FSDPModule, register_fsdp_forward_method
 
-SUPPORTED_FUSED_BACKENDS = ("triton", "liger", "tilelang")
+SUPPORTED_FUSED_BACKENDS = ("triton", "liger", "tilelang", "gluon")
 
 # HF models where ``logits_scaling`` is a divisor: ``logits = logits / logits_scaling``
 # (or equivalently ``hidden_states = hidden_states / logits_scaling`` before ``lm_head``).
@@ -83,7 +83,8 @@ def resolve_and_validate_fused_backend(
         fused_kernels_backend = fused_kernels_backend.lower()
     if fused_kernels_backend not in SUPPORTED_FUSED_BACKENDS:
         raise ValueError(
-            f"Unsupported fused_kernels_backend: {fused_kernels_backend}. Choose 'triton', 'liger', or 'tilelang'."
+            f"Unsupported fused_kernels_backend: {fused_kernels_backend}. "
+            "Choose 'triton', 'liger', 'tilelang', or 'gluon'."
         )
     return fused_kernels_backend
 
