@@ -19,6 +19,7 @@ Not recommended depending on vllm for this file.
 
 import logging
 import os
+import traceback
 from multiprocessing import shared_memory
 from typing import Callable, TypedDict
 
@@ -70,6 +71,13 @@ def rebuild_shared_memory(name: str, size: int, dtype=torch.uint8):
     return tensor, shm
 
 
+_RECEIVER_ERROR_PREFIX = b"error:"
+
+
+class _HandshakeRejected(RuntimeError):
+    """The receiver refused the initial buffer before any buckets were sent."""
+
+
 class BucketedWeightSender:
     """
     Send model weights via bucketed IPC transfer over ZMQ.
@@ -114,7 +122,14 @@ class BucketedWeightSender:
         self._sent_last = False
         try:
             self._init_socket()
-            self._init_buffer()
+            try:
+                self._init_buffer()
+            except _HandshakeRejected:
+                # Lazy sources can drive a checkpoint broadcast or an FSDP all-gather.
+                # Keep participating until peers finish, without sending a bucket.
+                async for _ in ensure_async_iterator(weights):
+                    pass
+                raise
 
             # send bucket weights
             offset = 0
@@ -210,18 +225,23 @@ class BucketedWeightSender:
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
 
-        self._request(comm_metadata)
         self.buffer = buffer
         self.shm = shm
+        reply = self._request(comm_metadata)
+        if reply.startswith(_RECEIVER_ERROR_PREFIX):
+            # A rejected receiver has no receive loop to acknowledge an abort.
+            self._sent_last = True
+            raise _HandshakeRejected(reply.removeprefix(_RECEIVER_ERROR_PREFIX).decode(errors="replace"))
 
-    def _request(self, message, *, is_last: bool = False):
+    def _request(self, message, *, is_last: bool = False) -> bytes:
         """Send one message and wait for its reply; ``_reply_pending`` tells the abort path a reply is owed."""
         self.socket.send_pyobj(message)
         self._reply_pending = True
         if is_last:
             self._sent_last = True
-        self.socket.recv()
+        reply = self.socket.recv()
         self._reply_pending = False
+        return reply
 
     def _cleanup(self):
         """clean up"""
@@ -301,6 +321,21 @@ class BucketedWeightReceiver:
         self.shm = None
         self._ack_pending = False
 
+    @staticmethod
+    def reject(zmq_handle: str, error: str) -> None:
+        """Reject the sender's initial request without mapping its buffer."""
+        try:
+            with zmq.Context.instance().socket(zmq.REP) as socket:
+                socket.linger = 1_000
+                socket.connect(zmq_handle)
+                if not socket.poll(10_000, zmq.POLLIN):
+                    logger.warning("No pending weight sender to notify of setup failure")
+                    return
+                socket.recv()
+                socket.send(_RECEIVER_ERROR_PREFIX + error.encode(errors="replace"), flags=zmq.NOBLOCK)
+        except zmq.ZMQError:
+            logger.warning("Could not notify weight sender of setup failure", exc_info=True)
+
     def receive_weights(self, on_bucket_received: callable):
         """
         Receive weights from sender and process each bucket via callback.
@@ -316,7 +351,9 @@ class BucketedWeightReceiver:
             self._init_socket()
             self._init_buffer()
 
-            # receive bucket and update weights
+            # The sender waits for every ACK before checking the worker RPC.
+            # After a load failure, finish the exchange without further writes.
+            load_error = None
             while True:
                 metadata = self.socket.recv_pyobj()
                 self._raise_if_aborted(metadata)
@@ -333,7 +370,12 @@ class BucketedWeightReceiver:
                         tensor = tensor.to(self.device, copy=self.copy_bucket_views)
                     weights.append((name, tensor))
                 is_last = metadata["is_last"]
-                on_bucket_received(weights, is_last)
+                if load_error is None:
+                    try:
+                        on_bucket_received(weights, is_last)
+                    except Exception:
+                        # Retaining the traceback would keep IPC views alive past the ACK.
+                        load_error = traceback.format_exc()
                 get_torch_device().synchronize()
                 del weights, tensor
                 if not is_last:
@@ -341,6 +383,8 @@ class BucketedWeightReceiver:
                 else:
                     self._ack_pending = True
                     break
+            if load_error is not None:
+                raise RuntimeError(f"Failed to load weight bucket:\n{load_error}")
         finally:
             self._cleanup()
 

@@ -22,7 +22,7 @@ import re
 import signal
 import threading
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
 
 import torch
@@ -415,10 +415,17 @@ class vLLMColocateWorkerExtension:
                 base_sync_done=base_sync_done,
             )
 
+        zmq_handle = self._get_zmq_handle()
         reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
-        with reload_context as copy_bucket_views:
+        with ExitStack() as stack:
+            try:
+                copy_bucket_views = stack.enter_context(reload_context)
+            except Exception as exc:
+                # The sender waits for the buffer ACK before it can observe an RPC failure.
+                BucketedWeightReceiver.reject(zmq_handle, str(exc) or type(exc).__name__)
+                raise
             receiver = BucketedWeightReceiver(
-                zmq_handle=self._get_zmq_handle(),
+                zmq_handle=zmq_handle,
                 device=device,
                 use_shm=use_shm,
                 copy_bucket_views=copy_bucket_views,

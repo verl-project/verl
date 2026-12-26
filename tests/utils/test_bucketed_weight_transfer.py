@@ -149,6 +149,78 @@ def test_sender_accepts_strided_tensor(monkeypatch):
     assert torch.equal(recovered, weight)
 
 
+@pytest.mark.parametrize("async_source", [False, True])
+def test_receiver_rejects_handshake_before_sending_weights(monkeypatch, async_source):
+    import threading
+
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: _FakeTorchDevice())
+    monkeypatch.setattr(transfer, "is_support_ipc", lambda: False)
+    handle = _unique_zmq_handle()
+    sender = transfer.BucketedWeightSender(handle, bucket_size_mb=1, use_shm=True)
+    receiver = threading.Thread(
+        target=transfer.BucketedWeightReceiver.reject, args=(handle, "restart required"), daemon=True
+    )
+
+    consumed = []
+
+    def weights():
+        for i in range(2):
+            consumed.append(i)
+            yield str(i), torch.ones(1)
+
+    async def async_weights():
+        for item in weights():
+            yield item
+
+    receiver.start()
+    with pytest.raises(RuntimeError, match="restart required"):
+        asyncio.run(sender.async_send_weights(async_weights() if async_source else weights()))
+    receiver.join(timeout=PROCESS_TIMEOUT)
+    assert not receiver.is_alive()
+    assert consumed == [0, 1]  # Other ranks may depend on collectives in the source.
+    assert sender.shm is None
+
+
+@pytest.mark.parametrize("fail_at", [0, 1, 2])
+def test_receiver_acks_remaining_buckets_after_loader_error(monkeypatch, fail_at):
+    import weakref
+    from unittest.mock import Mock
+
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: _FakeTorchDevice())
+    monkeypatch.setattr(transfer, "is_support_ipc", lambda: False)
+    receiver = transfer.BucketedWeightReceiver("unused", torch.device("cpu"))
+    monkeypatch.setattr(receiver, "_init_socket", lambda: None)
+    monkeypatch.setattr(receiver, "_init_buffer", lambda: None)
+    receiver.buffer = torch.zeros(4, dtype=torch.uint8)
+    socket = receiver.socket = Mock()
+    meta = {"shape": torch.Size([1]), "dtype": torch.float32, "offset": 0, "handle": None}
+    socket.recv_pyobj.side_effect = [{"bucket_meta": {"a": meta}, "is_last": i == 2} for i in range(3)]
+    loads = []
+
+    def load(weights, is_last):
+        loads.append(weakref.ref(weights[0][1]))
+        if len(loads) == fail_at + 1:
+            try:
+                raise ValueError("copy failed")
+            except ValueError as exc:
+                raise RuntimeError("bad destination") from exc
+
+    def ack(reply):
+        assert reply == b""
+        assert loads[-1]() is None
+
+    socket.send.side_effect = ack
+    with pytest.raises(RuntimeError, match="bad destination") as error:
+        receiver.receive_weights(load)
+    assert "copy failed" in str(error.value)
+    assert len(loads) == fail_at + 1
+    assert socket.send.call_count == 3
+
+
 @pytest.mark.parametrize("fail_at", ["buffer", "stream", "reply", "last_reply"])
 def test_sender_failure_aborts_receiver(monkeypatch, fail_at):
     """A sender that fails while setting up its buffer, mid-stream, or while a bucket's reply is owed
