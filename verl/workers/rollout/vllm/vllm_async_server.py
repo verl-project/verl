@@ -43,6 +43,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
+from verl.utils.distributed.comm_suspend import comm_suspend_env
 from verl.utils.distributed.device import (
     get_device_name,
     get_visible_devices_keyword,
@@ -1755,6 +1756,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
 
 
 class vLLMReplica(RolloutReplica):
+    suspend_rollout_comms = False
+
     def __init__(
         self,
         replica_rank: int,
@@ -1829,6 +1832,7 @@ class vLLMReplica(RolloutReplica):
         env_vars = {**self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node]), **pool_env}
         placement_group = None
         vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
+        env_vars.update(comm_suspend_env(self.suspend_rollout_comms, vllm_ek))
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
         wtc_backend = (vllm_ek.get("weight_transfer_config") or {}).get("backend")
         if checkpoint_backend == "vllm_ipc" or wtc_backend == "ipc":

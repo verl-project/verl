@@ -1,0 +1,167 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from types import SimpleNamespace
+
+import pytest
+
+from verl.checkpoint_engine.base import CheckpointEngineManager
+from verl.utils.distributed import comm_suspend as comm
+from verl.workers.config import CheckpointEngineConfig
+
+
+class Backend:
+    def __init__(self):
+        self.calls = []
+
+    def memory_stats(self):
+        return {"suspend": 1024, "suspended": len(self.calls) % 2}
+
+    def suspend(self):
+        self.calls.append("suspend")
+
+    def resume(self):
+        self.calls.append("resume")
+
+
+@pytest.fixture
+def coordinator(monkeypatch):
+    monkeypatch.setattr(comm.dist, "new_group", lambda **kwargs: object())
+    monkeypatch.setattr(comm.dist, "get_process_group_ranks", lambda pg: [0, 1])
+    ctrl = comm.TrainingCommCoordinator(
+        SimpleNamespace(synchronize=lambda: None, get_comm_suspend_handle=lambda pg: pg.backend)
+    )
+    ctrl._gather = lambda value: [value, value]
+    return ctrl
+
+
+def group(name, backend):
+    return SimpleNamespace(group_name=name, size=lambda: 2, backend=backend)
+
+
+def test_same_members_distinct_groups_and_aliases(coordinator):
+    a, b = Backend(), Backend()
+    coordinator.transition(True, [group("actor", a), group("ref", a), group("other", b)])
+    coordinator.transition(True)
+    assert len(coordinator.held) == 2
+    coordinator.transition(False)
+    coordinator.transition(False)
+    assert a.calls == b.calls == ["suspend", "resume"]
+
+
+def test_missing_member_skips_entire_group(coordinator):
+    pg = group("actor", Backend())
+    coordinator._gather = lambda v: [v, (True, [], None)] if isinstance(v, tuple) else [v, v]
+    coordinator.transition(True, [pg])
+    assert not pg.backend.calls
+
+
+def test_cold_group_is_rechecked_after_first_weight_export(coordinator):
+    pg = group("actor", None)
+    coordinator.transition(True, [pg])
+    assert coordinator.idle and not coordinator.held
+    coordinator.transition(False)
+    pg.backend = Backend()
+    coordinator.transition(True, [pg])
+    coordinator.transition(False)
+    assert pg.backend.calls == ["suspend", "resume"]
+
+
+def test_failed_resume_poisoned(coordinator):
+    class BrokenBackend(Backend):
+        def resume(self):
+            raise RuntimeError("lost device")
+
+    pg = group("actor", BrokenBackend())
+    coordinator.transition(True, [pg])
+    with pytest.raises(RuntimeError, match="lost device"):
+        coordinator.transition(False)
+    with pytest.raises(RuntimeError, match="failed communication"):
+        coordinator.transition(True, [pg])
+    assert coordinator.held
+
+
+def test_remote_failure_stops_before_next_group(coordinator):
+    first, second = group("1", Backend()), group("2", Backend())
+    coordinator._gather = lambda value: [value, value] if isinstance(value, tuple) else [value, "peer OOM"]
+    with pytest.raises(RuntimeError, match="peer OOM"):
+        coordinator.transition(True, [second, first])
+    assert first.backend.calls == ["suspend"]
+    assert not second.backend.calls
+    with pytest.raises(RuntimeError, match="Restart"):
+        coordinator.transition(False)
+
+
+def test_hybrid_sleep_before_resume():
+    events = []
+
+    async def record(event):
+        events.append(event)
+
+    actor = SimpleNamespace(
+        update_weights=lambda **kw: [record(kw["suspend_training_comms"])],
+        set_training_comms_idle=lambda idle: [record(idle)],
+    )
+    replica = SimpleNamespace(sleep=lambda: record("sleep"))
+    mgr = CheckpointEngineManager(
+        CheckpointEngineConfig(backend="naive"),
+        actor,
+        replicas=[replica],
+        comm_plan=comm.CommSuspendPlan(training=True),
+    )
+    try:
+        mgr.update_weights()
+        with pytest.raises(RuntimeError, match="Sleep the hybrid pool"):
+            mgr.update_weights()
+        mgr.sleep_replicas()
+        mgr.resume_training_comms()
+        assert events == [True, "sleep", False]
+    finally:
+        mgr.close()
+
+
+def test_resume_failure_keeps_training_idle():
+    async def resume(idle):
+        assert idle is False
+        raise RuntimeError("resume failed")
+
+    actor = SimpleNamespace(set_training_comms_idle=lambda idle: [resume(idle)])
+    mgr = CheckpointEngineManager(
+        CheckpointEngineConfig(backend="naive"),
+        actor,
+        replicas=[],
+        comm_plan=comm.CommSuspendPlan(training=True),
+    )
+    try:
+        mgr.training_idle = True
+        with pytest.raises(RuntimeError, match="resume failed"):
+            mgr.resume_training_comms()
+        assert mgr.training_idle
+        with pytest.raises(RuntimeError, match="Sleep the hybrid pool"):
+            mgr.update_weights()
+    finally:
+        mgr.close()
+
+
+def test_profiling_failure_restores_training_groups(monkeypatch):
+    from verl.trainer.ppo.v1 import trainer_base
+
+    events = []
+    workers = SimpleNamespace(set_training_comms_idle=lambda idle: [idle])
+    monkeypatch.setattr(trainer_base.ray, "get", events.extend)
+    with pytest.raises(ValueError, match="engine initialization"):
+        with trainer_base._profile_with_idle_training(workers, enabled=True):
+            assert events == [True]
+            raise ValueError("engine initialization")
+    assert events == [True, False]

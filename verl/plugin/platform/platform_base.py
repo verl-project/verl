@@ -290,6 +290,10 @@ class PlatformBase(abc.ABC):
     # Collective communication
     # ------------------------------------------------------------------
 
+    def get_comm_suspend_handle(self, pg) -> Any:
+        """Return an initialized, suspendable communication backend, if supported."""
+        return None
+
     def get_collective_module(self) -> Any:
         """Return the collective communication module (e.g. ``cupy.cuda.nccl``).
 

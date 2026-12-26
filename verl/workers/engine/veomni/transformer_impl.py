@@ -281,7 +281,7 @@ class VeOmniEngine(FSDPEngine):
         # Actor and reference engines may initialize in the same process.
         # Keep their meshes unnamed so the trainer's 'base' registry entry
         # cannot cause a later engine's topology to be silently ignored.
-        parallel_state.init_parallel_state_from_config(accelerator, name=None)
+        self._training_parallel_state = parallel_state.init_parallel_state_from_config(accelerator, name=None)
 
         if self.engine_config.full_determinism:
             enable_full_determinism(seed=self.engine_config.seed)
@@ -642,6 +642,11 @@ class VeOmniEngine(FSDPEngine):
         finally:
             if rr_active:
                 self._router_replay.clear()
+
+    def iter_training_process_groups(self):
+        from verl.utils.distributed.comm_suspend import iter_veomni_groups
+
+        yield from iter_veomni_groups(self._training_parallel_state)
 
     def get_data_parallel_rank(self):
         return parallel_state.get_parallel_state().device_mesh.get_local_rank("dp")

@@ -81,6 +81,11 @@ class PlatformCUDA(PlatformBase):
     def synchronize(self, device_index: Optional[int] = None) -> None:
         torch.cuda.synchronize(device_index)
 
+    def get_comm_suspend_handle(self, pg):
+        from verl.utils.distributed.comm_suspend import nccl_handle
+
+        return nccl_handle(pg, torch.device(self.device_name, self.current_device()))
+
     # ------------------------------------------------------------------
     # Random number generator
     # ------------------------------------------------------------------

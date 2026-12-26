@@ -256,6 +256,11 @@ class MegatronEngine(BaseEngine):
 
         apply_patch_rocm_mxfp8_expert_alignment()
 
+    def iter_training_process_groups(self):
+        from verl.utils.distributed.comm_suspend import iter_megatron_groups
+
+        yield from iter_megatron_groups(mpu)
+
     def _init_device_mesh(self):
         # TODO: set different parallelism for actor, critic, ref
         if self.engine_config.dynamic_context_parallel:

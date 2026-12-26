@@ -30,10 +30,12 @@ from tensordict import TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 
 from verl.checkpoint_engine import CheckpointEngineRegistry
+from verl.plugin.platform import get_platform
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
 from verl.trainer.ppo.score_centering import score_centering_ppo_loss
+from verl.utils.distributed.comm_suspend import TrainingCommCoordinator
 from verl.utils.distributed.device import get_device_name, get_torch_device, set_expandable_segments
 from verl.utils.distributed.distributed import initialize_global_process_group_ray, set_numa_affinity
 from verl.utils.logger.metric import Metric
@@ -526,6 +528,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.role = role
         self.actor: TrainingWorker | None = None
         self.ref: TrainingWorker | None = None
+        self._training_comms = None
         self.rollout: BaseRollout = None
         assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
@@ -837,12 +840,33 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def set_training_comms_idle(self, idle: bool):
+        if self._training_comms is None:
+            if not idle:
+                return
+            if not torch.distributed.is_gloo_available():
+                if self.rank == 0:
+                    logger.warning("Training communication suspend requires a Gloo control group")
+                return
+            # Even ranks without a live NCCL handle must take part in the Gloo preflight.
+            self._training_comms = TrainingCommCoordinator(get_platform())
+        # TODO(hz): If the trainer switches to FusedWorker, include self.get_fused_worker_by_name("critic")
+        # so the coordinator can suspend colocated critic groups and deduplicate shared NCCL backends.
+        groups = (
+            pg
+            for worker in (self.actor, self.ref)
+            if worker is not None
+            for pg in worker.engine.iter_training_process_groups()
+        )
+        self._training_comms.transition(idle, groups)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     @DistProfiler.annotate(color="orange", role="update_weights")
     @RLInsightLogger.trace_state_decorator(
         "update_weight",
         state_lane_id=lambda self: f"rank_{self.rank}",
     )
-    async def update_weights(self, global_steps: int = None, mode: str = "auto"):
+    async def update_weights(self, global_steps: int = None, mode: str = "auto", suspend_training_comms: bool = False):
         """Update weights from trainer to rollout.
 
         1. For sync training with colocated trainer and rollout, update rollout directly from model engine.
@@ -855,6 +879,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         peft_config=None, so the rollout receives a standard weight update.
 
         Args:
+            suspend_training_comms: Release idle training communicators before the naive KV cache wake-up.
             global_steps: Current global training step count, passed to rollout for logging/tracking.
             mode: Weight update strategy. Supported values:
                 - ``"auto"``: Automatically resolve to the backend configured in
@@ -957,7 +982,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             # All trainer ranks enter this naive sync path via ONE_TO_ALL. Wait for
             # their offload and device cleanup before a leader wakes the rollout
             # workers; local device synchronization alone cannot prevent OOM on peers.
-            await asyncio.to_thread(torch.distributed.barrier)
+            if suspend_training_comms:
+                self.set_training_comms_idle(True)
+            # The coordinator's final Gloo gather already synchronizes all training ranks.
+            if not suspend_training_comms or self._training_comms is None:
+                await asyncio.to_thread(torch.distributed.barrier)
             await self.rollout.resume(tags=["kv_cache"])
         log_gpu_memory_usage("After resume kv_cache", logger=logger)
 

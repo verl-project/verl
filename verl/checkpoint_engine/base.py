@@ -24,6 +24,7 @@ import torch
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
+from verl.utils.distributed.comm_suspend import CommSuspendPlan
 from verl.utils.distributed.distributed import initialize_global_process_group_ray
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.misc.import_utils import import_external_libs
@@ -511,7 +512,13 @@ class CheckpointEngineManager:
             replicas stay in that actor and are looked up before every use, so
             weight updates reach the replicas the pool holds at that moment.
             Mutually exclusive with ``replicas``.
+        comm_plan: Communication suspension policy for this pool. The manager uses
+            the training flag between colocated weight export and rollout sleep.
     """
+
+    # Managers constructed without __init__ for standalone transports start active too.
+    comm_plan = CommSuspendPlan()
+    training_idle: bool = False
 
     def __init__(
         self,
@@ -519,6 +526,7 @@ class CheckpointEngineManager:
         actor_wg: RayWorkerGroup,
         replicas: list[RolloutReplica] | None = None,
         rollout: RolloutPoolHandle | None = None,
+        comm_plan: CommSuspendPlan | None = None,
     ) -> None:
         if (replicas is None) == (rollout is None):
             raise ValueError("Pass either replicas or rollout.")
@@ -529,6 +537,7 @@ class CheckpointEngineManager:
         self.actor_wg = actor_wg
         self.replicas = replicas
         self._rollout = rollout
+        self.comm_plan = comm_plan or CommSuspendPlan()
 
         self._update_ticket = None
         self._background_loop = asyncio.new_event_loop()
@@ -641,12 +650,20 @@ class CheckpointEngineManager:
         self.replicas = [r for r in self.replicas if r not in replicas_set]
 
     @auto_await
+    async def resume_training_comms(self):
+        """Resume idle training collectives once rollout has released its GPU memory."""
+        if self.training_idle:
+            await asyncio.gather(*self.actor_wg.set_training_comms_idle(idle=False))
+            self.training_idle = False
+
+    @auto_await
     async def sleep_replicas(self):
         """Sleep all rollout replicas: free weight and kv_cache device memory."""
         if self._rollout_pool is not None:
             await self._rollout_pool.sleep()
-            return
-        await asyncio.gather(*[r.sleep() for r in self.replicas])
+        else:
+            await asyncio.gather(*[r.sleep() for r in self.replicas])
+        await self.resume_training_comms()
 
     @auto_await
     async def wake_up_replicas(self):
@@ -729,8 +746,12 @@ class CheckpointEngineManager:
             global_steps: The global steps of the actor worker group.
         """
         # 0. update weights for sync training with colocated actor and rollout
+        if self.training_idle:
+            raise RuntimeError("Sleep the hybrid pool before refreshing weights while training groups are suspended")
         if self.backend == "naive":
-            await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
+            kwargs = {"suspend_training_comms": True} if self.comm_plan.training else {}
+            await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend, **kwargs))
+            self.training_idle = self.comm_plan.training
             return {}
 
         if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
@@ -780,6 +801,9 @@ class CheckpointEngineManager:
             await pool_targets.set_global_steps(global_steps)
 
         if is_colocated:
+            if self.comm_plan.training:
+                await asyncio.gather(*self.actor_wg.set_training_comms_idle(idle=True))
+                self.training_idle = True
             await pool_targets.wake_up(tags=["kv_cache"])
         else:
             await self.resume_kv_cache_replicas()

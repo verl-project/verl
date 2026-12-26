@@ -34,6 +34,10 @@ class BaseEngine:
     Engine implementations must subclass BaseEngine and provide concrete behavior for all methods.
     """
 
+    def iter_training_process_groups(self):
+        """Existing process groups owned by this engine, including any mesh-backed WORLD."""
+        return iter(())
+
     def initialize(self):
         """
         Instantiate or load the model, optimizer, and learning rate scheduler.

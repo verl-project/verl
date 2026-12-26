@@ -1012,6 +1012,7 @@ trainer:
   max_critic_ckpt_to_keep: null
   ray_wait_register_center_timeout: 300
   device: cuda
+  enable_comm_suspend: false
   use_v1: true
   v1:
     mini_batch_mode: fixed_trajectory

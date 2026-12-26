@@ -32,6 +32,7 @@ from verl.checkpoint_engine.vllm_weight_transfer import (
     VerlRayVLLMWeightSyncClient,
     resolve_vllm_weight_transfer_backend,
 )
+from verl.utils.distributed.comm_suspend import CommSuspendPlan
 from verl.workers.config import CheckpointEngineConfig
 from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
 
@@ -529,6 +530,38 @@ class _FakePoolManager:
         else:
             raise AttributeError(method)
         return SimpleNamespace(remote=remote)
+
+
+def test_ipc_suspends_after_export_and_resumes_after_rollout_sleep():
+    events = []
+
+    class Actor(_FakeActorWG):
+        def set_training_comms_idle(self, idle):
+            events.append(("suspend" if idle else "resume",))
+            return [_DoneAwaitable()]
+
+    class Replica(_FakeReplica):
+        async def sleep(self):
+            events.append(("sleep",))
+
+    mgr = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend="vllm_ipc"),
+        actor_wg=Actor(events),
+        replicas=[Replica(events, events, "r0", 2)],
+        comm_plan=CommSuspendPlan(training=True, rollout=True),
+    )
+    try:
+        mgr.update_weights(global_steps=7)
+        mgr.sleep_replicas()
+        assert events.index(("actor.exec", "finalize", {})) < events.index(("suspend",))
+        assert events[-4:] == [
+            ("suspend",),
+            ("r0_s0", "wake_up", (), {"tags": ["kv_cache"]}),
+            ("sleep",),
+            ("resume",),
+        ]
+    finally:
+        mgr.close()
 
 
 def test_checkpoint_engine_manager_vllm_native_colocated_and_disaggregated():

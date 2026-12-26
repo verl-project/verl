@@ -21,7 +21,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
 from itertools import chain
 from pprint import pprint
@@ -92,6 +92,7 @@ from verl.utils.dataset.dataloader import (
     resolve_gen_batch_size as resolve_custom_gen_batch_size,
 )
 from verl.utils.dataset.rl_dataset import collate_fn
+from verl.utils.distributed.comm_suspend import resolve_comm_suspend_plan
 from verl.utils.logger.metric import reduce_metrics
 from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
@@ -110,6 +111,19 @@ from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
+
+
+@contextmanager
+def _profile_with_idle_training(workers, enabled):
+    """Release live training groups during hybrid initialization and restore before checkpoint I/O."""
+    if not enabled:
+        yield
+        return
+    ray.get(workers.set_training_comms_idle(idle=True))
+    try:
+        yield
+    finally:
+        ray.get(workers.set_training_comms_idle(idle=False))
 
 
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
@@ -398,33 +412,38 @@ class PPOTrainer(ABC):
         # Trainers that set ``_enable_hybrid_replicas = False`` (separate_async with
         # hybrid_rollout.enable_switch=False) get no hybrid pool on the training GPUs.
         if getattr(self, "_enable_hybrid_replicas", True):
-            hybrid_pool = self.llm_server_manager.init_hybrid_pool.remote(
-                worker_handles=self.actor_rollout_wg.workers,
-                rollout_resource_pool=actor_rollout_resource_pool,
+            plan = resolve_comm_suspend_plan(
+                self.config, pool=LLMServerManager.HYBRID_POOL, backend=checkpoint_engine_config.backend
             )
-            # Wait for the hybrid pool, but stop as soon as it or a pool started above fails.
-            waiting = [hybrid_pool, *pending_pools]
-            while hybrid_pool in waiting:
-                ready, waiting = ray.wait(waiting, num_returns=1)
-                ray.get(ready)
-            # A pool that failed by now is reported before the checkpoint loads; the others
-            # are waited for once it is loaded.
-            if pending_pools:
-                ray.get(ray.wait(pending_pools, num_returns=len(pending_pools), timeout=0)[0])
-            self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
-                config=checkpoint_engine_config,
-                actor_wg=self.actor_rollout_wg,
-                rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
-            )
-            logger.info("checkpoint engine manager initialized")
+            with _profile_with_idle_training(self.actor_rollout_wg, plan.training):
+                hybrid_pool = self.llm_server_manager.init_hybrid_pool.remote(
+                    worker_handles=self.actor_rollout_wg.workers,
+                    rollout_resource_pool=actor_rollout_resource_pool,
+                    suspend_rollout_comms=plan.rollout,
+                )
+                # Wait for the hybrid pool, but stop as soon as it or a pool started above fails.
+                waiting = [hybrid_pool, *pending_pools]
+                while hybrid_pool in waiting:
+                    ready, waiting = ray.wait(waiting, num_returns=1)
+                    ray.get(ready)
+                # A pool that failed by now is reported before the checkpoint loads; the others
+                # are waited for once it is loaded.
+                if pending_pools:
+                    ray.get(ray.wait(pending_pools, num_returns=len(pending_pools), timeout=0)[0])
+                self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
+                    config=checkpoint_engine_config,
+                    actor_wg=self.actor_rollout_wg,
+                    rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
+                    comm_plan=plan,
+                )
+                logger.info("checkpoint engine manager initialized")
+                # Sleep before restoring the training communicators to avoid overlapping memory peaks.
+                self.checkpoint_manager.sleep_replicas()
         else:
             # Nothing on the training side receives weights.
             self.checkpoint_manager = None
             logger.info("hybrid rollout replicas are disabled: no checkpoint engine manager")
 
-        # Put the hybrid engines to sleep to free their memory for the checkpoint.
-        if self.checkpoint_manager is not None:
-            self.checkpoint_manager.sleep_replicas()
         self._load_checkpoint()
         ray.get(pending_pools)
 
@@ -544,6 +563,7 @@ class PPOTrainer(ABC):
             pprint(f"Initial validation metrics: {val_metrics}")
             self.logger.log(data=val_metrics, step=self.global_steps)
             if self.config.trainer.get("val_only", False):
+                self._finish_comm_suspend()
                 self._shutdown_dump_executor()
                 return
 
@@ -658,11 +678,16 @@ class PPOTrainer(ABC):
             next_step, self.global_steps = self.global_steps, last_completed_step
             try:
                 SkipManager.set_step(self.global_steps)
+                slept_for_save = False
                 if self.config.trainer.save_freq > 0 and self.global_steps % self.config.trainer.save_freq != 0:
                     with marked_timer("save_checkpoint", self.timing_raw, color="green"):
+                        slept_for_save = self._finish_comm_suspend()
                         self._save_checkpoint()
                 if self.config.trainer.test_freq > 0 and self.global_steps % self.config.trainer.test_freq != 0:
                     with marked_timer("testing", self.timing_raw, color="green"):
+                        if slept_for_save:
+                            self.checkpoint_manager.update_weights(self.global_steps)
+                            self.checkpoint_manager.resume_generation_replicas()
                         self.on_validate_begin()
                         last_val_metrics = self._validate()
                         self.on_validate_end()
@@ -671,7 +696,17 @@ class PPOTrainer(ABC):
                 self.global_steps = next_step
                 SkipManager.set_step(self.global_steps)
         self.on_train_end()
+        self._finish_comm_suspend()
         self._shutdown_dump_executor()
+
+    def _finish_comm_suspend(self) -> bool:
+        """Return whether a subsequent validation must wake a sleeping hybrid pool."""
+        enabled = self.config.trainer.get("enable_comm_suspend", False)
+        slept = enabled and self.checkpoint_manager is not None and self.checkpoint_manager.training_idle
+        if slept:
+            self.checkpoint_manager.abort_replicas()
+            self.checkpoint_manager.sleep_replicas()
+        return slept
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         train_batch_size = self.config.data.train_batch_size
