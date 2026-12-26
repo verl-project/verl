@@ -435,3 +435,51 @@ def test_delta_export_skips_unowned_stateless_row(monkeypatch):
     finally:
         if owns_pg:
             dist.destroy_process_group()
+
+
+def test_delta_sharded_registry_matches_platform():
+    """Importing checkpoint_engine must not overwrite CUDA delta_sharded with the Ascend HCCL subclass."""
+    import verl.checkpoint_engine as ce
+    from verl.checkpoint_engine.base import CheckpointEngineRegistry
+    from verl.checkpoint_engine.delta_checkpoint_engine import (
+        DeltaShardedCheckpointEngine,
+        HCCLDeltaShardedCheckpointEngine,
+    )
+    from verl.utils.distributed.device import is_torch_npu_available
+
+    npu_present = is_torch_npu_available(check_device=False)
+    expected = HCCLDeltaShardedCheckpointEngine if npu_present else DeltaShardedCheckpointEngine
+    assert CheckpointEngineRegistry.get("delta_sharded") is expected
+    assert ("HCCLDeltaShardedCheckpointEngine" in ce.__all__) == npu_present
+
+
+def test_delta_sharded_registration_dispatches_by_npu_availability(monkeypatch):
+    """Registration must bind DeltaShardedCheckpointEngine off-NPU and HCCLDeltaShardedCheckpointEngine on NPU."""
+    from types import SimpleNamespace
+
+    from verl.checkpoint_engine.base import CheckpointEngineRegistry
+    from verl.checkpoint_engine.delta_checkpoint_engine import (
+        DeltaShardedCheckpointEngine,
+        HCCLDeltaShardedCheckpointEngine,
+        _register_delta_sharded_engine,
+    )
+
+    previous = CheckpointEngineRegistry._registry.get("delta_sharded")
+    try:
+        monkeypatch.delattr(torch, "npu", raising=False)
+        assert _register_delta_sharded_engine() is DeltaShardedCheckpointEngine
+        assert CheckpointEngineRegistry.get("delta_sharded") is DeltaShardedCheckpointEngine
+
+        # CPU-only Ray driver on an Ascend host: torch_npu is present even when no NPU is visible.
+        monkeypatch.setattr(torch, "npu", SimpleNamespace(is_available=lambda: False), raising=False)
+        assert _register_delta_sharded_engine() is HCCLDeltaShardedCheckpointEngine
+        assert CheckpointEngineRegistry.get("delta_sharded") is HCCLDeltaShardedCheckpointEngine
+
+        monkeypatch.setattr(torch, "npu", SimpleNamespace(is_available=lambda: True), raising=False)
+        assert _register_delta_sharded_engine() is HCCLDeltaShardedCheckpointEngine
+        assert CheckpointEngineRegistry.get("delta_sharded") is HCCLDeltaShardedCheckpointEngine
+    finally:
+        if previous is None:
+            CheckpointEngineRegistry._registry.pop("delta_sharded", None)
+        else:
+            CheckpointEngineRegistry._registry["delta_sharded"] = previous
