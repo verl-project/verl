@@ -30,6 +30,7 @@ with exactly the same targets and ignore list, using the compressed-tensors
 compressors, so every refit ships tensors in the layout the engine loads.
 """
 
+import logging
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Optional
@@ -63,6 +64,7 @@ __all__ = [
     "MOE_TARGET",
     "MOE_ACTIVATIONS",
     "SUPPORTED_SCHEMES",
+    "CannMxfp8WeightQuantizer",
     "CompressedTensorsWeightQuantizer",
     "Fp8ConfigWeightQuantizer",
     "NVFP4PerTokenWeightQuantizer",
@@ -226,6 +228,9 @@ class CompressedTensorsWeightQuantizer:
         self.schemes = _group_schemes(ct_config)
         self.linear_scheme = next((s for s in self.schemes if "Linear" in s.targets), None)
 
+    def _compress(self, tensor: torch.Tensor, scheme: "QuantizationScheme") -> dict[str, torch.Tensor]:
+        return _compress_weight(tensor, scheme)
+
     def _compress_packed_experts(
         self,
         name: str,
@@ -247,7 +252,7 @@ class CompressedTensorsWeightQuantizer:
             if rows % 2 or (rows // 2) % block_rows:
                 raise ValueError(f"gate/up rows ({rows // 2}) must be divisible by FP8 block rows ({block_rows})")
 
-        for output_name, value in _unpack_compressed_experts(name, _compress_weight(tensor, scheme)):
+        for output_name, value in _unpack_compressed_experts(name, self._compress(tensor, scheme)):
             prefix, key = output_name.rsplit(".", 1)
             yield f"{prefix}.{self._compressed_key(key)}", value
 
@@ -280,8 +285,51 @@ class CompressedTensorsWeightQuantizer:
                 yield name, tensor
                 continue
             prefix = name[: -len("weight")]
-            for key, value in _compress_weight(tensor, scheme).items():
+            for key, value in self._compress(tensor, scheme).items():
                 yield prefix + self._compressed_key(key), value
+
+
+class CannMxfp8WeightQuantizer(CompressedTensorsWeightQuantizer):
+    """Use CANN for both dense and packed expert MXFP8 weights."""
+
+    def __init__(self, ct_config: Mapping[str, Any], *, scale_alg: int):
+        super().__init__(ct_config)
+        self.scale_alg = scale_alg
+
+    def _compress(self, tensor: torch.Tensor, scheme: "QuantizationScheme") -> dict[str, torch.Tensor]:
+        if tensor.device.type != "npu":
+            return super()._compress(tensor, scheme)
+
+        from verl.workers.qat.kernel.cann import mxfp8_quant
+
+        weight, scale = mxfp8_quant(tensor, scheme.weights.group_size, scale_alg=self.scale_alg)
+        return {"weight_scale": scale, "weight": weight}
+
+
+def _vllm_weight_quantizer(
+    ct_config: Mapping[str, Any], kernel_options: Mapping[str, Any]
+) -> CompressedTensorsWeightQuantizer:
+    """Select the exporter once, leaving other devices and mixed recipes on their existing path."""
+    from verl.utils.distributed.device import is_npu_available
+
+    if not is_npu_available or not is_all_mxfp8_config(ct_config):
+        return CompressedTensorsWeightQuantizer(ct_config)
+
+    backend = kernel_options.get("impl_backend", "tilelang")
+    logger = logging.getLogger(__name__)
+    if backend == "tilelang":
+        logger.info("vLLM-Ascend weight quantization backend: tilelang")
+        return CompressedTensorsWeightQuantizer(ct_config)
+    if backend != "cann":
+        raise ValueError(
+            f"rollout.quantization.kernel_options.impl_backend must be 'tilelang' or 'cann', got {backend!r}"
+        )
+
+    scale_alg = kernel_options.get("scale_alg", 0)
+    if type(scale_alg) is not int or scale_alg not in (0, 1):
+        raise ValueError(f"rollout.quantization.kernel_options.scale_alg must be 0 or 1, got {scale_alg!r}")
+    logger.info("vLLM-Ascend weight quantization backend: cann, scale_alg=%d", scale_alg)
+    return CannMxfp8WeightQuantizer(ct_config, scale_alg=scale_alg)
 
 
 _UNPACKED_EXPERT = re.compile(r"(?P<prefix>.*\.experts\.\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$")
@@ -566,6 +614,9 @@ def dispatch_rollout_weight_quantizer(
 
                 bf16_expert_layers = bf16_layer_indices(num_decoder_layers(hf_config), *real_nvfp4_bf16_layers)
             quantizer = NVFP4PerTokenWeightQuantizer(quantization_config, bf16_expert_layers=bf16_expert_layers)
+        elif getattr(rollout_config, "name", None) == "vllm":
+            kernel_options = getattr(rollout_quantization, "kernel_options", None) or {}
+            quantizer = _vllm_weight_quantizer(quantization_config, kernel_options)
         elif getattr(rollout_config, "name", None) == "sglang" and is_all_mxfp8_config(quantization_config):
             quantizer = SGLangMxfp8WeightQuantizer(quantization_config)
         else:
