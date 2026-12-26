@@ -68,6 +68,7 @@ except ImportError:
 
 from tqdm import tqdm
 
+from verl.model_merger.fsdp_model_merger import merge_non_dtensor_shards
 from verl.utils import hf_processor, hf_tokenizer
 
 
@@ -379,7 +380,7 @@ class FSDPModelMerger(BaseModelMerger):
                     # 2-D list, FSDP + TP
                     raise NotImplementedError("FSDP + TP is not supported yet")
             else:
-                state_dict[key] = torch.cat(state_dict[key], dim=0)
+                state_dict[key] = merge_non_dtensor_shards(key, state_dict[key])
 
         return state_dict
 
