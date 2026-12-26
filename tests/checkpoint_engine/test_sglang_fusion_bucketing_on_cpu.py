@@ -12,11 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from verl.workers.rollout.sglang.utils.sglang_utils import DEEPSEEK_V4_FUSION_GROUPS, get_named_tensor_buckets
+from verl.workers.rollout.sglang.utils.sglang_utils import (
+    DEEPSEEK_V4_FUSION_GROUPS,
+    get_deepseek_v4_fusion_groups,
+    get_named_tensor_buckets,
+)
 
 
 def _tensor(nbytes):
@@ -50,3 +55,28 @@ def test_deepseek_v4_incomplete_group_fails_loudly():
             [("model.layers.7.attn.wq_a.weight", _tensor(64))],
             DEEPSEEK_V4_FUSION_GROUPS,
         )
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v41"])
+def test_bf16_wo_a_loads_alone_while_wq_a_and_wkv_stay_together(model_type):
+    groups = get_deepseek_v4_fusion_groups(SimpleNamespace(model_type=model_type, compress_ratios=[4]))
+    prefix = "model.layers.0.attn."
+    weights = [(prefix + name + ".weight", torch.ones(400, dtype=torch.bfloat16)) for name in ("wq_a", "wo_a", "wkv")]
+    buckets = _buckets(weights, groups)
+    assert [[name for name, _ in bucket] for bucket in buckets] == [
+        [prefix + "wo_a.weight"],
+        [prefix + "wq_a.weight", prefix + "wkv.weight"],
+    ]
+
+
+@pytest.mark.parametrize("scale_first", [False, True])
+def test_quantized_wo_a_stays_with_its_scale_across_bucket_boundary(scale_first):
+    groups = get_deepseek_v4_fusion_groups(SimpleNamespace(model_type="deepseek_v41", compress_ratios=[4]))
+    prefix = "model.layers.0.self_attn.wo_a"
+    pair = [(prefix + ".weight", torch.ones(64, dtype=torch.float8_e4m3fn)), (prefix + ".scale", _tensor(4))]
+    if scale_first:
+        pair.reverse()
+    buckets = _buckets([pair[0], ("filler", _tensor(1000)), pair[1]], groups)
+    assert [[name for name, _ in bucket] for bucket in buckets] == [["filler"], [name for name, _ in pair]]
+    with pytest.raises(ValueError, match="never completed"):
+        _buckets(pair[:1], groups)

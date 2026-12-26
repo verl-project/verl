@@ -34,7 +34,11 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch, roundup_divisible
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
-from verl.workers.engine.megatron.models.util import get_thd_padding_alignment, get_thd_quant_align_size
+from verl.workers.engine.megatron.models.util import (
+    get_thd_min_local_rows,
+    get_thd_padding_alignment,
+    get_thd_quant_align_size,
+)
 from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
 from verl.workers.engine.megatron.patch.router_replay_patch import (
     RouterReplay,
@@ -513,10 +517,18 @@ class MegatronEngine(BaseEngine):
             self.engine_config.use_fused_kernels = False
             return
 
-        from verl.workers.engine.megatron.models.model_forward_fused import patch_fused_forward
+        from verl.workers.engine.megatron.models.model_forward_fused import patch_fused_forward, unpatch_fused_forward
 
+        if all(
+            patch_fused_forward(model, self.model_config, engine_config=self.engine_config) for model in self.module
+        ):
+            return
+
+        # The fused engine forward would pass kwargs the model cannot take. Restore any patched chunks.
         for model in self.module:
-            patch_fused_forward(model, self.model_config, engine_config=self.engine_config)
+            unpatch_fused_forward(model)
+        logger.warning_once("Fused kernels are not supported for this Megatron model; disabling.")
+        self.engine_config.use_fused_kernels = False
 
     def _build_optimizer(self):
         from verl.workers.engine.megatron.utils.optimizer import get_megatron_optimizer, init_megatron_optim_config
@@ -907,11 +919,6 @@ class MegatronEngine(BaseEngine):
                 if getattr(self.tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
                 else "zigzag"
             )
-            min_local_rows = (
-                self.tf_config.csa_window_size
-                if cp_layout == "contiguous" and self.engine_config.use_fused_kernels
-                else None
-            )
             scheduler = DynamicCPScheduler(
                 max_seqlen_per_dp_cp_rank=self.engine_config.max_seqlen_per_dp_cp_rank,
                 dp_size=mpu.get_data_parallel_world_size(),
@@ -922,7 +929,10 @@ class MegatronEngine(BaseEngine):
                 dcp_group,
                 tp_size=mpu.get_tensor_model_parallel_world_size(),
                 cp_layout=cp_layout,
-                min_local_rows=min_local_rows,
+                # The router padding mask must cover the same rows as the model's packing.
+                min_local_rows=partial(
+                    get_thd_min_local_rows, self.tf_config, use_fused_kernels=self.engine_config.use_fused_kernels
+                ),
             )
             indices = None
         else:
@@ -937,9 +947,12 @@ class MegatronEngine(BaseEngine):
                     self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None,
                     cp_layout,
                 )
-                if cp_layout == "contiguous" and self.engine_config.use_fused_kernels:
+                min_local_rows = get_thd_min_local_rows(
+                    self.tf_config, cp_size, use_fused_kernels=self.engine_config.use_fused_kernels
+                )
+                if min_local_rows is not None:
                     token_budget = tu.get_non_tensor_data(data, "max_token_len_per_gpu", default=None) * cp_size
-                    padded_min_rows = self.tf_config.csa_window_size * cp_size
+                    padded_min_rows = min_local_rows * cp_size
                     if self.engine_config.pad_to_length:
                         padded_min_rows = roundup_divisible(padded_min_rows, batch_alignment)
                     if padded_min_rows > token_budget:
@@ -1229,7 +1242,16 @@ class MegatronEngineWithLMHead(MegatronEngine):
     def prepare_model_inputs(self, batch: TensorDict):
         input_ids = batch["input_ids"]
         loss_mask = batch["loss_mask"].to(bool)
-        multi_modal_inputs = extract_multi_modal_inputs(batch.get("multi_modal_inputs", []))
+        multi_modal_inputs = extract_multi_modal_inputs(
+            batch.get("multi_modal_inputs", []), input_ids=input_ids if input_ids.is_nested else None
+        )
+        if "image_grid_hw" in multi_modal_inputs and "vision_token_types" not in multi_modal_inputs:
+            # SFT batches carry expanded DeepSeek-V4.1 image spans without their roles; rollouts provide both.
+            from verl.workers.engine.megatron.models.util import deepseek_v41_vision_token_types
+
+            multi_modal_inputs["vision_token_types"] = deepseek_v41_vision_token_types(
+                input_ids, multi_modal_inputs["image_grid_hw"], self.model_config.processor
+            )
 
         routed_experts = batch.get("routed_experts", None)
 
@@ -1294,8 +1316,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         # logits_processor_func return tensors with shape (1, total_nnz/cp_size)
         if distillation_use_topk or score_centering:
-            from verl.workers.engine.megatron.models.util import get_thd_quant_align_size
-
             # the top-k tensors are packed like the student inputs: the same padding, CP layout and CP group
             ret.update(
                 logits_processor_func(
@@ -1303,6 +1323,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     data=batch,
                     data_format=data_format,
                     quant_align_size=get_thd_quant_align_size(self.tf_config),
+                    min_local_rows=get_thd_min_local_rows(self.tf_config, local_cp_size),
                     pad_to_length_bucket=pad_to_length_bucket,
                     cp_layout=cp_layout,
                     local_cp_size=local_cp_size,
@@ -1361,11 +1382,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         unwrapped_model = unwrap_model(model)
         cp_layout = self._get_context_parallel_layout(unwrapped_model)
-        min_local_rows = (
-            self.tf_config.csa_window_size
-            if getattr(self.tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else None
-        )
         if hasattr(unwrapped_model, "vp_stage"):
             vp_rank = unwrapped_model.vp_stage
         else:
@@ -1380,15 +1396,34 @@ class MegatronEngineWithLMHead(MegatronEngine):
             self.tf_config, vp_rank, model=unwrapped_model
         ):
             layers_topk_idx = model_inputs["routed_experts"]
+            routes_available = batch.get("routed_experts_available")
+            r3 = self.engine_config.router_replay.mode == "R3"
+            if layers_topk_idx is None and r3 and routes_available is not None and not routes_available.any():
+                # An all-missing rollout batch has no route template. Install masked
+                # placeholders to keep replay's forward and backward queues in sync.
+                empty_routes = input_ids.values().new_zeros(
+                    (input_ids.values().numel(), self.tf_config.num_layers, self.tf_config.moe_router_topk),
+                    dtype=torch.int16,
+                )
+                layers_topk_idx = torch.nested.nested_tensor_from_jagged(empty_routes, offsets=input_ids.offsets())
             if layers_topk_idx is None:
                 raise RuntimeError(
                     "router_replay REPLAY: micro_batch has no routed_experts. "
                     "R2 compute_log_prob must record and preserve routes before actor update."
                 )
             replay_mask = None
-            if self.engine_config.router_replay.mode == "R3":
-                layers_topk_idx = align_r3_router_replay_data(layers_topk_idx, input_ids)
-                replay_mask = build_r3_replay_mask(input_ids, batch["response_mask"])
+            if r3:
+                layers_topk_idx = align_r3_router_replay_data(
+                    layers_topk_idx,
+                    input_ids,
+                    multi_modal_inputs=multi_modal_inputs,
+                )
+                replay_mask = build_r3_replay_mask(
+                    input_ids,
+                    batch["response_mask"],
+                    multi_modal_inputs=multi_modal_inputs,
+                    routed_experts_available=routes_available,
+                )
             set_router_replay_data(
                 layers_topk_idx,
                 attention_mask,
@@ -1398,6 +1433,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 local_cp_size=local_cp_size,
                 pad_to_length_bucket=pad_to_length_bucket,
                 model=unwrapped_model,
+                use_fused_kernels=use_fused_kernels,
             )
 
         if pad_mode == DatasetPadMode.NO_PADDING:
@@ -1410,7 +1446,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         if use_fused_kernels:
             from verl.workers.engine.megatron.models import get_mcore_forward_fused_model_engine_fn
-            from verl.workers.engine.megatron.models.util import get_thd_quant_align_size
 
             fused_forward_fn = get_mcore_forward_fused_model_engine_fn(self.model_config.hf_config)
             topk_labels = None
@@ -1423,7 +1458,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     data=batch,
                     data_format="thd",
                     quant_align_size=get_thd_quant_align_size(self.tf_config),
-                    min_local_rows=min_local_rows,
+                    # the fused forward packs with this same minimum, so the top-k rows must match it
+                    min_local_rows=get_thd_min_local_rows(self.tf_config, local_cp_size, use_fused_kernels=True),
                     pad_to_length_bucket=pad_to_length_bucket,
                     cp_layout=cp_layout,
                     local_cp_size=local_cp_size,
@@ -1499,7 +1535,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 multi_modal_inputs,
                 logits_processor=logits_processor,
                 logits_processor_args=logits_processor_args,
-                vision_model=hasattr(self.model_config.hf_config, "vision_config"),
                 pad_token_id=self.model_config.tokenizer.pad_token_id,
                 data_format=data_format,
                 mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
@@ -1522,6 +1557,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 local_cp_size=local_cp_size,
                 pad_to_length_bucket=pad_to_length_bucket,
                 model=unwrapped_model,
+                use_fused_kernels=use_fused_kernels,
             )
 
         # Router replay: switch to backward replay mode for next backward pass
@@ -1610,7 +1646,6 @@ class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
             input_ids,
             multi_modal_inputs,
             value_model=True,
-            vision_model=hasattr(self.model_config.hf_config, "vision_config"),
             pad_token_id=self.model_config.tokenizer.pad_token_id,
             data_format="thd",
             pad_to_length_bucket=(
