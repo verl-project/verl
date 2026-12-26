@@ -111,28 +111,36 @@ class FSDPModelMerger(BaseModelMerger):
             weights_only=False,
         )
 
-    def _extract_device_mesh_info(self, state_dict: dict, world_size: int) -> tuple[np.ndarray, tuple[str, ...]]:
-        """
-        Retrieves sharding information (device_mesh, mesh_dim_names) from a DTensor in the state_dict.
-        If no DTensor is found, infers a simple FSDP mesh based on world_size.
-        """
-        pivot_key = sorted(list(state_dict.keys()))[0]
-        weight = state_dict[pivot_key]
+    def _extract_device_mesh_info(
+        self, state_dict: dict, world_size: int
+    ) -> tuple[torch.Tensor | np.ndarray, tuple[str, ...]]:
+        """Infer the mesh from a sharded weight, or load only rank 0 for a replicated checkpoint."""
+        if not state_dict:
+            raise ValueError("Cannot infer the device mesh from an empty state dict")
 
-        if isinstance(weight, DTensor):
-            # get sharding info
-            device_mesh = weight.device_mesh
-            mesh = device_mesh.mesh
-            mesh_dim_names = device_mesh.mesh_dim_names
-        else:
-            # for non-DTensor
-            mesh = np.array([world_size], dtype=np.int64)
-            mesh_dim_names = ("fsdp",)
+        # Plain buffers and replicated DTensors can precede the first sharded parameter.
+        mesh = None
+        for key, weight in state_dict.items():
+            if not isinstance(weight, DTensor) or not any(p.is_shard() for p in weight.placements):
+                continue
 
-        return mesh, mesh_dim_names
+            if mesh is None:
+                mesh = weight.device_mesh
+            elif weight.device_mesh.shape[-1] != mesh.shape[-1]:
+                raise ValueError(f"Inconsistent FSDP shard count for {key!r}")
+
+        if mesh is None:
+            # Keep the DDP axis for placement handling even when rank 0 holds the full checkpoint.
+            for weight in state_dict.values():
+                if not isinstance(weight, DTensor) or not all(p.is_replicate() for p in weight.placements):
+                    continue
+                if weight.device_mesh.mesh_dim_names == ("ddp", "fsdp"):
+                    return weight.device_mesh.mesh[:1, :1], weight.device_mesh.mesh_dim_names
+            return np.array([world_size], dtype=np.int64), ("fsdp",)
+        return mesh.mesh, mesh.mesh_dim_names
 
     def _calculate_shard_configuration(
-        self, mesh: np.ndarray, mesh_dim_names: tuple[str, ...]
+        self, mesh: torch.Tensor | np.ndarray, mesh_dim_names: tuple[str, ...]
     ) -> tuple[int, tuple[int, ...]]:
         """Calculates the total number of shards and the shape of the device mesh."""
         # VeOmni's FSDP2 engine names its single shard dimension "dp_shard"

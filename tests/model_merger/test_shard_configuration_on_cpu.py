@@ -14,8 +14,21 @@
 
 import numpy as np
 import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import Replicate
 
+from verl.model_merger.base_model_merger import ModelMergerConfig
 from verl.model_merger.fsdp_model_merger import FSDPModelMerger
+
+_MESHES = {
+    "fsdp": ((4,), ("fsdp",)),
+    "dp_shard": ((4,), ("dp_shard",)),
+    "ddp_fsdp": ((2, 2), ("ddp", "fsdp")),
+}
 
 
 def _shard_configuration(mesh_dim_names):
@@ -37,3 +50,52 @@ def test_one_dimensional_full_shard_mesh_is_accepted(mesh_dim_names):
 def test_unknown_mesh_dim_names_are_still_rejected():
     with pytest.raises(AssertionError, match="Unsupported mesh_dim_names"):
         _shard_configuration(("dp_shard", "tp"))
+
+
+def _write_checkpoints(rank, root):
+    def save(layout, state):
+        path = root / layout
+        path.mkdir(exist_ok=True)
+        if rank == 0:
+            (path / "fsdp_config.json").write_text('{"world_size": 4}', encoding="utf-8")
+        torch.save(state, path / f"model_world_size_4_rank_{rank}.pt")
+
+    dist.init_process_group("gloo", init_method=(root / "rdzv").as_uri(), rank=rank, world_size=4)
+    try:
+        for layout, (shape, names) in _MESHES.items():
+            mesh = init_device_mesh("cpu", shape, mesh_dim_names=names)
+            # BatchNorm's plain buffers sort before the sharded linear weight.
+            model = torch.nn.Sequential(torch.nn.BatchNorm1d(2, affine=False), torch.nn.Linear(2, 4, bias=False))
+            with torch.no_grad():
+                model[1].weight.copy_(torch.arange(8).reshape(4, 2))
+            fully_shard(model, mesh=mesh)
+
+            state = model.state_dict()
+            save(layout, state)
+            if layout == "ddp_fsdp":
+                state["1.weight"] = state["1.weight"].redistribute(placements=(Replicate(), Replicate()))
+                # Only write rank 0 so an unnecessary second read fails the test.
+                if rank == 0:
+                    save("ddp_replicated", state)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.fixture(scope="module")
+def checkpoints(tmp_path_factory):
+    root = tmp_path_factory.mktemp("checkpoints")
+    mp.spawn(_write_checkpoints, args=(root,), nprocs=4)
+    return root
+
+
+@pytest.mark.parametrize("layout", [*_MESHES, "ddp_replicated"])
+def test_merges_checkpoint_with_leading_plain_buffer(checkpoints, layout, monkeypatch):
+    merger = FSDPModelMerger.__new__(FSDPModelMerger)
+    merger.config = ModelMergerConfig(operation="merge", backend="fsdp", local_dir=str(checkpoints / layout))
+    merged = {}
+    monkeypatch.setattr(merger, "save_hf_model_and_tokenizer", merged.update)
+
+    merger.merge_and_save()
+
+    torch.testing.assert_close(merged["1.weight"], torch.arange(8, dtype=torch.bfloat16).reshape(4, 2))
+    torch.testing.assert_close(merged["0.running_var"], torch.ones(2, dtype=torch.bfloat16))
