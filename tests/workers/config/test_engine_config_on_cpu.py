@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
+from dataclasses import fields
+from pathlib import Path
 
-from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig
+import pytest
+from hydra import compose, initialize_config_dir
+
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig, VeOmniEngineConfig
 
 
 class TestMcoreEngineConfig:
@@ -70,3 +75,64 @@ class TestFSDPEngineConfigCPU:
         test_policy = {"layer_class": "TransformerBlock"}
         config = FSDPEngineConfig(wrap_policy=test_policy)
         assert config.wrap_policy == test_policy
+
+
+_QAT_SELECTORS = {
+    "linear_implementation": "qat",
+    "gated_mlp_implementation": "qat",
+    "moe_implementation": "qat",
+    "kv_round_implementation": "triton",
+}
+
+
+def _veomni_engines(*overrides):
+    config_dir = Path(__file__).parents[3] / "verl" / "trainer" / "config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        config = compose(config_name="ppo_trainer", overrides=["model_engine=veomni", *overrides])
+    return tuple(omega_conf_to_dataclass(config.actor_rollout_ref[role].veomni) for role in ("actor", "ref"))
+
+
+def test_veomni_ref_inherits_actor_qat_selectors():
+    overrides = [f"actor_rollout_ref.actor.veomni.{name}={value}" for name, value in _QAT_SELECTORS.items()]
+    for engine in _veomni_engines(*overrides):
+        assert {name: getattr(engine, name) for name in _QAT_SELECTORS} == _QAT_SELECTORS
+
+    actor, ref = _veomni_engines(*overrides, "actor_rollout_ref.ref.veomni.kv_round_implementation=none")
+    assert actor.kv_round_implementation == "triton"
+    assert ref.kv_round_implementation == "none"
+
+
+def test_veomni_qat_defaults_and_structured_selectors():
+    for engine in _veomni_engines():
+        assert engine.moe_implementation is None
+        assert engine.gated_mlp_implementation == engine.linear_implementation == "eager"
+        assert engine.kv_round_implementation == "none"
+
+    # DeepSeek-V4.1 also passes per-family kernel arguments.
+    for engine in _veomni_engines(
+        "actor_rollout_ref.actor.veomni.linear_implementation={name:qat,kwargs:{block_size:128}}"
+    ):
+        assert engine.linear_implementation == {"name": "qat", "kwargs": {"block_size": 128}}
+
+
+def test_veomni_selectors_match_installed_ops_config():
+    try:
+        from veomni.arguments.arguments_types import OpsImplementationConfig
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"veomni", "veomni.arguments.arguments_types"}:
+            raise
+        pytest.skip("VeOmni is absent or stubbed by another CPU test")
+
+    from verl.workers.engine.veomni.transformer_impl import _build_ops_implementation_config
+
+    selectors = {f.name for f in fields(VeOmniEngineConfig) if f.name.endswith("_implementation")}
+    supported = {f.name for f in fields(OpsImplementationConfig)}
+    assert _QAT_SELECTORS.keys() <= supported
+    # The pinned VeOmni predates these two selectors. Only their defaults may be ignored.
+    missing = selectors - supported
+    assert missing <= {"engram_implementation", "moe_router_implementation"}
+    ops = _build_ops_implementation_config(VeOmniEngineConfig(**_QAT_SELECTORS))
+    assert {name: getattr(ops, name) for name in _QAT_SELECTORS} == _QAT_SELECTORS
+    for name in missing:
+        with pytest.raises(ValueError, match=name):
+            _build_ops_implementation_config(VeOmniEngineConfig(**{name: "tilelang"}))
