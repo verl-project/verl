@@ -314,9 +314,9 @@ HYDRA_OVERRIDES=(
     +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.multistream_overlap_shared_expert=true
     +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.combine_quant_mode=4
 
-    # Trainer (V1 colocate_async)
+    # Trainer (V1 sync)
     trainer.use_v1=true
-    trainer.v1.trainer_mode=colocate_async
+    trainer.v1.trainer_mode=sync
     trainer.v1.colocate_async.watermark_batches="${WATERMARK_BATCHES}"
     trainer.v1.sampler.max_off_policy_threshold="${MAX_OFF_POLICY_THRESHOLD}"
     trainer.balance_batch=true
