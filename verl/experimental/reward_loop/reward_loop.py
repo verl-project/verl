@@ -343,6 +343,7 @@ class RewardLoopManager:
         if self.reward_model_manager is not None:
             self.reward_model_manager.wake_up()
 
+        scoring_error = None
         try:
             num_workers = len(self.reward_loop_workers)
             padded_data, pad_size = pad_dataproto_to_divisor(data, num_workers)
@@ -380,15 +381,22 @@ class RewardLoopManager:
             return DataProto(
                 batch=batch, non_tensor_batch=non_tensor_batch, meta_info={"reward_extra_keys": reward_extra_keys}
             )
+        except BaseException as error:
+            scoring_error = error
+            raise
         finally:
             if self.reward_model_manager is not None:
                 # guarantee the colocated reward model is put back to sleep even when result
                 # assembly raises, otherwise it stays resident until the next call. A cleanup
-                # failure must not swallow the scoring exception, so it is only logged.
+                # failure must not replace a propagating scoring exception and is only logged;
+                # when scoring succeeded, the sleep failure is the real error and propagates.
                 try:
                     self.reward_model_manager.sleep()
-                except Exception:
-                    logger.exception("Failed to sleep the colocated reward model after scoring")
+                except Exception as sleep_error:
+                    if scoring_error is not None:
+                        logger.exception("Failed to sleep the colocated reward model after scoring")
+                    else:
+                        raise sleep_error
 
     def _run_all(self, tasks: list[asyncio.Task]):
         async def run_all():
