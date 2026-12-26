@@ -113,6 +113,15 @@ def dedup_image_tokens(
     <|image><|image|><|image|>...<|image|><image|>
     =>
     <|image|>
+
+    DeepSeek-V4.1:
+    <｜deepseek_image｜><｜deepseek_image｜>...<｜deepseek_image｜>
+    =>
+    <｜deepseek_image｜>
+    Note: DeepSeek-V4.1 has no BOI/EOI boundary tokens, so collapsing consecutive
+    runs works for single-image and token-separated multi-image prompts, but two
+    back-to-back images with zero intervening tokens would merge into one
+    placeholder.
     ```
     """
     match processor.__class__.__name__:
@@ -139,7 +148,25 @@ def dedup_image_tokens(
             if count != image_count:
                 raise ValueError(f"Prompt has {count} image placeholders but received {image_count} images")
             return tokens
+        case "DeepseekV41Processor":
+            tokens = collapse_vision_tokens(prompt_ids, processor)
+            if image_count is not None:
+                image = get_processor_token_id(processor, "image")
+                count = tokens.count(image)
+                if count != image_count:
+                    raise ValueError(
+                        f"Prompt has {count} image placeholders but received {image_count} images "
+                        "(DeepSeek-V4.1 has no image boundary tokens, so adjacent images without "
+                        "separating tokens cannot be collapsed by run-length deduplication)"
+                    )
+            return tokens
         case _:
+            if image_count:
+                raise NotImplementedError(
+                    f"dedup_image_tokens does not support processor {type(processor).__name__!r} "
+                    f"for multimodal requests (received image_count={image_count}). "
+                    "Add explicit placeholder deduplication to avoid silent double expansion in vLLM."
+                )
             return prompt_ids
 
 
@@ -199,8 +226,13 @@ def validate_ranked_topk_rows(ids: np.ndarray, logprobs: np.ndarray, *, rank_ato
     previous = logprobs[..., :-1]
     if rank_atol:
         previous = previous + rank_atol
-    if np.any(previous < logprobs[..., 1:]):
-        raise ValueError("sampler top-k log-probs must be ordered by rank")
+    out_of_order = previous < logprobs[..., 1:]
+    if np.any(out_of_order):
+        max_inversion = float(np.max(logprobs[..., 1:][out_of_order] - logprobs[..., :-1][out_of_order]))
+        raise ValueError(
+            f"sampler top-k log-probs must be ordered by rank "
+            f"(max_inversion={max_inversion:.3e}, rank_atol={rank_atol})"
+        )
     sorted_ids = np.sort(ids, axis=-1)
     if np.any(sorted_ids[..., :-1] == sorted_ids[..., 1:]):
         raise ValueError("sampler top-k ids must be unique within each row")

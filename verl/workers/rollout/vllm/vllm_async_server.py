@@ -510,7 +510,9 @@ class vLLMHttpServer:
             dp_args = {
                 "data_parallel_size": self.config.data_parallel_size,
                 "data_parallel_size_local": data_parallel_size_local,
-                "data_parallel_address": self._master_address,
+                # For single-node DP replicas, use IPv4 loopback so vLLM's AF_INET
+                # stateless DP port binding works on IPv6-only clusters.
+                "data_parallel_address": "127.0.0.1" if self.nnodes == 1 else self._master_address,
                 "data_parallel_rpc_port": self._dp_rpc_port,
             }
             if self.node_rank > 0:

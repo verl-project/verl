@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import logging
 import os
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 _ENGRAM_TABLE_SCOPES = (
     # Qwen4-Exp PLE n-gram embedding shards and runtime/FP8 scale variants.
@@ -134,6 +137,71 @@ def has_unpreserved_device_engram_params(
                 continue
             return True
     return False
+
+
+def _iter_bound_engram_checkpoint_modules(
+    models: Iterable[torch.nn.Module],
+) -> Iterator[torch.nn.Module]:
+    """Yield Engram modules exposing a bound streaming checkpoint loader."""
+    for model in models:
+        if model is None or not hasattr(model, "modules"):
+            continue
+        for module in model.modules():
+            if (
+                callable(getattr(module, "load_checkpoint", None))
+                and getattr(module, "_checkpoint_path", None) is not None
+                and getattr(module, "_checkpoint_key", None) is not None
+            ):
+                yield module
+
+
+def sync_engram_weights(
+    models: Sequence[torch.nn.Module],
+    model_path: str,
+    load_batch: Callable[[list[tuple[str, torch.Tensor]]], None],
+) -> tuple[bool, Callable[[], None] | None]:
+    """Sync frozen Engram / PLE tables from local checkpoint shards.
+
+    Returns ``(loaded_now, post_reload_callback)``:
+    - If any module exposes a bound streaming checkpoint loader (``load_checkpoint`` +
+      ``_checkpoint_path`` + ``_checkpoint_key``), returns ``(False, callback)`` so the
+      caller invokes ``callback()`` after exiting vLLM's weight reload context. This
+      avoids materializing full ~92 GiB tables in CPU RAM per worker and avoids running
+      module-managed host/shared-memory loading inside layerwise reload hooks.
+    - Otherwise streams matching ``safetensors`` shards immediately via ``load_batch``
+      inside the active reload context and returns ``(True, None)`` (or ``(False, None)``
+      when this rank owns no Engram / PLE parameters).
+    """
+    bound_modules = list(_iter_bound_engram_checkpoint_modules(models))
+    if bound_modules:
+
+        def _load_bound() -> None:
+            for module in bound_modules:
+                module.load_checkpoint(module._checkpoint_path, module._checkpoint_key)
+            logger.info(f"Loaded {len(bound_modules)} Engram table(s) via bound streaming checkpoint loader")
+
+        return False, _load_bound
+
+    engram_params = find_model_engram_parameters(models)
+    if not engram_params:
+        return False, None
+
+    loaded_count = 0
+    for batch in iter_engram_safetensors_batches(
+        model_path,
+        local_layer_ids=extract_engram_layer_ids(engram_params),
+    ):
+        load_batch(batch)
+        loaded_count += len(batch)
+
+    if loaded_count == 0:
+        raise RuntimeError(
+            f"Rollout model expects Engram/PLE weights, but no matching tensors were found in safetensors "
+            f"under {model_path!r}."
+        )
+
+    logger.info(f"Loaded {loaded_count} Engram/PLE tensor(s) from safetensors under {model_path!r}")
+    return True, None
 
 
 def _natural_sort_key(path: str) -> list[int | str]:
