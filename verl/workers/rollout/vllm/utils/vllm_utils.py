@@ -729,35 +729,101 @@ def build_mtp_speculative_config(
     }
 
 
+def _extract_prompt_logprobs_from_flat(
+    prompt_logprobs: Any, num_prompt_logprobs: int
+) -> tuple[list[list[int]], list[list[float]]] | None:
+    """Read prompt log-probs from a vLLM FlatLogprobs container without rebuilding Logprob dicts."""
+    if not all(
+        hasattr(prompt_logprobs, attr) for attr in ("start_indices", "end_indices", "token_ids", "logprobs", "ranks")
+    ):
+        return None
+
+    num_positions = len(prompt_logprobs)
+    if num_positions <= 1:
+        return [], []
+
+    # Fast path (vLLM >= 0.35): FlatLogprobs.rows() returns the backing numpy arrays directly
+    # whenever positions 1..N-1 have uniform width and canonical ranks [prompt_token, 1..K].
+    rows_fn = getattr(prompt_logprobs, "rows", None)
+    if callable(rows_fn):
+        rows = prompt_logprobs[1:].rows()
+        if rows is not None:
+            token_ids, logprobs, _ = rows
+            if num_prompt_logprobs == 0:
+                return token_ids[:, :1].tolist(), logprobs[:, :1].tolist()
+            if token_ids.shape[1] == num_prompt_logprobs + 1:
+                return token_ids[:, 1:].tolist(), logprobs[:, 1:].tolist()
+
+    # Fallback for older FlatLogprobs (without .rows()), widened dtypes, or non-canonical rows/ranks.
+    starts = prompt_logprobs.start_indices
+    ends = prompt_logprobs.end_indices
+    token_ids = prompt_logprobs.token_ids
+    logprobs = prompt_logprobs.logprobs
+    ranks = prompt_logprobs.ranks
+
+    if num_prompt_logprobs == 0:
+        prompt_ids_ls = [[int(token_ids[starts[pos]])] for pos in range(1, num_positions)]
+        prompt_logprobs_ls = [[logprobs[starts[pos]]] for pos in range(1, num_positions)]
+        return prompt_ids_ls, prompt_logprobs_ls
+
+    expected_ranks = list(range(1, num_prompt_logprobs + 1))
+    prompt_ids_ls, prompt_logprobs_ls = [], []
+    for pos in range(1, num_positions):
+        start, end = starts[pos], ends[pos]
+        if end - start == num_prompt_logprobs + 1 and list(ranks[start + 1 : end]) == expected_ranks:
+            prompt_ids_ls.append([int(tid) for tid in token_ids[start + 1 : end]])
+            prompt_logprobs_ls.append(list(logprobs[start + 1 : end]))
+            continue
+
+        row_ids = [None] * num_prompt_logprobs
+        row_lps = [None] * num_prompt_logprobs
+        unique_tids: set[int] = set()
+        for idx in range(start, end):
+            tid = int(token_ids[idx])
+            unique_tids.add(tid)
+            rank = ranks[idx]
+            if rank is not None and rank <= num_prompt_logprobs:
+                row_ids[rank - 1] = tid
+                row_lps[rank - 1] = logprobs[idx]
+        assert len(unique_tids) in [num_prompt_logprobs, num_prompt_logprobs + 1], len(unique_tids)
+        prompt_ids_ls.append(row_ids)
+        prompt_logprobs_ls.append(row_lps)
+    return prompt_ids_ls, prompt_logprobs_ls
+
+
 def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional[int], result_dict: dict[str, list]):
     """Extract prompt log probabilities from generation output."""
     if num_prompt_logprobs is None:
         return
 
-    prompt_logprobs_ls, prompt_ids_ls = [], []
-    # NOTE: logprob of first prompt token is None. Index instead of slicing [1:]: FlatLogprobs in vLLM < 0.29 raises
-    # IndexError on an empty slice, i.e. a one-token prompt.
-    for position in range(1, len(output.prompt_logprobs)):
-        logprobs_dict = output.prompt_logprobs[position]
-        if num_prompt_logprobs == 0:
-            token_id_str = list(logprobs_dict.keys())[0]
-            logprob = logprobs_dict[token_id_str].logprob
-            prompt_logprobs_ls.append([logprob])
-            prompt_ids_ls.append([int(token_id_str)])
-        else:
-            prompt_ids = [None] * num_prompt_logprobs
-            prompt_logprobs = [None] * num_prompt_logprobs
-            # We get either top-k logprobs or top-k plus the sampled logprob (if sampled token is not in top-k)
-            assert len(logprobs_dict) in [num_prompt_logprobs, num_prompt_logprobs + 1], len(logprobs_dict)
-            for token_id_str, token_logprob in logprobs_dict.items():
-                rank = token_logprob.rank
-                if rank > num_prompt_logprobs:
-                    continue  # the sampled token is not in the top-k
-                logprob = token_logprob.logprob
-                prompt_ids[rank - 1] = int(token_id_str)
-                prompt_logprobs[rank - 1] = logprob
-            prompt_logprobs_ls.append(prompt_logprobs)
-            prompt_ids_ls.append(prompt_ids)
+    flat_result = _extract_prompt_logprobs_from_flat(output.prompt_logprobs, num_prompt_logprobs)
+    if flat_result is not None:
+        prompt_ids_ls, prompt_logprobs_ls = flat_result
+    else:
+        prompt_logprobs_ls, prompt_ids_ls = [], []
+        # NOTE: logprob of first prompt token is None. Index instead of slicing [1:]: FlatLogprobs in vLLM < 0.29 raises
+        # IndexError on an empty slice, i.e. a one-token prompt.
+        for position in range(1, len(output.prompt_logprobs)):
+            logprobs_dict = output.prompt_logprobs[position]
+            if num_prompt_logprobs == 0:
+                token_id_str = list(logprobs_dict.keys())[0]
+                logprob = logprobs_dict[token_id_str].logprob
+                prompt_logprobs_ls.append([logprob])
+                prompt_ids_ls.append([int(token_id_str)])
+            else:
+                prompt_ids = [None] * num_prompt_logprobs
+                prompt_logprobs = [None] * num_prompt_logprobs
+                # We get either top-k logprobs or top-k plus the sampled logprob (if sampled token is not in top-k)
+                assert len(logprobs_dict) in [num_prompt_logprobs, num_prompt_logprobs + 1], len(logprobs_dict)
+                for token_id_str, token_logprob in logprobs_dict.items():
+                    rank = token_logprob.rank
+                    if rank > num_prompt_logprobs:
+                        continue  # the sampled token is not in the top-k
+                    logprob = token_logprob.logprob
+                    prompt_ids[rank - 1] = int(token_id_str)
+                    prompt_logprobs[rank - 1] = logprob
+                prompt_logprobs_ls.append(prompt_logprobs)
+                prompt_ids_ls.append(prompt_ids)
 
     # NOTE: pad a dummy prompt logprob for last prompt token.
     prompt_logprobs_ls.append([0.0] * max(num_prompt_logprobs, 1))

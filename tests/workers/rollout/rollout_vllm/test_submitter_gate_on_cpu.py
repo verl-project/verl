@@ -728,3 +728,117 @@ def test_sleep_keeps_external_kv_store_only_when_salted(rollout_mode, method, mo
         assert call.get("reset_connector", "unsupported") == expected_reset
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("prompt_logprobs", [0, 8])
+def test_generate_enables_flat_logprobs_for_prompt_logprobs_only(monkeypatch, prompt_logprobs):
+    """Teacher prompt-logprob requests do not set sampled `logprobs`, yet should still request flat_logprobs=True."""
+    from vllm.logprobs import FlatLogprobs, append_logprobs_for_next_position
+
+    flat_prompt = FlatLogprobs()
+    flat_prompt.append(None)
+    if prompt_logprobs == 0:
+        append_logprobs_for_next_position(flat_prompt, [12], [-0.5], [None], 3, 0)
+        append_logprobs_for_next_position(flat_prompt, [34], [-1.25], [None], 1, 0)
+    else:
+        for sampled, rank in ((12, 20), (34, 2)):
+            ids = [sampled, *range(100, 100 + prompt_logprobs)]
+            lps = [-2.5, *[-0.1 * (i + 1) for i in range(prompt_logprobs)]]
+            append_logprobs_for_next_position(
+                flat_prompt, ids, lps, [None] * (prompt_logprobs + 1), rank, prompt_logprobs
+            )
+
+    async def main():
+        req_out = _request_output([5])
+        req_out.prompt_logprobs = flat_prompt
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [req_out])
+
+        output = await server.generate(
+            [1, 2, 3],
+            {"temperature": 1.0, "max_tokens": 1, "prompt_logprobs": prompt_logprobs},
+            "r",
+        )
+
+        sp = server.engine.sampling_params[0]
+        assert sp.logprobs is None
+        assert sp.prompt_logprobs == prompt_logprobs
+        assert sp.flat_logprobs is True
+        assert len(output.extra_fields["prompt_ids"]) == 3
+        assert len(output.extra_fields["prompt_logprobs"]) == 3
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("k", [0, 3])
+def test_extract_prompt_logprobs_flat_matches_dict_across_variants(k):
+    """extract_prompt_logprobs reads FlatLogprobs directly (rows fast path and column fallback) matching dict output."""
+    import numpy as np
+    from vllm.logprobs import FlatLogprobs, Logprob, append_logprobs_for_next_position
+
+    from verl.workers.rollout.vllm.utils.vllm_utils import extract_prompt_logprobs
+
+    # Build both a FlatLogprobs container and an equivalent list[dict] container
+    flat = FlatLogprobs()
+    dict_list: list = [None]
+    flat.append(None)
+    positions = [
+        ([50, 10, 20, 30], [-3.0, -0.2, -0.5, -1.0], 15),
+        ([10, 10, 20, 30], [-0.2, -0.2, -0.5, -1.0], 1),
+    ]
+    for ids, lps, rank in positions:
+        if k == 0:
+            append_logprobs_for_next_position(flat, ids[:1], lps[:1], [None], rank, 0)
+            append_logprobs_for_next_position(dict_list, ids[:1], lps[:1], [None], rank, 0)
+        else:
+            append_logprobs_for_next_position(flat, ids, lps, [None] * (k + 1), rank, k)
+            append_logprobs_for_next_position(dict_list, ids, lps, [None] * (k + 1), rank, k)
+
+    dict_res, flat_res = {}, {}
+    extract_prompt_logprobs(SimpleNamespace(prompt_logprobs=dict_list), k, dict_res)
+    extract_prompt_logprobs(SimpleNamespace(prompt_logprobs=flat), k, flat_res)
+    assert flat_res["prompt_ids"] == dict_res["prompt_ids"]
+    np.testing.assert_allclose(flat_res["prompt_logprobs"], dict_res["prompt_logprobs"], atol=1e-6, rtol=0)
+
+    # Legacy FlatLogprobs stub without .rows() exercises the flat-column fallback without calling __getitem__
+    class _LegacyFlat:
+        def __init__(self, inner):
+            self.start_indices = list(inner.start_indices)
+            self.end_indices = list(inner.end_indices)
+            self.token_ids = list(inner.token_ids)
+            self.logprobs = list(inner.logprobs)
+            self.ranks = list(inner.ranks)
+            self._len = len(inner)
+
+        def __len__(self):
+            return self._len
+
+        def __getitem__(self, idx):
+            raise AssertionError("Flat path must not rebuild per-position dicts via __getitem__")
+
+    legacy_res = {}
+    extract_prompt_logprobs(SimpleNamespace(prompt_logprobs=_LegacyFlat(flat)), k, legacy_res)
+    assert legacy_res["prompt_ids"] == dict_res["prompt_ids"]
+    np.testing.assert_allclose(legacy_res["prompt_logprobs"], dict_res["prompt_logprobs"], atol=1e-6, rtol=0)
+
+    # Non-canonical ranks (e.g. out-of-order entries where rows() returns None) still match dict output
+    if k > 0:
+        irregular = FlatLogprobs()
+        irregular.append(None)
+        irregular_dict = [
+            None,
+            {30: Logprob(-1.0, 3), 10: Logprob(-0.2, 1), 20: Logprob(-0.5, 2), 99: Logprob(-4.0, 12)},
+        ]
+        irregular.append(irregular_dict[1])
+        irr_dict_res, irr_flat_res = {}, {}
+        extract_prompt_logprobs(SimpleNamespace(prompt_logprobs=irregular_dict), k, irr_dict_res)
+        extract_prompt_logprobs(SimpleNamespace(prompt_logprobs=irregular), k, irr_flat_res)
+        assert irr_flat_res["prompt_ids"] == irr_dict_res["prompt_ids"]
+        np.testing.assert_allclose(irr_flat_res["prompt_logprobs"], irr_dict_res["prompt_logprobs"], atol=1e-6, rtol=0)
+
+    # One-token prompt (only position 0 = None)
+    one_tok_flat = FlatLogprobs()
+    one_tok_flat.append(None)
+    one_dict_res, one_flat_res = {}, {}
+    extract_prompt_logprobs(SimpleNamespace(prompt_logprobs=[None]), k, one_dict_res)
+    extract_prompt_logprobs(SimpleNamespace(prompt_logprobs=one_tok_flat), k, one_flat_res)
+    assert one_flat_res == one_dict_res
