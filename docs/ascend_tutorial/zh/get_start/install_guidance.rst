@@ -112,7 +112,10 @@ vLLM 与 SGLang 的依赖组合应分别安装在独立环境中。
 如需自定义环境，也可以根据Dockerfile自行构建镜像。镜像获取、构建和使用方法请参照
 `昇腾镜像说明 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/dockerfile_build_guidance.html>`_\ 。
 
-A2 用户请使用镜像指南中的 910b 标签。例如，A3 的 verl v0.9.1 镜像包含 CANN 9.1.0 和 vLLM 0.23.0：
+SGLang 1.0.0 镜像不支持 A2（910B）。A2 使用 vLLM 时请选择 ``latest-vllm-910b-ubuntu``，
+如需 SGLang，请使用包含 SGLang 0.5.10 的 verl v0.9.1 发布镜像。
+
+以下示例拉取 A3 的 verl v0.9.1 镜像，其中包含 CANN 9.1.0 和 vLLM 0.23.0：
 
 .. code-block:: bash
 
@@ -260,7 +263,7 @@ MindSpeed     ``core_r0.18.0``                        Megatron-LM在昇腾NPU上
 昇腾Megatron依赖组合以 ``install_sglang_mcore_npu.sh`` 为基准：
 Megatron-LM、MindSpeed、MegatronAdaptor使用 ``core_r0.18.0``，
 Megatron-Bridge使用 ``v0.5.0``；MindSpeed-Bridge使用仓库默认分支，
-当前未固定tag或commit。SGLang安装脚本和当前CI镜像构建文件使用同一组合。
+当前未固定tag或commit。该脚本安装 SGLang 0.5.10，依赖版本与 SGLang 1.0.0 镜像不同。
 
 
 安装前准备（HDK & CANN）
@@ -301,7 +304,7 @@ CANN是NPU上的异构计算架构，以下为ARM平台A3安装指令，请参�
    torch 2.8.0 和 CANN 8.5.0，下载地址默认选择 A3（``-a3-${ARCH}.zip``）。
    A2 用户执行脚本前需从
    `2026.02.01 release <https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.02.01>`_
-   选择对应的 ``910b`` 包（``-910b-${ARCH}.zip``），或使用 A2 SGLang 镜像。
+   选择对应的 ``910b`` 包（``-910b-${ARCH}.zip``），或使用 A2 的 verl v0.9.1 SGLang 发布镜像。
    其他 Python 配置（例如 3.12）需另行选择或编译与该解释器及 torch、CANN 匹配的 wheel。
    此路线由 ``requirements-npu.txt`` 安装 ``triton-ascend==3.2.2``，
    不应直接替换为 vLLM 路线的依赖版本。

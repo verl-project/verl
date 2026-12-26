@@ -88,8 +88,8 @@ except ImportError as e:
     CheckpointEngineRegistry.record_import_error("delta_checkpoint_engine", e)
     DeltaShardedCheckpointEngine = None
 
-# Ascend-only HCCL transport subclass; registers the same "delta_sharded" backend
-# name on NPU, where the CUDA engine above skips its own registration.
+# Ascend-only HCCL transport subclass; delta_checkpoint_engine registers it as
+# "delta_sharded" on NPU instead of DeltaShardedCheckpointEngine.
 try:
     if is_torch_npu_available(check_device=False):
         from .delta_checkpoint_engine import HCCLDeltaShardedCheckpointEngine
