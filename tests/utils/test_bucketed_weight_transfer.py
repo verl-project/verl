@@ -21,9 +21,9 @@ import asyncio
 import errno
 import multiprocessing as mp
 import os
-from multiprocessing import shared_memory
 import time
 import uuid
+from multiprocessing import shared_memory
 from multiprocessing.connection import wait
 from unittest.mock import Mock
 
