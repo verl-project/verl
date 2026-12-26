@@ -176,6 +176,22 @@ def union_numpy_dict(tensor_dict1: dict[str, np.ndarray], tensor_dict2: dict[str
     return tensor_dict1
 
 
+def union_reward_extra_infos(reward_extra_infos: list[dict]) -> tuple[list[str], dict[str, np.ndarray]]:
+    """Union per-sample ``reward_extra_info`` dicts into uniform non-tensor columns.
+
+    Reward outputs can be heterogeneous across samples of one batch: a custom
+    ``compute_score`` may return a float for some samples and a dict for others, and the
+    limited reward manager emits ``timeout`` / ``error`` keys only on failures. Keying
+    the columns off a single sample raises ``KeyError`` on the missing ones or silently
+    drops keys that only appear on later samples. Union the keys across all samples and
+    None-fill the missing entries; numpy infers a numeric dtype when nothing is missing,
+    so homogeneous batches keep exactly the arrays they had before.
+    """
+    keys = list(dict.fromkeys(key for info in reward_extra_infos for key in info))
+    columns = {key: np.array([info.get(key) for info in reward_extra_infos]) for key in keys}
+    return keys, columns
+
+
 def fold_batch_dim(data: "DataProto", new_batch_size):
     """
     Fold a batch dim from [bsz, xxx] into [new_bsz, bsz // new_bsz, xxx]

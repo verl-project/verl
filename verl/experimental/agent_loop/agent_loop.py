@@ -46,7 +46,7 @@ from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
-from verl.protocol import DataProto
+from verl.protocol import DataProto, union_reward_extra_infos
 from verl.trainer.distillation import is_distillation_enabled
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.distributed.ray_utils import auto_await, get_event_loop
@@ -1224,11 +1224,11 @@ class AgentLoopWorker:
         if self.reward_loop_worker_handles is None and input_non_tensor_batch:
             non_tensor_batch.update(input_non_tensor_batch)
 
-        # add reward_extra_info to non_tensor_batch
+        # add reward_extra_info to non_tensor_batch, unioning the keys across samples
+        # (single-sample keying crashes or silently drops keys on heterogeneous outputs)
         reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
-        reward_extra_keys = list(reward_extra_infos[0].keys())
-        for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+        reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
+        non_tensor_batch.update(reward_extra_columns)
 
         # Add multi_modal_inputs to non_tensor_batch if any samples have them
         multi_modal_inputs_list = [input.multi_modal_inputs for input in inputs]

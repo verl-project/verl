@@ -17,13 +17,12 @@ import logging
 import os
 
 import aiohttp
-import numpy as np
 import ray
 from omegaconf import DictConfig, open_dict
 from ray.actor import ActorHandle
 from tensordict import TensorDict
 
-from verl.protocol import DataProto, pad_dataproto_to_divisor
+from verl.protocol import DataProto, pad_dataproto_to_divisor, union_reward_extra_infos
 from verl.single_controller.ray.base import RayResourcePool
 from verl.trainer.ppo.reward import load_reward_manager, resolve_reward_manager_cls
 from verl.utils import hf_tokenizer
@@ -363,10 +362,9 @@ class RewardLoopManager:
         batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
 
         reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
-        reward_extra_keys = list(reward_extra_infos[0].keys())
-        non_tensor_batch = {}
-        for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+        # union the keys across samples instead of keying everything off the first sample
+        reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
+        non_tensor_batch = dict(reward_extra_columns)
 
         if self.reward_model_manager is not None:
             self.reward_model_manager.sleep()
