@@ -1533,10 +1533,11 @@ class vLLMHttpServer:
     def _validate_configs(self) -> None:
         """Validate config/model_config after initialisation."""
         max_position_embeddings = get_max_position_embeddings(self.model_config.hf_config)
+        allow_long = os.environ.get("VERL_ALLOW_LONG", "0") == "1"
         if self.config.max_model_len is None:
             self.config.max_model_len = max_position_embeddings
-        else:
-            if self.config.max_model_len > max_position_embeddings:
+        elif self.config.max_model_len > max_position_embeddings:
+            if not allow_long:
                 raise ValueError(
                     f"max_model_len ({self.config.max_model_len}) should be less than or equal to "
                     f"max_position_embeddings ({max_position_embeddings})"
