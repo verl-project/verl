@@ -343,35 +343,38 @@ class RewardLoopManager:
         if self.reward_model_manager is not None:
             self.reward_model_manager.wake_up()
 
-        num_workers = len(self.reward_loop_workers)
-        padded_data, pad_size = pad_dataproto_to_divisor(data, num_workers)
-        chunks = padded_data.chunk(num_workers)
-        outputs = ray.get(
-            [
-                worker.compute_score_batch.remote(chunk)
-                for worker, chunk in zip(self.reward_loop_workers, chunks, strict=True)
-            ]
-        )
-        outputs_flat = [item for sublist in outputs for item in sublist]
-        if pad_size > 0:
-            outputs_flat = outputs_flat[: len(data)]
+        try:
+            num_workers = len(self.reward_loop_workers)
+            padded_data, pad_size = pad_dataproto_to_divisor(data, num_workers)
+            chunks = padded_data.chunk(num_workers)
+            outputs = ray.get(
+                [
+                    worker.compute_score_batch.remote(chunk)
+                    for worker, chunk in zip(self.reward_loop_workers, chunks, strict=True)
+                ]
+            )
+            outputs_flat = [item for sublist in outputs for item in sublist]
+            if pad_size > 0:
+                outputs_flat = outputs_flat[: len(data)]
 
-        # compute rm score
-        scores = [item["reward_score"] for item in outputs_flat]
-        rm_scores = self.reward_manager_cls.assemble_rm_scores(data, scores)
-        batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
+            # compute rm score
+            scores = [item["reward_score"] for item in outputs_flat]
+            rm_scores = self.reward_manager_cls.assemble_rm_scores(data, scores)
+            batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
 
-        reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
-        # union the keys across samples instead of keying everything off the first sample
-        reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
-        non_tensor_batch = dict(reward_extra_columns)
+            reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
+            # union the keys across samples instead of keying everything off the first sample
+            reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
+            non_tensor_batch = dict(reward_extra_columns)
 
-        if self.reward_model_manager is not None:
-            self.reward_model_manager.sleep()
-
-        return DataProto(
-            batch=batch, non_tensor_batch=non_tensor_batch, meta_info={"reward_extra_keys": reward_extra_keys}
-        )
+            return DataProto(
+                batch=batch, non_tensor_batch=non_tensor_batch, meta_info={"reward_extra_keys": reward_extra_keys}
+            )
+        finally:
+            if self.reward_model_manager is not None:
+                # guarantee the colocated reward model is put back to sleep even when result
+                # assembly raises, otherwise it stays resident until the next call
+                self.reward_model_manager.sleep()
 
     def _run_all(self, tasks: list[asyncio.Task]):
         async def run_all():

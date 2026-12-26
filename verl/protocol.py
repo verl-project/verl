@@ -202,6 +202,27 @@ def union_reward_extra_infos(reward_extra_infos: list[dict]) -> tuple[list[str],
     return keys, columns
 
 
+def align_reward_extra_infos(data: list["DataProto"]) -> list[str]:
+    """Align per-shard reward extra-info columns before concatenating DataProto shards.
+
+    Each agent-loop worker unions ``reward_extra_info`` keys over its own shard only, so a
+    key that appears late in one shard (e.g. a timeout emitted only there) can be absent
+    from the others, and the first-seen key order can differ per shard. ``DataProto.concat``
+    rejects both: an unknown column fails ``list_of_dict_to_dict_of_list``, and differing
+    ``reward_extra_keys`` meta_info fails its consistency assert. Union the advertised key
+    sets, None-fill the columns missing from a shard, and drop the per-shard key lists so
+    the caller can publish the union once. Returns the global union in first-seen order.
+    """
+    keys = list(dict.fromkeys(key for d in data for key in d.meta_info.get("reward_extra_keys", [])))
+    for d in data:
+        d.meta_info.pop("reward_extra_keys", None)
+        for key in keys:
+            if key not in d.non_tensor_batch:
+                d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
+                d.non_tensor_batch[key][:] = None
+    return keys
+
+
 def fold_batch_dim(data: "DataProto", new_batch_size):
     """
     Fold a batch dim from [bsz, xxx] into [new_bsz, bsz // new_bsz, xxx]

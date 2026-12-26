@@ -46,7 +46,7 @@ from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
-from verl.protocol import DataProto, union_reward_extra_infos
+from verl.protocol import DataProto, align_reward_extra_infos, union_reward_extra_infos
 from verl.trainer.distillation import is_distillation_enabled
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.distributed.ray_utils import auto_await, get_event_loop
@@ -1370,6 +1370,12 @@ class AgentLoopManager:
                 for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True)
             ]
         )
+
+        # Workers union reward extra-info keys over their own shard only; align the columns
+        # and the advertised key set across shards before concatenation (DataProto.concat
+        # rejects unknown columns and conflicting reward_extra_keys meta_info).
+        reward_extra_keys = align_reward_extra_infos(outputs)
+
         output = DataProto.concat(outputs)
 
         # calculate performance metrics
@@ -1377,6 +1383,10 @@ class AgentLoopManager:
         timing = self._performance_metrics(metrics, output)
 
         output.meta_info = {"timing": timing, **outputs[0].meta_info}
+        # Only include reward_extra_keys in meta_info if rm_scores is in batch, mirroring
+        # the per-worker publication rule in AgentLoopWorker._postprocess.
+        if reward_extra_keys and "rm_scores" in output.batch.keys():
+            output.meta_info["reward_extra_keys"] = reward_extra_keys
         return output
 
     def _performance_metrics(self, metrics: list[list[dict[str, str]]], output: DataProto) -> dict[str, float]:

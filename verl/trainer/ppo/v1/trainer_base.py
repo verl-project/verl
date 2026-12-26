@@ -1631,6 +1631,12 @@ class PPOTrainer(ABC):
         )
         write_back = {"rm_scores": rm_scores}
         for key in rm_output.meta_info.get("reward_extra_keys", []):
+            if key in write_back:
+                # reward extra-info keys are scorer-chosen; never let a diagnostic take a
+                # trainer-owned slot (e.g. one literally named "rm_scores") or the canonical
+                # score the trainer relies on is silently replaced
+                logger.warning(f"reward_extra_key '{key}' collides with a trainer-owned field; dropping the column")
+                continue
             write_back[key] = rm_output.non_tensor_batch[key]
         tq.kv_batch_put(
             keys=batch.keys,

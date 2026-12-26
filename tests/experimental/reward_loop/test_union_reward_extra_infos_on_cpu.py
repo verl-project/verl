@@ -15,8 +15,10 @@
 """Tests for protocol.union_reward_extra_infos: reward extra-info column assembly."""
 
 import numpy as np
+import torch
+from tensordict import TensorDict
 
-from verl.protocol import union_reward_extra_infos
+from verl.protocol import DataProto, align_reward_extra_infos, union_reward_extra_infos
 
 
 def test_homogeneous_floats_keep_a_numeric_dtype():
@@ -76,3 +78,46 @@ def test_numeric_column_stays_numeric_when_nothing_is_ragged():
     infos = [{"acc": 1.0}, {"acc": 0.0}, {"acc": 0.5}]
     keys, columns = union_reward_extra_infos(infos)
     assert columns["acc"].dtype == np.float64
+
+
+def _make_shard(n, reward_keys, columns):
+    batch = TensorDict({"rm_scores": torch.zeros(n, 1)}, batch_size=n)
+    meta_info = {"reward_extra_keys": reward_keys} if reward_keys else {}
+    return DataProto(batch=batch, non_tensor_batch=columns, meta_info=meta_info)
+
+
+def test_align_reward_extra_infos_unions_key_sets_across_shards():
+    # worker A never saw the timeout key; worker B did. DataProto.concat would reject the
+    # unknown column and the conflicting reward_extra_keys meta_info without alignment.
+    a = _make_shard(2, ["acc"], {"acc": np.array([1.0, 0.0])})
+    b = _make_shard(
+        2, ["acc", "timeout"], {"acc": np.array([0.5, 0.5]), "timeout": np.array([True, None], dtype=object)}
+    )
+    keys = align_reward_extra_infos([a, b])
+    assert keys == ["acc", "timeout"]
+    assert a.non_tensor_batch["timeout"].tolist() == [None, None]
+    assert "reward_extra_keys" not in a.meta_info and "reward_extra_keys" not in b.meta_info
+    merged = DataProto.concat([a, b])
+    assert merged.non_tensor_batch["acc"].tolist() == [1.0, 0.0, 0.5, 0.5]
+    assert merged.non_tensor_batch["timeout"].tolist() == [None, None, True, None]
+
+
+def test_align_reward_extra_infos_fills_late_only_columns_on_later_shards():
+    # the first shard owns a late-only key: later shards get None-filled columns instead of
+    # a silently short column
+    a = _make_shard(
+        2, ["acc", "detail"], {"acc": np.array([1.0, 1.0]), "detail": np.array(["x", "y"], dtype=object)}
+    )
+    b = _make_shard(1, ["acc"], {"acc": np.array([0.0])})
+    keys = align_reward_extra_infos([a, b])
+    assert keys == ["acc", "detail"]
+    assert b.non_tensor_batch["detail"].tolist() == [None]
+    merged = DataProto.concat([a, b])
+    assert merged.non_tensor_batch["detail"].tolist() == ["x", "y", None]
+
+
+def test_align_reward_extra_infos_without_published_keys_adds_no_columns():
+    a = _make_shard(1, [], {})
+    b = _make_shard(1, [], {})
+    assert align_reward_extra_infos([a, b]) == []
+    assert a.non_tensor_batch == {} and b.non_tensor_batch == {}
