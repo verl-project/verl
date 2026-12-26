@@ -136,6 +136,8 @@ under `recipe/` instead.
 | `router_replay/`     | Router replay examples.                                                                  |
 | `tutorial/`          | Tutorials and cluster launchers (`ray/`, `slurm/`, `skypilot/`, `agent_loop_get_started/`). |
 
+To add a shared Mooncake Store to an existing vLLM training script, see [Use an external GPU Store](../docs/perf/rollout_kv_offload.md#use-an-external-gpu-store).
+
 ### Where are the algorithm research variants?
 
 `recipe/` — e.g. `recipe/dapo`, `recipe/prime`, `recipe/retool`,

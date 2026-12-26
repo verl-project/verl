@@ -67,6 +67,29 @@ def test_reward_metadata_preserves_per_sample_values_through_advantage(estimator
         torch.testing.assert_close(result.batch["codapo_values"], torch.full((2,), 0.5))
 
 
+@pytest.mark.parametrize("step", [0, 17])
+def test_validate_preserves_salt_version_after_colocated_reward(step, monkeypatch):
+    trainer = PPOTrainerSync.__new__(PPOTrainerSync)
+    trainer.global_steps = step
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {"rollout": {"val_kwargs": {"n": 1}}},
+            "trainer": {"log_val_generations": 0},
+            "data": {},
+        }
+    )
+    trainer.val_dataloader = [{"raw_prompt": ["hello"]}]
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=None)
+    trainer.checkpoint_manager = MagicMock()
+    trainer._sample_replay = MagicMock(return_value=(SimpleNamespace(keys=[], partition_id="val"), {}, 0))
+    trainer._compute_reward_colocate = lambda batch: batch
+    trainer._val_metrics_update = MagicMock(return_value={})
+    monkeypatch.setattr(trainer_module, "tq", MagicMock())
+    trainer._validate()
+    trainer.checkpoint_manager.update_weights.assert_called_once_with(global_steps=step)
+
+
 class _StubTrainer(PPOTrainer):
     def on_step_end(self):
         pass
