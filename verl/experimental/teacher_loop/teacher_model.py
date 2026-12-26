@@ -172,6 +172,7 @@ class TeacherModelManager:
         self.load_balancer_handle = get_router_handle(
             servers=dict(zip(self.server_addresses, self.server_handles, strict=True)),
             router_config_path=self.teacher_model_config.inference.router_config_path,
+            full_determinism=getattr(self.teacher_model_config.inference, "full_determinism", False),
         )
 
 
@@ -224,5 +225,6 @@ class MultiTeacherModelManager:
             teacher_clients[key] = LLMServerClient(
                 config=self.config,
                 load_balancer_handle=manager.load_balancer_handle,
+                rollout_config=manager.teacher_model_config.inference,
             )
         return teacher_clients
