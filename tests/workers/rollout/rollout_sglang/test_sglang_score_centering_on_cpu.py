@@ -496,7 +496,17 @@ async def test_generate_plain_logprobs_leaves_topk_fields_disabled(sglang_server
     assert request.return_sampling_mask is False and request.return_flat_raw_output_top_logprobs is False
     assert out.token_ids == [7]
     assert out.log_probs == ([-0.4] if logprobs else None)
-    assert out.extra_fields == {"global_steps": 9}
+    assert out.extra_fields == {"global_steps": 9, "num_cached_tokens": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached_tokens", [0, 4])
+async def test_generate_reports_prefix_cache_hits(sglang_server_module, cached_tokens):
+    server, _ = _server_with_response(sglang_server_module, [7], {"cached_tokens": cached_tokens}, k=0)
+
+    out = await server.generate([0, 1, 2, 3, 4], {"max_tokens": 1}, "prefix-cache")
+
+    assert out.extra_fields["num_cached_tokens"] == cached_tokens
 
 
 @pytest.mark.asyncio
