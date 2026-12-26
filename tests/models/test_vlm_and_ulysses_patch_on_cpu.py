@@ -23,6 +23,8 @@ from transformers import (
     Glm4vForConditionalGeneration,
     Qwen2_5_VLConfig,
     Qwen2_5_VLForConditionalGeneration,
+    Qwen2Config,
+    Qwen2ForCausalLM,
     Qwen2VLConfig,
     Qwen2VLForConditionalGeneration,
     Qwen3_5Config,
@@ -371,6 +373,35 @@ def test_ulysses_vlm_input_slicing_handles_none_position_ids():
     assert torch.equal(pos1, torch.tensor([[4, 5, 6, 7], [4, 5, 6, 7]]))
     assert torch.equal(pos0_cached, torch.tensor([[10, 11, 12, 13], [10, 11, 12, 13]]))
     assert torch.equal(pos1_cached, torch.tensor([[14, 15, 16, 17], [14, 15, 16, 17]]))
+
+
+@pytest.mark.parametrize("model_type", ["qwen2", "qwen2_5_vl"])
+def test_ulysses_requires_flash_attention(model_type):
+    from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
+    from verl.workers.engine.fsdp.models.ulysses import validate_ulysses_attention
+
+    if model_type == "qwen2":
+        config = Qwen2Config(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+        )
+        model = Qwen2ForCausalLM(config)
+    else:
+        model = _build_tiny_vlm(model_type)
+
+    for attn_implementation in ("sdpa", "eager"):
+        model.set_attn_implementation(attn_implementation)
+        validate_ulysses_attention(model.config, ulysses_sp_size=1)
+        with pytest.raises(ValueError, match=f"needs flash attention.*'{attn_implementation}'"):
+            apply_monkey_patch(model, ulysses_sp_size=2)
+
+    # set_attn_implementation would look for the flash-attn package.
+    model.config.get_text_config()._attn_implementation = "flash_attention_2"
+    validate_ulysses_attention(model.config, ulysses_sp_size=2)
 
 
 @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"])
