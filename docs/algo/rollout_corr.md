@@ -312,7 +312,8 @@ Subtract the expected score under the sampler from every token's score
   the sampler, and rejecting sampled tokens afterwards breaks it
 - Requires `rollout_is` to be `None` or `"token"` (raises `ValueError` for `"sequence"`) and `rollout_is_batch_normalize=False`
 - Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs)
-- V1 trainer (`trainer.use_v1: true`) with FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), or Megatron (`megatron`) actor; supports `use_fused_kernels: true` with `fused_kernel_options.impl_backend` set to `tilelang` or `triton` on CUDA GPUs and Ascend NPUs; incompatible with distillation; single-turn agent loop only
+- V1 trainer (`trainer.use_v1: true`) with FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), or Megatron (`megatron`) actor; incompatible with distillation; single-turn agent loop only. Megatron requires `use_remove_padding: true` for both model and actor engine.
+- With `use_fused_kernels: true`, `fused_kernel_options.impl_backend` supports `auto`, `tilelang` and `triton` on CUDA GPUs and Ascend NPUs. On CUDA, Liger 0.8.6 with its optional cuTile/compiler dependencies (see [Performance Tuning](../perf/perf_tuning.rst)) supports multiple labels per token on FSDP and VeOmni without vocabulary tensor parallelism, LM-head bias or final-logit softcapping, but not on Megatron (including `use_liger: true`). Fused score centering also requires `actor.calculate_sum_pi_squared: false` and, under FSDP, `actor.fsdp_config.batch_invariant: false`.
 
 Score centering automatically tries to align with the actual sampling support. When the
 rollout provider verifies that the recorded head covers it, the trainer is normalized over
@@ -697,10 +698,10 @@ algorithm:
           score_centering: true
   ```
 
-- Fused kernels are optional. FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), and Megatron (`megatron`) score centering support
-  `actor_rollout_ref.model.use_fused_kernels: true` with
-  `actor_rollout_ref.model.fused_kernel_options.impl_backend` set to `triton` or `tilelang` on CUDA GPUs and Ascend NPUs; use `false` for fused
-  backends (such as `liger`) that cannot return log-probs for the recorded top-k labels
+- Fused kernels are optional. With `actor_rollout_ref.model.use_fused_kernels: true`, use
+  `actor_rollout_ref.model.fused_kernel_options.impl_backend` set to `auto`, `triton` or `tilelang`.
+  On CUDA with FSDP and VeOmni, `liger` also supports recorded top-k labels when vocabulary tensor parallelism,
+  LM-head bias and final-logit softcapping are absent. On Megatron, select a backend other than Liger.
 - Static `pad_to_length` is supported on FSDP, VeOmni, and Megatron; the sampler heads and router-replay tensors use
   the same bucket padding as the student rows. Megatron dynamic context parallelism (`dynamic_context_parallel: true`) remains unsupported
 - FSDP, VeOmni, or Megatron actor on the V1 trainer; single-turn agent loop only. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
