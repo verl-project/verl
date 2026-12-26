@@ -1,6 +1,6 @@
 # MXFP4 MoE QAT on Blackwell
 
-Last updated: 11/06/2026
+Last updated: 12/03/2026
 
 MXFP4 is the OCP microscaling FP4 format: E2M1 elements with one E8M0 scale per 32-element block. In verl it covers
 the routed experts of MoE models. The rollout serves MXFP4 expert weights, quantized on the trainer side, and
@@ -16,6 +16,16 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
 
 - Blackwell GPUs for the rollout: the MXFP4-weight × FP8-activation experts are served by vLLM's DeepGEMM FP4 MoE
   kernel (SM100/SM120). Hopper has no such kernel and is outside this recipe; see [qat.md](qat.md).
+- Or AMD gfx950 GPUs for the rollout: vLLM's own compressed-tensors W4A8 MXFP4 method serves the experts through
+  AITER's a8w4 fused MoE, which quantizes the expert inputs to FP8 in 1x32 blocks with E8M0 scales (MXFP8, the
+  format of the QAT input fake quant). vLLM uses it only with `VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1`,
+  which the example script exports on ROCm; without them vLLM emulates the experts with BF16 inputs. On ROCm the
+  script also sets Megatron's `attention_backend=fused`, which the ROCm images' `NVTE_FUSED_ATTN=1` requires, and runs
+  the image's python instead of `uv run` (the uv extras in `uv.lock` are CUDA builds). verl's TileLang MXFP4 kernels
+  (the weight export and the QAT fake quant) also need two fixes to TileLang's HIP codegen that no TileLang release
+  has yet: [tile-ai/tilelang#5298](https://github.com/tile-ai/tilelang/pull/5298), without which the export fails to
+  compile, and [tile-ai/tilelang#5299](https://github.com/tile-ai/tilelang/pull/5299), without which a block whose
+  amax is `6 * 2^k` gets twice its scale.
 - Training: the Megatron-Bridge model path; QAT uses NVIDIA ModelOpt.
 - Rollout: vLLM (the version verl locks).
 
