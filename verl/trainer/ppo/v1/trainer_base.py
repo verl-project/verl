@@ -54,6 +54,7 @@ from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.metric_utils import (
+    RewardMonitor,
     RolloutMoELoadBalanceMetricsAccumulator,
     compute_data_metrics,
     compute_moe_lb_metrics,
@@ -164,6 +165,8 @@ class PPOTrainer(ABC):
                 f"trainer.v1.sampler.poll_interval must be a finite number of seconds > 0, got {poll_interval}"
             )
         self.replay_poll_interval = poll_interval
+        monitor_window = self.config.trainer.v1.get("reward_monitor_window", 0)
+        self._reward_monitor = RewardMonitor(monitor_window) if monitor_window != 0 else None
         self._rollout_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator(
             model_config=self.config.actor_rollout_ref.model
         )
@@ -2196,6 +2199,8 @@ class PPOTrainer(ABC):
             )
         )
         metrics.update(compute_data_metrics(batch=metrics_batch, use_critic=self.use_critic))
+        if self._reward_monitor is not None:
+            metrics.update(self._reward_monitor.update(metrics, metrics_batch))
         metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
         n_gpus = self._get_n_gpus_for_throughput()
         metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))

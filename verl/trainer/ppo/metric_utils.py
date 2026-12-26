@@ -16,7 +16,7 @@ Metrics related to the PPO trainer.
 """
 
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
 from functools import partial
 from typing import Any, Callable
 
@@ -426,6 +426,68 @@ class RolloutMoELoadBalanceMetricsAccumulator:
         metrics = self.compute(prefix=prefix)
         self.reset()
         return metrics
+
+
+class RewardMonitor:
+    """Rolling diagnostics for reward overoptimization, updated once per global PPO step."""
+
+    _KL_KEYS = ("actor/reward_kl_penalty", "actor/kl_loss")
+    _ENTROPY_KEYS = ("actor/entropy", "actor/entropy_loss")
+    _NUM_QUANTILES = 256
+
+    def __init__(self, window: int):
+        if not isinstance(window, int) or window < 3:
+            raise ValueError("trainer.v1.reward_monitor_window must be 0 (disabled) or an integer >= 3")
+        self.window = window
+        self._series = {key: deque(maxlen=window) for key in self._KL_KEYS + self._ENTROPY_KEYS}
+        self._advantages: deque[np.ndarray] = deque(maxlen=window)
+
+    def _trend(self, keys: tuple[str, ...], degree: int) -> float | None:
+        # Use one consistent source for the full fit. In particular actor/ppo_kl
+        # and rollout_corr/kl measure policy lag, not divergence from the reference.
+        for key in keys:
+            values = self._series[key]
+            if len(values) == self.window:
+                return float(np.polyfit(np.arange(self.window), values, degree)[0])
+        return None
+
+    @torch.no_grad()
+    def update(self, metrics: dict[str, Any], batch: DataProto) -> dict[str, float]:
+        """Return available trends and compare valid token advantages to prior steps only."""
+        result = {}
+        for key, history in self._series.items():
+            value = metrics.get(key)
+            if value is None or not np.isfinite(value):
+                history.clear()
+            else:
+                history.append(float(value))
+
+        quadratic = self._trend(self._KL_KEYS, degree=2)
+        if quadratic is not None:
+            result["reward_monitor/kl_acceleration"] = 2 * quadratic
+        slope = self._trend(self._ENTROPY_KEYS, degree=1)
+        if slope is not None:
+            result["reward_monitor/entropy_slope"] = slope
+
+        advantages = batch.batch["advantages"].masked_select(batch.batch["response_mask"].bool())
+        values = advantages.float().cpu().numpy()
+        if not values.size or not np.isfinite(values).all():
+            self._advantages.clear()
+            return result
+
+        # Store equal-mass quantiles instead of retaining token tensors. Each
+        # previous step has equal weight, even when response lengths vary.
+        levels = (np.arange(self._NUM_QUANTILES) + 0.5) / self._NUM_QUANTILES
+        current = np.quantile(values, levels, method="inverted_cdf")
+        if len(self._advantages) == self.window:
+            # In 1D W1 pairs sorted samples. Each current quantile matches
+            # 'window' consecutive quantiles from the pooled historical sample.
+            baseline = np.sort(np.concatenate(self._advantages)).reshape(self._NUM_QUANTILES, self.window)
+            # Subtract in float64 so opposite finite FP32 extremes cannot overflow.
+            differences = np.subtract(current[:, None], baseline, dtype=np.float64)
+            result["reward_monitor/advantage_w1"] = float(np.abs(differences).mean())
+        self._advantages.append(current)
+        return result
 
 
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
