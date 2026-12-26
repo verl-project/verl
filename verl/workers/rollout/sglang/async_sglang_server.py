@@ -899,6 +899,9 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         # (prefill only materialises KV and pushes via NIXL). Random peer
         # choice avoids systematic skew from heavy-tailed RL prompt lengths.
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and bootstrap_room is None:
+            rejected = await self._park_until_admitted(request_id)
+            if rejected is not None:
+                return rejected
             return await self._generate_disaggregated(prompt_ids, sampling_params, request_id, image_data, video_data)
 
         # TODO(@wuxibin): switch to `/generate` http endpoint once multi-modal support ready.

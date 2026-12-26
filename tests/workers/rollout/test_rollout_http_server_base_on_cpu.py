@@ -251,10 +251,19 @@ def test_sglang_server_inherits_base_and_enforces_tags_and_gate(monkeypatch):
         with pytest.raises(RuntimeError, match="flush_cache"):
             await srv.clear_kv_cache()
 
-        # abort_all_requests(reject_request=True) rejects new arrivals immediately
+        # abort_all_requests(reject_request=True) rejects new arrivals immediately (and before PD decode fan-out)
         await srv.abort_all_requests(reject_request=True)
         out = await srv._park_until_admitted("req-reject")
         assert out is not None and out.stop_reason == "aborted"
+
+        decode_peer = SimpleNamespace(generate=SimpleNamespace(remote=AsyncMock()))
+        srv._disaggregation_role = "prefill"
+        srv._pd_decode_peers = [decode_peer]
+        pd_out = await srv.generate([1, 2], {}, "req-pd-reject")
+        assert pd_out.stop_reason == "aborted"
+        decode_peer.generate.remote.assert_not_called()
+        srv._disaggregation_role = "null"
+        srv._pd_decode_peers = []
 
         # abort_all_requests(reject_request=False) parks until resume_generation()
         await srv.abort_all_requests(reject_request=False)
