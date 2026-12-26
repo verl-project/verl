@@ -138,3 +138,20 @@ def test_merge_and_save_raises_before_merging_shards(merger_module, tmp_path):
     merger._load_and_merge_state_dicts = _fail_if_called
     with pytest.raises(ValueError, match="--lora_alpha"):
         merger.merge_and_save()
+
+
+def test_test_operation_does_not_require_lora_alpha(merger_module, tmp_path):
+    # the test operation only compares tensors and its parser has no --lora_alpha flag,
+    # so the early alpha guard must not fire on a LoRA-bearing checkpoint
+    merger = _make_merger(merger_module, tmp_path, lora_alpha=None)
+    merger.config.operation = "test"
+    merger.config.test_hf_dir = None
+    ckpt = tmp_path / "ckpt"
+    for rank in range(2):
+        torch.save(_lora_state_dict(), ckpt / f"model_world_size_2_rank_{rank}.pt")
+
+    merger._load_and_merge_state_dicts = lambda *args, **kwargs: {"model.layers.0.weight": torch.zeros(2, 3)}
+    # the run reaches the test branch (which complains about the missing reference dir)
+    # instead of failing on the missing alpha
+    with pytest.raises(ValueError, match="test_hf_dir"):
+        merger.merge_and_save()

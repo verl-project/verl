@@ -402,8 +402,10 @@ class FSDPModelMerger(BaseModelMerger):
         rank_zero_state_dict = self._load_rank_zero_state_dict(world_size)
 
         # fail before the (expensive) shard merge; every shard carries the same LoRA key
-        # set, so rank 0 is representative
-        if any("lora_" in key for key in rank_zero_state_dict):
+        # set, so rank 0 is representative. Only the merge operation needs the alpha (it
+        # exports adapter_config.json); the test operation only compares tensors and its
+        # parser has no --lora_alpha flag.
+        if self.config.operation == "merge" and any("lora_" in key for key in rank_zero_state_dict):
             self._validate_lora_alpha()
 
         mesh, mesh_dim_names = self._extract_device_mesh_info(rank_zero_state_dict, world_size)
@@ -690,8 +692,10 @@ class MegatronModelMerger(BaseModelMerger):
 
         model_state_dict_lst = self._load_state_dicts(model_ckpt_path, sharded_dirs, tp_size, pp_size)
         # fail before the (expensive) merge; the same LoRA keys exist across tp/pp/vpp
-        # ranks, so the first one is representative
-        if any("lora_" in key for key in model_state_dict_lst[0][0][0]):
+        # ranks, so the first one is representative. Only the merge operation needs the
+        # alpha (it exports adapter_config.json); the test operation only compares
+        # tensors and its parser has no --lora_alpha flag.
+        if self.config.operation == "merge" and any("lora_" in key for key in model_state_dict_lst[0][0][0]):
             self._validate_lora_alpha()
         merged_state_dict = self._merge_state_dicts(model_state_dict_lst, tp_size, pp_size)
         del model_state_dict_lst
