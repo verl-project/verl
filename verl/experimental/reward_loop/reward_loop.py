@@ -365,6 +365,16 @@ class RewardLoopManager:
             reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
             # union the keys across samples instead of keying everything off the first sample
             reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
+            # the tensor batch is trainer-owned: a scorer key named "rm_scores" would put the
+            # name in both namespaces and break DataProto.to_tensordict for direct callers
+            colliding_keys = [key for key in reward_extra_keys if key in batch.keys()]
+            if colliding_keys:
+                logger.warning(
+                    f"reward_extra_info keys {colliding_keys} collide with the tensor batch; dropping the columns"
+                )
+                for key in colliding_keys:
+                    del reward_extra_columns[key]
+                reward_extra_keys = [key for key in reward_extra_keys if key not in colliding_keys]
             non_tensor_batch = dict(reward_extra_columns)
 
             return DataProto(
@@ -373,8 +383,12 @@ class RewardLoopManager:
         finally:
             if self.reward_model_manager is not None:
                 # guarantee the colocated reward model is put back to sleep even when result
-                # assembly raises, otherwise it stays resident until the next call
-                self.reward_model_manager.sleep()
+                # assembly raises, otherwise it stays resident until the next call. A cleanup
+                # failure must not swallow the scoring exception, so it is only logged.
+                try:
+                    self.reward_model_manager.sleep()
+                except Exception:
+                    logger.exception("Failed to sleep the colocated reward model after scoring")
 
     def _run_all(self, tasks: list[asyncio.Task]):
         async def run_all():
