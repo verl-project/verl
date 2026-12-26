@@ -586,7 +586,9 @@ RolloutReplicaRegistry.register("sglang", _load_sglang)
 RolloutReplicaRegistry.register("trtllm", _load_trtllm)
 
 
-def get_rollout_replica_class(rollout: str, disaggregation_enabled: bool = False) -> type[RolloutReplica]:
+def get_rollout_replica_class(
+    rollout: str, disaggregation_enabled: bool = False, deployment: str = "replica"
+) -> type[RolloutReplica]:
     """Resolve a replica class by backend name.
 
     PD-disaggregated rollouts reuse the base backend name (``sglang`` /
@@ -595,6 +597,10 @@ def get_rollout_replica_class(rollout: str, disaggregation_enabled: bool = False
     ``RolloutConfig.disaggregation.enabled``). Validation in
     ``RolloutConfig.__post_init__`` rejects the flag for backends without a
     PD class.
+
+    ``deployment`` (from ``RolloutConfig.disaggregation.deployment``) further
+    splits the vLLM PD class: ``separated`` replicas are one single-role
+    engine each, placed on their own cards.
     """
     if disaggregation_enabled:
         if rollout == "sglang":
@@ -605,6 +611,10 @@ def get_rollout_replica_class(rollout: str, disaggregation_enabled: bool = False
 
             return SGLangPDReplica
         if rollout == "vllm":
+            if deployment == "separated":
+                from verl.workers.rollout.vllm.vllm_pd_separated import vLLMSeparatedPDReplica
+
+                return vLLMSeparatedPDReplica
             from verl.workers.rollout.vllm.vllm_pd_replica import vLLMPDReplica
 
             return vLLMPDReplica

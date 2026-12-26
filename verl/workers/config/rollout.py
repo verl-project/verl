@@ -598,6 +598,19 @@ class RolloutConfig(BaseConfig):
             if self.name == "vllm" and not self.kv_cache_pool.enabled:
                 _check_salted_kv_connectors(self.engine_kwargs)
 
+        if self.disaggregation.enabled and self.disaggregation.deployment == "separated":
+            if self.name != "vllm":
+                raise ValueError(
+                    "rollout.disaggregation.deployment='separated' is only supported with "
+                    f"rollout.name='vllm'; got {self.name!r}."
+                )
+            if self.data_parallel_size != 1 or self.pipeline_model_parallel_size != 1:
+                raise ValueError(
+                    "rollout.disaggregation.deployment='separated' requires data_parallel_size=1 and "
+                    "pipeline_model_parallel_size=1 "
+                    f"(got dp={self.data_parallel_size}, pp={self.pipeline_model_parallel_size})."
+                )
+
         if self.topk_log_probs < 0:
             raise ValueError("rollout.topk_log_probs must be non-negative.")
         if self.topk_log_probs:

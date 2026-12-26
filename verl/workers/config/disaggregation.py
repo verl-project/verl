@@ -20,6 +20,7 @@ __all__ = ["DisaggregationConfig"]
 
 _ALLOWED_BACKENDS = ("nixl", "mooncake", "ascend", "mori", "fake")
 _ALLOWED_MOONCAKE_PROTOCOLS = ("nvlink", "local", "rdma", "tcp")
+_ALLOWED_DEPLOYMENTS = ("replica", "separated")
 
 
 @dataclass
@@ -38,10 +39,24 @@ class DisaggregationConfig(BaseConfig):
     bootstrap_port: Optional[int] = None
     ib_device: Optional[str] = None
     mooncake_protocol: str = "nvlink"
+    # replica: one replica holds every P and D engine on one node.
+    # separated: each P / D engine is its own replica on its own cards.
+    deployment: str = "replica"
+    # Seconds a separated PD pool may take to quiesce before a weight update is refused.
+    quiesce_timeout_s: float = 300.0
+    # Whole-segment timeout in seconds for a client-orchestrated separated P -> D generation.
+    request_timeout_s: float = 1800.0
 
     def __post_init__(self) -> None:
         if not self.enabled:
             return
+        deployment = getattr(self, "deployment", "replica")
+        if deployment not in _ALLOWED_DEPLOYMENTS:
+            raise ValueError(f"disaggregation.deployment={deployment!r} not in {_ALLOWED_DEPLOYMENTS}")
+        if getattr(self, "quiesce_timeout_s", 300.0) <= 0:
+            raise ValueError("disaggregation.quiesce_timeout_s must be positive")
+        if getattr(self, "request_timeout_s", 1800.0) <= 0:
+            raise ValueError("disaggregation.request_timeout_s must be positive")
         if self.transfer_backend not in _ALLOWED_BACKENDS:
             raise ValueError(f"disaggregation.transfer_backend={self.transfer_backend!r} not in {_ALLOWED_BACKENDS}")
         if self.prefill_replicas < 1 or self.decode_replicas < 1:
