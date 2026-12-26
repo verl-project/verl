@@ -91,6 +91,11 @@ max_num_seqs: 256
 # can be starved.
 ray_actor_max_concurrency: 1024
 
+# Seconds to wait for rollout server initialization (engine startup) before killing the server
+# actors and failing loudly. Engines can hang instead of raising during startup (e.g. engine
+# core death during KV-cache validation); this bounds the wait. null waits indefinitely.
+server_init_timeout: null
+
 # may get higher throughput when set to True. When activated, Please increase max_num_batched_tokens or decrease max_model_len.
 enable_chunked_prefill: True
 

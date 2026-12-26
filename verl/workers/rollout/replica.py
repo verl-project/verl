@@ -106,6 +106,52 @@ class RolloutMode(Enum):
     STANDALONE = "standalone"
 
 
+# Cancellation cleanup gets its own bound, independent of the startup deadline.
+_LAUNCH_CLEANUP_TIMEOUT_S = 10.0
+
+
+def _discard_launch_outcome(task: asyncio.Task) -> None:
+    """Consume the outcome of a launch task the driver stopped waiting for."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def launch_servers_with_timeout(replica: "RolloutReplica") -> None:
+    """Launch ``replica``'s servers, bounded by ``rollout.server_init_timeout`` when set.
+
+    Engine startup can hang instead of raising: on some platforms the engine core
+    process dies during initialization (e.g. KV-cache validation) without surfacing
+    the error, and the driver waits forever (verl-project/verl#8794). When the
+    timeout fires, kill the replica's server actors to release their resources and
+    fail with a pointer to the underlying startup error.
+    """
+    timeout = getattr(getattr(replica, "config", None), "server_init_timeout", None)
+    if timeout is None:
+        await replica.launch_servers()
+        return
+    launch = asyncio.create_task(replica.launch_servers())
+    done, _ = await asyncio.wait({launch}, timeout=timeout)
+    if done:
+        await launch
+        return
+    for server in getattr(replica, "servers", []):
+        ray.kill(server, no_restart=True)
+    launch.cancel()
+    # asyncio.wait_for would await cancellation here, and PD cleanup awaits a worker
+    # RPC (releasing the PD port reservation) that hangs when that worker is the reason
+    # startup stalled. Bound cleanup separately so the deadline holds regardless.
+    await asyncio.wait({launch}, timeout=_LAUNCH_CLEANUP_TIMEOUT_S)
+    if not launch.done():
+        launch.add_done_callback(_discard_launch_outcome)
+    raise RuntimeError(
+        f"Rollout server of replica {replica.replica_rank} did not finish initializing within "
+        f"rollout.server_init_timeout={timeout}s. The engine likely died during startup "
+        "without surfacing the error: check the rollout server actor logs (actor names like "
+        "`vllm_server_0_0` or `sglang_server_0_0`) for the underlying exception, and raise the "
+        "timeout if startup legitimately takes longer."
+    ) from None
+
+
 class RolloutReplica(ABC):
     """Rollout replica is an individual server instance, which may be deployed on single or multiple nodes.
     It is equivalent to launch server in each node with command line:
@@ -179,7 +225,7 @@ class RolloutReplica(ABC):
         """
         self.rollout_mode = RolloutMode.HYBRID
         self.workers = worker_handles
-        await self.launch_servers()
+        await launch_servers_with_timeout(self)
 
     async def init_hybrid_colocated(
         self,
@@ -203,7 +249,7 @@ class RolloutReplica(ABC):
         if bundle_offset is None:
             bundle_offset = self.replica_rank * self.world_size
         self.bundle_indices = [bundle_offset + idx for idx in range(self.world_size)]
-        await self.launch_servers()
+        await launch_servers_with_timeout(self)
 
     # TODO(sgm): this should be the default solution, but need to make the RolloutMode more clear.
     async def init_colocated(self, resource_pool: RayResourcePool):
@@ -233,7 +279,7 @@ class RolloutReplica(ABC):
             device_name=get_device_name(),
         )
         self.workers = worker_group.workers
-        await self.launch_servers()
+        await launch_servers_with_timeout(self)
 
     async def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
         """Create the resource pool and the worker group of a standalone replica.
@@ -343,7 +389,7 @@ class RolloutReplica(ABC):
                 stays under their ResourcePoolManager.
         """
         await self.prepare_standalone(resource_pool)
-        await self.launch_servers()
+        await launch_servers_with_timeout(self)
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
         """Get rollout worker actor class for colocated and standalone mode."""
