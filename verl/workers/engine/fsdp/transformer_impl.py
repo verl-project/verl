@@ -804,6 +804,17 @@ class FSDPEngine(BaseEngine):
         """
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
 
+        if self._uses_fsdp2_cpu_offload_policy:
+            if device == "cpu" and model:
+                offload_fsdp_model_to_cpu(self.module)
+                # FSDP stages parameters, not ordinary RoPE/vision buffers.
+                # Keep buffers ready for the next forward while parking shards.
+                for buffer in self.module.buffers():
+                    buffer.data = buffer.to(get_device_id(), non_blocking=True)
+            if device == "cpu" and optimizer and self.optimizer is not None:
+                offload_fsdp_optimizer(self.optimizer)
+            return
+
         if self.engine_config.forward_only:
             # force cpu_offload
             return
@@ -895,6 +906,18 @@ class FSDPEngine(BaseEngine):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.optimizer)
 
+    def _get_parameter_export(self):
+        """Let native exporters read local shards before state_dict hooks gather experts."""
+        if fsdp_version(self.module) != 2 or not callable(getattr(self.module, "iter_checkpoint_weights", None)):
+            return self.module.state_dict()
+
+        params = dict(self.module.named_parameters(remove_duplicate=False))
+        for name, buffer in self.module.named_buffers(remove_duplicate=False):
+            prefix, _, key = name.rpartition(".")
+            if key not in self.module.get_submodule(prefix)._non_persistent_buffers_set:
+                params[name] = buffer
+        return params
+
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* FSDP shard
         ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
@@ -909,7 +932,7 @@ class FSDPEngine(BaseEngine):
         _needs_staging = fsdp_version(self.module) == 1
         if _needs_staging and not self._uses_fsdp2_cpu_offload_policy:
             load_fsdp_model_to_gpu(self.module)
-        params = self.module.state_dict()
+        params = self._get_parameter_export()
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
         if _needs_staging and self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
@@ -925,7 +948,11 @@ class FSDPEngine(BaseEngine):
                 if p.is_floating_point():
                     p = p.to(torch.bfloat16, non_blocking=True)
                 local = p.to_local() if hasattr(p, "to_local") else p
-                yield name, local.reshape(-1), spec
+                # ``named_parameters`` preserves autograd-connected live
+                # handles.  The old state_dict path detached them implicitly;
+                # detach only after device staging so CPUOffloadPolicy never
+                # sees the invalid CPU-wrapper/NPU-storage combination.
+                yield name, local.reshape(-1).detach(), spec
 
         return _gen(), None
 
@@ -1018,7 +1045,7 @@ class FSDPEngine(BaseEngine):
                 # Materializing after exit silently sends base weights without adapters.
                 return self._merged_lora_per_tensor_param(), None
         else:
-            params = self.module.state_dict()
+            params = self._get_parameter_export()
 
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 
@@ -1029,6 +1056,8 @@ class FSDPEngine(BaseEngine):
 
         if peft_config is not None and base_sync_done:
             per_tensor_param = params.items()
+        elif callable(native_export := getattr(self.module, "iter_checkpoint_weights", None)):
+            per_tensor_param = native_export(params, device=get_device_id())
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
             per_tensor_param = (
@@ -1055,19 +1084,26 @@ class FSDPEngine(BaseEngine):
         has exited would silently send base weights without the adapters.
         """
         device = get_device_id()
+        native_export = getattr(self.module, "iter_checkpoint_weights", None)
         try:
             with merged_lora_context(self.module, backup_adapters=True):
-                params = normalize_peft_param_name(self.module.state_dict())
+                params = normalize_peft_param_name(self._get_parameter_export())
                 params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
                 for name, param in params.items():
-                    yield (
-                        name,
-                        param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
-                        if isinstance(param, DTensor)
-                        # clone: plain tensors also alias module storage, and bucketed
-                        # senders may flush after the restore has already run
-                        else param.detach().clone(),
-                    )
+                    if callable(native_export):
+                        weights = native_export({name: param}, device=device)
+                    else:
+                        tensor = (
+                            param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
+                        )
+                        weights = ((name, tensor),)
+                    # Buckets may outlive the merge context. Each tensor must own its storage.
+                    for export_name, tensor in weights:
+                        if isinstance(param, DTensor):
+                            tensor = tensor.to(torch.bfloat16, non_blocking=True, copy=True)
+                        else:
+                            tensor = tensor.detach().clone()
+                        yield export_name, tensor
         finally:
             log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
             if self._is_offload_param:
@@ -1101,14 +1137,21 @@ class EngineEvalModeCtx(BaseEngineCtx):
         set_ulysses_sequence_parallel_group(self.prev_sp_group)
 
         # https://pytorch.org/docs/stable/notes/fsdp.html#fsdp-notes
-        # unshard the root FSDP module
-        if self.engine.engine_config.fsdp_size > 1:
-            if fsdp_version(self.engine.module) == 1:
-                self.engine.module._handle.reshard(True)
-            elif fsdp_version(self.engine.module) == 2:
-                self.engine.module.reshard()
+        # Reshard every FSDP unit before leaving eval. FSDPModule.reshard() is
+        # explicitly non-recursive, so calling it only on the root leaves nested
+        # all-gather storage alive and carries the old-logprob forward peak into
+        # the following actor backward. Traverse children first, then the root.
+        version = fsdp_version(self.engine.module)
+        if version == 1 and self.engine.engine_config.fsdp_size > 1:
+            self.engine.module._handle.reshard(True)
+        elif version == 2:
+            for module in reversed(list(self.engine.module.modules())):
+                if isinstance(module, FSDPModule):
+                    module.reshard()
 
         super().__exit__(exc_type, exc_value, traceback)
+        if self.engine._uses_fsdp2_cpu_offload_policy and not self.disable_auto_offload:
+            self.engine.to(device="cpu", model=True, optimizer=False, grad=False)
 
 
 class EngineTrainModeCtx(BaseEngineCtx):
@@ -1128,6 +1171,8 @@ class EngineTrainModeCtx(BaseEngineCtx):
         if self.zero_grad_on_exit or exc_type is not None:
             self.engine.optimizer_zero_grad()
         super().__exit__(exc_type, exc_value, traceback)
+        if self.engine._uses_fsdp2_cpu_offload_policy and not self.disable_auto_offload:
+            self.engine.to(device="cpu", model=True, optimizer=True, grad=True)
 
 
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])

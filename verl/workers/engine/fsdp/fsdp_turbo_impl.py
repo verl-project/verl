@@ -129,6 +129,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self._parallel_state = get_parallel_state()
         if self._is_cp_enabled():
             self._process_cp_config()
+        if "attn_implementation" in (self.engine_config.turbo_config.get("model") or {}):
+            from fsdp_turbo.utils.model import set_attn_implementation
+
+            set_attn_implementation(self.model_config.hf_config, self.fsdp_turbo_config.model.attn_implementation)
 
     def _init_language_model(self, model_cls, torch_dtype):
         if not self._freeze_vocab:
@@ -279,7 +283,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 "and set ulysses_sequence_parallel_size=1."
             )
 
-        self.model_config.hf_config._attn_implementation = "eager"
+        if "attn_implementation" not in (self.engine_config.turbo_config.get("model") or {}):
+            self.model_config.hf_config._attn_implementation = "eager"
         # Reuse VERL sequence slicing/gathering for the complete Turbo CP group.
         # KV AllGather must also enable this path when Ulysses itself has size 1.
         self.ulysses_sequence_parallel_size = self._parallel_state.get_cp_group_size()
