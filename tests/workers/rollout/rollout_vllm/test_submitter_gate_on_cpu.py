@@ -382,7 +382,7 @@ def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, fini
 
         assert server.engine.sampling_params[0].logprob_token_ids is None
         assert output.token_ids == [5, 9] and output.stop_reason == stop_reason
-        assert output.extra_fields == {"global_steps": 7, "num_cached_tokens": 0}
+        assert output.extra_fields == {"global_steps": 7, "min_global_steps": 7, "num_cached_tokens": 0}
         assert server.engine.closed == 1
         assert server._admitting == 0
 
@@ -637,6 +637,51 @@ def test_salt_request_parked_across_weight_update_uses_new_version(monkeypatch):
         await asyncio.wait_for(task, timeout=5)
 
         assert server.engine.prompts[0]["cache_salt"] == "run:8"
+
+    asyncio.run(main())
+
+
+def test_request_spanning_a_keep_mode_weight_update_reports_its_start_version(monkeypatch):
+    """A weight sync that keeps in-flight requests can land mid-request: report start and end versions."""
+
+    async def main():
+        server = _salted(_make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])]))
+        generate_admitted = server._generate_admitted
+
+        async def weights_change_mid_request(**kwargs):
+            await server.set_global_steps(8)
+            return await generate_admitted(**kwargs)
+
+        monkeypatch.setattr(server, "_generate_admitted", weights_change_mid_request)
+
+        output = await server.generate([1, 2, 3], {}, "spans")
+
+        assert server.engine.prompts[0]["cache_salt"] == "run:7"
+        assert output.extra_fields["min_global_steps"] == 7
+        assert output.extra_fields["global_steps"] == 8
+
+    asyncio.run(main())
+
+
+def test_request_admitted_before_the_first_weight_version_reports_the_end_version(monkeypatch):
+    """Admitted while global_steps is still None and finished after the first set_global_steps: the start version
+    falls back to the end version, so a client's setdefault() never keeps None."""
+
+    async def main():
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])])
+        server.global_steps = None
+        generate_admitted = server._generate_admitted
+
+        async def first_version_mid_request(**kwargs):
+            await server.set_global_steps(0)
+            return await generate_admitted(**kwargs)
+
+        monkeypatch.setattr(server, "_generate_admitted", first_version_mid_request)
+
+        output = await server.generate([1, 2, 3], {}, "early")
+
+        assert output.extra_fields["min_global_steps"] == 0
+        assert output.extra_fields["global_steps"] == 0
 
     asyncio.run(main())
 
