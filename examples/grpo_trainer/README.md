@@ -87,7 +87,7 @@ bash examples/grpo_trainer/run_qwen3_8b_fsdp.sh
 | Qwen3.5-35B (dense)   | ✓      |          |          | FSDP2, Megatron | nvidia, npu |
 | Qwen3.5-35B-A3B (MoE) |        | ✓        |          | VeOmni          | nvidia    |
 | Qwen3.5-122B-A10B     | ✓      |          |          | Megatron        | nvidia    |
-| Qwen4-35B-A3B (MoE)   | ✓      |          |          | VeOmni          | npu (Ascend A3) |
+| Qwen4-35B-A3B (MoE)   | ✓      |          |          | VeOmni          | npu (Ascend A3, A5) |
 | DeepSeek-V3 671B      | ✓      |          |          | Megatron        | nvidia    |
 | DeepSeek-V4-Flash     | ✓      |          |          | Megatron        | nvidia, amd    |
 | GLM-4.1V-9B           | ✓      |          |          | FSDP            | nvidia    |
@@ -123,6 +123,21 @@ bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_veomni.sh
 
 Set the variables in **Quick Config** through the environment. Append `--cfg job` to check the configuration without training.
 For the 10-step check, verify `training/rollout_probs_diff_valid=1`, `training/rollout_logprobs_diff_mean < 0.01` and `actor/old_logprobs_mismatch_count=0` at every step.
+
+## Qwen4-35B-A3B on Ascend A5
+
+Use the [A3 setup](#qwen4-35b-a3b-on-ascend-a3) for the checkpoint, datasets and environment variables.
+We tested the text-only DAPO workload with [verl a6a02b9f](https://github.com/verl-project/verl/commit/a6a02b9fd8de2f979c54f261a84602fbd0bda6bc) and an A5 build of the same vLLM-Ascend revision.
+
+On one node with eight 950DT NPUs, FSDP, EP and PLE default to 8. TP4 gives two rollout replicas.
+The overrides below keep CPU optimizer state in pageable memory and skip dummy multimodal warmup.
+
+```bash
+NDEVICES_PER_NODE=8 TASK_QUEUE_ENABLE=2 \
+  bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_veomni.sh \
+    actor_rollout_ref.actor.optim.state_offload_pin_memory=False \
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.skip_mm_profiling=True
+```
 
 ## Reference
 

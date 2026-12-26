@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Qwen4-35B-A3B GRPO with VeOmni on a single Ascend A3 node.
-# See examples/grpo_trainer/README.md for inputs and software versions.
+# Qwen4-35B-A3B GRPO with VeOmni on one Ascend A3 or A5 node.
+# See examples/grpo_trainer/README.md for inputs, software versions and A5 overrides.
 
 ########################### Environment ###########################
 
