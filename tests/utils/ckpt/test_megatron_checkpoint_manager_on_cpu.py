@@ -22,12 +22,15 @@ Uses real megatron.core with gloo backend on a single CPU process.
 
 import os
 import shutil
+import sys
 import tempfile
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 from megatron.core import parallel_state as mpu
 
 from verl.trainer.config import CheckpointConfig
@@ -655,3 +658,98 @@ class TestModelShardedStateDictNotBuiltUnnecessarily:
 
         mgr.load_checkpoint(ckpt_path)
         mgr.model[0].sharded_state_dict.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "load_contents",
+    [
+        ["model"],
+        ["optimizer"],
+        ["extra"],
+        ["model", "optimizer"],
+        ["model", "extra"],
+        ["optimizer", "extra"],
+        ["model", "optimizer", "extra"],
+        ["hf_model"],
+        ["hf_model", "optimizer"],
+        ["hf_model", "extra"],
+        ["hf_model", "optimizer", "extra"],
+        ["model", "hf_model"],
+        ["model", "hf_model", "optimizer"],
+        ["model", "hf_model", "extra"],
+        ["model", "hf_model", "optimizer", "extra"],
+    ],
+)
+@pytest.mark.parametrize("save_selected_only", [False, True])
+def test_fsdp_load_contents_preserves_excluded_tensors(tmp_path, monkeypatch, load_contents, save_selected_only):
+    """DCP writes into tensor aliases before the explicit load_state_dict calls."""
+    checkpoint_dir = tmp_path / "model" / "dist_ckpt"
+    saved_state = {
+        "model": {"weight": torch.tensor([7.0])},
+        "optimizer": {"exp_avg": torch.tensor([11.0])},
+        "rng_state": torch.tensor([73]),
+    }
+    if save_selected_only:
+        saved_state = {
+            key: value
+            for key, value in saved_state.items()
+            if ("extra" if key == "rng_state" else key) in load_contents
+        }
+    if saved_state:
+        dcp.save(saved_state, checkpoint_id=checkpoint_dir)
+
+    mgr = _make_manager(load_contents=load_contents, use_dist_checkpointing=True, bridge=MagicMock())
+    mgr.use_megatron_fsdp = True
+    mgr.lr_scheduler = None
+    weight = torch.tensor([-3.0])
+    moment = torch.tensor([0.125])
+    rng_state = torch.tensor([42])
+    mgr.model[0].state_dict_for_save_checkpoint.return_value = {"weight": weight}
+    mgr.optimizer.sharded_state_dict.return_value = {"exp_avg": moment}
+    mgr.get_rng_state = MagicMock(return_value=rng_state)
+    mgr.load_rng_states = MagicMock()
+    templates = []
+
+    def load_dtensor_checkpoint(*, sharded_state_dict, checkpoint_path_override, **kwargs):
+        # Bridge requires the model mapping even when it has no tensors to load.
+        assert "model" in sharded_state_dict
+        state = {key: value for key, value in sharded_state_dict.items() if key != "_model"}
+        templates.append(state)
+        dcp.load(state, checkpoint_id=checkpoint_path_override, planner=dcp.DefaultLoadPlanner(allow_partial_load=True))
+        return state, checkpoint_path_override, False, None
+
+    bridge_module = ModuleType("megatron.bridge.training.checkpointing")
+    bridge_module.load_fsdp_dtensor_checkpoint = load_dtensor_checkpoint
+    monkeypatch.setitem(sys.modules, bridge_module.__name__, bridge_module)
+    if "hf_model" in load_contents and "model" not in load_contents:
+        with pytest.raises(ValueError, match="Megatron-FSDP.*hf_model"):
+            mgr.load_checkpoint(str(tmp_path))
+        torch.testing.assert_close(weight, torch.tensor([-3.0]))
+        torch.testing.assert_close(moment, torch.tensor([0.125]))
+        assert not templates
+        mgr.bridge.load_hf_weights.assert_not_called()
+        mgr.optimizer.sharded_state_dict.assert_not_called()
+        return
+
+    mgr.load_checkpoint(str(tmp_path))
+
+    expected_weight = 7.0 if "model" in load_contents else -3.0
+    torch.testing.assert_close(weight, torch.tensor([expected_weight]))
+    torch.testing.assert_close(moment, torch.tensor([11.0 if "optimizer" in load_contents else 0.125]))
+    torch.testing.assert_close(rng_state, torch.tensor([73 if "extra" in load_contents else 42]))
+    assert mgr.model[0].load_state_dict.call_count == ("model" in load_contents)
+    assert mgr.optimizer.load_state_dict.call_count == ("optimizer" in load_contents)
+    assert mgr.load_rng_states.call_count == ("extra" in load_contents)
+    assert mgr.optimizer.sharded_state_dict.call_count == ("optimizer" in load_contents)
+    assert mgr.get_rng_state.call_count == ("extra" in load_contents)
+    assert mgr.model[0].state_dict_for_save_checkpoint.call_count == (
+        "model" in load_contents or "optimizer" in load_contents
+    )
+    mgr.bridge.load_hf_weights.assert_not_called()
+    assert len(templates) == bool(set(load_contents) & {"model", "optimizer", "extra"})
+    if templates and "model" not in load_contents:
+        assert templates[0]["model"] == {}
+    if "optimizer" in load_contents:
+        # Optimizer construction still receives the model's sharding metadata.
+        model_metadata = mgr.optimizer.sharded_state_dict.call_args.args[0]
+        assert model_metadata["model"]["weight"] is weight

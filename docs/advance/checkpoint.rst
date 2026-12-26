@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 08/24/2026.
+Last updated: 12/02/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -34,6 +34,10 @@ Megatron:
   and are deduplicated (saved once).
 
 .. note::
+
+    Megatron-FSDP resumes model weights from its native ``model/dist_ckpt/`` checkpoint.
+    Its ``load_contents`` must include ``model`` whenever ``hf_model`` is requested;
+    HF-only model restoration is not supported. When both are selected, native weights are loaded.
 
     For FSDP, ``checkpoint.save_contents`` other than ``hf_model`` are binded together to save and
     load. We recommend to include ``model``, ``optimizer`` and ``extra`` all.
