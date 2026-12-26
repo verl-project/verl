@@ -287,11 +287,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
-        module = getattr(self, "module", None)
-        raw_model = getattr(module, "_fsdp_wrapped_module", module)
-        iter_weights = getattr(raw_model, "iter_hf_weights", None)
-        if not hasattr(raw_model, "peft_config") and callable(iter_weights):
-            return iter_weights(device=get_device_id()), None
         weights, peft_config = super()._get_per_tensor_param(
             layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
         )

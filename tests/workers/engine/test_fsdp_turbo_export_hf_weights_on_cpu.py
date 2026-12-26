@@ -130,10 +130,6 @@ def test_lora_sync_exports_only_when_base_sync_not_done(monkeypatch, base_sync_d
     )
 
     engine = _make_engine(turbo=_StubTurbo())
-    engine._is_lora = True
-    engine.module = SimpleNamespace(
-        peft_config={"default": {}}, iter_hf_weights=lambda **kw: pytest.fail("PEFT must use the adapter export path")
-    )
     weights, peft_config = engine.get_per_tensor_param(base_sync_done=base_sync_done)
     assert peft_config == {"r": 8}
     names = [name for name, _ in weights]
@@ -299,7 +295,7 @@ def test_shard_loader_alone_does_not_change_regular_hf_loading():
     assert not engine._defer_sharded_load
 
 
-def test_fsdp_turbo_engine_delegates_sharded_load_and_iter_hf_weights(monkeypatch):
+def test_fsdp_turbo_engine_delegates_sharded_load(monkeypatch):
     calls = []
 
     class DummyModel(torch.nn.Module):
@@ -318,17 +314,10 @@ def test_fsdp_turbo_engine_delegates_sharded_load_and_iter_hf_weights(monkeypatc
         def load_sharded_hf_weights(self, local_path, *, device, cpu_offload):
             calls.append(("load", local_path, device, cpu_offload))
 
-        def iter_hf_weights(self, *, device):
-            calls.append(("iter", device))
-            yield ("w", torch.zeros(2, 2, dtype=torch.bfloat16))
-
     class DummyTurbo:
         def __init__(self, cfg, model):
             calls.append(("turbo_init",))
             self.model = model
-
-        def export_hf_weights(self, weights):
-            raise AssertionError("The model already exports HF weights")
 
     fake_mod = types.ModuleType("fsdp_turbo.fsdp_turbo")
     fake_mod.FSDPTurbo = DummyTurbo
@@ -354,16 +343,10 @@ def test_fsdp_turbo_engine_delegates_sharded_load_and_iter_hf_weights(monkeypatc
     assert engine._defer_sharded_load
     built = engine._build_fsdp_module(dummy)
     assert built is dummy
-    engine.module = built
-    weights_iter, peft_cfg = engine.get_per_tensor_param()
-    assert peft_cfg is None
-    exported = list(weights_iter)
-    assert len(exported) == 1 and exported[0][0] == "w"
     assert calls == [
         ("init", engine.model_config.hf_config, torch.float32, None),
         ("turbo_init",),
         ("load", "/tmp/checkpoint", "cpu", True),
-        ("iter", "cpu"),
     ]
 
 

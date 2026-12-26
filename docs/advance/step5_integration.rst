@@ -51,8 +51,8 @@ their existing input and token handling.
 * For full fine-tuning, each rank builds the model on meta and loads its local
   weights after sharding. For LoRA, the engine loads the base weights before
   wrapping the model with adapters.
-* The model streams HF weights for rollout sync, preserving the FP32 policy of
-  normalization and sparse-indexer parameters.
+* FSDP gathers weights in their stored dtype for rollout sync. Step5 converts
+  the fused expert projections to HF format.
 * For batches that mix text, overview images, and high-resolution crops across
   ranks, keep the vision tower and projector in the root FSDP unit so their
   all-gathers do not depend on per-rank image counts.
