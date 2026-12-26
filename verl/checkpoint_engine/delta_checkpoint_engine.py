@@ -124,8 +124,8 @@ class _ValuesPiece:
 
 class _FlushBucket:
     """One-flush-lookahead bucket pipeline, shared by the steady loop and both
-    seed streams. Pieces accumulate until ``cap`` bytes; ``seal`` assembles them
-    into the single pending flush, first emitting the previous pending with
+    seed streams. Pieces accumulate until ``cap`` bytes or a value dtype change.
+    ``seal`` assembles a single pending flush, first emitting its predecessor with
     ``is_last=False`` (the lookahead: only the caller's finale knows which flush
     is last and emits it with ``is_last=True``). ``assemble`` and ``publish``
     carry the only real differences between the streams -- the wire format
@@ -141,7 +141,10 @@ class _FlushBucket:
         self._assemble = assemble
         self._publish = publish
 
-    def add(self, piece, nbytes: int) -> None:
+    def add(self, piece: _FlushPiece | _ValuesPiece, nbytes: int) -> None:
+        # A flush has one values tensor. Never let torch.cat promote its pieces.
+        if self.pieces and self.pieces[0].dtype_str != piece.dtype_str:
+            self.seal()
         self.pieces.append(piece)
         self.nbytes += int(nbytes)
         if self.nbytes >= self.cap:
@@ -181,8 +184,8 @@ class _GatherQueue:
     spec's hf_slots), so rank 0 never converts -- ``consume`` receives assembled
     per-slot pieces straight from the gather.
 
-    One queue per ProcessGroup: separate queues stop pg alternation (dense fsdp
-    group vs expert world group per layer) from shattering batches. The flush
+    One queue per ProcessGroup and value/index dtype pair keeps concatenation
+    lossless without fragmenting batches when groups or dtypes alternate. The flush
     trigger is COUNT-ONLY: entry counts are identical on every rank while byte
     totals are not, so a count trigger is the only one that keeps the collective
     sequence identical across ranks (a per-rank byte trigger desyncs the gathers
@@ -196,11 +199,15 @@ class _GatherQueue:
         self.max_round_bytes = int(max_round_bytes)
         self.is_r0 = is_r0
         self._consume = consume
-        self._queues: dict[int, tuple] = {}  # id(pg) -> (pg, [entries])
+        self._queues: dict[tuple[int, torch.dtype, torch.dtype] | None, tuple] = {}
 
     def put(self, pg, slots: list, dtype_str: str, counts: torch.Tensor, idx: torch.Tensor, val: torch.Tensor):
-        _pg, entries = self._queues.setdefault(id(pg), (pg, []))
-        entries.append((slots, dtype_str, counts, idx, val))
+        # Empty ranks skip HF conversion. Use the declared dtype even if a
+        # converter widened the nonempty values, so every rank picks the same queue.
+        dtype = getattr(torch, dtype_str)
+        key = (id(pg), dtype, idx.dtype) if pg is not None else None
+        _pg, entries = self._queues.setdefault(key, (pg, []))
+        entries.append((slots, dtype_str, counts, idx, val.to(dtype)))
         if len(entries) >= self.batch_k:
             self._flush(pg, entries)
 
@@ -467,6 +474,8 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         params: list[DeltaParam] = []
         pos_off = val_off = 0
         for piece in per_param:
+            if piece.val.dtype != getattr(torch, piece.dtype_str):
+                raise ValueError(f"{piece.name}: expected {piece.dtype_str} values, got {piece.val.dtype}")
             nnz = int(piece.idx.numel())
             dtype = _position_dtype(_prodshape(piece.shape))
             width = dtype.itemsize
