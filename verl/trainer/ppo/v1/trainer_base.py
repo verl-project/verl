@@ -1664,9 +1664,10 @@ class PPOTrainer(ABC):
         write_back = {"rm_scores": rm_scores}
         # reward extra-info keys are scorer-chosen; never let a diagnostic take a
         # trainer-owned slot or the stored rollout data the trainer depends on gets
-        # replaced by the column
-        adv_extra_fields = self.config.algorithm.get("adv_extra_fields", [])
-        reserved_fields = _TRAINER_OWNED_TQ_FIELDS | set(fields) | set(adv_extra_fields)
+        # replaced by the column. Configured algorithm.adv_extra_fields are deliberately
+        # NOT reserved: when no rollout field owns the name, a scorer may legitimately be
+        # the producer of that advantage input (the merge-base write-back allowed it).
+        reserved_fields = _TRAINER_OWNED_TQ_FIELDS | set(fields)
         for key in rm_output.meta_info.get("reward_extra_keys", []):
             if key in reserved_fields:
                 logger.warning(f"reward_extra_key '{key}' collides with a trainer-owned field; dropping the column")
