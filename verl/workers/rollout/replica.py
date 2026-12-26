@@ -86,6 +86,8 @@ class TokenOutput(BaseModel):
     """stop reason: 'completed', 'length', 'aborted', or None for unknown"""
     num_preempted: Optional[int] = None
     """number of preempted times for metric calculation"""
+    resolved_max_tokens: Optional[int] = None
+    """Resolved generation budget for this output, including any resumed prefix."""
     extra_fields: dict[str, Any] = {}
     """Extra fields for dynamic addition."""
 

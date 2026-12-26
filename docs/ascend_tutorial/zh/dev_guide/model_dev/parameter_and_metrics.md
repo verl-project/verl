@@ -1,6 +1,6 @@
 # 训练配置参数与指标说明
 
-Last updated: 11/17/2026.
+Last updated: 12/23/2026.
 
 如需查看 NPU 相关特性，请访问：[NPU 高级特性指南](../../feature_support/npu_advance_features.md)。
 
@@ -692,11 +692,11 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 | `response_length/mean` | 响应长度均值（含中止样本） |
 | `response_length/max` | 响应长度最大值 |
 | `response_length/min` | 响应长度最小值 |
-| `response_length/clip_ratio` | 响应长度达到最大长度的比例 |
+| `response_length/clip_ratio` | 响应长度达到各自有效响应长度上限的样本比例 |
 | `response_length_non_aborted/mean` | 非中止样本的响应长度均值 |
 | `response_length_non_aborted/max` | 非中止样本的响应长度最大值 |
 | `response_length_non_aborted/min` | 非中止样本的响应长度最小值 |
-| `response_length_non_aborted/clip_ratio` | 非中止样本的响应长度达到最大长度的比例 |
+| `response_length_non_aborted/clip_ratio` | 非中止样本中响应长度达到各自有效响应长度上限的比例 |
 | `response/aborted_ratio` | 中止样本（响应长度为0）的比例 |
 | `prompt_length/mean` | 提示长度均值 |
 | `prompt_length/max` | 提示长度最大值 |
@@ -708,6 +708,16 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 | `tool_call_counts/mean` | 工具调用次数均值（仅存在 `tool_call_counts` 时打印） |
 | `tool_call_counts/max` | 工具调用次数最大值 |
 | `tool_call_counts/min` | 工具调用次数最小值 |
+
+对于单轮生成，有效响应长度上限取后端实际解析的生成预算与 Agent Loop 响应保留长度上限中的较小值。vLLM 后端会在应用请求级生成预算和上下文长度约束后，返回解析得到的生成预算。
+
+对于支持中断恢复的异步生成，解析后的生成预算包含此前已经生成的前缀长度，使统计指标对应完整回答的生成预算，避免仅使用最后一次生成请求的剩余预算。
+
+自定义 Agent Loop 可以通过 `extra_fields["effective_response_limit"]` 提供正整数形式的有效响应长度上限。写入 TransferQueue 轨迹标签时，非法的长度上限会被丢弃并记录警告。
+
+当有效响应长度上限不可用时，为保持向后兼容，指标仍使用填充后的响应张量宽度作为回退值。此时统计结果仍可能受到批次中样本组成的影响。
+
+截断率用于估计响应达到长度上限的比例，无法直接确定生成终止的真实原因。恰好在长度上限处自然结束的响应也会计入该比例。
 
 ### 2.5 时间指标
 

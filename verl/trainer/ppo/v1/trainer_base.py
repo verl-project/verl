@@ -2174,7 +2174,18 @@ class PPOTrainer(ABC):
             data["token_level_rewards"] = data["rm_scores"]
         data["prompt_length"] = prompt_length.float()
         data["response_length"] = response_length.float()
-        batch = DataProto(batch=data, meta_info={"global_token_num": global_token_num})
+
+        # Keep request limits aligned with trajectories through padding removal.
+        response_limits = np.asarray(
+            [tag.get("effective_response_limit") for tag in batch.tags],
+            dtype=object,
+        )
+
+        batch = DataProto(
+            batch=data,
+            non_tensor_batch={"effective_response_limit": response_limits},
+            meta_info={"global_token_num": global_token_num},
+        )
         metrics_batch = batch.select_idxs(non_padding_mask) if non_padding_mask.any() else batch
         # Expose per-row turn counts under the V0 schema (agent_loop writes
         # ``__num_turns__`` into the non-tensor batch) so compute_data_metrics

@@ -1,6 +1,6 @@
 # Training Configuration Parameters and Metrics Description
 
-Last updated: 11/17/2026.
+Last updated: 12/23/2026.
 
 For NPU-related features, refer to the [NPU Advanced Features Guide](../../feature_support/npu_advance_features.md).
 
@@ -692,11 +692,11 @@ The following describes the log metrics that the reinforcement learning algorith
 | `response_length/mean` | Mean response length (including aborted samples) |
 | `response_length/max` | Maximum response length |
 | `response_length/min` | Minimum response length |
-| `response_length/clip_ratio` | Ratio of response lengths reaching the maximum length |
+| `response_length/clip_ratio` | Fraction of responses whose lengths equal their effective response limits |
 | `response_length_non_aborted/mean` | Mean response length for non-aborted samples |
 | `response_length_non_aborted/max` | Maximum response length for non-aborted samples |
 | `response_length_non_aborted/min` | Minimum response length for non-aborted samples |
-| `response_length_non_aborted/clip_ratio` | Ratio of response lengths reaching the maximum length for non-aborted samples |
+| `response_length_non_aborted/clip_ratio` | Fraction of non-aborted responses whose lengths equal their effective response limits |
 | `response/aborted_ratio` | Ratio of aborted samples (where response length is 0) |
 | `prompt_length/mean` | Mean prompt length |
 | `prompt_length/max` | Maximum prompt length |
@@ -708,6 +708,16 @@ The following describes the log metrics that the reinforcement learning algorith
 | `tool_call_counts/mean` | Mean number of tool calls (printed only when `tool_call_counts` exists) |
 | `tool_call_counts/max` | Maximum number of tool calls |
 | `tool_call_counts/min` | Minimum number of tool calls |
+
+For single-turn rollouts, the effective response limit is the smaller of the backend-resolved generation budget and the agent loop's response retention limit. The vLLM backend reports its resolved token budget after applying request-specific and context-length constraints.
+
+For resumed asynchronous generation, the resolved budget includes the previously generated prefix so that the metric refers to the complete response rather than the final generation attempt.
+
+Custom agent loops can supply a positive integer through `extra_fields["effective_response_limit"]`. When writing TransferQueue trajectory tags, invalid limits are discarded with a warning.
+
+When effective response limits are unavailable, the metric retains the padded response width as a backward-compatible fallback. This fallback can remain sensitive to batch composition.
+
+The clipping ratio estimates length-cap hits. It does not establish the actual generation termination reason. Responses that naturally terminate exactly at their length limit also contribute to the ratio.
 
 ### 2.5 Time Metrics
 
