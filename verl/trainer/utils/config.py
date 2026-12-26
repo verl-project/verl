@@ -13,6 +13,7 @@
 # limitations under the License.
 """PPO trainer configuration validation helpers."""
 
+import warnings
 from typing import Any, Literal, get_args
 
 from omegaconf import DictConfig, OmegaConf
@@ -102,6 +103,31 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         raise ValueError("score centering cannot be combined with distillation.")
 
 
+def _warn_truncated_rollout_correction(config: DictConfig) -> None:
+    rc = config.algorithm.get("rollout_correction") or {}
+    rollout = config.actor_rollout_ref.rollout
+    top_p, top_k = rollout.get("top_p", 1.0), rollout.get("top_k", -1)
+    corrected = not rc.get("bypass_mode", False) and (rc.get("rollout_is") or rc.get("rollout_rs"))
+    # vLLM normalizes processed log-probs over the sampling support
+    over_support = (
+        rollout.get("name") == "vllm"
+        and rollout.get("calculate_log_probs", False)
+        and rollout.get("logprobs_mode") == "processed_logprobs"
+        and (top_p < 1.0 or top_k > 0)
+    )
+    aligned = rollout.get("topk_log_probs", 0) > 0 and (
+        config.actor_rollout_ref.actor.get("strategy") in ("fsdp", "fsdp2", "veomni")
+    )
+    if corrected and over_support and not aligned:
+        warnings.warn(
+            f"With top_p={top_p} and top_k={top_k}, vLLM normalizes rollout_log_probs over the sampling support, while "
+            "old_log_probs cover the full vocabulary, so rollout correction can reject every sequence. Set "
+            "actor_rollout_ref.rollout.topk_log_probs above the support size (FSDP and VeOmni actors), or sample with "
+            "top_p=1 and top_k=-1.",
+            stacklevel=2,
+        )
+
+
 def _validate_triage_config(config: DictConfig) -> None:
     if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "triage":
         return
@@ -171,6 +197,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
+    _warn_truncated_rollout_correction(config)
     _validate_triage_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:

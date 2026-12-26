@@ -404,6 +404,103 @@ def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_in
     assert loss.item() == pytest.approx(2.0)
 
 
+@pytest.mark.parametrize(
+    ("trainer_probs", "recorded_heads", "ratio"),
+    [
+        pytest.param([0.5, 0.3, 0.2], 2, [1.0, 1.0] * 2, id="on_policy"),
+        # stale rollout weights: a change in the probability of S itself is not counted, a change within S is
+        pytest.param([0.25, 0.15, 0.6], 2, [1.0, 1.0] * 2, id="stale_support_mass"),
+        pytest.param([0.3, 0.1, 0.6], 2, [1.2, 2 / 3] * 2, id="stale_within_support"),
+        # the second trajectory comes from a checkpoint saved without topk_log_probs: its ratio still carries p(S) = 0.8
+        pytest.param([0.5, 0.3, 0.2], 1, [1.0, 1.0, 0.8, 0.8], id="restored_without_head"),
+    ],
+)
+def test_rejection_sampling_compares_policies_within_support(
+    tq_init, partition_id, caplog, trainer_probs, recorded_heads, ratio
+):
+    """The sampler renormalizes over its support S, here tokens 0 and 1 of three; the response is [0, 1]."""
+    keys = ["a_0_0", "a_1_0"]
+    rollout_probs, trainer_probs = torch.tensor([0.5, 0.3, 0.2]), torch.tensor(trainer_probs)
+    log_support_mass = trainer_probs[:2].sum().log().item()
+    samples = [_rollout_sample([0.0, 0.0], [reward, reward]) for reward in (1.0, 0.0)]
+    for sample in samples:
+        del sample["old_log_probs"]
+        sample["rollout_log_probs"] = (rollout_probs[:2] / rollout_probs[:2].sum()).log()
+        sample["responses"] = torch.tensor([0, 1])
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(samples))
+    head = {
+        "rollout_topk_ids": torch.zeros(3, 4, dtype=torch.int32),
+        "rollout_topk_log_probs": torch.zeros(3, 4),
+        "rollout_support_complete": torch.ones(3, dtype=torch.bool),
+    }
+    for key in keys[:recorded_heads]:
+        tq.kv_put(key=key, partition_id=partition_id, fields=head)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": {
+                    "bypass_mode": False,
+                    "rollout_rs": "seq_mean_k1",
+                    "rollout_rs_threshold": "0.999_1.001",
+                },
+            },
+            "actor_rollout_ref": {
+                "actor": {"strategy": "fsdp", "loss_agg_mode": "token-mean", "loss_scale_factor": None},
+                "rollout": {
+                    "n": 1,
+                    "topk_log_probs": 4,
+                    "calculate_log_probs": True,
+                    "log_prob_use_dynamic_bsz": True,
+                    "temperature": 1.0,
+                },
+            },
+        }
+    )
+    trainer.use_critic = False
+    trainer.actor_rollout_wg = MagicMock()
+    trainer.actor_rollout_wg._dispatch_info = {"actor": [DispatchInfo(dp_rank=0, is_mp_src=True)]}
+
+    def compute_log_prob(batch):
+        assert batch.extra_info["score_centering"]
+        heads = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=list(head))
+        assert heads["rollout_topk_ids"].values().shape == heads["rollout_topk_log_probs"].values().shape == (6, 4)
+        # one prompt token; row t of a model output scores token t + 1
+        outputs = [
+            {
+                "log_probs": torch.tensor([*trainer_probs[:2].log(), 0.0]),
+                "entropy": torch.zeros(3),
+                "sc_log_support_mass": log_support_mass * complete,
+                "sc_support_aligned": complete.float(),
+            }
+            for complete in heads["rollout_support_complete"].unbind()
+        ]
+        return tq.kv_batch_put(
+            keys=batch.keys, partition_id=batch.partition_id, fields=list_of_dict_to_tensordict(outputs)
+        )
+
+    trainer.actor_rollout_wg.compute_log_prob.side_effect = compute_log_prob
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{"seq_len": 3}] * 2)
+
+    metrics = {}
+    trainer._compute_advantage(trainer._compute_old_log_prob(batch, metrics), metrics)
+
+    fields = ["old_log_probs", "rollout_log_probs", "response_mask"]
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=fields)
+    got = (data["old_log_probs"].values() - data["rollout_log_probs"].values()).exp()
+    torch.testing.assert_close(got, torch.tensor(ratio))
+    kept = [r == 1.0 for r in ratio]
+    assert data["response_mask"].values().tolist() == kept
+    assert ("dropped almost every token" in caplog.text) != any(kept)
+    assert ("1 of 2 trajectories have no recorded sampler head" in caplog.text) == (recorded_heads == 1)
+    assert metrics["actor/sc_support_aligned"] == recorded_heads / 2
+
+
 @pytest.mark.parametrize("trainer_cls", [PPOTrainerSync, PPOTrainerColocateAsync, PPOTrainerSeparateAsync])
 @pytest.mark.parametrize("layout", ["nested_metadata", "top_level_components"])
 def test_custom_advantage_reads_extra_fields_in_queue_order(tq_init, partition_id, monkeypatch, trainer_cls, layout):

@@ -65,6 +65,7 @@ from verl.trainer.ppo.metric_utils import (
 )
 from verl.trainer.ppo.padding_utils import SYNTHETIC_PADDING_SEQ_LEN, append_padding_samples
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+from verl.trainer.ppo.score_centering import dummy_rollout_topk
 from verl.trainer.ppo.trainer_utils import apply_kl_penalty, compute_spec_decode_metrics
 from verl.trainer.ppo.utils import (
     MINI_BATCH_MODE_FIXED_TRAJECTORY,
@@ -1854,9 +1855,41 @@ class PPOTrainer(ABC):
             return batch
 
         # 1. compute log probs
+        # with a recorded sampler head, the FSDP engines (VeOmni included) also return the trainer's log p(S) over the
+        # sampling support S, on the rows whose head is verified to cover S
+        sampler_head = self.config.actor_rollout_ref.rollout.topk_log_probs > 0 and (
+            self.config.actor_rollout_ref.actor.strategy in ("fsdp", "fsdp2", "veomni")
+        )
+        if sampler_head:
+            ready_fields = tq.kv_exists(keys=batch.keys, partition_id=batch.partition_id)
+            missing = [i for i, key in enumerate(batch.keys) if "rollout_topk_ids" not in ready_fields[key]]
+            if missing:
+                # for example restored from a checkpoint saved without topk_log_probs, or dropped by a custom agent loop
+                logger.warning(
+                    f"{len(missing)} of {len(batch)} trajectories have no recorded sampler head, so their "
+                    "rollout_log_probs are not aligned with old_log_probs."
+                )
+                # a uniform head that is marked as not covering S changes nothing on these rows
+                heads = []
+                for i in missing:
+                    seq_len = batch.tags[i]["seq_len"]
+                    ids, log_probs = dummy_rollout_topk(seq_len, self.config.actor_rollout_ref.rollout.topk_log_probs)
+                    heads.append(
+                        {
+                            "rollout_topk_ids": ids,
+                            "rollout_topk_log_probs": log_probs,
+                            "rollout_support_complete": torch.zeros(seq_len, dtype=torch.bool),
+                        }
+                    )
+                tq.kv_batch_put(
+                    keys=[batch.keys[i] for i in missing],
+                    partition_id=batch.partition_id,
+                    fields=tu.list_of_dict_to_tensordict(heads),
+                )
         extra_info = {
             "calculate_entropy": True,
             "compute_loss": False,
+            "score_centering": sampler_head,
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
         with closing(
@@ -1875,14 +1908,25 @@ class PPOTrainer(ABC):
         fields = ["entropy", "log_probs", "response_mask"]
         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
             fields.extend(["responses", "rollout_log_probs"])
+        if sampler_head:
+            fields.extend(["sc_log_support_mass", "sc_support_aligned"])
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
         # 2. write old_log_probs and entropy back to TransferQueue
         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
         data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
-        batch = tq.kv_batch_put(
-            keys=batch.keys, partition_id=batch.partition_id, fields=data.select("old_log_probs", "entropy")
-        )
+        written = ["old_log_probs", "entropy"]
+        if sampler_head:
+            # rollout_log_probs are normalized over S and old_log_probs over the full vocabulary; adding log p(S) keeps
+            # the support mass out of the ratio that rollout correction thresholds
+            log_support_mass = response_from_nested(data.pop("sc_log_support_mass"), data["response_mask"])
+            data["rollout_log_probs"] = torch.nested.as_nested_tensor(
+                [a + b for a, b in zip(data["rollout_log_probs"].unbind(), log_support_mass.unbind(), strict=True)],
+                layout=torch.jagged,
+            )
+            written.append("rollout_log_probs")
+            data["sc_support_aligned"] = response_from_nested(data["sc_support_aligned"], data["response_mask"])
+        batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=data.select(*written))
 
         data = DataProto(batch=data.to_padded_tensor())
 
@@ -1898,6 +1942,12 @@ class PPOTrainer(ABC):
             "actor/entropy": entropy_agg.detach().item(),
             # "perf/mfu/actor_infer": old_log_prob_mfu,
         }
+        if sampler_head:
+            old_log_prob_metrics["actor/sc_support_aligned"] = agg_loss(
+                loss_mat=data.batch["sc_support_aligned"],
+                loss_mask=data.batch["response_mask"],
+                loss_agg_mode="token-mean",
+            ).item()
         metrics.update(old_log_prob_metrics)
 
         # 4. calculate rollout vs actor logprobs diff
@@ -2012,6 +2062,11 @@ class PPOTrainer(ABC):
         if rollout_correction:
             data, is_metrics = compute_rollout_correction_and_add_to_batch(data, rollout_corr_config)
             metrics.update(is_metrics)
+            if is_metrics.get("rollout_corr/rollout_rs_masked_fraction", 0.0) > 0.99:
+                logger.warning(
+                    "Rejection sampling dropped almost every token, so this step has almost no gradient. If the "
+                    "rollout samples with top_k, top_p or min_p, see 'Troubleshooting' in docs/algo/rollout_corr.md."
+                )
 
         # 3. compute advantages
         data = compute_advantage_for_multi_trajectories(
