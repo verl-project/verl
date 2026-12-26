@@ -591,6 +591,129 @@ def test_vllm_server_dispatch_envelopes_and_hybrid_backend_resolution():
     asyncio.run(_run())
 
 
+def test_receive_buckets_loopback_ring_wrap_multi_bucket_and_callback_error():
+    """Exercise ShardedP2PCheckpointEngine.receive_buckets over real loopback transport:
+    ring wraparound (num_buffers=2, >2 buckets), multi-bucket tensor reassembly, and callback error before ACK."""
+    from verl.workers.engine.spec import BlockPlacement, ShardSpec
+
+    class _ShardTrainer:
+        def __init__(self, tensors: dict[str, torch.Tensor], rank: int, world_size: int) -> None:
+            self.tensors = tensors
+            self.rank = rank
+            self.world_size = world_size
+
+        def get_per_tensor_param_shard(self):
+            def _gen():
+                for name, full in self.tensors.items():
+                    rows = full.shape[0] // self.world_size
+                    start = self.rank * rows
+                    local = full[start : start + rows].contiguous()
+                    place = BlockPlacement(
+                        local_shape=(rows, *full.shape[1:]),
+                        global_offset=(start, *([0] * (full.ndim - 1))),
+                        full_shape=tuple(full.shape),
+                    )
+                    yield name, local, ShardSpec(full_shape=tuple(full.shape), place=place, contributes=True)
+
+            return _gen(), None
+
+    torch.manual_seed(0)
+    full_tensors = {
+        "w_small_0": torch.randn(4, 32, dtype=torch.float32),  # 512 B
+        "w_small_1": torch.randn(4, 32, dtype=torch.float32),  # 512 B
+        "w_multi": torch.randn(4, 80, dtype=torch.float32),  # 1280 B (> bucket_size=512 -> spans 3 buckets)
+        "w_tail": torch.randn(2, 16, dtype=torch.float32),  # 128 B
+    }
+
+    def _build_pair():
+        trainers = [
+            ShardedP2PCheckpointEngine(
+                bucket_size=512,
+                is_master=(r == 0),
+                device="cpu",
+                p2p_backend="loopback",
+                num_buffers=2,
+                rollout_dtype="float32",
+            )
+            for r in range(2)
+        ]
+        gen = ShardedP2PCheckpointEngine(
+            bucket_size=512,
+            is_master=False,
+            device="cpu",
+            p2p_backend="loopback",
+            num_buffers=2,
+            rollout_dtype="float32",
+        )
+        metas = [t.prepare() for t in trainers] + [gen.prepare()]
+        tkw, gkw = ShardedP2PCheckpointEngine.build_topology(2, 1, metas)
+        for i, t in enumerate(trainers):
+            t.init_process_group(**{k: v[i] for k, v in tkw.items()})
+        gen.init_process_group(**{k: v[0] for k, v in gkw.items()})
+        return trainers, gen
+
+    async def _run_happy_path():
+        trainers, gen = _build_pair()
+        models = [_ShardTrainer(full_tensors, r, 2) for r in range(2)]
+        received: dict[str, torch.Tensor] = {}
+        bucket_calls: list[list[str]] = []
+
+        def _on_bucket(batch: list[tuple[str, torch.Tensor]]) -> None:
+            bucket_calls.append([name for name, _ in batch])
+            for name, tensor in batch:
+                received[name] = tensor.clone()
+
+        try:
+            await asyncio.gather(
+                *[t.send_weights(m, global_steps=1) for t, m in zip(trainers, models, strict=True)],
+                gen.receive_buckets(global_steps=1, on_bucket=_on_bucket),
+            )
+        finally:
+            for eng in (*trainers, gen):
+                eng.finalize()
+                eng.close()
+
+        assert len(bucket_calls) >= 3  # wraps around num_buffers=2
+        assert set(received.keys()) == set(full_tensors.keys())
+        for name, expected in full_tensors.items():
+            assert torch.equal(received[name], expected), f"mismatch on {name}"
+
+    async def _run_callback_error_skips_ack():
+        trainers, gen = _build_pair()
+        models = [_ShardTrainer(full_tensors, r, 2) for r in range(2)]
+        sent_acks: list[bytes] = []
+        orig_send_notif = gen.channel.send_notif
+
+        def _spy_send_notif(peer_name: str, payload: bytes) -> None:
+            if payload.startswith(b"ACK"):
+                sent_acks.append(payload)
+            orig_send_notif(peer_name, payload)
+
+        gen.channel.send_notif = _spy_send_notif
+
+        def _failing_on_bucket(_batch: list[tuple[str, torch.Tensor]]) -> None:
+            raise RuntimeError("on_bucket boom")
+
+        send_tasks = [
+            asyncio.create_task(t.send_weights(m, global_steps=1))
+            for t, m in zip(trainers, models, strict=True)
+        ]
+        try:
+            with pytest.raises(RuntimeError, match="on_bucket boom"):
+                await gen.receive_buckets(global_steps=1, on_bucket=_failing_on_bucket)
+            assert sent_acks == []
+        finally:
+            for task in send_tasks:
+                task.cancel()
+            await asyncio.gather(*send_tasks, return_exceptions=True)
+            for eng in (*trainers, gen):
+                eng.finalize()
+                eng.close()
+
+    asyncio.run(_run_happy_path())
+    asyncio.run(_run_callback_error_skips_ack())
+
+
 class _NullCtx:
     def __enter__(self):
         return None
