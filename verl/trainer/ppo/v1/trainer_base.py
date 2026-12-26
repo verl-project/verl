@@ -132,6 +132,38 @@ def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | N
     )
 
 
+# TransferQueue fields the V1 step reads back after rollout (the union of the
+# ``kv_batch_get`` select_fields lists in this module). Reward extra-info write-back must
+# never take any of these slots: a scorer-chosen key colliding with one of them would
+# replace rollout data the trainer depends on (grouping, masks, metrics, advantages).
+# Keep in sync when adding a new ``select_fields`` list.
+_TRAINER_OWNED_TQ_FIELDS = frozenset(
+    {
+        "prompts",
+        "responses",
+        "raw_prompt",
+        "uid",
+        "rm_scores",
+        "num_turns",
+        "reward_model",
+        "data_source",
+        "extra_fields",
+        "rollout_log_probs",
+        "entropy",
+        "log_probs",
+        "response_mask",
+        "values",
+        "old_log_probs",
+        "ref_log_prob",
+        "advantages",
+        "returns",
+        "token_level_rewards",
+        "rollout_is_weights",
+        "routed_experts",
+    }
+)
+
+
 class PPOTrainer(ABC):
     """Base class for PPO trainer.
 
@@ -1631,10 +1663,10 @@ class PPOTrainer(ABC):
         )
         write_back = {"rm_scores": rm_scores}
         # reward extra-info keys are scorer-chosen; never let a diagnostic take a
-        # trainer-owned slot (rm_scores itself, or a trajectory field read back from
-        # TransferQueue at step 1) or the stored rollout data the trainer depends on
-        # gets replaced by the column
-        reserved_fields = {"rm_scores"} | set(fields)
+        # trainer-owned slot or the stored rollout data the trainer depends on gets
+        # replaced by the column
+        adv_extra_fields = self.config.algorithm.get("adv_extra_fields", [])
+        reserved_fields = _TRAINER_OWNED_TQ_FIELDS | set(fields) | set(adv_extra_fields)
         for key in rm_output.meta_info.get("reward_extra_keys", []):
             if key in reserved_fields:
                 logger.warning(f"reward_extra_key '{key}' collides with a trainer-owned field; dropping the column")
