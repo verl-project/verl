@@ -16,8 +16,10 @@ from verl.utils.distributed.device import is_torch_npu_available
 
 from .base import (
     CheckpointEngine,
+    CheckpointEngineAbortedError,
     CheckpointEngineManager,
     CheckpointEngineRegistry,
+    CheckpointEngineStallError,
     CheckpointEngineWorker,
     ColocatedCheckpointEngine,
     RolloutPoolHandle,
@@ -26,7 +28,9 @@ from .base import (
 
 __all__ = [
     "CheckpointEngine",
+    "CheckpointEngineAbortedError",
     "CheckpointEngineRegistry",
+    "CheckpointEngineStallError",
     "TensorMeta",
     "ColocatedCheckpointEngine",
     "CheckpointEngineManager",
