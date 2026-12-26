@@ -42,6 +42,8 @@ from verl.utils.tensor.torch_functional import allgather_dict_tensors
 
 __all__ = ["DataProto", "union_tensor_dict"]
 
+logger = logging.getLogger(__name__)
+
 with contextlib.suppress(Exception):
     tensordict.set_lazy_legacy(False).set()
     if parse_version(tensordict.__version__) < parse_version("0.10.0"):
@@ -220,26 +222,38 @@ def align_reward_extra_infos(data: list["DataProto"]) -> list[str]:
     A name that some shard owns as a rollout column (present in its ``non_tensor_batch``
     without being advertised as a reward key) is not a reward diagnostic: it keeps its
     rollout values untouched and is excluded from the returned key set, so the concatenated
-    column is never advertised as mixed-source reward data. Every shard still carries a
-    column for such a name (None-filled where missing) so the concatenation stays
-    length-consistent. Returns the publishable global union in first-seen order.
+    column is never advertised as mixed-source reward data. Shards that carried the name as
+    a reward diagnostic get their column reset to missing values, so the unadvertised
+    column contains only rollout-owned values or None fills and a rollout consumer never
+    sees scorer rows under a rollout-owned name. Every shard still carries a column for
+    such a name (None-filled where missing) so the concatenation stays length-consistent.
+    Returns the publishable global union in first-seen order.
     """
     keys = list(dict.fromkeys(key for d in data for key in d.meta_info.get("reward_extra_keys", [])))
+    advertised_per_shard = [set(d.meta_info.get("reward_extra_keys", [])) for d in data]
     rollout_owned = set()
-    for d in data:
-        advertised = set(d.meta_info.get("reward_extra_keys", []))
+    for d, advertised in zip(data, advertised_per_shard):
         rollout_owned |= set(d.non_tensor_batch) - advertised
     published_keys = [key for key in keys if key not in rollout_owned]
-    for d in data:
+    for d, advertised in zip(data, advertised_per_shard):
         d.meta_info.pop("reward_extra_keys", None)
         for key in keys:
             if key not in d.non_tensor_batch:
                 d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
                 d.non_tensor_batch[key][:] = None
         # rollout-owned names keep their owning shard's values; shards without the column
-        # get a None fill so the concatenation stays length-consistent
+        # get a None fill so the concatenation stays length-consistent, and shards that
+        # carried a rollout-owned name as a reward diagnostic get their column reset to
+        # missing values so the column stays purely rollout-owned
         for key in rollout_owned:
             if key not in d.non_tensor_batch:
+                d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
+                d.non_tensor_batch[key][:] = None
+            elif key in advertised:
+                logger.warning(
+                    f"reward_extra_info key {key!r} collides with a rollout-owned column; "
+                    "dropping the scorer-provided values"
+                )
                 d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
                 d.non_tensor_batch[key][:] = None
     for key in keys:

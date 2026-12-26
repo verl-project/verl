@@ -173,6 +173,7 @@ def test_align_reward_extra_infos_excludes_rollout_owned_names():
     assert keys == ["acc"]
     assert "reward_extra_keys" not in a.meta_info and "reward_extra_keys" not in b.meta_info
     assert a.non_tensor_batch["quality"].tolist() == ["good", "bad"]  # rollout values untouched
+    assert b.non_tensor_batch["quality"].tolist() == [None, None]  # scorer values reset to missing
     merged = DataProto.concat([a, b])  # every shard carries the column, so concat succeeds
     assert merged.batch["rm_scores"].shape[0] == 4
 
