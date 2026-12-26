@@ -596,11 +596,13 @@ class vLLMColocateWorkerExtension:
         if source is not None and pc.tensor_parallel_size > 1:
             if source.pending:
                 out["slices_pending"] = True
-            elif slices := source.slices:
+            slices = source.slices
+            self._rank_local_names = frozenset(slices)
+            if slices:
                 out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
                 out["slices"] = slices
-                source.fixed_manifest = True
-                self._rank_local_names = frozenset(slices)
+                if not source.pending:
+                    source.fixed_manifest = True
         return out
 
     def _has_unpreserved_device_engram(self) -> bool:

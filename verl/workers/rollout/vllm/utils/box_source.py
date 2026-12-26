@@ -31,14 +31,15 @@ def create_box_source(model: torch.nn.Module, cfg, *, for_layout: bool, is_engra
         return None
 
     extra = getattr(cfg, "additional_config", None)
-    if (
+    native = (
         isinstance(extra, Mapping)
         and extra.get("use_load_plan", False)
         and is_cuda_available
         and not is_npu_available
         and torch.version.hip is None
         and not is_engram
-    ):
+    )
+    if native:
         from vllm.model_executor.model_loader.reload import check_plannable
 
         try:
@@ -46,24 +47,26 @@ def create_box_source(model: torch.nn.Module, cfg, *, for_layout: bool, is_engra
         except RuntimeError as exc:
             logger.warning("Skipping vLLM load plan: %s", exc)
             return None
-        return PlanLoadsSource(model)
 
+    bake_source = None
+    model_path = getattr(getattr(cfg, "model_config", None), "model", None)
     if (
         for_layout
         and cfg.parallel_config.tensor_parallel_size > 1
         and cfg.parallel_config.pipeline_parallel_size == 1
         and cfg.quant_config is None
-        and os.path.isdir(cfg.model_config.model)
+        and model_path
+        and os.path.isdir(model_path)
     ):
         from vllm.model_executor.model_loader.reload import direct
 
         from verl.workers.rollout.rank_local_bake import RankLocalBakeSource, bake
 
         # vLLM 0.35 tracks direct writes by parameter name. 0.34 has no hook.
-        return RankLocalBakeSource(
-            model, bake(model, cfg.model_config.model), mark_loaded=getattr(direct, "mark_loaded", None)
+        bake_source = RankLocalBakeSource(
+            model, bake(model, model_path), mark_loaded=getattr(direct, "mark_loaded", None)
         )
-    return None
+    return PlanLoadsSource(model, warmup=bake_source) if native else bake_source
 
 
 class LoadPlanError(RuntimeError):
@@ -79,8 +82,9 @@ class PlanLoadsSource(BoxSource):
 
     name = "plan_loads"
 
-    def __init__(self, model: torch.nn.Module, metadata=()):
+    def __init__(self, model: torch.nn.Module, metadata=(), *, warmup: BoxSource | None = None):
         super().__init__(model)
+        self._warmup = warmup
         self.metadata = {meta.name: meta for meta in metadata}
         self.plan = None
         self.fixed_manifest = bool(self.metadata)
@@ -90,6 +94,32 @@ class PlanLoadsSource(BoxSource):
         self._targets = {}
         self._learning = {}
         self._invalidated = False
+
+    @property
+    def slices(self) -> dict:
+        # Only advertise committed native destinations, including after a failed reload.
+        if self.pending and not self.fixed_manifest:
+            return self._warmup.slices if self._warmup is not None else {}
+        return super().slices
+
+    def apply(self, weights: list[Weight], names: frozenset[str] | None = None) -> list[Weight]:
+        if self._warmup is None:
+            return super().apply(weights, names)
+
+        from vllm.distributed.weight_transfer.base import ParamMeta
+
+        # The sender still uses the baked boxes during the trace update. Record
+        # checkpoint shapes, not TP-local shapes, for slices consumed before load_weights.
+        for name, tensor in weights:
+            box = self._warmup.boxes.get(name)
+            if box is None or (names is not None and name not in names):
+                continue
+            shape = self._warmup.full_shapes[name]
+            local_shape = tuple(length for _, length in box)
+            if tensor.shape not in (shape, local_shape):
+                raise LoadPlanError(f"Unexpected warm-up shape for {name}: {tuple(tensor.shape)}")
+            self._learning[name] = ParamMeta(name, tensor.dtype, shape)
+        return self._warmup.apply(weights, names)
 
     def begin(self) -> None:
         from vllm.model_executor.model_loader.reload import plan_loads
@@ -185,4 +215,5 @@ class PlanLoadsSource(BoxSource):
             return
         self._learning.clear()
         self._layout = self._next_layout
+        self._warmup = None
         self.pending = False

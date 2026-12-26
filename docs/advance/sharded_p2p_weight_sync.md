@@ -142,17 +142,21 @@ With vLLM 0.35 CUDA Direct Reload, opt into ``PlanLoadsSource`` with
 ``+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.use_load_plan=true``.
 Use a stable checkpoint stream. This option defaults to off.
 
-1. The first update loads whole tensors and records names, shapes and dtypes across buckets.
-2. The next update traces the loader after ``start_reload`` and loads whole tensors with
-   ``load_planned``. Both updates use the ordinary reload lifecycle.
-3. Before the third update, the trainer can negotiate TP slices using the existing layout digest.
+1. When the worker can bake TP slices from local safetensors, the trainer can send those
+   slices from the first update. Other tensors travel whole. The worker records checkpoint
+   names, original shapes and received dtypes across buckets.
+2. The next update keeps the same wire layout while vLLM traces the loader after
+   ``start_reload``. The worker uses ``load_planned`` for whole tensors. Without a usable
+   bake, both warm-up updates use whole tensors.
+3. After ``finish_reload`` succeeds, the third update negotiates native slices using the
+   existing layout digest. Until then, ``slices_pending`` keeps layout discovery active.
    A single rectangular 1-D or 2-D slice with one writable view can travel directly.
    Multi-target writes and other unsupported slices still receive whole tensors.
    P2P has no per-name skip marker, so vLLM skips unused names on receipt.
 
 The worker rebinds views if storage moves. Changed boxes require restarting weight sync.
-Before slices are advertised, a change to whole-tensor metadata sends the affected and remaining
-buckets through the regular loader. The worker then learns a fresh manifest. Once slices are
+Before native slices are advertised, a change to whole-tensor metadata sends the affected and remaining
+buckets through the regular loader. The worker then learns a fresh manifest. Once native slices are
 advertised, a checkpoint dtype or shape change requires restarting weight sync. The destination
 dtype can still differ from the checkpoint dtype when the native plan calls for a conversion.
 If ``check_plannable`` rejects the requested plan (for example, under Layerwise Reload), the

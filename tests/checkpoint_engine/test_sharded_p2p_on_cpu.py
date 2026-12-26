@@ -280,8 +280,9 @@ def test_sharded_p2p_rank_local_tp2_and_buffer_growth(num_trainers: int):
             e.close()
 
 
-def test_sharded_p2p_refreshes_pending_slices_once_ready():
-    """Switch the same peers from whole tensors to TP slices and cache the final layout."""
+@pytest.mark.parametrize("warmup_slices", [False, True])
+def test_sharded_p2p_refreshes_pending_slices_once_ready(warmup_slices):
+    """Switch the same peers from whole tensors or baked slices to the final TP layout."""
     from unittest.mock import AsyncMock
 
     from verl.checkpoint_engine.base import CheckpointEngineWorker
@@ -292,6 +293,9 @@ def test_sharded_p2p_refreshes_pending_slices_once_ready():
     workers = []
     for rank, gen in enumerate(gens):
         pending = RolloutLayout(tp_size=2, tp_rank=rank, slices_pending=True)
+        if warmup_slices:
+            pending.wire_formats = ["named_tensors", "rank_local_named_tensors"]
+            pending.slices = {"proj.weight": {"full_shape": [8, 8], "box": [[rank * 4, 4], [0, 8]]}}
         ready = RolloutLayout(
             tp_size=2,
             tp_rank=rank,
@@ -305,11 +309,13 @@ def test_sharded_p2p_refreshes_pending_slices_once_ready():
             for worker in workers:
                 asyncio.run(CheckpointEngineWorker.fetch_rollout_layout(worker))
             metrics, received = asyncio.run(_run_sync_round(trainers, models, gens, step=step))
-            assert metrics[0]["checkpoint_engine/rank_local"] == float(step >= 2)
+            assert metrics[0]["checkpoint_engine/rank_local"] == float(warmup_slices or step >= 2)
             for rank, weights in enumerate(received):
                 expected = full["proj.weight"]
                 if step >= 2:
                     expected = expected[:, rank * 4 : rank * 4 + 4]
+                elif warmup_slices:
+                    expected = expected[rank * 4 : rank * 4 + 4, :]
                 assert torch.equal(weights["proj.weight"], expected)
         assert all(worker.server_adapter.get_weight_ownership.await_count == 3 for worker in workers)
     finally:

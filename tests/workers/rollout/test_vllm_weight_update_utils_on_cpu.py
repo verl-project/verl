@@ -1133,8 +1133,9 @@ def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local, i
     )
 
 
-def test_ipc_load_plan_switches_from_whole_to_rank_local(monkeypatch):
-    """Two full updates learn and trace the manifest before P2P can send TP slices."""
+@pytest.mark.parametrize("warmup_slices", [False, True])
+def test_ipc_load_plan_switches_to_native_slices(monkeypatch, tmp_path, warmup_slices):
+    """Learn full metadata from either baked TP slices or a whole-tensor stream."""
     events = []
     _install_fake_reload(monkeypatch, events)
     monkeypatch.setattr(_vllm_rollout_utils.vllm_box_source, "is_cuda_available", True)
@@ -1162,6 +1163,15 @@ def test_ipc_load_plan_switches_from_whole_to_rank_local(monkeypatch):
     cfg.model_config = None
     cfg.additional_config = {"use_load_plan": True}
     cfg.parallel_config = types.SimpleNamespace(tensor_parallel_size=3, pipeline_parallel_size=1)
+    if warmup_slices:
+        from verl.workers.rollout import rank_local_bake
+
+        cfg.model_config = types.SimpleNamespace(model=str(tmp_path))
+        baked = rank_local_bake.RankLocalPlan(
+            slices={"a": {"full_shape": [6], "box": [[4, 2]]}},
+            scatters={"a": rank_local_bake.Scatter("a", 0, (2,), (1,))},
+        )
+        monkeypatch.setattr(rank_local_bake, "bake", Mock(return_value=baked))
     monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
 
     def plan_loads(target, metadata):
@@ -1203,10 +1213,15 @@ def test_ipc_load_plan_switches_from_whole_to_rank_local(monkeypatch):
 
     monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
     dtype = torch.float32
+    if warmup_slices:
+        worker.get_weight_ownership()
+        with pytest.raises(RuntimeError, match="Unexpected warm-up shape for a"):
+            worker._box_source.apply([("a", torch.zeros(3))])
+        direct.mark_loaded.assert_not_called()
     for value, expected in enumerate(
         [
-            ["normal", "normal"],
-            ["plan", "planned", "planned"],
+            ["normal"] if warmup_slices else ["normal", "normal"],
+            ["plan", "planned"] if warmup_slices else ["plan", "planned", "planned"],
             ["planned"],
             ["plan", "planned"],
             ["planned", "planned"],  # trainer negotiated whole tensors
@@ -1214,11 +1229,12 @@ def test_ipc_load_plan_switches_from_whole_to_rank_local(monkeypatch):
         start=1,
     ):
         layout = worker.get_weight_ownership()
-        if value <= 2:
-            assert layout["slices_pending"] and "slices" not in layout
+        assert layout.get("slices_pending", False) == (value <= 2)
+        if value <= 2 and not warmup_slices:
+            assert "slices" not in layout
         else:
             assert layout["slices"] == {"a": {"full_shape": [6], "box": [[4, 2]]}}
-        sliced = value in (3, 4)
+        sliced = "slices" in layout and value != 5
         if value == 4:
             model.a.data = model.a.data.clone()
         events.clear()
@@ -1235,7 +1251,9 @@ def test_ipc_load_plan_switches_from_whole_to_rank_local(monkeypatch):
         with pytest.raises(RuntimeError, match=reason):
             worker.update_weights_from_ipc()
         assert events == ["start_reload"]  # No later loads or finish_reload.
-    assert direct.mark_loaded.call_count == 2
+    if warmup_slices:
+        rank_local_bake.bake.assert_called_once_with(model, str(tmp_path))
+    assert direct.mark_loaded.call_count == (4 if warmup_slices else 2)
     direct.mark_loaded.assert_called_with(model, "a")
 
 
@@ -1373,6 +1391,7 @@ def test_load_plan_retry_traces_again_and_relearns_changed_manifest(monkeypatch)
     source.begin()
     source.load_weights(weights)
     # finish_reload failed. No end(), and the retry has the same backing storage.
+    assert source.pending and not source.slices
     offset = 2
     source.begin()
     assert reload.plan_loads.call_count == 2
