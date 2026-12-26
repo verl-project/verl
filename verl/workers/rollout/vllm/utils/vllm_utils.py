@@ -479,6 +479,47 @@ class vLLMColocateWorkerExtension:
             loaded_buffers = self._apply_buffer_updates_all_models(buffer_updates, named_buffers)
             logger.info(f"vLLM load weights, loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}")
 
+    def get_ep_local_export_layout(self):
+        """Collect receiver ownership before Actor generators enter DTensor collectives."""
+        from vllm.distributed import get_ep_group
+        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+        group = get_ep_group()
+        if group.world_size != 8:
+            return None
+        record = None
+        modules = [m for m in self.model_runner.get_model().modules() if isinstance(m, RoutedExperts)]
+        config = self.model_runner.vllm_config
+        if (
+            len(modules) == 40
+            and not config.parallel_config.enable_eplb
+            and not config.speculative_config
+            and not config.lora_config
+        ):
+            ids = None
+            for mod in modules:
+                if (
+                    getattr(mod, "dynamic_eplb", False)
+                    or mod.moe_config.num_experts != 256
+                    or mod.moe_config.num_logical_experts != 256
+                    or mod.moe_config.tp_size != 1
+                ):
+                    break
+                expert_map = getattr(mod, "expert_map", None)
+                if expert_map is None or expert_map.shape != (256,):
+                    break
+                local = (expert_map >= 0).nonzero(as_tuple=True)[0].tolist()
+                if ids is not None and local != ids:
+                    break
+                ids = local
+            else:
+                record = (self._get_zmq_handle(), ids)
+        records = [None] * group.world_size
+        torch.distributed.all_gather_object(records, record, group=group.cpu_group)
+        # The DP client returns results only from the first engine. Each of
+        # those TP workers now has the complete cross-DP layout.
+        return records
+
     def _get_zmq_handle(self) -> str:
         """Get ZMQ handle for communication.
 

@@ -190,6 +190,41 @@ class ServerAdapter(BaseRollout):
         future = self.server_handle.collective_rpc.remote(method, timeout=timeout, args=args, kwargs=kwargs)
         return future if non_block else await future
 
+    async def get_ep_local_export_ids(self):
+        import asyncio
+
+        from verl.workers.engine.fsdp.expert_export import validate_layout
+
+        dist = torch.distributed
+        if (
+            dist.get_world_size() != 8
+            or self.config.expert_parallel_size != 8
+            or (self.config.tensor_model_parallel_size, self.config.data_parallel_size) not in ((4, 2), (2, 4), (1, 8))
+            or self.config.pipeline_model_parallel_size != 1
+            or self._pd_role is not None
+        ):
+            return None
+
+        endpoints = [None] * 8
+        dist.all_gather_object(endpoints, self.zmq_handle)
+        result = [None, None]
+        if dist.get_rank() == 0:
+            try:
+                reports = await asyncio.wait_for(
+                    self._execute_method("get_ep_local_export_layout", timeout=60), timeout=75
+                )
+                if reports:
+                    result[0] = validate_layout(reports[0], endpoints)
+                if result[0] is None:
+                    logger.warning("EP-local export: incomplete or unsupported ownership; sending full expert weights")
+            except Exception as exc:
+                result[1] = f"{type(exc).__name__}: {exc}"
+        dist.broadcast_object_list(result, src=0)
+        layout, error = result
+        if error is not None:
+            raise RuntimeError(f"EP-local export layout query failed on rank 0: {error}")
+        return None if layout is None else layout[self.zmq_handle]
+
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.
 

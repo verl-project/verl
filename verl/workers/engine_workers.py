@@ -911,8 +911,24 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         # 2. determine if we need a base weight sync (adapter path only)
+        export_kwargs = {}
+        if (
+            getattr(self.config.rollout, "ep_local_expert_export", False)
+            and getattr(self.actor.engine.engine_config, "strategy", None) == "fsdp_turbo"
+            and self.config.rollout.name == "vllm"
+            and getattr(self.actor.engine, "_rollout_weight_quantizer", None) is not None
+            and self.actor.engine.model_config.hf_config.model_type == "qwen3_5_moe"
+        ):
+            export_kwargs["local_expert_ids"] = await self.rollout.get_ep_local_export_ids()
+            ids = export_kwargs["local_expert_ids"]
+            logger.info(
+                "EP_LOCAL_EXPORT rank=%s experts=%s first=%s",
+                torch.distributed.get_rank(),
+                len(ids) if ids else "full",
+                ids[0] if ids else None,
+            )
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
+            layered_summon=self.layered_summon, base_sync_done=True, **export_kwargs
         )
 
         do_lora_base_sync = (

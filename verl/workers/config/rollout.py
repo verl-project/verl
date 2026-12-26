@@ -460,6 +460,8 @@ class RolloutConfig(BaseConfig):
     quantization: RolloutQuantizationConfig = field(default_factory=RolloutQuantizationConfig)
 
     enable_rollout_routing_replay: bool = False
+    ep_local_expert_export: bool = False
+    mxfp8_export_bf16: bool = False
     moe_load_balance_metrics_interval: int = 0
 
     enable_sleep_mode: bool = True
