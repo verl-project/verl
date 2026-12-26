@@ -1,0 +1,42 @@
+# Target class for this configuration
+_target_: verl.workers.config.VeOmniOmniEngineConfig
+
+strategy: veomni_omni
+
+# SeedOmni per-module config & training graph (YAML path or inline dict/list; e.g. examples/veomni_omni/)
+modules_config: null
+train_graph: null
+primary_backbone_module: null
+text_encoder_module: null
+module_overrides: {}
+
+param_offload: false
+optimizer_offload: false
+forward_only: false
+
+fsdp_scope: module
+
+seed: 42
+full_determinism: false
+mixed_precision: true
+init_device: meta
+enable_full_shard: true
+enable_fsdp_offload: false
+enable_reentrant: false
+forward_prefetch: true
+broadcast_model_weights_from_rank0: false
+extra_parallel_stream_load: true
+
+enable_async_activation_offload: false
+activation_offload_modules: []
+activation_offload_host_cache_limit_gb: 4.0
+
+pad_to_length: false
+pad_to_length_bucket: 1024
+entropy_from_logits_with_chunking: false
+entropy_from_logits_chunk_size: 2048
+load_checkpoint_path: null
+
+router_replay:
+  _target_: verl.workers.config.EngineRouterReplayConfig
+  mode: disabled

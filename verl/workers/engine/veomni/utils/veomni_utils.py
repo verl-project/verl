@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import gc
 import json
 import os
 
@@ -83,6 +84,7 @@ def offload_veomni_model_to_cpu(model, empty_cache: bool = True):
 
     model.reshard()
     model.cpu()
+    gc.collect()
     if empty_cache:
         get_torch_device().empty_cache()
 
@@ -91,6 +93,11 @@ def offload_veomni_model_to_cpu(model, empty_cache: bool = True):
 def load_veomni_model_to_gpu(model):
     device = get_device_id()
     model.to(device)
+    try:
+        from veomni.distributed.fsdp2.low_precision_all_gather import reattach_low_precision_all_gather
+    except ImportError:
+        return
+    reattach_low_precision_all_gather(model)
 
 
 @torch.no_grad()
