@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -31,6 +32,7 @@ import transfer_queue as tq
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 
+from verl.trainer.ppo.v1 import streaming_dataloader as streaming_dataloader_module
 from verl.trainer.ppo.v1 import tq_schema
 from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader, StreamingDataloaderAsync
 from verl.utils.tensor import tensordict_utils as tu
@@ -1307,3 +1309,97 @@ def test_register_prompts_marks_pending_groups(tq_init, trainer_mode, persists_f
             assert list(stored["index"]) == [0, 1]
     finally:
         tq.kv_clear(keys=uids, partition_id="train")
+
+
+# --------------------------------------------------------------------------- #
+# Dead rollout worker detection.
+# --------------------------------------------------------------------------- #
+
+
+def _worker_handle(actor_id_hex: str) -> SimpleNamespace:
+    return SimpleNamespace(_ray_actor_id=SimpleNamespace(hex=lambda: actor_id_hex))
+
+
+def _manager(workers) -> SimpleNamespace:
+    return SimpleNamespace(agent_loop_workers=workers)
+
+
+def _run_sample_with_timeout(rb: StreamingDataloader, *, global_steps: int, partition_id: str, batch_size: int):
+    async def run():
+        try:
+            return await asyncio.wait_for(
+                rb.sample(global_steps, batch_size, partition_id),
+                timeout=2.0,
+            )
+        finally:
+            task = getattr(rb, "_coordinator_task", None)
+            if task is not None:
+                task.cancel()
+
+    return asyncio.run(run())
+
+
+def test_first_dead_rollout_worker_reports_only_dead_actors(monkeypatch):
+    workers = [_worker_handle("a0"), _worker_handle("a1"), SimpleNamespace()]
+    monkeypatch.setattr(
+        streaming_dataloader_module,
+        "_query_ray_actor_states",
+        lambda: {"a0": "ALIVE", "a1": "RESTARTING"},
+    )
+    assert streaming_dataloader_module._first_dead_rollout_worker(workers) is None
+
+    monkeypatch.setattr(
+        streaming_dataloader_module,
+        "_query_ray_actor_states",
+        lambda: {"a0": "ALIVE", "a1": "DEAD"},
+    )
+    assert streaming_dataloader_module._first_dead_rollout_worker(workers) == 1
+    assert streaming_dataloader_module._first_dead_rollout_worker([]) is None
+    assert streaming_dataloader_module._first_dead_rollout_worker([SimpleNamespace()]) is None
+
+
+def test_sync_sample_raises_when_rollout_worker_died(monkeypatch):
+    rb = _make_rb()
+    rb.agent_loop_manager = _manager([_worker_handle("a0"), _worker_handle("a1")])
+    # No terminal prompts: without the liveness check this poll loop never exits.
+    rb._poll_and_evict = lambda *args: (set(), {}, 0, 0)
+    monkeypatch.setattr(
+        streaming_dataloader_module,
+        "_query_ray_actor_states",
+        lambda: {"a0": "ALIVE", "a1": "DEAD"},
+        raising=False,
+    )
+
+    with pytest.raises(RuntimeError, match=r"Rollout worker 1 of 2 died, its in-flight prompts will never finish"):
+        _run_sample_with_timeout(rb, global_steps=0, partition_id="val", batch_size=1)
+
+
+@pytest.mark.parametrize("partition_id", ["train", "val"])
+def test_async_sample_raises_when_rollout_worker_died(monkeypatch, partition_id):
+    rb = _make_rb(trainer_mode="colocate_async")
+    rb.agent_loop_manager = _manager([_worker_handle("a0"), _worker_handle("a1")])
+    rb._train_state_ready = True
+    rb._coordinator_exit_delay_s = 60
+    # No terminal prompts: without the liveness check the request is never served.
+    rb.poll_once = lambda *args: (set(), {}, False)
+    rb._refill_to_watermark = lambda: 0
+    monkeypatch.setattr(
+        streaming_dataloader_module,
+        "_query_ray_actor_states",
+        lambda: {"a0": "DEAD", "a1": "ALIVE"},
+        raising=False,
+    )
+
+    with pytest.raises(RuntimeError, match=r"Rollout worker 0 of 2 died, its in-flight prompts will never finish"):
+        _run_sample_with_timeout(rb, global_steps=0, partition_id=partition_id, batch_size=1)
+
+
+def test_async_coordinator_skips_background_work_when_worker_died(monkeypatch):
+    rb = _make_rb(trainer_mode="colocate_async")
+    rb.agent_loop_manager = _manager([_worker_handle("a0")])
+    rb._train_state_ready = True
+    monkeypatch.setattr(streaming_dataloader_module, "_query_ray_actor_states", lambda: {"a0": "DEAD"}, raising=False)
+    rb.poll_once = lambda *args: pytest.fail("poll_once should not run with a dead rollout worker")
+    rb._refill_to_watermark = lambda: pytest.fail("refill should not run with a dead rollout worker")
+
+    rb._coordinator_step()
