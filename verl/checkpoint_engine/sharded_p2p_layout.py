@@ -955,9 +955,10 @@ def merge_box_plans(plans: Iterable[dict[str, list[BoxWriteSlice]]]) -> dict[str
 # Generator ownership filter (EP experts, PP layer range)
 # ---------------------------------------------------------------------------
 
-# decoder layers only (model.layers.N, model.language_model.layers.N, language_model.model.layers.N):
-# a vision tower's encoder.layers.N is not pipeline-split with them
-_LAYER_RE = re.compile(r"(?:^|\.)(?:model|language_model)\.layers\.(\d+)\.")
+# decoder layers only (model.layers.N, model.language_model.layers.N, language_model.model.layers.N, and at the
+# start of a name layers.N, backbone.layers.N, transformer.h.N): a vision tower's encoder.layers.N is not
+# pipeline-split with them
+_LAYER_RE = re.compile(r"(?:(?:^|\.)(?:model|language_model)\.layers|^(?:backbone\.)?layers|^transformer\.h)\.(\d+)\.")
 _EXPERT_RE = re.compile(r"\.experts\.(\d+)\.")
 
 

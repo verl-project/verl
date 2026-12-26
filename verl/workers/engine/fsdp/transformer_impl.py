@@ -36,7 +36,12 @@ from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
+from verl.utils.tensor.model import (
+    convert_weight_keys,
+    convert_weight_layout,
+    extract_multi_modal_inputs,
+    record_checkpoint_sources,
+)
 from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
@@ -276,6 +281,10 @@ class FSDPEngine(BaseEngine):
             trust_remote_code=self.model_config.trust_remote_code,
         )
 
+    def _record_checkpoint_sources(self, module):
+        """Let the weight sync and the HF export send the names and shapes of the checkpoint."""
+        record_checkpoint_sources(module, self.model_config.local_path)
+
     def _build_module(self, model_cls=None):
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
@@ -320,6 +329,7 @@ class FSDPEngine(BaseEngine):
                     model_config=self.model_config.hf_config,
                     trust_remote_code=self.model_config.trust_remote_code,
                 )
+            self._record_checkpoint_sources(module)
 
             use_liger = self.model_config.use_liger
             # Apply Liger kernel; disable fused_linear_cross_entropy (conflicts with verl's forward patching)
@@ -895,6 +905,25 @@ class FSDPEngine(BaseEngine):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.optimizer)
 
+    def _warn_about_sharded_names(self, params, model):
+        """Say so when a sharded export differs from the checkpoint: rollout engines may skip names they do not know."""
+        checkpoint_sources = getattr(model, "_checkpoint_sources", {})
+        if not checkpoint_sources or self.rank != 0 or getattr(self, "_warned_about_sharded_names", False):
+            return
+        for name, param in params.items():
+            sources = checkpoint_sources.get(name, {})
+            packed = torch.empty(param.shape, device="meta")
+            # the receivers name packed experts like unfuse_moe_params
+            sent = [sent_name for sent_name, _ in unfuse_moe_params([(name, packed)], model.config.model_type)]
+            if sources and name not in sources and set(sent) != set(sources):
+                logger.warning(
+                    f"Sharded and delta weight syncs send {sent[0]!r}, which the checkpoint has as "
+                    f"{next(iter(sources))!r}. Please make sure that the rollout engine loads such names, or use a "
+                    "checkpoint_engine.backend that sends full tensors, e.g. 'naive'."
+                )
+                self._warned_about_sharded_names = True
+                return
+
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* FSDP shard
         ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
@@ -910,7 +939,9 @@ class FSDPEngine(BaseEngine):
         if _needs_staging and not self._uses_fsdp2_cpu_offload_policy:
             load_fsdp_model_to_gpu(self.module)
         params = self.module.state_dict()
-        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+        model = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        params = convert_weight_keys(params, model)
+        self._warn_about_sharded_names(params, model)
         if _needs_staging and self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
 
@@ -1020,7 +1051,7 @@ class FSDPEngine(BaseEngine):
         else:
             params = self.module.state_dict()
 
-        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+        params = convert_weight_keys(params, peft_model)
 
         log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
         if self._is_offload_param and not _skip_staging:
@@ -1038,6 +1069,7 @@ class FSDPEngine(BaseEngine):
                 )
                 for name, param in params.items()
             )
+            per_tensor_param = convert_weight_layout(per_tensor_param, peft_model, params)
             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
@@ -1057,10 +1089,11 @@ class FSDPEngine(BaseEngine):
         device = get_device_id()
         try:
             with merged_lora_context(self.module, backup_adapters=True):
+                peft_model = getattr(self.module, "_fsdp_wrapped_module", self.module)
                 params = normalize_peft_param_name(self.module.state_dict())
-                params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
-                for name, param in params.items():
-                    yield (
+                params = convert_weight_keys(params, peft_model)
+                merged_params = (
+                    (
                         name,
                         param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
                         if isinstance(param, DTensor)
@@ -1068,6 +1101,9 @@ class FSDPEngine(BaseEngine):
                         # senders may flush after the restore has already run
                         else param.detach().clone(),
                     )
+                    for name, param in params.items()
+                )
+                yield from convert_weight_layout(merged_params, peft_model, params)
         finally:
             log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
             if self._is_offload_param:
