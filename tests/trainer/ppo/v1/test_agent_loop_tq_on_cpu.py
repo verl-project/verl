@@ -360,3 +360,95 @@ def test_prompt_outer_exception_writes_failure_status(monkeypatch):
         ]
 
     asyncio.run(run())
+
+
+def test_cancelled_prompt_settles_sessions_and_writes_failure(monkeypatch):
+    async def run():
+        worker_cls = AgentLoopWorkerTQ.__ray_metadata__.modified_class
+        worker = object.__new__(worker_cls)
+        worker.config = SimpleNamespace(
+            actor_rollout_ref=SimpleNamespace(
+                rollout=SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=1)),
+            )
+        )
+        puts = []
+
+        async def put(**kwargs):
+            puts.append(kwargs)
+
+        async def agent_loop(*_args, **_kwargs):
+            await asyncio.sleep(10)
+
+        worker._run_agent_loop = agent_loop
+        monkeypatch.setattr(agent_loop_tq.tq, "async_kv_put", put)
+
+        prompt_task = asyncio.create_task(
+            worker._run_prompt(
+                prompt={"uid": "prompt", "__rollout_n__": 2},
+                sampling_params={},
+                trajectory={"validate": False},
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert puts[0] == {"key": "prompt", "partition_id": "train", "tag": {"status": "running"}}
+        assert len(puts) == 3  # running + two sessions running
+
+        prompt_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prompt_task
+
+        # Cancelling the gather cancels the sessions; each one publishes its
+        # terminal marker, and the prompt itself ends in "failure" instead of
+        # staying "running" forever.
+        assert puts[-1] == {"key": "prompt", "partition_id": "train", "tag": {"status": "failure"}}
+        session_puts = [p for p in puts[1:-1] if p["key"] != "prompt"]
+        assert {p["tag"]["status"] for p in session_puts} == {"running", "failure"}
+
+    asyncio.run(run())
+
+
+def test_cancelled_session_writes_terminal_marker(monkeypatch):
+    async def run():
+        worker_cls = AgentLoopWorkerTQ.__ray_metadata__.modified_class
+        worker = object.__new__(worker_cls)
+        puts = []
+
+        async def put(**kwargs):
+            puts.append(kwargs)
+
+        async def agent_loop(*_args, **_kwargs):
+            await asyncio.sleep(10)
+
+        worker._run_agent_loop = agent_loop
+        monkeypatch.setattr(agent_loop_tq.tq, "async_kv_put", put)
+
+        task = asyncio.create_task(
+            worker._run_session(
+                uid="prompt",
+                session_id=0,
+                partition_id="train",
+                sampling_params={},
+                trajectory={},
+                trace=False,
+                prompt={},
+            )
+        )
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert puts == [
+            {
+                "key": "prompt_0",
+                "partition_id": "train",
+                "tag": {"is_session": True, "status": "running", "session_id": 0},
+            },
+            {
+                "key": "prompt_0",
+                "partition_id": "train",
+                "tag": {"is_session": True, "status": "failure", "session_id": 0},
+            },
+        ]
+
+    asyncio.run(run())
