@@ -219,6 +219,9 @@ class LLMServerClient:
             # frames -- dropping video beats sending SGLang tensors it cannot parse. vLLM keeps the
             # frames and never enters this branch. Neither server signature accepts **kwargs, so pop.
             mm_processor_output = kwargs.pop("mm_processor_output", None)
+            multi_modal_uuids = kwargs.pop("multi_modal_uuids", None)
+            if multi_modal_uuids is not None and self.config.actor_rollout_ref.rollout.name == "vllm":
+                multimodal_kwargs["multi_modal_uuids"] = multi_modal_uuids
             if self.config.actor_rollout_ref.rollout.name == "sglang":
                 video_data = mm_processor_output
             # priority is only supported by vLLM rollout server.

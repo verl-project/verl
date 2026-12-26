@@ -177,3 +177,48 @@ lora:
   # On by default to match the actor side. vLLM ignores this for models that
   # do not opt in, so it is safe for text-only models. Set False to opt out.
   enable_tower_connector_lora: True
+
+# Shared frozen vision encoder (encode images once per prompt, reuse in rollout & training)
+shared_vision_encoder:
+
+  _target_: verl.workers.config.SharedVisionEncoderConfig
+
+  # Whether to enable shared vision encoding across rollout and training
+  enable: False
+
+  # Number of Ray VisionEncoderService worker actors
+  num_workers: 1
+
+  # Target device for encoder workers: auto, npu, cuda, or cpu
+  device: auto
+
+  # Compute and embedding dtype: bfloat16, float16, or float32
+  dtype: bfloat16
+
+  # Whether to strip frozen vision tower from FSDP2 actor/ref models
+  strip_train_vision_tower: True
+
+  # Whether to offload vision encoder to CPU between encode calls
+  offload_to_cpu: False
+
+  # Path B-1 embedding storage mode: "transfer_queue" (deduplicated store) or "inline" (Path A)
+  storage_mode: transfer_queue
+
+  # Dedicated TransferQueue partition holding deduplicated precomputed embeddings
+  store_partition: shared_vision_embeds
+
+  # Number of micro-batches staged ahead on the dedicated NPU/CUDA copy stream
+  prefetch_depth: 2
+
+  # Per-training-worker CPU LRU cache cap (GB) for cross-stage (old_lp/ref/actor) reuse
+  worker_cache_max_gb: 4.0
+
+  # Re-attach original frozen vision tower weights when saving HF checkpoints
+  reattach_vision_on_save: True
+
+  # Path B-3: send metadata-only image_grid_thw + multi_modal_uuids to vLLM and load
+  # precomputed embeddings once per unique prompt via VerlSharedECConnector
+  vllm_ec_transfer: False
+
+  # Shared-memory directory used by VerlSharedECConnector on single-node deployments
+  ec_shared_storage_path: /dev/shm/verl_sve_ec

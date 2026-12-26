@@ -583,6 +583,30 @@ class vLLMHttpServer:
         elif self._aggregation_kv_transfer_config:
             args["kv_transfer_config"] = json.dumps(self._aggregation_kv_transfer_config)
 
+        shared_ve = getattr(self.model_config, "shared_vision_encoder", None)
+        if shared_ve is not None and getattr(shared_ve, "enable", False):
+            args.setdefault("enable_mm_embeds", True)
+            if getattr(shared_ve, "vllm_ec_transfer", False):
+                ec_storage_path = str(
+                    getattr(shared_ve, "ec_shared_storage_path", "/dev/shm/verl_sve_ec")
+                )
+                os.makedirs(ec_storage_path, exist_ok=True)
+                args.setdefault(
+                    "ec_transfer_config",
+                    json.dumps(
+                        {
+                            "ec_connector": "VerlSharedECConnector",
+                            "ec_role": "ec_consumer",
+                            "ec_connector_module_path": (
+                                "verl.experimental.shared_vision_encoder.vllm_ec_connector"
+                            ),
+                            "ec_connector_extra_config": {
+                                "shared_storage_path": ec_storage_path,
+                            },
+                        }
+                    ),
+                )
+
         RLInsightLogger.configure_vllm_tracing(args, self.replica_rank, self.config.trace)
 
         server_args = ["serve", self.model_config.local_path] + build_cli_args_from_config(args)
@@ -699,6 +723,7 @@ class vLLMHttpServer:
         video_data: Optional[list[Any]] = None,
         audio_data: Optional[list[Any]] = None,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        multi_modal_uuids: Optional[dict[str, Any]] = None,
         priority: int = 0,
         kv_transfer_params: Optional[dict] = None,
         session_id: Optional[str] = None,
@@ -813,6 +838,8 @@ class vLLMHttpServer:
         prompt_kwargs = {"prompt_token_ids": prompt_ids, "multi_modal_data": multi_modal_data}
         if mm_processor_kwargs:
             prompt_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
+        if multi_modal_uuids:
+            prompt_kwargs["multi_modal_uuids"] = multi_modal_uuids
         try:
             prompt = TokensPrompt(**prompt_kwargs)
         except TypeError:

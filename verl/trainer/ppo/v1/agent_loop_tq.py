@@ -167,6 +167,28 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             if not trajectory["validate"] and not do_sample:
                 apply_greedy_sampling_params(run_sampling_params)
 
+            precomputed_mm = await self._precompute_shared_vision(prompt)
+            if precomputed_mm is not None:
+                prompt = dict(prompt)
+                prompt["__precomputed_mm__"] = precomputed_mm
+                self._shared_ve_reused_sessions += n
+                if self._shared_ve_encode_calls <= 3 or self._shared_ve_encode_calls % 16 == 0:
+                    logger.info(
+                        "[SharedVisionEncoder] uid=%s encoded once (mode=%s, ec_transfer=%s, images=%d, tokens=%d, "
+                        "embed_mb=%.2f, encode=%.3fs, reused across n=%d rollouts; "
+                        "worker totals: encodes=%d, sessions=%d)",
+                        uid,
+                        self._shared_ve_storage_mode,
+                        bool(precomputed_mm.ec_image_uuids),
+                        precomputed_mm.num_images,
+                        precomputed_mm.num_image_tokens,
+                        precomputed_mm.nbytes / (1024 * 1024),
+                        precomputed_mm.encode_time_s,
+                        n,
+                        self._shared_ve_encode_calls,
+                        self._shared_ve_reused_sessions,
+                    )
+
             tasks = []
             for i in range(n):
                 task = asyncio.create_task(
@@ -245,8 +267,9 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             field = output.as_dict()
             field.update(kwargs)
-            # do not store raw image/video
+            # do not store raw image/video or internal precomputed helper object
             field.pop("multi_modal_data", None)
+            field.pop("__precomputed_mm__", None)
             # TODO: uniform response_mask and loss_mask
             field["loss_mask"] = field["response_mask"]
             field["input_ids"] = input_ids
@@ -254,22 +277,26 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             field["multi_modal_inputs"] = multi_modal_inputs
             fields.append(field)
             prompt_len, response_len = field["prompts"].size(0), field["responses"].size(0)
-            tags.append(
-                {
-                    "status": "success",
-                    "prompt_len": prompt_len,
-                    "response_len": response_len,
-                    "seq_len": prompt_len + response_len,
-                    # These tags are used for off-policy staleness control, if a trajectory
-                    # spans too many global steps, we need to filter it out.
-                    # global_steps: which global steps this sample is from dataloader
-                    "global_steps": kwargs["global_steps"],
-                    # min_global_steps: start generation model weights version of this trajectory
-                    "min_global_steps": field["extra_fields"].get("min_global_steps"),
-                    # max_global_steps: end generation model weights version of this trajectory
-                    "max_global_steps": field["extra_fields"].get("max_global_steps"),
-                }
-            )
+            tag_entry = {
+                "status": "success",
+                "prompt_len": prompt_len,
+                "response_len": response_len,
+                "seq_len": prompt_len + response_len,
+                # These tags are used for off-policy staleness control, if a trajectory
+                # spans too many global steps, we need to filter it out.
+                # global_steps: which global steps this sample is from dataloader
+                "global_steps": kwargs["global_steps"],
+                # min_global_steps: start generation model weights version of this trajectory
+                "min_global_steps": field["extra_fields"].get("min_global_steps"),
+                # max_global_steps: end generation model weights version of this trajectory
+                "max_global_steps": field["extra_fields"].get("max_global_steps"),
+            }
+            if isinstance(multi_modal_inputs, dict) and multi_modal_inputs.get("mm_embed_key"):
+                tag_entry["mm_embed_key"] = multi_modal_inputs["mm_embed_key"]
+            precomputed_mm = kwargs.get("__precomputed_mm__")
+            if precomputed_mm is not None and getattr(precomputed_mm, "ec_cache_key", None):
+                tag_entry["ec_cache_key"] = precomputed_mm.ec_cache_key
+            tags.append(tag_entry)
 
         await tq.async_kv_batch_put(
             keys=keys,

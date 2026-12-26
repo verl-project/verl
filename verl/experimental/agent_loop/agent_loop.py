@@ -581,11 +581,13 @@ class AgentLoopWorker:
         llm_client: LLMServerClient,
         teacher_client: dict[str, LLMServerClient] = None,
         reward_loop_worker_handles: list[ray.actor.ActorHandle] = None,
+        vision_encoder_handles: list[ray.actor.ActorHandle] = None,
     ):
         self.config = config
         self.llm_client = llm_client
         self.teacher_client = teacher_client
         self.reward_loop_worker_handles = reward_loop_worker_handles
+        self.vision_encoder_handles = vision_encoder_handles
 
         rollout_config, model_config = config.actor_rollout_ref.rollout, config.actor_rollout_ref.model
         self.rollout_config: RolloutConfig = omega_conf_to_dataclass(rollout_config)
@@ -597,6 +599,40 @@ class AgentLoopWorker:
         hf_model_type = getattr(self.model_config.hf_config, "model_type", None)
         self.hf_model_type: str | None = hf_model_type if isinstance(hf_model_type, str) else None
         self.mm_processor_kwargs = config.data.get("mm_processor_kwargs", {})
+
+        self.vision_encoder_client = None
+        self._shared_ct_builder = None
+        self._shared_ve_store = None
+        self._shared_ve_storage_mode = "inline"
+        self._shared_ve_vllm_ec_transfer = False
+        self._shared_ve_ec_storage_path = "/dev/shm/verl_sve_ec"
+        self._shared_ve_decode_calls = 0
+        self._shared_ve_encode_calls = 0
+        self._shared_ve_reused_sessions = 0
+        if self.vision_encoder_handles:
+            from verl.experimental.shared_vision_encoder import (
+                DEFAULT_EMBED_STORE_PARTITION,
+                TransferQueueEmbeddingStore,
+                VisionEncoderClient,
+            )
+
+            self.vision_encoder_client = VisionEncoderClient(self.vision_encoder_handles)
+            sve_cfg = model_config.get("shared_vision_encoder", {})
+            self._shared_ve_storage_mode = str(sve_cfg.get("storage_mode", "transfer_queue"))
+            self._shared_ve_vllm_ec_transfer = bool(sve_cfg.get("vllm_ec_transfer", False))
+            self._shared_ve_ec_storage_path = str(
+                sve_cfg.get("ec_shared_storage_path", "/dev/shm/verl_sve_ec")
+            )
+            if self._shared_ve_storage_mode == "transfer_queue":
+                partition = str(sve_cfg.get("store_partition", DEFAULT_EMBED_STORE_PARTITION))
+                self._shared_ve_store = TransferQueueEmbeddingStore(partition_id=partition)
+            self._shared_ct_builder = create_continuous_token_builder(
+                self.tokenizer,
+                hf_model_type=self.hf_model_type,
+                chat_template_kwargs=self.config.data.get("apply_chat_template_kwargs", {}),
+                mm_processor_kwargs=self.mm_processor_kwargs,
+                processor=self.processor,
+            )
 
         # Online policy distillation
         self.distillation_enabled = is_distillation_enabled(config.distillation)
@@ -987,6 +1023,109 @@ class AgentLoopWorker:
             extra_fields=output.extra_fields,
         )
 
+    async def _precompute_shared_vision(self, prompt: dict[str, Any]):
+        """Decode, preprocess, and encode prompt images once before rollout.n fan-out."""
+        if self.vision_encoder_client is None or self.processor is None or self._shared_ct_builder is None:
+            return None
+
+        agent_name = prompt.get("agent_name", self.rollout_config.agent.default_agent_loop)
+        if agent_name != "single_turn_agent":
+            return None
+
+        raw_prompt = prompt.get("raw_prompt")
+        if raw_prompt is None:
+            return None
+
+        messages = list(raw_prompt)
+        image_patch_size = getattr(getattr(self.processor, "image_processor", None), "patch_size", 14)
+        if hasattr(self.dataset_cls, "process_multi_modal_info"):
+            images, videos, audios = await self.dataset_cls.process_multi_modal_info(
+                messages, image_patch_size=image_patch_size, config=self.config.data
+            )
+        else:
+            images, videos = await self.dataset_cls.process_vision_info(
+                messages, image_patch_size=image_patch_size, config=self.config.data
+            )
+            audios = None
+
+        # Only short-circuit image-only prompts in Phase 1; fall back for pure-text/video/audio.
+        if not images or videos or audios:
+            return None
+
+        mm_inputs: dict[str, Any] = {}
+        loop = asyncio.get_running_loop()
+        prompt_ids = await loop.run_in_executor(
+            None,
+            lambda: self._shared_ct_builder.build_initial_tokens(
+                messages,
+                images=images,
+                mm_inputs_out=mm_inputs,
+            ),
+        )
+
+        prompt_length = self.rollout_config.prompt_length
+        if len(prompt_ids) > prompt_length:
+            raise ValueError(
+                f"Multimodal prompt produced {len(prompt_ids)} tokens, exceeding "
+                f"rollout.prompt_length={prompt_length}."
+            )
+
+        pixel_values = mm_inputs.get("pixel_values")
+        image_grid_thw = mm_inputs.get("image_grid_thw")
+        if pixel_values is None or image_grid_thw is None:
+            return None
+
+        if not isinstance(pixel_values, torch.Tensor):
+            pixel_values = torch.as_tensor(pixel_values)
+        if not isinstance(image_grid_thw, torch.Tensor):
+            image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long)
+
+        from verl.experimental.shared_vision_encoder import (
+            PrecomputedMMResult,
+            compute_mm_hash,
+            publish_prompt_embeds_to_ec_cache,
+        )
+
+        mm_hash = compute_mm_hash(pixel_values, image_grid_thw)
+        canonical_key = f"sve:{self.hf_model_type or 'vlm'}:{mm_hash}"
+        mm_embed_key = canonical_key if self._shared_ve_store is not None else None
+        ec_cache_key = canonical_key if self._shared_ve_vllm_ec_transfer else None
+        image_embeds, encode_time_s = await self.vision_encoder_client.encode_images_singleflight(
+            canonical_key,
+            pixel_values,
+            image_grid_thw,
+            store=self._shared_ve_store,
+            store_key=mm_embed_key,
+        )
+
+        grid_thw_cpu = image_grid_thw.detach().cpu().to(torch.long).contiguous()
+        ec_image_uuids: list[str] | None = None
+        if ec_cache_key is not None:
+            ec_image_uuids = await loop.run_in_executor(
+                None,
+                lambda: publish_prompt_embeds_to_ec_cache(
+                    self._shared_ve_ec_storage_path,
+                    ec_cache_key,
+                    image_embeds,
+                    grid_thw_cpu,
+                ),
+            )
+
+        self._shared_ve_decode_calls += 1
+        self._shared_ve_encode_calls += 1
+        return PrecomputedMMResult(
+            prompt_ids=list(prompt_ids),
+            image_embeds=image_embeds,
+            image_grid_thw=grid_thw_cpu,
+            mm_processor_kwargs=self._get_mm_processor_kwargs(None),
+            has_mm_token_type_ids=("mm_token_type_ids" in mm_inputs),
+            mm_hash=mm_hash,
+            mm_embed_key=mm_embed_key,
+            ec_cache_key=ec_cache_key,
+            ec_image_uuids=ec_image_uuids,
+            encode_time_s=encode_time_s,
+        )
+
     def _compute_multi_modal_inputs(self, output, input_ids) -> dict[str, torch.Tensor]:
         """Compute multi-modal inputs with image, video and audio."""
         multi_modal_inputs = {}
@@ -994,6 +1133,9 @@ class AgentLoopWorker:
             return multi_modal_inputs
 
         multi_modal_data = output.multi_modal_data or {}
+        precomputed = multi_modal_data.get("precomputed_mm")
+        if precomputed is not None:
+            return precomputed.to_training_multi_modal_inputs()
         images = multi_modal_data.get("images")
         videos = multi_modal_data.get("videos")
         audios = multi_modal_data.get("audios")
@@ -1047,6 +1189,7 @@ class AgentLoopWorker:
         """Compute position ids for multi-modal inputs."""
         # text-only OR non-M-RoPE multimodal (e.g. Gemma4) -> standard 1D positions
         if self.processor is None or not hasattr(self.processor, "get_rope_index"):
+            multi_modal_inputs.pop("mm_token_type_ids", None)
             return compute_position_id_with_mask(attention_mask)  # (1, seq_len)
 
         multi_modal_kwargs = {
@@ -1327,6 +1470,13 @@ class AgentLoopManager:
 
     async def _init_agent_loop_workers(self):
         self.agent_loop_workers = []
+        self.vision_encoder_handles = None
+        shared_ve = self.model_config.get("shared_vision_encoder", None)
+        if shared_ve is not None and shared_ve.get("enable", False):
+            from verl.experimental.shared_vision_encoder import create_vision_encoder_workers
+
+            self.vision_encoder_handles = create_vision_encoder_workers(self.config)
+
         num_workers = self.rollout_config.agent.num_workers
 
         node_ids = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("CPU", 0) > 0]
@@ -1344,6 +1494,7 @@ class AgentLoopManager:
                     self.llm_client,
                     self.teacher_client,
                     self.reward_loop_worker_handles,
+                    self.vision_encoder_handles,
                 )
             )
 

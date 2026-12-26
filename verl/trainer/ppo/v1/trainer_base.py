@@ -597,6 +597,7 @@ class PPOTrainer(ABC):
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
                     if rollout_data_dir:
                         self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
+                    self._maybe_clear_shared_vision_embeds(batch)
                     tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
                     # 2. save checkpoint
@@ -2108,6 +2109,57 @@ class PPOTrainer(ABC):
         metrics.update(actor_metrics)
 
         return batch
+
+    def _maybe_clear_shared_vision_embeds(self, batch: KVBatchMeta) -> None:
+        shared_ve = self.config.actor_rollout_ref.model.get("shared_vision_encoder", None)
+        if not shared_ve or not shared_ve.get("enable", False):
+            return
+        use_tq = str(shared_ve.get("storage_mode", "transfer_queue")) == "transfer_queue"
+        use_ec = bool(shared_ve.get("vllm_ec_transfer", False))
+        if not use_tq and not use_ec:
+            return
+        store_partition = str(shared_ve.get("store_partition", "shared_vision_embeds"))
+        try:
+            described = tq.kv_describe(keys=batch.keys, partition_id=batch.partition_id) or {}
+            candidate_tq = {
+                meta.get("mm_embed_key")
+                for meta in described.values()
+                if isinstance(meta, dict) and meta.get("mm_embed_key")
+            } if use_tq else set()
+            candidate_ec = {
+                meta.get("ec_cache_key") or meta.get("mm_embed_key")
+                for meta in described.values()
+                if isinstance(meta, dict) and (meta.get("ec_cache_key") or meta.get("mm_embed_key"))
+            } if use_ec else set()
+            if not candidate_tq and not candidate_ec:
+                return
+            batch_key_set = set(batch.keys)
+            remaining = (tq.kv_list(partition_id=batch.partition_id) or {}).get(batch.partition_id, {}) or {}
+            if candidate_tq:
+                still_ref_tq = {
+                    meta.get("mm_embed_key")
+                    for k, meta in remaining.items()
+                    if k not in batch_key_set and isinstance(meta, dict) and meta.get("mm_embed_key")
+                }
+                to_clear_tq = sorted(candidate_tq - still_ref_tq)
+                if to_clear_tq:
+                    tq.kv_clear(keys=to_clear_tq, partition_id=store_partition)
+            if candidate_ec:
+                still_ref_ec = {
+                    meta.get("ec_cache_key") or meta.get("mm_embed_key")
+                    for k, meta in remaining.items()
+                    if k not in batch_key_set
+                    and isinstance(meta, dict)
+                    and (meta.get("ec_cache_key") or meta.get("mm_embed_key"))
+                }
+                to_clear_ec = sorted(candidate_ec - still_ref_ec)
+                if to_clear_ec:
+                    from verl.experimental.shared_vision_encoder import remove_prompt_embeds_from_ec_cache
+
+                    ec_path = str(shared_ve.get("ec_shared_storage_path", "/dev/shm/verl_sve_ec"))
+                    remove_prompt_embeds_from_ec_cache(ec_path, to_clear_ec)
+        except Exception as exc:
+            logger.debug("Skipped clearing shared vision embeds partition %s: %s", store_partition, exc)
 
     def _fetch_metric_data(self, batch: KVBatchMeta) -> dict:
         """Collect the TransferQueue fields ``_compute_metrics`` needs, before the batch is cleared."""

@@ -558,8 +558,9 @@ def extract_multi_modal_inputs(
                     multi_modal_inputs_collected[key] = []
                 multi_modal_inputs_collected[key].append(value)
 
+    _non_tensor_mm_keys = {"mm_embed_key"}
     for key, values in multi_modal_inputs_collected.items():
-        if has_image_bound:  # minicpm-o logic
+        if has_image_bound or key in _non_tensor_mm_keys:  # minicpm-o / Path B-1 key pointers
             multi_modal_inputs[key] = values
         elif key in _VARLEN_MULTI_MODAL_KEYS:
             # some multi-modal keys with variable length are put in non-tensor batch,

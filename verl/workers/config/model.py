@@ -27,7 +27,14 @@ from verl.utils.misc.fs import copy_to_local
 from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.tensor.model import get_generation_config, update_model_config
 
-__all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "get_hf_head_dtype", "resolve_fused_kernel_backend"]
+__all__ = [
+    "BaseModelConfig",
+    "HFModelConfig",
+    "MtpConfig",
+    "SharedVisionEncoderConfig",
+    "get_hf_head_dtype",
+    "resolve_fused_kernel_backend",
+]
 
 _AUTO_FUSED_KERNEL_BACKEND = "auto"
 _ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
@@ -168,6 +175,27 @@ class MtpConfig(BaseConfig):
 
 
 @dataclass
+class SharedVisionEncoderConfig(BaseConfig):
+    """Configuration for shared frozen vision encoder (encode once, reuse in rollout & training)."""
+
+    enable: bool = False
+    num_workers: int = 1
+    device: str = "auto"
+    dtype: str = "bfloat16"
+    strip_train_vision_tower: bool = True
+    offload_to_cpu: bool = False
+    # Path B-1 deduplicated storage & async prefetch settings ("transfer_queue" or "inline")
+    storage_mode: str = "transfer_queue"
+    store_partition: str = "shared_vision_embeds"
+    prefetch_depth: int = 2
+    worker_cache_max_gb: float = 4.0
+    reattach_vision_on_save: bool = True
+    # Path B-3 rollout-side vLLM ECConnector settings (zero-fork plugin via ec_connector_module_path)
+    vllm_ec_transfer: bool = False
+    ec_shared_storage_path: str = "/dev/shm/verl_sve_ec"
+
+
+@dataclass
 class HFModelConfig(BaseConfig):
     # note that we separate model_path, model_config_path and tokenizer_path in case they are different
     _mutable_fields = {
@@ -183,6 +211,7 @@ class HFModelConfig(BaseConfig):
         "local_hf_config_path",
         "local_tokenizer_path",
         "mtp",
+        "shared_vision_encoder",
     }
 
     path: str = MISSING
@@ -241,6 +270,8 @@ class HFModelConfig(BaseConfig):
     architectures: Optional[list[str]] = None
 
     mtp: MtpConfig = field(default_factory=MtpConfig)
+
+    shared_vision_encoder: SharedVisionEncoderConfig = field(default_factory=SharedVisionEncoderConfig)
 
     def __post_init__(self):
         import_external_libs(self.external_lib)
