@@ -535,20 +535,31 @@ def compute_grpo_passk_outcome_advantage(
 
     id2scores = defaultdict(list)
     id2indices = defaultdict(list)
+    id2total: dict[Any, int] = defaultdict(int)
 
     with torch.no_grad():
+        response_length = response_mask.sum(dim=-1)
         bsz = scores.shape[0]
         for i in range(bsz):
             idx = index[i]
+            id2total[idx] += 1
+            if response_length[i] == 0:
+                continue
             id2scores[idx].append(scores[i])
             id2indices[idx].append(i)
 
         for idx in id2scores:
             rewards = torch.stack(id2scores[idx])  # (k,)
             if rewards.numel() < 2:
-                raise ValueError(
-                    f"Pass@k requires at least 2 samples per group. Got {rewards.numel()} for group {idx}."
-                )
+                # Raise only when the configured prompt group itself has < 2 samples (e.g. rollout.n=1).
+                # When id2total[idx] >= 2 but runtime masking (e.g. rollout_rs or empty responses) left
+                # only 1 active trajectory, no second active sample exists for r_max - r_second_max, so
+                # leave its Pass@k margin advantage at 0.0 instead of crashing mid-run.
+                if id2total[idx] < 2:
+                    raise ValueError(
+                        f"Pass@k requires at least 2 samples per group. Got {id2total[idx]} for group {idx}."
+                    )
+                continue
             topk, topk_idx = torch.topk(rewards, 2)
             r_max, r_second_max = topk[0], topk[1]
             i_max = id2indices[idx][topk_idx[0].item()]
@@ -702,13 +713,16 @@ def compute_opo_outcome_advantage(
 
     with torch.no_grad():
         bsz = scores.shape[0]
+        zero_bsl = scores.new_zeros(())
         for i in range(bsz):
+            if response_length[i] == 0:
+                continue
             id2score[index[i]].append(scores[i])
             id2len[index[i]].append(response_length[i])
 
         for idx in id2score:
             if len(id2score[idx]) == 1:
-                id2bsl[idx] = torch.tensor(0.0)
+                id2bsl[idx] = zero_bsl
             elif len(id2score[idx]) > 1:
                 score_tensor = torch.stack(id2score[idx])
                 len_tensor = torch.stack(id2len[idx])
@@ -716,7 +730,10 @@ def compute_opo_outcome_advantage(
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
         for i in range(bsz):
-            scores[i] = scores[i] - id2bsl[index[i]]
+            if response_length[i] == 0:
+                scores[i] = zero_bsl
+            else:
+                scores[i] = scores[i] - id2bsl[index[i]]
         scores = scores.unsqueeze(-1) * response_mask
 
     return scores, scores
@@ -968,9 +985,13 @@ def compute_optimal_token_baseline_advantage(
         # This measures accumulated variance from the start of the trajectory up to timestep t
         w_cumulative = (w_per_timestep * response_mask).cumsum(dim=-1)
 
-        # Group trajectories by prompt
+        # Group active trajectories by prompt, skipping zero-mask padding or rejected rows
+        # (matching compute_multi_turn_optimal_token_baseline_advantage).
+        all_response_lengths = response_mask.sum(dim=-1)
         prompt_groups = defaultdict(list)
         for i in range(batch_size):
+            if all_response_lengths[i] == 0:
+                continue
             prompt_groups[index[i]].append(i)
 
         # Initialize baselines tensor [batch_size, seq_len]
