@@ -173,6 +173,7 @@ verl is fast with:
    advance/mtp.md
    advance/determinism.md
    advance/fsdp_turbo_backend
+   advance/nccl_suspend.md
 
 .. toctree::
    :maxdepth: 1

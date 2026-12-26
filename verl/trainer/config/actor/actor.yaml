@@ -382,3 +382,7 @@ profiler:
 
       # Whether to fail on unknown stage or missing msprobe
       strict: ${oc.select:global_profiler.global_tool_config.precision_debugger.strict,False}
+
+# Release idle training NCCL comms between rollout/training phases to free
+# GPU memory for KV cache. Requires NCCL >= 2.29.7; engine support varies.
+suspend_nccl_comms: false
