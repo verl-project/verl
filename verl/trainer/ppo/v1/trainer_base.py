@@ -387,9 +387,14 @@ class PPOTrainer(ABC):
         pending_pools += self._start_pools_before_checkpoint()
 
         # 10. initialize checkpoint engine manager
+        from verl.workers.rollout.replica import resolve_hybrid_weight_sync_backend
+
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
-        if checkpoint_engine_config.backend != "vllm_ipc":
-            checkpoint_engine_config.backend = "naive"
+        actor_hf_config = self.__dict__.get("_workload_hf_configs", {}).get("actor")
+        checkpoint_engine_config.backend = resolve_hybrid_weight_sync_backend(
+            self.config.actor_rollout_ref.rollout,
+            actor_hf_config if actor_hf_config is not None else self.config.actor_rollout_ref.model,
+        )
         # Trainers that set ``_enable_hybrid_replicas = False`` (separate_async with
         # hybrid_rollout.enable_switch=False) get no hybrid pool on the training GPUs.
         if getattr(self, "_enable_hybrid_replicas", True):

@@ -35,7 +35,7 @@ from verl.single_controller.ray import (
     SubRayResourcePool,
 )
 from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
-from verl.utils.distributed.device import get_device_name
+from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
 
@@ -106,6 +106,54 @@ class RolloutMode(Enum):
     STANDALONE = "standalone"
 
 
+# Mirrors verl.checkpoint_engine.vllm_weight_transfer.VLLM_NATIVE_BACKENDS without a circular import.
+VLLM_NATIVE_BACKEND_NAMES = frozenset(
+    {"vllm_ipc", "vllm_nccl", "vllm_sparse_nccl", "vllm_sharded_rdt", "vllm_nccl_m2n"}
+)
+
+
+def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict | DictConfig):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def resolve_hybrid_weight_sync_backend(rollout_config: Any, model_config: Any = None) -> str:
+    """Resolve the effective checkpoint-engine backend for a hybrid (actor+rollout) pool.
+
+    Shared by trainer setup and ``ActorRolloutRefWorker.init_model()`` so the worker skips
+    ``ServerAdapter`` creation if and only if the hybrid pool runs a non-naive backend
+    (preserving the hybrid ``naive`` adapter when ``separate_async`` runs standalone native
+    rollout alongside a switchable hybrid pool).
+    """
+    ce_backend = _cfg_get(_cfg_get(rollout_config, "checkpoint_engine"), "backend")
+    name = _cfg_get(rollout_config, "name")
+    disagg_enabled = bool(_cfg_get(_cfg_get(rollout_config, "disaggregation"), "enabled", False))
+    if ce_backend == "vllm_ipc" and name == "vllm" and not disagg_enabled:
+        return "vllm_ipc"
+    return "naive"
+
+
+@dataclass(frozen=True)
+class RolloutPlacement:
+    """Placement metadata for one rollout GPU slot without spawning a CheckpointEngineWorker."""
+
+    node_id: str
+    accelerator_ids: list[str]
+
+
+@ray.remote(num_cpus=0.01)
+def _probe_bundle_placement(resource_name: str) -> RolloutPlacement:
+    """Short-lived no-CUDA probe returning the node and accelerator IDs of a PG bundle."""
+    ctx = ray.get_runtime_context()
+    return RolloutPlacement(
+        node_id=ctx.get_node_id(),
+        accelerator_ids=list(ctx.get_accelerator_ids().get(resource_name, [])),
+    )
+
+
 class RolloutReplica(ABC):
     """Rollout replica is an individual server instance, which may be deployed on single or multiple nodes.
     It is equivalent to launch server in each node with command line:
@@ -162,6 +210,7 @@ class RolloutReplica(ABC):
 
         self.rollout_mode: RolloutMode = None
         self.workers: list[ActorHandle] = []
+        self.placements: list[RolloutPlacement] = []
         self.resource_pool: RayResourcePool = None
         self._owns_standalone_resource_pool = False
         self.bundle_indices: list[int] = []
@@ -169,6 +218,41 @@ class RolloutReplica(ABC):
         self.servers: list[ActorHandle] = []
         self._server_address: str = None
         self._server_handle: ActorHandle = None
+
+    def supports_server_driven_weight_sync(self) -> bool:
+        """Whether this replica's configured transfer runs directly on server actors without CEWorkers."""
+        return False
+
+    def uses_server_driven_weight_sync(self) -> bool:
+        """Whether standalone launch skips CheckpointEngineWorker creation and uses placement probes."""
+        if self.is_reward_model or self.is_teacher_model:
+            return False
+        return bool(self.supports_server_driven_weight_sync())
+
+    async def resolve_placements(self) -> tuple[list[str], list[list[str]]]:
+        """Return ``(node_ids, accelerator_ids)`` per rollout rank from workers or probed placements."""
+        workers = getattr(self, "workers", None) or []
+        if workers:
+            assert len(workers) == self.world_size, (
+                f"worker number {len(workers)} not equal to world size {self.world_size}"
+            )
+            worker_infos = await asyncio.gather(
+                *[
+                    worker.__ray_call__.remote(
+                        lambda self: (
+                            ray.get_runtime_context().get_node_id(),
+                            ray.get_runtime_context().get_accelerator_ids().get(get_resource_name(), []),
+                        )
+                    )
+                    for worker in workers
+                ]
+            )
+            return [info[0] for info in worker_infos], [info[1] for info in worker_infos]
+        placements = getattr(self, "placements", None) or []
+        assert len(placements) == self.world_size, (
+            f"placement number {len(placements)} not equal to world size {self.world_size}"
+        )
+        return [p.node_id for p in placements], [p.accelerator_ids for p in placements]
 
     async def init_hybrid(self, worker_handles: list[ActorHandle]):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
@@ -291,6 +375,30 @@ class RolloutReplica(ABC):
             pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
             await asyncio.gather(*(pg.ready() for pg in pool.pgs))
             pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
+
+        if self.uses_server_driven_weight_sync():
+            # Server-driven weight transfer runs directly on the inference server's workers, so skip
+            # CheckpointEngineWorker creation and probe only (node_id, accelerator_ids) per bundle.
+            local_world_size = pool.store[0]
+            start_bundle = getattr(pool, "start_bundle_index", 0)
+            resource_name = get_resource_name()
+            probe_opts = (
+                get_platform().ray_resource_options(0.01) if get_platform().supports_colocated_worker_groups() else {}
+            )
+            refs = [
+                _probe_bundle_placement.options(
+                    scheduling_strategy=PlacementGroupSchedulingStrategy(
+                        placement_group=pool.pgs[curr_rank // local_world_size],
+                        placement_group_bundle_index=curr_rank % local_world_size,
+                    ),
+                    **probe_opts,
+                ).remote(resource_name)
+                for curr_rank in range(start_bundle, start_bundle + self.world_size)
+            ]
+            self.placements = list(await asyncio.gather(*refs))
+            self.workers = []
+            return
+
         if isinstance(pool, SubRayResourcePool):
             first = pool.start_bundle_index
             pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
@@ -474,6 +582,21 @@ class RolloutPoolTargets:
     requires_global_steps: bool
     """Whether any replica tells weight versions apart by ``global_steps`` in a shared KV
     cache. Every weight update must then carry ``global_steps``."""
+
+    async def wake_up(self, *, tags: list[str] | None = None) -> None:
+        """Wake engines that release memory between updates (e.g. vLLM native IPC tags)."""
+        if self.wake_server_handles:
+            await asyncio.gather(*[h.wake_up.remote(tags=tags) for h in self.wake_server_handles])
+
+    async def clear_kv_cache(self) -> None:
+        """Invalidate prefix/KV caches on every target server."""
+        if self.server_handles:
+            await asyncio.gather(*[h.clear_kv_cache.remote() for h in self.server_handles])
+
+    async def set_global_steps(self, global_steps: int) -> None:
+        """Record the active training step on every target server."""
+        if self.server_handles:
+            await asyncio.gather(*[h.set_global_steps.remote(global_steps) for h in self.server_handles])
 
 
 def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolTargets:
