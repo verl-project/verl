@@ -26,6 +26,7 @@ from transfer_queue import KVBatchMeta
 
 import verl.trainer.ppo.v1.trainer_base as trainer_module
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
+from verl.single_controller.base.worker import DispatchInfo
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.metric_utils import RolloutMoELoadBalanceMetricsAccumulator
@@ -38,6 +39,29 @@ def test_greedy_reward_baseline_does_not_request_score_centering_heads():
     params = {"top_p": 0.9, "top_k": 64, "temperature": 1.0, "topk_log_probs": 128, "logprobs": True}
     apply_greedy_sampling_params(params)
     assert params == {"top_p": 1.0, "top_k": -1, "temperature": 0, "logprobs": True}
+
+
+@pytest.mark.parametrize("step", [0, 17])
+def test_validate_preserves_salt_version_after_colocated_reward(step, monkeypatch):
+    trainer = PPOTrainerSync.__new__(PPOTrainerSync)
+    trainer.global_steps = step
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {"rollout": {"val_kwargs": {"n": 1}}},
+            "trainer": {"log_val_generations": 0},
+            "data": {},
+        }
+    )
+    trainer.val_dataloader = [{"raw_prompt": ["hello"]}]
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=None)
+    trainer.checkpoint_manager = MagicMock()
+    trainer._sample_replay = MagicMock(return_value=(SimpleNamespace(keys=[], partition_id="val"), {}, 0))
+    trainer._compute_reward_colocate = lambda batch: batch
+    trainer._val_metrics_update = MagicMock(return_value={})
+    monkeypatch.setattr(trainer_module, "tq", MagicMock())
+    trainer._validate()
+    trainer.checkpoint_manager.update_weights.assert_called_once_with(global_steps=step)
 
 
 class _StubTrainer(PPOTrainer):
@@ -124,6 +148,7 @@ def test_update_actor_passes_score_centering_flag(score_centering):
             "actor_rollout_ref": {
                 "actor": {
                     "ppo_mini_batch_size": 2,
+                    "use_dynamic_bsz": True,
                     "calculate_entropy": False,
                     "entropy_coeff": 0.0,
                     "ppo_epochs": 1,
@@ -132,16 +157,20 @@ def test_update_actor_passes_score_centering_flag(score_centering):
                     "policy_loss": {"rollout_correction": {"score_centering": score_centering}},
                 },
                 "rollout": {"n": 4, "temperature": 1.0},
-            }
+            },
+            "trainer": {"v1": {}},
         }
     )
     trainer.actor_rollout_wg = MagicMock()
     trainer.actor_rollout_wg.update_actor.return_value = {"metrics": {"mfu": 0.0}}
-    batch = SimpleNamespace(extra_info={})
+    trainer.actor_rollout_wg._dispatch_info = {"actor": [DispatchInfo(dp_rank=0, is_mp_src=True)]}
+    batch = KVBatchMeta(keys=[str(i) for i in range(8)], tags=[{"seq_len": 4}] * 8)
 
     trainer._update_actor(batch, {})
 
-    assert batch.extra_info["score_centering"] is score_centering
+    dispatched = trainer.actor_rollout_wg.update_actor.call_args.args[0]
+    assert dispatched.extra_info["score_centering"] is score_centering
+    assert batch.extra_info == {}
 
 
 def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):

@@ -60,6 +60,21 @@ def prefix_cache_salt(config: RolloutConfig, global_steps: Optional[int]) -> Opt
     return f"{config.prefix_cache_namespace}:{global_steps}"
 
 
+async def finish_replicas_after_drain(replicas, finish_method: str) -> None:
+    """Drain every replica, disconnect KV peers on replicas that support it, then run ``finish_method``."""
+    if not replicas:
+        return
+    await asyncio.gather(*[replica.drain_requests() for replica in replicas])
+    disconnects = [
+        replica.disconnect_kv_transfer_peers()
+        for replica in replicas
+        if hasattr(replica, "disconnect_kv_transfer_peers")
+    ]
+    if disconnects:
+        await asyncio.gather(*disconnects)
+    await asyncio.gather(*[getattr(replica, finish_method)() for replica in replicas])
+
+
 class TokenOutput(BaseModel):
     token_ids: list[int]
     """response token ids"""
@@ -378,9 +393,18 @@ class RolloutReplica(ABC):
         """Wake up each rollout server."""
         await asyncio.gather(*[server.wake_up.remote() for server in self.servers])
 
+    async def drain_requests(self):
+        """Wait until this replica has no in-flight requests. Backends that need it override this."""
+        return
+
+    async def sleep_engines(self):
+        """Sleep each rollout server after drain."""
+        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+
     async def sleep(self):
         """Sleep each rollout server."""
-        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+        await self.drain_requests()
+        await self.sleep_engines()
 
     async def abort_all_requests(self, reject_request: bool = False):
         """Partial rollout: abort and save all unfinished requests in each rollout server.
@@ -404,9 +428,14 @@ class RolloutReplica(ABC):
         """reset kv cache in each rollout server."""
         await asyncio.gather(*[server.clear_kv_cache.remote() for server in self.servers])
 
+    async def release_kv_cache_engines(self):
+        """Release KV cache on each server after drain."""
+        await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
+
     async def release_kv_cache(self):
         """Release only the kv_cache GPU memory, keeping model weights in place."""
-        await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
+        await self.drain_requests()
+        await self.release_kv_cache_engines()
 
     async def resume_kv_cache(self):
         """Restore the kv_cache GPU memory after a weight sync."""

@@ -84,12 +84,16 @@ class TestHFModelConfigCPU:
         merged = OmegaConf.merge(cfg_from_dataclass, cli_config)
         assert merged.target_modules == "all-linear"
 
-    def test_target_modules_raises_on_invalid_type(self):
+    def test_target_modules_raises_on_invalid_type(self, tmp_path):
         """Test that __post_init__ raises TypeError for invalid target_modules types."""
+        from transformers import Qwen2Config
+
+        Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
         base_config = OmegaConf.structured(HFModelConfig)
         invalid_cli_config = OmegaConf.create(
             {
-                "path": self.model_path,
+                "path": str(tmp_path),
+                "load_tokenizer": False,
                 "target_modules": [1, 2, 3],  # list of ints instead of strings
             }
         )

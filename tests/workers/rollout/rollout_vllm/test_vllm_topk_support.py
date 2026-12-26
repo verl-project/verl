@@ -36,7 +36,11 @@ DEVICE = get_device_name()
 
 if DEVICE == "npu":
     # Match the provider used by AscendSampler instead of vLLM's generic Triton kernel.
-    from vllm_ascend.sample.sampler import apply_top_k_top_p
+    # vllm-ascend >= 0.34 moved apply_top_k_top_p under worker.v2.sample.
+    try:
+        from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
+    except ImportError:
+        from vllm_ascend.sample.sampler import apply_top_k_top_p
 else:
     from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
@@ -119,7 +123,7 @@ def test_small_decode_batch_provider_support_coverage(k, expected_complete):
     # Ascend and vLLM 0.29 retain cutoff ties, while 0.32 keeps exactly top_k entries.
     # Either way, an all-finite partial head does not prove complete support.
     logits = torch.tensor([[2.0, 1.0, 1.0, 0.0]], device=DEVICE)
-    logits = apply_top_k_top_p(logits, torch.tensor([2], device=DEVICE), None)
+    logits = apply_top_k_top_p(logits, torch.tensor([2], dtype=torch.int32, device=DEVICE), None)
     log_probs = logits.log_softmax(-1)
     support_ids = log_probs[0].isfinite().nonzero().flatten().tolist()
     assert len(support_ids) in (2, 3)
