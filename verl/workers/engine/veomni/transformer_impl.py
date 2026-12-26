@@ -24,7 +24,7 @@ import torch.nn as nn
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from veomni.arguments import AcceleratorConfig, FSDPConfig, MixedPrecisionConfig, OpsImplementationConfig
-from veomni.distributed import parallel_state
+from veomni.distributed import offloading, parallel_state
 from veomni.distributed.torch_parallelize import build_parallelize_model
 from veomni.models.auto import build_foundation_model
 from veomni.models.checkpoint import export_weights, get_checkpoint_tensor_converter
@@ -52,14 +52,7 @@ from ..base import BaseEngineCtx, EngineRegistry
 from ..fsdp.transformer_impl import FSDPEngine, FSDPEngineWithLMHead, FSDPEngineWithValueHead
 from ..utils import postprocess_batch_func, prepare_micro_batches
 from .utils.router_replay import RouterReplayAction, VeOmniRouterReplay
-from .utils.veomni_utils import (
-    VL_TYPE2INDEX,
-    load_safetensors_index,
-    load_veomni_model_to_gpu,
-    load_veomni_optimizer,
-    offload_veomni_model_to_cpu,
-    offload_veomni_optimizer,
-)
+from .utils.veomni_utils import VL_TYPE2INDEX, load_safetensors_index
 
 logger = logging.getLogger(__file__)
 
@@ -708,14 +701,14 @@ class VeOmniEngine(FSDPEngine):
         assert device in (device_name, "cpu")
         if device == device_name:
             if model:
-                load_veomni_model_to_gpu(self.module)
+                offloading.load_model_to_gpu(self.module)
             if optimizer and self.optimizer is not None:
-                load_veomni_optimizer(self.optimizer, device)
+                offloading.load_optimizer(self.optimizer, device)
         elif device == "cpu":
             if model:
-                offload_veomni_model_to_cpu(self.module)
+                offloading.offload_model_to_cpu(self.module)
             if optimizer and self.optimizer is not None:
-                offload_veomni_optimizer(self.optimizer)
+                offloading.offload_optimizer(self.optimizer)
         else:
             raise ValueError(f"Invalid device type: {device}")
 
@@ -734,7 +727,7 @@ class VeOmniEngine(FSDPEngine):
         if (self._is_offload_param or origin_module_device == "cpu") and not getattr(
             self, "_uses_fsdp2_cpu_offload_policy", False
         ):
-            load_veomni_model_to_gpu(self.module)
+            offloading.load_model_to_gpu(self.module)
 
         self.checkpoint_manager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
@@ -742,7 +735,7 @@ class VeOmniEngine(FSDPEngine):
 
         torch.distributed.barrier()
         if self._is_offload_param:
-            offload_veomni_model_to_cpu(self.module)
+            offloading.offload_model_to_cpu(self.module)
 
     def load_checkpoint(
         self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
@@ -751,7 +744,7 @@ class VeOmniEngine(FSDPEngine):
         Load VeOmni checkpoint, restoring parameters and optimizer state.
         """
         if self._is_offload_param and not getattr(self, "_uses_fsdp2_cpu_offload_policy", False):
-            load_veomni_model_to_gpu(self.module)
+            offloading.load_model_to_gpu(self.module)
 
         self.checkpoint_manager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
@@ -759,10 +752,10 @@ class VeOmniEngine(FSDPEngine):
 
         torch.distributed.barrier()
         if self._is_offload_param:
-            offload_veomni_model_to_cpu(self.module)
+            offloading.offload_model_to_cpu(self.module)
 
         if self._is_offload_optimizer:
-            offload_veomni_optimizer(self.optimizer)
+            offloading.offload_optimizer(self.optimizer)
 
     def get_per_tensor_param_shard(self, **kwargs):
         """Yield each rank's *local* shard ``(name, local_shard, ShardSpec)`` -- the
@@ -776,13 +769,13 @@ class VeOmniEngine(FSDPEngine):
 
         manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
         if manual_offload:
-            load_veomni_model_to_gpu(self.module)
+            offloading.load_model_to_gpu(self.module)
         gen, meta = veomni_shard_export(self.module)
 
         def _with_offload_back():
             yield from gen
             if manual_offload and self._is_offload_param:
-                offload_veomni_model_to_cpu(self.module)
+                offloading.offload_model_to_cpu(self.module)
 
         return _with_offload_back(), meta
 
@@ -819,7 +812,7 @@ class VeOmniEngine(FSDPEngine):
         # instead, so the manual whole-model move is unnecessary under CPU offload.
         manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
         if manual_offload:
-            load_veomni_model_to_gpu(self.module)
+            offloading.load_model_to_gpu(self.module)
 
         converter = get_checkpoint_tensor_converter(self.module)
         if converter is not None and hasattr(converter, "export_weights"):
@@ -838,7 +831,7 @@ class VeOmniEngine(FSDPEngine):
                 yield from exported
             finally:
                 if manual_offload and self._is_offload_param:
-                    offload_veomni_model_to_cpu(self.module)
+                    offloading.offload_model_to_cpu(self.module)
 
         # TODO: support VeOmni LoRA
         return _with_offload_back(), None

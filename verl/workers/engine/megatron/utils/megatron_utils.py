@@ -456,6 +456,21 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
     return cleared
 
 
+def _validated_model_chunks(models):
+    """Check every chunk before MCore can release gradients or move any weights."""
+    chunks = tuple(models)
+    for chunk in chunks:
+        if not isinstance(chunk, DDP):
+            continue
+        for buffer in (*chunk.buffers, *chunk.expert_parallel_buffers):
+            if buffer.param_data is None:
+                raise ValueError(
+                    "Megatron DDP parameter offload and snapshots require flat parameter buffers. "
+                    "Enable use_distributed_optimizer for Adam or use_layer_wise_distributed_optimizer for Muon."
+                )
+    return chunks
+
+
 @torch.no_grad()
 def offload_megatron_model_to_cpu(models):
     """
@@ -465,59 +480,18 @@ def offload_megatron_model_to_cpu(models):
     - fp32 main_parameter chunked in model and dp group
     - fp32 optimizer state chunked in model and dp group
     """
-    for model_chunk in models:
+    for model_chunk in _validated_model_chunks(models):
         if isinstance(model_chunk, DDP):
-            model_chunk_all_buffers = [model_chunk.buffers, model_chunk.expert_parallel_buffers]
-            for buffers in model_chunk_all_buffers:
-                for buffer in buffers:
-                    # offload parameters
-                    if buffer.param_data.storage().size() > 0:
-                        # Reuse a single pinned cpu_data buffer per DDP buffer.
-                        # The previous implementation reallocated cpu_data via
-                        # `.cpu().pin_memory()` on every offload. Python evaluates
-                        # the RHS before the assignment, so the new pinned block is
-                        # allocated while the old cpu_data is still referenced --
-                        # peak host memory at the moment of allocation is 2x
-                        # param_data size. On large Megatron models this transient
-                        # peak exceeds the cgroup limit and OOMKills the pod even
-                        # though steady-state usage would be 1x. Reallocating here
-                        # would re-trigger the same 2x peak, so we allocate at most
-                        # once per buffer and assert shape/dtype invariance on
-                        # subsequent calls -- a mismatch means a caller rebuilt
-                        # param_data under us, which is a bug we want surfaced
-                        # rather than silently worked around.
-                        existing = getattr(buffer.param_data, "cpu_data", None)
-                        if existing is None:
-                            buffer.param_data.cpu_data = torch.empty(
-                                buffer.param_data.size(),
-                                dtype=buffer.param_data.dtype,
-                                device="cpu",
-                                pin_memory=True,
-                            )
-                            buffer.param_data_size = buffer.param_data.storage().size()
-                        else:
-                            assert existing.shape == buffer.param_data.shape, (
-                                f"cpu_data shape {tuple(existing.shape)} != "
-                                f"param_data shape {tuple(buffer.param_data.shape)}; "
-                                "reallocating would reintroduce the 2x peak."
-                            )
-                            assert existing.dtype == buffer.param_data.dtype, (
-                                f"cpu_data dtype {existing.dtype} != "
-                                f"param_data dtype {buffer.param_data.dtype}; "
-                                "reallocating would reintroduce the 2x peak."
-                            )
-                        # Synchronous D2H copy into the preexisting pinned
-                        # buffer; must complete before resize_(0) frees the
-                        # GPU storage.
-                        buffer.param_data.cpu_data.copy_(buffer.param_data.data, non_blocking=False)
-                        buffer.param_data.storage().resize_(0)
+            for buffer in (*model_chunk.buffers, *model_chunk.expert_parallel_buffers):
+                # MXFP8 can alias parameter all-gather and gradient storage. MCore frees
+                # gradients first, so keep shared storage resident for the next all-gather.
+                if getattr(buffer, "shared_buffer", None) is not None:
+                    continue
+                # Avoid MCore's first-offload .cpu().pin_memory() temporary for large buffers.
+                if buffer.param_data_cpu is None:
+                    buffer.param_data_cpu = torch.empty_like(buffer.param_data, device="cpu", pin_memory=True)
+                buffer.offload_to_cpu()
 
-                    assert buffer.param_data_size == buffer.param_data.cpu_data.storage().size()
-
-                    if buffer.grad_data.storage().size() > 0:
-                        # if the grad_data size is already zero, we assume that it is already offloaded
-                        buffer.grad_data_size = buffer.grad_data.storage().size()
-                        buffer.grad_data.storage().resize_(0)
             # Offload frozen parameters not in DDP buffers (e.g. base model in LoRA/PEFT)
             # DDP buffers only contain requires_grad=True params, so frozen params must be offloaded separately.
             for param in model_chunk.module.parameters():
@@ -542,6 +516,8 @@ def offload_megatron_model_to_cpu(models):
         if cleared:
             logger.debug("Cleared %d TE FP8 weight workspaces on offload", cleared)
 
+    # MCore copies into the pinned backup asynchronously. CPU snapshots can read it on return.
+    get_torch_device().current_stream().synchronize()
     get_torch_device().empty_cache()
 
 
@@ -556,25 +532,13 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
     """
     for model_chunk in models:
         if isinstance(model_chunk, DDP):
-            model_chunk_all_buffers = [model_chunk.buffers, model_chunk.expert_parallel_buffers]
-            for buffers in model_chunk_all_buffers:
-                for buffer in buffers:
-                    # sometimes, we don't want to load grad for pure inference
-                    if load_grad and hasattr(buffer, "grad_data_size"):
-                        current_storage_size = buffer.grad_data.storage().size()
-                        if current_storage_size == 0 or current_storage_size == buffer.grad_data_size:
-                            buffer.grad_data.storage().resize_(buffer.grad_data_size)
-                            buffer.grad_data.zero_()
-                        else:
-                            # Non-standard layers (e.g. GatedDeltaNet) may have grad
-                            # buffers with mismatched storage size; skip resize and
-                            # zero in-place with current storage.
-                            buffer.grad_data.zero_()
-
-                    if buffer.param_data.storage().size() == 0:
-                        buffer.param_data.storage().resize_(buffer.param_data_size)
-                        # copy data from cpu to cuda
-                        buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=True)
+            for buffer in (*model_chunk.buffers, *model_chunk.expert_parallel_buffers):
+                # GDN can recreate a differently sized grad storage before reload.
+                # Preserve that allocation instead of resizing it to the old size.
+                if load_grad and buffer.grad_data_size and buffer.grad_data.untyped_storage().nbytes():
+                    buffer.grad_data.zero_()
+                    buffer.grad_data_size = 0
+                buffer.reload_from_cpu(move_grads=load_grad)
 
             # Load frozen parameters that were offloaded (e.g. base model in LoRA/PEFT)
             if load_frozen_params:
@@ -592,164 +556,79 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
     get_torch_device().empty_cache()
 
 
-@torch.no_grad()
-def offload_megatron_copy_params(optimizers):
-    """
-    Offload optimizer parameters to CPU. Supports both Megatron optimizers
-    and `ChainedOptimizer`, which wraps a list of underlying optimizers.
-
-    Args:
-        optimizers: The optimizer or ChainedOptimizer instance.
-    """
-
-    def _iter_opts(opt):
-        if isinstance(opt, ChainedOptimizer):
-            return opt.chained_optimizers
-        return [opt]
-
-    def offload_tensor_to_cpu(tensor):
-        if tensor is None:
-            return
-        tensor.data = tensor.data.to("cpu", non_blocking=True)
-
-    def offload_group_to_cpu(group):
-        if group is None:
-            return
-
-        if isinstance(group, list):
-            for param_group in group:
-                if isinstance(param_group, list):
-                    for param in param_group:
-                        offload_tensor_to_cpu(param)
-                else:
-                    offload_tensor_to_cpu(param_group)
-        else:
-            offload_tensor_to_cpu(group)
-
-    # Offload all parameter groups to CPU for each underlying optimizer
-
-    for _opt in _iter_opts(optimizers):
-        if hasattr(_opt, "shard_fp32_from_float16_groups"):
-            offload_group_to_cpu(_opt.shard_fp32_from_float16_groups)
+def _iter_optimizer_leaves(optimizer):
+    """LayerWise Muon can itself be a chain nested alongside a DistributedOptimizer."""
+    if isinstance(optimizer, ChainedOptimizer):
+        for child in optimizer.chained_optimizers:
+            yield from _iter_optimizer_leaves(child)
+    else:
+        yield optimizer
 
 
-@torch.no_grad()
-def load_megatron_copy_params(optimizers):
-    """
-    Load optimizer parameters back to GPU. Handles ChainedOptimizer.
+def _move_megatron_optimizer(optimizers, *, to_cpu: bool):
+    """Use MCore for independently owned master weights, preserving model views and hybrid placement."""
+    for opt in _iter_optimizer_leaves(optimizers):
+        inner = opt.optimizer
+        if inner is None:  # A pipeline stage may have no parameters.
+            continue
 
-    Args:
-        optimizers: Optimizer or ChainedOptimizer instance.
-    """
+        # DistributedOptimizer and Float16Optimizer keep separate FP32 copies of low-precision weights.
+        # FP32 model shards and precision-aware optimizer parameters can instead alias DDP storage.
+        groups = getattr(opt, "shard_fp32_from_float16_groups", None)
+        if groups is None:
+            groups = getattr(opt, "fp32_from_float16_groups", ())
+        masters = {p for group in groups for p in group if p is not None}
+        hybrid = hasattr(inner, "_move_new_state_to_right_device")
 
-    def _iter_opts(opt):
-        if isinstance(opt, ChainedOptimizer):
-            return opt.chained_optimizers
-        return [opt]
+        # MCore replaces each optimizer parameter's storage and restores tensors to the active device.
+        # Only move optimizer-owned copies this way. Tensor step counters may need to stay on CPU.
+        if (
+            get_device_name() != "cpu"
+            and not hybrid
+            and masters
+            and all(p in masters for group in inner.param_groups for p in group["params"])
+            and not any(torch.is_tensor(state.get("step")) for state in inner.state.values())
+        ):
+            if to_cpu:
+                opt.offload_to_cpu()
+            else:
+                opt.restore_from_cpu()
+            continue
 
-    def load_tensor_to_gpu(tensor):
-        if tensor is None:
-            return
-        device_id = get_device_id()
-        tensor.data = tensor.data.to(device_id, non_blocking=True)
-
-    def load_group_to_gpu(group):
-        if group is None:
-            return
-
-        if isinstance(group, list):
-            for param_group in group:
-                if isinstance(param_group, list):
-                    for param in param_group:
-                        load_tensor_to_gpu(param)
-                else:
-                    load_tensor_to_gpu(param_group)
-        else:
-            load_tensor_to_gpu(group)
-
-    # Load all parameter groups to GPU for each underlying optimizer
-
-    for _opt in _iter_opts(optimizers):
-        if hasattr(_opt, "shard_fp32_from_float16_groups"):
-            load_group_to_gpu(_opt.shard_fp32_from_float16_groups)
+        device = "cpu" if to_cpu else get_device_id()
+        for param in masters:
+            param.data = param.data.to(device, non_blocking=True)
+        if hybrid:
+            # HybridDeviceOptimizer owns the CPU/GPU split of its fused optimizer state (#8237).
+            if not to_cpu:
+                inner._move_new_state_to_right_device()
+            continue
+        for state in inner.state.values():
+            for key in ("exp_avg", "exp_avg_sq", "master_param", "momentum_buffer"):
+                if key in state:
+                    state[key] = state[key].to(device, non_blocking=True)
 
 
 @torch.no_grad()
 def offload_megatron_optimizer(optimizers):
-    """Offload optimizer state to CPU to free GPU memory.
+    """Offload optimizer state and release training-only caches."""
+    _move_megatron_optimizer(optimizers, to_cpu=True)
+    try:
+        from transformer_engine.pytorch.module.base import _dummy_wgrads
 
-    Note: HybridDeviceOptimizer (HDO) is left untouched. It manages the
-    placement of its own sub-optimizer state (a CPU half plus the GPU-resident
-    half, split by ``optimizer_offload_fraction``). Offloading the GPU half
-    here corrupts the fused optimizer's device assumption and crashes the next
-    step (issue #8237).
-    """
+        _dummy_wgrads.clear()
+    except ImportError:
+        pass
 
-    def _iter_opts(opt):
-        if isinstance(opt, ChainedOptimizer):
-            return opt.chained_optimizers
-        return [opt]
-
-    for _opt in _iter_opts(optimizers):
-        offload_megatron_copy_params(_opt)
-        ## worker may hold zero parameter when enabling custom pipeline layout
-        if _opt.optimizer is not None:
-            # Only non-HDO optimizers below; HDO owns its own placement.
-            if not all(
-                hasattr(_opt.optimizer, attr) for attr in ("sub_optimizers", "inner_param_to_orig_param", "state")
-            ):
-                opt_state_dict_values = _opt.optimizer.state.values()
-                for v in opt_state_dict_values:
-                    if "exp_avg" in v:
-                        v["exp_avg"] = v["exp_avg"].to("cpu", non_blocking=True)
-                    if "exp_avg_sq" in v:
-                        v["exp_avg_sq"] = v["exp_avg_sq"].to("cpu", non_blocking=True)
-                    # Offload additional optimizer state that is stored under
-                    # "master_param" when use_precision_aware_optimizer=True.
-                    if "master_param" in v:
-                        v["master_param"] = v["master_param"].to("cpu", non_blocking=True)
-
-        try:
-            # Free TransformerEngine's dummy weight gradients cache
-            # https://github.com/NVIDIA/TransformerEngine/blob/release_v2.10/transformer_engine/pytorch/module/base.py#L64
-            from transformer_engine.pytorch.module.base import _dummy_wgrads
-
-            _dummy_wgrads.clear()
-        except ImportError:
-            pass
-
-        # Free Megatron-LM's global memory buffer
-        get_global_memory_buffer().buffer.clear()
-
-        get_torch_device().empty_cache()
+    get_global_memory_buffer().buffer.clear()
+    get_torch_device().empty_cache()
 
 
 @torch.no_grad()
 def load_megatron_optimizer(optimizers):
-    def _iter_opts(opt):
-        if isinstance(opt, ChainedOptimizer):
-            return opt.chained_optimizers
-        return [opt]
-
-    for _opt in _iter_opts(optimizers):
-        load_megatron_copy_params(_opt)
-        ## worker may hold zero parameter when enabling custom pipeline layout
-        if _opt.optimizer is not None:
-            # if we are using HybridDeviceOptimizer, we need to only move gpu optimizer state to gpu
-            if hasattr(_opt.optimizer, "_move_new_state_to_right_device"):
-                _opt.optimizer._move_new_state_to_right_device()
-            else:
-                opt_state_dict_values = _opt.optimizer.state.values()
-                for v in opt_state_dict_values:
-                    if "exp_avg" in v:
-                        v["exp_avg"] = v["exp_avg"].to(get_device_id(), non_blocking=True)
-                    if "exp_avg_sq" in v:
-                        v["exp_avg_sq"] = v["exp_avg_sq"].to(get_device_id(), non_blocking=True)
-                    # Load additional optimizer state that is stored under
-                    # "master_param" when use_precision_aware_optimizer=True.
-                    if "master_param" in v:
-                        v["master_param"] = v["master_param"].to(get_device_id(), non_blocking=True)
-        get_torch_device().empty_cache()
+    """Restore optimizer state without moving model weights."""
+    _move_megatron_optimizer(optimizers, to_cpu=False)
+    get_torch_device().empty_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -1289,7 +1168,7 @@ def copy_megatron_model_to_cpu(models):
     """
     cpu_state = {}
 
-    for model_idx, model_chunk in enumerate(models):
+    for model_idx, model_chunk in enumerate(_validated_model_chunks(models)):
         if isinstance(model_chunk, DDP):
             # Handle DDP-wrapped models
             model_chunk_all_buffers = [model_chunk.buffers, model_chunk.expert_parallel_buffers]
@@ -1304,7 +1183,7 @@ def copy_megatron_model_to_cpu(models):
                     if buffer.param_data.storage().size() > 0:
                         buffer_state["param_data"] = buffer.param_data.data.cpu().clone().pin_memory()
                     else:
-                        buffer_state["param_data"] = buffer.param_data.cpu_data.clone().pin_memory()
+                        buffer_state["param_data"] = buffer.param_data_cpu.clone().pin_memory()
 
                     buffer_list.append(buffer_state)
                 buffer_states.append(buffer_list)
@@ -1331,7 +1210,7 @@ def restore_megatron_model_from_cpu(models, cpu_state):
         models: List of model chunks to restore to
         cpu_state: CPU state dict returned from copy_megatron_model_to_cpu
     """
-    for model_idx, model_chunk in enumerate(models):
+    for model_idx, model_chunk in enumerate(_validated_model_chunks(models)):
         chunk_key = f"model_chunk_{model_idx}"
         if chunk_key not in cpu_state:
             continue
@@ -1350,7 +1229,7 @@ def restore_megatron_model_from_cpu(models, cpu_state):
                         if buffer.param_data.storage().size() > 0:
                             buffer.param_data.data.copy_(buffer_state["param_data"].to(buffer.param_data.device))
                         else:
-                            buffer.param_data.cpu_data.copy_(buffer_state["param_data"])
+                            buffer.param_data_cpu.copy_(buffer_state["param_data"])
 
         elif not chunk_state["is_ddp"] and not isinstance(model_chunk, DDP):
             # Restore non-DDP models
