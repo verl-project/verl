@@ -84,6 +84,7 @@ class ModelMergerConfig:
     tie_word_embedding: bool = False
     is_value_model: bool = False
     hf_model_path: Optional[str] = None
+    lora_alpha: Optional[int] = None
     hf_upload: bool = field(init=False)
 
     def __post_init__(self):
@@ -187,10 +188,17 @@ class BaseModelMerger(ABC):
             target_modules.add(lora_key.split(".")[-3])
             lora_params[lora_key] = state_dict.pop(name)
 
+        if self.config.lora_alpha is None or self.config.lora_alpha <= 0:
+            raise ValueError(
+                "lora_alpha is not stored in verl checkpoints and must be set to a positive value "
+                "(e.g. via --lora_alpha) when exporting a LoRA adapter; writing lora_alpha=0 would "
+                "produce a no-op PEFT adapter."
+            )
+
         lora_rank = min(lora_params[lora_key].shape[0], lora_params[lora_key].shape[1])
         peft_dict = {
             "r": lora_rank,
-            "lora_alpha": 0,  # lora_alpha is not set. An error should be raised to inform the user to set it manually.
+            "lora_alpha": self.config.lora_alpha,
             "target_modules": list(target_modules),
         }
         peft_config = peft.LoraConfig(**peft_dict).to_dict()
@@ -753,6 +761,12 @@ def main():
     merge_parser.add_argument(
         "--private", action="store_true", help="Whether to upload the model to a private Hugging Face repository"
     )
+    merge_parser.add_argument(
+        "--lora_alpha",
+        default=None,
+        type=int,
+        help="LoRA scaling alpha (required when merging a checkpoint that contains LoRA adapter weights)",
+    )
 
     test_parser = subparsers.add_parser(
         "test", parents=[base_op_parser], help="Test merged model against a reference Hugging Face model"
@@ -779,6 +793,7 @@ def main():
             target_dir=args.target_dir,
             hf_upload_path=args.hf_upload_path,
             private=args.private,
+            lora_alpha=args.lora_alpha,
             test_hf_dir=None,
         )
         os.makedirs(config.target_dir, exist_ok=True)
