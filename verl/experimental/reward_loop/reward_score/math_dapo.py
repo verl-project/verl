@@ -121,6 +121,105 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
+_HARMONY_FINAL_MARKER = "assistantfinal"
+_DEFAULT_ANSWER_PATTERN = r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|(?<!\*)Answer\s*:)\s*([^\n]+)"
+_MATH_SPAN_RE = re.compile(
+    r"\$\$([^$]+)\$\$|(?<!\$)\$([^$]+)\$(?!\$)|\\\((.+?)\\\)|\\\[(.+?)\\\]",
+    re.DOTALL,
+)
+# In normalize_final_answer, SUBSTITUTIONS removes spaces before _OUTER_MATH_RE runs,
+# so exclude only non-operator LaTeX formatting commands (`\left`, `\newline`, `\pmb{`).
+_LATEX_OP_COMPACT = (
+    r"\\(?:times|cdot|div|pm(?!b\{)|mp|frac|dfrac|tfrac|sqrt"
+    r"|leq|le(?!ft[\(\[\{\|\.\\])|geq|ge|neq|ne(?!wline(?![A-Za-z]))|approx|equiv|ast|star)"
+)
+_MATH_CHARS = r"0-9+\-*/^=<>%\u2212\u00b1\u2213\u00d7\u00f7\u22c5\u221a\u2264\u2265\u2260\u2248"
+_OUTER_MATH_RE = re.compile(rf"[{_MATH_CHARS}]|{_LATEX_OP_COMPACT}")
+# A letter or LaTeX symbol (`\alpha`) glued to a math span / box is a variable factor (`\(42\)x`, `x\boxed{42}`).
+_NON_SYMBOL_CMDS = r"(?:text|textbf|mathrm|quad|qquad|newline|left|right|bigl|bigr|Bigl|Bigr|big|Big)\b"
+_ATTACHED_AFTER_RE = re.compile(rf"[A-Za-z]|\\(?!{_NON_SYMBOL_CMDS})[A-Za-z]")
+# Each alternative starts with a distinct character, so these stay linear-time.
+_ATTACHED_BEFORE_RE = re.compile(
+    r"[A-Za-z](?<!\\left)(?<!\\bigl)(?<!\\Bigl)(?<!\\big)(?<!\\Big)(?:\$|\\left[(\[]|\\[(\[]|[(\[{])*$"
+)
+_CLOSERS_RE = re.compile(r"(?:\\right[)\]}]|\\[)\]]|[)\]}$])*")
+# Same idea after whitespace: a lone letter (not the articles "a"/"A"/"I") or a LaTeX symbol follows the box.
+_SEPARATED_SYMBOL_RE = re.compile(rf"(?![AIa])[A-Za-z](?![A-Za-z])|\\(?!{_NON_SYMBOL_CMDS})[A-Za-z]")
+# Words that continue a math expression rather than start a prose clause (`\boxed{42} sin x`, `42 mod 5`).
+_MATH_WORD_RE = re.compile(
+    r"(?:mod|plus|minus|times|over|or|sin|cos|tan|cot|sec|csc|log|ln|exp|det|gcd|lcm|min|max|lim|sum|prod)\b"
+)
+# Paired Markdown emphasis (`**...**` / `*...*`) without inner whitespace; excludes `*` inside so linear-time.
+_MD_BOLD_RE = re.compile(r"(?<![A-Za-z0-9*$])\*\*(?!\s|\*)([^*]+?)(?<!\s|\*)\*\*(?![A-Za-z0-9*$])")
+_MD_ITALIC_RE = re.compile(r"(?<![A-Za-z0-9*$])\*(?!\s|\*)([^\n*]+?)(?<!\s|\*)\*(?![A-Za-z0-9*$])")
+
+
+def _strip_markdown_emphasis(text: str, strip_leading_orphan: bool = False) -> str:
+    """Strip paired Markdown ``*`` / ``**`` wrappers while preserving arithmetic ``*`` / ``**``."""
+    if "*" not in text:
+        return text
+    text = _MD_BOLD_RE.sub(r"\1", text)
+    text = _MD_ITALIC_RE.sub(r"\1", text)
+    if strip_leading_orphan and text.startswith("**") and not text.startswith("***"):
+        text = text[2:]
+    # The closing half of a bold label that opened before the captured text (`**Final Answer: $\boxed{62}$**`).
+    trimmed = text.rstrip()
+    if strip_leading_orphan and trimmed.endswith("**") and not trimmed.endswith("***") and text.count("**") % 2 == 1:
+        text = trimmed[:-2]
+    return text
+
+
+def _has_attached_symbol(before: str, after: str) -> bool:
+    """Return True if a variable/symbol is glued to a math span or box (``x\\boxed{42}``, ``\\(42\\)x``).
+
+    ``before`` / ``after`` are the texts on either side of the span, with whitespace preserved.
+    """
+    tail = after[_CLOSERS_RE.match(after).end() :]
+    following = tail.lstrip()
+    return bool(
+        _ATTACHED_BEFORE_RE.search(before)
+        or _ATTACHED_AFTER_RE.match(tail)
+        or _SEPARATED_SYMBOL_RE.match(following)
+        or _MATH_WORD_RE.match(following)
+    )
+
+
+def _any_attached_symbol(text: str) -> bool:
+    """Apply ``_has_attached_symbol`` to every math span and the last ``\\boxed{...}`` in ``text``."""
+    spans = [(m.start(), m.end()) for m in _MATH_SPAN_RE.finditer(text)]
+    boxed = last_boxed_only_string(text)
+    if boxed is not None:
+        idx = text.rfind("\\boxed{")
+        spans.append((idx, idx + len(boxed)))
+    return any(_has_attached_symbol(text[:start], text[end:]) for start, end in spans)
+
+
+def _trim_to_sentence(text: str) -> str:
+    """Drop text outside the sentence holding the only math span (or ``\\boxed{...}``).
+
+    Digits in neighbouring sentences (``$42$. This follows from step 2.``) must not read as arithmetic.
+    """
+    spans = [(m.start(), m.end()) for m in _MATH_SPAN_RE.finditer(text)]
+    if not spans and text.count("\\boxed{") == 1:
+        boxed = last_boxed_only_string(text)
+        if boxed is not None:
+            idx = text.rfind("\\boxed{")
+            spans = [(idx, idx + len(boxed))]
+    if len(spans) != 1:
+        return text
+    start, end = spans[0]
+    before = text[:start]
+    after = text[end:]
+    sentence_ends = [m.end() for m in re.finditer(r"(?:[.!?]|\b(?:step|part|case)\s+\d+[.:)])\s", before, re.I)]
+    if sentence_ends:
+        before = before[sentence_ends[-1] :]
+    terminator = re.search(r"[.!?](?:\s|$)", after)
+    if terminator:
+        after = after[: terminator.start()]
+    after = re.sub(r"\s\((?=[A-Za-z]{3,}\b)[^()]*\)", "", after)  # prose aside such as " (see step 2)"
+    return before + text[start:end] + after
+
+
 def normalize_final_answer(final_answer: str) -> str:
     """Normalize a final answer to a quantitative reasoning question.
 
@@ -130,6 +229,11 @@ def normalize_final_answer(final_answer: str) -> str:
     Returns:
         Normalized answer string
     """
+    if any(tok in final_answer for tok in ("$", r"\(", r"\[", r"\boxed{")):
+        final_answer = _strip_markdown_emphasis(final_answer, strip_leading_orphan=True)
+    # Checked before whitespace removal, which would hide `\(42\)x` vs `\(42\) is`.
+    final_answer = _trim_to_sentence(final_answer)
+    attached_symbol = _any_attached_symbol(final_answer)
     final_answer = final_answer.split("=")[-1]
 
     # Apply substitutions and removals
@@ -138,12 +242,28 @@ def normalize_final_answer(final_answer: str) -> str:
     for expr in REMOVED_EXPRESSIONS:
         final_answer = final_answer.replace(expr, "")
 
-    # Extract and normalize LaTeX math
-    final_answer = re.sub(r"(.*?)(\$)(.*?)(\$)(.*)", "$\\3$", final_answer)
+    # Unwrap a single math span ($...$, $$...$$, \(...\), \[...\]) only when
+    # no digits or math operators sit outside it (avoiding silent truncation of
+    # multi-term expressions like "$42$ + $99$" or "-$42$", and avoiding empty
+    # matches on display-math "$$...$$").
+    math_spans = list(_MATH_SPAN_RE.finditer(final_answer))
+    if len(math_spans) == 1 and not attached_symbol:
+        span = math_spans[0]
+        outer = final_answer[: span.start()] + final_answer[span.end() :]
+        if not _OUTER_MATH_RE.search(outer):
+            final_answer = next(group for group in span.groups() if group is not None)
+
     final_answer = re.sub(r"(\\text\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\textbf\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\overline\{)(.*?)(\})", "\\2", final_answer)
-    final_answer = re.sub(r"(\\boxed\{)(.*)(\})", "\\2", final_answer)
+
+    if final_answer.count("\\boxed{") == 1 and not attached_symbol:
+        boxed = last_boxed_only_string(final_answer)
+        if boxed is not None:
+            idx = final_answer.rfind("\\boxed{")
+            outer = final_answer[:idx] + final_answer[idx + len(boxed) :]
+            if not _OUTER_MATH_RE.search(outer):
+                final_answer = remove_boxed(boxed)
 
     # Normalize shorthand TeX:
     #  \fracab -> \frac{a}{b}
@@ -153,20 +273,67 @@ def normalize_final_answer(final_answer: str) -> str:
     #  \sqrtab -> sqrt{a}b
     final_answer = re.sub(r"(frac)([^{])(.)", "frac{\\2}{\\3}", final_answer)
     final_answer = re.sub(r"(sqrt)([^{])", "sqrt{\\2}", final_answer)
-    final_answer = final_answer.replace("$", "")
+    for delim in ("$", r"\(", r"\)", r"\[", r"\]"):
+        final_answer = final_answer.replace(delim, "")
+
+    final_answer = final_answer.strip()
 
     # Normalize numbers
     if final_answer.replace(",", "").isdigit():
         final_answer = final_answer.replace(",", "")
 
-    return final_answer.strip()
+    return final_answer
+
+
+def _extract_minerva_match(
+    solution_str: str,
+    answer_pattern: str = _DEFAULT_ANSWER_PATTERN,
+) -> Optional[str]:
+    """Extract the last Minerva ``Answer:`` match in ``solution_str``.
+
+    If the captured line leaves a display-math block (``$$`` or ``\\[``) unclosed,
+    continue through the matching closing delimiter on subsequent lines.
+    """
+    matches = list(re.finditer(answer_pattern, solution_str))
+    if not matches:
+        return None
+
+    last_match = matches[-1]
+    if last_match.lastindex is not None:
+        extracted = last_match.group(last_match.lastindex)
+        group_start = last_match.start(last_match.lastindex)
+    else:
+        extracted = last_match.group(0)
+        group_start = last_match.start()
+    match_end = last_match.end()
+
+    stripped = extracted.strip()
+    unclosed_open: Optional[tuple[str, str]] = None
+    if stripped.count("$$") % 2 == 1:
+        unclosed_open = ("$$", "$$")
+    else:
+        last_open = stripped.rfind(r"\[")
+        if last_open != -1 and last_open > stripped.rfind(r"\]"):
+            unclosed_open = (r"\[", r"\]")
+
+    if unclosed_open is not None:
+        open_delim, close_delim = unclosed_open
+        open_start = group_start + extracted.rfind(open_delim)
+        close_idx = solution_str.find(close_delim, open_start + len(open_delim))
+        if close_idx != -1:
+            close_end = close_idx + len(close_delim)
+            line_end = solution_str.find("\n", close_end)
+            match_end = len(solution_str) if line_end == -1 else line_end
+            extracted = solution_str[group_start:match_end].strip()
+
+    return extracted
 
 
 def is_correct_minerva(
     solution_str: str,
     gt: str,
     gt_need_extract: bool = False,
-    answer_pattern: str = r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|(?<!\*)Answer\s*:)\s*([^\n]+)",
+    answer_pattern: str = _DEFAULT_ANSWER_PATTERN,
 ) -> tuple[bool, str]:
     """Check if the solution is correct according to Minerva criteria.
 
@@ -180,8 +347,8 @@ def is_correct_minerva(
         Tuple of (is_correct, normalized_prediction)
     """
     # A bold Markdown label (**Answer:** 16) must not add its closing ** to the answer.
-    match = re.findall(answer_pattern, solution_str)
-    extracted_answer = match[-1] if match else "[INVALID]"
+    extracted = _extract_minerva_match(solution_str, answer_pattern)
+    extracted_answer = extracted if extracted is not None else "[INVALID]"
     pred = normalize_final_answer(extracted_answer)
 
     # Process ground truth
@@ -239,7 +406,10 @@ def verify(
         return correct == 1, pred
 
     # Prefer Minerva (`Answer: ...`); fall back to `\boxed{}` when it fails.
-    correct, pred = is_correct_minerva(solution_str, answer)
+    # gpt-oss decoded with skip_special_tokens=True loses the break between its analysis and final
+    # messages (`...answer: $\boxed{588}$.assistantfinal\boxed{588}`); restore it so the line-based
+    # `Answer:` capture stops at the end of the analysis line.
+    correct, pred = is_correct_minerva(solution_str.replace(_HARMONY_FINAL_MARKER, "\n"), answer)
     if pred != "[INVALID]":
         return correct, pred
 
