@@ -132,11 +132,14 @@ def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | N
     )
 
 
-# TransferQueue fields the V1 step reads back after rollout (the union of the
-# ``kv_batch_get`` select_fields lists in this module). Reward extra-info write-back must
-# never take any of these slots: a scorer-chosen key colliding with one of them would
-# replace rollout data the trainer depends on (grouping, masks, metrics, advantages).
-# Keep in sync when adding a new ``select_fields`` list.
+# TransferQueue fields owned by the training step: the union of the ``kv_batch_get``
+# select_fields lists in this module, plus the engine inputs the rollout stores into
+# TransferQueue (agent_loop_tq: ``as_dict`` fields, ``loss_mask`` / ``input_ids`` /
+# ``position_ids`` / ``multi_modal_inputs``, and the teacher OPD columns). Reward
+# extra-info write-back must never take any of these slots: a scorer-chosen key colliding
+# with one of them would replace rollout data the trainer and workers depend on (grouping,
+# masks, metrics, advantages, engine inputs). Keep in sync when adding a new
+# ``select_fields`` list or rollout-stored column.
 _TRAINER_OWNED_TQ_FIELDS = frozenset(
     {
         "prompts",
@@ -160,6 +163,14 @@ _TRAINER_OWNED_TQ_FIELDS = frozenset(
         "token_level_rewards",
         "rollout_is_weights",
         "routed_experts",
+        "input_ids",
+        "position_ids",
+        "loss_mask",
+        "multi_modal_inputs",
+        "teacher_ids",
+        "teacher_logprobs",
+        "mm_processor_kwargs",
+        "mm_processor_output",
     }
 )
 

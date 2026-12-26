@@ -1224,25 +1224,6 @@ class AgentLoopWorker:
         if self.reward_loop_worker_handles is None and input_non_tensor_batch:
             non_tensor_batch.update(input_non_tensor_batch)
 
-        # add reward_extra_info to non_tensor_batch, unioning the keys across samples
-        # (single-sample keying crashes or silently drops keys on heterogeneous outputs)
-        reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
-        reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
-        # diagnostics must not take rollout-owned slots: a scorer emitting e.g.
-        # "__num_turns__" in reward_extra_info would otherwise clobber the real turn counts
-        # assembled above. Drop such keys and keep the advertised key set consistent with
-        # the retained columns (fields merged later below, e.g. extra_fields and
-        # multi_modal_inputs, already overwrite reward columns themselves).
-        colliding_keys = [key for key in reward_extra_keys if key in non_tensor_batch]
-        if colliding_keys:
-            logger.warning(
-                f"reward_extra_info keys {colliding_keys} collide with rollout fields; dropping the columns"
-            )
-            for key in colliding_keys:
-                del reward_extra_columns[key]
-            reward_extra_keys = [key for key in reward_extra_keys if key not in colliding_keys]
-        non_tensor_batch.update(reward_extra_columns)
-
         # Add multi_modal_inputs to non_tensor_batch if any samples have them
         multi_modal_inputs_list = [input.multi_modal_inputs for input in inputs]
         if any(mmi is not None for mmi in multi_modal_inputs_list):
@@ -1266,6 +1247,23 @@ class AgentLoopWorker:
             extra_fields[key] = temp_arr
 
         non_tensor_batch.update(extra_fields)
+
+        # add reward_extra_info to non_tensor_batch, unioning the keys across samples
+        # (single-sample keying crashes or silently drops keys on heterogeneous outputs).
+        # Runs after every rollout-owned block above (__num_turns__, input fields,
+        # multi_modal_inputs, extra_fields), so the collision filter sees the full set
+        # and the advertised key set stays consistent with the retained columns.
+        reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
+        reward_extra_keys, reward_extra_columns = union_reward_extra_infos(reward_extra_infos)
+        colliding_keys = [key for key in reward_extra_keys if key in non_tensor_batch]
+        if colliding_keys:
+            logger.warning(
+                f"reward_extra_info keys {colliding_keys} collide with rollout fields; dropping the columns"
+            )
+            for key in colliding_keys:
+                del reward_extra_columns[key]
+            reward_extra_keys = [key for key in reward_extra_keys if key not in colliding_keys]
+        non_tensor_batch.update(reward_extra_columns)
 
         # Only include reward_extra_keys in meta_info if rm_scores is in batch
         # This avoids conflicts when reward_tensor is merged later in trainer_base.py
