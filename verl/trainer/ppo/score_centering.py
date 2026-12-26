@@ -121,15 +121,20 @@ class _TopKLogProbsFromLogits(torch.autograd.Function):
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
             work = logits[start:end].to(dtype=torch.float32, copy=True)
-            maximum = work.max(dim=-1, keepdim=True).values
+            maximum, pivot = work.max(dim=-1, keepdim=True)
             _all_reduce(maximum, torch.distributed.ReduceOp.MAX, process_group)
+            empty = maximum.isneginf()
+            maximum.masked_fill_(empty, 0.0)
             local_ids, local_mask = _local_ids(token_ids[start:end], vocab_start, vocab_size)
             targets = work.gather(-1, local_ids).masked_fill_(~local_mask, 0.0)
             _all_reduce(targets, torch.distributed.ReduceOp.SUM, process_group)
             work.sub_(maximum).exp_()
-            denominator = work.sum(dim=-1, keepdim=True)
-            _all_reduce(denominator, torch.distributed.ReduceOp.SUM, process_group)
-            output[start:end] = (targets - maximum) - denominator.log()
+            unit = (work.gather(-1, pivot) == 1.0).float()  # Split off the unit pivots.
+            parts = torch.cat((unit, work.scatter_add_(-1, pivot, -unit).sum(dim=-1, keepdim=True)), dim=-1)
+            _all_reduce(parts, torch.distributed.ReduceOp.SUM, process_group)
+            units, rest = parts.split(1, dim=-1)
+            denominator = ((units - 1.0) + rest).log1p().masked_fill_(empty, float("inf"))
+            output[start:end] = (targets - maximum) - denominator
             maxima[start:end] = maximum
             denominators[start:end] = denominator
             del work
@@ -147,11 +152,18 @@ class _TopKLogProbsFromLogits(torch.autograd.Function):
         for start in range(0, n, ctx.chunk_size):
             end = min(start + ctx.chunk_size, n)
             work = logits[start:end].to(dtype=torch.float32, copy=True)
-            work.sub_(maxima[start:end]).exp_().div_(denominators[start:end])
-            grad = grad_output[start:end].float()
+            log_z = denominators[start:end]
+            work.sub_(maxima[start:end]).sub_(log_z)  # Adding log_z to the maximum can round it away.
+            peak, pivot = work.max(dim=-1, keepdim=True)
+            grad = grad_output[start:end].float().masked_fill(log_z.isposinf(), 0.0)
+            work.exp_()
             work.mul_(-grad.sum(dim=-1, keepdim=True))
             local_ids, local_mask = _local_ids(token_ids[start:end], ctx.vocab_start, vocab_size)
             work.scatter_add_(-1, local_ids, grad.masked_fill(~local_mask, 0.0))
+            hit = token_ids[start:end] == ctx.vocab_start + pivot
+            own = grad.masked_fill(~hit, 0.0).sum(dim=-1, keepdim=True)
+            other = grad.masked_fill(hit, 0.0).sum(dim=-1, keepdim=True)
+            work.scatter_(-1, pivot, -peak.expm1() * own - peak.exp() * other)
             grad_input[start:end] = work
             del work
         # every rank differentiates the same replicated output, so no all-reduce here
@@ -181,7 +193,11 @@ def topk_log_probs_from_logits(
         Log-probs of ``token_ids`` under the full-vocab softmax of ``logits``, shape (N, k),
         dtype float32, with gradient to ``logits``, identical on every rank of the group.
     """
-    return _TopKLogProbsFromLogits.apply(logits, token_ids.long(), chunk_size, process_group)
+    token_ids = token_ids.long()
+    vocab = logits.size(-1) * (torch.distributed.get_world_size(process_group) if process_group is not None else 1)
+    if ((token_ids < 0) | (token_ids >= vocab)).any():
+        raise ValueError("token_ids contain an ID outside the logits vocabulary")
+    return _TopKLogProbsFromLogits.apply(logits, token_ids, chunk_size, process_group)
 
 
 def score_centering_weight_fn(
@@ -248,6 +264,16 @@ def score_centering_ppo_clip_weight_fn(
     return weight_fn
 
 
+def _tail_mass_f64(log_probs: torch.Tensor) -> torch.Tensor:
+    """Compute the complement without first rounding the largest probability to one."""
+    if log_probs.size(-1) == 0:
+        return log_probs.new_ones(log_probs.shape[:-1], dtype=torch.float64)
+    lp = log_probs.detach().double()
+    peak, pivot = lp.max(dim=-1, keepdim=True)
+    rest = lp.exp().scatter_(-1, pivot, 0.0).sum(-1)
+    return (-peak.squeeze(-1).expm1() - rest).clamp_min(0.0)
+
+
 def score_centering_correction(
     train_head_log_probs: torch.Tensor,
     sampler_head_log_probs: torch.Tensor,
@@ -283,19 +309,23 @@ def score_centering_correction(
             sampler_head_mass: Sampler's head probability mass, shape (N,), dtype float32.
             train_head_mass: Trainer's head probability mass, shape (N,), dtype float32.
     """
+    p_tail = _tail_mass_f64(train_head_log_probs).clamp_min(eps)
     train_head_log_probs = train_head_log_probs.float()
     with torch.no_grad():
         p = train_head_log_probs.exp()
         q = sampler_head_log_probs.float().exp()
         p_mass, q_mass = p.sum(-1), q.sum(-1)
-        rho = (1 - q_mass).clamp_min(eps) / (1 - p_mass).clamp_min(eps)
+        rho = (_tail_mass_f64(sampler_head_log_probs).clamp_min(eps) / p_tail).float()
         alpha = rho * weight_fn(1.0 / rho, advantages)
+        log_ratio = train_head_log_probs - sampler_head_log_probs.float()
         head_weights = weight_fn(
-            (train_head_log_probs - sampler_head_log_probs.float()).exp(),
+            log_ratio.masked_fill(sampler_head_log_probs == float("-inf"), -torch.inf).exp(),
             None if advantages is None else advantages.unsqueeze(-1),
         )
         residual = q * head_weights - alpha.unsqueeze(-1) * p
-    correction = (residual * train_head_log_probs).sum(-1)
+    zero = residual == 0
+    underflow = zero & train_head_log_probs.isneginf() & sampler_head_log_probs.isfinite() & (head_weights > 0)
+    correction = (residual * train_head_log_probs.masked_fill(zero, 0.0)).masked_fill(underflow, -torch.inf).sum(-1)
     return correction, q_mass, p_mass
 
 
@@ -310,6 +340,7 @@ def score_centering_support_correction(
     Slots with ``-inf`` sampler log-prob lie outside the support S. The trainer is renormalized
     over S, ``p^S = p / p(S)``, and the term is ``sum_S sg[q w - (sum_S q w) p^S] log p^S``, whose
     gradient is the exact centering term of the policy restricted to S.
+    Trainer-masked actions contribute no weight to this baseline.
 
     Args:
         train_head_log_probs: Trainer's full-vocab-normalized log-probs at the head ids,
@@ -330,17 +361,24 @@ def score_centering_support_correction(
             sampler_head_mass: Sampler's head probability mass, shape (N,), dtype float32.
     """
     sampler_head_log_probs = sampler_head_log_probs.float()
-    in_support = sampler_head_log_probs.isfinite()
+    in_support = sampler_head_log_probs != float("-inf")
     train_head_log_probs = train_head_log_probs.float().masked_fill(~in_support, float("-inf"))
-    log_support_mass = train_head_log_probs.logsumexp(-1)
-    train_support_log_probs = (train_head_log_probs - log_support_mass.unsqueeze(-1)).masked_fill(~in_support, 0.0)
+    active = train_head_log_probs != float("-inf")
+    empty = ~active.any(-1)
+    log_support_mass = train_head_log_probs.masked_fill(empty.unsqueeze(-1), 0.0).logsumexp(-1)
+    train_support_log_probs = train_head_log_probs - log_support_mass.unsqueeze(-1)
     with torch.no_grad():
         q = sampler_head_log_probs.exp()
-        ratio = torch.where(in_support, (train_support_log_probs - sampler_head_log_probs).exp(), torch.ones_like(q))
-        weighted = q * weight_fn(ratio, None if advantages is None else advantages.unsqueeze(-1))
-        residual = weighted - weighted.sum(-1, keepdim=True) * train_support_log_probs.exp() * in_support
-    correction = (residual * train_support_log_probs).sum(-1)
-    return correction, log_support_mass, q.sum(-1)
+        ratio = (train_support_log_probs - sampler_head_log_probs).masked_fill(~active, float("-inf")).exp()
+        weighted = torch.where(
+            active,
+            q * weight_fn(ratio, None if advantages is None else advantages.unsqueeze(-1)),
+            0.0,
+        )  # Center only over the intersection.
+        residual = weighted - weighted.sum(-1, keepdim=True) * train_support_log_probs.exp()
+    correction = (residual * train_support_log_probs.masked_fill(residual == 0, 0.0)).sum(-1)
+    mass = q.sum(-1)
+    return correction.masked_fill(~mass.isfinite(), torch.nan), log_support_mass.masked_fill(empty, -torch.inf), mass
 
 
 def score_centering_auto_correction(
@@ -369,23 +407,24 @@ def score_centering_auto_correction(
         Correction, sampled-score log-normalizer shift (zero for approximate rows), sampler
         head mass, and trainer's full-vocabulary probability mass on the recorded support/head.
     """
+    # Neutralize only unselected inputs so neither branch poisons the other's backward.
+    aligned, train, sampler = support_complete.unsqueeze(-1), train_head_log_probs, sampler_head_log_probs
     correction, sampler_mass, train_mass = score_centering_correction(
-        train_head_log_probs, sampler_head_log_probs, weight_fn, advantages=advantages
+        train.masked_fill(aligned, -torch.inf),
+        sampler.masked_fill(aligned, -torch.inf),
+        weight_fn,
+        advantages=advantages,
     )
-    # Unselected support calculations must also be finite: a malformed/empty support may
-    # otherwise propagate NaN gradients through torch.where's unselected branch.
-    safe_sampler = torch.where(
-        support_complete.unsqueeze(-1),
-        sampler_head_log_probs,
-        torch.full_like(sampler_head_log_probs, -math.log(sampler_head_log_probs.shape[-1])),
-    )
-    support_correction, log_support_mass, _ = score_centering_support_correction(
-        train_head_log_probs, safe_sampler, weight_fn, advantages
+    support_correction, log_support_mass, support_sampler_mass = score_centering_support_correction(
+        train.masked_fill(~aligned, -torch.inf),
+        sampler.masked_fill(~aligned, -torch.inf),
+        weight_fn,
+        advantages=advantages,
     )
     return (
         torch.where(support_complete, support_correction, correction),
-        torch.where(support_complete, log_support_mass, torch.zeros_like(log_support_mass)),
-        sampler_mass,
+        log_support_mass.masked_fill(log_support_mass == -torch.inf, 0.0),
+        torch.where(support_complete, support_sampler_mass, sampler_mass),
         torch.where(support_complete, log_support_mass.detach().exp(), train_mass),
     )
 
@@ -532,16 +571,19 @@ def score_centering_logits_processor(
             raise ValueError("student_topk_log_probs must match the aligned rollout_topk_ids shape")
         train_head_log_probs = student_topk_log_probs.squeeze(0)
     complete = support_complete.squeeze(0)
+    sampler_lp = topk_log_probs.squeeze(0)
+    in_head = sampler_lp != float("-inf")  # Rollout records use -inf for dummy slots.
     correction, log_support_mass, sampler_head_mass, train_head_mass = score_centering_auto_correction(
-        train_head_log_probs, topk_log_probs.squeeze(0), weight_fn, complete, advantages
+        train_head_log_probs.masked_fill(~in_head, -torch.inf), sampler_lp, weight_fn, complete, advantages
     )
-    tail_mass = (1 - sampler_head_mass).clamp(min=0)
+    has_overlap = (in_head & train_head_log_probs.isfinite()).any(-1) & log_support_mass.isfinite()
+    tail_mass = _tail_mass_f64(sampler_lp).float().masked_fill(~sampler_head_mass.isfinite(), float("nan"))
     return {
         "sc_correction": correction.unsqueeze(0),
         "sc_sampler_head_mass": sampler_head_mass.unsqueeze(0),
         "sc_train_head_mass": train_head_mass.unsqueeze(0),
         "sc_log_support_mass": log_support_mass.unsqueeze(0),
-        "sc_support_aligned": complete.float().unsqueeze(0),
+        "sc_support_aligned": (complete & has_overlap & sampler_head_mass.isfinite()).float().unsqueeze(0),
         "sc_sampler_tail_mass": tail_mass.unsqueeze(0),
         "sc_support_unknown": ((~complete) & (tail_mass <= 1e-6)).float().unsqueeze(0),
     }
