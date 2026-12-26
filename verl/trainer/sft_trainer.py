@@ -32,6 +32,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 
 from verl.trainer.utils.checkpoint_handler import CheckpointHandler
+from verl.trainer.utils.config import validate_sft_config
 from verl.utils.dataset.dataset_utils import SFTTensorCollator
 from verl.utils.dataset.multiturn_sft_dataset import MultiTurnSFTDataset
 from verl.utils.distributed.device import auto_set_device, get_device_name
@@ -53,6 +54,8 @@ class SFTTrainer:
         config,
     ):
         self.config = config
+
+        validate_sft_config(config)
 
         log_gpu_memory_usage(f"rank {torch.distributed.get_rank()}: Before SFTTrainer init", logger=logger)
 
