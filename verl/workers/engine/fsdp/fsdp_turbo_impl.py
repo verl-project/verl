@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from functools import wraps
 
 import torch
@@ -72,6 +73,7 @@ def _enable_fp32_projection(module):
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     _fp32_head = False
     _freeze_vocab = False
+    _streaming_load = False
 
     def _init_device_mesh(self):
         super()._init_device_mesh()
@@ -131,6 +133,20 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._process_cp_config()
 
     def _init_language_model(self, model_cls, torch_dtype):
+        if self._streaming_load:
+            from accelerate import init_empty_weights
+
+            from verl.utils.tensor.model import get_hf_auto_model_class
+
+            config = self.model_config.hf_config
+            if model_cls is None:
+                model_cls = get_hf_auto_model_class(hf_config=config)
+            with init_empty_weights():
+                if hasattr(model_cls, "from_config"):
+                    return model_cls.from_config(
+                        config=config, torch_dtype=torch_dtype, trust_remote_code=self.model_config.trust_remote_code
+                    )
+                return model_cls._from_config(config=config, torch_dtype=torch_dtype)
         if not self._freeze_vocab:
             return super()._init_language_model(model_cls, torch_dtype)
 
@@ -154,6 +170,14 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if model_cls is None:
             model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
 
+        # Use the same decision for meta construction and post-sharding loading.
+        self._streaming_load = (
+            self.model_config.hf_config.model_type == "deepseek_v4"
+            and not self._freeze_vocab
+            and not self._is_lora
+            and os.environ.get("VERL_DSV4_STREAMING_LOAD", "1").strip().lower() in ("1", "true", "yes", "on")
+        )
+
         # FSDP-Turbo performs the CP split after fusion.
         cp_size = self.ulysses_sequence_parallel_size
         self.ulysses_sequence_parallel_size = 1
@@ -173,7 +197,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             # FSDP wraps both the head and the root; preserve native output dtypes.
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
-        full_state = module.state_dict()
+        full_state = None if self._streaming_load else module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -185,7 +209,23 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if self._streaming_load:
+            from verl.utils.distributed.device import get_device_id
+
+            from fsdp_turbo.models.deepseek.deepseek_v4 import load_deepseek_v4_checkpoint_to_local_shards
+
+            materialize_device = "cpu" if offload_policy else get_device_id()
+            load_deepseek_v4_checkpoint_to_local_shards(
+                module, self.model_config.local_path, materialize_device=materialize_device
+            )
+            if offload_policy:
+                for buffer in module.buffers():
+                    buffer.data = buffer.data.to(get_device_id())
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.barrier()
+        else:
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+
         return module
 
     def prepare_model_inputs(self, micro_batch):
