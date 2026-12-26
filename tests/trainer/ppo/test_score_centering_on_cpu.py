@@ -298,6 +298,17 @@ def _vocab_parallel_topk_worker(rank, world_size, rendezvous_file, out_dir):
         local = logits[:, rank * shard : (rank + 1) * shard].clone().requires_grad_(True)
         out = topk_log_probs_from_logits(local, ids, chunk_size=2, process_group=dist.group.WORLD)
         (out * weight).sum().backward()
+        # Exercise both the chunked head reduction and the full-row sample reduction.
+        sampled = torch.tensor([ids[0, 0], 35, 0, 17, 18])
+        joint = topk_log_probs_from_logits(
+            local, ids, chunk_size=2, process_group=dist.group.WORLD, sampled_token_ids=sampled
+        )
+        dense = logits.clone().requires_grad_()
+        ref = dense.log_softmax(-1).gather(-1, torch.cat((ids, sampled[:, None]), dim=-1))
+        torch.testing.assert_close(joint, ref)
+        grad = torch.randn_like(ref)
+        expected = torch.autograd.grad(ref, dense, grad)[0].chunk(world_size, dim=-1)[rank]
+        torch.testing.assert_close(torch.autograd.grad(joint, local, grad)[0], expected)
         torch.save({"out": out.detach(), "grad": local.grad}, f"{out_dir}/rank{rank}.pt")
     finally:
         dist.destroy_process_group()
@@ -1056,6 +1067,53 @@ def test_logits_processor_megatron_splits_head_by_cp_and_uses_tp_group():
         assert call.kwargs["pad_to_length_bucket"] == 512
     for key in expected:
         torch.testing.assert_close(out[key], expected[key])
+
+
+def test_joint_sampled_log_probs_round_each_gradient_before_accumulation():
+    # Uniform logits make the reference probabilities exact. Include both a head
+    # hit and a miss, with opposing gradients and a partial final chunk.
+    logits = torch.zeros(3, 4, dtype=torch.bfloat16, requires_grad=True)
+    ids = torch.tensor([[0, 2], [1, 3], [3, 2]], dtype=torch.int32)
+    sampled = torch.tensor([0, 2, 2])
+    grad = torch.tensor([[0.21, -0.7, -0.2], [0.4, 0.3, -0.6], [-0.3, -0.9, 0.91]])
+    out = topk_log_probs_from_logits(logits, ids, chunk_size=2, sampled_token_ids=sampled)
+    head = topk_log_probs_from_logits(logits, ids, chunk_size=2)
+    target = logits.float().log_softmax(-1).gather(-1, sampled[:, None])
+    reference = torch.cat((head, target), dim=-1)
+    torch.testing.assert_close(out, reference)
+    actual = torch.autograd.grad(out, logits, grad)[0]
+    expected = torch.autograd.grad(reference, logits, grad)[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_megatron_score_centering_shares_normalizer_with_sampled_tokens():
+    torch.manual_seed(31)
+    data = _nested_batch([3, 5], k=4, vocab=17)
+    ids = data["rollout_topk_ids"].values().long()
+    labels = ids[:, 0].clone()  # the sampled token also contributes to the correction
+    labels[1::2] = 17  # outside the recorded head
+    logits = torch.randn(1, 8, 18, requires_grad=True)
+    config = _actor_config(RolloutCorrectionConfig.bypass_pg_sc(), strategy="megatron")
+    with (
+        patch(
+            "verl.workers.engine.megatron.models.util.preprocess_thd_engine",
+            side_effect=lambda x, **kwargs: (x.values().unsqueeze(0), None, None),
+        ),
+        patch("megatron.core.parallel_state.get_tensor_model_parallel_group", return_value=None),
+    ):
+        out = score_centering_ppo_loss(config, data=data, student_logits=logits, sampled_token_ids=labels.unsqueeze(0))
+
+    dense = logits.squeeze(0).log_softmax(-1)
+    expected = dense.gather(-1, labels[:, None]).squeeze(-1)
+    correction, _, _ = score_centering_correction(
+        dense.gather(-1, ids), data["rollout_topk_log_probs"].values(), score_centering_weight_fn(None, 2.0)
+    )
+    torch.testing.assert_close(out["log_probs"], expected.unsqueeze(0))
+    torch.testing.assert_close(out["sc_correction"], correction.unsqueeze(0))
+    weights = torch.randn_like(expected)
+    actual_loss = ((out["log_probs"] - out["sc_correction"]) * weights).sum()
+    ref_loss = ((expected - correction) * weights).sum()
+    torch.testing.assert_close(torch.autograd.grad(actual_loss, logits)[0], torch.autograd.grad(ref_loss, logits)[0])
 
 
 def test_ppo_loss_applies_score_centering_end_to_end():
