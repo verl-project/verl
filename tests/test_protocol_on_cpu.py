@@ -1275,3 +1275,37 @@ def test_serialize_dataproto_with_empty_tensordict():
     deserialized_data = pickle.loads(serialized_data)
     assert len(deserialized_data.batch.keys()) == 0
     assert deserialized_data.batch.batch_size == torch.Size([10])
+
+
+@pytest.mark.parametrize(
+    "shape,dtype",
+    [((0,), torch.float32), ((0, 4), torch.bfloat16), ((2, 0, 3), torch.int64)],
+)
+def test_serialize_deserialize_zero_element_tensor_and_tensordict(shape, dtype):
+    """deserialize_single_tensor must handle 0-element tensors without crashing torch.frombuffer."""
+    from tensordict import TensorDict
+
+    from verl.protocol import (
+        deserialize_single_tensor,
+        deserialize_tensordict,
+        serialize_single_tensor,
+        serialize_tensordict,
+    )
+
+    t = torch.empty(shape, dtype=dtype)
+    restored = deserialize_single_tensor(serialize_single_tensor(t))
+    assert tuple(restored.shape) == shape
+    assert restored.dtype == dtype
+
+    td = TensorDict({"empty": t}, batch_size=[shape[0]])
+    td_restored = deserialize_tensordict(serialize_tensordict(td))
+    assert tuple(td_restored["empty"].shape) == shape
+    assert td_restored["empty"].dtype == dtype
+
+
+def test_deserialize_empty_buffer_rejects_nonzero_shape():
+    """deserialize_single_tensor must reject an empty buffer when the declared shape has nonzero elements."""
+    from verl.protocol import deserialize_single_tensor
+
+    with pytest.raises(ValueError, match="Empty buffer"):
+        deserialize_single_tensor(("float32", (2, 3), b""))
