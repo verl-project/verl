@@ -275,6 +275,8 @@ class FSDPEngineConfig(EngineConfig):
         offload_policy (bool): Whether to offload policy model parameters, default False
         reshard_after_forward (bool): Whether to reshard parameters after forward pass, default True
         fsdp_size (int): FSDP group size. -1 means use all available GPUs.
+        embedding_chunk_path (Optional[str]): Exact path to an untied input embedding for FSDP2 SFT.
+        embedding_chunk_bytes (int): Maximum FP32 weight bytes per chunk. Zero disables chunking.
         forward_prefetch (bool): Whether to prefetch parameters for next forward pass, default False
         model_dtype (str): Model data type used to initialize the transformers model. default "fp32"
         use_orig_params (bool): Whether to use original parameters when initialize FSDP1, default False
@@ -329,10 +331,24 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
     turbo_config: dict[str, Any] = field(default_factory=dict)
+    embedding_chunk_path: Optional[str] = None
+    embedding_chunk_bytes: int = 0
 
     def __post_init__(self):
         super().__post_init__()
         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
+        if self.embedding_chunk_path is not None or self.embedding_chunk_bytes != 0:
+            if (
+                not isinstance(self.embedding_chunk_path, str)
+                or not self.embedding_chunk_path.strip()
+                or type(self.embedding_chunk_bytes) is not int
+                or self.embedding_chunk_bytes <= 0
+            ):
+                raise ValueError("Set both embedding_chunk_path and a positive embedding_chunk_bytes")
+            if self.strategy != "fsdp2" or self.forward_only or self.offload_policy or not self.reshard_after_forward:
+                raise ValueError("Embedding chunks require FSDP2 training with resharding and no CPU offload policy")
+            if self.use_no_sync_for_gradient_accumulation:
+                raise ValueError("Embedding chunks require use_no_sync_for_gradient_accumulation=False")
 
 
 @dataclass

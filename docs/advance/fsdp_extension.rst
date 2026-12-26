@@ -38,6 +38,46 @@ Do not copy a complete upstream modeling file into ``verl/models`` merely to
 make the checkpoint discoverable. Prefer upstream ``transformers`` support, a
 reviewed remote-code model, or a separately packaged implementation.
 
+Chunk an input embedding during FSDP2 SFT
+-----------------------------------------
+
+To split a large, trainable embedding into independent FSDP units, add these
+overrides to the SFT trainer. Substitute the exact input embedding module path
+from the model. Omitting both optional fields keeps the original module.
+
+.. code-block:: bash
+
+   engine.strategy=fsdp2 \
+   +engine.embedding_chunk_path=model.embed_tokens \
+   +engine.embedding_chunk_bytes=67108864
+
+The example allows up to 64 MiB of FP32 weights per chunk. Each chunk contains
+whole rows. The budget excludes other tensors, optimizer state and initial
+model loading. Splitting temporarily copies the table during initialization.
+Lookup groups the indices on each rank and synchronizes the group boundaries
+with the host. Every rank still gathers all chunks, including those with no
+local hits. Smaller chunks increase the number of collectives.
+
+Use eager, full-parameter SFT on a one-dimensional mesh, with resharding after
+forward and gradient synchronization on every microbatch. The input table must
+be a plain, untied FP32 ``nn.Embedding`` used only through lookup calls. Models
+reading ``.weight`` directly, adapters, sparse gradients, max-norm renormalization,
+frequency scaling, activation offloading and the FSDP CPU offload policy
+are unsupported. This mode
+requires PyTorch's ``FSDPModule.set_unshard_in_backward``.
+
+Resume sharded training with the same path, byte budget and world size.
+The sharded model and optimizer store separate parameters for each chunk.
+Use a layout-aware ``verl.model_merger`` to reconstruct the dense table.
+For chunked checkpoints, ``fsdp_config.json`` stores the world size inside
+the versioned ``chunked_embedding`` record. Older mergers stop with a missing
+world size error. Do not add a top-level world size to bypass this check.
+When saving ``hf_model``, rank zero reconstructs the embedding on the CPU
+and writes it as a separate shard before gathering other weights. Allow
+host memory for the full table in the export dtype, even if it exceeds
+the configured shard size.
+Rollout weight synchronization is unsupported.
+
 Training and rollout compatibility
 ----------------------------------
 
