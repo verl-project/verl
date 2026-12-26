@@ -185,10 +185,20 @@ def union_reward_extra_infos(reward_extra_infos: list[dict]) -> tuple[list[str],
     the columns off a single sample raises ``KeyError`` on the missing ones or silently
     drops keys that only appear on later samples. Union the keys across all samples and
     None-fill the missing entries; numpy infers a numeric dtype when nothing is missing,
-    so homogeneous batches keep exactly the arrays they had before.
+    so homogeneous batches keep exactly the arrays they had before. Values numpy cannot
+    stack (ragged lists, e.g. per-sample ``turn_scores`` of differing lengths, next to a
+    None fill) fall back to an object column instead of raising.
     """
     keys = list(dict.fromkeys(key for info in reward_extra_infos for key in info))
-    columns = {key: np.array([info.get(key) for info in reward_extra_infos]) for key in keys}
+    columns = {}
+    for key in keys:
+        values = [info.get(key) for info in reward_extra_infos]
+        try:
+            columns[key] = np.array(values)
+        except ValueError:
+            # inhomogeneous values (ragged lists next to a None fill); keep them expressible
+            columns[key] = np.empty(len(values), dtype=object)
+            columns[key][:] = values
     return keys, columns
 
 

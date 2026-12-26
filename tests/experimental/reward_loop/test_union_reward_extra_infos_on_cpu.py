@@ -50,10 +50,29 @@ def test_empty_input_yields_no_columns():
     assert union_reward_extra_infos([]) == ([], {})
 
 
-def test_missing_key_turns_ragged_values_into_an_object_column():
-    # ragged lists would make np.array raise; the None-fill keeps them expressible
+def test_list_value_next_to_a_none_fill_becomes_an_object_column():
+    # a list value on one sample next to a missing key (None fill) is inhomogeneous to
+    # numpy; the column falls back to object dtype instead of raising
     infos = [{"turn_scores": [1.0, 2.0]}, {}]
     keys, columns = union_reward_extra_infos(infos)
     assert keys == ["turn_scores"]
     assert columns["turn_scores"].dtype == object
     assert columns["turn_scores"].tolist() == [[1.0, 2.0], None]
+
+
+def test_ragged_lists_of_different_lengths_become_an_object_column():
+    # multi-turn rollouts emit per-sample turn-score lists of differing lengths; numpy
+    # cannot stack them, so the column falls back to object dtype instead of raising
+    infos = [{"turn_scores": [1.0, 2.0]}, {"turn_scores": [1.0]}]
+    keys, columns = union_reward_extra_infos(infos)
+    assert keys == ["turn_scores"]
+    assert columns["turn_scores"].dtype == object
+    assert columns["turn_scores"].tolist() == [[1.0, 2.0], [1.0]]
+
+
+def test_numeric_column_stays_numeric_when_nothing_is_ragged():
+    # None fill plus scalars only: still an object column, but pure-scalar columns with no
+    # missing entries keep their numeric dtype (guards the fallback's blast radius)
+    infos = [{"acc": 1.0}, {"acc": 0.0}, {"acc": 0.5}]
+    keys, columns = union_reward_extra_infos(infos)
+    assert columns["acc"].dtype == np.float64
