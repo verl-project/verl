@@ -81,8 +81,11 @@ def _make_merger(module, tmp_path, lora_alpha):
 
 def test_missing_lora_alpha_raises_with_actionable_message(merger_module, tmp_path):
     merger = _make_merger(merger_module, tmp_path, lora_alpha=None)
+    state_dict = _lora_state_dict()
     with pytest.raises(ValueError, match="--lora_alpha"):
-        merger.save_lora_adapter(_lora_state_dict())
+        merger.save_lora_adapter(state_dict)
+    # the rejected export left the caller's dict intact, so a corrected retry is possible
+    assert any("lora_" in name for name in state_dict)
 
 
 @pytest.mark.parametrize("alpha", [0, -4])
@@ -90,8 +93,10 @@ def test_non_positive_lora_alpha_raises(merger_module, tmp_path, alpha):
     # lora_alpha=0 reproduces the original silent no-op: PEFT scales the adapter delta by
     # lora_alpha / r, so a zero (or negative) alpha must be rejected the same as a missing one
     merger = _make_merger(merger_module, tmp_path, lora_alpha=alpha)
+    state_dict = _lora_state_dict()
     with pytest.raises(ValueError, match="--lora_alpha"):
-        merger.save_lora_adapter(_lora_state_dict())
+        merger.save_lora_adapter(state_dict)
+    assert any("lora_" in name for name in state_dict)
 
 
 def test_lora_alpha_is_persisted_and_base_keys_are_renamed(merger_module, tmp_path):

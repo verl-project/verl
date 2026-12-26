@@ -185,6 +185,11 @@ class BaseModelMerger(ABC):
         if len(lora_params_names) == 0:
             return None
 
+        # validate before mutating the caller's state_dict: the loop below removes the
+        # LoRA tensors, and a rejected export would otherwise be unretryable (a retry
+        # with the same in-memory dict would find no LoRA keys and silently skip)
+        self._validate_lora_alpha()
+
         import json
         from typing import OrderedDict
 
@@ -201,7 +206,6 @@ class BaseModelMerger(ABC):
             lora_params[lora_key] = state_dict.pop(name)
 
         lora_rank = min(lora_params[lora_key].shape[0], lora_params[lora_key].shape[1])
-        self._validate_lora_alpha()
         peft_dict = {
             "r": lora_rank,
             "lora_alpha": self.config.lora_alpha,
