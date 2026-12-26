@@ -20,7 +20,7 @@ transport (``nixl``, ``hixl``, or ``loopback``); there is no trainer-side all-ga
 generator reports its ``RolloutLayout`` and receives only the parameters it loads. The bucket
 layout follows from the rank-identical export order, so it is built once and cached on the
 generators by digest. The trainers cache each generator's ``RolloutLayout`` by digest: a
-generator sends it until a sync succeeds, and again after a failed or missed sync.
+generator sends it on the first sync and whenever its layout changes.
 Planning lives in ``sharded_p2p_layout``.
 
 Per-sync protocol (S = sync id, NB staging buffers per worker)::
@@ -361,7 +361,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self._uses_hf_shard_export = False
         self._hf_runs: dict[str, list[list[tuple[int, int, int]]]] = {}  # src_name -> index_runs per entry
         self._sync_counter = 0
-        self._peer_layouts: dict[str, tuple[str, Optional[RolloutLayout], Any, Optional[str]]] = {}
+        self._layouts_by_digest: dict[str, tuple[Optional[RolloutLayout], Any, Optional[str]]] = {}
         self._rollout_layout: Optional[RolloutLayout] = None
         self._rollout_layout_digest = ""
         # rank_local_named_tensors, trainer side: local-shapes key -> layout; plan_key -> this rank's
@@ -572,11 +572,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 prev.meta = meta
                 prev.rank = i
             else:
-                peer = _Peer(meta=meta, name=name, rank=i)
-                cached = self._peer_layouts.get(name)
-                if cached is not None:
-                    peer.layout_digest, peer.layout, peer.owns, peer.shapes_key = cached
-                self.peers[name] = peer
+                self.peers[name] = _Peer(meta=meta, name=name, rank=i)
             if meta.num_buffers != self.num_buffers or meta.bucket_size != self.bucket_size:
                 raise ValueError(
                     f"sharded_p2p: peer {name} has num_buffers={meta.num_buffers}, bucket_size={meta.bucket_size}; "
@@ -635,7 +631,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             self.channel = None
         self.peers.clear()
         self.peer_order.clear()
-        self._peer_layouts.clear()
+        self._layouts_by_digest.clear()
 
     def _next_sync_id(self, global_steps: int | None) -> int:
         """Return the sync ID for this step."""
@@ -962,11 +958,15 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 g.shapes_key = (
                     local_shapes_key(rl.slices) if rl is not None and RANK_LOCAL in (rl.wire_formats or []) else None
                 )
-                self._peer_layouts[g.name] = (g.layout_digest, g.layout, g.owns, g.shapes_key)
+                self._layouts_by_digest[g.layout_digest] = (g.layout, g.owns, g.shapes_key)
             elif g.layout_digest != msg["layout_digest"]:
-                raise RuntimeError(
-                    f"sharded_p2p: generator {g.name} assumed a cached rollout layout this trainer does not have"
-                )
+                cached = self._layouts_by_digest.get(msg["layout_digest"])
+                if cached is None:
+                    raise RuntimeError(
+                        f"sharded_p2p: generator {g.name} assumed a cached rollout layout this trainer does not have"
+                    )
+                g.layout, g.owns, g.shapes_key = cached
+                g.layout_digest = msg["layout_digest"]
             g.known_digests = set(msg.get("known_digests", []))
             g.known_plan_key = msg.get("known_plan_key")
             hello_bytes += len(json.dumps(msg, default=str))
