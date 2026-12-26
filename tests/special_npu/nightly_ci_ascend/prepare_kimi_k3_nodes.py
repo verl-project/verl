@@ -20,10 +20,10 @@ import importlib.util
 import inspect
 import os
 import platform
-import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -151,25 +151,31 @@ def check_kda_backend():
     return _CHUNK_KDA_BACKEND
 
 
-def prepare_node(root, patches, *, worker):
-    """Patch the local image's Python package and check its own AttnRes library."""
+def prepare_node(root, archive, patches, *, worker):
+    """Combine the pinned Python packages with this pod's native Ascend libraries."""
+    host = socket.gethostname()
     spec = importlib.util.find_spec("vllm_ascend")
     if not spec or not spec.origin:
-        raise RuntimeError(f"Missing vllm_ascend in the image on {socket.gethostname()}")
+        raise RuntimeError(f"Missing vllm_ascend in the image on {host}")
     source = Path(spec.origin).resolve().parent
     package = root / "vllm_ascend"
-    host = socket.gethostname()
     arch = platform.machine()
-    print(f"{host}: arch={arch}, vLLM-Ascend source={source}, local package={package}", flush=True)
+    print(f"{host}: arch={arch}, sources={archive}, image libraries={source}, local packages={root}", flush=True)
     root.mkdir(mode=0o700, exist_ok=True)
     # Each pod has its own /tmp. A local Ray test may share the driver's /tmp.
     if not package.exists():
-        shutil.copytree(
-            source, package, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "_cann_ops_custom")
-        )
-        (package / "_cann_ops_custom").symlink_to(source / "_cann_ops_custom", target_is_directory=True)
+        with tarfile.open(archive) as sources:
+            sources.extractall(root, filter="data")
         for patch in patches:
             subprocess.run(["git", "apply", "--include=vllm_ascend/*.py"], cwd=root, input=patch, check=True)
+        # Keep _version.py and the plugin entry points from the pinned sources.
+        for path in source.iterdir():
+            if path.name in {"_cann_ops_custom", "_build_info.py", "lib"} or ".so" in path.suffixes:
+                (package / path.name).symlink_to(path, target_is_directory=path.is_dir())
+
+    for name in ("vllm", "vllm_ascend"):
+        if not (root / name / "_version.py").is_file() or not (root / f"{name}.egg-info/PKG-INFO").is_file():
+            raise RuntimeError(f"{host}: incomplete pinned {name} package in {root}")
 
     if worker:
         library = package / "_cann_ops_custom/vendors/custom_transformer/op_api/lib/libcust_opapi.so"
@@ -189,18 +195,20 @@ def prepare_node(root, patches, *, worker):
             check_ascendc_backward()
 
     digest = hashlib.sha256()
-    for path in sorted(package.rglob("*.py")):
-        relative = path.relative_to(package).as_posix()
-        # A docs-only commit can change the generated version metadata between images.
-        if relative == "_version.py":
-            continue
-        digest.update(relative.encode())
+    for path in sorted(root.rglob("*.py")):
+        digest.update(path.relative_to(root).as_posix().encode())
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 
 def main():
     """Run once on the driver and once on each distinct training worker."""
+    if sys.argv[1:2] == ["--check-image"]:
+        with tempfile.TemporaryDirectory() as root:
+            patch = Path(sys.argv[2])
+            prepare_node(Path(root), patch.with_name("vllm-sources.tar"), split_patches(patch), worker=False)
+        return
+
     import ray
     from ray._private.state import available_resources_per_node
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -214,8 +222,9 @@ def main():
         if not patch:
             return  # Local launches may already have a patched installation.
         root = Path(sys.argv[1])
+        archive = Path(patch).with_name("vllm-sources.tar")
         patches = split_patches(patch)
-        expected = prepare_node(root, patches, worker=False)
+        expected = prepare_node(root, archive, patches, worker=False)
         backend = Path(os.environ["KIMI_BACKEND_ROOT"])
         paths = [str(backend / ".runtime-site"), str(backend / "FSDPTurbo")]
         if os.environ.get("PYTHONPATH"):
@@ -236,14 +245,14 @@ def main():
         )(prepare_node)
         tasks = [
             prepare.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)).remote(
-                root, patches, worker=True
+                root, archive, patches, worker=True
             )
             for node_id in workers
         ]
         digests = dict(zip(workers, ray.get(tasks, timeout=300), strict=True))
-        print(f"vLLM-Ascend Python SHA256: driver={expected}, workers={digests}", flush=True)
+        print(f"vLLM and vLLM-Ascend Python SHA256: driver={expected}, workers={digests}", flush=True)
         if any(value != expected for value in digests.values()):
-            raise RuntimeError("Patched vLLM-Ascend Python sources differ across Ray pods")
+            raise RuntimeError("vLLM or patched vLLM-Ascend Python sources differ across Ray pods")
     finally:
         ray.shutdown()
 
