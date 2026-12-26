@@ -1266,7 +1266,13 @@ class MegatronEngineWithLMHead(MegatronEngine):
         # avoid non-positive temperature such as padding
         temperature[temperature <= 0] = 1e-8
         assert torch.all(temperature > 0).item(), f"temperature tensor must be positive. Got {temperature}"
-        logits.div_(temperature.unsqueeze(dim=-1).to(logits.dtype))
+        scale = temperature.unsqueeze(dim=-1).to(logits.dtype)
+        if score_centering:
+            # THD logits can be a view of the output projection. In-place scaling then
+            # makes CopySlices clone the full vocab gradient during backward.
+            logits = logits / scale
+        else:
+            logits.div_(scale)
         ret = {}
         # sum_pi_squared is non-destructive — must run before vocab_parallel_entropy.
         if calculate_sum_pi_squared:
@@ -1296,6 +1302,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
         if distillation_use_topk or score_centering:
             from verl.workers.engine.megatron.models.util import get_thd_quant_align_size
 
+            # The score centering hook can gather the sampled log-probs without a second
+            # vocab-parallel cross entropy and its full fp32 softmax saved for backward.
+            if score_centering:
+                logits_processor_func = partial(logits_processor_func, sampled_token_ids=label)
+
             # the top-k tensors are packed like the student inputs: the same padding, CP layout and CP group
             ret.update(
                 logits_processor_func(
@@ -1308,8 +1319,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     local_cp_size=local_cp_size,
                 )
             )
-        if not distillation_only:
-            # the cross entropy shifts fp32 logits in place; the score centering hook re-reads them in backward
+        if not distillation_only and (not score_centering or "log_probs" not in ret):
+            # A custom hook may only return the correction. Keep its saved logits intact.
             ret["log_probs"] = vocab_parallel_log_probs_from_logits(
                 logits_bak.clone() if score_centering else logits_bak, label
             )
