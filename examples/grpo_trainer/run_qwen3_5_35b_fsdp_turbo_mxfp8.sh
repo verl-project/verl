@@ -28,9 +28,10 @@ train_ep=8
 # Pass unrecognized arguments through to Hydra.
 opt=0
 cache_bytes=null
-linear_cache=1
+# --mxfp8-opt 1 reuses weights after staging. Opt into early lookup separately.
+linear_cache=0
 weight_cache=1
-expert_cache=1
+expert_cache=0
 overrides=()
 while (($#)); do
     case "$1" in
@@ -226,7 +227,7 @@ if [[ "$opt" == 1 ]]; then
             QUANT_CONFIG+=("++$engine.linear_pre_h2d_cache=True")
         fi
         if [[ "$expert_cache" == 1 ]]; then
-            QUANT_CONFIG+=("++$engine.turbo_config.quantization.quantization_plan.extra_args.expert_pre_h2d_cache=True")
+            QUANT_CONFIG+=("++$engine.expert_pre_h2d_cache=True")
         fi
         QUANT_CONFIG+=(
             "++$engine.weight_quant_cache_enabled=True"

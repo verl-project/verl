@@ -89,7 +89,17 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.utils.device import set_accelerator_compatible
 
         set_accelerator_compatible()
-        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
+        turbo_config = self.engine_config.turbo_config
+        quantization = turbo_config.get("quantization") or {}
+        plan = quantization.get("quantization_plan") or {}
+        extra_args = plan.get("extra_args") or {}
+        if extra_args.get("expert_pre_h2d_cache"):
+            raise ValueError("Move extra_args.expert_pre_h2d_cache to fsdp_config.expert_pre_h2d_cache")
+        if self.engine_config.weight_quant_cache_enabled and plan:
+            # Keep singleton experts cacheable even when both staging shortcuts are disabled.
+            plan = {**plan, "extra_args": {**extra_args, "enable_local_expert_cache": True}}
+            turbo_config = {**turbo_config, "quantization": {**quantization, "quantization_plan": plan}}
+        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, turbo_config)
         plan = getattr(self.fsdp_turbo_config.distributed, "vp_plan", None)
         self._freeze_vocab = getattr(plan, "freeze", False)
         # Older Turbo parsers silently ignore unknown fields.
@@ -99,10 +109,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
-        quantization = getattr(self.fsdp_turbo_config, "quantization", None)
-        plan = getattr(quantization, "quantization_plan", None)
-        self._expert_pre_h2d_cache = (getattr(plan, "extra_args", None) or {}).get("expert_pre_h2d_cache") is True
-        if self._expert_pre_h2d_cache or self.engine_config.linear_pre_h2d_cache:
+        if self.engine_config.expert_pre_h2d_cache or self.engine_config.linear_pre_h2d_cache:
             fsdp = self.fsdp_turbo_config.distributed.fsdp_plan
             if (
                 not self.engine_config.weight_quant_cache_enabled
@@ -246,13 +253,13 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             local_weight.config = copied_config
             bound_count += 1
         early = {"expert": 0, "linear": 0}
-        if self._expert_pre_h2d_cache or self.engine_config.linear_pre_h2d_cache:
+        if self.engine_config.expert_pre_h2d_cache or self.engine_config.linear_pre_h2d_cache:
             from fsdp_turbo.quantization.expert_staging import install_staging_cache
 
             early = install_staging_cache(
                 module,
                 self._weight_quant_cache,
-                experts=self._expert_pre_h2d_cache,
+                experts=self.engine_config.expert_pre_h2d_cache,
                 linear=self.engine_config.linear_pre_h2d_cache,
             )
         logger.info(
