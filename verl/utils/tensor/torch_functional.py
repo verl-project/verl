@@ -409,6 +409,11 @@ def masked_whiten(values, mask, shift_mean=True):
     Returns:
         torch.Tensor: Whitened tensor of same shape as `values`.
     """
+    # A single observation has no sample variance. Center it without scaling padding.
+    if torch.count_nonzero(mask) == 1:
+        selected = values.masked_fill(~mask.bool(), 0)
+        return selected * 0 if shift_mean else selected
+
     mean, var = masked_mean(values, mask), masked_var(values, mask)
     whitened = (values - mean) * torch.rsqrt(var + 1e-8)
     if not shift_mean:
