@@ -97,6 +97,7 @@ from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, 
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.fs import find_latest_ckpt_path
 from verl.utils.misc.py_functional import append_to_dict, rename_dict
+from verl.utils.misc.transferqueue_utils import routed_experts_handoff
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
@@ -726,34 +727,65 @@ class PPOTrainer(ABC):
             with marked_timer("reward", timing_raw, color="yellow"):
                 batch = self._compute_reward_colocate(batch, metrics=metrics)
 
-        # Keep the real trajectory order throughout the step. Each RPC plans its own view.
+        # Keep the real trajectory order for the actor/critic so that the rollout log-prob
+        # (from the generation engine) stays aligned.
         # 3. compute old_log_prob
-        with marked_timer("old_log_prob", timing_raw, color="blue"):
-            batch = self._compute_old_log_prob(batch, metrics=metrics)
+        # Opt-in per-worker CPU budget. Only V1 Megatron R3 passes an immutable
+        # rollout snapshot through both actor phases without recording new routes.
+        update_actor = self.config.trainer.critic_warmup <= self.global_steps
+        route_handoff = None
+        budget = int(os.environ.get("VERL_TQ_R3_HANDOFF_MAX_BYTES", "0"))
+        if (
+            budget > 0
+            and update_actor
+            and OmegaConf.select(self.config, "actor_rollout_ref.actor.strategy") == "megatron"
+            and OmegaConf.select(self.config, "actor_rollout_ref.actor.megatron.router_replay.mode") == "R3"
+        ):
+            route_handoff = (uuid.uuid4().hex, budget)
+        try:
+            with (
+                marked_timer("old_log_prob", timing_raw, color="blue"),
+                routed_experts_handoff(batch, route_handoff),
+            ):
+                batch = self._compute_old_log_prob(batch, metrics=metrics)
 
-        # 4. [OPTIONAL] compute ref_log_prob
-        if self.use_reference_policy:
-            with marked_timer("ref", timing_raw, color="olive"):
-                batch = self._compute_ref_log_prob(batch, metrics=metrics)
+            # 4. [OPTIONAL] compute ref_log_prob
+            if self.use_reference_policy:
+                with marked_timer("ref", timing_raw, color="olive"):
+                    batch = self._compute_ref_log_prob(batch, metrics=metrics)
 
-        # 5. [OPTIONAL] compute critic values
-        if self.use_critic:
-            with marked_timer("values", timing_raw, color="cyan"):
-                batch = self._compute_values(batch, metrics=metrics)
+            # 5. [OPTIONAL] compute critic values
+            if self.use_critic:
+                with marked_timer("values", timing_raw, color="cyan"):
+                    batch = self._compute_values(batch, metrics=metrics)
 
-        # 6. compute advantage and return
-        with marked_timer("adv", timing_raw, color="brown"):
-            batch = self._compute_advantage(batch, metrics=metrics)
+            # 6. compute advantage and return
+            with marked_timer("adv", timing_raw, color="brown"):
+                batch = self._compute_advantage(batch, metrics=metrics)
 
-        # 7. [OPTIONAL] update critic
-        if self.use_critic:
-            with marked_timer("update_critic", timing_raw, color="pink"):
-                batch = self._update_critic(batch, metrics=metrics)
+            # 7. [OPTIONAL] update critic
+            if self.use_critic:
+                with marked_timer("update_critic", timing_raw, color="pink"):
+                    batch = self._update_critic(batch, metrics=metrics)
 
-        # 8. update actor
-        if self.config.trainer.critic_warmup <= self.global_steps:
-            with marked_timer("update_actor", timing_raw, color="red"):
-                batch = self._update_actor(batch, metrics=metrics)
+            # 8. update actor
+            if update_actor:
+                with (
+                    marked_timer("update_actor", timing_raw, color="red"),
+                    routed_experts_handoff(batch, route_handoff),
+                ):
+                    batch = self._update_actor(batch, metrics=metrics)
+
+        except BaseException:
+            if route_handoff is not None:
+                try:
+                    # Queue cleanup on all actor ranks, but do not let an unreachable
+                    # worker delay exception propagation indefinitely.
+                    pending = self.actor_rollout_wg.clear_r3_route_handoff(route_handoff[0])
+                    ray.get(pending, timeout=5)
+                except BaseException:
+                    logger.warning("Could not clear abandoned R3 route handoff", exc_info=True)
+            raise
 
         return batch
 

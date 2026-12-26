@@ -41,6 +41,7 @@ from verl.utils.logger.tracking import RLInsightLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import append_to_dict
+from verl.utils.misc.transferqueue_utils import clear_routed_experts_handoff
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
 from verl.utils.profiler.flops_counter import FlopsCounter
 from verl.utils.profiler.memory_utils import aggressive_empty_cache
@@ -815,6 +816,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def update_actor(self, data: TensorDict) -> TensorDict:
         output = self.actor.train_mini_batch(data=data)
         return output.cpu() if output is not None else None
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def clear_r3_route_handoff(self, token: str) -> None:
+        """Release a cached route copy when the trainer abandons a step."""
+        clear_routed_experts_handoff(self, token)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
