@@ -39,6 +39,8 @@ __all__ = [
     "RolloutConfig",
     "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
+    "RequestRetryConfig",
+    "RolloutFaultToleranceConfig",
 ]
 
 
@@ -148,6 +150,118 @@ class CheckpointEngineConfig(BaseConfig):
     # backend is instantiated, allowing custom backends to register themselves
     # in CheckpointEngineRegistry.
     custom_backend_module: Optional[str] = None
+
+
+def _coerce_config_dataclass(value: Any, dataclass_type: type[Any], field_name: str) -> Any:
+    """Coerce dict or OmegaConf DictConfig into ``dataclass_type`` (stripping Hydra ``_target_``)."""
+    if isinstance(value, dataclass_type):
+        return value
+    if isinstance(value, dict):
+        data = {k: v for k, v in value.items() if k != "_target_"}
+        return dataclass_type(**data)
+    if isinstance(value, DictConfig):
+        container = OmegaConf.to_container(value, resolve=True)
+        if not isinstance(container, dict):
+            raise TypeError(f"{field_name} must resolve to a mapping; got {type(container).__name__}.")
+        data = {k: v for k, v in container.items() if k != "_target_"}
+        return dataclass_type(**data)
+    raise TypeError(f"{field_name} must be dict, DictConfig, or {dataclass_type.__name__}; got {type(value).__name__}.")
+
+
+@dataclass
+class RequestRetryConfig(BaseConfig):
+    """Level 0 transient request-retry settings for rollout LLM requests (RFC #8380 §3.1).
+
+    Off by default (``enabled=False``): when disabled, ``LLMServerClient.generate()``
+    runs one generation attempt with no extra retry or reporting RPCs.
+    """
+
+    enabled: bool = False
+    max_retries: int = 2
+    initial_backoff_s: float = 0.5
+    max_backoff_s: float = 5.0
+    backoff_multiplier: float = 2.0
+    prefer_healthy_replica: bool = True
+    escalation_window_s: float = 60.0
+    escalation_threshold: int = 5
+    escalation_cooldown_s: float = 30.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError(f"enabled must be a boolean; got {self.enabled!r} ({type(self.enabled).__name__}).")
+        if not isinstance(self.prefer_healthy_replica, bool):
+            raise ValueError(
+                f"prefer_healthy_replica must be a boolean; got {self.prefer_healthy_replica!r} "
+                f"({type(self.prefer_healthy_replica).__name__})."
+            )
+        if isinstance(self.max_retries, bool) or not isinstance(self.max_retries, int) or self.max_retries < 0:
+            raise ValueError(f"max_retries must be a non-negative integer; got {self.max_retries!r}.")
+        if (
+            isinstance(self.initial_backoff_s, bool)
+            or not isinstance(self.initial_backoff_s, (int, float))
+            or not math.isfinite(self.initial_backoff_s)
+            or self.initial_backoff_s < 0
+        ):
+            raise ValueError(f"initial_backoff_s must be a finite number >= 0; got {self.initial_backoff_s!r}.")
+        if (
+            isinstance(self.max_backoff_s, bool)
+            or not isinstance(self.max_backoff_s, (int, float))
+            or not math.isfinite(self.max_backoff_s)
+            or self.max_backoff_s < self.initial_backoff_s
+        ):
+            raise ValueError(
+                f"max_backoff_s must be finite and >= initial_backoff_s ({self.initial_backoff_s}); "
+                f"got {self.max_backoff_s!r}."
+            )
+        if (
+            isinstance(self.backoff_multiplier, bool)
+            or not isinstance(self.backoff_multiplier, (int, float))
+            or not math.isfinite(self.backoff_multiplier)
+            or self.backoff_multiplier < 1.0
+        ):
+            raise ValueError(f"backoff_multiplier must be a finite number >= 1.0; got {self.backoff_multiplier!r}.")
+        if (
+            isinstance(self.escalation_window_s, bool)
+            or not isinstance(self.escalation_window_s, (int, float))
+            or not math.isfinite(self.escalation_window_s)
+            or self.escalation_window_s <= 0
+        ):
+            raise ValueError(f"escalation_window_s must be a finite number > 0; got {self.escalation_window_s!r}.")
+        if (
+            isinstance(self.escalation_threshold, bool)
+            or not isinstance(self.escalation_threshold, int)
+            or self.escalation_threshold < 1
+        ):
+            raise ValueError(f"escalation_threshold must be an integer >= 1; got {self.escalation_threshold!r}.")
+        if (
+            isinstance(self.escalation_cooldown_s, bool)
+            or not isinstance(self.escalation_cooldown_s, (int, float))
+            or not math.isfinite(self.escalation_cooldown_s)
+            or self.escalation_cooldown_s < 0
+        ):
+            raise ValueError(f"escalation_cooldown_s must be a finite number >= 0; got {self.escalation_cooldown_s!r}.")
+
+
+@dataclass
+class RolloutFaultToleranceConfig(BaseConfig):
+    """Rollout-side fault-tolerance container config.
+
+    Nested ``request_retry`` holds RFC #8380 §3.1 Level 0 settings so it nests
+    cleanly alongside Level 1 replica-restart fields proposed in #8856.
+    """
+
+    request_retry: RequestRetryConfig = field(default_factory=RequestRetryConfig)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "request_retry",
+            _coerce_config_dataclass(
+                self.request_retry,
+                RequestRetryConfig,
+                "rollout.fault_tolerance.request_retry",
+            ),
+        )
 
 
 @dataclass
@@ -433,6 +547,9 @@ class RolloutConfig(BaseConfig):
     # Checkpoint Engine config for update weights from trainer to rollout
     checkpoint_engine: CheckpointEngineConfig = field(default_factory=CheckpointEngineConfig)
 
+    # Rollout-side fault tolerance settings (Level 0 request_retry; off by default).
+    fault_tolerance: RolloutFaultToleranceConfig = field(default_factory=RolloutFaultToleranceConfig)
+
     profiler: Optional[ProfilerConfig] = None
 
     enable_chunked_prefill: bool = True
@@ -527,6 +644,16 @@ class RolloutConfig(BaseConfig):
                 raise NotImplementedError(
                     f"Current rollout {self.name=} not implemented pipeline_model_parallel_size > 1 yet."
                 )
+
+        object.__setattr__(
+            self,
+            "fault_tolerance",
+            _coerce_config_dataclass(
+                self.fault_tolerance,
+                RolloutFaultToleranceConfig,
+                "rollout.fault_tolerance",
+            ),
+        )
 
         # Hydra passes this as dict/DictConfig; coerce to dataclass so
         # downstream .enabled etc. work. BaseConfig is frozen, hence object.__setattr__.

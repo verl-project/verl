@@ -22,6 +22,7 @@ from cachetools import LRUCache
 from omegaconf import OmegaConf
 
 from verl.utils.misc.import_utils import load_class_from_fqn, resolve_config_path
+from verl.workers.rollout.request_retry import callable_accepts_kwarg, server_identity
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -35,11 +36,20 @@ class RequestLoadBalancer(Protocol):
     All strategies must satisfy this interface via structural subtyping.
     """
 
-    def acquire_server(self, request_id: str, **extra) -> tuple[str, Any]:
+    def acquire_server(
+        self,
+        request_id: str,
+        exclude_addresses: frozenset[str] = frozenset(),
+        **extra,
+    ) -> tuple[str, Any]:
         """Acquire a server for the given request.
 
         Args:
             request_id: Request identifier for sticky session routing.
+            exclude_addresses: Optional server IDs to avoid on Level 0 retry
+                (even when sticky affinity points there). Custom balancers that
+                do not accept this keyword remain backward-compatible because
+                callers fall back to omitting it when unsupported.
             **extra: Keyword fields declared via :meth:`require_acquire_fields`
                 (e.g. ``prompt_ids`` for content-aware routing). Only the
                 declared fields are serialized into this RPC.
@@ -168,37 +178,56 @@ class GlobalRequestLoadBalancer:
         self._request_id_to_server: LRUCache = LRUCache(maxsize=max_cache_size)
         self._full_determinism = full_determinism
 
-    def acquire_server(self, request_id: str) -> tuple[str, ray.actor.ActorHandle]:
+    def acquire_server(
+        self,
+        request_id: str,
+        exclude_addresses: frozenset[str] = frozenset(),
+    ) -> tuple[str, ray.actor.ActorHandle]:
         """Acquire a server for the given request (sticky + least-loaded).
 
         Args:
             request_id: Request identifier for sticky session routing.
+            exclude_addresses: Optional server IDs to avoid when retrying on a
+                healthy replica. Bypasses sticky affinity for excluded servers
+                and gracefully falls back to the full pool if every active
+                server is excluded.
 
         Returns:
             A tuple of ``(server_id, actor_handle)`` in a single atomic call.
         """
-        # Try sticky session first
+        excluded = frozenset(exclude_addresses) if exclude_addresses else frozenset()
+
+        # Try sticky session first (unless bypassed by exclude_addresses).
         if request_id in self._request_id_to_server:
             server_id = self._request_id_to_server[request_id]
-            # Check if server is still in the active pool
             if server_id in self._inflight_requests:
-                self._inflight_requests[server_id] += 1
-                return server_id, self._servers[server_id]
-            # Server was removed, clear stale cache entry and re-select
-            del self._request_id_to_server[request_id]
+                if server_id not in excluded:
+                    self._inflight_requests[server_id] += 1
+                    return server_id, self._servers[server_id]
+            else:
+                # Server was removed, clear stale cache entry and re-select.
+                del self._request_id_to_server[request_id]
 
-        # Select new server (least-loaded among available)
+        # Select new server (least-loaded among eligible, falling back to full pool).
         if not self._inflight_requests:
             raise RuntimeError("No available servers in load balancer")
+
+        if excluded:
+            eligible = {sid: count for sid, count in self._inflight_requests.items() if sid not in excluded}
+            if not eligible:
+                eligible = self._inflight_requests
+        else:
+            eligible = self._inflight_requests
 
         if self._full_determinism:
             # Full-hash routing: same request_id always lands on the same replica
             # across runs. Least-loaded selection depends on async arrival timing,
             # which varies run-to-run, so it is bypassed entirely here.
-            server_id = list(self._servers)[hash(request_id) % len(self._servers)]
+            eligible_ids = [sid for sid in self._servers if sid in eligible] if excluded else list(self._servers)
+            server_id = eligible_ids[hash(request_id) % len(eligible_ids)]
         else:
-            min_count = min(self._inflight_requests.values())
-            candidates = [sid for sid, count in self._inflight_requests.items() if count == min_count]
+            min_count = min(eligible.values())
+            candidates = [sid for sid, count in eligible.items() if count == min_count]
             server_id = random.choice(candidates)
         self._request_id_to_server[request_id] = server_id
         self._inflight_requests[server_id] += 1
@@ -225,17 +254,24 @@ class GlobalRequestLoadBalancer:
         """Counts by ``server_id``; no identity needed at release."""
         return []
 
+    def supports_exclude_addresses(self) -> bool:
+        """Whether this balancer's ``acquire_server`` binds ``exclude_addresses`` as a keyword."""
+        return callable_accepts_kwarg(self.acquire_server, "exclude_addresses")
+
     def add_servers(self, servers: dict[str, ray.actor.ActorHandle]) -> None:
         """Atomically add multiple servers to the load balancer pool.
 
-        This is more efficient than calling :meth:`add_server` in a loop
-        because it performs a single bulk update on the internal state.
+        Idempotent same-handle re-registration preserves existing in-flight
+        counts instead of resetting active leases to zero.
 
         Args:
             servers: Dict mapping server_id → actor_handle for all servers
                 to register.
         """
         for sid, handle in servers.items():
+            if sid in self._servers and server_identity(self._servers[sid]) == server_identity(handle):
+                self._servers[sid] = handle
+                continue
             self._inflight_requests[sid] = 0
             self._servers[sid] = handle
         logger.info(f"[GlobalLoadBalancer] added {len(servers)} servers")

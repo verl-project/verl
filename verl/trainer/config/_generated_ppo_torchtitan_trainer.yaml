@@ -360,6 +360,19 @@ actor_rollout_ref:
     skip_tokenizer_init: true
     enable_rollout_routing_replay: false
     moe_load_balance_metrics_interval: 0
+    fault_tolerance:
+      _target_: verl.workers.config.RolloutFaultToleranceConfig
+      request_retry:
+        _target_: verl.workers.config.RequestRetryConfig
+        enabled: false
+        max_retries: 2
+        initial_backoff_s: 0.5
+        max_backoff_s: 5.0
+        backoff_multiplier: 2.0
+        prefer_healthy_replica: true
+        escalation_window_s: 60.0
+        escalation_threshold: 5
+        escalation_cooldown_s: 30.0
     profiler:
       _target_: verl.utils.profiler.ProfilerConfig
       tool: ${oc.select:global_profiler.tool,null}

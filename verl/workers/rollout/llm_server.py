@@ -19,8 +19,10 @@ Utility classes for manage and request LLM servers:
 """
 
 import asyncio
+import inspect
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Optional
 from uuid import uuid4
@@ -43,10 +45,22 @@ from verl.workers.rollout.replica import (
     finish_replicas_after_drain,
     get_rollout_replica_class,
 )
+from verl.workers.rollout.request_retry import (
+    RequestRetryPolicy,
+    TransientFailureEscalation,
+    TransientFailureTracker,
+    callable_accepts_kwarg,
+    classify_transient_error,
+    is_transient_request_error,
+)
+from verl.workers.rollout.request_retry import server_identity as get_server_identity
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config  # noqa: F401
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+# Parameter default only — NEVER stored on instances (pickling breaks identity checks).
+_UNSET = object()
 
 
 def _as_actor(cls: type["LLMServerManager"]) -> "ray.actor.ActorClass":
@@ -130,6 +144,7 @@ class LLMServerClient:
         self,
         config: DictConfig,
         load_balancer_handle: ray.actor.ActorHandle = None,
+        request_retry_config: Any = _UNSET,
         **kwargs,
     ):
         """Initialize the LLMServerClient.
@@ -139,16 +154,68 @@ class LLMServerClient:
             load_balancer_handle (ray.actor.ActorHandle): the LLMServerManager
                 actor handle (hosts the load balancer). Optional; subclasses
                 that manage server routing externally can pass None.
+            request_retry_config: Optional Level 0 retry config overriding
+                ``config.actor_rollout_ref.rollout.fault_tolerance.request_retry``
+                for this client alone (passing ``None`` explicitly opts the
+                client out without inheriting the student rollout setting).
         """
         self.config = config
         self._load_balancer = load_balancer_handle
+        # Pickle-safe override encoding (never store an object() sentinel on self).
+        self._has_request_retry_override: bool = request_retry_config is not _UNSET
+        self._request_retry_override: Any = None if not self._has_request_retry_override else request_retry_config
         # Balancer field declarations, queried lazily once.
         self._lb_require_acquire_fields: list[str] | None = None
         self._lb_require_release_fields: list[str] | None = None
+        self._lb_supports_exclude_addresses: bool | None = None
+        self._lb_supports_transient_report: bool | None = None
+        self._client_acquire_accepts_exclude: bool | None = None
 
-    async def _acquire_server(self, request_id: str, **extra) -> tuple[str, ray.actor.ActorHandle]:
+    def _acquire_override_accepts_exclude_addresses(self) -> bool:
+        """Lazily check whether bound ``self._acquire_server`` accepts ``exclude_addresses``."""
+        cached = getattr(self, "_client_acquire_accepts_exclude", None)
+        if cached is not None:
+            return cached
+        accepted = callable_accepts_kwarg(self._acquire_server, "exclude_addresses")
+        self._client_acquire_accepts_exclude = accepted
+        return accepted
+
+    def _request_retry_policy(self) -> Optional[RequestRetryPolicy]:
+        """Return resolved Level 0 retry policy for this client, or ``None``."""
+        if getattr(self, "_has_request_retry_override", False):
+            return RequestRetryPolicy.from_config(getattr(self, "_request_retry_override", None))
+        actor_rollout_ref = getattr(self.config, "actor_rollout_ref", None)
+        rollout_cfg = getattr(actor_rollout_ref, "rollout", None)
+        ft_cfg = getattr(rollout_cfg, "fault_tolerance", None)
+        retry_cfg = getattr(ft_cfg, "request_retry", None)
+        return RequestRetryPolicy.from_config(retry_cfg)
+
+    async def _negotiate_exclude_addresses(self) -> bool:
+        """Pre-dispatch capability negotiation (cached once on first nonempty exclusion)."""
+        cached = getattr(self, "_lb_supports_exclude_addresses", None)
+        if cached is not None:
+            return cached
+        supports_fn = getattr(self._load_balancer, "supports_exclude_addresses", None)
+        if supports_fn is None:
+            self._lb_supports_exclude_addresses = False
+            return False
+        remote_fn = getattr(supports_fn, "remote", None)
+        result = remote_fn() if remote_fn is not None else supports_fn()
+        if inspect.isawaitable(result):
+            result = await result
+        supported = bool(result)
+        self._lb_supports_exclude_addresses = supported
+        return supported
+
+    async def _acquire_server(
+        self,
+        request_id: str,
+        exclude_addresses: frozenset[str] = frozenset(),
+        **extra,
+    ) -> tuple[str, ray.actor.ActorHandle]:
         # Atomic acquire: returns (server_id, handle) in one Ray RPC.
-        # Only the declared fields are serialized.
+        # Only the declared fields are serialized; exclude_addresses is added
+        # only when non-empty and the balancer declares support pre-dispatch.
         if self._lb_require_acquire_fields is None:
             acquire_fields, release_fields = await asyncio.gather(
                 self._load_balancer.require_acquire_fields.remote(),
@@ -157,22 +224,109 @@ class LLMServerClient:
             self._lb_require_acquire_fields = list(acquire_fields)
             self._lb_require_release_fields = list(release_fields)
         fields = {name: extra[name] for name in self._lb_require_acquire_fields if name in extra}
+        if exclude_addresses and await self._negotiate_exclude_addresses():
+            fields["exclude_addresses"] = frozenset(exclude_addresses)
         return await self._load_balancer.acquire_server.remote(request_id=request_id, **fields)
+
+    def _report_transient_failure(
+        self,
+        server_id: str,
+        error_class: str,
+        request_id: str | None = None,
+        server_identity: str | None = None,
+    ) -> None:
+        """Passively report a transient failure without blocking or failing the request path."""
+        if self._load_balancer is None or self._lb_supports_transient_report is False:
+            return
+        report_fn = getattr(self._load_balancer, "report_transient_failure", None)
+        if report_fn is None:
+            self._lb_supports_transient_report = False
+            return
+        kwargs: dict[str, Any] = {
+            "server_id": server_id,
+            "error_class": error_class,
+            "request_id": request_id,
+        }
+        if server_identity is not None:
+            kwargs["server_identity"] = server_identity
+        try:
+            remote_fn = getattr(report_fn, "remote", None)
+            if remote_fn is not None:
+                remote_fn(**kwargs)
+            else:
+                report_fn(**kwargs)
+        except Exception:
+            logger.debug("Passive transient failure report failed for %s (non-fatal)", server_id, exc_info=True)
+
+    async def _generate_once(
+        self,
+        server: ray.actor.ActorHandle,
+        request_id: str,
+        *,
+        attempt: int = 0,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        image_data: Optional[list[Any]] = None,
+        video_data: Optional[list[Any]] = None,
+        audio_data: Optional[list[Any]] = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> TokenOutput:
+        """Dispatch and await one generation RPC directly (no mid-flight detachment)."""
+        multimodal_kwargs = {}
+        if audio_data is not None:
+            multimodal_kwargs["audio_data"] = audio_data
+        if mm_processor_kwargs:
+            multimodal_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
+        # SGLang cannot take raw frames: its video_data accepts only a path/url/base64 or a
+        # processor_output dict. Always hand it the pre-computed payload (None when the model's
+        # processor produced no pixel_values_videos, e.g. a non-Qwen-VL family) and never the raw
+        # frames -- dropping video beats sending SGLang tensors it cannot parse. vLLM keeps the
+        # frames and never enters this branch. Neither server signature accepts **kwargs, so pop.
+        mm_processor_output = kwargs.pop("mm_processor_output", None)
+        if self.config.actor_rollout_ref.rollout.name == "sglang":
+            video_data = mm_processor_output
+        # priority is only supported by vLLM rollout server.
+        priority = kwargs.pop("priority", 0)
+        priority_kwargs = (
+            {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
+        )
+        return await server.generate.remote(
+            request_id=self._attempt_request_id(request_id, attempt=attempt),
+            prompt_ids=prompt_ids,
+            sampling_params=sampling_params,
+            image_data=image_data,
+            video_data=video_data,
+            **multimodal_kwargs,
+            **priority_kwargs,
+            session_id=request_id,
+            **kwargs,
+        )
 
     def _release_server(self, server_id: str, request_id: str | None = None) -> None:
         # Fire-and-forget: release is just a counter decrement, no need to await.
         # Awaiting here risks blocking the finally clause if the LB actor is unresponsive.
         pool = {"request_id": request_id}
-        fields = {name: pool[name] for name in self._lb_require_release_fields if name in pool}
+        declared = self._lb_require_release_fields or ()
+        fields = {name: pool[name] for name in declared if name in pool}
         self._load_balancer.release_server.remote(server_id=server_id, **fields)
 
     def _vllm_request_id(self, request_id: str) -> str:
         # request_id passed to vLLM. Default: a fresh uuid per turn so each turn
-        # is an independent vLLM request. Under full_determinism the caller's
-        # request_id is passed straight through so vLLM sees a stable id across runs.
+        # is an independent vLLM request. Subclasses may override this 1-arg hook.
         if getattr(self.config.actor_rollout_ref.rollout, "full_determinism", False):
             return request_id
         return uuid4().hex
+
+    def _attempt_request_id(self, request_id: str, attempt: int = 0) -> str:
+        # Derive retry backend IDs from the 1-arg _vllm_request_id hook so
+        # existing subclasses overriding _vllm_request_id(self, request_id)
+        # remain fully backward-compatible while full_determinism retries stay
+        # collision-free.
+        base_id = self._vllm_request_id(request_id)
+        if attempt > 0 and getattr(self.config.actor_rollout_ref.rollout, "full_determinism", False):
+            return f"{base_id}__retry{attempt}"
+        return base_id
 
     @rollout_trace_op
     async def generate(
@@ -197,55 +351,117 @@ class LLMServerClient:
         Returns:
             TokenOutput | DiffusionOutput: token or diffusion output
         """
-        server_id, server = await self._acquire_server(
-            request_id,
-            prompt_ids=prompt_ids,
-            sampling_params=sampling_params,
-            image_data=image_data,
-            video_data=video_data,
-            audio_data=audio_data,
-            mm_processor_kwargs=mm_processor_kwargs,
-            **kwargs,
-        )
-        try:
-            multimodal_kwargs = {}
-            if audio_data is not None:
-                multimodal_kwargs["audio_data"] = audio_data
-            if mm_processor_kwargs:
-                multimodal_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
-            # SGLang cannot take raw frames: its video_data accepts only a path/url/base64 or a
-            # processor_output dict. Always hand it the pre-computed payload (None when the model's
-            # processor produced no pixel_values_videos, e.g. a non-Qwen-VL family) and never the raw
-            # frames -- dropping video beats sending SGLang tensors it cannot parse. vLLM keeps the
-            # frames and never enters this branch. Neither server signature accepts **kwargs, so pop.
-            mm_processor_output = kwargs.pop("mm_processor_output", None)
-            if self.config.actor_rollout_ref.rollout.name == "sglang":
-                video_data = mm_processor_output
-            # priority is only supported by vLLM rollout server.
-            priority = kwargs.pop("priority", 0)
-            priority_kwargs = (
-                {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
-            )
-            output: TokenOutput = await server.generate.remote(
-                request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
+        policy = self._request_retry_policy()
+        if policy is None:
+            server_id, server = await self._acquire_server(
+                request_id,
                 prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
                 image_data=image_data,
                 video_data=video_data,
-                **multimodal_kwargs,
-                **priority_kwargs,
-                session_id=request_id,
+                audio_data=audio_data,
+                mm_processor_kwargs=mm_processor_kwargs,
                 **kwargs,
             )
-            global_steps = output.extra_fields.get("global_steps")
-            output.extra_fields.setdefault("min_global_steps", global_steps)
-            output.extra_fields.setdefault("max_global_steps", global_steps)
-            return output
-        finally:
-            self._release_server(
+            try:
+                output = await self._generate_once(
+                    server,
+                    request_id,
+                    attempt=0,
+                    prompt_ids=prompt_ids,
+                    sampling_params=sampling_params,
+                    image_data=image_data,
+                    video_data=video_data,
+                    audio_data=audio_data,
+                    mm_processor_kwargs=mm_processor_kwargs,
+                    **kwargs,
+                )
+                global_steps = output.extra_fields.get("global_steps")
+                output.extra_fields.setdefault("min_global_steps", global_steps)
+                output.extra_fields.setdefault("max_global_steps", global_steps)
+                return output
+            finally:
+                self._release_server(
+                    server_id,
+                    request_id=request_id,
+                )
+
+        excluded_addresses: set[str] = set()
+        for attempt in range(policy.max_retries + 1):
+            acquire_kwargs: dict[str, Any] = {
+                "prompt_ids": prompt_ids,
+                "sampling_params": sampling_params,
+                "image_data": image_data,
+                "video_data": video_data,
+                "audio_data": audio_data,
+                "mm_processor_kwargs": mm_processor_kwargs,
+                **kwargs,
+            }
+            if (
+                policy.prefer_healthy_replica
+                and excluded_addresses
+                and self._acquire_override_accepts_exclude_addresses()
+            ):
+                acquire_kwargs["exclude_addresses"] = frozenset(excluded_addresses)
+            server_id, server = await self._acquire_server(request_id, **acquire_kwargs)
+            retry_error_class: Optional[str] = None
+            try:
+                output = await self._generate_once(
+                    server,
+                    request_id,
+                    attempt=attempt,
+                    prompt_ids=prompt_ids,
+                    sampling_params=sampling_params,
+                    image_data=image_data,
+                    video_data=video_data,
+                    audio_data=audio_data,
+                    mm_processor_kwargs=mm_processor_kwargs,
+                    **kwargs,
+                )
+                global_steps = output.extra_fields.get("global_steps")
+                output.extra_fields.setdefault("min_global_steps", global_steps)
+                output.extra_fields.setdefault("max_global_steps", global_steps)
+                return output
+            except Exception as exc:
+                if not is_transient_request_error(exc):
+                    raise
+                retry_error_class = classify_transient_error(exc)
+                self._report_transient_failure(
+                    server_id,
+                    retry_error_class,
+                    request_id=request_id,
+                    server_identity=get_server_identity(server),
+                )
+                if attempt >= policy.max_retries:
+                    logger.warning(
+                        "Level 0 request retry exhausted for %s on %s after %d attempt(s) (%s)",
+                        request_id,
+                        server_id,
+                        attempt + 1,
+                        retry_error_class,
+                    )
+                    raise
+            finally:
+                # Always release before sleeping for exponential backoff or propagating.
+                self._release_server(
+                    server_id,
+                    request_id=request_id,
+                )
+
+            excluded_addresses.add(server_id)
+            backoff_s = policy.backoff_for_retry(attempt + 1)
+            logger.warning(
+                "Level 0 transient failure for %s on %s (%s); retry %d/%d in %.2fs",
+                request_id,
                 server_id,
-                request_id=request_id,
+                retry_error_class,
+                attempt + 1,
+                policy.max_retries,
+                backoff_s,
             )
+            if backoff_s > 0:
+                await asyncio.sleep(backoff_s)
+        raise RuntimeError(f"Unreachable retry state for request {request_id}")
 
 
 class FullyAsyncLLMServerClient(LLMServerClient):
@@ -490,17 +706,25 @@ class LLMServerManager:
     STANDALONE_POOL = "standalone"
     HYBRID_POOL = "hybrid"
 
+    _transient_failure_tracker: Optional[TransientFailureTracker] = None
+    _transient_escalation_callback: Optional[Callable[[TransientFailureEscalation], Any]] = None
+    _acquire_takes_exclude_addresses: Optional[bool] = None
+    _tracked_server_handles: Optional[dict[str, Any]] = None
+    _tracker_server_identities: Optional[dict[str, str]] = None
+
     def __init__(
         self,
         config: DictConfig,
         load_balancer_cls: type | None = None,
         router_config: dict | None = None,
+        transient_escalation_callback: Optional[Callable[[TransientFailureEscalation], Any]] = None,
     ):
         self.config = config
         self.rollout_config = config.actor_rollout_ref.rollout
         self.model_config = config.actor_rollout_ref.model
         self._load_balancer_cls = load_balancer_cls
         self._router_config = router_config
+        self._transient_escalation_callback = transient_escalation_callback
         self._pools: dict[str, RolloutPool] = {}
         self._pool_lock = asyncio.Lock()
         # Reservations are changed only by single statements between awaits: a creation that fails
@@ -513,6 +737,9 @@ class LLMServerManager:
         # not the pool lock, so a pool that finishes while another one is registered
         # is recorded, enabled and disabled right away.
         self._metrics_lock = asyncio.Lock()
+        self._tracked_server_handles = {}
+        self._tracker_server_identities = {}
+        self._init_transient_failure_tracker()
 
         # for recipe to change
         if not hasattr(self, "rollout_replica_class"):
@@ -599,6 +826,275 @@ class LLMServerManager:
         client_cls = client_cls or LLMServerClient
         return client_cls(config=config, load_balancer_handle=manager_handle, **kwargs)
 
+    def _server_handles_map(self) -> dict[str, Any]:
+        handles = getattr(self, "_tracked_server_handles", None)
+        if handles is None:
+            handles = {}
+            self._tracked_server_handles = handles
+        return handles
+
+    def _tracker_identities_map(self) -> dict[str, str]:
+        identities = getattr(self, "_tracker_server_identities", None)
+        if identities is None:
+            identities = {}
+            self._tracker_server_identities = identities
+        return identities
+
+    def _unresolved_add_candidates_map(self) -> dict[str, Any]:
+        unresolved = getattr(self, "_unresolved_add_candidates", None)
+        if unresolved is None:
+            unresolved = {}
+            self._unresolved_add_candidates = unresolved
+        return unresolved
+
+    def _ambiguous_server_ids_set(self) -> set[str]:
+        ambiguous = getattr(self, "_ambiguous_server_ids", None)
+        if ambiguous is None:
+            ambiguous = set()
+            self._ambiguous_server_ids = ambiguous
+        return ambiguous
+
+    def _known_active_or_uncertain_server_ids(self) -> set[str]:
+        """Return server IDs currently tracked as active, ambiguous, or unresolved."""
+        return (
+            set(self._server_handles_map())
+            | set(self._ambiguous_server_ids_set())
+            | set(self._unresolved_add_candidates_map())
+        )
+
+    def _get_routed_server_ids(self) -> Optional[set[str]]:
+        lb = getattr(self, "global_load_balancer", None)
+        get_all = getattr(lb, "get_all_servers", None)
+        if not callable(get_all):
+            return None
+        try:
+            return set(get_all())
+        except Exception as inspect_error:
+            logger.warning("Failed to query routed servers from load balancer: %s", inspect_error)
+            return None
+
+    def _reconcile_registered_servers(self, servers: dict[str, "ray.actor.ActorHandle"]) -> None:
+        """Update handle/identity tracking for routed servers, retiring changed identities."""
+        handles = self._server_handles_map()
+        identities = self._tracker_identities_map()
+        unresolved = self._unresolved_add_candidates_map()
+        ambiguous = self._ambiguous_server_ids_set()
+        tracker = self._transient_failure_tracker
+        for sid, handle in servers.items():
+            new_id = get_server_identity(handle)
+            prev_id = identities.get(sid)
+            if prev_id is None and sid in handles:
+                prev_id = get_server_identity(handles[sid])
+            if tracker is not None and prev_id is not None and prev_id != new_id:
+                tracker.retire(sid)
+            handles[sid] = handle
+            identities[sid] = new_id
+            unresolved.pop(sid, None)
+            ambiguous.discard(sid)
+
+    def _handle_failed_already_routed_adds(
+        self,
+        already_routed: dict[str, "ray.actor.ActorHandle"],
+        *,
+        routed_after: Any = _UNSET,
+        known_active_before: Optional[dict[str, bool]] = None,
+    ) -> None:
+        """Fence pre-existing routes after a failed add without removing them."""
+        handles = self._server_handles_map()
+        identities = self._tracker_identities_map()
+        unresolved = self._unresolved_add_candidates_map()
+        ambiguous = self._ambiguous_server_ids_set()
+        tracker = self._transient_failure_tracker
+        resolved_routed_after = self._get_routed_server_ids() if routed_after is _UNSET else routed_after
+        for addr, candidate_handle in already_routed.items():
+            if resolved_routed_after is not None and addr not in resolved_routed_after:
+                handles.pop(addr, None)
+                unresolved.pop(addr, None)
+                ambiguous.discard(addr)
+                if known_active_before is None or known_active_before.get(addr, True):
+                    identities.pop(addr, None)
+                    if tracker is not None:
+                        tracker.retire(addr)
+                continue
+            confirmed_handle = handles.get(addr)
+            if (
+                confirmed_handle is not None
+                and addr not in unresolved
+                and addr not in ambiguous
+                and get_server_identity(confirmed_handle) == get_server_identity(candidate_handle)
+            ):
+                continue
+            if addr not in identities and confirmed_handle is not None:
+                identities[addr] = get_server_identity(confirmed_handle)
+            unresolved.pop(addr, None)
+            handles.pop(addr, None)
+            ambiguous.add(addr)
+
+    def _register_servers_in_balancer(
+        self,
+        servers: dict[str, "ray.actor.ActorHandle"],
+        *,
+        rollback_missing: bool = True,
+        handle_already_routed_on_error: bool = True,
+        pre_routed_ids: Any = _UNSET,
+        context_label: str = "registration",
+    ) -> Any:
+        """Register servers in the balancer using a shallow copy, then reconcile tracking."""
+        planned_servers = dict(servers)
+        resolved_pre_routed = self._get_routed_server_ids() if pre_routed_ids is _UNSET else pre_routed_ids
+        if resolved_pre_routed is None:
+            active_or_uncertain = self._known_active_or_uncertain_server_ids()
+            initially_missing: dict[str, ray.actor.ActorHandle] = {}
+            already_routed = dict(planned_servers)
+            known_active_before = {addr: addr in active_or_uncertain for addr in planned_servers}
+        else:
+            initially_missing = {
+                addr: handle for addr, handle in planned_servers.items() if addr not in resolved_pre_routed
+            }
+            already_routed = {addr: handle for addr, handle in planned_servers.items() if addr in resolved_pre_routed}
+            known_active_before = {addr: addr in resolved_pre_routed for addr in planned_servers}
+        try:
+            result = self.global_load_balancer.add_servers(dict(planned_servers))
+        except BaseException:
+            if initially_missing and rollback_missing:
+                self._rollback_added_servers(initially_missing, context_label=context_label)
+            if already_routed and handle_already_routed_on_error:
+                self._handle_failed_already_routed_adds(
+                    already_routed,
+                    known_active_before=known_active_before,
+                )
+            raise
+        self._reconcile_registered_servers(planned_servers)
+        return result
+
+    def _reconcile_failed_pool_registration(
+        self,
+        *,
+        planned_servers: dict[str, "ray.actor.ActorHandle"],
+        unwind_failed: bool = False,
+    ) -> None:
+        """Reconcile ambiguity and absent-route cleanup after a failed pool registration."""
+        handles = self._server_handles_map()
+        unresolved = self._unresolved_add_candidates_map()
+        ambiguous = self._ambiguous_server_ids_set()
+        routed_post = self._get_routed_server_ids()
+        if routed_post is None and not unwind_failed:
+            routed_post = set()
+        for addr in planned_servers:
+            handles.pop(addr, None)
+            unresolved.pop(addr, None)
+            if routed_post is not None and addr not in routed_post:
+                ambiguous.discard(addr)
+            else:
+                ambiguous.add(addr)
+
+    def _rollback_added_servers(
+        self,
+        planned_missing: dict[str, "ray.actor.ActorHandle"],
+        *,
+        context_label: str,
+    ) -> None:
+        """Best-effort unwind of newly added servers after a failed add via public APIs."""
+        lb = self.global_load_balancer
+        handles = self._server_handles_map()
+        unresolved = self._unresolved_add_candidates_map()
+        ambiguous = self._ambiguous_server_ids_set()
+        routed_after = self._get_routed_server_ids()
+        if routed_after is None:
+            routed_after = set(planned_missing)
+
+        to_rollback = [addr for addr in planned_missing if addr in routed_after]
+        rollback_failed = False
+        if to_rollback:
+            try:
+                lb.remove_servers(list(to_rollback))
+            except Exception as unwind_error:
+                rollback_failed = True
+                logger.warning(
+                    "Failed to roll back partially added servers for %s: %s",
+                    context_label,
+                    unwind_error,
+                )
+
+        routed_post = self._get_routed_server_ids()
+        if routed_post is None:
+            routed_post = set(to_rollback) if rollback_failed else set()
+
+        for addr, candidate_handle in planned_missing.items():
+            ambiguous.discard(addr)
+            handles.pop(addr, None)
+            if addr in routed_post:
+                unresolved[addr] = candidate_handle
+            else:
+                unresolved.pop(addr, None)
+
+    def _reconcile_unresolved_pool_servers(
+        self,
+        pool_servers: dict[str, "ray.actor.ActorHandle"],
+        *,
+        routed_ids: set[str],
+    ) -> None:
+        """Reconcile pool servers left routed after a previous failed add rollback."""
+        unresolved = self._unresolved_add_candidates_map()
+        ambiguous = self._ambiguous_server_ids_set()
+        to_reconcile = {
+            addr: handle
+            for addr, handle in pool_servers.items()
+            if addr in routed_ids
+            and addr not in ambiguous
+            and addr in unresolved
+            and get_server_identity(unresolved[addr]) == get_server_identity(handle)
+        }
+        if to_reconcile:
+            self._reconcile_registered_servers(to_reconcile)
+
+    @staticmethod
+    def _require_callable_acquire_server(balancer: Any) -> Callable[..., Any]:
+        acquire_fn = getattr(balancer, "acquire_server", None)
+        if acquire_fn is None or not callable(acquire_fn):
+            raise TypeError(f"{type(balancer).__name__} must implement callable acquire_server().")
+        return acquire_fn
+
+    @classmethod
+    def _balancer_accepts_exclude_addresses(cls, balancer: Any) -> bool:
+        acquire_fn = cls._require_callable_acquire_server(balancer)
+        return callable_accepts_kwarg(acquire_fn, "exclude_addresses")
+
+    def _init_transient_failure_tracker(self) -> None:
+        ft_cfg = getattr(self.rollout_config, "fault_tolerance", None)
+        retry_cfg = getattr(ft_cfg, "request_retry", None)
+        policy = RequestRetryPolicy.from_config(retry_cfg)
+        if policy is None:
+            self._transient_failure_tracker = None
+            return
+        self._transient_failure_tracker = TransientFailureTracker(
+            window_s=policy.escalation_window_s,
+            escalation_threshold=policy.escalation_threshold,
+            escalation_cooldown_s=policy.escalation_cooldown_s,
+            on_escalation=self._handle_transient_failure_escalation,
+        )
+
+    def _handle_transient_failure_escalation(self, escalation: TransientFailureEscalation) -> Any:
+        identity_suffix = f", identity={escalation.server_identity}" if escalation.server_identity else ""
+        logger.warning(
+            "Escalating replica %s after %d transient failures in %.1fs (last_error=%s%s)",
+            escalation.server_id,
+            escalation.failure_count,
+            escalation.window_s,
+            escalation.last_error_class,
+            identity_suffix,
+        )
+        if self._transient_escalation_callback is not None:
+            return self._transient_escalation_callback(escalation)
+        return None
+
+    def set_transient_escalation_callback(
+        self,
+        callback: Optional[Callable[[TransientFailureEscalation], Any]],
+    ) -> None:
+        """Register or clear the callback fired when a replica crosses the escalation threshold."""
+        self._transient_escalation_callback = callback
+
     async def _init_global_load_balancer(self) -> None:
         """Host the load balancer as a plain object inside this actor."""
         from verl.workers.rollout.router import create_embedded_load_balancer
@@ -609,7 +1105,11 @@ class LLMServerManager:
             full_determinism=getattr(self.rollout_config, "full_determinism", False),
             load_balancer_cls=self._load_balancer_cls,
         )
+        if getattr(self, "_transient_failure_tracker", None) is not None:
+            # Validate callability during setup without eager inspect.signature.
+            self._require_callable_acquire_server(self.global_load_balancer)
         self._release_takes_request_id = "request_id" in self.global_load_balancer.require_release_fields()
+        self._acquire_takes_exclude_addresses = None
 
     # ── pools: replica lifecycle ────────────────────────────────────────────
 
@@ -702,17 +1202,48 @@ class LLMServerManager:
             server_addresses=[address for address, _ in request_endpoints],
             server_handles=[handle for _, handle in request_endpoints],
         )
+        planned_servers = dict(zip(pool.server_addresses, pool.server_handles, strict=True))
+        pre_routed_ids = self._get_routed_server_ids()
+        if pre_routed_ids is not None:
+            handles = self._server_handles_map()
+            ambiguous = self._ambiguous_server_ids_set()
+            unresolved = self._unresolved_add_candidates_map()
+            for addr in planned_servers:
+                if addr not in pre_routed_ids and addr not in handles:
+                    ambiguous.discard(addr)
+                    unresolved.pop(addr, None)
+        active_or_uncertain = self._known_active_or_uncertain_server_ids()
+        colliding = sorted(
+            addr
+            for addr in planned_servers
+            if (pre_routed_ids is not None and addr in pre_routed_ids) or addr in active_or_uncertain
+        )
+        if colliding:
+            raise ValueError(f"Cannot register pool: endpoint(s) {colliding} already active or unresolved")
         try:
-            self.global_load_balancer.add_servers(dict(zip(pool.server_addresses, pool.server_handles, strict=True)))
+            self._register_servers_in_balancer(
+                planned_servers,
+                rollback_missing=False,
+                handle_already_routed_on_error=False,
+                pre_routed_ids=pre_routed_ids,
+                context_label=f"pool {name!r}",
+            )
         except BaseException:
             # The balancer, typically a plugin, may have routed part of the servers before
-            # raising. The balancer's error is the one the caller sees.
-            try:
-                self.global_load_balancer.remove_servers(pool.server_addresses)
-            except Exception as unwind_error:
-                logger.warning(
-                    "Failed to take the servers of pool %r back out of the load balancer: %s", name, unwind_error
-                )
+            # raising. Unwind all verified-non-colliding planned endpoints and surface the error.
+            unwind_failed = False
+            if planned_servers:
+                try:
+                    self.global_load_balancer.remove_servers(list(planned_servers))
+                except Exception as unwind_error:
+                    unwind_failed = True
+                    logger.warning(
+                        "Failed to take the servers of pool %r back out of the load balancer: %s", name, unwind_error
+                    )
+            self._reconcile_failed_pool_registration(
+                planned_servers=planned_servers,
+                unwind_failed=unwind_failed,
+            )
             raise
         self._pools[name] = pool
         print(f"LLMServerManager: {name} pool servers: {pool.server_addresses}")
@@ -1013,14 +1544,16 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             pool = self._pool(name)
+            pool_servers = dict(zip(pool.server_addresses, pool.server_handles, strict=True))
             routed = set(self.global_load_balancer.get_all_servers())
-            missing = {
-                address: handle
-                for address, handle in zip(pool.server_addresses, pool.server_handles, strict=True)
-                if address not in routed
-            }
-            if missing:
-                self.global_load_balancer.add_servers(missing)
+            planned_missing = {address: handle for address, handle in pool_servers.items() if address not in routed}
+            if planned_missing:
+                self._register_servers_in_balancer(
+                    planned_missing,
+                    pre_routed_ids=routed,
+                    context_label=f"pool {name!r}",
+                )
+            self._reconcile_unresolved_pool_servers(pool_servers, routed_ids=routed)
             if clear_sticky_cache:
                 self.global_load_balancer.clear_sticky_cache()
 
@@ -1036,7 +1569,22 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             pool = self._pool(name)
-            self.global_load_balancer.remove_servers(pool.server_addresses)
+            planned_ids = list(pool.server_addresses)
+            self.global_load_balancer.remove_servers(list(planned_ids))
+            routed_after = self._get_routed_server_ids()
+            if routed_after is None:
+                routed_after = set()
+            handles = self._server_handles_map()
+            identities = self._tracker_identities_map()
+            unresolved = self._unresolved_add_candidates_map()
+            ambiguous = self._ambiguous_server_ids_set()
+            for sid in planned_ids:
+                if sid not in identities and sid in handles:
+                    identities[sid] = get_server_identity(handles[sid])
+                handles.pop(sid, None)
+                if sid not in routed_after:
+                    unresolved.pop(sid, None)
+                    ambiguous.discard(sid)
             await asyncio.gather(*[replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
             await finish_replicas_after_drain(pool.replicas, "sleep_engines")
 
@@ -1084,9 +1632,80 @@ class LLMServerManager:
     # ── load-balancing plane: the embedded balancer's surface, exposed as
     # this actor's RPC methods ─────────────────────────────────────────────
 
+    async def supports_exclude_addresses(self) -> bool:
+        """Whether the embedded load balancer accepts ``exclude_addresses`` as a keyword."""
+        if self._acquire_takes_exclude_addresses is None:
+            self._acquire_takes_exclude_addresses = self._balancer_accepts_exclude_addresses(self.global_load_balancer)
+        return bool(self._acquire_takes_exclude_addresses)
+
     async def acquire_server(self, request_id: str, **extra) -> tuple[str, "ray.actor.ActorHandle"]:
         """Sticky-session + least-inflight acquire: returns ``(server_id, handle)``."""
-        return self.global_load_balancer.acquire_server(request_id, **extra)
+        acquire_fn = self._require_callable_acquire_server(self.global_load_balancer)
+        exclude_addresses = extra.pop("exclude_addresses", None)
+        if exclude_addresses and await self.supports_exclude_addresses():
+            server_id, server_handle = acquire_fn(
+                request_id,
+                exclude_addresses=frozenset(exclude_addresses),
+                **extra,
+            )
+        else:
+            server_id, server_handle = acquire_fn(request_id, **extra)
+        if server_id in self._ambiguous_server_ids_set() and server_handle is not None:
+            self._reconcile_registered_servers({server_id: server_handle})
+        return server_id, server_handle
+
+    async def report_transient_failure(
+        self,
+        server_id: str,
+        error_class: str,
+        request_id: str | None = None,
+        server_identity: str | None = None,
+    ) -> Optional[TransientFailureEscalation]:
+        """Record a passively reported Level 0 transient failure for an active ``server_id``."""
+        if self._transient_failure_tracker is None:
+            return None
+        lb = getattr(self, "global_load_balancer", None)
+        if lb is not None and server_id not in lb.get_all_servers():
+            self._transient_failure_tracker.record_ignored_unregistered()
+            return None
+        if server_id in self._unresolved_add_candidates_map() or server_id in self._ambiguous_server_ids_set():
+            self._transient_failure_tracker.record_ignored_stale()
+            return None
+        current_handle = self._server_handles_map().get(server_id)
+        tracked_identity = self._tracker_identities_map().get(server_id)
+        expected_identity: Optional[str] = None
+        if current_handle is not None:
+            resolved_identity = get_server_identity(current_handle)
+            if tracked_identity is not None and tracked_identity != resolved_identity:
+                self._transient_failure_tracker.record_ignored_stale()
+                return None
+            if server_identity is not None and resolved_identity != server_identity:
+                self._transient_failure_tracker.record_ignored_stale()
+                return None
+            expected_identity = resolved_identity
+        elif server_identity is not None or tracked_identity is not None:
+            self._transient_failure_tracker.record_ignored_stale()
+            return None
+        return self._transient_failure_tracker.record_failure(
+            server_id,
+            error_class,
+            server_identity=expected_identity,
+        )
+
+    async def get_transient_failure_status(self) -> dict[str, Any]:
+        """Return per-replica transient failure tracking state."""
+        if self._transient_failure_tracker is None:
+            return {
+                "enabled": False,
+                "replicas": {},
+                "total_escalations": {},
+                "archived_escalations": 0,
+                "dropped_escalations": 0,
+                "pending_callbacks": 0,
+                "ignored_unregistered_reports": 0,
+                "ignored_stale_reports": 0,
+            }
+        return self._transient_failure_tracker.get_status()
 
     async def release_server(self, server_id: str, request_id: str | None = None) -> None:
         """Release a server after a request completes."""
@@ -1106,11 +1725,38 @@ class LLMServerManager:
 
     async def add_servers(self, servers: dict[str, "ray.actor.ActorHandle"]) -> None:
         """Bulk-add servers to the embedded load balancer pool."""
-        return self.global_load_balancer.add_servers(servers)
+        return self._register_servers_in_balancer(servers)
 
     async def remove_servers(self, server_ids: list[str]) -> None:
         """Bulk-remove servers from the embedded load balancer pool."""
-        return self.global_load_balancer.remove_servers(server_ids)
+        planned_ids = list(server_ids)
+        handles = self._server_handles_map()
+        identities = self._tracker_identities_map()
+        unresolved = self._unresolved_add_candidates_map()
+        ambiguous = self._ambiguous_server_ids_set()
+        tracker = self._transient_failure_tracker
+        try:
+            result = self.global_load_balancer.remove_servers(list(planned_ids))
+        except BaseException:
+            routed_after = self._get_routed_server_ids()
+            if routed_after is not None:
+                for sid in planned_ids:
+                    if sid not in routed_after:
+                        handles.pop(sid, None)
+                        identities.pop(sid, None)
+                        unresolved.pop(sid, None)
+                        ambiguous.discard(sid)
+                        if tracker is not None:
+                            tracker.retire(sid)
+            raise
+        for sid in planned_ids:
+            handles.pop(sid, None)
+            identities.pop(sid, None)
+            unresolved.pop(sid, None)
+            ambiguous.discard(sid)
+            if tracker is not None:
+                tracker.retire(sid)
+        return result
 
     async def clear_sticky_cache(self) -> dict:
         """Clear sticky-session state to force request redistribution."""

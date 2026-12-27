@@ -367,6 +367,50 @@ enable_rollout_routing_replay: False
 moe_load_balance_metrics_interval: 0
 
 
+# Rollout-side fault tolerance settings (RFC #8380).
+# Level 0 request retry is off by default (request_retry.enabled: false), so
+# disabled requests run one generation attempt with no extra retry or reporting RPCs.
+fault_tolerance:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.workers.config.RolloutFaultToleranceConfig
+
+  # Level 0 · transient request/link error retry (RFC #8380 §3.1).
+  request_retry:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl.workers.config.RequestRetryConfig
+
+    # Master switch for Level 0 transient request retry and passive reporting.
+    enabled: false
+
+    # Maximum retry attempts after the initial failed attempt per base generation
+    # segment (total attempts = 1 + max_retries). Resuming an aborted partial
+    # rollout in FullyAsyncLLMServerClient starts a fresh retry budget.
+    max_retries: 2
+
+    # Initial exponential backoff delay in seconds before the first retry (0 disables sleeping).
+    initial_backoff_s: 0.5
+
+    # Upper bound on exponential backoff delay in seconds.
+    max_backoff_s: 5.0
+
+    # Exponential backoff growth factor per retry attempt (>= 1.0).
+    backoff_multiplier: 2.0
+
+    # Prefer healthy replicas by passing exclude_addresses and bypassing sticky affinity on retry.
+    prefer_healthy_replica: true
+
+    # Sliding window length in seconds for per-replica transient failure escalation tracking.
+    escalation_window_s: 60.0
+
+    # Transient failures on the same replica within escalation_window_s that trigger escalation.
+    escalation_threshold: 5
+
+    # Minimum seconds between consecutive escalations for the same replica.
+    escalation_cooldown_s: 30.0
+
+
 # profile the rollout model in `generate_sequence`
 profiler:
 

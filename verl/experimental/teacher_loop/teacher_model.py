@@ -221,8 +221,13 @@ class MultiTeacherModelManager:
         """Get the LLMServerClient for each teacher model."""
         teacher_clients = {}
         for key, manager in self.teacher_model_managers.items():
+            teacher_cfg = getattr(manager, "teacher_model_config", None)
+            teacher_inference = getattr(teacher_cfg, "inference", None)
+            teacher_ft = getattr(teacher_inference, "fault_tolerance", None)
+            teacher_retry_config = getattr(teacher_ft, "request_retry", None)
             teacher_clients[key] = LLMServerClient(
                 config=self.config,
                 load_balancer_handle=manager.load_balancer_handle,
+                request_retry_config=teacher_retry_config,
             )
         return teacher_clients
