@@ -414,59 +414,40 @@ def preprocess_thd_engine(
             seqlen = seqlen_padded_i // cp_size
             half_seqlen = seqlen // 2
             start_idx = cu_seqlens_padded_cpu[i] // cp_size
-            # split to 2 chunks
+            # The local buffer is already zeroed. Slice the two chunks directly
+            # so one padding row doesn't require copying the entire sequence
+            # (including all MoE routes or teacher top-k entries) on every rank.
             d = input_ids[i]
-            # Pad to the full per-seq padded length so every CP rank gets a
-            # full slice; align_size alone is too short for the CP split end.
-            pad_target = max(align_size, seqlen_padded_i)
-            if d.shape[0] < pad_target:
-                original_size = d.shape[0]
-                pad = torch.zeros((pad_target - d.shape[0], *d.shape[1:]), dtype=d.dtype, device=d.device)
-                d = torch.cat([d, pad], dim=0)
-                logger.warning_once(
-                    f"Padding tensor for context parallel alignment, original_size={original_size}, "
-                    f"align_size={align_size}"
+            front_start = half_seqlen * cp_rank
+            front_end = front_start + half_seqlen
+            back_start = seqlen_padded_i - front_end
+            back_end = seqlen_padded_i - front_start
+            back_idx = start_idx + half_seqlen
+            front = d[front_start:front_end]
+            back = d[back_start:back_end]
+            input_ids_rmpad[start_idx : start_idx + front.shape[0]] = front
+            input_ids_rmpad[back_idx : back_idx + back.shape[0]] = back
+
+            # Preserve the existing positions for the full front chunk and
+            # only the valid rows of the back chunk.
+            position_ids_rmpad[start_idx:back_idx] = torch.arange(
+                front_start, front_end, dtype=torch.long, device=input_ids.device
+            )
+            if back.shape[0]:
+                position_ids_rmpad[back_idx : back_idx + back.shape[0]] = torch.arange(
+                    back_start, back_start + back.shape[0], dtype=torch.long, device=input_ids.device
                 )
 
-            input_ids_rmpad[start_idx : start_idx + half_seqlen] = d[
-                half_seqlen * cp_rank : half_seqlen * (cp_rank + 1)
-            ]
-
-            # Build position_ids for the first chunk
-            position_ids_rmpad[start_idx : start_idx + half_seqlen] = torch.arange(
-                half_seqlen * cp_rank, half_seqlen * (cp_rank + 1), dtype=torch.long, device=input_ids.device
-            )
-
-            remain_start = seqlen_padded_i - half_seqlen * (cp_rank + 1)
-            remain_end = seqlen_padded_i - half_seqlen * cp_rank
-            remain_end = min(remain_end, d.shape[0])
-            remain_len = remain_end - remain_start
-            if remain_len > 0:
-                input_ids_rmpad[start_idx + half_seqlen : start_idx + half_seqlen + remain_len] = d[
-                    remain_start:remain_end
-                ]
-                # Build position_ids for the remaining chunk: use remain_start as base,
-                # clamped to original seqlen to avoid exceeding seqlen-1 for padded positions
-                pos_end = min(remain_end, seqlen_orig_i)
-                valid_pos_len = pos_end - remain_start
-                if valid_pos_len > 0:
-                    position_ids_rmpad[start_idx + half_seqlen : start_idx + half_seqlen + valid_pos_len] = (
-                        torch.arange(remain_start, pos_end, dtype=torch.long, device=input_ids.device)
-                    )
-
-            if need_roll:
-                # Handle roll for cp_size > 1 case
-                saved_roll_dict[start_idx + half_seqlen - 1] = d[(cp_rank + 1) * half_seqlen]
-                saved_position_roll_dict[start_idx + half_seqlen - 1] = position_ids_rmpad[start_idx + half_seqlen - 1]
-                if remain_len > 0:
-                    if remain_end == d.shape[0]:
-                        saved_roll_dict[start_idx + half_seqlen + remain_len - 1] = d[0]
-                        saved_position_roll_dict[start_idx + half_seqlen + remain_len - 1] = 0
-                    else:
-                        saved_roll_dict[start_idx + half_seqlen + remain_len - 1] = d[remain_end]
-                        saved_position_roll_dict[start_idx + half_seqlen + remain_len - 1] = position_ids_rmpad[
-                            start_idx + half_seqlen + remain_len - 1
-                        ]
+            if need_roll and half_seqlen:
+                # A chunk's successor may be padding. Wrap at the padded
+                # sequence boundary, even if this rank's back chunk is empty.
+                front_last = back_idx - 1
+                back_last = back_idx + half_seqlen - 1
+                next_back = 0 if back_end == seqlen_padded_i else back_end
+                saved_roll_dict[front_last] = d[front_end] if front_end < seqlen_orig_i else 0
+                saved_roll_dict[back_last] = d[next_back] if next_back < seqlen_orig_i else 0
+                saved_position_roll_dict[front_last] = position_ids_rmpad[front_last]
+                saved_position_roll_dict[back_last] = 0 if next_back == 0 else position_ids_rmpad[back_last]
 
         if need_roll and cp_layout == "zigzag":
             input_ids_rmpad = torch.roll(input_ids_rmpad, shifts=-1, dims=0)

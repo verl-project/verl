@@ -80,6 +80,28 @@ def test_router_record_and_replay_use_dynamic_cp_size(monkeypatch):
     torch.testing.assert_close(target["indices"], torch.tensor([[1], [2]]))
 
 
+def test_r3_alignment_reuses_complete_routes():
+    inputs = _nested([torch.arange(4), torch.arange(3)])
+    routes = _nested([torch.arange(n * 6, dtype=torch.int16).view(n, 3, 2) for n in (4, 3)])
+
+    aligned = router_utils.align_r3_router_replay_data(routes, inputs)
+
+    assert aligned.values().data_ptr() == routes.values().data_ptr()
+    torch.testing.assert_close(aligned.offsets(), inputs.offsets())
+    torch.testing.assert_close(aligned.values(), routes.values())
+
+
+def test_r3_alignment_keeps_mixed_routes_separate():
+    inputs = _nested([torch.arange(4), torch.arange(3)])
+    routes = _nested([torch.full((3, 1, 1), i, dtype=torch.int16) for i in (1, 2)])
+
+    aligned = router_utils.align_r3_router_replay_data(routes, inputs)
+
+    torch.testing.assert_close(aligned.offsets(), inputs.offsets())
+    assert aligned.values().flatten().tolist() == [1, 1, 1, 0, 2, 2, 2]
+    assert routes.values().flatten().tolist() == [1, 1, 1, 2, 2, 2]
+
+
 def test_r3_alignment_mask_and_dcp_collection():
     input_ids = _nested([torch.arange(4), torch.arange(3)])
     routes = _nested(

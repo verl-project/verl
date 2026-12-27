@@ -305,3 +305,34 @@ def test_preprocess_thd_engine_pads_short_topk_sequence_dimension(monkeypatch):
     torch.testing.assert_close(packed, torch.zeros_like(packed))
     torch.testing.assert_close(position_ids, torch.tensor([[1, 0]], dtype=torch.long))
     assert packed_seq_params.local_cp_size == 2
+
+
+@pytest.mark.parametrize("need_roll", [False, True])
+@pytest.mark.parametrize("cp_rank", [0, 1])
+def test_zigzag_cp_copies_only_local_rows(monkeypatch, cp_rank, need_roll):
+    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=2, cp_size=2, cp_rank=cp_rank)
+    # Partial back chunk, fully padded chunks and a final sequence padded
+    # to the static bucket. The feature dimensions model routed_experts.
+    rows = [torch.arange(n * 6, dtype=torch.int16).view(n, 3, 2) + 1 for n in (7, 1, 3)]
+    routes = _nested_tensor(rows)
+    expected = []
+    for row, padded_length in zip(rows, (8, 8, 16), strict=True):
+        padded = torch.zeros((padded_length, 3, 2), dtype=row.dtype)
+        padded[: len(row)] = row
+        if need_roll:
+            padded = padded.roll(-1, dims=0)
+        chunks = padded.chunk(4)
+        expected.extend([chunks[cp_rank], chunks[3 - cp_rank]])
+
+    original_cat = torch.cat
+
+    def reject_full_route_cat(tensors, *args, **kwargs):
+        assert tensors[0].ndim != 3, "zigzag CP must not materialize padded route sequences"
+        return original_cat(tensors, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "cat", reject_full_route_cat)
+        packed, params, _ = mcore_util.preprocess_thd_engine(routes, need_roll=need_roll, pad_to_length_bucket=32)
+
+    assert params.cu_seqlens_q_padded.tolist() == [0, 8, 16, 32]
+    torch.testing.assert_close(packed[0], torch.cat(expected))
