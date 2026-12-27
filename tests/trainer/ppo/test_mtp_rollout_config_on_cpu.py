@@ -183,3 +183,48 @@ def test_vllm_mtp_uses_draft_load_config_before_target(target_format, draft_conf
         assert expected_key in str(exc_info.value)
     else:
         _validate_mtp_rollout_config(cfg)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize(
+    "common, override, enabled, rejected_key",
+    [
+        ("auto", {"speculative_config": {"draft_load_config": {"load_format": "dummy"}}}, True, "role_draft"),
+        ("auto", {"speculative_config": {}, "load_format": "dummy"}, True, "role_target"),
+        ("dummy", {"speculative_config": None}, True, "common_draft"),
+        ("dummy", {"speculative_config": {}}, True, None),
+        ("auto", {"speculative_config": {"draft_load_config": {"load_format": "dummy"}}}, False, None),
+    ],
+)
+def test_vllm_mtp_checks_effective_pd_load_formats(role, common, override, enabled, rejected_key):
+    cfg = _compose_ppo_config(
+        "dp",
+        [
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.model.mtp.enable=true",
+            "actor_rollout_ref.model.mtp.enable_rollout=true",
+            "actor_rollout_ref.rollout.load_format=auto",
+        ],
+    )
+    root = "actor_rollout_ref.rollout"
+    draft = "speculative_config.draft_load_config.load_format"
+    common_key = f"{root}.engine_kwargs.vllm.{draft}"
+    role_key = f"{root}.disaggregation.{role}_engine_kwargs"
+    other = "decode" if role == "prefill" else "prefill"
+    OmegaConf.update(cfg, common_key, common, force_add=True)
+    OmegaConf.update(cfg, f"{root}.disaggregation.enabled", enabled, force_add=True)
+    OmegaConf.update(cfg, role_key, override, force_add=True)
+    # The other server always has a separate, valid loader.
+    OmegaConf.update(cfg, f"{root}.disaggregation.{other}_engine_kwargs.{draft}", "auto", force_add=True)
+
+    if rejected_key is None:
+        _validate_mtp_rollout_config(cfg)
+    else:
+        expected = {
+            "common_draft": common_key,
+            "role_draft": f"{role_key}.{draft}",
+            "role_target": f"{role_key}.load_format",
+        }
+        with pytest.raises(ValueError, match="load_format='dummy'") as exc_info:
+            _validate_mtp_rollout_config(cfg)
+        assert expected[rejected_key] in str(exc_info.value)

@@ -104,11 +104,25 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         raise ValueError("score centering cannot be combined with distillation.")
 
 
-def _resolve_effective_rollout_load_format(rollout: Any) -> tuple[Any, str | None]:
+def _resolve_effective_rollout_load_format(rollout: Any, role: str | None = None) -> tuple[Any, str | None]:
     load_format = rollout.get("load_format", "dummy")
     rollout_name = rollout.get("name")
     engine_kwargs = rollout.get("engine_kwargs") or {}
     backend_kwargs = (engine_kwargs.get(rollout_name) if rollout_name else None) or {}
+    base = f"actor_rollout_ref.rollout.engine_kwargs.{rollout_name}"
+    overrides = {}
+    if role is not None:
+        # vLLMPDReplica replaces whole engine options, ignoring null role overrides.
+        role_key = f"{role}_engine_kwargs"
+        role_kwargs = rollout["disaggregation"].get(role_key) or {}
+        overrides = {k: v for k, v in role_kwargs.items() if v is not None}
+        backend_kwargs = {**backend_kwargs, **overrides}
+
+    def option_path(name: str) -> str:
+        if name in overrides:
+            return f"actor_rollout_ref.rollout.disaggregation.{role}_engine_kwargs.{name}"
+        return f"{base}.{name}"
+
     if rollout_name == "vllm":
         spec = backend_kwargs.get("speculative_config")
         if isinstance(spec, str):
@@ -116,13 +130,13 @@ def _resolve_effective_rollout_load_format(rollout: Any) -> tuple[Any, str | Non
         draft = spec.get("draft_load_config") if isinstance(spec, Mapping) else None
         if isinstance(draft, Mapping):
             # vLLM builds a separate LoadConfig (default "auto") even for an empty mapping.
-            key = "actor_rollout_ref.rollout.engine_kwargs.vllm.speculative_config.draft_load_config.load_format"
+            key = option_path("speculative_config") + ".draft_load_config.load_format"
             return draft.get("load_format", "auto"), key
 
     if "load_format" not in backend_kwargs:
         return load_format, None
     override = backend_kwargs.get("load_format")
-    override_key = f"actor_rollout_ref.rollout.engine_kwargs.{rollout_name}.load_format"
+    override_key = option_path("load_format")
     if rollout_name == "sglang":
         return override, override_key
     # vLLM strips None entries from engine_kwargs before merging args.
@@ -143,8 +157,12 @@ def _validate_mtp_rollout_config(config: DictConfig) -> None:
     if actor_strategy == "megatron":
         return
 
-    load_format, override_key = _resolve_effective_rollout_load_format(rollout)
-    if isinstance(load_format, str) and "dummy" in load_format.lower():
+    disaggregated = rollout.get("name") == "vllm" and (rollout.get("disaggregation") or {}).get("enabled", False)
+    roles = ("prefill", "decode") if disaggregated else (None,)
+    for role in roles:
+        load_format, override_key = _resolve_effective_rollout_load_format(rollout, role)
+        if not isinstance(load_format, str) or "dummy" not in load_format.lower():
+            continue
         if override_key is not None:
             fix_hint = (
                 f"Change or remove {override_key} (or set it to 'auto'/'safetensors') "
