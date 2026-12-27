@@ -19,7 +19,7 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI
 
-from verl.utils.tokenizer import get_processor_token_id
+from verl.utils.tokenizer import collapse_vision_tokens, get_processor_token_id, uses_vision_token_expansion
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -95,10 +95,13 @@ async def run_uvicorn(app: FastAPI, server_args, server_address) -> tuple[int, a
     return server_port, server_task
 
 
-def dedup_image_tokens(prompt_ids: list[int], processor, *, preserve_image_boundaries: bool = False):
+def dedup_image_tokens(
+    prompt_ids: list[int], processor, *, preserve_image_boundaries: bool = False, image_count: int | None = None
+) -> list[int]:
     """Compact image placeholders before the inference engine expands them.
 
     SGLang expands image tokens in place and needs Gemma4's surrounding BOI/EOI tokens.
+    M3 uses image_count to validate vLLM requests. Other callers leave M3 inputs untouched.
     For example,
     ```
     Qwen2-VL, Qwen2.5-VL and Qwen3-VL (the same for <|video_pad|>):
@@ -113,25 +116,68 @@ def dedup_image_tokens(prompt_ids: list[int], processor, *, preserve_image_bound
     ```
     """
     match processor.__class__.__name__:
-        case "Qwen2VLProcessor" | "Qwen2_5_VLProcessor" | "Qwen3VLProcessor":
-            prompt_ids = np.array(prompt_ids)
-            mask = np.ones(len(prompt_ids), dtype=bool)
-            is_value = (prompt_ids == processor.image_token_id) | (prompt_ids == processor.video_token_id)
-            mask[1:] &= ~(is_value[1:] & is_value[:-1])
-            return prompt_ids[mask].tolist()
+        case _ if uses_vision_token_expansion(processor):
+            return collapse_vision_tokens(prompt_ids, processor)
         case "Gemma4Processor":
-            prompt_ids = np.array(prompt_ids)
-            is_image = prompt_ids == get_processor_token_id(processor, "image")
-            mask = np.ones(len(prompt_ids), dtype=bool)
-            mask[1:] &= ~(is_image[1:] & is_image[:-1])
-            if not preserve_image_boundaries:
-                is_boi = prompt_ids == get_processor_token_id(processor, "boi")
-                is_eoi = prompt_ids == get_processor_token_id(processor, "eoi")
-                mask[:-1] &= ~(is_boi[:-1] & is_image[1:])
-                mask[1:] &= ~(is_eoi[1:] & is_image[:-1])
-            return prompt_ids[mask].tolist()
+            return _dedup_image_blocks(
+                prompt_ids,
+                get_processor_token_id(processor, "image"),
+                get_processor_token_id(processor, "boi"),
+                get_processor_token_id(processor, "eoi"),
+                preserve_image_boundaries=preserve_image_boundaries,
+            )
+        case "MiniMaxM3VLProcessor" | "MiniMaxVLProcessor" if image_count is not None:
+            image = get_processor_token_id(processor, "image")
+            tokens = _dedup_image_blocks(
+                prompt_ids,
+                image,
+                get_processor_token_id(processor, "vision_start"),
+                get_processor_token_id(processor, "vision_end"),
+                validate_blocks=True,
+            )
+            count = tokens.count(image)
+            if count != image_count:
+                raise ValueError(f"Prompt has {count} image placeholders but received {image_count} images")
+            return tokens
         case _:
             return prompt_ids
+
+
+def _dedup_image_blocks(
+    prompt_ids: list[int],
+    image: int | None,
+    start: int | None,
+    end: int | None,
+    *,
+    validate_blocks: bool = False,
+    preserve_image_boundaries: bool = False,
+) -> list[int]:
+    tokens = np.asarray(prompt_ids)
+    is_image = tokens == image
+    is_start = tokens == start
+    is_end = tokens == end
+    collapsible = is_image
+
+    if validate_blocks:
+        if None in (image, start, end) or len({image, start, end}) != 3:
+            raise ValueError("Expected distinct image and vision boundary token IDs")
+        starts, ends = np.flatnonzero(is_start), np.flatnonzero(is_end)
+        if starts.size != ends.size:
+            raise ValueError("Unmatched vision boundaries in image prompt")
+        # Outside complete image blocks, each bare placeholder represents a separate image.
+        collapsible = np.zeros_like(is_image)
+        for left, right in zip(starts, ends, strict=True):
+            interior = slice(left + 1, right)
+            if right <= left + 1 or not is_image[interior].all():
+                raise ValueError(f"Vision block at token {left} is malformed or contains an expanded video")
+            collapsible[interior] = True
+
+    keep = np.ones(len(tokens), dtype=bool)
+    keep[1:] &= ~(collapsible[1:] & collapsible[:-1])
+    if not preserve_image_boundaries:
+        keep[:-1] &= ~(is_start[:-1] & is_image[1:])
+        keep[1:] &= ~(is_end[1:] & is_image[:-1])
+    return tokens[keep].tolist()
 
 
 def validate_topk_token_ids(ids: np.ndarray, vocab_size: int | None = None) -> None:

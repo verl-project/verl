@@ -391,6 +391,67 @@ def test_vllm_sparse_nccl_seed_steady_and_empty_delta(monkeypatch):
     assert any(e[0] == "trainer_init" for e in events)
 
 
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
+def test_sparse_nccl_large_expert_seed_and_delta(monkeypatch, projection, transpose):
+    from verl.checkpoint_engine import vllm_weight_transfer as wt
+
+    _install_fake_vllm_weight_transfer(monkeypatch)
+    monkeypatch.setattr(wt, "_SPARSE_INDEX_LIMIT", 32)
+    name = f"model.layers.0.mlp.experts.{projection}"
+    shape = (2, 8, 6) if projection == "gate_up_proj" else (2, 6, 4)
+    ref = torch.arange(torch.Size(shape).numel(), dtype=torch.bfloat16).reshape(shape)
+    hf = ref.transpose(1, 2).contiguous() if transpose else ref
+    indices = torch.arange(hf.numel(), dtype=torch.int64)[1::3].flip(0)
+    values = hf.flatten()[indices] + 100
+    row = ([(name, tuple(hf.shape))], "bfloat16", torch.tensor([indices.numel()]), indices, values, None)
+    actor = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(text_config=SimpleNamespace(hidden_size=6))),
+        get_per_tensor_param=lambda **kw: (iter([(name, hf)]), None),
+        prime_delta_snapshots=lambda: None,
+        get_per_tensor_param_delta_shard=lambda: (iter([row]), None),
+    )
+    ce = CheckpointEngineRegistry.new("vllm_sparse_nccl", bucket_size=1024, is_master=True)
+    ce._client = SimpleNamespace(start_weight_update=lambda: None, finish_weight_update=lambda: None)
+    got = {}
+
+    def apply(patches):
+        for p in patches:
+            assert p.indices.dtype == torch.int32
+            dest = got.setdefault(p.name, torch.full(p.full_shape, float("nan"), dtype=torch.bfloat16))
+            dest.view(-1).index_copy_(0, p.indices.long(), p.values)
+
+    for step in range(2):
+        ce._send_sparse_weights(actor, SimpleNamespace(send_weight_chunk=apply))
+        if step:
+            hf.view(-1)[indices] = values
+        expected = hf.transpose(1, 2) if transpose else hf
+        for expert, weight in enumerate(expected):
+            prefix = f"model.layers.0.mlp.experts.{expert}."
+            if projection == "down_proj":
+                assert torch.equal(got[prefix + "down_proj.weight"], weight)
+            else:
+                gate, up = weight.chunk(2)
+                assert torch.equal(got[prefix + "gate_proj.weight"], gate)
+                assert torch.equal(got[prefix + "up_proj.weight"], up)
+
+
+def test_sparse_nccl_rebases_actual_int64_expert_index():
+    from verl.checkpoint_engine.vllm_weight_transfer import _large_expert_layout, _split_large_expert_delta
+
+    shape = (256, 4096, 4096)
+    key = "model.layers.0.mlp.experts.gate_up_proj"
+    parts, transpose = _large_expert_layout(key, shape, torch.bfloat16, SimpleNamespace(hidden_size=4096))
+    idx = torch.tensor([4_278_190_090, 2**32 - 1])
+    patches = list(_split_large_expert_delta(parts, transpose, shape, idx, torch.ones(2)))
+    assert [(name, pos.item()) for name, _, pos, _ in patches] == [
+        ("model.layers.0.mlp.experts.255.gate_proj.weight", 10),
+        ("model.layers.0.mlp.experts.255.up_proj.weight", 2048 * 4096 - 1),
+    ]
+    with pytest.raises(ValueError, match="cannot split"):
+        _large_expert_layout("embed.weight", (2**20, 4096), torch.bfloat16, None)
+
+
 class _FakeActorWG:
     def __init__(self, trace: list, world_size: int = 2) -> None:
         self.world_size = world_size
@@ -811,15 +872,15 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     hybrid_server.rollout_mode = mod.RolloutMode.HYBRID
     hybrid_server._preprocess_engine_kwargs({})
 
-    # sharded_nixl keeps direct reload and rejects dynamically rebalanced expert ownership.
+    # sharded_p2p keeps direct reload and rejects dynamically rebalanced expert ownership.
     monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
     ek = {}
-    _make_server("sharded_nixl")._preprocess_engine_kwargs(ek)
+    _make_server("sharded_p2p")._preprocess_engine_kwargs(ek)
     assert "weight_transfer_config" not in ek
     assert os.environ.get("VLLM_RELOAD_MODE") == "direct"
     for key in ("enable_eplb", "enable-eplb"):
         with pytest.raises(NotImplementedError, match="EPLB"):
-            _make_server("sharded_nixl")._preprocess_engine_kwargs({key: True})
+            _make_server("sharded_p2p")._preprocess_engine_kwargs({key: True})
 
 
 def test_vllm_pd_replica_lifecycle_fans_out_to_all_servers(monkeypatch):
@@ -894,8 +955,10 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
 
     fp8_cfg = {"quant_method": "fp8", "weight_block_size": [128, 128]}
     monkeypatch.setattr(vllm_quant_utils, "_is_hopper", lambda: False)
+    monkeypatch.setattr(vllm_quant_utils, "is_torch_npu_available", lambda **_: False)
+    monkeypatch.setattr(torch.version, "hip", None)
 
-    # Normal models default to deep_gemm.
+    # Normal NVIDIA GPU models default to deep_gemm.
     monkeypatch.setattr(vllm_quant_utils, "_should_auto_disable_deep_gemm", lambda hf_config: False)
     ek: dict = {}
     vllm_quant_utils.set_default_vllm_quantization_backends(fp8_cfg, ek, hf_config=SimpleNamespace(model_type="qwen3"))
@@ -908,3 +971,52 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
         fp8_cfg, ek_excluded, hf_config=SimpleNamespace(text_config=SimpleNamespace(model_type="qwen3_5_moe_text"))
     )
     assert ek_excluded == {}
+
+    # Ascend NPU and AMD ROCm never select NVIDIA-only DeepGEMM defaults.
+    monkeypatch.setattr(vllm_quant_utils, "_should_auto_disable_deep_gemm", lambda hf_config: False)
+    monkeypatch.setattr(vllm_quant_utils, "is_torch_npu_available", lambda **_: True)
+    ek_npu: dict = {}
+    vllm_quant_utils.set_default_vllm_quantization_backends(
+        fp8_cfg, ek_npu, hf_config=SimpleNamespace(model_type="qwen3")
+    )
+    assert ek_npu == {}
+
+    monkeypatch.setattr(vllm_quant_utils, "is_torch_npu_available", lambda **_: False)
+    monkeypatch.setattr(torch.version, "hip", "6.2.0")
+    ek_rocm: dict = {}
+    vllm_quant_utils.set_default_vllm_quantization_backends(
+        fp8_cfg, ek_rocm, hf_config=SimpleNamespace(model_type="qwen3")
+    )
+    assert ek_rocm == {}
+
+
+@pytest.mark.parametrize(
+    ("is_npu", "hip_version", "expected"),
+    [
+        (False, None, ["mxfp4", "nvfp4", "kv_scale"]),
+        (False, "6.2.0", ["kv_scale"]),
+        (True, None, []),
+    ],
+)
+def test_apply_vllm_quant_patches_respects_platform(monkeypatch, is_npu, hip_version, expected):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "verl" / "workers" / "rollout" / "vllm" / "patch" / "quant_patch.py"
+    spec = importlib.util.spec_from_file_location("_test_vllm_quant_patch_platform", path)
+    quant_patch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(quant_patch)
+
+    called = []
+    monkeypatch.setattr(quant_patch, "is_torch_npu_available", lambda **_: is_npu)
+    monkeypatch.setattr(torch.version, "hip", hip_version)
+    monkeypatch.setattr(quant_patch, "install_mxfp4_mxfp8_compressed_tensors_patch", lambda: called.append("mxfp4"))
+    monkeypatch.setattr(quant_patch, "install_nvfp4_per_token_compressed_tensors_patch", lambda: called.append("nvfp4"))
+
+    class _FakePatcher:
+        def start(self):
+            called.append("kv_scale")
+
+    monkeypatch.setattr(quant_patch, "_build_compressed_tensors_kv_cache_scale_patcher", lambda: _FakePatcher())
+    quant_patch.apply_vllm_quant_patches()
+    assert called == expected

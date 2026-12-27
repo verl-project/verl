@@ -12,9 +12,15 @@ fsdp_size: -1
 
 ulysses_parallel_size: 1
 
+# Context Parallel size (e.g. DSA CP for DeepSeek-V4.1). Mutually exclusive with ulysses_parallel_size > 1.
+context_parallel_size: 1
+
 expert_parallel_size: 1
 
 ple_parallel_size: 1
+
+# Embedding / Engram ExtraParallel size (VeOmni "emb" mesh axis, e.g. DeepSeek-V4.1 Engram tables).
+emb_parallel_size: 1
 
 freeze_ple_embeddings: false
 
@@ -76,8 +82,9 @@ ep_sharded_stream_load: true
 # veomni_flash_attention_3_with_sp and native-sparse
 attn_implementation: flash_attention_2
 
-# eager or fused
-moe_implementation: fused
+# Null lets VeOmni select a platform-compatible kernel (fused_triton on CUDA).
+# Explicit choices include eager, fused_triton, and fused_quack (SM90+).
+moe_implementation: null
 
 # Kernel backends consumed by VeOmni's per-model device_patch
 # (apply_per_model_patches → OpsImplementationConfig). Defaults match VeOmni's
@@ -88,6 +95,8 @@ cross_entropy_loss_implementation: eager
 rms_norm_implementation: eager
 swiglu_mlp_implementation: eager
 gated_mlp_implementation: eager
+linear_implementation: eager
+kv_round_implementation: none
 rotary_pos_emb_implementation: eager
 rotary_pos_emb_vision_implementation: eager
 rms_norm_gated_implementation: eager
@@ -97,7 +106,10 @@ qsa_attention_implementation: eager
 load_balancing_loss_implementation: eager
 dsa_indexer_implementation: eager
 dsa_attention_implementation: eager
+minimax_sparse_attention_implementation: eager
 mhc_implementation: eager
+engram_implementation: eager
+moe_router_implementation: eager
 qat_implementation: none
 
 force_use_huggingface: false

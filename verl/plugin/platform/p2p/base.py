@@ -117,6 +117,9 @@ class P2PEngine(ABC):
     """Largest single descriptor. Some fabrics serialise one oversized descriptor while NIXL
     pipelines better across several, so the split is shared policy rather than backend-specific."""
 
+    supports_reregister: bool = True
+    """Whether buffers can be unregistered and re-registered across persistent peer connections."""
+
     def __init__(self, role: Role = "initiator", device: str = "cpu", **options: Any):
         self.role = role
         self.device = device

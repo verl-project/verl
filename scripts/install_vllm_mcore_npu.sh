@@ -14,22 +14,22 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "1. install basic packages"
 pip uninstall -y triton triton-ascend
-# Align with the vLLM-Ascend releases/v0.30.0 runtime requirements.
-pip install torch==2.10.0 torch_npu==2.10.0.post7 torchvision==0.25.0 torchaudio==2.10.0
-pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
-pip install "transformers==5.16.1"
+# Align with the vLLM-Ascend releases/v0.34.0 runtime requirements.
+pip install torch==2.13.0 torch_npu==2.13.0.post1 torchvision==0.28.0 torchaudio==2.11.0
+pip install triton-ascend==3.6.0.post3 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
+pip install "transformers==5.19.0"
 pip install setuptools-scm
 
 
 echo "2. install vllm & vllm-ascend"
-git clone --depth 1 --branch v0.30.0 https://github.com/vllm-project/vllm.git
+git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm.git
 cd vllm
 VLLM_TARGET_DEVICE=empty pip install -v -e .
 cd ..
-git clone -b releases/v0.30.0 https://github.com/vllm-project/vllm-ascend.git
+git clone -b releases/v0.34.0 https://github.com/vllm-project/vllm-ascend.git
 cd vllm-ascend
 git submodule update --init --recursive
-pip install -r requirements.txt
+pip install -r requirements.txt --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --trusted-host repo.huaweicloud.com
 COMPILE_CUSTOM_KERNELS=1 pip install --no-build-isolation --no-deps -v -e . --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
 cd ..
 
@@ -38,11 +38,11 @@ if [ $USE_MEGATRON -eq 1 ]; then
     echo "3. install Megatron & MindSpeed"
     # 下载 MindSpeed，切换到指定 commit-id，并下载 Megatron 相关依赖
     git clone https://gitcode.com/Ascend/MindSpeed.git
-    cd MindSpeed && git checkout 26.2.0_core_r0.18.0 && cd ..
+    cd MindSpeed && git checkout 26.3.0_core_r0.18.0 && cd ..
     git clone --depth 1 --branch core_v0.18.2 https://github.com/NVIDIA/Megatron-LM.git
-    git clone --depth 1 --branch 26.2.0_core_r0.18.0 https://gitcode.com/ascend/MegatronAdaptor.git
-    git clone --depth 1 --branch 26.2.0_release_v2.17 https://gitcode.com/ascend/TransformerEngineNPU.git
-    git clone --depth 1 --branch 26.2.0 https://gitcode.com/ascend/MindSpeed-Ops.git
+    git clone --depth 1 --branch 26.3.0_core_r0.18.0 https://gitcode.com/ascend/MegatronAdaptor.git
+    git clone --depth 1 --branch 26.3.0_release_v2.17 https://gitcode.com/ascend/TransformerEngineNPU.git
+    git clone --depth 1 --branch 26.3.0 https://gitcode.com/ascend/MindSpeed-Ops.git
     git clone --depth 1 --branch 26.3.0_v0.5.0 https://gitcode.com/ascend/MindSpeed-Bridge.git
     git clone --depth 1 --branch v0.5.0 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git
 
@@ -72,12 +72,12 @@ cd ..
 
 echo "5. May need to check other neccessary packages"
 # Restore the inference requirements after installing the training dependencies.
-pip install torch_npu==2.10.0.post7 transformers==5.16.1 "xgrammar>=0.2.1,<1.0.0"
+pip install torch_npu==2.13.0.post1 transformers==5.19.0 "xgrammar==0.2.8"
 # Restore the vLLM Triton version after requirements-npu.txt installs its shared pin.
-pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
+pip install triton-ascend==3.6.0.post3 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
 # Install the hardware-specific FLA NPU backend used by vLLM-Ascend.
 pip install --upgrade --no-deps \
-    "flash-linear-attention-npu-${FLA_NPU_DEVICE}===26.10.0" \
-    --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+    "flash-linear-attention-npu-${FLA_NPU_DEVICE}==26.11.0.dev20261126" \
+    --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
 
 echo "Successfully installed all packages"
