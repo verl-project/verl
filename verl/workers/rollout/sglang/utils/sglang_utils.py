@@ -345,14 +345,35 @@ def extract_sglang_sampling_mask_with_coverage(
 
     complete[:] = lengths <= k
     logprobs.fill(-np.inf)
-    ids[head_rows, head_cols] = flat_ids[head]
     logprobs[head_rows, head_cols] = flat_logprobs[head]
-    for t in np.flatnonzero(lengths < k):
-        width = lengths[t]
-        row_ids = flat_ids[starts[t] : ends[t]]
-        available = np.ones(k, dtype=np.bool_)
-        available[row_ids[row_ids < k]] = False
-        ids[t, width:] = np.flatnonzero(available)[: k - width]
+    short = np.flatnonzero(lengths < k)
+    # Sorting a wide candidate matrix or setting up a block for just a few
+    # short rows costs more than the direct row-wise fill.
+    if k > 256 or short.size < 8:
+        for t in short:
+            width = lengths[t]
+            row_ids = flat_ids[starts[t] : ends[t]]
+            available = np.ones(k, dtype=np.bool_)
+            available[row_ids[row_ids < k]] = False
+            ids[t, width:] = np.flatnonzero(available)[: k - width]
+    else:
+        # Fill with the lowest unused IDs, preserving the provider's ranked prefix.
+        # Bound temporary storage independently of the number of generated tokens.
+        block_size = max(1, 65536 // k)
+        columns = np.arange(k, dtype=np.int32)
+        for start in range(0, len(short), block_size):
+            rows = short[start : start + block_size]
+            widths = lengths[rows]
+            candidates = np.broadcast_to(columns, (len(rows), k)).copy()
+            r, c = np.nonzero(columns < widths[:, None])
+            used = flat_ids[starts[rows[r]] + c]
+            low = used < k
+            candidates[r[low], used[low]] = k
+            candidates.sort(axis=1)
+            # Rotate the available IDs to begin after the ranked tokens. Negative
+            # offsets fill the prefix temporarily; overwrite it with real IDs below.
+            ids[rows] = np.take_along_axis(candidates, columns - widths[:, None], axis=1)
+    ids[head_rows, head_cols] = flat_ids[head]
     return sampled, ids, logprobs, complete
 
 
