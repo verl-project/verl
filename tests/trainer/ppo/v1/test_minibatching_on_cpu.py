@@ -641,3 +641,44 @@ def test_window_helpers_preserve_boundaries_and_order_ends():
     # Within a single 4-item share on 1 rank, smaller workloads sit at both ends: [w0, w2, w3, w1].
     single_rank = get_window_balanced_layout([10, 40, 20, 30], [[0, 1, 2, 3]], k_partitions=1)
     assert [workloads[i] for i in single_rank[0][0]] == [10, 30, 40, 20]
+
+
+
+@pytest.mark.parametrize("warmup,expected_actor_steps", [(0, 8), (1, 7), (2, 6), (3, 5)])
+def test_critic_warmup_skips_exactly_n_actor_updates(monkeypatch, warmup, expected_actor_steps):
+    config = _minibatching_config()
+    config.trainer.critic_warmup = warmup
+    config.algorithm = {"rollout_correction": {"bypass_mode": True}}
+    config.actor_rollout_ref.rollout.temperature = 1.0
+    trainer = _trainer(config)
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
+
+    def sample_replay(**kwargs):
+        batch = _batch([f"p{i}_0_0" for i in range(4)])
+        batch.tags = [{"seq_len": length} for length in (10, 10, 20, 20)]
+        return batch, {}, None
+
+    trainer._sample_replay = sample_replay
+    trainer._compute_values = lambda batch, metrics: batch
+    trainer._compute_advantage = lambda batch, metrics: batch
+    actor_steps = []
+
+    def update_actor(batch, metrics):
+        actor_steps.append(trainer.global_steps)
+        return batch
+
+    trainer._update_actor = update_actor
+    trainer.critic_wg.train_mini_batch = MagicMock(return_value=SimpleNamespace(get=lambda: {"metrics": {"mfu": 0.5}}))
+    monkeypatch.setattr(
+        "transfer_queue.kv_batch_get",
+        lambda **kwargs: TensorDict({"rollout_log_probs": torch.ones(4, 1)}, batch_size=[4]),
+    )
+    monkeypatch.setattr("transfer_queue.kv_batch_put", MagicMock())
+
+    total_steps = 8
+    for step in range(1, total_steps + 1):
+        trainer.global_steps = step
+        trainer._step_once(metrics={}, timing_raw={}, sample_batch_size=4)
+
+    assert actor_steps == list(range(warmup + 1, total_steps + 1))
+    assert len(actor_steps) == expected_actor_steps
