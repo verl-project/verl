@@ -23,7 +23,9 @@ import asyncio
 import threading
 import time
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -1307,3 +1309,21 @@ def test_register_prompts_marks_pending_groups(tq_init, trainer_mode, persists_f
             assert list(stored["index"]) == [0, 1]
     finally:
         tq.kv_clear(keys=uids, partition_id="train")
+
+
+def test_sync_deterministic_refills_materialize_in_dispatch_order(tq_init, partition_id):
+    rb = _make_rb()
+    rb._dispatch_order = defaultdict(dict)
+    dispatched = []
+    rb.agent_loop_manager = SimpleNamespace(generate_sequences=dispatched.append)
+    prompts = [PromptSpec(uid=_uid(), status="finished", sessions=n) for n in (12, 1, 2)]
+    try:
+        for chunk in (prompts[:2], prompts[2:]):
+            batch = tu.get_tensordict({"uid": [spec.uid for spec in chunk], "index": torch.zeros(len(chunk))})
+            rb._submit_batch_to_rollout(batch, partition_id)
+        assert [b["__dispatch_index__"].tolist() for b in dispatched] == [[0, 1], [2]]
+        _produce(partition_id, list(reversed(prompts))).join_and_check()
+        batch = _sample(rb, partition_id, batch_size=3)
+        assert batch.keys == [key for spec in prompts for key in spec.trajectory_keys]
+    finally:
+        _clear_partition(partition_id)
