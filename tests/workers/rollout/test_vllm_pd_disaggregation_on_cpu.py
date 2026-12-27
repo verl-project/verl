@@ -34,6 +34,7 @@ import pytest
 
 from verl.utils.distributed.device import get_device_name
 from verl.workers.config import DisaggregationConfig, RolloutConfig
+from verl.workers.config.kv_cache_pool import KVCachePoolConfig
 
 # ---------------------------------------------------------------------------
 # DisaggregationConfig validation
@@ -185,7 +186,7 @@ def _build_kv_cfg(
     role: str,
     engine_id: str = "test-eid",
     transfer_backend: str = "nixl",
-    mooncake_protocol=None,
+    mooncake_protocol: str | None = "nvlink",
 ):
     # Lazy import: only meaningful when vllm-rollout deps are importable.
     pytest.importorskip("vllm")
@@ -196,6 +197,10 @@ def _build_kv_cfg(
         engine_id=engine_id,
         transfer_backend=transfer_backend,
         mooncake_protocol=mooncake_protocol,
+        kv_port=1,
+        prefill_tp=1,
+        decode_tp=1,
+        kv_cache_pool=KVCachePoolConfig(enabled=False),
     )
 
 
@@ -560,7 +565,7 @@ def test_pd_dispatch_routes_prefill_leg_then_decode_peer():
     assert result.token_ids == expected_decode_token_ids
 
 
-def test_pd_dispatch_mooncake_v1_constructs_decode_kv_params_locally():
+def test_pd_dispatch_mooncake_v2_constructs_decode_kv_params_locally():
     """Under Mooncake, prefill's request_finished returns (_, None) — no
     kv_transfer_params come back. _pd_dispatch must instead construct decode
     kv_transfer_params from the prefill state set by set_pd_peer (engine_id +
@@ -580,7 +585,7 @@ def test_pd_dispatch_mooncake_v1_constructs_decode_kv_params_locally():
         # Mooncake's prefill response carries no kv_transfer_params.
         return TokenOutput(token_ids=[42], stop_reason="completed", extra_fields={})
 
-    stub = _DispatchStub(decode_peers=[decode_peer], connector="MooncakeConnectorV1")
+    stub = _DispatchStub(decode_peers=[decode_peer], connector="MooncakeConnectorV2")
     stub.generate = fake_generate
 
     asyncio.run(
@@ -608,6 +613,58 @@ def test_pd_dispatch_mooncake_v1_constructs_decode_kv_params_locally():
     assert dkv["remote_bootstrap_addr"] == f"http://127.0.0.1:{stub._pd_prefill_side_channel_port}"
     # transfer_id must match across legs so prefill and decode rendezvous.
     assert dkv["transfer_id"] == transfer_id
+
+
+def test_pd_dispatch_multi_connector_keeps_v2_prefill_blocks():
+    """kv_cache_pool wraps V2 in MultiConnector. Dispatch must use the P2P child,
+    and a nonempty prefill handoff must survive onto the decode request."""
+    from unittest.mock import MagicMock
+
+    server_cls = _import_http_server()
+    decode_peer = MagicMock()
+    decode_peer.generate.remote = MagicMock(return_value=_make_awaitable_token_output([7]))
+
+    async def fake_generate(prompt_ids, sampling_params, request_id, **kw):
+        from verl.workers.rollout.replica import TokenOutput
+
+        return TokenOutput(
+            token_ids=[42],
+            stop_reason="completed",
+            extra_fields={
+                "kv_transfer_params": {
+                    "remote_block_ids": [[1, 2]],
+                    "remote_engine_id": "eid-prefill",
+                    "remote_host": "10.0.0.2",
+                    "remote_port": 39002,
+                    "remote_request_id": request_id,
+                }
+            },
+        )
+
+    stub = _DispatchStub(decode_peers=[decode_peer])
+    stub._disaggregation_kv_transfer_config = {
+        "kv_connector": "MultiConnector",
+        "kv_connector_extra_config": {
+            "connectors": [
+                {"kv_connector": "MooncakeConnectorV2"},
+                {"kv_connector": "AscendStoreConnector"},
+            ]
+        },
+    }
+    stub.generate = fake_generate
+    asyncio.run(
+        server_cls._pd_dispatch(
+            stub,
+            prompt_ids=[1, 2],
+            sampling_params={"max_tokens": 16},
+            request_id="req-multi",
+        )
+    )
+    dkv = decode_peer.generate.remote.call_args.kwargs["kv_transfer_params"]
+    assert dkv["do_remote_prefill"] is True
+    assert dkv["do_remote_decode"] is False
+    assert dkv["remote_block_ids"] == [[1, 2]]
+    assert dkv["remote_engine_id"] == "eid-prefill"
 
 
 def test_gpu_pd_dispatch_keeps_upstream_mooncake_params():

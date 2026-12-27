@@ -210,7 +210,7 @@ TRAINER=(
     trainer.balance_batch=${balance_batch}
     trainer.device=npu
     trainer.val_before_train=False
-    trainer.total_training_steps=10
+    "trainer.total_training_steps=${TOTAL_TRAINING_STEPS:-10}"
 )
 
 EXTRA=(

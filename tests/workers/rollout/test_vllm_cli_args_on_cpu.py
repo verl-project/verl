@@ -190,6 +190,22 @@ class TestBuildCliArgsFromConfig:
 class TestCliArgsVllmParserRoundTrip:
     """Serialized args must round-trip through vLLM's serve CLI parser."""
 
+    @pytest.fixture(autouse=True)
+    def cpu_parser_platform(self, monkeypatch):
+        import vllm.platforms as platforms
+        from vllm.platforms.cpu import CpuPlatform
+
+        # Parser defaults instantiate DeviceConfig even though these tests
+        # never create an engine. Select CPU explicitly on GPU-less runners.
+        monkeypatch.setattr(platforms, "current_platform", CpuPlatform())
+
+    @pytest.fixture
+    def model_path(self, tmp_path):
+        from transformers import Qwen2Config
+
+        Qwen2Config(architectures=["Qwen2ForCausalLM"]).save_pretrained(tmp_path)
+        return str(tmp_path)
+
     @staticmethod
     def _build_parser():
         import vllm.entrypoints.cli.serve as serve_mod
@@ -201,7 +217,7 @@ class TestCliArgsVllmParserRoundTrip:
             cmd.subparser_init(subparsers).set_defaults(dispatch_function=cmd.cmd)
         return parser
 
-    def test_explicit_false_survives_parsing(self):
+    def test_explicit_false_survives_parsing(self, model_path):
         """Explicit False survives parse_args and AsyncEngineArgs.from_cli_args."""
         from vllm.engine.arg_utils import AsyncEngineArgs
 
@@ -214,8 +230,10 @@ class TestCliArgsVllmParserRoundTrip:
             "enforce_eager": False,
             "disable_log_stats": False,
         }
-        argv = ["serve", "dummy-model"] + build_cli_args_from_config(config)
+        argv = ["serve", model_path] + build_cli_args_from_config(config)
         namespace = parser.parse_args(args=argv)
+        # vLLM's serve command normalizes the positional model before constructing engine args.
+        namespace.model = namespace.model_tag
         engine_args = AsyncEngineArgs.from_cli_args(namespace)
         assert engine_args.enable_prefix_caching is False
         assert engine_args.enable_chunked_prefill is True
@@ -226,14 +244,15 @@ class TestCliArgsVllmParserRoundTrip:
 
     @pytest.mark.parametrize("spelling", ["enable_flashinfer_autotune", "enable-flashinfer-autotune"])
     @pytest.mark.parametrize("enabled", [False, True])
-    def test_autotune_explicit_value_survives_parser(self, spelling, enabled):
+    def test_autotune_explicit_value_survives_parser(self, spelling, enabled, model_path):
         from vllm.engine.arg_utils import AsyncEngineArgs
 
         if "enable_flashinfer_autotune" not in AsyncEngineArgs.__dataclass_fields__:
             pytest.skip("installed vLLM predates the autotune engine flag")
         parser = self._build_parser()
-        argv = ["serve", "dummy-model"] + build_cli_args_from_config({spelling: enabled})
+        argv = ["serve", model_path] + build_cli_args_from_config({spelling: enabled})
         namespace = parser.parse_args(args=argv)
+        namespace.model = namespace.model_tag
         engine_args = AsyncEngineArgs.from_cli_args(namespace)
         assert engine_args.enable_flashinfer_autotune is enabled
 
@@ -272,9 +291,9 @@ class TestEngineKwargsManagedArgs:
         assert engine_kwargs["max_num_seqs"] == 8
 
     @pytest.mark.parametrize("key", ["enable_eplb", "enable-eplb"])
-    def test_sharded_nixl_rejects_eplb(self, key):
+    def test_sharded_p2p_rejects_eplb(self, key):
         with pytest.raises(NotImplementedError, match="EPLB"):
-            self._preprocess({key: True}, backend="sharded_nixl")
+            self._preprocess({key: True}, backend="sharded_p2p")
 
 
 class TestVllmColocateZmqHandle:

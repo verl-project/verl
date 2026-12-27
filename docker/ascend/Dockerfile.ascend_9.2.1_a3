@@ -2,6 +2,7 @@
 FROM swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.1-a3-ubuntu22.04-py3.12
 
 ARG SOC_VERSION="ascend910_9392"
+ARG PIP_INDEX_URL=https://pypi.org/simple
 
 
 # Prepare required system dependencies
@@ -55,7 +56,8 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
         pip install torchvision==0.25.0+cpu --index-url https://download.pytorch.org/whl/cpu/; \
     fi && \
     # Install vllm-ascend
-    cd vllm-ascend && pip install -r requirements.txt && \
+    cd vllm-ascend && pip install -r requirements.txt \
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly && \
     export COMPILE_CUSTOM_KERNELS=1 && pip install --no-build-isolation --no-deps -v -e . && cd .. && \
     # Install Megatron & MindSpeed
     pip install -e Megatron-LM && \
@@ -89,12 +91,20 @@ RUN git clone --recursive https://github.com/verl-project/verl.git && \
     pip install --upgrade --no-deps \
         "flash-linear-attention-npu-a3===26.10.0" \
         --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi && \
+    # Install torchaudio CPU build so its extensions never link libtorch_cuda.so;
+    # keep --no-deps so pip never replaces the image's NPU build of torch
+    pip install --no-deps torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge
 
 # Show install results
 RUN pip list
+
+# Let Ascend DCMI detect containers without forking during torch_npu import in Ray workers.
+# TODO: Remove this workaround once the Ascend driver includes the upstream fix.
+# https://gitcode.com/cann/driver/issues/296
+RUN touch /.dockerenv
 
 # Setting Default Commands
 CMD ["/bin/bash"]

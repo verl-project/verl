@@ -16,6 +16,7 @@ import gc
 import logging
 import os
 import time
+import weakref
 from typing import Any, AsyncGenerator, Generator
 
 import ray
@@ -33,6 +34,58 @@ from verl.utils.distributed.net_utils import get_free_port
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def _release_ascend_region(engine, device, ptr):
+    import acl
+
+    with torch.npu.device(device):
+        torch.npu.synchronize()
+        ret = engine.batch_unregister_memory([ptr])
+        if ret != 0:
+            logger.error("Keeping ACL allocation %#x after Mooncake deregistration failed: %s", ptr, ret)
+            return
+        ret = acl.rt.free(ptr)
+        if ret != 0:
+            logger.error("acl.rt.free(%#x) failed: %s", ptr, ret)
+
+
+def _register_ascend_region(engine, used_bytes, device):
+    import acl
+    import torch_npu
+
+    page_size = 2 << 20  # 2 MiB
+    size = (used_bytes + page_size - 1) // page_size * page_size
+    # aclrtMemMallocPolicy from acl_rt.h (pyACL takes the integer value).
+    acl_mem_malloc_huge_only = 1
+    ptr, ret = acl.rt.malloc(size, acl_mem_malloc_huge_only)
+    if ret != 0:
+        raise RuntimeError(f"acl.rt.malloc({size}, HUGE_ONLY) failed: {ret}")
+
+    try:
+        if ptr % page_size:
+            raise RuntimeError(f"ACL returned an unaligned huge-page base: {ptr:#x}")
+        # These torch-npu bindings create a non-owning, zero-copy byte tensor.
+        storage = torch_npu._C._construct_storage_from_data_pointer(ptr, device, size)
+        metadata = {"size": (size,), "stride": (1,), "dtype": torch.uint8, "storage_offset": 0}
+        region = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(metadata, storage)
+        if region.data_ptr() != ptr:
+            raise RuntimeError("torch-npu view does not start at the ACL allocation base")
+        ret = engine.batch_register_memory([ptr], [size])
+        if ret != 0:
+            raise RuntimeError(f"Mooncake registration failed for ACL base={ptr:#x}, bytes={size}: {ret}")
+    except BaseException:
+        free_ret = acl.rt.free(ptr)
+        if free_ret != 0:
+            logger.error("acl.rt.free(%#x) after initialization failure returned %s", ptr, free_ret)
+        raise
+
+    # The weights yielded to rollout also share this storage. Keep the native
+    # engine alive until the last view is gone. Each sync reuses the region.
+    cleanup = weakref.finalize(region.untyped_storage(), _release_ascend_region, engine, device, ptr)
+    cleanup.atexit = False  # The NPU runtime may already be shut down at interpreter exit
+    logger.info("Mooncake registered ACL huge-page allocation base=%#x bytes=%d device=%s", ptr, size, device)
+    return region
 
 
 @CheckpointEngineRegistry.register("mooncake")
@@ -80,16 +133,32 @@ class MooncakeCheckpointEngine(CheckpointEngine):
         self.session_id = f"{hostname}:{rpc_port}"
         self.hostname = hostname
 
-        self.buf = torch.empty(2 * self.bucket_size, dtype=torch.uint8, device=self.device)
-        self.magic_buf = torch.empty(4 * 1024, dtype=torch.uint8, device=self.device)
-        # Separate buffer for receiving magic completion signals (one 4-byte slot per double-buffer)
-        # This prevents the next rank's magic write from corrupting data buffer contents.
-        self.magic_recv = torch.zeros(8, dtype=torch.uint8, device=self.device)
-        ret = self.engine.batch_register_memory(
-            [self.buf.data_ptr(), self.magic_buf.data_ptr(), self.magic_recv.data_ptr()],
-            [2 * self.bucket_size, 4 * 1024, 8],
-        )
-        assert ret == 0, f"batch_register_memory failed ret={ret}"
+        if self.device == "npu":
+            # ┌───────────────────┬───────────────────┬─────────────────┬──────────────────┬─────────┐
+            # │ Weight bucket A   │ Weight bucket B   │ Outgoing signal │ Incoming signals │ Padding │
+            # │ bucket_size       │ bucket_size       │ 4 KiB reserved  │ 4 B + 4 B        │         │
+            # └───────────────────┴───────────────────┴─────────────────┴──────────────────┴─────────┘
+            # The Ascend driver requires the region's start address to be page-aligned
+            payload_bytes = 2 * self.bucket_size
+            signal_offset = (payload_bytes + 3) // 4 * 4
+            recv_offset = signal_offset + 4096
+            used_bytes = recv_offset + 8
+            region = _register_ascend_region(self.engine, used_bytes, torch.device("npu", local_rank))
+            self.buf = region[:payload_bytes]
+            self.magic_buf = region[signal_offset:recv_offset]
+            self.magic_recv = region[recv_offset:used_bytes]
+            self.magic_recv.zero_()
+        else:
+            self.buf = torch.empty(2 * self.bucket_size, dtype=torch.uint8, device=self.device)
+            self.magic_buf = torch.empty(4 * 1024, dtype=torch.uint8, device=self.device)
+            # Separate buffer for receiving magic completion signals (one 4-byte slot per double-buffer)
+            # This prevents the next rank's magic write from corrupting data buffer contents.
+            self.magic_recv = torch.zeros(8, dtype=torch.uint8, device=self.device)
+            ret = self.engine.batch_register_memory(
+                [self.buf.data_ptr(), self.magic_buf.data_ptr(), self.magic_recv.data_ptr()],
+                [2 * self.bucket_size, 4 * 1024, 8],
+            )
+            assert ret == 0, f"batch_register_memory failed ret={ret}"
         logger.info(f"__init__ session_id={self.session_id}")
 
     def prepare(self) -> dict[str, Any]:

@@ -42,6 +42,7 @@ class _FakeTensor:
     def __init__(self, data: bytearray, *, dtype: str = "float32", element_size: int = 4):
         self._data = data
         self.dtype = dtype
+        self.device = types.SimpleNamespace(type="cuda")
         self._element_size = element_size
         self.shape = (len(data) // element_size,)
 
@@ -119,7 +120,7 @@ class _RecordingSocket:
         self.messages: list[dict] = []
         self._on_send = on_send
 
-    def send_pyobj(self, message, flags=0):
+    def send_pyobj(self, message):
         self.events.append(f"send_pyobj:last={message.get('is_last') if isinstance(message, dict) else 'raw'}")
         self.messages.append(message)
         if self._on_send is not None:
@@ -127,12 +128,6 @@ class _RecordingSocket:
 
     def recv(self):
         return b""
-
-    def poll(self, *_args, **_kwargs):
-        return 1
-
-    def close(self):
-        pass
 
 
 async def _ensure_async_iterator(obj):
@@ -148,11 +143,9 @@ def _load_bucketed_sender_class(device: _AsyncDeviceSimulator, *, reduce_tensor_
     """Extract production BucketedWeightSender methods from bucketed_weight_transfer.py."""
     tree = ast.parse(BWT_PATH.read_text(encoding="utf-8"))
     cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BucketedWeightSender")
-    method_names = {"async_send_weights", "_request", "_direct_send_large_weight"}
+    method_names = {"async_send_weights", "_direct_send_large_weight"}
     methods = [
-        n
-        for n in cls_node.body
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in method_names
+        n for n in cls_node.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name in method_names
     ]
     # Remove the local `from verl.utils.misc.py_functional import ensure_async_iterator` import
     # inside async_send_weights so the test runs without importing top-level verl (ray/torch).
@@ -163,9 +156,7 @@ def _load_bucketed_sender_class(device: _AsyncDeviceSimulator, *, reduce_tensor_
             if not (isinstance(stmt, ast.ImportFrom) and stmt.module == "verl.utils.misc.py_functional")
         ]
 
-    stub_cls = ast.ClassDef(
-        name="BucketedWeightSender", bases=[], keywords=[], body=methods, decorator_list=[]
-    )
+    stub_cls = ast.ClassDef(name="BucketedWeightSender", bases=[], keywords=[], body=methods, decorator_list=[])
     module = ast.Module(
         body=[*ast.parse("from __future__ import annotations").body, stub_cls],
         type_ignores=[],
@@ -175,7 +166,6 @@ def _load_bucketed_sender_class(device: _AsyncDeviceSimulator, *, reduce_tensor_
         "get_torch_device": lambda: device,
         "ensure_async_iterator": _ensure_async_iterator,
         "reduce_tensor": reduce_tensor_fn or (lambda tensor: ("ipc_handle", tensor.to_bytes())),
-        "zmq": types.SimpleNamespace(ZMQError=RuntimeError, POLLOUT=2, NOBLOCK=1),
         "TensorMetadata": dict,
     }
     exec(compile(ast.fix_missing_locations(module), str(BWT_PATH), "exec"), ns)
@@ -185,12 +175,8 @@ def _load_bucketed_sender_class(device: _AsyncDeviceSimulator, *, reduce_tensor_
 def _load_engine_worker_update_weights(device: _AsyncDeviceSimulator):
     """Extract production ActorRolloutRefWorker.update_weights from engine_workers.py."""
     tree = ast.parse(ENGINE_WORKERS_PATH.read_text(encoding="utf-8"))
-    cls_node = next(
-        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ActorRolloutRefWorker"
-    )
-    fn_node = next(
-        n for n in cls_node.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "update_weights"
-    )
+    cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ActorRolloutRefWorker")
+    fn_node = next(n for n in cls_node.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "update_weights")
     fn_node.decorator_list = []
     module = ast.Module(
         body=[*ast.parse("from __future__ import annotations").body, fn_node],
@@ -233,8 +219,6 @@ async def test_repro_8976_async_send_weights_synchronizes_before_consuming_gener
     sender.bucket_size = 64
     sender.bucket_size_mb = 1
     sender.use_shm = False
-    sender._reply_pending = False
-    sender._sent_last = False
 
     buf = _FakeByteBuffer(64)
     sock = _RecordingSocket(device.events)
@@ -250,8 +234,7 @@ async def test_repro_8976_async_send_weights_synchronizes_before_consuming_gener
     await sender.async_send_weights(lazy_export())
 
     assert bytes(buf.raw[:16]) == fresh, (
-        "Bug #8976 reproduced: BucketedWeightSender exported stale pre-optimizer bytes "
-        f"(events={device.events})"
+        f"Bug #8976 reproduced: BucketedWeightSender exported stale pre-optimizer bytes (events={device.events})"
     )
     assert device.events.index("synchronize") < device.events.index("export:w0")
 
@@ -276,8 +259,6 @@ async def test_repro_8976_direct_send_large_weight_synchronizes_before_ipc_reque
     sender.bucket_size = 64  # smaller than 128-byte tensor -> forces _direct_send_large_weight
     sender.bucket_size_mb = 1
     sender.use_shm = False
-    sender._reply_pending = False
-    sender._sent_last = False
 
     def on_send(msg):
         if isinstance(msg, dict) and "big_embed" in msg.get("bucket_meta", {}):
@@ -399,8 +380,6 @@ async def test_8976_multi_round_sha256_manifests_advance_across_async_optimizer_
         sender.bucket_size = 64
         sender.bucket_size_mb = 1
         sender.use_shm = False
-        sender._reply_pending = False
-        sender._sent_last = False
 
         buf = _FakeByteBuffer(64)
         round_digests: dict[str, str] = {}
@@ -450,8 +429,6 @@ async def test_8976_multi_bucket_async_iterator_preserves_sync_before_export_and
     sender.bucket_size = 32  # forces flush between w0 and w1
     sender.bucket_size_mb = 1
     sender.use_shm = True
-    sender._reply_pending = False
-    sender._sent_last = False
 
     buf = _FakeByteBuffer(32)
     received: dict[str, bytes] = {}
@@ -481,16 +458,14 @@ async def test_8976_multi_bucket_async_iterator_preserves_sync_before_export_and
 
 
 @pytest.mark.asyncio
-async def test_8976_sender_abort_handshake_preserved_when_generator_fails():
-    """If the weight generator raises after entry synchronize(), abort marker still reaches receiver."""
+async def test_8976_sender_cleans_up_when_generator_fails():
+    """A failed export must propagate the error and clean up without sending a bucket."""
     device = _AsyncDeviceSimulator()
     sender_cls = _load_bucketed_sender_class(device)
     sender = sender_cls.__new__(sender_cls)
     sender.bucket_size = 64
     sender.bucket_size_mb = 1
     sender.use_shm = True
-    sender._reply_pending = False
-    sender._sent_last = False
 
     buf = _FakeByteBuffer(64)
     sock = _RecordingSocket(device.events)
@@ -508,7 +483,7 @@ async def test_8976_sender_abort_handshake_preserved_when_generator_fails():
         await sender.async_send_weights(failing_weights())
 
     assert device.events.index("synchronize") < device.events.index("export:boom")
-    assert any(isinstance(m, dict) and m.get("abort") is True for m in sock.messages)
+    assert sock.messages == []
     assert cleaned_up == [True]
 
 
@@ -562,4 +537,3 @@ async def test_8976_engine_worker_requires_engine_synchronizes_before_send_weigh
     assert observed == [fresh]
     assert device.events.index("synchronize") < device.events.index("checkpoint_engine.send_weights(engine)")
     assert len(offload_calls) == 1
-
