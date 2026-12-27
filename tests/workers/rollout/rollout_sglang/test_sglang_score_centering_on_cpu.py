@@ -815,14 +815,15 @@ def test_rollout_config_rejects_tiny_temperature_and_invalid_top_p_for_sglang():
 
 
 @pytest.mark.parametrize("wire", ["nested", "flat", "b64"])
-def test_sampling_mask_padding_matches_lowest_unused_ids_across_blocks(wire):
-    k = 64
-    supports = [[65], [0, 1, 64], [63, 0], [80, 63, 2, 0]] * 257
+@pytest.mark.parametrize(("k", "short_rows"), [(64, 1028), (256, 7), (256, 8), (257, 8)])
+def test_sampling_mask_padding_matches_lowest_unused_ids(wire, k, short_rows):
+    patterns = [[k + 1], [0, 1, k], [k - 1, 0], [k + 16, k - 1, 2, 0]]
+    supports = [patterns[i % len(patterns)] for i in range(short_rows)]
     supports.insert(7, list(range(k + 1)))
     supports.append(list(range(k)))
     meta = _sampling_mask(wire, supports, [[-np.log(len(row))] * len(row) for row in supports])
     sampled, ids, lps, complete = extract_sglang_sampling_mask_with_coverage(
-        meta, [row[-1] for row in supports], k=k, vocab_size=128
+        meta, [row[-1] for row in supports], k=k, vocab_size=k + 64
     )
     for t, row in enumerate(supports):
         available = sorted(set(range(k)) - set(row))
