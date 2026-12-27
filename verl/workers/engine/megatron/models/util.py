@@ -80,6 +80,28 @@ def _compute_quant_thd_align_size(align_size: int, quant_align_size: int) -> tup
     return math.lcm(quant_align_size, align_size), align_size * 128
 
 
+def get_thd_padding_alignment(
+    tp_size: int,
+    cp_size: int,
+    quant_align_size: int | None = None,
+    pad_to_length_bucket: int | None = None,
+    cp_layout: ContextParallelLayout = "zigzag",
+) -> tuple[int, int]:
+    """Return per-sequence and packed-batch alignment for THD packing and token budgeting."""
+    if cp_layout not in ("zigzag", "contiguous"):
+        raise ValueError(f"Unsupported context parallel layout: {cp_layout}")
+    cp_layout_factor = 2 if cp_layout == "zigzag" and cp_size > 1 else 1
+    sequence_alignment = tp_size * cp_size * cp_layout_factor
+    batch_alignment = 1
+    if quant_align_size is not None:
+        sequence_alignment, batch_alignment = _compute_quant_thd_align_size(sequence_alignment, quant_align_size)
+    if pad_to_length_bucket is not None:
+        if pad_to_length_bucket <= 0:
+            raise ValueError("pad_to_length_bucket must be a positive integer")
+        batch_alignment = math.lcm(batch_alignment, pad_to_length_bucket, cp_size)
+    return sequence_alignment, batch_alignment
+
+
 def preprocess_packed_seqs(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -295,13 +317,8 @@ def preprocess_thd_engine(
         cp_rank = mpu.get_context_parallel_rank()
     if _packed_seq_params_supports("cp_partition_mode"):
         extra_packed_args["cp_partition_mode"] = cp_layout
-    cp_layout_factor = 2 if cp_layout == "zigzag" and cp_size > 1 else 1
-    align_size = tp_size * cp_size * cp_layout_factor
+    align_size, total_align = get_thd_padding_alignment(tp_size, cp_size, quant_align_size, cp_layout=cp_layout)
     seqlens_in_batch = input_ids.offsets().diff()
-
-    if quant_align_size is not None:
-        per_seq_align, total_align = _compute_quant_thd_align_size(align_size, quant_align_size)
-        align_size = per_seq_align
 
     pad_size = (align_size - seqlens_in_batch % align_size) % align_size
     seqlens_in_batch_padded = seqlens_in_batch + pad_size
@@ -327,11 +344,9 @@ def preprocess_thd_engine(
             seqlens_in_batch_padded[-1] += pad_size_last
 
     if pad_to_length_bucket is not None:
-        if pad_to_length_bucket <= 0:
-            raise ValueError("pad_to_length_bucket must be a positive integer")
-        total_alignment = math.lcm(pad_to_length_bucket, cp_size)
-        if quant_align_size is not None:
-            total_alignment = math.lcm(total_alignment, total_align)
+        _, total_alignment = get_thd_padding_alignment(
+            tp_size, cp_size, quant_align_size, pad_to_length_bucket, cp_layout
+        )
         pad_size_last = (-cu_seqlens_padded[-1]) % total_alignment
         cu_seqlens_padded[-1] += pad_size_last
         seqlens_in_batch_padded[-1] += pad_size_last

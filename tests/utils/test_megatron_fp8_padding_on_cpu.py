@@ -21,8 +21,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tensordict import TensorDict
 
 import verl.utils.distributed.device as device_module
+from verl.utils.tensor import tensordict_utils as tu
+from verl.workers.engine.utils import prepare_micro_batches
 
 
 def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 1, cp_size: int = 1, cp_rank: int = 0):
@@ -153,6 +156,72 @@ def test_preprocess_thd_engine_mxfp8_alignment(monkeypatch):
     seqlens_mxfp8 = _padded_seqlens(params_mxfp8)
     assert (seqlens_mxfp8 % 32 == 0).all()
     assert params_mxfp8.cu_seqlens_q_padded[-1] % 128 == 0
+
+
+@pytest.mark.parametrize(
+    "tp_size, cp_size, quant_align_size, bucket, cp_layout, budget",
+    [
+        (4, 1, None, None, "zigzag", 32768),
+        (4, 2, None, None, "zigzag", 16384),
+        (4, 2, None, None, "contiguous", 16384),
+        (4, 1, 32, None, "zigzag", 33000),
+        (4, 2, 16, 768, "zigzag", 17000),
+        (4, 1, None, 512, "zigzag", 33000),
+    ],
+)
+def test_micro_batch_budget_includes_thd_padding(
+    monkeypatch, tp_size, cp_size, quant_align_size, bucket, cp_layout, budget
+):
+    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=tp_size, cp_size=cp_size)
+    input_ids = torch.nested.as_nested_tensor([torch.arange(n) for n in [1023] * 32 + [32]], layout=torch.jagged)
+    data = TensorDict({"input_ids": input_ids}, batch_size=[33])
+    tu.assign_non_tensor(data, max_token_len_per_gpu=budget, sp_size=cp_size, use_dynamic_bsz=True)
+    packing_options = dict(quant_align_size=quant_align_size, pad_to_length_bucket=bucket, cp_layout=cp_layout)
+    _, raw_params, _ = mcore_util.preprocess_thd_engine(input_ids, **packing_options)
+    assert raw_params.cu_seqlens_q_padded[-1].item() > budget * cp_size
+    sequence_alignment, batch_alignment = mcore_util.get_thd_padding_alignment(tp_size, cp_size, **packing_options)
+
+    micro_batches, indices = prepare_micro_batches(
+        data,
+        sequence_length_alignment=sequence_alignment,
+        batch_length_alignment=batch_alignment,
+    )
+
+    assert len(micro_batches) > 1
+    assert sorted(index for partition in indices for index in partition) == list(range(33))
+    for micro_batch, partition in zip(micro_batches, indices, strict=True):
+        packed, params, _ = mcore_util.preprocess_thd_engine(micro_batch["input_ids"], **packing_options)
+        assert params.cu_seqlens_q_padded[-1].item() <= budget * cp_size
+        assert packed.numel() <= budget
+        for row, index in zip(micro_batch["input_ids"].unbind(), partition, strict=True):
+            torch.testing.assert_close(row, input_ids[index])
+
+
+def test_aligned_micro_batches_keep_forced_groups_and_vpp_counts():
+    data = TensorDict(
+        {"input_ids": torch.nested.as_nested_tensor([torch.arange(5) for _ in range(8)], layout=torch.jagged)},
+        batch_size=[8],
+    )
+    tu.assign_non_tensor(data, max_token_len_per_gpu=24, use_dynamic_bsz=True, force_group_size=2)
+
+    micro_batches, indices = prepare_micro_batches(data, sequence_length_alignment=8, num_batches_divided_by=2)
+
+    assert len(micro_batches) == 4
+    assert sorted(indices) == [[0, 1], [2, 3], [4, 5], [6, 7]]
+
+
+@pytest.mark.parametrize("sequence_alignment, batch_alignment", [(4, 1), (1, 8)])
+def test_micro_batch_rejects_padding_larger_than_budget(sequence_alignment, batch_alignment):
+    data = TensorDict(
+        {"input_ids": torch.nested.as_nested_tensor([torch.arange(7)], layout=torch.jagged)},
+        batch_size=[1],
+    )
+    tu.assign_non_tensor(data, max_token_len_per_gpu=7, use_dynamic_bsz=True)
+
+    with pytest.raises(ValueError, match="max_token_len"):
+        prepare_micro_batches(
+            data, sequence_length_alignment=sequence_alignment, batch_length_alignment=batch_alignment
+        )
 
 
 # Top-k distillation packs the teacher tensors itself and asserts that they line up with the student logits,

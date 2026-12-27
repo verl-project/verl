@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 11/02/2026.
+Last updated: 12/13/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -291,13 +291,20 @@ Actor/Rollout/Reference Policy
     kernel. On CUDA, both ``triton`` and ``tilelang`` support
     querying multiple token log probabilities for top-k distillation and score
     centering without materializing logits.
+    ``liger`` also supports these queries on the FSDP and VeOmni engines, which
+    do not use vocabulary tensor parallelism, using Liger 0.8.6 with its optional
+    cuTile/compiler dependencies; see :doc:`../perf/perf_tuning` for prerequisites.
+    Liger selects the implementation, so no cuTile backend setting or environment
+    variable is needed. Megatron always passes a tensor-parallel group, even at
+    TP=1, so Megatron with Liger rejects these queries.
     With Megatron fused kernels enabled, ``impl_backend=tilelang`` selects the
     TileLang tensor-parallel output head; otherwise ``use_liger=False`` keeps
     Verl's Triton head and ``use_liger=True`` calls Liger's public
     tensor-parallel fused scaled cross entropy operator.
     The VeOmni engine uses the same verl output-head implementations rather
-    than VeOmni's ``chunk_topk_distill`` path; select ``triton`` or ``tilelang`` on CUDA when
-    distillation or score centering requests auxiliary top-k log probabilities.
+    than VeOmni's ``chunk_topk_distill`` path; select ``triton``, ``tilelang``, or
+    a compatible non-TP ``liger`` backend on CUDA when distillation or score
+    centering requests auxiliary top-k log probabilities.
 
 - ``actor_rollout_ref.model.use_remove_padding``: Whether to use remove
   padding in the model. If set to True, the model will remove padding
@@ -305,12 +312,28 @@ Actor/Rollout/Reference Policy
 
 **Actor model**
 
+PPO exposes two optimizer mini-batch split modes. The default ``fixed_trajectory``
+uses trajectory boundaries; ``fixed_sample`` keeps source-prompt/UID
+sample groups intact for variable-output rollouts.
+
+.. code-block:: yaml
+
+    trainer:
+      v1:
+        mini_batch_mode: fixed_trajectory  # fixed_trajectory | fixed_sample
+
 - ``actor_rollout_ref.actor.strategy``: fsdp or megatron. In this
   example, we use fsdp backend.
 
-- ``actor_rollout_ref.actor.ppo_mini_batch_size``: One sample is split
-  into multiple sub-batches with batch_size=ppo_mini_batch_size for PPO
-  updates. The ppo_mini_batch_size is a global num across all workers/gpus
+- ``actor_rollout_ref.actor.ppo_mini_batch_size``: Base global PPO optimizer
+  mini-batch size. With ``fixed_trajectory``, each full mini-batch targets
+  ``ppo_mini_batch_size * actor_rollout_ref.rollout.n`` trajectories, and
+  one UID may cross a boundary. Each role pads independently to its own
+  trajectory mini-batch size, so the actor and critic need not share an
+  optimizer window or a DP layout. With ``fixed_sample``, the value is the number of
+  source-prompt/UID samples: all trajectories from one UID stay together, so trajectory counts
+  vary while the configured sample count controls the number of optimizer
+  updates.
 
 - ``actor_rollout_ref.actor.ppo_micro_batch_size``: [Will be deprecated, use ppo_micro_batch_size_per_gpu] 
   Similar to gradient accumulation, the micro_batch_size_per_gpu for one forward pass,
@@ -338,8 +361,10 @@ Actor/Rollout/Reference Policy
   between cp ranks and cause misalignment between data on these ranks, so we shall manually set the seed to avoid hanging
   issue. if ``actor_rollout_ref.actor.shuffle`` is not null, this must be set.
 
-- ``actor_rollout_ref.actor.shuffle``: Whether to shuffle data when
-  there are multiple epochs
+- ``actor_rollout_ref.actor.shuffle``: Whether to shuffle training data.
+  V1 ``fixed_sample`` shuffles whole UID groups independently each epoch.
+  With multiple shuffled ``fixed_trajectory`` epochs, V1 preserves the rank-seeded
+  DataLoader membership and balances each optimizer mini-batch across DP ranks.
 
 - ``actor_rollout_ref.actor.optim``: Actor's optimizer parameters
 
@@ -579,6 +604,7 @@ Algorithm
      gamma: 1.0
      lam: 1.0
      adv_estimator: gae
+     adv_extra_fields: []
      use_kl_in_reward: False
      kl_penalty: kl  # how to estimate kl divergence
      kl_ctrl:
@@ -596,6 +622,10 @@ Algorithm
 - ``gamma``: discount factor
 - ``lam``: Trade-off between bias and variance in the GAE estimator
 - ``adv_estimator``: Support ``gae``, ``grpo``, ``reinforce_plus_plus``, ``reinforce_plus_plus_baseline``, ``rloo``, ``rloo_vectorized``, ``grpo_vectorized``
+- ``adv_extra_fields``: Additional top-level TransferQueue fields fetched for V1 advantage
+  estimation. Defaults to ``[]``. Tensor fields are passed through ``batch`` and metadata
+  through ``non_tensor_batch``, when accepted by the estimator. Example:
+  ``[accuracy_reward, format_reward]`` (these fields must already exist in the queue).
 - ``use_kl_in_reward``: Whether to enable in-reward kl penalty. Default is False.
 - ``kl_penalty``: Support ``kl``, ``abs``, ``mse``, ``low_var_kl`` and ``full``. How to
   calculate the kl divergence between actor and reference policy. For
@@ -788,11 +818,11 @@ Most parameters for Model are similar to Reward Model.
   default to ``all-linear``. See `peft docs <https://huggingface.co/docs/peft/v0.15.0/en/package_reference/lora#peft.LoraConfig.target_modules>`_ for detail.
 
 - ``use_liger``: Whether to enable Liger kernel, default to False. If True,
-  we apply Liger kernel to the model (pinned to ``liger-kernel==0.8.4``).
+  we apply Liger kernel to the model (pinned to ``liger-kernel==0.8.6``).
   With Megatron fused kernels enabled, this also selects Liger's public
   tensor-parallel output-head operator. Installing a compatible
   ``liger-cute-kernels`` wheel lets Liger select its native implementation.
-  Liger Kernel is pinned to ``0.8.4``. Megatron's native setup requires matching Liger Python/native builds
+  Liger Kernel is pinned to ``0.8.6``. Megatron's native setup requires matching Liger Python/native builds
   containing the public configuration API from mainline commit
   ``0043f43309144bb3054518d28efed25fc314edaf`` and the configuration fallback
   follow-up merged as ``8866e4ee7945bc3cac0e40062e7bde26ecc09f65``

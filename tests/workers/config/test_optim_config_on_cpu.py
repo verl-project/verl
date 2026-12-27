@@ -14,7 +14,7 @@
 
 import pytest
 
-from verl.workers.config.optimizer import FSDPOptimizerConfig, McoreOptimizerConfig
+from verl.workers.config.optimizer import FSDPOptimizerConfig, McoreOptimizerConfig, VeOmniOptimizerConfig
 
 
 class TestFSDPOptimizerConfigCPU:
@@ -86,3 +86,16 @@ class TestMcoreOptimizerConfigMuonCPU:
         assert config.muon_tp_mode == "allgather"
         assert config.muon_scalar_optimizer == "lion"
         assert config.use_layer_wise_distributed_optimizer is True
+
+
+class TestVeOmniOptimizerConfigStateOffloadCPU:
+    def test_state_offload_defaults_off(self):
+        config = VeOmniOptimizerConfig(lr=0.1)
+        assert config.state_offload == "none"
+        assert config.state_offload_device_memory_fraction == 0.8
+        assert config.state_offload_pin_memory is True
+
+    def test_state_offload_cpu_for_adamw(self):
+        config = VeOmniOptimizerConfig(lr=0.1, state_offload="cpu", state_offload_device_memory_fraction=0.5)
+        assert config.state_offload == "cpu"
+        assert config.state_offload_device_memory_fraction == 0.5

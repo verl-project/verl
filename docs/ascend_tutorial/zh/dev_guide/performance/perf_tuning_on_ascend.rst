@@ -151,7 +151,7 @@ Megatron的融合算子集成在MindSpeed中，需要添加特定参数开启:
 昇腾通用配置
 --------------------------
 
-`算子下发 <https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/environment_variable_reference/TASK_QUEUE_ENABLE.md>`_
+`算子下发 <https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/op_execution/TASK_QUEUE_ENABLE.md>`_
 ************************************************************************************************************************************************************************************************************
 
 通过 ``TASK_QUEUE_ENABLE`` 可配置task_queue算子下发队列优化等级，默认为Level 1优化。该配置可以减少Host下发时间，可用于缓解由下发导致的整体free过大问题。

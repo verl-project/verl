@@ -28,8 +28,8 @@ What's covered
   layer *independently in reverse order* — the failure mode that breaks
   any monotonic-cursor design.
 * ``take_recorded`` stacking order and shape.
-* REPLAY first step (R3 case): targets must work before any RECORD has
-  populated the id table.
+* R2 compact slots and R3 absolute slots, including mixed dense/MoE
+  decoders and reverse-order recomputation.
 * REPLAY strict missing-target and shape-mismatch error paths, and the
   duplicate-top-k fallback that guards positions with no recorded
   routing.
@@ -187,9 +187,7 @@ def test_record_recompute_per_layer_reverse(ctrl, routers):
 
 
 def test_replay_first_step_without_prior_discovery(ctrl, routers):
-    """R3 first step: REPLAY runs before any RECORD has populated the id
-    table. begin_microbatch just stashes the list; lookup happens
-    lazily during forward."""
+    """Compact REPLAY rebuilds the router order independently of RECORD."""
     ctrl.begin_replay()
     targets = [_idx() for _ in routers]
     ctrl.begin_microbatch(targets=targets)
@@ -370,6 +368,92 @@ def _make_veomni_stub():
     stub.get_active_replay.side_effect = lambda: captured["active"]
     stub.validate_model_for_replay.return_value = None
     return stub, captured
+
+
+class _Decoder(nn.Module):
+    def __init__(self, layers):
+        super().__init__()
+        self.layers = nn.ModuleList(layers)
+
+    def get_decoder(self):
+        return self
+
+
+@pytest.fixture
+def replay_hook(monkeypatch):
+    stub, captured = _make_veomni_stub()
+    monkeypatch.setitem(sys.modules, "veomni.utils.moe_router_replay", stub)
+    return captured
+
+
+@pytest.mark.parametrize("moe_positions", [(0, 1, 2), (1, 3, 4)])
+def test_r3_indexes_decoder_layers_once(ctrl, routers, replay_hook, moe_positions):
+    # Nested modules with no model-specific names. Shared non-router helpers are legal.
+    shared = nn.Identity()
+    layers = [nn.Identity() for _ in range(moe_positions[-1] + 1)]
+    for pos, router in zip(moe_positions, routers, strict=True):
+        layers[pos] = nn.Sequential(shared, nn.Sequential(router))
+    wrapper = nn.Module()
+    wrapper.module = _Decoder(layers)
+    ctrl.install(wrapper, mode="R3")
+    assert replay_hook["active"] is ctrl
+
+    for step in range(2):
+        ctrl.begin_replay()
+        for batch in range(2):
+            # Even dense slots have distinct, valid targets. Reading a shifted slot must fail the test.
+            targets = [torch.tensor([i, 5 + step + batch]).expand(_NNZ, -1) for i in range(len(layers))]
+            ctrl.begin_microbatch(targets=targets)
+            for i in (2, 0, 1, 1, 0, 2):
+                actual = ctrl.on_router_forward(routers[i], _scores(), _idx())
+                assert torch.equal(actual, targets[moe_positions[i]])
+            ctrl.validate_replay()
+        ctrl.clear()
+
+
+def test_r2_mixed_decoder_records_compact_targets(ctrl, routers, replay_hook):
+    model = _Decoder([nn.Identity(), routers[0], nn.Identity(), routers[1]])
+    ctrl.install(model, mode="R2")
+    ctrl.begin_record()
+    ctrl.begin_microbatch()
+    expected = _fire_all(ctrl, routers[:2])
+    recorded = ctrl.take_recorded()
+    assert recorded.shape == (_NNZ, 2, _TOPK)
+    ctrl.clear()
+    ctrl.begin_replay()
+    ctrl.begin_microbatch(targets=list(recorded.long().unbind(dim=1)))
+    for actual, target in zip(_fire_all(ctrl, routers[:2]), expected, strict=True):
+        assert torch.equal(actual, target)
+    ctrl.validate_replay()
+
+
+def test_r3_rejects_invalid_layout_or_missing_hooks(ctrl, routers, replay_hook):
+    with pytest.raises(RuntimeError, match="get_decoder"):
+        ctrl.install(nn.Identity(), mode="R3")
+    assert replay_hook["active"] is None
+    model = _Decoder([nn.Identity(), routers[0]])
+    ctrl.install(model, mode="R3")
+    ctrl.begin_replay()
+    with pytest.raises(RuntimeError, match="expected 2 decoder layer slots"):
+        ctrl.begin_microbatch(targets=[_idx()])
+    ctrl.begin_microbatch(targets=[_idx(), _idx()])
+    ctrl.on_router_forward(routers[0], _scores(), _idx())
+    ctrl.validate_replay()
+    # A successful forward must not hide missing hooks in the next micro-batch.
+    ctrl.begin_microbatch(targets=[_idx(), _idx()])
+    with pytest.raises(RuntimeError, match="no router fired"):
+        ctrl.validate_replay()
+    with pytest.raises(RuntimeError, match="outside the indexed decoder"):
+        ctrl.on_router_forward(routers[1], _scores(), _idx())
+
+
+def test_r3_rejects_router_shared_across_layers(ctrl, routers, replay_hook):
+    model = _Decoder([nn.Sequential(routers[0]), nn.Sequential(routers[0])])
+    ctrl.install(model, mode="R3")
+    ctrl.begin_replay()
+    ctrl.begin_microbatch(targets=[_idx(), _idx()])
+    with pytest.raises(RuntimeError, match="shared across decoder layers"):
+        ctrl.on_router_forward(routers[0], _scores(), _idx())
 
 
 def test_install_uninstall_roundtrip(ctrl):

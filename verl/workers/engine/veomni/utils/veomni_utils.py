@@ -20,6 +20,10 @@ from verl.utils.distributed.device import get_device_id, get_torch_device
 from verl.workers.engine.utils import _prodshape
 
 VL_TYPE2INDEX = {
+    "minimax_m3_vl": {
+        "IMAGE_INPUT_INDEX": 200025,
+        "VIDEO_INPUT_INDEX": 200026,
+    },
     "qwen2_5_vl": {
         "IMAGE_INPUT_INDEX": 151655,
         "VIDEO_INPUT_INDEX": 151656,
@@ -43,6 +47,10 @@ VL_TYPE2INDEX = {
     "qwen4_exp": {
         "IMAGE_INPUT_INDEX": 248056,
         "VIDEO_INPUT_INDEX": 248057,
+    },
+    "deepseek_v41": {
+        "IMAGE_INPUT_INDEX": 129264,
+        "VIDEO_INPUT_INDEX": -1,
     },
 }
 

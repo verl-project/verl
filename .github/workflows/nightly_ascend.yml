@@ -36,6 +36,22 @@ on:
     - cron: "0 17 * * *"
     - cron: "0 18 * * *"
     - cron: "0 19 * * *"
+    # Sunday 04:30 in Beijing (Saturday 20:30 UTC), after the daily start times.
+    - cron: "30 20 * * 6"
+  workflow_dispatch:
+    inputs:
+      doctest_case:
+        description: Ascend documentation test on main (built_vllm_image publishes to SWR)
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - fsdp2_vllm
+          - megatron_vllm
+          - fsdp2_sglang
+          - megatron_sglang
+          - built_vllm_image
 
 # Declare permissions just read content.
 permissions:
@@ -97,7 +113,7 @@ jobs:
         run: |
           cd /root/.cache/nightly_log/
           curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
-          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a2/nightly_log/run_ppo_qwen3-8b_fsdp_npu/baseline_ppo_qwen3-8b_fsdp_npu.txt"
+          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_ppo_qwen3-8b_fsdp_npu/baseline_ppo_qwen3-8b_fsdp_npu.txt"
           python check_npu.py --log run_ppo_qwen3-8b_fsdp_npu/run_ppo_qwen3-8b_fsdp_npu.log --base baseline.txt
 
   # Test grpo qwen3_vl_8b_Instruct fsdp2 vllm
@@ -167,7 +183,7 @@ jobs:
           wc -c "$LOG" || true
           tail -c 4096 "$LOG" || true
           curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
-          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a2/nightly_log/run_qwen3_vl_8b_Instruct_fsdp2_npu/baseline_qwen3_vl_8b_Instruct_fsdp2_npu.txt"
+          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_qwen3_vl_8b_Instruct_fsdp2_npu/baseline_qwen3_vl_8b_Instruct_fsdp2_npu.txt"
           python check_npu.py --log "$LOG" --base baseline.txt
   
   # Test dapo moonlight-16b megatron vllm
@@ -222,7 +238,7 @@ jobs:
   #       run: |
   #         cd /root/.cache/nightly_log/
   #         curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
-  #         curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a2/nightly_log/run_dapo_moonlight-16b_megatron_npu/baseline_dapo_moonlight-16b_megatron_npu.txt"
+  #         curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_dapo_moonlight-16b_megatron_npu/baseline_dapo_moonlight-16b_megatron_npu.txt"
   #         python check_npu.py --log run_dapo_moonlight-16b_megatron_npu/run_dapo_moonlight-16b_megatron_npu.log --base baseline.txt
 
 
@@ -558,7 +574,13 @@ jobs:
           awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
               printf "%-16s %10.3f GiB\n", $1, $2/1048576
           }' /proc/meminfo
+      - name: Run Qwen3.5-2B GRPO with Megatron and SGLang
+        id: qwen3_5_2b
+        run: |
+          ray stop --force
+          TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_5_2b_megatron_sglang_ascend.sh
       - name: Running quick_start_qwen3_0_6b_megatron_sglang_ascend
+        if: ${{ !cancelled() && (success() || steps.qwen3_5_2b.outcome == 'failure') }}
         run: |
           ray stop --force
           SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_megatron_sglang_ascend.sh
@@ -707,8 +729,252 @@ jobs:
         run: |
           cd /root/.cache/nightly_log/
           curl --fail --location --retry 3 --output check_npu.py "${ASCEND_RECIPE_BASELINE_URL}/check_npu.py"
-          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a2/nightly_log/run_gspo_qwen3_8b_fsdp2_npu/baseline_gspo_qwen3_8b_fsdp2_npu.txt"
+          curl --fail --location --retry 3 --output baseline.txt "${ASCEND_RECIPE_BASELINE_URL}/a3/nightly_log/run_gspo_qwen3_8b_fsdp2_npu/baseline_gspo_qwen3_8b_fsdp2_npu.txt"
           python check_npu.py --log run_gspo_qwen3_8b_fsdp2_npu/run_gspo_qwen3_8b_fsdp2_npu.log --base baseline.txt
+
+  # Weekly documentation checks and manual doctest runs share this entry point.
+  doctest-check:
+    name: Check Ascend installation docs
+    if: >-
+      github.repository == 'verl-project/verl' && github.ref == 'refs/heads/main' &&
+      (github.event.schedule == '30 20 * * 6' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      prebuilt: ${{ steps.matrix.outputs.prebuilt }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Test documentation tooling on CPU
+        run: |
+          uv venv --python 3.12
+          uv pip install pytest
+          .venv/bin/python -m pytest -q tests/special_sanity/test_doctest_helper.py
+      - name: Read installation cases and images from the public guide
+        id: matrix
+        if: inputs.doctest_case != 'built_vllm_image'
+        env:
+          SELECTED_CASE: ${{ inputs.doctest_case || 'all' }}
+        run: |
+          helper=tests/e2e/doctests/scripts/doctest_helper.py
+          matrix=$(.venv/bin/python "$helper" matrix --case "$SELECTED_CASE")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          prebuilt=$(.venv/bin/python "$helper" matrix --method prebuilt --case "$SELECTED_CASE")
+          echo "prebuilt=$prebuilt" >> "$GITHUB_OUTPUT"
+
+  doctest-docker-build:
+    name: Dockerfile build (A3 vLLM, arm64)
+    needs: doctest-check
+    if: inputs.doctest_case == 'built_vllm_image' || contains(needs.doctest-check.outputs.prebuilt, 'vllm')
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 360
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    env:
+      ALLOW_INSTALL: "1"
+      IMAGE: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/verl/verl-presmoke:doctest-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      PIP_INDEX_URL: https://mirrors.huaweicloud.com/repository/pypi/simple
+      BUILDKIT_PROGRESS: plain
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Match the existing Ascend image-build workflow's hosted-runner disk setup.
+      - uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+      - name: Build the documented Dockerfile and inspect the resulting image
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tests/e2e/doctests/scripts/run_doctests.sh installation docker 2>&1 | tee "$RUNNER_TEMP/docker-build.log"
+      - name: Publish the main branch build to SWR
+        id: publish
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.doctest_case == 'built_vllm_image' &&
+          github.repository == 'verl-project/verl' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
+          SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$SWR_PASSWORD" | docker login "${IMAGE%%/*}" --username "$SWR_USERNAME" --password-stdin
+          docker push "$IMAGE"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::SWR returned an invalid manifest digest for $IMAGE"
+            exit 1
+          fi
+          echo "image=${IMAGE%:*}@$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: doctest-docker-build-log
+          path: ${{ runner.temp }}/docker-build.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  doctest-quickstart-image:
+    name: Published image (${{ matrix.case }})
+    needs: doctest-check
+    if: contains(needs.doctest-check.outputs.prebuilt, 'vllm')
+    runs-on: linux-aarch64-a3-800i-8
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.doctest-check.outputs.prebuilt) }}
+    timeout-minutes: 60
+    container:
+      image: ${{ matrix.image }}
+      options: --shm-size 16g
+    defaults:
+      run:
+        shell: bash -el {0}
+    env: &doctest_npu_inputs
+      NDEVICES_PER_NODE: "8"
+      HF_ENDPOINT: https://hf-mirror.com
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+      # Keep dataset caches and Megatron configuration locks in writable directories.
+      HF_DATASETS_CACHE: /tmp/verl-doctest/huggingface/datasets
+      MEGATRON_CONFIG_LOCK_DIR: /tmp/verl-doctest/megatron-locks
+      TRANSFORMERS_VERBOSITY: error
+      MODEL_PATH: /root/.cache/modelscope/hub/models/Qwen/Qwen3-0.6B
+      GSM8K_DATASET_PATH: /root/.cache/modelscope/dataset/openai/gsm8k
+    steps:
+      - uses: actions/checkout@v4
+      - &doctest_check_megatron_lock_dir
+        name: Check Megatron-Bridge lock directory is writable
+        if: startsWith(matrix.case, 'megatron_')
+        shell: bash
+        run: |
+          mkdir -p -- "$MEGATRON_CONFIG_LOCK_DIR"
+          probe=$(mktemp -- "$MEGATRON_CONFIG_LOCK_DIR/.write-test.XXXXXX")
+          rm -- "$probe"
+      - name: Run documented Quick Start in the published image
+        env:
+          QUICKSTART_CASE: ${{ matrix.case }}
+          DOCTEST_REPO_ROOT: /verl
+          DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
+        run: |
+          npu-smi info
+          bash tests/e2e/doctests/scripts/run_doctests.sh quickstart "$QUICKSTART_CASE"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: doctest-published-${{ matrix.case }}-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quickstart.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  doctest-quickstart-built-image:
+    name: Built image (${{ matrix.case }})
+    needs: doctest-docker-build
+    if: github.event_name == 'workflow_dispatch' && needs.doctest-docker-build.outputs.image != ''
+    runs-on: linux-aarch64-a3-800i-8
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        case: [fsdp2_vllm, megatron_vllm]
+    timeout-minutes: 60
+    container:
+      image: ${{ needs.doctest-docker-build.outputs.image }}
+      credentials:
+        username: ${{ secrets.SWR_PULL_USERNAME }}
+        password: ${{ secrets.SWR_PULL_PASSWORD }}
+      options: --shm-size 16g
+    env: *doctest_npu_inputs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - *doctest_check_megatron_lock_dir
+      - name: Run one documented GRPO step from the built image
+        shell: bash -el {0}
+        env:
+          QUICKSTART_CASE: ${{ matrix.case }}
+          DOCTEST_REPO_ROOT: /verl
+          TOTAL_TRAINING_STEPS: "1"
+          DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
+        run: bash tests/e2e/doctests/scripts/run_doctests.sh quickstart "$QUICKSTART_CASE"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: doctest-built-${{ matrix.case }}-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quickstart.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  doctest-installation:
+    name: Installation (${{ matrix.case }})
+    # Run one NPU doctest at a time, even if a published-image case fails.
+    needs: [doctest-check, doctest-quickstart-image]
+    if: ${{ !cancelled() && needs.doctest-check.result == 'success' && needs.doctest-check.outputs.matrix != '' }}
+    runs-on: linux-aarch64-a3-800i-16
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.doctest-check.outputs.matrix) }}
+    # Megatron source builds can exceed three hours on the A3 runner.
+    timeout-minutes: 360
+    container:
+      image: ${{ matrix.image }}
+      options: --shm-size 16g
+    defaults:
+      run:
+        shell: bash -el {0}
+    env: *doctest_npu_inputs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - *doctest_check_megatron_lock_dir
+      - name: Check cached inputs and writable dataset cache
+        run: |
+          if [[ ! -s "${MODEL_PATH}/config.json" ]]; then
+            echo "::error::Model config missing or empty: ${MODEL_PATH}/config.json"
+            exit 1
+          fi
+          if [[ ! -d "$GSM8K_DATASET_PATH" ]]; then
+            echo "::error::GSM8K dataset directory not found: $GSM8K_DATASET_PATH"
+            exit 1
+          fi
+          if ! mkdir -p "$HF_DATASETS_CACHE" ||
+             ! cache_probe="$(mktemp "${HF_DATASETS_CACHE}/.write-test.XXXXXX")"; then
+            echo "::error::Dataset processing cache is not writable: $HF_DATASETS_CACHE"
+            exit 1
+          fi
+          rm -f "$cache_probe"
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: '26.9.4-1'
+          channel-alias: https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud
+          channels: conda-forge
+          conda-remove-defaults: true
+          show-channel-urls: true
+          activate-environment: ""
+          auto-activate: false
+      - name: Install documented environment and run Quick Start
+        env:
+          ALLOW_INSTALL: "1"
+          INSTALL_CASE: ${{ matrix.case }}
+          PIP_INDEX_URL: https://mirrors.huaweicloud.com/repository/pypi/simple
+          DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
+        run: |
+          npu-smi info
+          export INSTALL_BACKEND="${INSTALL_CASE##*_}"
+          bash tests/e2e/doctests/scripts/run_doctests.sh installation source
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: doctest-source-${{ matrix.case }}-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quickstart.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Test grpo qwen33.5-35b megatron vllm
   # nightlyCI_grpo-qwen3_5-35b-megatron-vllm_ascend:

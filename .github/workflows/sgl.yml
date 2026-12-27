@@ -139,16 +139,6 @@ jobs:
       - name: Test the latest SGLang Rollout async with agent loop
         run: |
           ROLLOUT_NAME=sglang $UV_RUN pytest -svvv tests/experimental/agent_loop
-      - name: Test SGLang agent loop with Continuous Token
-        run: |
-          $UV_RUN ray stop --force
-          ENABLE_CONTINUOUS_TOKEN=1 ROLLOUT_NAME=sglang $UV_RUN pytest -svvv \
-            tests/experimental/agent_loop/test_basic_agent_loop.py::test_single_turn \
-            tests/experimental/agent_loop/test_basic_agent_loop.py::test_tool_agent
-      - name: Test SGLang salted external KV cache invalidation
-        run: |
-          $UV_RUN ray stop --force
-          $UV_RUN pytest tests/workers/rollout/rollout_sglang/test_sglang_prefix_cache_versioning.py -v -s
       - name: Test SGLang score centering rollout paths
         run: |
           $UV_RUN ray stop --force

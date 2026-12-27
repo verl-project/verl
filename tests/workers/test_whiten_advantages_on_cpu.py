@@ -40,21 +40,21 @@ def _make_worker(dp_size: int = 1, dp_group=None):
         get_data_parallel_size=lambda: dp_size,
         get_data_parallel_group=lambda: dp_group,
     )
-    return SimpleNamespace(
-        engine=engine,
-        engine_config=SimpleNamespace(
-            forward_only=False,
-            use_dynamic_bsz=False,
-            infer_max_token_len_per_gpu=128,
-            infer_micro_batch_size_per_gpu=1,
-            max_token_len_per_gpu=128,
-            micro_batch_size_per_gpu=1,
-            use_fused_kernels=False,
-        ),
-        model_config={},
-        loss_fn=lambda: None,
-        profiler=MagicMock(),
+    worker = TrainingWorker.__new__(TrainingWorker)
+    worker.engine = engine
+    worker.engine_config = SimpleNamespace(
+        forward_only=False,
+        use_dynamic_bsz=False,
+        infer_max_token_len_per_gpu=128,
+        infer_micro_batch_size_per_gpu=1,
+        max_token_len_per_gpu=128,
+        micro_batch_size_per_gpu=1,
+        use_fused_kernels=False,
     )
+    worker.model_config = {}
+    worker.loss_fn = lambda: None
+    worker.profiler = MagicMock()
+    return worker
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -193,7 +193,8 @@ def test_whiten_advantages_multi_dp_rank_all_reduce(monkeypatch):
     torch.testing.assert_close(td_rank0["advantages"], expected_full[:2], rtol=1e-5, atol=1e-6)
 
 
-def test_training_worker_calls_whiten_once_per_mini_batch_chunk(monkeypatch):
+@pytest.mark.parametrize("controller_layout", [False, True])
+def test_training_worker_calls_whiten_once_per_mini_batch_chunk(monkeypatch, controller_layout):
     fake_group = object()
     worker = _make_worker(dp_size=2, dp_group=fake_group)
     seen_chunks = []
@@ -212,21 +213,27 @@ def test_training_worker_calls_whiten_once_per_mini_batch_chunk(monkeypatch):
 
     worker.train_batch = fake_train_batch
 
-    # 4 local samples/rank with global mini_batch_size=4 across dp_size=2 -> 2 chunks * 2 epochs = 4 calls
+    # Two mini-batches per epoch, with either fixed sizes or explicit controller boundaries.
     adv = torch.tensor([[10.0, 12.0], [14.0, 16.0], [-2.0, -4.0], [-6.0, -8.0]])
     mask = torch.ones_like(adv, dtype=torch.int32)
     data = TensorDict({"advantages": adv, "response_mask": mask}, batch_size=[4])
     tu.assign_non_tensor(
         data,
-        mini_batch_size=4,
         epochs=2,
         seed=0,
         dataloader_kwargs={"shuffle": False},
         whiten_advantages=True,
     )
 
-    TrainingWorker.train_mini_batch(worker, data)
-    assert len(seen_chunks) == 4
+    if controller_layout:
+        tu.assign_non_tensor_data(data, "global_mini_batch_sizes", [2, 6])
+        tu.assign_non_tensor_data(data, "global_mini_batch_padding_counts", [0, 0])
+    else:
+        tu.assign_non_tensor(data, mini_batch_size=4)
+
+    worker.train_mini_batch(data)
+    expected_sizes = [1, 3] if controller_layout else [2, 2]
+    assert [adv.shape[0] for adv, _ in seen_chunks] == expected_sizes * 2
     assert all(group is fake_group for _, group in seen_chunks)
     for chunk_adv in chunks_seen_by_train_batch:
         assert abs(chunk_adv.mean().item()) < 1e-6
@@ -317,11 +324,12 @@ def test_uses_advantage_whitening_selector_and_trainer_wiring(monkeypatch, estim
                 },
             }
         )
-        trainer.actor_rollout_wg = SimpleNamespace(update_actor=lambda b: {"metrics": {"mfu": 0.0, "pg_loss": [0.1]}})
+        trainer.actor_rollout_wg = SimpleNamespace(update_actor=MagicMock())
+        trainer._run_role_updates = MagicMock(return_value={"mfu": 0.0, "pg_loss": [0.1]})
 
         batch = SimpleNamespace(extra_info={})
         PPOTrainer._update_actor(trainer, batch, metrics={})
-        assert batch.extra_info["whiten_advantages"] is expected
+        assert trainer._run_role_updates.call_args.kwargs["extra_info"]["whiten_advantages"] is expected
     finally:
         if stubbed_optional_deps and not trainer_was_loaded:
             sys.modules.pop(trainer_mod_name, None)

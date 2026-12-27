@@ -156,8 +156,14 @@ class Metric:
                 return cls._aggregate(values=value_arrays.flatten(), aggregation=aggregation)  # min/max over all values
 
     @classmethod
-    def from_dict(cls, data: dict[str, Numeric], aggregation: str | AggregationType) -> dict[str, "Metric"]:
-        return {key: cls(value=value, aggregation=aggregation) for key, value in data.items()}
+    def from_dict(
+        cls, data: dict[str, Union[Numeric, "Metric"]], aggregation: str | AggregationType
+    ) -> dict[str, "Metric"]:
+        """Use the requested aggregation for numbers and preserve explicit metric aggregations."""
+        return {
+            key: value if isinstance(value, Metric) else cls(value=value, aggregation=aggregation)
+            for key, value in data.items()
+        }
 
     def init_list(self) -> "Metric":
         return Metric(aggregation=self.aggregation)
