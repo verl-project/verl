@@ -38,8 +38,8 @@ def mock_test_fn():
 
 class TestRegisterAdvEst(unittest.TestCase):
     def setUp(self):
-        """Clear the registry before each test"""
-        verl.trainer.ppo.core_algos.ADV_ESTIMATOR_REGISTRY.clear()
+        """Keep built-in estimators available to subsequent trainer tests."""
+        self.original_registry = verl.trainer.ppo.core_algos.ADV_ESTIMATOR_REGISTRY
         verl.trainer.ppo.core_algos.ADV_ESTIMATOR_REGISTRY = {
             "gae": lambda x: x * 2,
             "vtrace": lambda x: x + 1,
@@ -47,7 +47,7 @@ class TestRegisterAdvEst(unittest.TestCase):
         self.ADV_ESTIMATOR_REGISTRY = verl.trainer.ppo.core_algos.ADV_ESTIMATOR_REGISTRY
 
     def tearDown(self) -> None:
-        verl.trainer.ppo.core_algos.ADV_ESTIMATOR_REGISTRY.clear()
+        verl.trainer.ppo.core_algos.ADV_ESTIMATOR_REGISTRY = self.original_registry
         return super().tearDown()
 
     def test_register_new_function(self):

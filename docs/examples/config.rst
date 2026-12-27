@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/27/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -621,7 +621,21 @@ Algorithm
 
 - ``gamma``: discount factor
 - ``lam``: Trade-off between bias and variance in the GAE estimator
-- ``adv_estimator``: Support ``gae``, ``grpo``, ``reinforce_plus_plus``, ``reinforce_plus_plus_baseline``, ``rloo``, ``rloo_vectorized``, ``grpo_vectorized``
+- ``adv_estimator``: Support ``gae``, ``grpo``, ``reinforce_plus_plus``, ``reinforce_plus_plus_baseline``, ``rloo``, ``rloo_vectorized``, ``grpo_vectorized``, ``turn_rloo``
+- Set ``algorithm.adv_estimator=turn_rloo`` for undiscounted per-turn credit in V1.
+  The tool agent sums parallel tool rewards within each assistant turn. An unscored
+  turn contributes zero. Custom loops may supply ``extra_fields["turn_scores"]``
+  with one additive score per contiguous run of generated tokens in the response
+  mask, before rejection sampling. Leave this list empty for outcome-only training.
+  Keep the terminal score separate to avoid counting process rewards twice.
+
+  Each turn gets its realized return from that turn onward, including the terminal
+  score once and any remaining token KL penalties. The baseline averages the returns
+  of other sessions for the same prompt that reached this turn, or zero if none did.
+  For example, with scores ``[1, 0]`` and outcome 2 versus a peer stopping after
+  one turn with outcome 1, the first session's advantages are ``[2, 2]`` and the
+  peer's is ``[-2]``. Split outputs must be consecutive, non-overlapping pieces
+  of the session. Keep all sessions for a prompt in the same advantage batch.
 - ``adv_extra_fields``: Additional top-level TransferQueue fields fetched for V1 advantage
   estimation. Defaults to ``[]``. Tensor fields are passed through ``batch`` and metadata
   through ``non_tensor_batch``, when accepted by the estimator. Example:

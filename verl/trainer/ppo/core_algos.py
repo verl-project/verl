@@ -668,6 +668,94 @@ def compute_rloo_outcome_advantage(
     return scores, scores
 
 
+@register_adv_est("turn_rloo")
+@torch.no_grad()
+def compute_turn_rloo_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    *,
+    batch: TensorDict,
+    non_tensor_batch: dict,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Center each assistant turn's realized return-to-go against other sessions reaching that turn.
+
+    A turn is a contiguous run of generated tokens, before rejection sampling. V1 can split a
+    session into several ordered outputs and copies the outcome onto each. Only the last copy
+    counts, but each output keeps its own token penalties and optional per-turn process scores.
+    """
+    mask = batch.get("turn_mask", response_mask).bool()
+    starts = mask.clone()
+    starts[:, 1:] &= ~mask[:, :-1]
+    counts = starts.sum(1).tolist()
+    # A plain DataProto has one independent rollout per row. V1 supplies (session, output) pairs.
+    turn_scores = non_tensor_batch.get("turn_scores")
+    if "extra_fields" in non_tensor_batch:
+        turn_scores = [extra.get("turn_scores", []) for extra in non_tensor_batch["extra_fields"]]
+    parts = non_tensor_batch.get("session_outputs")
+    sessions = defaultdict(list)
+    for row, uid in enumerate(index):
+        session, output = parts[row] if parts is not None else (row, 0)
+        sessions[uid, session].append((output, row))
+
+    # Map ragged rows to a compact [session, turn] table, independent of the batch's row order.
+    offsets = [0] * len(index)
+    lengths, groups, final_rows = [], [], []
+    group_ids: dict[Any, int] = {}
+    process: list[list[float]] = []
+    width = max((sum(counts[row] for _, row in rows) for rows in sessions.values()), default=0)
+    if width == 0:
+        return torch.zeros_like(token_level_rewards), torch.zeros_like(token_level_rewards)
+
+    for (uid, _), rows in sessions.items():
+        rows.sort()
+        scores: list[float] = []
+        for expected, (output, row) in enumerate(rows):
+            if output != expected:
+                raise ValueError("turn_rloo requires consecutive output indices starting at zero within each session")
+            offsets[row] = len(process) * width + len(scores)
+            row_scores = turn_scores[row] if turn_scores is not None else []
+            if len(row_scores) and len(row_scores) != counts[row]:
+                raise ValueError(f"Expected {counts[row]} turn_scores for row {row}, got {len(row_scores)}")
+            scores.extend(row_scores if len(row_scores) else [0.0] * counts[row])
+        lengths.append(len(scores))
+        process.append(scores + [0.0] * (width - len(scores)))
+        groups.append(group_ids.setdefault(uid, len(group_ids)))
+        final_rows.append(rows[-1][1])
+
+    device = mask.device
+    turn = starts.cumsum(1) - 1 + torch.tensor(offsets, device=device)[:, None]
+    rewards = token_level_rewards.new_tensor(process)
+    if not torch.isfinite(rewards).all():
+        raise ValueError("turn_scores must be finite")
+    # A reward-model score can sit on a trailing tool token. Attach it to the final action,
+    # independently of the token mask, without discarding KL penalties on earlier outputs.
+    outcomes = batch.get("token_level_scores")
+    penalties = token_level_rewards if outcomes is None else token_level_rewards - outcomes
+    rewards.view(-1).scatter_add_(0, turn[mask], penalties[mask])
+    num_turns = torch.tensor(lengths, device=device)
+    if outcomes is not None:
+        active = num_turns > 0
+        rewards[active, num_turns[active] - 1] += outcomes[final_rows].sum(1)[active]
+    returns = rewards.flip(1).cumsum(1).flip(1)
+
+    # Center realized returns, never a sum of baselines up to this sample's stopping time.
+    reached = torch.arange(width, device=device) < num_turns[:, None]
+    group = torch.tensor(groups, device=device)
+    totals = returns.new_zeros((len(group_ids), width)).index_add_(0, group, returns)
+    sizes = torch.zeros_like(totals).index_add_(0, group, reached.to(returns.dtype))
+    baseline = (totals[group] - returns) / (sizes[group] - 1).clamp_min(1)
+    advantages = returns - baseline
+
+    def broadcast(values):
+        result = torch.zeros_like(token_level_rewards)
+        result[mask] = values.view(-1)[turn[mask]]
+        return result * response_mask
+
+    return broadcast(advantages), broadcast(returns)
+
+
 @register_adv_est(AdvantageEstimator.OPO)  # or simply: @register_adv_est("opo")
 def compute_opo_outcome_advantage(
     token_level_rewards: torch.Tensor,

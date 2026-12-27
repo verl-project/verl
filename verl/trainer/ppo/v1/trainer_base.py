@@ -1975,6 +1975,8 @@ class PPOTrainer(ABC):
         if self.use_critic:
             fields.append("values")
         extra_fields = self.config.algorithm.get("adv_extra_fields", [])
+        if self.config.algorithm.adv_estimator == "turn_rloo":
+            extra_fields = [*extra_fields, "extra_fields"]
         fields = list(dict.fromkeys([*fields, *extra_fields]))
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
@@ -2010,6 +2012,9 @@ class PPOTrainer(ABC):
             rollout_corr_config is not None and "rollout_log_probs" in data.batch and not bypass_recomputing_logprobs
         )
         if rollout_correction:
+            if self.config.algorithm.adv_estimator == "turn_rloo":
+                # A rejected token inside a turn must not create an extra turn.
+                data.batch["turn_mask"] = data.batch["response_mask"].clone()
             data, is_metrics = compute_rollout_correction_and_add_to_batch(data, rollout_corr_config)
             metrics.update(is_metrics)
 

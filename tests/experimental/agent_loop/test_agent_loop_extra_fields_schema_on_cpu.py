@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import warnings
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any, Optional
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -32,6 +34,7 @@ from verl.experimental.agent_loop.agent_loop import (
     _InternalAgentLoopOutput,
 )
 from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
+from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
 from verl.utils.dataset.rl_dataset import RLHFDataset
 from verl.workers.rollout.replica import TokenOutput
 
@@ -574,3 +577,35 @@ async def test_agent_loop_pad_token_ids_empty_with_non_zero_pad_id():
     # attention_mask should be all zeros
     expected_attention_mask = torch.zeros((1, 8), dtype=torch.long)
     torch.testing.assert_close(result["attention_mask"], expected_attention_mask)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("estimator,expected", [("turn_rloo", [1.5, 0, 0]), ("grpo", [])])
+async def test_tool_scores_align_with_decisions_not_individual_calls(estimator, expected):
+    loop = object.__new__(ToolAgentLoop)
+    loop.config = {"algorithm": {"adv_estimator": estimator}}
+    loop.rollout_config = SimpleNamespace(full_determinism=False)
+    loop.tools, loop.tool_schemas = {}, []
+    loop.mm_processor_kwargs, loop.response_length = {}, 32
+    loop.process_multi_modal_info = AsyncMock(return_value={})
+    loop._handle_pending_state = AsyncMock(return_value=AgentState.GENERATING)
+
+    async def generate(data, sampling_params):
+        data.assistant_turns += 1
+        data.prompt_ids.append(4)
+        data.response_mask.append(1)
+        return AgentState.PROCESSING_TOOLS if data.assistant_turns < 3 else AgentState.TERMINATED
+
+    async def tools(data):
+        if data.assistant_turns == 1:
+            data.tool_rewards.extend([2.0, -0.5])
+        data.prompt_ids.append(5)
+        data.response_mask.append(0)
+        return AgentState.GENERATING
+
+    loop._handle_generating_state = generate
+    loop._handle_processing_tools_state = tools
+    output = await loop.run({}, raw_prompt=[])
+    assert output.response_mask == [1, 0, 1, 0, 1]
+    assert output.extra_fields["turn_scores"] == expected
+    assert output.extra_fields["tool_rewards"] == [2.0, -0.5]
