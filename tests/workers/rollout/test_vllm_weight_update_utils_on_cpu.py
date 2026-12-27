@@ -1620,3 +1620,63 @@ def test_rank_local_bake_scatters_full_moe_experts_and_fused_3d(tmp_path):
     assert torch.equal(model.w2.data[0], e1_down)
     assert torch.equal(model.w13.data[1, :2, :], e3_gate)
     assert plan._params_cache is not None and plan._params_cache[0] == id(model)
+
+
+def test_rank_local_bake_single_pass_tainted_and_recovery():
+    """Verify single-pass streaming (1 load_weights call even with tainted ops),
+    mid-stream exception recovery, and buffered-ahead fallback."""
+    from verl.workers.rollout import rank_local_bake as bake
+
+    class _StreamingModel(torch.nn.Module):
+        def __init__(self, *, raise_on: str | None = None, buffer_ahead: bool = False):
+            super().__init__()
+            self.a = torch.nn.Parameter(torch.zeros((2, 4), dtype=torch.bfloat16))
+            self.b = torch.nn.Parameter(torch.zeros((4,), dtype=torch.bfloat16))
+            self.c = torch.nn.Parameter(torch.zeros((4,), dtype=torch.bfloat16))
+            self.raise_on = raise_on
+            self.buffer_ahead = buffer_ahead
+            self.load_calls = 0
+
+        def load_weights(self, weights):
+            self.load_calls += 1
+            items = list(weights) if self.buffer_ahead else weights
+            for name, w in items:
+                if name == self.raise_on:
+                    raise RuntimeError("boom")
+                if name == "a.weight":
+                    self.a.data.copy_(w.narrow(0, 0, 2))
+                elif name == "b.weight":
+                    self.b.data.copy_(w + 1)  # tainted meta op: should NOT abort stream
+                elif name == "c.weight":
+                    self.c.data.copy_(w)
+                elif name == "skip.weight":
+                    continue
+
+    manifest = {
+        "a.weight": [4, 4],
+        "b.weight": [4],
+        "c.weight": [4],
+        "skip.weight": [4],
+    }
+
+    # 1. Single-pass streaming with tainted op completes in 1 load_weights() call
+    m1 = _StreamingModel()
+    p1 = bake.bake(m1, manifest)
+    assert m1.load_calls == 1
+    assert set(p1.slices) == {"a.weight"}
+    assert set(p1.scatters) == {"a.weight", "c.weight"}
+    assert "skip.weight" in p1.skip
+    assert "b.weight" in p1.errors
+
+    # 2. Mid-stream exception skips only the failing entry and finishes remaining entries
+    m2 = _StreamingModel(raise_on="b.weight")
+    p2 = bake.bake(m2, manifest)
+    assert m2.load_calls == 2
+    assert set(p2.scatters) == {"a.weight", "c.weight"}
+    assert "b.weight" in p2.errors
+
+    # 3. Buffered-ahead loader with exception falls back cleanly to per-entry attribution
+    m3 = _StreamingModel(raise_on="b.weight", buffer_ahead=True)
+    p3 = bake.bake(m3, manifest)
+    assert set(p3.scatters) == {"a.weight", "c.weight"}
+    assert "b.weight" in p3.errors
