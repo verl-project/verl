@@ -316,8 +316,11 @@ class AgentLoopManagerTQ(AgentLoopManager):
         try:
             ray.get(refs)
         except (RayActorError, OutOfMemoryError):
-            # Name the dead worker, as check_workers does.
+            # Name the dead worker, as check_workers does. Skip calls still outstanding: waiting on a busy worker
+            # would hold back the error.
             for i, ref in enumerate(refs):
+                if not ray.wait([ref], timeout=0)[0]:
+                    continue
                 try:
                     ray.get(ref)
                 except ActorUnavailableError:

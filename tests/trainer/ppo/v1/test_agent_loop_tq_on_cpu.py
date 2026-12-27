@@ -14,6 +14,7 @@
 
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -100,6 +101,34 @@ def test_generate_sequences_names_the_dead_worker(ray_session):
         for _ in range(300):
             manager.generate_sequences(prompts)
             time.sleep(0.1)
+
+
+@ray.remote(num_cpus=0)
+class _StuckWorker:
+    async def ping(self):
+        return True
+
+    async def generate_sequences(self, chunk):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("stuck", [0, 1])
+def test_generate_sequences_names_the_dead_worker_while_another_is_stuck(ray_session, stuck):
+    dead = 1 - stuck
+    manager = object.__new__(AgentLoopManagerTQ)
+    manager._next_worker = stuck  # dispatch to the stuck worker first
+    manager.agent_loop_workers = [_StuckWorker.remote() for _ in range(2)]
+    ray.get([worker.ping.remote() for worker in manager.agent_loop_workers])
+    ray.kill(manager.agent_loop_workers[dead])
+    prompts = TensorDict({"index": torch.tensor([0, 1])}, batch_size=[2])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        dispatch = pool.submit(manager.generate_sequences, prompts)
+        try:
+            with pytest.raises(RuntimeError, match=f"Rollout worker {dead} of 2 died"):
+                dispatch.result(timeout=30)
+        finally:
+            ray.kill(manager.agent_loop_workers[stuck])  # unblocks the dispatch thread if it is still waiting
 
 
 def _manager_with_failing_ping(monkeypatch, error):
