@@ -623,3 +623,101 @@ def test_reserve_resource_pools_reserves_a_shared_pool_once():
     trainer._reserve_resource_pools()
 
     assert reservations == ["global_pool"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("fixed_trajectory", [[1, 3], [1, 4], [1, 5]]),
+        ("fixed_sample", [[1, 1, 1, 3], [4, 5]]),
+    ],
+)
+def test_pf_ppo_resamples_whole_trajectories_for_both_updates(tq_init, partition_id, monkeypatch, mode, expected):
+    """Each update must see the selected trajectories and their own training targets."""
+    keys = [f"{uid}_0_0" for uid in "abcdef"]
+    samples = []
+    for i, length in enumerate([2, 4, 1, 6, 5, 3]):
+        mask = torch.ones(length, dtype=torch.long)
+        samples.append(
+            {
+                "uid": keys[i].split("_")[0],
+                "responses": mask * (i + 10),
+                "response_mask": mask,
+                "loss_mask": mask,
+                "values": mask.float() * 0.25,
+                "old_log_probs": mask.float() * (-i - 1),
+                "rollout_log_probs": mask.float() * (-i - 1),
+                "rm_scores": torch.tensor([0.0] * (length - 1) + [float(i)]),
+            }
+        )
+    batch = tq.kv_batch_put(
+        keys=keys,
+        partition_id=partition_id,
+        fields=list_of_dict_to_tensordict(samples),
+        tags=[{"seq_len": len(s["responses"]) + 1} for s in samples],
+    )
+    role = dict(ppo_mini_batch_size=2, use_dynamic_bsz=True, shuffle=False, ppo_epochs=1)
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.use_critic = True
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "gae",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "use_pf_ppo": True,
+                "pf_ppo": {"reweight_method": "pow", "weight_pow": 2.0},
+                "rollout_correction": {"bypass_mode": False},
+            },
+            "actor_rollout_ref": {"actor": role, "rollout": {"n": 1}},
+            "critic": role,
+            "trainer": {"v1": {"mini_batch_mode": mode}},
+        }
+    )
+    # One UID occurs in three trajectory windows but only one sample window.
+    draw = [1, 3, 4, 1, 5, 1]
+
+    def fixed_draw(input, num_samples, replacement=False, **_):
+        assert num_samples == len(draw)
+        assert replacement
+        torch.testing.assert_close(input, torch.tensor([1e-8, 1.0, 4.0, 9.0, 16.0, 25.0]))
+        return torch.tensor(draw)
+
+    sample = MagicMock(side_effect=fixed_draw)
+    monkeypatch.setattr(torch, "multinomial", sample)
+    result = trainer._compute_advantage(batch, {})
+    assert result.keys == keys
+    original = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["returns", "advantages"])
+    for i, row in enumerate(original["returns"].unbind()):
+        torch.testing.assert_close(row, torch.full_like(samples[i]["rm_scores"], float(i)))
+
+    dp_size = 2
+    sizes = [len(window) for window in expected]
+    for mesh, config in (("actor", trainer.config.actor_rollout_ref.actor), ("train", trainer.config.critic)):
+        worker = SimpleNamespace(_dispatch_info={mesh: [SimpleNamespace(dp_rank=i) for i in range(dp_size)]})
+        (view,) = trainer._balanced_batches(
+            result, worker_group=worker, mesh_name=mesh, extra_info={}, model_config=config
+        )
+        assert view.extra_info["global_mini_batch_sizes"] == sizes
+        actual = [[] for _ in expected]
+        for shard in view.chunk(chunks=dp_size):
+            td = tq.get_client().get_data(shard)
+            sources = []
+            for i, response in enumerate(td["responses"].unbind()):
+                source = int(response[0]) - 10
+                sources.append(source)
+                for field in ("responses", "response_mask", "loss_mask", "old_log_probs", "values"):
+                    torch.testing.assert_close(td[field][i], samples[source][field])
+                for field in ("advantages", "returns"):
+                    torch.testing.assert_close(td[field][i], original[field][source])
+
+            # Reassemble each global step. Balancing may permute rows within a step, never across steps.
+            offset = 0
+            for window, size in zip(actual, sizes, strict=True):
+                end = offset + size // dp_size
+                window.extend(sources[offset:end])
+                offset = end
+            assert offset == len(sources)
+        assert [sorted(window) for window in actual] == expected
+    sample.assert_called_once()

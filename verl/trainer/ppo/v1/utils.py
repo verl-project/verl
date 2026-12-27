@@ -157,14 +157,11 @@ def compute_advantage_for_multi_trajectories(
     norm_adv_by_std_in_grpo: bool = True,
     config: Any = None,
 ) -> DataProto:
-    """Compute GRPO advantages from each session's final output. For non-GRPO
-    estimators, such as GAE, are delegated to the original compute_advantage() unchanged.
+    """Compute advantages in the original TransferQueue key order.
 
-    For GRPO, only the final output in each ``{uid}_{session_id}`` group participates
-    in advantage computation, and the result is broadcast to the other outputs in
-    the same session. Sessions whose AgentLoop returns ``None`` simply do not appear
-    in ``batch_keys``. Non-GRPO estimators, such as GAE, are delegated to the
-    original ``compute_advantage()`` unchanged.
+    For GRPO, broadcast each session's final advantage to its other outputs.
+    Other estimators delegate to compute_advantage. PF-PPO defers the gather
+    until optimizer dispatch so writes still use the original rows and lengths.
     """
     if adv_estimator != core_algos.AdvantageEstimator.GRPO:
         return compute_advantage(
@@ -175,6 +172,7 @@ def compute_advantage_for_multi_trajectories(
             num_repeat=num_repeat,
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             config=config,
+            defer_pf_ppo=True,
         )
 
     # final session of each agent loop: {uid}_{session_id} => (index, row_index)

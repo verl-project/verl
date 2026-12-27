@@ -159,6 +159,8 @@ def compute_advantage(
     num_repeat: int = 1,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
+    *,
+    defer_pf_ppo: bool = False,
 ) -> DataProto:
     """Compute advantage estimates for policy optimization.
 
@@ -174,6 +176,8 @@ def compute_advantage(
         norm_adv_by_std_in_grpo (bool, optional): Whether to normalize advantages by standard deviation in
             GRPO. Defaults to True.
         config (dict, optional): Configuration dictionary for algorithm settings. Defaults to None.
+        defer_pf_ppo: Return PF-PPO source indices in meta_info instead of gathering the batch.
+            For key-addressed trainers which dispatch whole trajectories after advantage writeback.
 
     Returns:
         DataProto: The updated data with computed advantages and returns.
@@ -194,11 +198,13 @@ def compute_advantage(
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
         if config.get("use_pf_ppo", False):
-            data = core_algos.compute_pf_ppo_reweight_data(
-                data,
-                config.pf_ppo.get("reweight_method"),
-                config.pf_ppo.get("weight_pow"),
-            )
+            method = config.pf_ppo.get("reweight_method", "pow")
+            power = config.pf_ppo.get("weight_pow", 2.0)
+            if defer_pf_ppo:
+                indices = core_algos.sample_pf_ppo_indices(data.batch["token_level_scores"], method, power)
+                data.meta_info["pf_ppo_indices"] = indices.tolist()
+            else:
+                data = core_algos.compute_pf_ppo_reweight_data(data, method, power)
     elif adv_estimator == AdvantageEstimator.GRPO:
         # Initialize the mask for GRPO calculation
         grpo_calculation_mask = data.batch["response_mask"]

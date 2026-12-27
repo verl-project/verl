@@ -605,6 +605,10 @@ Algorithm
      lam: 1.0
      adv_estimator: gae
      adv_extra_fields: []
+     use_pf_ppo: False
+     pf_ppo:
+       reweight_method: pow
+       weight_pow: 2.0
      use_kl_in_reward: False
      kl_penalty: kl  # how to estimate kl divergence
      kl_ctrl:
@@ -622,6 +626,13 @@ Algorithm
 - ``gamma``: discount factor
 - ``lam``: Trade-off between bias and variance in the GAE estimator
 - ``adv_estimator``: Support ``gae``, ``grpo``, ``reinforce_plus_plus``, ``reinforce_plus_plus_baseline``, ``rloo``, ``rloo_vectorized``, ``grpo_vectorized``
+- With ``adv_estimator=gae``, ``use_pf_ppo=True`` resamples complete trajectories with replacement
+  after computing advantages. The actor and critic share one draw per training batch across all PPO epochs.
+  The default ``pf_ppo.reweight_method=pow`` uses absolute sequence scores raised to
+  ``pf_ppo.weight_pow``. Other choices are ``max_min`` and ``max_random``.
+  In V1, rollout logs and data metrics describe the original trajectories.
+  Optimizer losses use the sampled trajectories, including repeated rows. With ``fixed_sample``,
+  repeated occurrences of a prompt UID stay in the same optimizer mini-batch.
 - ``adv_extra_fields``: Additional top-level TransferQueue fields fetched for V1 advantage
   estimation. Defaults to ``[]``. Tensor fields are passed through ``batch`` and metadata
   through ``non_tensor_batch``, when accepted by the estimator. Example:

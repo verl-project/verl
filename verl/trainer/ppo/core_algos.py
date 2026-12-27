@@ -2370,57 +2370,37 @@ def kl_penalty_forward(logprob: torch.FloatTensor, ref_logprob: torch.FloatTenso
     raise NotImplementedError
 
 
+@torch.no_grad()
+def sample_pf_ppo_indices(
+    token_level_scores: torch.Tensor,
+    reweight_method: str = "pow",
+    weight_pow: float = 2.0,
+) -> torch.Tensor:
+    """Draw one source trajectory per optimizer slot, with replacement."""
+    scores = token_level_scores.sum(dim=-1)
+    if reweight_method == "pow":
+        weights = torch.pow(torch.abs(scores), weight_pow)
+    elif reweight_method == "max_min":
+        max_score = torch.max(scores)
+        min_score = torch.min(scores)
+        weights = torch.where((scores == max_score) | (scores == min_score), 1.0, 0.0)
+    elif reweight_method == "max_random":
+        max_score = torch.max(scores)
+        weights = torch.where(scores == max_score, 0.4, 0.1)
+    else:
+        raise ValueError(f"Unsupported reweight_method: {reweight_method}")
+    weights = torch.clamp(weights + 1e-8, min=1e-8)
+    return torch.multinomial(weights, scores.shape[0], replacement=True)
+
+
 def compute_pf_ppo_reweight_data(
     data,
     reweight_method: str = "pow",
     weight_pow: float = 2.0,
 ):
-    """Reweight the data based on the token_level_scores.
-
-    Args:
-        data: DataProto object, containing batch, non_tensor_batch and meta_info
-        reweight_method: str, choices: "pow", "max_min", "max_random"
-        weight_pow: float, the power of the weight
-
-    Returns:
-
-    """
-
-    @torch.no_grad()
-    def compute_weights(scores: torch.Tensor, reweight_method: str, weight_pow: float) -> torch.Tensor:
-        """Compute importance weights for resampling based on scores.
-
-        Args:
-            scores (torch.Tensor): Tensor of scores to compute weights from.
-            reweight_method (str): Method for computing weights ('pow', 'max_min', 'max_random').
-            weight_pow (float): Power exponent for 'pow' method.
-
-        Returns:
-            torch.Tensor: Computed importance weights.
-
-        Raises:
-            ValueError: If reweight_method is not supported.
-        """
-        if reweight_method == "pow":
-            weights = torch.pow(torch.abs(scores), weight_pow)
-        elif reweight_method == "max_min":
-            max_score = torch.max(scores)
-            min_score = torch.min(scores)
-            weights = torch.where((scores == max_score) | (scores == min_score), 1.0, 0.0)
-        elif reweight_method == "max_random":
-            max_score = torch.max(scores)
-            weights = torch.where(scores == max_score, 0.4, 0.1)
-        else:
-            raise ValueError(f"Unsupported reweight_method: {reweight_method}")
-        return weights
-
-    scores = data.batch["token_level_scores"].sum(dim=-1)
-    weights = compute_weights(scores, reweight_method, weight_pow)
-    weights = torch.clamp(weights + 1e-8, min=1e-8)
-
-    batch_size = scores.shape[0]
-    sample_indices = torch.multinomial(weights, batch_size, replacement=True)
-
+    """Resample a materialized DataProto, keeping all fields of each trajectory together."""
+    sample_indices = sample_pf_ppo_indices(data.batch["token_level_scores"], reweight_method, weight_pow)
+    batch_size = sample_indices.shape[0]
     resampled_batch = {key: tensor[sample_indices] for key, tensor in data.batch.items()}
 
     sample_indices_np = sample_indices.numpy()
