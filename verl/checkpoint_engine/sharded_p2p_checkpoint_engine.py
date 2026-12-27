@@ -1343,9 +1343,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 self.channel.send_notif(t.name, ack)
 
         if merge_bufs:
-            raise RuntimeError(
-                f"sharded_p2p: incomplete multi-bucket tensors at end of sync {S}: {sorted(merge_bufs)}"
-            )
+            raise RuntimeError(f"sharded_p2p: incomplete multi-bucket tensors at end of sync {S}: {sorted(merge_bufs)}")
 
         for t in trainers:
             t.layout_digest = self._rollout_layout_digest

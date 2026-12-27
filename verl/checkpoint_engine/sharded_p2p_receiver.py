@@ -87,9 +87,7 @@ class ShardedP2PWeightReceiver:
         if self._engine is None:
             raise RuntimeError("ShardedP2PWeightReceiver.init called before prepare")
         if self._peer_id not in peer_rank_map:
-            raise KeyError(
-                f"ShardedP2PWeightReceiver.init: local peer_id={self._peer_id!r} missing from peer_rank_map"
-            )
+            raise KeyError(f"ShardedP2PWeightReceiver.init: local peer_id={self._peer_id!r} missing from peer_rank_map")
         peers = [ShardedP2PWorkerMeta.from_wire_dict(d) for d in peer_metas]
         self._engine.init_process_group(
             rank=int(peer_rank_map[self._peer_id]),

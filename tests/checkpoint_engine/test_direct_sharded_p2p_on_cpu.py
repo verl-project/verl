@@ -695,8 +695,7 @@ def test_receive_buckets_loopback_ring_wrap_multi_bucket_and_callback_error():
             raise RuntimeError("on_bucket boom")
 
         send_tasks = [
-            asyncio.create_task(t.send_weights(m, global_steps=1))
-            for t, m in zip(trainers, models, strict=True)
+            asyncio.create_task(t.send_weights(m, global_steps=1)) for t, m in zip(trainers, models, strict=True)
         ]
         try:
             with pytest.raises(RuntimeError, match="on_bucket boom"):
