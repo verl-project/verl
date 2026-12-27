@@ -265,8 +265,6 @@ def test_multimodal_tool_agent(init_config, video_content):
         else:
             # Tool-calling prompts should have 4 turns [user, assistant, tool, assistant]
             assert num_turns[i] == 4, f"Expected 4 turns but got {num_turns[i]} for sample {i}"
-            assert "pixel_values" in multi_modal_inputs[i], f"Sample {i} should have pixel_values"
-            assert "image_grid_thw" in multi_modal_inputs[i], f"Sample {i} should have image_grid_thw"
 
     # Check that images were properly returned in the tool responses
     tokenizer = hf_tokenizer(init_config.actor_rollout_ref.model.path)
@@ -276,11 +274,21 @@ def test_multimodal_tool_agent(init_config, video_content):
     assert responses.size() == response_mask.size(), f"{responses.size()} != {response_mask.size()}"
     response_length = response_mask.size(1)
 
-    image_found_count = 0
+    image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
     for i in range(len(responses)):
-        # response with tool response (including images)
-        valid_tokens = responses[i][attention_mask[i][-response_length:].bool()]
-        response_with_obs = tokenizer.decode(valid_tokens)
+        # Only the tool can supply an image in these prompts, including the video case.
+        valid = attention_mask[i, -response_length:].bool()
+        image_positions = valid & (responses[i] == image_pad)
+        if num_turns[i] == 4:
+            assert (valid & response_mask[i].bool()).any(), f"Sample {i} has no trainable response tokens"
+            assert image_positions.any(), f"Sample {i} is missing the tool image tokens"
+            assert not response_mask[i][image_positions].any(), f"Sample {i} trains on tool image tokens"
+            features = multi_modal_inputs[i]
+            assert "pixel_values" in features and "image_grid_thw" in features, f"Missing image features in sample {i}"
+            patches = features["image_grid_thw"].prod(dim=-1).sum().item()
+            assert features["pixel_values"].shape[0] == patches > 0, f"Image grid mismatch in sample {i}"
+        else:
+            assert not image_positions.any(), f"Sample {i} has image tokens without a tool call"
 
         # response without tool response
         valid_tokens = responses[i][response_mask[i].bool()]
@@ -293,26 +301,6 @@ def test_multimodal_tool_agent(init_config, video_content):
         assert "</tool_response>" not in response_without_obs, (
             f"found </tool_response> in response: {response_without_obs}"
         )
-
-        # Check that images were included in the full response
-        if "<image>" in response_with_obs or "image" in response_with_obs.lower():
-            image_found_count += 1
-
-        print("=========================")
-        print("Response with tool observations:")
-        print(response_with_obs)
-        print("---")
-        print("Response without tool observations:")
-        print(response_without_obs)
-
-    # Verify that tool-calling responses contained image-related content
-    print(f"Found {image_found_count} responses with image content out of {len(responses)}")
-    # We should have at least some image content from the tool-calling prompts
-    # Note: First prompt might not use tools, so we don't expect 100% image content
-    expected_tool_calls = sum(1 for i in range(len(num_turns)) if num_turns[i] == 4)
-    assert image_found_count >= 0, (
-        f"No image-related content found, but expected at least some from {expected_tool_calls} tool calls"
-    )
 
     print("Multimodal tool test passed!")
     ray.shutdown()
