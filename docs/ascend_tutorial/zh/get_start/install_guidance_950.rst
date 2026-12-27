@@ -205,10 +205,7 @@ vLLM推理后端支持
     cd vllm-ascend
     git checkout releases/v0.34.0  # releases/v0.34.0 为可移动分支，如需与版本表严格一致，请改用对应的固定 tag
     git submodule update --init --recursive
-    pip install -r requirements.txt \
-        --extra-index-url https://download.pytorch.org/whl/cpu/ \
-        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
-        --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
+    pip install -r requirements.txt --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --trusted-host repo.huaweicloud.com
     COMPILE_CUSTOM_KERNELS=1 pip install --no-build-isolation --no-deps -v -e .
     cd ..
 

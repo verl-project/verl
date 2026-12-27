@@ -15,7 +15,7 @@
 
 from typing import Any, Literal, get_args
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from verl.utils.misc.config import omega_conf_to_dataclass
 
@@ -156,6 +156,15 @@ def validate_config(
                     f"[{name}] You have set both '{name}.{param}' AND '{name}.{param_per_gpu}'. Please remove "
                     f"'{name}.{param}' because only '*_{param_per_gpu}' is supported (the former is deprecated)."
                 )
+
+    trainer_mode = OmegaConf.select(config, "trainer.v1.trainer_mode")
+    pool_enabled = bool(OmegaConf.select(config, "actor_rollout_ref.rollout.kv_cache_pool.enabled", default=False))
+    if trainer_mode == "separate_async" and pool_enabled:
+        raise ValueError(
+            "trainer.v1.trainer_mode='separate_async' does not support "
+            "actor_rollout_ref.rollout.kv_cache_pool.enabled=True yet. "
+            "Leave kv_cache_pool disabled, or use trainer_mode 'sync' or 'colocate_async'."
+        )
 
     # Actor validation done in ActorConfig.__post_init__ and validate()
     actor_config = omega_conf_to_dataclass(config.actor_rollout_ref.actor)

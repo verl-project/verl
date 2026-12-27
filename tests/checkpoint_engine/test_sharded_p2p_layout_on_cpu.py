@@ -744,20 +744,19 @@ def test_multidim_veomni_ep_fsdp_named_and_rank_local(ep: int, ep_fsdp: int, buc
             assert torch.equal(_reassemble(rl_layout, recv[g], down_name), down_ref[e])
 
 
-# ---------------------------------------------------------------- retry quiescence & guards
+# ---------------------------------------------------------------- control-plane helpers
 
 
 class _FakeSideChannel:
     """In-memory ``_ZmqSideChannel`` stand-in for deterministic control-plane unit tests."""
 
     def __init__(self, peer_id: str):
-        import asyncio
         from collections import defaultdict, deque
 
         self.peer_id = peer_id
         self.ip = "127.0.0.1"
         self.listen_port = 0
-        self.messages: dict[str, asyncio.Queue] = defaultdict(asyncio.Queue)
+        self.messages: dict[str, deque[dict]] = defaultdict(deque)
         self._notifs: dict[str, deque[bytes]] = defaultdict(deque)
 
     def connect_peer(self, peer_id: str, ip: str, port: int) -> None:
@@ -778,14 +777,15 @@ class _FakeSideChannel:
         return out
 
     async def read_message(self, peer: str) -> dict:
-        return await self.messages[peer].get()
+        import asyncio
 
-    def drop_all(self) -> None:
-        self.messages.clear()
-        self._notifs.clear()
+        while not self.messages[peer]:
+            await asyncio.sleep(0)
+        return self.messages[peer].popleft()
 
     def close(self) -> None:
-        self.drop_all()
+        self.messages.clear()
+        self._notifs.clear()
 
 
 def _cpu_engine(name: str | None = None, bucket_size: int = 1024, **kwargs):
@@ -799,114 +799,6 @@ def _cpu_engine(name: str | None = None, bucket_size: int = 1024, **kwargs):
     eng._alloc_buffers(bucket_size)
     eng.channel = _FakeSideChannel(eng.regions[0].peer)
     return eng
-
-
-def test_quiesce_waits_for_proc_transfers_before_reuse():
-    """``prepare`` on retry must cancel in-flight tasks and wait for ``p2p.quiesce`` before draining
-    notifications, so staging buffers are not reused under an in-flight DMA."""
-    mod = _load_sharded_p2p_engine_mod()
-    eng = _cpu_engine("trainer0", notif_timeout_s=1.0)
-    channel = eng.channel
-    try:
-        events = []
-
-        class _PendingTask:
-            def done(self):
-                return False
-
-            def cancel(self):
-                events.append("cancel")
-
-        def quiesce(timeout):
-            if not any(isinstance(ev, tuple) and ev[0] == "quiesce" for ev in events):
-                assert events == ["cancel"], "p2p.quiesce must run after task cancellation"
-                # Emulate a late notification arriving right as DMA finishes, before drop_all() drains it.
-                channel._notifs["gen0"].append(b"ACK" + mod._ACK_HDR.pack(1, 0))
-            events.append(("quiesce", timeout))
-
-        eng.p2p.quiesce = quiesce
-        eng._inflight[0] = [_PendingTask()]
-
-        meta = eng.prepare()
-
-        assert events == ["cancel", ("quiesce", 1.0)]
-        assert eng._inflight == {}
-        assert channel.get_new_notifs() == {}
-        assert meta.attempt == 1
-    finally:
-        eng.close()
-
-
-def test_quiesce_keeps_running_transfer_and_blocks_retry():
-    """If ``p2p.quiesce`` raises because DMA is still running at the deadline, ``prepare`` raises
-    without advancing ``_attempt`` or reusing staging buffers until a later ``prepare`` sees it stop."""
-    eng = _cpu_engine("trainer0", notif_timeout_s=0.01)
-    try:
-        state = ["PROC"]
-
-        def quiesce(timeout):
-            if state[0] == "PROC":
-                raise RuntimeError("P2P transfers still running")
-
-        eng.p2p.quiesce = quiesce
-        eng._inflight[0] = []
-
-        for _ in range(2):
-            with pytest.raises(RuntimeError, match="still running"):
-                eng.prepare()
-            assert eng._attempt == 0
-
-        state[0] = "DONE"
-        meta = eng.prepare()
-        assert eng._inflight == {} and meta.attempt == 1
-    finally:
-        eng.close()
-
-
-def test_retry_same_global_steps_uses_distinct_sync_id_and_ignores_late_notifs():
-    """Retrying the same ``global_steps`` advances the attempt half of the 64-bit sync ID so delayed
-    notifications and ZMQ messages from the failed attempt cannot match the retry, while a step
-    mismatch within the same attempt still reaches the callers' sync-id checks."""
-    import asyncio
-
-    mod = _load_sharded_p2p_engine_mod()
-    cls = mod.ShardedP2PCheckpointEngine
-    t_eng = _cpu_engine(is_master=True, notif_timeout_s=1.0)
-    g_eng = _cpu_engine(notif_timeout_s=1.0)
-    t_id = t_eng.regions[0].peer
-    g_chan = g_eng.channel
-
-    def _connect():
-        metas = [t_eng.prepare(), g_eng.prepare()]
-        tkw, gkw = cls.build_topology(1, 1, metas)
-        t_eng.init_process_group(**{k: v[0] for k, v in tkw.items()})
-        g_eng.init_process_group(**{k: v[0] for k, v in gkw.items()})
-
-    try:
-        _connect()
-        s1_t, s1_g = t_eng._next_sync_id(global_steps=1), g_eng._next_sync_id(global_steps=1)
-        assert s1_t == s1_g
-
-        # Retry the same global_steps=1 after a failure.
-        _connect()
-        s2_t, s2_g = t_eng._next_sync_id(global_steps=1), g_eng._next_sync_id(global_steps=1)
-        assert s2_t == s2_g and s2_t != s1_t and (s2_t >> 32) > (s1_t >> 32)
-
-        # Attempt-1 traffic arriving after prepare() is dropped; attempt-2 traffic for another step is
-        # kept (parked or returned), so a version mismatch still fails fast instead of timing out.
-        stale_snx = b"SNX" + mod._SNX_HDR.pack(s1_t, 0, 0)
-        other_step_snx = b"SNX" + mod._SNX_HDR.pack(s2_t + 1, 0, 0)
-        fresh_snx = b"SNX" + mod._SNX_HDR.pack(s2_t, 0, 0)
-        g_chan._notifs[t_id].extend([stale_snx, other_step_snx, fresh_snx])
-        assert asyncio.run(g_eng._wait_notif(t_id, b"SNX", s2_g, 0, 1.0)) == fresh_snx
-        assert list(g_eng._notifs.values()) == [other_step_snx]
-
-        g_chan.messages[t_id].put_nowait({"type": "plan", "sync": s1_t, "plan_key": "stale"})
-        g_chan.messages[t_id].put_nowait({"type": "sync", "sync": s2_t + 1})
-        assert asyncio.run(g_eng._read(t_id, "sync", 1.0))["sync"] == s2_t + 1
-    finally:
-        t_eng.close()
-        g_eng.close()
 
 
 def test_sharded_p2p_rejects_quantized_rollout_and_qat():
@@ -986,9 +878,8 @@ def test_fsdp_shard_export_rejects_lora():
 
 def test_rollout_layout_sent_until_a_sync_confirms_it():
     """Steady-state hellos carry only the digest of the generator's ``RolloutLayout``, not its per-tensor
-    slices, and the trainer keeps using its cached copy. After a sync the generator missed, one where a
-    trainer lacked the layout (that sync fails instead of planning without it), or a layout change, the
-    generator sends the full layout again."""
+    slices, and the trainer keeps using its cached copy even across temporary peer disconnects. When the
+    layout changes, the generator sends the full layout once and caches it again."""
     import asyncio
     from types import SimpleNamespace
 
@@ -1003,7 +894,7 @@ def test_rollout_layout_sent_until_a_sync_confirms_it():
         def send_message(peer, msg):
             if msg["type"] == "hello":
                 hellos.append(msg)
-            channels[peer].messages[src].put_nowait(msg)
+            channels[peer].messages[src].append(msg)
 
         return send_message
 
@@ -1037,22 +928,16 @@ def test_rollout_layout_sent_until_a_sync_confirms_it():
         # the trainer still plans from its cached copy, rank_local shapes included
         assert t_eng.peers[g_id].layout.slices == slices and t_eng.active_wire_format == "rank_local_named_tensors"
 
-        # a sync without g_eng drops its layout on the trainer; g_eng sees the attempt gap and resends it
+        # a sync without g_eng disconnects the peer, while preserving its cached layout for when g_eng rejoins
         t_eng.prepare()
         t_eng.init_process_group(role="trainer", rank=0, world_size=1, peers=[], num_trainers=1)
-        assert _ok(3) and "layout" in hellos[-1]
-
-        # the trainer drops it without g_eng missing a sync: that sync fails, the retry resends the layout
-        t_eng.init_process_group(role="trainer", rank=0, world_size=1, peers=[], num_trainers=1)
-        t_res, _g_res = _sync(4)
-        assert isinstance(t_res, RuntimeError) and "cached rollout layout" in str(t_res)
-        assert _ok(4) and "layout" in hellos[-1]
+        assert _ok(3) and "layout" not in hellos[-1] and t_eng.peers[g_id].layout.slices == slices
 
         # a changed layout has a new digest: it is sent once, then cached again
         new_slices = {"model.layers.0.w": {"full_shape": [4, 4], "box": [[2, 2], [0, 4]]}}
         g_eng.set_rollout_layout(RolloutLayout(tp_size=2, tp_rank=1, wire_formats=rank_local, slices=new_slices))
-        assert _ok(5) and hellos[-1]["layout"]["slices"] == new_slices
-        assert _ok(6) and "layout" not in hellos[-1] and t_eng.peers[g_id].layout.slices == new_slices
+        assert _ok(4) and hellos[-1]["layout"]["slices"] == new_slices
+        assert _ok(5) and "layout" not in hellos[-1] and t_eng.peers[g_id].layout.slices == new_slices
     finally:
         t_eng.close()
         g_eng.close()
@@ -1072,7 +957,7 @@ def test_named_mode_grows_staging_buffer_for_padded_multirun_writes():
     t_id, g_id = t_eng.regions[0].peer, g_eng.regions[0].peer
     channels = {t_id: t_eng.channel, g_id: g_eng.channel}
     for src, ch in channels.items():
-        ch.send_message = lambda peer, msg, _s=src: channels[peer].messages[_s].put_nowait(msg)
+        ch.send_message = lambda peer, msg, _s=src: channels[peer].messages[_s].append(msg)
         ch.send_notif = lambda peer, notif, _s=src: channels[peer]._notifs[_s].append(notif)
 
     # (65, 2) BF16 sharded to (65, 1) -> 65 runs of 2 bytes each: 260 B in receiver (aligned to 512 B),

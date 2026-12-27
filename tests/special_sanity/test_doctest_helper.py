@@ -111,10 +111,17 @@ def test_documented_versions_match_installer(helper, backend):
         repo = re.search(r"/([^/\s]+)\.git\b", clone)
         branch = re.search(r"(?:^|\s)(?:--branch[=\s]+|-b\s*)(\S+)", clone)
         if repo and branch:
-            refs[repo[1].lower()] = branch[1].strip("'\"").removeprefix("releases/").removeprefix("v")
+            raw_ref = branch[1].strip("'\"")
+            refs[repo[1].lower()] = (
+                raw_ref.startswith("releases/"),
+                raw_ref.removeprefix("releases/").removeprefix("v"),
+            )
     for name in repositories:
-        actual = refs.get(name.lower())
-        assert actual == table[name].removeprefix("v"), f"{name}: installer ref {actual}, guide {table[name]}"
+        is_release_branch, actual = refs.get(name.lower(), (False, None))
+        expected = table[name].removeprefix("v")
+        if is_release_branch:
+            expected = re.sub(r"rc\d+$", "", expected)
+        assert actual == expected, f"{name}: installer ref {actual}, guide {table[name]}"
     assert re.findall(r"(?m)^[ \t]*cd MindSpeed && git checkout (\S+)", installer) == [table["MindSpeed"]]
 
 

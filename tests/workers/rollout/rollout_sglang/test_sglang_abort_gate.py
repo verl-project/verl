@@ -152,16 +152,18 @@ def _make_server(tokenizer_manager, node_rank: int = 0) -> SGLangHttpServer:
     server._generation_allowed = asyncio.Event()
     server._generation_allowed.set()
     server._engine_pause_unconfirmed = False
+    server._rejecting = False
     server.tokenizer_manager = tokenizer_manager
     return server
 
 
-def test_abort_restores_gate_on_cancellation():
+@pytest.mark.parametrize("reject_request", [False, True])
+def test_abort_restores_gate_on_cancellation(reject_request):
     async def scenario():
         manager = _SlowTokenizerManager()
         server = _make_server(manager)
 
-        task = asyncio.create_task(server.abort_all_requests())
+        task = asyncio.create_task(server.abort_all_requests(reject_request=reject_request))
         await manager.started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -170,36 +172,46 @@ def test_abort_restores_gate_on_cancellation():
         # The pause never completed, so the gate must be open again;
         # otherwise generate() would wait on it forever.
         assert server._generation_allowed.is_set()
+        assert not server._rejecting
         await asyncio.wait_for(server._generation_allowed.wait(), timeout=1.0)
 
     asyncio.run(scenario())
 
 
-def test_abort_restores_gate_on_pause_error():
+@pytest.mark.parametrize("reject_request", [False, True])
+def test_abort_restores_gate_on_pause_error(reject_request):
     async def scenario():
         server = _make_server(_FailingTokenizerManager())
 
         with pytest.raises(RuntimeError, match="pause failed"):
-            await server.abort_all_requests()
+            await server.abort_all_requests(reject_request=reject_request)
 
         assert server._generation_allowed.is_set()
+        assert not server._rejecting
 
     asyncio.run(scenario())
 
 
-def test_successful_abort_keeps_gate_closed_until_resume():
+@pytest.mark.parametrize("reject_request", [False, True])
+def test_successful_abort_keeps_gate_closed_until_resume(reject_request):
     async def scenario():
         manager = _WorkingTokenizerManager()
         server = _make_server(manager)
 
-        await server.abort_all_requests()
+        await server.abort_all_requests(reject_request=reject_request)
         assert manager.paused
+        assert server._rejecting == reject_request
         # A completed pause must keep the gate closed: requests that arrive
         # while paused wait for the new weights instead of running.
         assert not server._generation_allowed.is_set()
+        if reject_request:
+            output = await server._park_until_admitted("reject-1")
+            assert output.stop_reason == "aborted"
+            assert output.token_ids == []
 
         await server.resume_generation()
         assert manager.continued
+        assert not server._rejecting
         assert server._generation_allowed.is_set()
 
     asyncio.run(scenario())
@@ -379,10 +391,20 @@ def _make_generate_server(manager, *, unconfirmed=False, global_steps=7):
     return server
 
 
-def test_generate_fails_fast_when_pause_unconfirmed():
+@pytest.mark.parametrize(("invalidation", "pd"), [("salt", False), ("reset", False), ("reset", True)])
+def test_generate_fails_fast_when_pause_unconfirmed(invalidation, pd):
     async def scenario():
         manager = _GenerateTokenizerManager()
         server = _make_generate_server(manager, unconfirmed=True)
+        server.config.external_kv_cache_invalidation = invalidation
+        if pd:
+            server._disaggregation_role = "prefill"
+            server._pd_decode_peers = [object()]
+
+            async def unexpected_dispatch(*args, **kwargs):
+                pytest.fail("unconfirmed pause must block PD dispatch")
+
+            server._generate_disaggregated = unexpected_dispatch
 
         with pytest.raises(RuntimeError, match="unconfirmed"):
             await server.generate([1, 2, 3], {}, "req-1")
@@ -464,4 +486,5 @@ def test_server_construction_initialises_pause_flag():
         )
 
     assert server._engine_pause_unconfirmed is False
+    assert server._rejecting is False
     assert server._generation_allowed.is_set()
