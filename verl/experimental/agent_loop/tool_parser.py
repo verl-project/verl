@@ -122,19 +122,26 @@ class HermesToolParser(ToolParser):
             if end == -1:
                 break
 
-            # A quoted JSON argument may itself contain a literal </tool_call>.
-            # Only accept a closing tag immediately after the complete JSON value.
             try:
-                while text[payload] in " \t\r\n":
-                    payload += 1
-                function_call, offset = decoder.raw_decode(text, payload)
-                while offset < len(text) and text[offset] in " \t\r\n":
-                    offset += 1
-                if not text.startswith(self.tool_call_end_token, offset):
-                    raise ValueError("Expected </tool_call> after JSON payload")
-                end = offset
+                # Decode a bounded block first. JSONDecodeError otherwise scans the
+                # entire response prefix for line numbers on every malformed call.
+                boundary = end
+                try:
+                    function_call = decoder.decode(text[payload:end])
+                except json.JSONDecodeError as exc:
+                    # A literal closing tag can only interrupt valid JSON inside a string.
+                    if not exc.msg.startswith("Unterminated string"):
+                        raise
+                    while text[payload] in " \t\r\n":
+                        payload += 1
+                    function_call, boundary = decoder.raw_decode(text, payload)
+                    while boundary < len(text) and text[boundary] in " \t\r\n":
+                        boundary += 1
+                    if not text.startswith(self.tool_call_end_token, boundary):
+                        raise ValueError("Expected </tool_call> after JSON payload") from exc
                 name, arguments = function_call["name"], function_call["arguments"]
                 function_calls.append(FunctionCall(name=name, arguments=json.dumps(arguments, ensure_ascii=False)))
+                end = boundary
             except Exception as e:
                 logger.error(f"Failed to decode tool call: {e}")
 

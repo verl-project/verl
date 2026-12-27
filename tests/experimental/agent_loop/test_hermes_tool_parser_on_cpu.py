@@ -55,3 +55,10 @@ def test_unterminated_string_does_not_swallow_next_call():
     content, calls = _extract("prefix" + broken + valid)
     assert content == "prefix"
     assert [call.name for call in calls] == ["ok"]
+
+
+def test_missing_name_preserves_original_recovery_boundary():
+    invalid = '<tool_call>{"arguments":{"q":"</tool_call>"}}</tool_call>'
+    content, calls = _extract(invalid + "tail")
+    assert content == '"}}</tool_call>tail'
+    assert calls == []
