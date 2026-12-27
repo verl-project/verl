@@ -213,7 +213,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             logger.warning(f"Empty output for prompt {uid}_{session_id}")
             return
 
-        await self._compute_score(outputs, kwargs=kwargs)
+        score_inputs = await self._compute_score(outputs, kwargs=kwargs)
 
         final_output = outputs[-1]
         # TODO: Support output:list[AgentLoopOutput]
@@ -233,14 +233,23 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
         keys, fields, tags = [], [], []
         for i, output in enumerate(outputs):
-            prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
-            responses = torch.tensor(output.response_ids, dtype=torch.int64)
-            input_ids = torch.cat([prompts, responses], dim=0)
-            attention_mask = torch.ones_like(input_ids, dtype=torch.int64)
-            multi_modal_inputs = self._compute_multi_modal_inputs(output, input_ids)
-            position_ids = self._compute_position_ids(
-                input_ids.unsqueeze(0), attention_mask.unsqueeze(0), multi_modal_inputs
-            ).squeeze(0)
+            # Media processors may transform their inputs differently for scoring and storage.
+            if (
+                score_inputs is not None
+                and not output.multi_modal_data
+                and not output.mm_processor_kwargs
+                and not self.mm_processor_kwargs
+            ):
+                input_ids, position_ids, multi_modal_inputs = score_inputs[i]
+            else:
+                prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
+                responses = torch.tensor(output.response_ids, dtype=torch.int64)
+                input_ids = torch.cat([prompts, responses], dim=0)
+                attention_mask = torch.ones_like(input_ids, dtype=torch.int64)
+                multi_modal_inputs = self._compute_multi_modal_inputs(output, input_ids)
+                position_ids = self._compute_position_ids(
+                    input_ids.unsqueeze(0), attention_mask.unsqueeze(0), multi_modal_inputs
+                ).squeeze(0)
 
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             field = output.as_dict()

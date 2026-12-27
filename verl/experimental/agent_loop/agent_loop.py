@@ -1084,8 +1084,10 @@ class AgentLoopWorker:
         position_ids = torch.cat((text_position_ids, vision_position_ids), dim=1)  # (1, 4, seq_length)
         return position_ids
 
-    async def _compute_score(self, outputs: list[AgentLoopOutput], kwargs: dict) -> None:
-        """Compute reward score for all outputs in a trajectory; assigns result to outputs[-1]."""
+    async def _compute_score(
+        self, outputs: list[AgentLoopOutput], kwargs: dict
+    ) -> list[tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]] | None:
+        """Assign the final reward and return unpadded inputs when scoring locally."""
         enable_async_reward = self.reward_loop_worker_handles is not None
 
         final_output = outputs[-1]
@@ -1093,6 +1095,7 @@ class AgentLoopWorker:
             timing = {}
             with simple_timer("compute_score", timing):
                 all_prompts, all_responses, all_input_ids, all_attention_mask, all_position_ids = [], [], [], [], []
+                score_inputs = []
                 for output in outputs:
                     prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
                     responses = torch.tensor(output.response_ids, dtype=torch.int64)
@@ -1114,6 +1117,7 @@ class AgentLoopWorker:
                     all_input_ids.append(input_ids)
                     all_attention_mask.append(attention_mask)
                     all_position_ids.append(position_ids)
+                    score_inputs.append((input_ids, position_ids, multi_modal_inputs))
 
                 n = len(outputs)
                 batch = TensorDict(
@@ -1147,6 +1151,8 @@ class AgentLoopWorker:
                 final_output.reward_score = result["reward_score"]
                 final_output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
             final_output.metrics.compute_score = timing["compute_score"]
+            return score_inputs
+        return None
 
     async def _compute_teacher_logprobs(
         self,
