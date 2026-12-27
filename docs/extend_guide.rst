@@ -193,6 +193,12 @@ You can plug in your own agent framework, the only requirement is:
             """
             ...
 
+        def check_workers(self) -> None:
+            """Optional. Raise if a rollout worker has died, without blocking. The dataloader calls this while it
+            waits for prompts, so a dead worker ends training with an error instead of an endless wait.
+            """
+            ...
+
 After defining MyAgentLoopManager, you can set the agent loop manager class in config:
 
 .. code:: bash

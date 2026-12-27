@@ -54,16 +54,20 @@ def test_manager_rotates_workers_across_small_refills(monkeypatch):
     assert dispatched == [(0, [0]), (1, [1]), (2, [2]), (0, [3]), (1, [10]), (2, [11]), (0, [12])]
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def ray_session():
     ray.init(ignore_reinit_error=True)
     yield
+    ray.shutdown()
 
 
 @ray.remote(num_cpus=0)
 class _IdleWorker:
     async def ping(self):
         return True
+
+    async def generate_sequences(self, chunk):
+        return None
 
 
 def test_check_workers_raises_only_after_a_worker_dies(ray_session):
@@ -80,6 +84,21 @@ def test_check_workers_raises_only_after_a_worker_dies(ray_session):
     with pytest.raises(RuntimeError, match="Rollout worker 1 of 2 died"):
         for _ in range(300):
             manager.check_workers()
+            time.sleep(0.1)
+
+
+def test_generate_sequences_names_the_dead_worker(ray_session):
+    manager = object.__new__(AgentLoopManagerTQ)
+    manager._next_worker = 0
+    manager.agent_loop_workers = [_IdleWorker.remote() for _ in range(2)]
+    ray.get([worker.ping.remote() for worker in manager.agent_loop_workers])
+    prompts = TensorDict({"index": torch.tensor([0, 1])}, batch_size=[2])
+    manager.generate_sequences(prompts)
+
+    ray.kill(manager.agent_loop_workers[1])
+    with pytest.raises(RuntimeError, match="Rollout worker 1 of 2 died"):
+        for _ in range(300):
+            manager.generate_sequences(prompts)
             time.sleep(0.1)
 
 
