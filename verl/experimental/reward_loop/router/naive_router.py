@@ -143,6 +143,8 @@ class NaiveRouter:
         # full_determinism (same body → same worker across runs).
         body = await request.body()
         headers = dict(request.headers)
+        # Preserve repeated query keys and their order on every attempt.
+        params = request.query_params.multi_items()
 
         worker_url = self._select_worker(body if self.full_determinism else None)
         target_url = f"{worker_url}/{endpoint}"
@@ -154,7 +156,9 @@ class NaiveRouter:
             for attempt in range(self.max_attempts):
                 # Send request to worker
                 try:
-                    async with self.client.request(request.method, target_url, data=body, headers=headers) as response:
+                    async with self.client.request(
+                        request.method, target_url, params=params, data=body, headers=headers
+                    ) as response:
                         response.raise_for_status()
                         output = await _read_async_response(response)
                         return output
