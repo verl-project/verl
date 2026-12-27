@@ -1307,3 +1307,40 @@ def test_register_prompts_marks_pending_groups(tq_init, trainer_mode, persists_f
             assert list(stored["index"]) == [0, 1]
     finally:
         tq.kv_clear(keys=uids, partition_id="train")
+
+
+@pytest.mark.parametrize("mode", ["sync", "colocate_async"])
+def test_dapo_cached_poll_skips_trajectory_scan_and_prunes_stale_groups(mode, monkeypatch):
+    rb = _make_rb(trainer_mode=mode, filter_groups_metric="acc")
+    rb.finished_keys["train"].update({"constant", "varying"})
+    cache = rb._dapo_classification_cache["train"]
+    cache.update({"constant": 0.0, "varying": None, "removed": 1.0})
+
+    class NoScan(dict):
+        def __iter__(self):
+            pytest.fail("cache-only DAPO poll should not iterate over trajectories")
+
+    rb.partitions["train"] = NoScan({"constant_0_0": {}, "varying_0_0": {}})
+    monkeypatch.setattr(tq, "kv_batch_get", lambda **kwargs: pytest.fail("unexpected read"))
+    assert rb._dapo_filtered_keys("train") == ({"constant"}, {0.0: 1})
+    assert cache == {"constant": 0.0, "varying": None}
+
+    rb.finished_keys["train"].clear()
+    assert rb._dapo_filtered_keys("train") == (set(), {})
+    assert not cache
+
+
+def test_dapo_cache_miss_detects_both_missing_groups_and_partial_metrics(monkeypatch):
+    rb = _make_rb(filter_groups_metric="acc")
+    rb.finished_keys["train"].update({"empty", "partial", "cached"})
+    rb._dapo_classification_cache["train"]["cached"] = None
+    rb.partitions["train"] = {"partial_0_0": {}, "cached_0_0": {}, "partial_1_0": {}}
+
+    def read(keys, **kwargs):
+        assert keys == ["partial_0_0", "partial_1_0"]
+        return {"extra_fields": [{"reward_extra_info": {"acc": 1}}, {}]}
+
+    monkeypatch.setattr(tq, "kv_batch_get", read)
+    with pytest.raises(RuntimeError, match="missing DAPO metric 'acc'.*empty.*partial"):
+        rb._dapo_filtered_keys("train")
+    assert rb._dapo_classification_cache["train"] == {"cached": None}
