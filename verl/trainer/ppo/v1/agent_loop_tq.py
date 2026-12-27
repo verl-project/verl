@@ -233,13 +233,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
         keys, fields, tags = [], [], []
         for i, output in enumerate(outputs):
-            # Media processors may transform their inputs differently for scoring and storage.
-            if (
-                score_inputs is not None
-                and not output.multi_modal_data
-                and not output.mm_processor_kwargs
-                and not self.mm_processor_kwargs
-            ):
+            if score_inputs is not None:
                 input_ids, position_ids, multi_modal_inputs = score_inputs[i]
             else:
                 prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)

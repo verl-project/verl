@@ -1087,7 +1087,7 @@ class AgentLoopWorker:
     async def _compute_score(
         self, outputs: list[AgentLoopOutput], kwargs: dict
     ) -> list[tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]] | None:
-        """Assign the final reward and return unpadded inputs when scoring locally."""
+        """Assign the final reward and return reusable unpadded inputs for text-only trajectories."""
         enable_async_reward = self.reward_loop_worker_handles is not None
 
         final_output = outputs[-1]
@@ -1095,7 +1095,11 @@ class AgentLoopWorker:
             timing = {}
             with simple_timer("compute_score", timing):
                 all_prompts, all_responses, all_input_ids, all_attention_mask, all_position_ids = [], [], [], [], []
-                score_inputs = []
+                # Retain inputs only when queue writes can reuse them. Media tensors may be large.
+                reuse = not self.mm_processor_kwargs and all(
+                    not output.multi_modal_data and not output.mm_processor_kwargs for output in outputs
+                )
+                score_inputs = [] if reuse else None
                 for output in outputs:
                     prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
                     responses = torch.tensor(output.response_ids, dtype=torch.int64)
@@ -1117,7 +1121,8 @@ class AgentLoopWorker:
                     all_input_ids.append(input_ids)
                     all_attention_mask.append(attention_mask)
                     all_position_ids.append(position_ids)
-                    score_inputs.append((input_ids, position_ids, multi_modal_inputs))
+                    if score_inputs is not None:
+                        score_inputs.append((input_ids, position_ids, multi_modal_inputs))
 
                 n = len(outputs)
                 batch = TensorDict(
