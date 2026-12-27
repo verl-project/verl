@@ -19,6 +19,7 @@ from copy import deepcopy
 from typing import Any, Literal
 
 from verl.workers.qat.quant_config import (
+    DEFAULT_IGNORE,
     is_all_mxfp8_config,
     qat_modes_for_config,
 )
@@ -78,10 +79,37 @@ def _translate_ignored_layers(ignored_layers: Iterable[str]) -> list[str]:
     return translated
 
 
+def _quantizes_dense_linears(ct_config: Mapping[str, Any]) -> bool:
+    """Whether any config group targets ordinary ``Linear`` modules."""
+    return any("Linear" in (group.get("targets") or []) for group in (ct_config.get("config_groups") or {}).values())
+
+
+def _custom_ignored_layers(ct_config: Mapping[str, Any]) -> list[str]:
+    """``ignore`` entries the user added on top of the exporter's defaults."""
+    return [ignored for ignored in (ct_config.get("ignore") or []) if ignored not in DEFAULT_IGNORE]
+
+
 def translate_mxfp8_to_sglang_fp8_config(ct_config: Mapping[str, Any]) -> dict[str, Any]:
-    """Translate an all-MXFP8 compressed-tensors override to native SGLang."""
+    """Translate an all-MXFP8 compressed-tensors override to native SGLang.
+
+    SGLang's native ``mxfp8`` quantizes every layer that is not listed in
+    ``ignored_layers``, so it cannot express a config that quantizes only the routed
+    experts. Such a config would leave the dense layers in BF16 on the trainer side while
+    SGLang builds them in MXFP8, and the refit loader copies the BF16 weights into FP8
+    parameters without writing their block scales.
+    """
     if not is_all_mxfp8_config(ct_config):
         raise ValueError("SGLang native MXFP8 translation requires every config group to use MXFP8")
+    if not _quantizes_dense_linears(ct_config) and not _custom_ignored_layers(ct_config):
+        raise ValueError(
+            "SGLang's native MXFP8 quantizes every layer that is not in `ignored_layers`, but this "
+            "config only quantizes routed experts (`rollout.quantization.linear: null`). The dense "
+            "layers would stay BF16 on the trainer side and be built as MXFP8 in SGLang, which copies "
+            "the BF16 weights into FP8 parameters without their block scales. Set "
+            "`rollout.quantization.linear: MXFP8`, or list the dense modules in "
+            "`rollout.quantization.ignore` (for example `self_attn`, `mlp.gate_proj`, `mlp.up_proj`, "
+            "`mlp.down_proj`, `shared_experts`) so that SGLang keeps them in BF16."
+        )
     return {
         "quant_method": "mxfp8",
         "activation_scheme": "dynamic",
