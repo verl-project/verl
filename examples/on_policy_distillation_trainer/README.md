@@ -12,7 +12,10 @@ This trainer jointly trains a student model with policy-gradient on-policy rollo
 | `run_qwen3_8b_mopd_fsdp.sh`     | multi    | text + VL  | vLLM  | FSDP     | NVIDIA   |
 
 Override `STUDENT_MODEL` and `TEACHER_MODEL` via env vars to swap model pairs in
-the single-teacher scripts. The MOPD script exposes per-teacher overrides.
+the single-teacher scripts. In the MOPD scripts, each teacher's replica count
+is global. Set `TEACHER_NNODES` to split the total teacher pool evenly across
+nodes. For example, two teachers with one replica each and `TEACHER_TP=2`
+need four GPUs in total, or two GPUs per node with `TEACHER_NNODES=2`.
 
 ## Key Flags
 
