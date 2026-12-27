@@ -19,7 +19,6 @@ LR scheduling, gradient clipping, and checkpointing to Automodel's
 infrastructure while using verl's training loop, data pipeline, and loss function.
 """
 
-import gc
 import logging
 import os
 from contextlib import nullcontext
@@ -38,18 +37,18 @@ from nemo_automodel.components.training.utils import (
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 
-import verl.utils.torch_functional as verl_F
-from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
+import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
-from verl.utils.torch_functional import logprobs_from_logits
-from verl.workers.config import AutomodelEngineConfig, AutomodelOptimizerConfig, HFModelConfig
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
+from verl.utils.tensor.torch_functional import logprobs_from_logits
+from verl.workers.config import AutomodelEngineConfig, AutomodelOptimizerConfig, CheckpointConfig, HFModelConfig
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import enable_full_determinism, postprocess_batch_func, prepare_micro_batches
+from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 from .utils import (
     build_automodel_model,
     build_distributed_config_from_engine_config,
@@ -85,6 +84,9 @@ class AutomodelEngine(BaseEngine):
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
+
+        if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
+            raise ValueError("AutomodelEngine only supports `use_remove_padding=True`.")
 
         self.mode = None
         self.rank = torch.distributed.get_rank()
@@ -345,7 +347,6 @@ class AutomodelEngine(BaseEngine):
                 load_automodel_model_to_gpu(self.module)
             if optimizer and self.optimizer is not None:
                 load_automodel_optimizer(self.optimizer, get_device_id())
-            gc.collect()
         elif device == "cpu":
             if model:
                 offload_automodel_model_to_cpu(self.module)
@@ -476,6 +477,8 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
 
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        if not use_remove_padding:
+            raise ValueError("AutomodelEngineWithLMHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         temperature = micro_batch["temperature"]
@@ -498,82 +501,35 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
 
         output_args = {}
 
-        if use_remove_padding:
-            temperature_rmpad = verl_F.expand_as_nested(temperature, input_ids).values()
-            temperature_rmpad = temperature_rmpad.unsqueeze(0)
+        temperature_rmpad = verl_F.expand_as_nested(temperature, input_ids).values()
+        temperature_rmpad = temperature_rmpad.unsqueeze(0)
 
-            if pad_mode == DatasetPadMode.NO_PADDING:
-                input_ids_rmpad = input_ids.values().unsqueeze(0)
-                if position_ids.dim() == 3:
-                    position_ids_rmpad = position_ids.values().unsqueeze(1)
-                else:
-                    position_ids_rmpad = position_ids.values().unsqueeze(0)
-            else:
-                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
-
-            input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1)
-
-            input_ids_rmpad_rolled = input_ids_rmpad_rolled.squeeze(0)
-            temperature_rmpad = temperature_rmpad.squeeze(0)
-            output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
-            output_args["temperature_rmpad"] = temperature_rmpad
-
-            model_inputs = {
-                "input_ids": input_ids_rmpad,
-                "attention_mask": None,
-                "position_ids": position_ids_rmpad,
-            }
-
-            # For TE attention backend, pass cu_seqlens
-            if self.engine_config.attn_implementation == "te":
-                cu_seqlens = input_ids.offsets().to(torch.int32)
-                max_seqlen = cu_seqlens.diff().max().item()
-                model_inputs["qkv_format"] = "thd"
-                model_inputs["cu_seqlens"] = cu_seqlens.unsqueeze(0)
-                model_inputs["max_seqlen"] = max_seqlen
-
+        input_ids_rmpad = input_ids.values().unsqueeze(0)
+        if position_ids.dim() == 3:
+            position_ids_rmpad = position_ids.values().unsqueeze(1)
         else:
-            if pad_mode == DatasetPadMode.NO_PADDING:
-                input_ids = micro_batch["input_ids"]
-                position_ids = micro_batch["position_ids"]
-                loss_mask = micro_batch["loss_mask"]
+            position_ids_rmpad = position_ids.values().unsqueeze(0)
 
-                pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
-                batch_size = micro_batch.batch_size[0]
-                seq_len_effective = input_ids.offsets().diff()
-                max_seq_len = max(seq_len_effective)
+        input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1)
 
-                input_ids_rmpad_rolled = torch.roll(input_ids.values(), shifts=-1, dims=0)
-                output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
-                output_args["temperature"] = temperature
+        input_ids_rmpad_rolled = input_ids_rmpad_rolled.squeeze(0)
+        temperature_rmpad = temperature_rmpad.squeeze(0)
+        output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
+        output_args["temperature_rmpad"] = temperature_rmpad
 
-                input_ids = torch.nested.to_padded_tensor(
-                    input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
-                )
+        model_inputs = {
+            "input_ids": input_ids_rmpad,
+            "attention_mask": None,
+            "position_ids": position_ids_rmpad,
+        }
 
-                if position_ids.dim() == 3:
-                    position_ids = torch.nested.to_padded_tensor(
-                        position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
-                    ).transpose(0, 1)
-                else:
-                    position_ids = torch.nested.to_padded_tensor(
-                        position_ids, padding=0, output_size=(batch_size, max_seq_len)
-                    )
-
-                attention_mask_list = [torch.ones_like(t, dtype=torch.int32) for t in loss_mask]
-                attention_mask = torch.nested.as_nested_tensor(attention_mask_list, layout=torch.jagged)
-                attention_mask = torch.nested.to_padded_tensor(
-                    attention_mask, padding=0, output_size=(batch_size, max_seq_len)
-                )
-
-                model_inputs = {
-                    "input_ids": input_ids,
-                    "attention_mask": attention_mask,
-                    "position_ids": position_ids,
-                }
-
-            else:
-                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+        # For TE attention backend, pass cu_seqlens
+        if self.engine_config.attn_implementation == "te":
+            cu_seqlens = input_ids.offsets().to(torch.int32)
+            max_seqlen = cu_seqlens.diff().max().item()
+            model_inputs["qkv_format"] = "thd"
+            model_inputs["cu_seqlens"] = cu_seqlens.unsqueeze(0)
+            model_inputs["max_seqlen"] = max_seqlen
 
         extra_args = {}
         if use_fused_kernels:
@@ -587,7 +543,10 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        if not use_remove_padding:
+            raise ValueError("AutomodelEngineWithLMHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
+        assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
 
@@ -599,86 +558,44 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
         model_output = {}
         input_ids = micro_batch["input_ids"]
 
-        if use_remove_padding:
-            input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
-            temperature_rmpad = output_args["temperature_rmpad"]
+        input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
+        temperature_rmpad = output_args["temperature_rmpad"]
 
-            if use_fused_kernels:
-                log_probs = output.log_probs.squeeze(0)
-                entropy_rmpad = output.entropy.squeeze(0)
-            else:
-                logits_rmpad = output.logits.squeeze(0)
-                # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
-                if isinstance(logits_rmpad, DTensor):
-                    logits_rmpad = logits_rmpad.full_tensor()
-                logits_rmpad = logits_rmpad / temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(logits_rmpad.dtype)
-
-                inplace_backward = True
-                if calculate_entropy:
-                    inplace_backward = False
-                log_probs = logprobs_from_logits(
-                    logits=logits_rmpad,
-                    labels=input_ids_rmpad_rolled,
-                    inplace_backward=inplace_backward,
-                )
-
-                if calculate_entropy:
-                    if not self.engine_config.entropy_checkpointing:
-                        if self.engine_config.entropy_from_logits_with_chunking:
-                            entropy_rmpad = self.compute_entropy_from_logits(
-                                logits_rmpad,
-                                chunk_size=self.engine_config.entropy_from_logits_chunk_size,
-                            )
-                        else:
-                            entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
-                    else:
-                        entropy_rmpad = torch.utils.checkpoint.checkpoint(
-                            self.compute_entropy_from_logits, logits_rmpad
-                        )
-
-            if pad_mode == DatasetPadMode.NO_PADDING:
-                cu_seqlens = input_ids.offsets()
-                log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
-                if calculate_entropy:
-                    entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
-            else:
-                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
-
+        if use_fused_kernels:
+            log_probs = output.log_probs.squeeze(0)
+            entropy_rmpad = output.entropy.squeeze(0)
         else:
-            response_length = tu.get_non_tensor_data(data=micro_batch, key="max_response_length", default=1024)
-            if use_fused_kernels:
-                log_probs = output.log_probs[:, -response_length - 1 : -1]
-                entropy = output.entropy[:, -response_length - 1 : -1]
-            else:
-                logits = output.logits
-                # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
-                if isinstance(logits, DTensor):
-                    logits = logits.full_tensor()
-                temperature = output_args["temperature"]
-                temperature = temperature.unsqueeze(-1).unsqueeze(-1)
-                logits = logits / temperature.clamp(min=1e-8).to(logits.dtype)
+            logits_rmpad = output.logits.squeeze(0)
+            # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
+            if isinstance(logits_rmpad, DTensor):
+                logits_rmpad = logits_rmpad.full_tensor()
+            logits_rmpad = logits_rmpad / temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(logits_rmpad.dtype)
 
-                if calculate_entropy:
-                    if not self.engine_config.entropy_checkpointing:
-                        entropy = verl_F.entropy_from_logits(logits)
+            inplace_backward = True
+            if calculate_entropy:
+                inplace_backward = False
+            log_probs = logprobs_from_logits(
+                logits=logits_rmpad,
+                labels=input_ids_rmpad_rolled,
+                inplace_backward=inplace_backward,
+            )
+
+            if calculate_entropy:
+                if not self.engine_config.entropy_checkpointing:
+                    if self.engine_config.entropy_from_logits_with_chunking:
+                        entropy_rmpad = self.compute_entropy_from_logits(
+                            logits_rmpad,
+                            chunk_size=self.engine_config.entropy_from_logits_chunk_size,
+                        )
                     else:
-                        entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits)
-
-                if pad_mode == DatasetPadMode.NO_PADDING:
-                    cu_seqlens = input_ids.offsets()
-                    seq_lengths = cu_seqlens.diff()
-                    starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
-                    logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
-                    logits_rmpad = torch.cat([t for t in logits.unbind()])
-                    input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
-                    log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
-                    log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
-                    if calculate_entropy:
-                        entropy = torch.nested.narrow(entropy, 1, starts, seq_lengths, layout=torch.jagged)
-                        entropy_rmpad = torch.cat([t for t in entropy.unbind()])
-                        entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
+                        entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
                 else:
-                    raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+                    entropy_rmpad = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
+
+        cu_seqlens = input_ids.offsets()
+        log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
+        if calculate_entropy:
+            entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
 
         model_output["log_probs"] = log_probs
         if calculate_entropy:
@@ -711,8 +628,9 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 loss = torch.tensor(1.0, device=device_name)
                 metrics = {}
 
+            # Detach before this lands in forward_backward_batch's output_lst; see detach_tree.
             output = {
-                "model_output": model_output,
+                "model_output": detach_tree(model_output),
                 "loss": loss.detach().item(),
                 "metrics": metrics,
             }

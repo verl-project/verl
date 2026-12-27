@@ -19,19 +19,25 @@ and because CUDA IPC requires distinct processes.
 
 import asyncio
 import multiprocessing as mp
+import time
 import uuid
+from multiprocessing.connection import wait
 
 import pytest
 import torch
 
-from verl.utils.device import get_device_name, get_torch_device, is_support_ipc
-
-PROCESS_TIMEOUT = 60
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_support_ipc
 
 # Use string checks to avoid initializing CUDA in the main pytest process,
 # which would make subsequent fork-based multiprocessing in other tests unsafe.
-HAS_ACCELERATOR = get_device_name() != "cpu"
-HAS_CUDA = "cuda" in get_device_name()
+DEVICE_NAME = get_device_name()
+HAS_ACCELERATOR = DEVICE_NAME != "cpu"
+HAS_CUDA = "cuda" in DEVICE_NAME
+
+PROCESS_TIMEOUT = 60
+# Spawned Ascend workers can spend most of a minute importing vLLM and MindSpeed
+# and initializing CANN under coverage.
+NPU_TRANSFER_TIMEOUT = 120
 
 
 def _unique_zmq_handle():
@@ -75,7 +81,7 @@ class _FakeTorchDevice:
 
 
 def test_sender_accepts_strided_tensor(monkeypatch):
-    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
     base = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4)
     weight = base[:, 0, :]
@@ -124,7 +130,7 @@ def test_sender_accepts_strided_tensor(monkeypatch):
 # ---------------------------------------------------------------------------
 def _sender_fn(zmq_handle, weight_specs, seed, bucket_size_mb, use_shm):
     """Sender process: generate weights, move to device, send."""
-    from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightSender
+    from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightSender
 
     weights = _generate_weights(weight_specs, seed)
     sender = BucketedWeightSender(
@@ -137,8 +143,8 @@ def _sender_fn(zmq_handle, weight_specs, seed, bucket_size_mb, use_shm):
 
 def _receiver_fn(zmq_handle, use_shm, result_queue):
     """Receiver process: receive weights, send back (name, dtype, shape, checksum)."""
-    from verl.utils.device import get_device_name
-    from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
+    from verl.utils.distributed.device import get_device_name
+    from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
 
     device = torch.device(f"{get_device_name()}:0")
     receiver = BucketedWeightReceiver(
@@ -147,15 +153,32 @@ def _receiver_fn(zmq_handle, use_shm, result_queue):
         use_shm=use_shm,
     )
     received = []
-    receiver.receive_weights(on_bucket_received=lambda w: received.extend([(name, t.clone()) for name, t in w]))
+    receiver.receive_weights(
+        on_bucket_received=lambda w, is_last: received.extend([(name, t.clone()) for name, t in w])
+    )
     # Only send lightweight metadata + checksum back through the queue
     summaries = [(name, t.dtype, tuple(t.shape), t.float().sum().item()) for name, t in received]
     result_queue.put(summaries)
 
 
 # ---------------------------------------------------------------------------
-# Test helper
+# Test helpers
 # ---------------------------------------------------------------------------
+def _wait_for_npu_transfer(sender_p, receiver_p):
+    """Share one deadline and report a failed worker even if its peer is blocked in ZMQ."""
+    pending = {p.sentinel: p for p in (sender_p, receiver_p)}
+    deadline = time.monotonic() + NPU_TRANSFER_TIMEOUT
+    while pending:
+        ready = wait(pending, timeout=max(0, deadline - time.monotonic()))
+        if not ready:
+            names = ", ".join(p.name for p in pending.values())
+            pytest.fail(f"Weight transfer timed out after {NPU_TRANSFER_TIMEOUT}s waiting for {names}")
+        for sentinel in ready:
+            process = pending.pop(sentinel)
+            process.join()
+            assert process.exitcode == 0, f"{process.name} process failed with exit code {process.exitcode}"
+
+
 def _transfer_and_validate(weight_specs, bucket_size_mb, use_shm):
     """Spawn sender + receiver processes, then validate received tensors."""
     zmq_handle = _unique_zmq_handle()
@@ -164,25 +187,35 @@ def _transfer_and_validate(weight_specs, bucket_size_mb, use_shm):
     result_queue = ctx.Queue()
 
     sender_p = ctx.Process(
+        name="Sender",
         target=_sender_fn,
         args=(zmq_handle, weight_specs, seed, bucket_size_mb, use_shm),
     )
     receiver_p = ctx.Process(
+        name="Receiver",
         target=_receiver_fn,
         args=(zmq_handle, use_shm, result_queue),
     )
 
-    # Start sender first (it binds), then receiver (it connects)
-    sender_p.start()
-    receiver_p.start()
+    try:
+        sender_p.start()
+        receiver_p.start()
+        if DEVICE_NAME == "npu":
+            _wait_for_npu_transfer(sender_p, receiver_p)
+        else:
+            sender_p.join(timeout=PROCESS_TIMEOUT)
+            receiver_p.join(timeout=PROCESS_TIMEOUT)
+            assert sender_p.exitcode == 0, f"Sender process failed with exit code {sender_p.exitcode}"
+            assert receiver_p.exitcode == 0, f"Receiver process failed with exit code {receiver_p.exitcode}"
 
-    sender_p.join(timeout=PROCESS_TIMEOUT)
-    receiver_p.join(timeout=PROCESS_TIMEOUT)
-
-    assert sender_p.exitcode == 0, f"Sender process failed with exit code {sender_p.exitcode}"
-    assert receiver_p.exitcode == 0, f"Receiver process failed with exit code {receiver_p.exitcode}"
-
-    summaries = result_queue.get(timeout=5)
+        summaries = result_queue.get(timeout=5)
+    finally:
+        for process in (sender_p, receiver_p):
+            if process.is_alive():
+                process.kill()
+                process.join()
+            process.close()
+        result_queue.close()
 
     # Regenerate expected weights on device with the same seed
     expected = _generate_weights(weight_specs, seed)
@@ -264,6 +297,9 @@ class TestBucketedWeightTransferIPC:
 
     def test_mixed_dtypes(self):
         specs = [
+            ("__delta_spec__", (5,), torch.uint8),
+            ("__positions__", (8,), torch.uint8),
+            ("__values__", (2,), torch.bfloat16),
             ("fp32_param", (64, 64), torch.float32),
             ("bf16_param", (64, 64), torch.bfloat16),
             ("fp16_param", (32, 32), torch.float16),

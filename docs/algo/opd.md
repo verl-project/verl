@@ -2,9 +2,7 @@
 
 **Author:** [Jacob Helwig](https://jacobhelwig.github.io/)
 
-**Author:** [meituan-search](https://github.com/meituan-search)
-
-Last updated: 08/04/2026.
+Last updated: 10/30/2026.
 
 ## Background
 
@@ -133,13 +131,7 @@ The stop-gradient is required because the reward is used inside a policy-gradien
 
 Multi-teacher OPD (MOPD) extends OPD to multiple domain-specialized teachers [4,5,6,7]. This is useful when distilling knowledge to a student across multiple domains. In each domain, such as math, coding, or instruction following, different teachers specialized to the domain can be used.
 
-A base model can be trained or adapted independently on each domain, producing
-one expert teacher per domain. The student is then trained on a mixture of
-domains. For each example, the teacher key identifies which teacher's
-log-probabilities supervise the student on student-induced states.
-Rollout-served execution routes the example before scoring, while
-trainer-colocated execution scores it with every teacher before selecting one
-result.
+A base model can be trained or adapted independently on each domain, producing one expert teacher per domain. The student is then trained on a mixture of domains. For each example, the routing key selects the corresponding teacher, and the student matches that teacher's log-probabilities on student-induced states.
 
 MOPD consolidates multiple specialized policies into a single student model while preserving the on-policy state alignment of OPD.
 
@@ -163,161 +155,52 @@ MOPD consolidates multiple specialized policies into a single student model whil
 
 ## Configuration Parameters
 
-Choose `distillation.teacher_execution` first. A rollout-served setup uses the
-common settings plus the rollout-served teacher settings, while a
-trainer-colocated setup uses the common settings plus the trainer-colocated
-teacher settings. The reference below is organized into four groups:
+OPD parameters live under three namespaces:
 
-| Category | **Super params** |
-| --- | --- |
-| Common OPD and student settings | `distillation.enabled`<br>`distillation.teacher_execution`<br>`distillation.distillation_loss.loss_mode`<br>`distillation.distillation_loss.topk`<br>`distillation.distillation_loss.use_task_rewards`<br>`distillation.distillation_loss.distillation_loss_coef`<br>`distillation.distillation_loss.loss_max_clamp`<br>`distillation.distillation_loss.log_prob_min_clamp`<br>`distillation.distillation_loss.use_policy_gradient`<br>`distillation.distillation_loss.policy_loss_mode`<br>`distillation.distillation_loss.clip_ratio`<br>`distillation.distillation_loss.clip_ratio_low`<br>`distillation.distillation_loss.clip_ratio_high`<br>`distillation.distillation_loss.global_batch_info` / `distillation.distillation_loss.loss_settings`<br>`actor_rollout_ref.actor.use_kl_loss` / `algorithm.use_kl_in_reward` |
-| Common teacher model settings | `distillation.teacher_key`<br>`distillation.teacher_models`<br>`distillation.teacher_models.<name>.key`<br>`distillation.teacher_models.<name>.model_path` |
-| Rollout-served teacher settings | `distillation.n_gpus_per_node`<br>`distillation.nnodes`<br>`distillation.teacher_models.<name>.num_replicas`<br>`distillation.teacher_models.<name>.inference.*` |
-| Trainer-colocated teacher settings | `distillation.nonrouter`<br>`actor_rollout_ref.teacher.*`<br>`actor_rollout_ref.actor.megatron.param_offload` |
+- `distillation.*` — top-level switches and the teacher resource pool ([`DistillationConfig`](../../verl/workers/config/distillation.py))
+- `distillation.teacher_models.<name>.*` — one entry per teacher ([`DistillationTeacherModelConfig`](../../verl/workers/config/distillation.py))
+- `distillation.distillation_loss.*` — loss-mode and aggregation settings ([`DistillationLossConfig`](../../verl/workers/config/distillation.py))
 
-Defaults for `distillation.*` fields are taken from
+Defaults below are the YAML defaults from
 [`verl/trainer/config/distillation/distillation.yaml`](../../verl/trainer/config/distillation/distillation.yaml).
-Actor and algorithm settings retain the defaults from their own config trees.
 
-### Common OPD and student settings
+---
 
-These settings enable OPD, choose the teacher execution mode, and control how
-the student is optimized. They apply to both teacher execution modes unless a
-parameter says otherwise.
-
-#### `distillation.enabled` (bool)
+### `distillation.enabled` (bool)
 
 Whether on-policy distillation is enabled. Default: `false`.
 
-When `true`, the actor loss switches from `ppo_loss` to
-`distillation_ppo_loss`. Teacher placement is controlled by
-`distillation.teacher_execution`: rollout-served teachers use a separate
-resource pool, while trainer-colocated teachers reuse the actor's training
-workers and GPUs.
+When enabled, the actor uses `distillation_ppo_loss`.
 
-#### `distillation.teacher_execution` (str)
+### `distillation.teacher_execution` (str)
 
-Where teacher log-probabilities are computed. Default: `"rollout"`.
+The default, `rollout`, runs teacher inference servers on a dedicated GPU pool.
+With `trainer`, [teachers share the actor's ranks](#trainer-colocated-teachers).
+This mode ignores the teacher pool size, `num_replicas`, and `inference` settings.
 
-- `"rollout"`: launch vLLM/SGLang teacher servers in a dedicated teacher
-  resource pool.
-- `"trainer"`: construct one frozen Megatron engine per teacher in the actor
-  worker and swap actor/teacher parameters between CPU and GPU for scoring.
+### `distillation.n_gpus_per_node` (int)
 
-#### `distillation.distillation_loss.loss_mode` (str)
+Number of GPUs per node in the teacher resource pool. Default: `8`.
 
-Distillation divergence to use. Default: `"k3"`.
+### `distillation.nnodes` (int)
 
-Two registered families:
+Number of nodes in the teacher resource pool. Default: `0` (effectively
+disables the pool). Set it to at least `1` for rollout-served OPD.
 
-- **Top-k** (`forward_kl_topk`): forward KL using the teacher's top-k logits.
-- **Single-sample KL estimators** (`kl`, `k1`, `abs`, `mse`, `k2`,
-  `low_var_kl`, `k3`): per-token Monte Carlo estimators of reverse KL
-  computed from the student's `log_probs` and the teacher's single
-  `log_prob` at the sampled token.
+**Rollout constraint:** the total teacher pool size (`n_gpus_per_node × nnodes`) must
+exactly equal the sum of `(num_replicas × per_replica_world_size)` across all
+configured teachers, or `DistillationConfig.__post_init__` raises.
 
-#### `distillation.distillation_loss.topk` (int, optional)
+### `distillation.teacher_key` (str)
 
-`k` for top-k distillation losses. Default: `32`.
+Field on each sample's data proto used to route the sample to the right
+teacher in multi-teacher setups. Default: `"data_source"`.
 
-Only used when `loss_mode` requires top-$k$ (e.g. `forward_kl_topk`). Drives both
-the teacher's `prompt_logprobs` request size and (for vLLM) the engine's
-`max_logprobs` cap.
-
-#### `distillation.distillation_loss.use_task_rewards` (bool)
-
-Whether to add the standard PPO/GRPO task-reward loss on top of the
-distillation loss. Default: `true`.
-
-- `true`: final loss is `policy_loss + distillation_loss_coef × distill_loss`.
-- `false`: the PPO term is zeroed and only the distillation loss contributes.
-
-Orthogonal to `use_policy_gradient` (which controls how the *distillation
-signal itself* is applied).
-
-#### `distillation.distillation_loss.distillation_loss_coef` (float)
-
-Coefficient on the distillation loss when combined with task rewards.
-Default: `1.0`. Only takes effect when `use_task_rewards=true`.
-
-#### `distillation.distillation_loss.loss_max_clamp` (float, optional)
-
-Per-token clamp on the distillation loss to `[-clamp, +clamp]`. Default:
-`null` (no clamp).
-
-#### `distillation.distillation_loss.log_prob_min_clamp` (float, optional)
-
-Lower clamp on log probabilities used inside divergence computations, to
-prevent `log q − log p` from blowing up when `p` or `q` are near zero.
-Default: `null`.
-
-#### `distillation.distillation_loss.use_policy_gradient` (bool)
-
-How the distillation signal is applied. `true` corresponds to PG OPD, `false`
-to GKD OPD. Default: `false`.
-
-**Validation:**
-
-- `use_policy_gradient=False` + `loss_mode="k1"` $\to$ `ValueError`. The k1 loss
-  has no gradient through the teacher logprob, so backpropagating it directly
-  is meaningless.
-- `use_policy_gradient=True` + `loss_mode="forward_kl_topk"` $\to$ warning. The
-  PG update only moves $\nabla_\theta\log\pi_\theta(y_t|s_t)$ for the sampled
-  token $y_t$, so the top-$k$ distributional signal is largely unused.
-
-#### `distillation.distillation_loss.policy_loss_mode` (str)
-
-Name of the policy loss to use when `use_policy_gradient=True`. Default:
-`"vanilla"`. **Currently only `"vanilla"` is supported**; anything else raises
-`NotImplementedError`.
-
-#### `distillation.distillation_loss.clip_ratio` (float)
-
-PPO clip ratio used by the policy-gradient update when
-`use_policy_gradient=True`. Default: `0.2`.
-
-#### `distillation.distillation_loss.clip_ratio_low` (float)
-
-Lower bound of the PPO clip range. Default: `0.2`.
-
-#### `distillation.distillation_loss.clip_ratio_high` (float)
-
-Upper bound of the PPO clip range. Default: `0.2`.
-
-#### `distillation.distillation_loss.global_batch_info` / `loss_settings`
-
-Internal fields populated at runtime — **do not set from the user side.**
-`loss_settings` is auto-populated from `loss_mode` via
-`get_distillation_loss_settings`; `global_batch_info` is filled by the actor
-worker before the loss runs.
-
-#### `actor_rollout_ref.actor.use_kl_loss` / `algorithm.use_kl_in_reward`
-
-The ordinary PPO/GRPO reference-policy KL settings remain actor/algorithm
-settings rather than `distillation.*` fields. In most OPD runs, set
-`actor_rollout_ref.actor.use_kl_loss=false` and
-`algorithm.use_kl_in_reward=false` so the student is not simultaneously
-regularized toward the reference policy and distilled from the teacher.
-
-### Common teacher model settings
-
-These settings identify the teachers and associate each sample with a teacher.
-They apply to both execution modes. Rollout-served teachers use the association
-to route a sample before scoring; trainer-colocated teachers score every sample
-with every teacher and use it to select one result afterwards.
-
-#### `distillation.teacher_key` (str)
-
-Field on each sample's data proto used to associate the sample with a teacher
-in multi-teacher setups. Default: `"data_source"`.
-
-- **Single-teacher**: ignored; the sole teacher serves every row.
+- **Single-teacher**: ignored (everything goes to the sole teacher).
 - **Multi-teacher**: the value of `sample[teacher_key]` must match the `key`
-  of one configured teacher. Rollout-served execution uses it before scoring;
-  trainer-colocated execution uses it only after all teachers have scored the
-  row. An unknown value raises in either mode.
+  of one of the configured teachers.
 
-#### `distillation.teacher_models` (dict)
+### `distillation.teacher_models` (dict)
 
 Map of teacher entries. Each value is a `DistillationTeacherModelConfig`.
 
@@ -341,45 +224,25 @@ distillation.teacher_models.teacher_model.model_path=Qwen/Qwen3-4B
 +distillation.teacher_models.teacher_model2.model_path=Qwen/Qwen3-VL-4B-Instruct
 ```
 
-#### `distillation.teacher_models.<name>.key` (str)
+---
 
-Identifier associated with this teacher in multi-teacher mode. Must match the
-value of `sample[distillation.teacher_key]`. Default: `null`
-(required for multi-teacher; auto-set to `"default"` for single-teacher only
-when no explicit key is provided).
+### `distillation.teacher_models.<name>.key` (str)
 
-#### `distillation.teacher_models.<name>.model_path` (str)
+Identifier used to route samples to this teacher in multi-teacher mode. Must
+match the value of `sample[distillation.teacher_key]`. Default: `null`
+(required for multi-teacher; auto-set to `"default"` for single-teacher).
+
+### `distillation.teacher_models.<name>.model_path` (str)
 
 Local path or Hugging Face model id for the teacher. **Required.**
 
-The teacher must share the student's tokenizer/vocab. This is typically
-satisfied by picking a teacher in the same model family (for example, a
-`Qwen3-32B` teacher for a `Qwen3-8B` student).
+The teacher must share the student's tokenizer/vocab — typically satisfied by
+picking a teacher in the same model family (e.g. `Qwen3-32B` teacher for a
+`Qwen3-8B` student).
 
-### Rollout-served teacher settings
+### `distillation.teacher_models.<name>.num_replicas` (int)
 
-These settings apply only when `distillation.teacher_execution="rollout"`.
-They allocate the dedicated teacher resource pool and configure the inference
-servers that score student trajectories.
-
-#### `distillation.n_gpus_per_node` (int)
-
-Number of GPUs per node in the dedicated teacher resource pool. Default: `8`.
-
-#### `distillation.nnodes` (int)
-
-Number of nodes in the dedicated teacher resource pool. Default: `0`. It must
-be `≥ 1` for rollout-served teachers.
-
-**Constraint:** the total teacher pool size (`n_gpus_per_node × nnodes`) must
-exactly equal the sum of `(num_replicas × per_replica_world_size)` across all
-configured teachers, or `DistillationConfig.__post_init__` raises.
-
-#### `distillation.teacher_models.<name>.num_replicas` (int)
-
-Number of inference replicas of this teacher to launch. Default: `0`. This is
-used only for rollout-served teachers; trainer-colocated teachers force it to
-`0` because they reuse the actor workers.
+Number of inference replicas of this teacher to launch. Default: `0`.
 
 Each replica occupies
 `per_replica_world_size = inference.tensor_model_parallel_size * inference.data_parallel_size * inference.pipeline_model_parallel_size`
@@ -388,13 +251,10 @@ GPUs, so the teacher's total footprint is `num_replicas × per_replica_world_siz
 For a **single teacher**, you may leave this at `0`: `_resolve_teacher_models`
 auto-fills it as `pool_size // per_replica_world_size`.
 
-#### `distillation.teacher_models.<name>.inference.*`
+### `distillation.teacher_models.<name>.inference.*`
 
-Inference-engine config for rollout-served teachers; see
-[`RolloutConfig`](../../verl/workers/config/rollout.py). Same shape as
-`actor_rollout_ref.rollout.*`. Trainer-colocated teachers do not use this
-subtree; their shared runtime comes from `actor_rollout_ref.teacher.*`.
-Notable defaults inherited from the YAML:
+Inference-engine config for this teacher; see [`RolloutConfig`](../../verl/workers/config/rollout.py). Same shape as
+`actor_rollout_ref.rollout.*`. Notable defaults inherited from the YAML:
 
 - `inference.name` — e.g. `vllm` or `sglang`.
 - `inference.tensor_model_parallel_size` — default `2`.
@@ -411,54 +271,116 @@ Notable defaults inherited from the YAML:
 `inference.response_length := 1`, since the teacher only scores the
 (prompt + response) prefix and emits one dummy token.
 
-### Trainer-colocated teacher settings
+---
 
-These settings apply only when `distillation.teacher_execution="trainer"`.
-The trainer-colocated path requires a Megatron actor and
-`distillation.nonrouter=true`. Every configured teacher scores every trajectory
-sequentially on the training GPUs, then `distillation.teacher_key` selects the
-retained result for each row.
+### `distillation.distillation_loss.loss_mode` (str)
 
-Trainer-colocated teachers currently support sampled-token policy-gradient OPD,
-such as `loss_mode="k1"` with `use_policy_gradient=true`. Top-k distillation
-with `forward_kl_topk`, including its recommended supervised configuration with
-`use_policy_gradient=false`, is not yet supported. Set
-`distillation.n_gpus_per_node=0` and `distillation.nnodes=0`, and do not
-configure per-teacher `num_replicas` or `inference` settings.
+Distillation divergence to use. Default: `"k3"`.
 
-#### `actor_rollout_ref.teacher.*`
+Two registered families:
 
-Shared runtime for all trainer-colocated teachers. It uses the reference-policy
-config shape, but the worker maps its `log_prob_*` fields to the teacher's
-forward-only `TrainingWorker` configuration.
+- **Top-k**:
+  - `forward_kl_topk`: the existing truncated forward-KL contribution on the
+    teacher's top-k support.
+  - `forward_kl_topk_tail`: a coarse-grained forward KL that additionally
+    collapses every non-top-k token into one aggregate tail bucket.
+- **Single-sample KL estimators** (`kl`, `k1`, `abs`, `mse`, `k2`,
+  `low_var_kl`, `k3`): per-token Monte Carlo estimators of reverse KL
+  computed from the student's `log_probs` and the teacher's single
+  `log_prob` at the sampled token.
 
-Required settings include:
+### `distillation.distillation_loss.topk` (int, optional)
 
-- `strategy=megatron`.
-- `log_prob_use_dynamic_bsz` plus
-  `log_prob_max_token_len_per_gpu`, or a fixed
-  `log_prob_micro_batch_size_per_gpu`.
-- `megatron.param_offload=true`, so only the teacher currently running a
-  forward pass is resident on GPU.
+`k` for top-k distillation losses. Default: `32`.
 
-Teacher identities, selection keys, and model paths remain under
-`distillation.teacher_models`; they are not configured in this runtime
-subtree.
+Only used when `loss_mode` requires top-$k$ (e.g. `forward_kl_topk` or
+`forward_kl_topk_tail`). Drives both
+the teacher's `prompt_logprobs` request size and (for vLLM) the engine's
+`max_logprobs` cap.
 
-#### `actor_rollout_ref.actor.megatron.param_offload` (bool)
+### `distillation.distillation_loss.use_task_rewards` (bool)
 
-Must be `true` for trainer-colocated teachers. Before teacher scoring the
-student parameters are moved to CPU, and the actor's next eval/train context
-restores them on demand.
+Whether to add the standard PPO/GRPO task-reward loss on top of the
+distillation loss. Default: `true`.
 
-`actor_rollout_ref.actor.megatron.optimizer_offload` and
-`actor_rollout_ref.actor.megatron.grad_offload` both default to `false`, so
-explicit `=False` overrides may be omitted. The fused path keeps optimizer
-state resident; the disposable gradient buffer is released at the completed
-optimizer-step boundary and recreated before the next backward pass. In
-particular, `grad_offload=false` does not ask the manual fused swap to preserve
-that completed-step Megatron gradient buffer; it only disables the regular
-gradient-offload policy.
+- `true`: final loss is `policy_loss + distillation_loss_coef × distill_loss`.
+- `false`: the PPO term is zeroed and only the distillation loss contributes.
+
+Orthogonal to `use_policy_gradient` (which controls how the *distillation
+signal itself* is applied).
+
+### `distillation.distillation_loss.distillation_loss_coef` (float)
+
+Coefficient on the distillation loss when combined with task rewards.
+Default: `1.0`. Only takes effect when `use_task_rewards=true`.
+
+### `distillation.distillation_loss.loss_max_clamp` (float, optional)
+
+Per-token clamp on the distillation loss to `[-clamp, +clamp]`. Default:
+`null` (no clamp).
+
+### `distillation.distillation_loss.log_prob_min_clamp` (float, optional)
+
+Lower clamp on log probabilities used inside divergence computations, to
+prevent `log q − log p` from blowing up when `p` or `q` are near zero.
+Default: `null`.
+
+`forward_kl_topk_tail` requires this option to be `null`. Per-entry clamping
+changes the probability mass of the selected tokens and would invalidate the
+coarse-grained KL definition.
+
+### `distillation.distillation_loss.tail_mass_eps` (float)
+
+Minimum student probability mass used for the aggregate non-top-k bucket in
+`forward_kl_topk_tail`. Default: `1e-6`. This only guards `log(0)` when the
+student top-k mass rounds to one in finite precision.
+
+### `distillation.distillation_loss.use_policy_gradient` (bool)
+
+How the distillation signal is applied. `true` corresponds to PG OPD, `false` to GKD OPD. Default: `false`.
+
+
+**Validation:**
+
+- `use_policy_gradient=False` + `loss_mode="k1"` or `"kl"` $\to$ `ValueError`.
+  The direct loss gradient is independent of the teacher log probabilities.
+- `use_policy_gradient=True` with `abs`, `mse`, `k2`, `k3`, or `low_var_kl`
+  raises `ValueError`. Use `k1` or `kl` for reverse-KL policy gradients.
+  These non-negative losses can be large whether the student overestimates or
+  underestimates the teacher's token probability. As negative rewards, they
+  favor tokens with smaller penalties, which can move the student away from
+  the teacher. The k1 estimator keeps the sign of
+  $\log \pi_\theta(y_t \mid s_t) - \log \nu(y_t \mid s_t)$.
+- `use_policy_gradient=True` with either teacher-top-k forward KL mode $\to$
+  warning. The
+  PG update only moves $\nabla_\theta\log\pi_\theta(y_t|s_t)$ for the sampled token $y_t$, so the top-$k$
+  distributional signal is largely unused.
+
+### `distillation.distillation_loss.policy_loss_mode` (str)
+
+Name of the policy loss to use when `use_policy_gradient=True`. Default:
+`"vanilla"`. **Currently only `"vanilla"` is supported**; anything else raises
+`NotImplementedError`.
+
+### `distillation.distillation_loss.clip_ratio` (float)
+
+PPO clip ratio used by the policy-gradient update when
+`use_policy_gradient=True`. Default: `0.2`.
+
+### `distillation.distillation_loss.clip_ratio_low` (float)
+
+Lower bound of the PPO clip range. Default: `0.2`.
+
+### `distillation.distillation_loss.clip_ratio_high` (float)
+
+Upper bound of the PPO clip range. Default: `0.2`.
+
+### `distillation.distillation_loss.global_batch_info` / `loss_settings`
+
+Internal fields populated at runtime — **do not set from the user side.**
+`loss_settings` is auto-populated from `loss_mode` via
+`get_distillation_loss_settings`; `global_batch_info` is filled by the actor
+worker before the loss runs.
 
 ## Usage
 
@@ -466,14 +388,11 @@ Example scripts are available in `examples/on_policy_distillation_trainer`. This
 
 ### Quick start
 
-For rollout-served single-teacher OPD, first enable distillation, allocate a
-teacher resource pool, and specify the teacher model and inference server
-settings:
+For rollout-served single-teacher OPD, first enable distillation, allocate a teacher resource pool, and specify the teacher model and inference server settings:
 
 ```yaml
 distillation:
    enabled: true
-   teacher_execution: rollout
 
    n_gpus_per_node: 2
    nnodes: 1
@@ -498,84 +417,6 @@ algorithm:
    use_kl_in_reward: false
 ```
 
-### Trainer-colocated teachers
-
-Trainer-colocated OPD currently supports only non-router execution: every
-configured teacher scores every trajectory on the actor's training workers
-instead of using dedicated teacher nodes. The student parameters are moved to
-CPU, teachers are loaded and scored sequentially on the training GPUs, and
-each teacher is returned to CPU before the next teacher is loaded. After all
-forwards complete, `teacher_key` selects one teacher result per row. With a
-single teacher, per-row selection is skipped and the sole result serves every
-row.
-
-Both the v1 and fully-async trainers support this mode. A representative
-multi-teacher configuration is:
-
-```yaml
-actor_rollout_ref:
-  actor:
-    strategy: megatron
-    megatron:
-      param_offload: true
-      tensor_model_parallel_size: 8
-      pipeline_model_parallel_size: 1
-      expert_model_parallel_size: 8
-      expert_tensor_parallel_size: 1
-      context_parallel_size: 1
-
-  # Shared runtime for every trainer-colocated teacher.
-  teacher:
-    strategy: megatron
-    log_prob_micro_batch_size_per_gpu: 1
-    log_prob_use_dynamic_bsz: true
-    log_prob_max_token_len_per_gpu: 16384
-    megatron:
-      param_offload: true
-      tensor_model_parallel_size: 8
-      pipeline_model_parallel_size: 1
-      expert_model_parallel_size: 8
-      expert_tensor_parallel_size: 1
-      context_parallel_size: 1
-
-distillation:
-  enabled: true
-  teacher_execution: trainer
-  nonrouter: true
-  n_gpus_per_node: 0
-  nnodes: 0
-  teacher_key: data_source
-
-  teacher_models:
-    math:
-      key: math
-      model_path: /path/to/math-teacher
-    code:
-      key: code
-      model_path: /path/to/code-teacher
-
-  distillation_loss:
-    loss_mode: k1
-    use_policy_gradient: true
-```
-
-Do not configure `teacher_models.<name>.inference` or `num_replicas` for this
-mode. The shared `actor_rollout_ref.teacher` runtime replaces the inference
-server config, and teacher nodes are not allocated. The student and teachers
-must use the same tokenizer and vocabulary.
-
-The explicit actor overrides
-`megatron.optimizer_offload=false` and `megatron.grad_offload=false` are not
-needed because both defaults are already `false`. Keeping them in a launch
-script is harmless, but omitting them produces the same configuration. Keep
-`megatron.param_offload=true`; unlike the other two settings, it is required by
-the fused trainer path.
-
-Reference launch scripts:
-
-- [`tests/special_e2e/run_v1_separate_async_opd_policy_fusenode.sh`](../../tests/special_e2e/run_v1_separate_async_opd_policy_fusenode.sh)
-- [`tests/special_e2e/run_fully_async_opd_policy_fusenode.sh`](../../tests/special_e2e/run_fully_async_opd_policy_fusenode.sh)
-
 ### GKD OPD
 
 For efficiency, the current implementation of GKD OPD uses a top-$k$ approximation to forward KL using the top-$k$ teacher logits and the forward KL:
@@ -594,6 +435,43 @@ $$
 
 The reason GKD OPD is implemented only over the teacher top-$k$ logits is because current inference servers return log-probabilities for the sampled token and the teacher top-$k$ tokens, but do not support gathering log-probabilities at arbitrary token IDs. Therefore, the implementation supports teacher-top-$k$ forward KL, but not student-top-$k$ reverse KL.
 
+The truncated objective above is not itself a KL between normalized
+distributions: both the teacher and student top-$k$ masses can be smaller than
+one, so an individual token loss can be negative. The existing
+`forward_kl_topk` mode clamps those negative per-token values to zero, which
+keeps the scalar loss well behaved but discards the gradient of every token
+whose student top-$k$ mass exceeds the teacher's.
+
+`forward_kl_topk_tail` preserves the same teacher request and adds one
+aggregate category for every token outside the teacher top-$k$. Let
+$P_k=\sum_{v\in T_k}\nu(v\mid s_t)$ and
+$Q_k=\sum_{v\in T_k}\pi_\theta(v\mid s_t)$. Its loss is
+
+$$
+\mathcal{L}_{\mathrm{tail}}^{(k)}(s_t)
+=
+\sum_{v\in T_k}
+\nu(v\mid s_t)
+\log\frac{\nu(v\mid s_t)}{\pi_\theta(v\mid s_t)}
++
+(1-P_k)\log\frac{1-P_k}{1-Q_k}.
+$$
+
+This is the exact KL after coarse-graining the vocabulary into the $k$
+selected tokens plus one tail bucket. It is non-negative and is a lower bound
+on the full-vocabulary forward KL. It does not recover how teacher probability
+is distributed among individual tail tokens.
+
+The same decomposition appears as **Decoupled Top-K Knowledge Distillation** in the
+[LFM2 Technical Report](https://arxiv.org/abs/2511.23404v1): at temperature 1, its
+Bernoulli membership KL plus the teacher-mass-weighted conditional Top-$k$ KL are
+algebraically this loss, and it notes the same lower bound. The aggregate tail
+bucket is the **Ghost token** of
+[Sparse Logit Sampling: Accelerating Knowledge Distillation in LLMs](https://aclanthology.org/2025.acl-long.885.pdf).
+`forward_kl_topk_tail` brings that objective to the OPD path here: it keeps the
+existing teacher top-$k$ payload and adds the analytic gradient on the
+out-of-top-$k$ tokens.
+
 To use GKD OPD, set `loss_mode=forward_kl_topk`, choose `topk`, and disable policy-gradient distillation:
 
 ```yaml
@@ -604,7 +482,24 @@ distillation:
       use_policy_gradient: false
 ```
 
-Do not use `forward_kl_topk` with `use_policy_gradient=true`. The top-$k$ loss contains distributional information for many teacher-preferred tokens, but a policy-gradient update only acts through the sampled token:
+To use the tail-aware coarse-grained objective without any additional overhead
+in the teacher log-probability computation (the teacher request and payload are
+unchanged):
+
+```yaml
+distillation:
+   distillation_loss:
+      loss_mode: forward_kl_topk_tail
+      topk: 128
+      log_prob_min_clamp: null
+      tail_mass_eps: 1.0e-6
+      use_policy_gradient: false
+```
+
+Do not use `forward_kl_topk` or `forward_kl_topk_tail` with
+`use_policy_gradient=true`. These top-$k$ losses contain distributional
+information for many teacher-preferred tokens, but a policy-gradient update
+only acts through the sampled token:
 
 $$
 \nabla_\theta \mathcal{L}_{\mathrm{PG}}
@@ -659,16 +554,12 @@ distillation:
 
 When `use_task_rewards=false`, the PPO/GRPO task-reward loss is zeroed and the update optimizes only the distillation loss.
 
-### Rollout-served multi-teacher OPD
+### Multi-teacher OPD
 
-The following routed example applies to `teacher_execution="rollout"`.
-Configure one entry under `distillation.teacher_models` per teacher. Each
-teacher has a routing `key`, model path, replica count, and inference
-configuration.
+Multiple teachers can be configured by adding one entry under `distillation.teacher_models` per teacher. Each rollout-served teacher has a routing `key`, model path, replica count, and inference configuration.
 
 ```yaml
 distillation:
-   teacher_execution: rollout
    n_gpus_per_node: 8
    nnodes: 2
    teacher_key: data_source
@@ -738,17 +629,76 @@ node 1:                                     ...,8,9,10] [b_1: 11,12,13,14,15]
 
 Replica `b_0` spans bundles `[6, 11)` — straddling node 0 (bundles 6, 7) and node 1 (bundles 8, 9, 10). A 5-GPU replica with `n_gpus_per_node=8` is expected to fit on a single node (`ceil(5 / 8) = 1`), so `_validate_replica_node_alignment` raises. To fix it, adjust `num_replicas` and the per-teacher inference parallelism.
 
-#### Rollout teacher routing
+#### Teacher routing
 
 The `teacher_key` controls routing. It must name a top-level field on each sample's `non_tensor_batch`. `data_source` is one such field, set by the dataset loader. In the example above, `teacher_key=data_source`, so samples with `data_source="openai/gsm8k"` are routed to the `gsm8k` teacher, and samples with `data_source="hiyouga/geometry3k"` are routed to the `geo3k` teacher.
 
 When routing by data source, enable data shuffling. Without shuffling, a dataset created by concatenating other datasets may activate only one teacher for long contiguous stretches. For example, if GSM8K examples are followed by Geo3K examples, then training will use only the GSM8K teacher for the first portion of the epoch and only the Geo3K teacher for the remaining portion.
 
+### Trainer-colocated teachers
+
+The V1 trainer can run frozen teachers in the actor's Ray worker processes.
+The actor keeps its Megatron-Core process groups. Each teacher has its own
+Megatron Lite `ParallelState` and can use a different architecture and parallel
+layout. Install the [Megatron Lite adapter](../advance/megatron_lite_backend.rst)
+on each trainer node. Check that Lite supports the teacher checkpoints and
+that all models share the same vocabulary, token IDs, and special token IDs.
+
+Use an adapter compatible with your verl checkout. The Lite preview pinned to
+verl `b9c513c4` uses older utility imports in `verl_mlite/engine/mlite_engine.py`.
+For that preview, update the imports before starting the trainer.
+
+| Old import | Current import |
+| --- | --- |
+| `from verl.utils import tensordict_utils` | `from verl.utils.tensor import tensordict_utils` |
+| `verl.utils.device` | `verl.utils.distributed.device` |
+| `verl.utils.memory_utils` | `verl.utils.profiler.memory_utils` |
+| `verl.utils.metric` | `verl.utils.logger.metric` |
+| `verl.workers.engine.utils` (for `enable_full_determinism`) | `verl.utils.distributed.determinism` |
+
+For a dense student on eight ranks, add these Hydra overrides to a V1
+`ppo_trainer` run. The dense teacher uses TP1/DP8 and the MoE teacher uses
+TP4/DP2 with four-way expert parallelism.
+
+```text
+model_engine=megatron
+transfer_queue.enable=true
++ref@actor_rollout_ref.teacher=megatron_ref
+actor_rollout_ref.actor.megatron.param_offload=true
+actor_rollout_ref.teacher.megatron.param_offload=true
+actor_rollout_ref.teacher.log_prob_use_dynamic_bsz=false
+actor_rollout_ref.teacher.log_prob_micro_batch_size_per_gpu=1
+distillation.enabled=true
+distillation.teacher_execution=trainer
+distillation.nonrouter=true
+distillation.distillation_loss.loss_mode=k1
+distillation.distillation_loss.use_policy_gradient=true
++distillation.teacher_models.dense.key=math
++distillation.teacher_models.dense.model_path=/checkpoints/dense
++distillation.teacher_models.dense.trainer_parallelism.tensor_model_parallel_size=1
++distillation.teacher_models.moe.key=code
++distillation.teacher_models.moe.model_path=/checkpoints/moe
++distillation.teacher_models.moe.trainer_parallelism.tensor_model_parallel_size=4
++distillation.teacher_models.moe.trainer_parallelism.expert_model_parallel_size=4
++distillation.teacher_models.moe.trainer_parallelism.expert_tensor_parallel_size=1
+```
+
+Each teacher inherits unspecified `trainer_parallelism` dimensions from
+`actor_rollout_ref.actor.megatron`. Unset expert tensor parallelism (ETP)
+defaults to 1 after inheritance. Use static context parallelism (CP) and
+VPP=1. Both `TP × PP × CP` and `ETP × EP × PP` must divide the trainer world
+size. The example assumes PP=CP=1.
+
+Trainer execution requires `nonrouter=true` and a sampled-token loss.
+Each teacher scores the full batch in turn and returns its weights to CPU.
+For each sample, the trainer selects the log-probabilities matching its
+`data_source` (`math` or `code` here) and writes them to TransferQueue.
+With one teacher, no selection field is needed. Use `rollout` for
+`forward_kl_topk` and `forward_kl_topk_tail`.
+
 ## Metrics
 
-Core loss metrics are logged under `actor/distillation/*`. Trainer-colocated
-teachers additionally emit timing, routing, and engine metrics under the
-namespaces documented below.
+OPD logs metrics under `actor/distillation/*`.
 
 ### Core metrics
 
@@ -760,46 +710,6 @@ namespaces documented below.
 
 - `actor/distillation/loss_min` / `actor/distillation/loss_max`  
   Minimum and maximum per-token distillation loss in the batch. 
-
-### Trainer-colocated teacher metrics
-
-These metrics are emitted when `distillation.teacher_execution="trainer"`:
-
-- `timing_s/teacher_scoring`
-  Wall-clock time spent in the trainer-colocated teacher-scoring phase. It is
-  logged separately from generation in both v1 and fully-async trainers.
-
-- `distillation/teacher_route/<teacher_key>/trajectories`
-  Number of trajectories forwarded through a teacher in the step. In
-  `nonrouter` mode every teacher scores the full batch, so this is a forward
-  count, not the number of rows whose final result was selected from that
-  teacher.
-
-- `timing_s/student_gpu_to_cpu`
-  Fully-async-only timing for moving student parameters off the training GPUs
-  before teacher scoring. The parameters remain on CPU until the next actor
-  eval/train context restores them on demand.
-
-- `perf/mfu/teacher_infer/<teacher_key>`
-  Fully-async per-teacher inference MFU, when the teacher engine returns an MFU
-  measurement.
-
-- `fully_async/teacher_scoring_time`
-  Fully-async batch metadata metric for the same teacher-scoring interval. It
-  is copied into the trainer metrics by `_collect_metrics_from_samples`.
-
-- `fully_async/total_wait_time`
-  Time spent waiting for enough rollout samples to assemble the fully-async
-  training batch.
-
-For fully-async fused teachers, `timing_s/gen` excludes
-`timing_s/teacher_scoring`; the teacher duration is subtracted after the nested
-generation timer closes. This keeps `timing_s/gen` comparable to generation
-and queue-wait time in non-fused runs while preserving teacher cost as its own
-metric. The student GPU-to-CPU offload remains part of `timing_s/gen`; parameter
-restoration is charged to the next actor eval/train phase that needs the model.
-v1 requires no subtraction because its teacher-scoring timer is already outside
-the `gen` timer.
 
 ### Top-$k$ metrics
 
@@ -816,6 +726,18 @@ These metrics are logged for top-$k$ loss modes such as `forward_kl_topk`.
 
 - `actor/distillation/teacher_mass_min` / `actor/distillation/teacher_mass_max`  
   Minimum and maximum teacher mass on the teacher top-$k$ tokens within the batch.
+
+- `actor/distillation/tail_loss`
+  Mean contribution of the aggregate non-top-k bucket. Emitted by
+  `forward_kl_topk_tail`.
+
+- `actor/distillation/topk_loss`
+  Mean contribution from the teacher top-$k$ tokens before adding the aggregate
+  tail bucket. Emitted by `forward_kl_topk_tail`.
+
+- `actor/distillation/teacher_tail_mass` / `actor/distillation/student_tail_mass`
+  Mean probability mass outside the teacher-selected top-$k$ support. Emitted
+  by `forward_kl_topk_tail`.
 
 - `actor/distillation/overlap_ratio`
   Average fraction of teacher top-$k$ tokens that also appear in the student's
@@ -846,15 +768,13 @@ A useful technique for debugging modifications and additions to the distillation
 
 OPD has two components:
 
-1. **Teacher logprob computation** — either runs on a dedicated rollout
-   resource pool as part of the agent loop, or on trainer-colocated Megatron
-   engines after a training batch is assembled.
+1. **Teacher logprob computation** — runs in the agent loop or on the trainer ranks.
 2. **Student optimization** — runs on the train workers, the same actor workers
    that handle PPO/GRPO updates.
 
-### Rollout-served teacher logprob computation
+### Teacher logprob computation
 
-Teacher logprob computation is interleaved with rollouts inside the **Agent
+With `teacher_execution=rollout`, teacher scoring overlaps rollouts inside the **Agent
 Loop**. Each sample's teacher call fires as soon as its rollout finishes (no batch-wide barrier) so teacher work overlaps with the still-running
 rollouts on other samples.
 
@@ -925,47 +845,10 @@ rollouts on other samples.
     stashed on the rollout output and later concatenated into the per-batch
     `DataProto` for the student training step.
 
-### Trainer-colocated teacher logprob computation
-
-With `teacher_execution="trainer"`, teacher scoring moves out of the Agent Loop
-and into the trainer after a batch of student trajectories has been collected.
-
-1. **Worker construction.** `FusedTeacherActorRolloutRefWorker` builds one
-   frozen, forward-only `TrainingWorker` per entry in
-   `distillation.teacher_models`. All teachers share the runtime in
-   `actor_rollout_ref.teacher`.
-
-2. **Batch assembly.** Fully-async training assembles rollout samples into a
-   dense `DataProto` and balances it before teacher scoring. v1 samples a
-   `KVBatchMeta` from the replay buffer and retrieves tensors from TransferQueue
-   by the batch keys.
-
-3. **Student offload.** The actor parameters are moved to CPU while optimizer
-   placement remains unchanged. This frees the parameter and completed-step
-   gradient storage needed by the teacher forward. The parameters remain on CPU
-   until the next actor eval/train context restores them on demand.
-
-4. **All-teacher forwards.** In the current required `nonrouter` mode, every
-   teacher scores every trajectory. Each teacher's `eval_mode` loads that
-   teacher's parameters onto GPU for one batched forward and returns them to CPU
-   on exit, so only one teacher model is resident at a time.
-
-5. **Row selection.** For multiple teachers, the value in `teacher_key`
-   selects one result per row after all forwards complete. For a single teacher,
-   routing data is not required and the sole teacher result is used for every
-   row.
-
-6. **Storage and alignment.** Fully-async training attaches the selected rows
-   as a jagged `teacher_logprobs` NestedTensor only after dense batch balancing,
-   avoiding unsupported jagged advanced indexing. v1 writes
-   `teacher_logprobs` to TransferQueue under the trajectory keys; subsequent
-   `KVBatchMeta` reordering changes key order rather than indexing the jagged
-   tensor directly.
 
 ### Student training
 
-Using the `DataProto` produced by the Agent Loop (rollouts + teacher logprobs in
-`teacher_logprobs`), the student step proceeds as follows.
+Both execution modes supply `teacher_logprobs` alongside the student rollouts.
 
 1. **Train entry.** `TrainingWorker.train_batch` invokes
    `self.engine.train_batch(data, loss_function=self.loss_fn)`. When
@@ -1016,35 +899,18 @@ The returned scalar loss is what `engine.train_batch` backpropagates.
 - `verl/experimental/agent_loop/agent_loop.py` — `AgentLoopWorker._compute_teacher_logprobs`; per-sample teacher dispatch from `_agent_loop_postprocess`, packs `teacher_logprobs` into the rollout output
 - `verl/trainer/distillation/fsdp/losses.py` — FSDP backend `compute_forward_kl_topk`
 - `verl/trainer/distillation/megatron/losses.py` — Megatron backend `compute_forward_kl_topk`
-- `verl/workers/engine_workers.py` — binds `distillation_ppo_loss` as the actor
-  loss and defines `FusedTeacherActorRolloutRefWorker`, which constructs and
-  dispatches trainer-colocated teacher engines
-- `verl/trainer/distillation/teacher_selection.py` — shared single-/multi-teacher
-  row selection used by v1 and fully-async fused scoring
-- `verl/trainer/ppo/v1/trainer_base.py` — v1 trainer-colocated teacher scoring,
-  TransferQueue storage, timing, and post-forward row selection
-- `verl/experimental/fully_async_policy/fully_async_trainer.py` — fully-async
-  fused batch assembly, student parameter swapping, all-teacher forwards,
-  jagged output attachment, and fused timing metrics
+- `verl/trainer/distillation/tail_kl.py` — shared tail-bucket value and analytic logit-gradient helpers
+- `verl/workers/engine_workers.py` — `ActorRolloutRefWorker.init_model`; binds `distillation_ppo_loss` as the actor's `loss_fn` when distillation is enabled
 - `verl/workers/engine/{fsdp,megatron}/transformer_impl.py` — training-engine forward steps; invoke `distillation_ppo_loss` first as a logits processor (top-$k$ modes) and again as the final loss
-- `verl/trainer/main_ppo.py` — `is_distillation_enabled` gate; allocates the
-  dedicated `teacher_pool` only for rollout-served teachers
-- `verl/trainer/ppo/ray_trainer.py` — rollout-served path that constructs
-  `MultiTeacherModelManager` and hands its `get_client()` dict to
-  `AgentLoopWorker(... teacher_client=...)`
-- `verl/workers/rollout/llm_server.py` — `LLMServerClient` and `GlobalRequestLoadBalancer` used for both student rollout and teacher logprob computation
+- `verl/trainer/main_ppo.py` — passes the trainer’s teacher clients to `AgentLoopManagerTQ`
+- `verl/trainer/ppo/v1/trainer_base.py` — sets up rollout teacher clients or runs colocated teachers and selects their scores per sample
+- `verl/workers/rollout/llm_server.py` — `LLMServerClient` used for both student rollout and teacher logprob computation
+- `verl/workers/rollout/router.py` — pluggable router (`GlobalRequestLoadBalancer`, `get_router_handle`) selecting the backing server
 
 ### **Configuration Files**
 
 - `verl/trainer/config/distillation/distillation.yaml` — YAML defaults for the `distillation.*` config tree
 - `verl/workers/config/distillation.py` — dataclass schema (`DistillationConfig`, `DistillationLossConfig`, `DistillationTeacherModelConfig`)
-- `verl/trainer/config/ref/megatron_ref.yaml` — ref-style runtime schema reused
-  by `actor_rollout_ref.teacher`
-- `tests/special_e2e/run_v1_separate_async_opd_policy_fusenode.sh` — v1
-  fused/standalone OPD
-  launch example
-- `tests/special_e2e/run_fully_async_opd_policy_fusenode.sh` — fully-async
-  fused/standalone OPD launch example
 
 ### **Documentation**
 
@@ -1062,4 +928,4 @@ The returned scalar loss is what `engine.train_batch` backpropagates.
 
 - `tests/workers/test_distillation_topk_symmetry_on_cpu.py` — top-k loss symmetry and overlap metric checks
 - `tests/utils/test_special_megatron_kl_loss_tp.py` — Megatron KL loss and overlap metrics under tensor parallelism
-- `tests/special_e2e/run_fully_async_policy_opd.sh` — end-to-end OPD with the fully-async rollouter
+- `tests/special_e2e/run_v1_separate_async_opd.sh` — end-to-end multi-teacher OPD on the V1 separate_async trainer

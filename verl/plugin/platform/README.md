@@ -34,8 +34,18 @@ verl/plugin/platform/
 ├── __init__.py            # Public API: get_platform, set_platform, PlatformRegistry, PlatformBase
 ├── platform_base.py       # ABC – all methods a backend must implement
 ├── platform_cuda.py       # NVIDIA CUDA implementation (built-in)
+├── platform_rocm.py       # AMD ROCm/HIP implementation (built-in, subclasses PlatformCUDA)
 ├── platform_npu.py        # Huawei Ascend NPU implementation (built-in)
 ├── platform_manager.py    # PlatformRegistry + singleton manager with auto-detection
+├── p2p/                   # Hardware-neutral one-sided RDMA P2P capability
+│   ├── __init__.py        # Public API: P2PEngine, MemHandle, RemoteRegion, P2PBackendRegistry
+│   ├── base.py            # P2PEngine intersection contract and P2PBackendRegistry
+│   ├── utils.py           # Container-safe RoCE/IB NIC filtering and per-rank UCX binding
+│   └── backends/          # Built-in P2PEngine implementations (lazily imported by registry)
+│       ├── __init__.py
+│       ├── nixl.py        # NIXL backend (CUDA / ROCm default)
+│       ├── hixl.py        # Ascend CANN HIXL backend (NPU default)
+│       └── loopback.py    # TCP loopback backend for CPU CI and fallback testing
 └── README.md              # This file
 ```
 
@@ -221,6 +231,10 @@ VERL_USE_EXTERNAL_PLUGINS=pkg1,pkg2  # only load named entry_points
 | **Communication** | `communication_backend_name()` | `'nccl'`, `'hccl'`, `'xccl'`, … |
 | | `visible_devices_envvar()` | Env var controlling device visibility |
 | | `get_collective_module()` | Collective comm module (e.g. `cupy.cuda.nccl`) |
+| **Point-to-point RDMA** | `new_p2p_engine(role, backend, **options)` | Create a one-sided RDMA `P2PEngine` (`'target'` or `'initiator'`), or `None` |
+| | `default_p2p_backend()` | Platform's default P2P backend name (`'nixl'`, `'hixl'`, or `None`) |
+| | `alloc_p2p_device(nbytes)` | Allocate a registerable device buffer as a flat `uint8` tensor |
+| | `alloc_pinned_host(nbytes)` | Allocate RDMA-registrable host buffer as a flat `uint8` tensor |
 | **Ray** | `ray_resource_name()` | Ray resource name (`'GPU'`, `'NPU'`, …) |
 | | `ray_noset_envvars()` | `RAY_EXPERIMENTAL_NOSET_*` env var names |
 | | `ray_resource_options(num_gpus)` | Ray actor resource dict |
@@ -233,20 +247,126 @@ VERL_USE_EXTERNAL_PLUGINS=pkg1,pkg2  # only load named entry_points
 | **Low-level** | `cudart()` | CUDA runtime API object or `None` |
 | | `check_smi_command(cmd)` | Run SMI command and check exit code |
 
+## Point-to-Point RDMA Capability (`verl.plugin.platform.p2p`)
+
+Alongside collective communication (`nccl`, `hccl`, …), `verl/plugin/platform/p2p`
+provides a hardware-neutral one-sided RDMA READ / WRITE abstraction (`P2PEngine`)
+designed as the **intersection contract** of symmetric fabrics (NIXL) and
+asymmetric client/server fabrics (Ascend CANN HIXL):
+
+```
+init -> register local buffers -> connect_info / add_peer -> read_ranges / write_ranges -> quiesce -> close
+```
+
+### Usage
+
+```python
+from verl.plugin.platform import get_platform
+
+platform = get_platform()
+
+# Target side: binds a reachable endpoint (required on asymmetric fabrics like HIXL)
+target = platform.new_p2p_engine(role="target")
+slab = platform.alloc_pinned_host(nbytes)
+mem = target.register(slab)
+region = mem.remote_region          # pickle-safe metadata sent over ZMQ / Ray
+info = target.connect_info()
+
+# Initiator side: registers local buffers before first transfer, then reads/writes by byte offset
+initiator = platform.new_p2p_engine(role="initiator")
+dst_mem = initiator.register(dst_tensor)
+initiator.add_peer(info)
+await initiator.read_ranges(dst_mem, region, [(local_off, remote_off, size)])
+await initiator.write_ranges(dst_mem, region, [(local_off, remote_off, size)])
+initiator.quiesce()                 # wait for cancelled/abandoned DMA before reusing buffers
+initiator.close()
+```
+
+### Built-in Backends
+
+| Backend | Platform Default | Notes |
+|---|---|---|
+| `nixl` | CUDA, ROCm | Uses NIXL (UCX by default); filters unusable RoCE VFs and binds one NIC per local rank unless `UCX_NET_DEVICES` or `UCX_TLS` is set |
+| `hixl` | Ascend NPU | Uses [`cann/hixl`](https://gitcode.com/cann/hixl) Python bindings; see [Ascend HIXL P2P](#ascend-hixl-p2p) below |
+| `loopback` | *(explicit only)* | TCP socket implementation of the same target/initiator contract for CPU CI |
+
+### Registering a Custom / Vendor P2P Backend (`P2PBackendRegistry`)
+
+External plugins can register a new backend or override an existing platform's
+default by vendor without modifying verl core (for example, overriding ROCm's
+inherited CUDA default `nixl` with AMD MoRI-IO):
+
+```python
+from verl.plugin.platform.p2p import P2PBackendRegistry, P2PEngine
+
+
+@P2PBackendRegistry.register("mori", vendor="amd")
+class MoriEngine(P2PEngine):
+    ...
+```
+
+Backend resolution order in `P2PBackendRegistry.resolve(backend, vendor, default)`:
+
+1. Explicit `backend` name (when not `"auto"` — raises `ValueError` if unavailable)
+2. Backend registered for `platform.vendor_name`
+3. `platform.default_p2p_backend()` (returns `None` if the platform has no backend)
+
+### Ascend HIXL P2P
+
+- **CANN versions** ([`cann/hixl`](https://gitcode.com/cann/hixl)): requires CANN >= 8.5.0 runtime. The `hixl` Python package (`import hixl`) is bundled in CANN >= 9.2.0 and must be installed separately from `cann/hixl` on CANN 8.5–9.1. Optional capabilities: FabricMem requires CANN >= 9.0 and HDK >= 25.5; HixlCS (`version: "1.3"`) requires CANN >= 9.1.0 and HDK >= 25.5.0.
+- **Device buffers**: allocate via `platform.alloc_p2p_device(nbytes)` and keep the returned tensor alive so it retains ownership of its dedicated NPU memory pool (needed for HCCS IPC registration).
+- **Host buffers**: allocate via `platform.alloc_pinned_host(nbytes)`, which defaults to pinned memory (`aclrtMallocHost`) on Atlas A2/A3 and plain `malloc` on Ascend 950. Override with `VERL_P2P_HOST_ALLOC=pinned|malloc`.
+- **Transport options**: default HCCS supports remote device buffers (and local Host to remote device on A3). On Atlas A2/A3, same-server remote Host transfers over RoCE require `HCCL_INTRA_ROCE_ENABLE=1` (and `HCCL_INTRA_PCIE_ENABLE=0` where required by HCCL) on both endpoints with reachable device RoCE links. On Atlas A3 supernodes, FabricMem can be enabled via `hixl_options={"EnableUseFabricMem": "1"}`.
+- **Ascend 950 Host RoCE**: on non-SuperPod Ascend 950 servers without UB topology files (e.g. Atlas 350 4P), when default `{"version":"1.3"}` initialization returns `PARAM_INVALID` (`103900`), `HixlEngine` automatically falls back to Host RoCE by selecting the PCIe/NUMA-affine RDMA NIC IPv4 (preferring the highest-rate active RoCE ports) and constructing `LocalCommRes` with `placement="host"`. Explicit configuration can also be supplied via `VERL_P2P_HIXL_OPTIONS`, `ASCEND_LOCAL_COMM_RES`, `ASCEND_GLOBAL_RESOURCE_CONFIG`, `VERL_P2P_HIXL_ROCE_IP`, or `VERL_P2P_HIXL_NIC_TOPO_PATH`.
+
 ## Environment Variables
+
+### Platform & Plugin Discovery
 
 | Variable | Description |
 |---|---|
 | `VERL_PLATFORM` | Override auto-detection (e.g. `cuda`, `npu`, `metax`, `xpu`, `mlu`) |
-| `VERL_USE_EXTERNAL_PLUGINS` | Control entry_points discovery: `auto` (default), `none`, or comma-separated names |
+| `VERL_USE_EXTERNAL_MODULES` | Comma-separated Python modules imported at startup for plugin registration |
+| `VERL_USE_EXTERNAL_PLUGINS` | Control `entry_points` discovery: `auto` (default), `none`, or comma-separated names |
+
+### P2P — General (Shared Across Backends)
+
+| Variable | Applies To | Description |
+|---|---|---|
+| `VERL_P2P_MAX_READ_BYTES` | All backends | Maximum bytes per RDMA descriptor before splitting (default: `536870912` / 512 MiB) |
+| `VERL_P2P_XFER_TIMEOUT` | `nixl`, `hixl` | Per-transfer timeout in seconds (default: `300`) |
+| `VERL_P2P_HOST` | `hixl`, `loopback` | Host IP advertised/bound by the engine (auto-detected for `hixl`; `127.0.0.1` for `loopback`) |
+
+### P2P — NIXL / UCX (CUDA & ROCm)
+
+| Variable | Description |
+|---|---|
+| `UCX_NET_DEVICES` | Explicit RDMA NIC(s) for UCX; when unset (along with `UCX_TLS`), `configure_ucx()` automatically binds the nearest usable PCIe/NUMA NIC per rank |
+| `UCX_TLS` | Explicit UCX transports; when unset and no usable mapped RDMA NIC is found, `configure_ucx()` falls back to `cuda_copy,cuda_ipc,sm,tcp` |
+
+### P2P — HIXL (Ascend NPU)
+
+| Variable | Category | Description |
+|---|---|---|
+| `VERL_P2P_CONNECT_TIMEOUT` | Lifecycle | Link connect/disconnect timeout in seconds (default: `60`) |
+| `VERL_P2P_HIXL_ORPHAN_DRAIN` | Lifecycle | Extra seconds to drain an abandoned request after timeout or cancellation (default: `5`) |
+| `VERL_P2P_HOST_ALLOC` | Memory | Override `PlatformNPU.alloc_pinned_host()` mode: `pinned` (`aclrtMallocHost`) or `malloc` (default: `pinned` on A2/A3, `malloc` on Ascend 950) |
+| `VERL_P2P_HIXL_OPTIONS` | Transport | JSON object of default options forwarded to `Hixl.initialize()` (overridden by explicit `hixl_options`) |
+| `ASCEND_LOCAL_COMM_RES` | Transport | Standard Ascend `LocalCommRes` JSON override (compatible with Mooncake and vLLM-Ascend) |
+| `ASCEND_GLOBAL_RESOURCE_CONFIG` | Transport | Standard Ascend `GlobalResourceConfig` JSON override (compatible with Mooncake and vLLM-Ascend) |
+| `VERL_P2P_HIXL_ROCE_IP` | Host RoCE | Explicit Host RoCE IPv4 used as `comm_id` when constructing `LocalCommRes` |
+| `VERL_P2P_HIXL_NIC_TOPO_PATH` | Host RoCE | Path to a HIXL/Mooncake NIC topology JSON (`{"npu:<id>": [["<nic>"], []]}`) for Host RoCE NIC binding |
+| `VERL_P2P_HIXL_NET_INSTANCE_ID` | Host RoCE | `net_instance_id` used for auto-generated Host RoCE `LocalCommRes` (default: `cluster_0`) |
+| `HCCL_INTRA_ROCE_ENABLE` | Legacy RoCE | Set to `1` to enable intra-node RoCE on Atlas A2/A3 for Host memory transfers (CANN < 9.2 / non-`hixl_cs`) |
+| `VERL_P2P_HIXL_HOST_ONLY` | Testing | Set to `1` to force Host-RoCE-only mode in `test_p2p_contract_on_gpu.py` (skipping Device HBM cases; auto-probed on Ascend 950 by default) |
 
 ## Backward Compatibility
 
-`verl/utils/device.py` is preserved as a thin wrapper. All existing imports
-like `from verl.utils.device import get_device_name` continue to work — they
+`verl/utils/distributed/device.py` is preserved as a thin wrapper. All existing imports
+like `from verl.utils.distributed.device import get_device_name` continue to work — they
 now delegate to `get_platform()` internally.
 
-Key utility functions in `verl/utils/device.py`:
+Key utility functions in `verl/utils/distributed/device.py`:
 
 - `get_device_name()` → `get_platform().device_name`
 - `get_vendor()` → `get_platform().vendor_name`

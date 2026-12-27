@@ -22,9 +22,8 @@ from transformers import AutoTokenizer
 from verl import DataProto
 from verl.experimental.reward_loop.reward_manager import register as register_manager
 from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase
-from verl.utils.ray_utils import get_event_loop
-from verl.utils.reward_score import default_compute_score
-from verl.workers.reward_manager import register as register_manager_legacy
+from verl.experimental.reward_loop.reward_score import default_compute_score
+from verl.utils.distributed.ray_utils import get_event_loop
 
 logger = logging.getLogger(__file__)
 
@@ -170,7 +169,6 @@ class AsyncTokenBucket:
 
 
 @register_manager("rate_limited")
-@register_manager_legacy("rate_limited")
 class RateLimitedRewardManager(RewardManagerBase):
     """Reward manager with rate limiting for API-based reward functions.
 
@@ -248,7 +246,7 @@ class RateLimitedRewardManager(RewardManagerBase):
     See Also:
         - AsyncTokenBucket: Token bucket implementation for rate limiting
         - RewardManagerBase: Base class for reward managers
-        - verl.utils.reward_score.default_compute_score: Default scoring function
+        - verl.experimental.reward_loop.reward_score.default_compute_score: Default scoring function
     """
 
     # Class-level state for global rate limiting

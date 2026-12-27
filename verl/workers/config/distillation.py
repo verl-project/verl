@@ -18,11 +18,16 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from verl.base_config import BaseConfig
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 from .rollout import RolloutConfig
 
-__all__ = ["DistillationLossConfig", "DistillationTeacherModelConfig", "DistillationConfig"]
+__all__ = [
+    "DistillationLossConfig",
+    "DistillationTrainerParallelismConfig",
+    "DistillationTeacherModelConfig",
+    "DistillationConfig",
+]
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -45,9 +50,14 @@ class DistillationLossConfig(BaseConfig):
     log_prob_min_clamp (float, optional):
         Minimum value to clamp log probabilities for stability, e.g., log q - log p where p or q are
         very close to zero. If None, no clamping is applied.
+    tail_mass_eps (float):
+        Minimum student probability mass assigned to the aggregate tail bucket for
+        ``forward_kl_topk_tail`` numerical stability.
     use_policy_gradient (bool):
         Whether to incorporate distillation loss as a reward, as done
-        by https://thinkingmachines.ai/blog/on-policy-distillation/. Recommended to use loss_mode=k1.
+        by https://thinkingmachines.ai/blog/on-policy-distillation/. Use loss_mode=k1 or kl for
+        reverse-KL policy gradients. The non-negative single-token losses abs, mse, k2, k3,
+        and low_var_kl are rejected in this mode.
         Otherwise, distillation loss is directly backpropagated as a supervised loss,
         as in https://arxiv.org/abs/2306.13649. Recommended to use loss_mode=k3 or forward_kl_topk.
     policy_loss_mode (str):
@@ -68,9 +78,10 @@ class DistillationLossConfig(BaseConfig):
     distillation_loss_coef: float = 1.0
     loss_max_clamp: Optional[float] = 10.0
     log_prob_min_clamp: Optional[float] = -10.0
+    tail_mass_eps: float = 1e-6
 
     # Chunked top-K log-probs (opt-in, avoids [B, T, V] log_softmax buffer
-    # at long context). Only consumed by ``loss_mode='forward_kl_topk'``.
+    # at long context). Consumed by teacher-top-k forward KL loss modes.
     # Default ``False`` to preserve short-context performance (chunked path
     # has ~6x time overhead at N=14K, V=152K). Set ``True`` when hitting OOM
     # at long context (>=64K tokens, V=152K) where the baseline path OOMs.
@@ -81,7 +92,7 @@ class DistillationLossConfig(BaseConfig):
     # overhead (saved-tensor total stays constant either way).
     chunked_topk_chunk_size: int = 4096
 
-    use_policy_gradient: bool = True
+    use_policy_gradient: bool = False
     policy_loss_mode: str = "vanilla"
     clip_ratio: float = 0.2
     clip_ratio_low: float = 0.2
@@ -98,6 +109,7 @@ class DistillationLossConfig(BaseConfig):
     loss_settings: Optional[dict] = None
 
     def __post_init__(self):
+        """Resolve the loss settings and validate the selected update mode."""
         self._mutable_fields.add("loss_settings")
         from verl.trainer.distillation.losses import DistillationLossSettings, get_distillation_loss_settings
 
@@ -109,19 +121,74 @@ class DistillationLossConfig(BaseConfig):
                 f"but got {self.policy_loss_mode}."
             )
 
-        if self.use_policy_gradient and self.loss_mode == "forward_kl_topk":
+        if self.use_policy_gradient and self.loss_settings.use_topk:
             print(
-                "WARNING: forward_kl_topk is most effective as a supervised distillation loss "
+                f"WARNING: {self.loss_mode} is most effective as a supervised distillation loss "
                 "(use_policy_gradient=False). With policy gradient, the update uses only the sampled"
                 " token's logprob ∇logπ(a), so the top-k distributional signal (how non-sampled logits "
                 "should move) is largely unused."
             )
 
-        if not self.use_policy_gradient and self.loss_mode == "k1":
+        if self.use_policy_gradient and self.loss_mode in ("abs", "mse", "k2", "k3", "low_var_kl"):
             raise ValueError(
-                "Directly backpropagating k1 loss is incorrect since gradient of k1 loss"
-                " wrt model weights does not depend on teacher log probabilities."
+                f"Using {self.loss_mode} with use_policy_gradient=True does not give the reverse-KL policy gradient. "
+                "Use loss_mode='k1' or 'kl' for reverse-KL policy-gradient distillation."
             )
+
+        if not self.use_policy_gradient and self.loss_mode in ("k1", "kl"):
+            raise ValueError(
+                f"Directly backpropagating {self.loss_mode} loss is incorrect since its gradient"
+                " wrt model weights does not depend on teacher log probabilities."
+                " Set use_policy_gradient=True for k1 or kl."
+            )
+
+        if self.loss_mode == "forward_kl_topk_tail":
+            if self.log_prob_min_clamp is not None:
+                raise ValueError(
+                    "forward_kl_topk_tail requires log_prob_min_clamp=None. Clamping individual top-k "
+                    "log probabilities changes their probability mass and breaks the coarse-grained KL definition."
+                )
+            if not 0.0 < self.tail_mass_eps < 1.0:
+                raise ValueError(f"tail_mass_eps must be in (0, 1), but got {self.tail_mass_eps}.")
+
+
+@dataclass
+class DistillationTrainerParallelismConfig(BaseConfig):
+    """Static Lite teacher topology. Unset dimensions inherit the actor's Megatron layout."""
+
+    tensor_model_parallel_size: Optional[int] = None
+    pipeline_model_parallel_size: Optional[int] = None
+    context_parallel_size: Optional[int] = None
+    expert_model_parallel_size: Optional[int] = None
+    expert_tensor_parallel_size: Optional[int] = None
+    virtual_pipeline_model_parallel_size: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        for name, value in self.items():
+            if name.startswith("_") or value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer or None, got {value!r}.")
+
+    def resolve_lite(self, actor: BaseConfig, world_size: int) -> dict[str, int]:
+        """Validate both dense and expert rank layouts before creating any Lite groups."""
+
+        def dimension(name: str):
+            override = getattr(self, name)
+            return getattr(actor, name) if override is None else override
+
+        if dimension("virtual_pipeline_model_parallel_size") not in (None, 1):
+            raise ValueError("Trainer-colocated Lite teachers require VPP=1.")
+        tp = dimension("tensor_model_parallel_size")
+        pp = dimension("pipeline_model_parallel_size")
+        cp = dimension("context_parallel_size")
+        ep = dimension("expert_model_parallel_size")
+        etp = dimension("expert_tensor_parallel_size") or 1
+        if world_size % (tp * pp * cp):
+            raise ValueError(f"Teacher world size {world_size} must be divisible by TP*PP*CP ({tp}*{pp}*{cp}).")
+        if world_size % (etp * ep * pp):
+            raise ValueError(f"Teacher world size {world_size} must be divisible by ETP*EP*PP ({etp}*{ep}*{pp}).")
+        return dict(tp=tp, pp=pp, cp=cp, ep=ep, etp=etp, vpp=1)
 
 
 @dataclass
@@ -132,27 +199,34 @@ class DistillationTeacherModelConfig(BaseConfig):
         Identifier to route examples to the teacher model in multi-teacher setting.
     model_path (str, optional):
         Model path for the teacher model. Can be a local path or a Hugging Face model
-    inference (RolloutConfig):
-        Rollout configuration for the teacher model inference during distillation.
+    inference (RolloutConfig, optional):
+        Inference settings required for rollout-served teachers.
     num_replicas (int):
         Number of inference replicas of this teacher to launch. Each replica occupies
         `per_replica_world_size` GPUs (= inference.data_parallel_size *
         inference.tensor_model_parallel_size * inference.pipeline_model_parallel_size),
         so the teacher's total GPU footprint is
         `num_replicas * per_replica_world_size`.
+    trainer_parallelism (DistillationTrainerParallelismConfig, optional):
+        Per-teacher overrides of the actor's Megatron layout in trainer mode.
     """
 
     _mutable_fields = BaseConfig._mutable_fields | {"num_replicas", "key"}
 
     key: Optional[str] = None
     model_path: Optional[str] = None
-    inference: Optional[RolloutConfig] = None
+    inference: RolloutConfig = field(default_factory=RolloutConfig)
     num_replicas: Optional[int] = 0
+    trainer_parallelism: Optional[DistillationTrainerParallelismConfig] = None
+
+    def __post_init__(self) -> None:
+        # Hydra can pass the optional nested config as a mapping.
+        layout = self.trainer_parallelism
+        if layout is not None and not isinstance(layout, DistillationTrainerParallelismConfig):
+            object.__setattr__(self, "trainer_parallelism", DistillationTrainerParallelismConfig(**layout))
 
     @property
     def per_replica_world_size(self) -> int:
-        if self.inference is None:
-            raise ValueError("inference must be configured for a rollout-served distillation teacher.")
         return (
             self.inference.tensor_model_parallel_size
             * self.inference.data_parallel_size
@@ -172,8 +246,6 @@ class DistillationTeacherModelConfig(BaseConfig):
             raise ValueError("num_replicas must be specified for distillation teacher model config.")
 
     def validate_and_prepare_for_distillation(self, use_topk: bool, topk: Optional[int]) -> None:
-        if self.inference is None:
-            raise ValueError("inference must be configured when distillation.teacher_execution='rollout'.")
         # Prompt + Response from student are fed into teacher as context
         max_model_len = self.inference.max_model_len
         student_prompt_length = self.inference.prompt_length
@@ -238,7 +310,11 @@ class DistillationConfig(BaseConfig):
         Key to route examples to the appropriate teacher model in multi-teacher setups. Should correspond to a field in
         the data proto, e.g., data_source.
     distillation_loss (DistillationLossConfig):
-    Configuration for distillation loss settings.
+        Configuration for distillation loss settings.
+    teacher_execution (str):
+        Score on dedicated rollout servers or on the trainer ranks.
+    nonrouter (bool):
+        Have every trainer-colocated teacher score all rows before selecting by teacher_key.
 
     NOTE: The `teacher_model` entry is in the `teacher_models` dict by default.
     Since it is popped when other teacher entries are added, using `teacher_model` as
@@ -261,50 +337,30 @@ class DistillationConfig(BaseConfig):
     ```
     """
 
-    _mutable_fields = BaseConfig._mutable_fields | {
-        "teacher_models",
-        "n_gpus_per_node",
-        "nnodes",
-        "teacher_execution",
-        "nonrouter",
-    }
+    _mutable_fields = BaseConfig._mutable_fields | {"teacher_models", "n_gpus_per_node", "nnodes"}
 
     enabled: bool = False
-    # "rollout": score trajectories on dedicated vLLM/SGLang teacher resources.
-    # "trainer": score trajectories on the trainer's Megatron engine by swapping
-    # isomorphic teacher/student parameter snapshots between phases.
-    teacher_execution: str = "rollout"
     n_gpus_per_node: int = 0
     nnodes: int = 0
     teacher_models: dict[str, DistillationTeacherModelConfig] = field(default_factory=dict)
     teacher_key: str = "data_source"
-    # nonrouter: every sample is forwarded by ALL teachers (no routing at forward
-    # time); the trainer later selects which teacher log_prob to use by `teacher_key`.
-    nonrouter: bool = False
     distillation_loss: DistillationLossConfig = field(default_factory=DistillationLossConfig)
+    teacher_execution: str = "rollout"
+    nonrouter: bool = False
 
     def __post_init__(self):
         if not self.enabled:
             return
 
         if self.teacher_execution not in {"rollout", "trainer"}:
-            raise ValueError(
-                f"distillation.teacher_execution must be either 'rollout' or 'trainer', got {self.teacher_execution!r}."
-            )
+            raise ValueError(f"Expected teacher_execution='rollout' or 'trainer', got {self.teacher_execution!r}.")
 
         self.teacher_models = self._resolve_teacher_models()
         if self.teacher_execution == "trainer":
             if not self.nonrouter:
-                raise NotImplementedError(
-                    "Trainer-colocated distillation currently requires distillation.nonrouter=True."
-                )
+                raise NotImplementedError("Trainer-colocated distillation requires distillation.nonrouter=True.")
             if self.distillation_loss.loss_settings.use_topk:
-                raise NotImplementedError(
-                    "Trainer-colocated distillation currently supports sampled-token losses "
-                    "(for example k1), but not forward_kl_topk."
-                )
-            for teacher_model in self.teacher_models.values():
-                teacher_model.num_replicas = 0
+                raise NotImplementedError("Trainer-colocated distillation only supports sampled-token losses.")
             return
 
         teacher_world_size_sum = 0
@@ -324,39 +380,39 @@ class DistillationConfig(BaseConfig):
 
     def _resolve_teacher_models(self) -> dict[str, DistillationTeacherModelConfig]:
         assert "teacher_model" in self.teacher_models
-        if len(self.teacher_models) == 1:
-            teacher_model = self.teacher_models["teacher_model"]
-            if self.teacher_execution == "rollout":
-                # Single teacher occupies the entire teacher resource pool.
-                inference = teacher_model.inference
-                if inference is None:
-                    raise ValueError("inference must be configured when distillation.teacher_execution='rollout'.")
-                per_replica = (
-                    inference.tensor_model_parallel_size
-                    * inference.data_parallel_size
-                    * inference.pipeline_model_parallel_size
-                )
-                pool_size = self.n_gpus_per_node * self.nnodes
-                if pool_size % per_replica != 0:
-                    raise ValueError(
-                        f"Single teacher's per_replica_world_size ({per_replica}) must divide the distillation "
-                        f"resource pool size ({self.n_gpus_per_node=} * {self.nnodes=} = {pool_size})."
-                    )
-                teacher_model.num_replicas = pool_size // per_replica
-            else:
-                teacher_model.num_replicas = 0
-            # Keep an explicit routing key. Older single-teacher configs omit it,
-            # so retain "default" only as the backwards-compatible fallback.
-            if teacher_model.key is None:
-                teacher_model.key = "default"
-        else:
+        if len(self.teacher_models) > 1:
             # Multiple teachers: remove default single teacher config
             self.teacher_models.pop("teacher_model")
+        elif self.teacher_execution == "rollout":
+            # Single teacher occupies the entire teacher resource pool.
+            teacher_model = self.teacher_models["teacher_model"]
+            inference = teacher_model.inference
+            per_replica = (
+                inference.tensor_model_parallel_size
+                * inference.data_parallel_size
+                * inference.pipeline_model_parallel_size
+            )
+            pool_size = self.n_gpus_per_node * self.nnodes
+            if pool_size % per_replica != 0:
+                raise ValueError(
+                    f"Single teacher's per_replica_world_size ({per_replica}) must divide the distillation "
+                    f"resource pool size ({self.n_gpus_per_node=} * {self.nnodes=} = {pool_size})."
+                )
+            teacher_model.num_replicas = pool_size // per_replica
+            teacher_model.key = "default"
 
         # Teacher models dict is keyed by teacher_key instead of YAML entry name
         teacher_models = {}
         for teacher_config in self.teacher_models.values():
-            teacher_config = omega_conf_to_dataclass(teacher_config, dataclass_type=DistillationTeacherModelConfig)
+            if self.teacher_execution == "trainer":
+                # Structured conversion would require the unused rollout inference.name.
+                if not isinstance(teacher_config, DistillationTeacherModelConfig):
+                    teacher_config = DistillationTeacherModelConfig(**teacher_config)
+                teacher_config.num_replicas = 0
+                if len(self.teacher_models) == 1 and teacher_config.key is None:
+                    teacher_config.key = "default"
+            else:
+                teacher_config = omega_conf_to_dataclass(teacher_config, dataclass_type=DistillationTeacherModelConfig)
             teacher_config.check_configured()
             if teacher_config.key in teacher_models:
                 raise ValueError(f"Duplicate teacher key {teacher_config.key} found in teacher models.")

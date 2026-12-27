@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import asyncio
 import logging
 import os
 import time
@@ -30,12 +29,8 @@ from verl.checkpoint_engine.base import (
     merge_weight_chunks,
     split_weight_chunks,
 )
-from verl.utils.device import is_torch_npu_available
-from verl.utils.distributed import stateless_init_process_group
-from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
-
-if not is_torch_npu_available(check_device=False):
-    raise ImportError("HCCLCheckpointEngine is unavailable because the torch.npu module is not available.")
+from verl.utils.distributed.distributed import stateless_init_process_group
+from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -77,8 +72,7 @@ class BroadcastOperation:
         self.socket = socket
         self.topic = topic
 
-        loop = asyncio.get_running_loop()
-        self._task = loop.run_in_executor(None, self._run)
+        self._run()
 
     def _run(self):
         # broadcast tensor meta via zeromq PUB/SUB
@@ -99,7 +93,6 @@ class BroadcastOperation:
         Returns:
             dict[str, TensorMeta]: The bucket meta after broadcast.
         """
-        await self._task
         return self.metadata
 
 
@@ -152,7 +145,7 @@ class HCCLCheckpointEngine(CheckpointEngine):
         """Destroy the HCCL process group if rebuild_group is True."""
         if self.rebuild_group:
             if self.rank >= 0:
-                self.pyhccl.destroyComm(self.pyhccl.comm)
+                self.pyhccl.close()
                 self.pyhccl = None
             self.rank = None
             self.world_size = None

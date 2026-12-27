@@ -25,7 +25,7 @@ import math
 import pytest
 import torch
 
-from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY
+from verl.trainer.ppo.v1.streaming_dataloader import DAPO_FILTERED_REWARD_COUNTS_KEY
 from verl.trainer.ppo.v1.utils import MetricsAggregator
 
 
@@ -111,6 +111,14 @@ def test_rollout_probs_diff_valid_keeps_last():
     assert agg.get_aggregated_metrics()["training/rollout_probs_diff_valid"] == 0
 
 
+def test_rollout_logprobs_mismatch_count_sums():
+    # a token count: the gate needs the total over the aggregation window, not the mean per iteration.
+    agg = MetricsAggregator()
+    agg.add_step_metrics({"training/rollout_logprobs_mismatch_count": 0})
+    agg.add_step_metrics({"training/rollout_logprobs_mismatch_count": 3})
+    assert agg.get_aggregated_metrics()["training/rollout_logprobs_mismatch_count"] == 3
+
+
 def test_global_seqlen_minmax_diff_is_recomputed_from_aggregated_min_max():
     # minmax_diff must be recomputed as (aggregated max - aggregated min), not reduced by the
     # "max" substring heuristic over the per-iteration diffs.
@@ -182,7 +190,7 @@ def test_missing_key_in_some_iterations_uses_present_values():
 def test_dapo_filtered_reward_counts_survive_aggregation():
     """The {reward_value: count} breakdown must reach the logger via the aggregator.
 
-    ``ReplayBuffer.sample`` emits ``DAPO_FILTERED_REWARD_COUNTS_KEY`` as a dict; the trainer pops it
+    Sampling emits ``DAPO_FILTERED_REWARD_COUNTS_KEY`` as a dict; the trainer pops it
     from the aggregated metrics and feeds the wandb table. If the aggregator drops it (only scalars
     kept), the table is never populated in the real training loop.
     """

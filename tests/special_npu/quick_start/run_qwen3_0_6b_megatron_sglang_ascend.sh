@@ -46,6 +46,7 @@ DATA=(
 
 MODEL=(
     actor_rollout_ref.model.path="$MODEL_PATH"
+    actor_rollout_ref.model.use_fused_kernels=False
 )
 
 ACTOR=(
@@ -56,7 +57,6 @@ ACTOR=(
     actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=2
     actor_rollout_ref.actor.megatron.tensor_model_parallel_size=2
     actor_rollout_ref.actor.megatron.expert_model_parallel_size=1
-    actor_rollout_ref.actor.megatron.vanilla_mbridge=True
     actor_rollout_ref.actor.use_kl_loss=True
     actor_rollout_ref.actor.kl_loss_coef=0.001
     actor_rollout_ref.actor.kl_loss_type=low_var_kl
@@ -65,6 +65,7 @@ ACTOR=(
 
 ROLLOUT=(
     actor_rollout_ref.rollout.name=sglang
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.device=npu
     +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend="ascend"
     actor_rollout_ref.rollout.tensor_model_parallel_size=2
     actor_rollout_ref.rollout.gpu_memory_utilization=0.6
