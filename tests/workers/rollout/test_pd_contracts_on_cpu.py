@@ -423,7 +423,6 @@ def test_manager_registers_metrics_separately_from_request_routing(
             "replica_world_size",
             "_register_pool",
             "_register_pool_metrics",
-            "_launch_all",
             "_check_pool_absent",
             "_taken_ranks",
             "_commit_pool",
@@ -433,6 +432,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
         RLInsightLogger=types.SimpleNamespace(enabled=lambda: insight, register_rollout_metrics=register),
         update_prometheus_config_async=update_prometheus,
         _apply_kv_cache_pool_address=pool_address._apply_kv_cache_pool_address,
+        wait_for_replica_tasks=_load_functions(BASE_REPLICA, ["wait_for_replica_tasks"]).wait_for_replica_tasks,
     )
     default_metrics = _load_functions(
         BASE_REPLICA, ["get_metrics_server_endpoints"], "RolloutReplica"
@@ -486,7 +486,6 @@ def test_manager_registers_metrics_separately_from_request_routing(
         model_config=None,
         rollout_replica_class=make_replica,
         replica_world_size=methods.replica_world_size,
-        _launch_all=methods._launch_all,
         _register_pool=lambda name, replicas, rollout_config: methods._register_pool(
             manager, name, replicas, rollout_config
         ),
@@ -711,6 +710,7 @@ def _bind_replica_lifecycle(stub, path, owner):
         BASE_REPLICA,
         ["sleep_engines", "release_kv_cache_engines"],
         "RolloutReplica",
+        **vars(_load_functions(BASE_REPLICA, ["wait_for_replica_tasks", "_call_server"])),
     )
     for name in ("sleep_engines", "release_kv_cache_engines"):
         setattr(stub, name, types.MethodType(getattr(base, name), stub))

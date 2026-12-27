@@ -1067,6 +1067,72 @@ def test_disable_pool_unroutes_then_rejects_then_sleeps(in_process_manager, monk
     assert manager.global_load_balancer.get_all_servers() == []
 
 
+@pytest.mark.parametrize(
+    "method", ["abort_all_requests", "drain_requests", "disconnect_kv_transfer_peers", "sleep_engines"]
+)
+def test_failed_disable_waits_for_siblings_before_reenabling(in_process_manager, method):
+    """A slow replica must finish its shutdown step before the pool can be routed again."""
+    manager = in_process_manager
+    name = manager.HYBRID_POOL
+    calls = _record_pool(manager, name)
+    first, second = manager._pool(name).replicas
+    failed, release = asyncio.Event(), asyncio.Event()
+
+    async def fail(**kwargs):
+        failed.set()
+        raise RuntimeError("replica failed")
+
+    async def slow(**kwargs):
+        await release.wait()
+
+    setattr(first, method, fail)
+    setattr(second, method, slow)
+
+    async def scenario():
+        disable = asyncio.create_task(manager.disable_pool(name))
+        await failed.wait()
+        completed_steps = list(calls)
+        enable = asyncio.create_task(manager.enable_pool(name))
+        done, _ = await asyncio.wait({disable, enable}, timeout=0.05)
+        release.set()
+        with pytest.raises(RuntimeError, match="replica failed"):
+            await disable
+        await enable
+        assert not done
+        assert calls == completed_steps  # Do not advance to the next shutdown step.
+        assert sorted(manager.global_load_balancer.get_all_servers()) == ["addr-0", "addr-1"]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+@pytest.mark.parametrize("fail_on_submit", [False, True])
+@pytest.mark.parametrize(
+    "method,rpc",
+    [
+        ("abort_all_requests", "abort_all_requests"),
+        ("sleep_engines", "sleep"),
+        ("release_kv_cache_engines", "release_kv_cache"),
+    ],
+)
+def test_replica_waits_for_all_servers_on_failure(method, rpc, fail_on_submit):
+    async def scenario():
+        pending = asyncio.get_running_loop().create_future()
+        # A later RPC can fail either at submission or when its result is awaited.
+        failing = (Mock if fail_on_submit else AsyncMock)(side_effect=RuntimeError("server failed"))
+        servers = [
+            SimpleNamespace(**{rpc: SimpleNamespace(remote=submit)}) for submit in (Mock(return_value=pending), failing)
+        ]
+        operation = asyncio.create_task(getattr(RolloutReplica, method)(SimpleNamespace(servers=servers)))
+        done, _ = await asyncio.wait({operation}, timeout=0.05)
+        failing.assert_called_once()  # Still submit concurrently with the pending RPC.
+        pending.set_result(None)
+        with pytest.raises(RuntimeError, match="server failed"):
+            await operation
+        assert not done
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
 def test_enable_pool_adds_the_unrouted_servers_and_spares_the_routed_ones(in_process_manager):
     """``enable_pool`` routes only the servers that are missing. A server that
     stayed routed keeps its in-flight count, which adding it again would reset."""
