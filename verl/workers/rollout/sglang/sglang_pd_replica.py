@@ -187,6 +187,54 @@ class SGLangPDReplica(SGLangReplica):
             f"bootstrap_port={self._bootstrap_port}"
         )
 
+    def get_endpoint_descriptors(self, pool_name: str = "default") -> list[object]:
+        """Return typed handle-free descriptors for both prefill and decode engines."""
+        from verl.workers.rollout.service_contracts import EndpointDescriptor, EndpointState, ServerRole
+
+        prefill_addresses = [self._prefill_server_address] if self._prefill_server_address else []
+        if len(prefill_addresses) != len(self._prefill_servers):
+            raise RuntimeError("SGLang PD prefill endpoint descriptors are not ready")
+        if len(self._decode_server_addresses) != len(self._decode_servers):
+            raise RuntimeError("SGLang PD decode endpoint descriptors are not ready")
+        kv_endpoint = None
+        if self._prefill_server_address and self._bootstrap_port is not None:
+            if self._prefill_server_address.startswith("["):
+                host = self._prefill_server_address.rsplit("]:", 1)[0] + "]"
+            else:
+                host = self._prefill_server_address.rsplit(":", 1)[0]
+            kv_endpoint = f"{host}:{self._bootstrap_port}"
+        descriptors: list[EndpointDescriptor] = []
+        for index, address in enumerate(prefill_addresses):
+            descriptors.append(
+                EndpointDescriptor(
+                    server_id=address,
+                    role=ServerRole.PREFILL,
+                    pool_name=pool_name,
+                    replica_rank=self.replica_rank,
+                    state=EndpointState.READY,
+                    http_address=address,
+                    kv_endpoint=kv_endpoint,
+                    metadata={"pd_role": "prefill", "pd_index": index, "backend": "sglang"},
+                )
+            )
+        for index, address in enumerate(self._decode_server_addresses):
+            decode_meta: dict[str, object] = {"pd_role": "decode", "pd_index": index, "backend": "sglang"}
+            if kv_endpoint is not None:
+                decode_meta["bootstrap_endpoint"] = kv_endpoint
+            descriptors.append(
+                EndpointDescriptor(
+                    server_id=address,
+                    role=ServerRole.DECODE,
+                    pool_name=pool_name,
+                    replica_rank=self.replica_rank,
+                    state=EndpointState.READY,
+                    http_address=address,
+                    kv_endpoint=None,
+                    metadata=decode_meta,
+                )
+            )
+        return descriptors
+
     async def _release_bootstrap_port(self, worker, reservation_id: str, *, raise_on_failure: bool) -> None:
         """Give the bootstrap port back that ``launch_servers`` reserved on ``worker``.
 

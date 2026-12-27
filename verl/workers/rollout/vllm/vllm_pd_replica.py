@@ -304,6 +304,41 @@ class vLLMPDReplica(vLLMReplica):
             )
         return endpoints
 
+    def get_endpoint_descriptors(self, pool_name: str = "default") -> list[Any]:
+        """Return typed handle-free descriptors for both prefill and decode engines."""
+        from verl.workers.rollout.service_contracts import EndpointDescriptor, EndpointState, ServerRole
+
+        if len(self._prefill_server_addresses) != len(self._prefill_servers):
+            raise RuntimeError("PD prefill endpoint descriptors are not ready")
+        if len(self._decode_server_addresses) != len(self._decode_servers):
+            raise RuntimeError("PD decode endpoint descriptors are not ready")
+        descriptors: list[EndpointDescriptor] = []
+        for index, address in enumerate(self._prefill_server_addresses):
+            descriptors.append(
+                EndpointDescriptor(
+                    server_id=address,
+                    role=ServerRole.PREFILL,
+                    pool_name=pool_name,
+                    replica_rank=self.replica_rank,
+                    state=EndpointState.READY,
+                    http_address=address,
+                    metadata={"pd_role": "prefill", "pd_index": index, "backend": "vllm"},
+                )
+            )
+        for index, address in enumerate(self._decode_server_addresses):
+            descriptors.append(
+                EndpointDescriptor(
+                    server_id=address,
+                    role=ServerRole.DECODE,
+                    pool_name=pool_name,
+                    replica_rank=self.replica_rank,
+                    state=EndpointState.READY,
+                    http_address=address,
+                    metadata={"pd_role": "decode", "pd_index": index, "backend": "vllm"},
+                )
+            )
+        return descriptors
+
     @staticmethod
     def _is_ascend_platform() -> bool:
         """Follow Verl's existing NPU availability convention."""
