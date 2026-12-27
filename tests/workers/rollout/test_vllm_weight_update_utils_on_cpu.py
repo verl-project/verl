@@ -1508,3 +1508,115 @@ def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
     res_single = asyncio.run(server_single.collective_rpc("get_weight_ownership", timeout=5.0))
     assert res_single == [{"dp_rank": 0, "tp_rank": 0}]
     assert server_single.engine.direct_calls == [("get_weight_ownership", 5.0, (), None)]
+
+
+def test_rank_local_bake_scatters_full_moe_experts_and_fused_3d(tmp_path):
+    """Full-tensor experts (including unsqueeze/unbind and expanded 3-D fused MoE checkpoints)
+    land in ``plan.scatters`` without bloating ``plan.slices``."""
+    from safetensors.torch import save_file
+
+    from verl.workers.rollout import rank_local_bake as bake
+
+    class _MoeToyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # TP-sliced dense projection: local rank holds second half [2, 4] of [4, 4]
+            self.q_proj = torch.nn.Parameter(torch.zeros((2, 4), dtype=torch.bfloat16))
+            # Unsliced norm
+            self.norm = torch.nn.Parameter(torch.zeros((4,), dtype=torch.bfloat16))
+            # Norm with math transform (must NOT enter scatters)
+            self.gemma_norm = torch.nn.Parameter(torch.zeros((4,), dtype=torch.bfloat16))
+            # Local EP rank owns 2 of 4 logical experts: logical {1 -> slot 0, 3 -> slot 1}
+            self.w13 = torch.nn.Parameter(torch.zeros((2, 4, 4), dtype=torch.bfloat16))
+            self.w2 = torch.nn.Parameter(torch.zeros((2, 4, 2), dtype=torch.bfloat16))
+            self.expert_map = {1: 0, 3: 1}
+
+        def load_weights(self, weights):
+            for name, w in weights:
+                if name == "q_proj.weight":
+                    self.q_proj.data.copy_(w.narrow(0, 2, 2))
+                elif name == "norm.weight":
+                    self.norm.data.copy_(w)
+                elif name == "gemma_norm.weight":
+                    self.gemma_norm.data.copy_(w + 1)
+                elif ".mlp.experts." in name and name.endswith(".weight"):
+                    parts = name.split(".")
+                    eid = int(parts[-3])
+                    proj = parts[-2]
+                    # Mirror vLLM routed_experts.py: unsqueeze(0).unbind() + narrow + copy_
+                    for idx, lw in enumerate(w.unsqueeze(0).unbind(), start=eid):
+                        local_id = self.expert_map.get(idx)
+                        if local_id is None:
+                            continue
+                        if proj == "gate_proj":
+                            self.w13.data[local_id, :2, :].copy_(lw.narrow(0, 0, 2))
+                        elif proj == "up_proj":
+                            self.w13.data[local_id, 2:, :].copy_(lw.narrow(0, 0, 2))
+                        elif proj == "down_proj":
+                            self.w2.data[local_id].copy_(lw.narrow(1, 0, 2))
+                elif name.endswith(".mlp.experts.gate_up_proj"):
+                    # Direct 3-D unbind fails _BoxFake so bake() falls back to expanded 2-D names
+                    for _ in w.unbind(0):
+                        pass
+
+    save_file(
+        {
+            "q_proj.weight": torch.zeros((4, 4), dtype=torch.bfloat16),
+            "norm.weight": torch.zeros((4,), dtype=torch.bfloat16),
+            "gemma_norm.weight": torch.zeros((4,), dtype=torch.bfloat16),
+            "model.layers.0.mlp.experts.gate_up_proj": torch.zeros((4, 4, 4), dtype=torch.bfloat16),
+            "model.layers.0.mlp.experts.down_proj": torch.zeros((4, 4, 2), dtype=torch.bfloat16),
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+
+    model = _MoeToyModel()
+    plan = bake.bake(model, str(tmp_path))
+
+    # Only the strict TP sub-box is advertised in plan.slices
+    assert list(plan.slices.keys()) == ["q_proj.weight"]
+
+    # Local scatters include TP slice, unsliced norm, and ONLY this rank's local expanded experts
+    expected_scatters = {
+        "q_proj.weight",
+        "norm.weight",
+        "model.layers.0.mlp.experts.1.gate_proj.weight",
+        "model.layers.0.mlp.experts.1.up_proj.weight",
+        "model.layers.0.mlp.experts.1.down_proj.weight",
+        "model.layers.0.mlp.experts.3.gate_proj.weight",
+        "model.layers.0.mlp.experts.3.up_proj.weight",
+        "model.layers.0.mlp.experts.3.down_proj.weight",
+    }
+    assert set(plan.scatters.keys()) == expected_scatters
+    assert "gemma_norm.weight" not in plan.scatters
+
+    # Verify apply() copies bit-exactly and returns only non-scattered weights
+    q_slice = torch.arange(8, dtype=torch.bfloat16).view(2, 4)
+    norm_val = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.bfloat16)
+    e1_gate = torch.full((2, 4), 11.0, dtype=torch.bfloat16)
+    e1_up = torch.full((2, 4), 12.0, dtype=torch.bfloat16)
+    e1_down = torch.full((4, 2), 13.0, dtype=torch.bfloat16)
+    e3_gate = torch.full((2, 4), 31.0, dtype=torch.bfloat16)
+    gemma_val = torch.full((4,), 2.0, dtype=torch.bfloat16)
+
+    rest = bake.apply(
+        model,
+        plan,
+        [
+            ("q_proj.weight", q_slice),
+            ("norm.weight", norm_val),
+            ("model.layers.0.mlp.experts.1.gate_proj.weight", e1_gate),
+            ("model.layers.0.mlp.experts.1.up_proj.weight", e1_up),
+            ("model.layers.0.mlp.experts.1.down_proj.weight", e1_down),
+            ("model.layers.0.mlp.experts.3.gate_proj.weight", e3_gate),
+            ("gemma_norm.weight", gemma_val),
+        ],
+    )
+    assert [n for n, _ in rest] == ["gemma_norm.weight"]
+    assert torch.equal(model.q_proj.data, q_slice)
+    assert torch.equal(model.norm.data, norm_val)
+    assert torch.equal(model.w13.data[0, :2, :], e1_gate)
+    assert torch.equal(model.w13.data[0, 2:, :], e1_up)
+    assert torch.equal(model.w2.data[0], e1_down)
+    assert torch.equal(model.w13.data[1, :2, :], e3_gate)
+    assert plan._params_cache is not None and plan._params_cache[0] == id(model)
