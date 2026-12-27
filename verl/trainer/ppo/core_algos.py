@@ -727,8 +727,6 @@ def compute_turn_rloo_advantage(
     device = mask.device
     turn = starts.cumsum(1) - 1 + torch.tensor(offsets, device=device)[:, None]
     rewards = token_level_rewards.new_tensor(process)
-    if not torch.isfinite(rewards).all():
-        raise ValueError("turn_scores must be finite")
     # A reward-model score can sit on a trailing tool token. Attach it to the final action,
     # independently of the token mask, without discarding KL penalties on earlier outputs.
     outcomes = batch.get("token_level_scores")
@@ -739,6 +737,9 @@ def compute_turn_rloo_advantage(
         active = num_turns > 0
         rewards[active, num_turns[active] - 1] += outcomes[final_rows].sum(1)[active]
     returns = rewards.flip(1).cumsum(1).flip(1)
+    # Check only contributions used by this estimator, before mixing independent sessions.
+    if not torch.isfinite(returns).all():
+        raise ValueError("turn_scores, terminal scores and token penalties must yield finite returns")
 
     # Center realized returns, never a sum of baselines up to this sample's stopping time.
     reached = torch.arange(width, device=device) < num_turns[:, None]

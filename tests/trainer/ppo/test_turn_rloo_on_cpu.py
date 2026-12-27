@@ -95,6 +95,23 @@ def test_invalid_turn_scores_fail_closed(bad):
         compute_advantage(data, adv_estimator="turn_rloo")
 
 
+@pytest.mark.parametrize(
+    "field, token, value", [("token_level_scores", 1, float("nan")), ("token_level_rewards", 0, float("inf"))]
+)
+def test_nonfinite_outcome_or_penalty_cannot_contaminate_peers(field, token, value):
+    data = _data(["a", "a"], [[1, 0], [1, 0]], [[0, 1], [0, 2]], [[], []])
+    data.batch[field][0, token] = value
+    with pytest.raises(ValueError, match="finite"):
+        compute_advantage(data, adv_estimator="turn_rloo")
+
+
+def test_unused_padding_penalty_does_not_invalidate_a_session():
+    data = _data(["a", "a"], [[1, 0], [1, 0]], [[0, 1], [0, 2]], [[], []])
+    data.batch["token_level_rewards"][0, 1] = float("nan")
+    result = compute_advantage(data, adv_estimator="turn_rloo")
+    assert result.batch["advantages"].tolist() == [[-1, 0], [1, 0]]
+
+
 @pytest.mark.parametrize("last_output", [0, 2])
 def test_missing_or_duplicate_session_output_is_rejected(last_output):
     data = _data(["x", "x"], [[1], [1]], [[1], [1]], [[], []])
