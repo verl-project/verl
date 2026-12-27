@@ -318,3 +318,28 @@ async def test_resumed_topk_joins_once_per_field(monkeypatch, budget):
     assert fields["response_topk_log_probs"].tolist() == [[-i] for i in expected]
     assert fields["response_support_complete"].tolist() == [False, True, False] + [True] * (len(expected) - 2)
     assert len(joins) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tokens", [[], [7]])
+async def test_single_topk_result_preserves_empty_heads(monkeypatch, tokens):
+    from verl.workers.rollout import llm_server
+    from verl.workers.rollout.replica import TokenOutput
+
+    ids = np.array([[7, 8]], dtype=np.int32)[: len(tokens)]
+    scores = np.array([[-0.2, -1.7]], dtype=np.float32)[: len(tokens)]
+
+    async def generate(*args, **kwargs):
+        return TokenOutput(
+            token_ids=tokens,
+            stop_reason="completed",
+            extra_fields={"response_topk_ids": ids, "response_topk_log_probs": scores},
+        )
+
+    monkeypatch.setattr(llm_server.LLMServerClient, "generate", generate)
+    client = llm_server.FullyAsyncLLMServerClient(config=SimpleNamespace())
+    result = await client.generate(request_id="req", prompt_ids=[0], sampling_params={})
+    fields = result.extra_fields
+    np.testing.assert_array_equal(fields["response_topk_ids"], ids, strict=True)
+    np.testing.assert_array_equal(fields["response_topk_log_probs"], scores, strict=True)
+    assert fields["response_support_complete"].tolist() == [False] * len(tokens)
