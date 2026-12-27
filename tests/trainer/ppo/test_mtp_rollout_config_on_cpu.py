@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from pathlib import Path
 
 import pytest
 from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
 
 from verl.trainer.utils.config import _validate_mtp_rollout_config, validate_config
 
@@ -146,3 +148,38 @@ def test_mtp_rollout_uses_effective_backend_load_format(backend, top_level, over
         assert expected_key in str(exc_info.value)
     else:
         validate_config(cfg, use_reference_policy=True, use_critic=False)
+
+
+@pytest.mark.parametrize(
+    "target_format, draft_config, rejected",
+    [
+        ("auto", {"load_format": "dummy"}, True),
+        ("dummy", {"load_format": "auto"}, False),
+        ("dummy", {}, False),
+        ("dummy", None, True),
+    ],
+)
+@pytest.mark.parametrize("as_json", [False, True])
+def test_vllm_mtp_uses_draft_load_config_before_target(target_format, draft_config, rejected, as_json):
+    cfg = _compose_ppo_config(
+        "dp",
+        [
+            "actor_rollout_ref.rollout.name=vllm",
+            "actor_rollout_ref.model.mtp.enable=true",
+            "actor_rollout_ref.model.mtp.enable_rollout=true",
+            f"actor_rollout_ref.rollout.load_format={target_format}",
+        ],
+    )
+    key = "actor_rollout_ref.rollout.engine_kwargs.vllm.speculative_config"
+    spec = {"draft_load_config": draft_config}
+    OmegaConf.update(cfg, key, json.dumps(spec) if as_json else spec, force_add=True)
+
+    if rejected:
+        with pytest.raises(ValueError, match="load_format='dummy'") as exc_info:
+            _validate_mtp_rollout_config(cfg)
+        expected_key = (
+            f"{key}.draft_load_config.load_format" if draft_config else "actor_rollout_ref.rollout.load_format"
+        )
+        assert expected_key in str(exc_info.value)
+    else:
+        _validate_mtp_rollout_config(cfg)

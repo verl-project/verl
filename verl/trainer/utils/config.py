@@ -13,6 +13,8 @@
 # limitations under the License.
 """PPO trainer configuration validation helpers."""
 
+import json
+from collections.abc import Mapping
 from typing import Any, Literal, get_args
 
 from omegaconf import DictConfig, OmegaConf
@@ -107,6 +109,16 @@ def _resolve_effective_rollout_load_format(rollout: Any) -> tuple[Any, str | Non
     rollout_name = rollout.get("name")
     engine_kwargs = rollout.get("engine_kwargs") or {}
     backend_kwargs = (engine_kwargs.get(rollout_name) if rollout_name else None) or {}
+    if rollout_name == "vllm":
+        spec = backend_kwargs.get("speculative_config")
+        if isinstance(spec, str):
+            spec = json.loads(spec)
+        draft = spec.get("draft_load_config") if isinstance(spec, Mapping) else None
+        if isinstance(draft, Mapping):
+            # vLLM builds a separate LoadConfig (default "auto") even for an empty mapping.
+            key = "actor_rollout_ref.rollout.engine_kwargs.vllm.speculative_config.draft_load_config.load_format"
+            return draft.get("load_format", "auto"), key
+
     if "load_format" not in backend_kwargs:
         return load_format, None
     override = backend_kwargs.get("load_format")
