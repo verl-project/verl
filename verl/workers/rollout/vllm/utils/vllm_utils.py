@@ -157,6 +157,39 @@ def get_vision_placeholder_token_ids(processor) -> list[int]:
     return token_ids
 
 
+@contextmanager
+def _checkpoint_layout_for_bake(model: torch.nn.Module):
+    """Temporarily view PWAL-relaid-out parameters in checkpoint layout during rank_local_bake.
+
+    No-op when ``begin_direct_reload`` is already active (colocated ``apply``) or when the model
+    has no recorded checkpoint layouts. Ensures standalone ``get_weight_ownership`` RPCs see the
+    same checkpoint layout as reload time (e.g. Ascend FusedMoE weights transposed by PWAL).
+    """
+    try:
+        from vllm.model_executor.model_loader.reload.direct import _checkpoint_views, direct_reload_active
+    except ImportError:
+        yield
+        return
+
+    if direct_reload_active(model) or not hasattr(model, "_ckpt_param_names"):
+        yield
+        return
+
+    views = _checkpoint_views(model)
+    if not views:
+        yield
+        return
+
+    saved = [(t, t.data) for t, _ in views]
+    try:
+        for t, view in views:
+            t.data = view
+        yield
+    finally:
+        for t, orig in saved:
+            t.data = orig
+
+
 class vLLMColocateWorkerExtension:
     """
     The class for vLLM's worker to inherit from, in the colocate setting.
@@ -500,10 +533,11 @@ class vLLMColocateWorkerExtension:
                     received_engram = True
                 self._update_weights(weights, peft_config=None, base_sync_done=False)
 
-            # Bind rollout layout before entering _weight_reload_context() so rank_local_bake dry-run
-            # probes do not run inside vLLM's direct-reload parameter load tracking.
-            receiver.bind_layout(self._get_sharded_p2p_layout)
             with torch.no_grad(), self._weight_reload_context() as copy_bucket_views:
+                # Bind rollout layout inside _weight_reload_context() so rank_local_bake dry-run
+                # probes see checkpoint-layout parameter views after start_reload() (e.g. Ascend
+                # FusedMoE weights that process_weights_after_loading transposes in runtime layout).
+                receiver.bind_layout(self._get_sharded_p2p_layout)
                 receiver.apply(
                     device=device,
                     on_bucket=on_bucket,
@@ -656,7 +690,8 @@ class vLLMColocateWorkerExtension:
             ):
                 from verl.workers.rollout import rank_local_bake
 
-                self._rank_local_plan = rank_local_bake.bake(self.model_runner.model, cfg.model_config.model)
+                with _checkpoint_layout_for_bake(self.model_runner.model):
+                    self._rank_local_plan = rank_local_bake.bake(self.model_runner.model, cfg.model_config.model)
         return self._rank_local_plan
 
     def _has_unpreserved_device_engram(self) -> bool:

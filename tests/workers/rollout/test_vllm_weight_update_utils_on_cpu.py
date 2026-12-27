@@ -1680,3 +1680,46 @@ def test_rank_local_bake_single_pass_tainted_and_recovery():
     p3 = bake.bake(m3, manifest)
     assert set(p3.scatters) == {"a.weight", "c.weight"}
     assert "b.weight" in p3.errors
+
+
+def test_checkpoint_layout_for_bake_restores_transposed_views():
+    pytest.importorskip("vllm.model_executor.model_loader.reload.direct")
+    from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout
+
+    from verl.workers.rollout import rank_local_bake as bake
+    from verl.workers.rollout.vllm.utils.vllm_utils import _checkpoint_layout_for_bake
+
+    class _TransposedMoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # Checkpoint layout: [2, 6, 4]; PWAL will transpose to [2, 4, 6].
+            self.w2 = torch.nn.Parameter(torch.arange(48, dtype=torch.bfloat16).reshape(2, 6, 4))
+
+        def load_weights(self, weights):
+            for name, w in weights:
+                if name == "e0.down":
+                    self.w2.data[0].copy_(w)
+
+    model = _TransposedMoE()
+    record_checkpoint_layout(model)
+    # Simulate vllm-ascend PWAL transposing the parameter storage in place.
+    transposed = model.w2.data.transpose(-2, -1).contiguous()
+    model.w2.data = transposed
+    assert tuple(model.w2.shape) == (2, 4, 6)
+
+    # Without _checkpoint_layout_for_bake, dry-run against transposed shape misses scatter.
+    p_transposed = bake.bake(model, {"e0.down": [6, 4]})
+    assert "e0.down" not in p_transposed.scatters
+
+    # With _checkpoint_layout_for_bake, standalone bake sees checkpoint layout [2, 6, 4]
+    # and restores runtime layout [2, 4, 6] upon exit.
+    with _checkpoint_layout_for_bake(model):
+        assert tuple(model.w2.shape) == (2, 6, 4)
+        p_ckpt = bake.bake(model, {"e0.down": [6, 4]})
+    assert "e0.down" in p_ckpt.scatters
+    assert tuple(model.w2.shape) == (2, 4, 6)
+
+    # When direct_reload_active is True, _checkpoint_layout_for_bake is a no-op.
+    model._direct_reload_begun = True
+    with _checkpoint_layout_for_bake(model):
+        assert tuple(model.w2.shape) == (2, 4, 6)

@@ -535,6 +535,44 @@ def test_vllm_worker_extension_layerwise_reload_clones_views_and_disables_layout
     assert rx.apply_kwargs["clone_device_views"] is False
 
 
+def test_vllm_worker_extension_binds_layout_inside_reload_context():
+    from contextlib import contextmanager
+
+    pytest.importorskip("vllm")
+    from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtension
+
+    events: list[str] = []
+
+    @contextmanager
+    def _reload_ctx():
+        events.append("enter_reload")
+        try:
+            yield False
+        finally:
+            events.append("exit_reload")
+
+    ext = object.__new__(vLLMColocateWorkerExtension)
+    ext._is_engram_model = False
+    ext._ensure_device = lambda: torch.device("cpu")
+    ext._weight_reload_context = _reload_ctx
+    ext._get_sharded_p2p_layout = lambda: (events.append("get_layout") or None)
+    ext._sync_engram_weights_if_needed = lambda **kw: None
+    ext._update_weights = lambda *a, **kw: None
+
+    class _OrderReceiver:
+        def bind_layout(self, fn):
+            events.append("bind_layout")
+            fn()
+
+        def apply(self, **kwargs):
+            events.append("apply")
+
+    ext._sharded_p2p_receiver = _OrderReceiver()
+    env = ext.sharded_p2p_rpc("apply", {"global_steps": 1})
+    assert env == {"ok": True, "result": None}
+    assert events == ["enter_reload", "bind_layout", "get_layout", "apply", "exit_reload"]
+
+
 def test_direct_sharded_p2p_omitted_global_steps_uses_shared_monotonic_sync_id():
     srv0 = _FakeRolloutServer("s0", world_size=2)
     reps = [_FakeReplica(srv0, RolloutMode.STANDALONE)]
