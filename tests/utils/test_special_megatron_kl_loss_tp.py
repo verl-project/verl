@@ -33,6 +33,9 @@ from verl.trainer.distillation.fsdp.losses import (  # noqa: E402
     compute_forward_kl_topk as compute_forward_kl_topk_ref,
 )
 from verl.trainer.distillation.megatron.losses import (  # noqa: E402
+    _VocabParallelKLDivergence,
+)
+from verl.trainer.distillation.megatron.losses import (
     compute_forward_kl_topk as compute_forward_kl_topk_vp,
 )
 from verl.utils.distributed.distributed import (  # noqa: E402
@@ -266,6 +269,40 @@ class TestVocabParallelKLDivergence:
         if self.local_rank == 0:
             print(f"[PASS] VP tail-aware KL correctness verified for test case {self.test_case_idx}")
 
+    def verify_workspace(self):
+        """A second FP32 vocabulary shard must not be live during the truncated KL forward."""
+        rows, shard_size = 512, 16384
+        logits = torch.randn(1, rows, shard_size, dtype=torch.bfloat16, device=self.device, requires_grad=True)
+        # Include a real local index zero, a repeated id and an underflowing probability.
+        ids = torch.tensor([0, shard_size, 0, 1], device=self.device).expand(1, rows, -1).contiguous()
+        teacher = torch.full(ids.shape, -3.0, device=self.device)
+        with torch.no_grad():
+            logits[..., 1] = -200
+        original = logits.detach().clone()
+
+        device = get_torch_device()
+        if self.device.type == "cuda":
+            device.reset_peak_memory_stats()
+            before = device.memory_allocated()
+        loss, *_ = _VocabParallelKLDivergence.apply(logits, teacher, ids, None, False, 1e-6)
+        if self.device.type == "cuda":
+            assert device.max_memory_allocated() - before < 2 * logits.numel() * 4
+
+        shards = [torch.empty_like(logits) for _ in range(self.world_size)]
+        dist.all_gather(shards, original, group=self.group)
+        full = torch.cat(shards, dim=-1).float().requires_grad_()
+        selected = full.log_softmax(dim=-1).gather(-1, ids)
+        ref = (teacher.exp() * (teacher - selected)).sum(dim=-1)
+        torch.testing.assert_close(loss, ref)
+        # An in-place backward would scale the saved derivative twice.
+        for scale in (0.0, -0.37):
+            weight = torch.full_like(loss, scale)
+            (grad,) = torch.autograd.grad(loss, logits, weight, retain_graph=True)
+            (expected,) = torch.autograd.grad(ref, full, weight, retain_graph=True)
+            local = expected.chunk(self.world_size, dim=-1)[self.local_rank]
+            torch.testing.assert_close(grad, local.to(grad.dtype), atol=1e-10, rtol=0.01)
+        torch.testing.assert_close(logits, original, atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     assert int(os.environ.get("WORLD_SIZE", 1)) > 1, (
@@ -282,5 +319,6 @@ if __name__ == "__main__":
             test.initialize(test_case_idx)
             test.verify_correctness()
             test.verify_tail_aware_correctness()
+        test.verify_workspace()
     finally:
         test.shutdown()
