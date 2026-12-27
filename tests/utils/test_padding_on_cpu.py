@@ -237,6 +237,85 @@ def test_padding_roundtrip():
     torch.testing.assert_close(recovered, expected)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_response_padding_keeps_predictions_and_gradients_in_their_own_row(nested):
+    """Keep the last prompt prediction and exclude each row's final token, even for empty responses."""
+    prompts = [2, 1, 4]
+    responses = [2, 0, 3]
+    width = 4
+    offsets = torch.tensor([0, 4, 5, 12])
+    raw = torch.arange(12 * 6, dtype=torch.float32).view(12, 2, 3)
+    raw[[3, 4, 11]] = torch.nan
+    values = raw.transpose(1, 2).requires_grad_()
+
+    if nested:
+        data = TensorDict(
+            {
+                "prompts": torch.nested.nested_tensor([torch.zeros(n) for n in prompts], layout=torch.jagged),
+                "responses": torch.nested.nested_tensor([torch.zeros(n) for n in responses], layout=torch.jagged),
+            },
+            batch_size=[3],
+        )
+        tu.assign_non_tensor(data, max_response_len=width)
+        packed = torch.nested.nested_tensor_from_jagged(values, offsets)
+    else:
+        prompt_mask = torch.arange(4) >= 4 - torch.tensor(prompts)[:, None]
+        response_mask = torch.arange(width) < torch.tensor(responses)[:, None]
+        data = TensorDict(
+            {
+                "prompts": torch.zeros(3, 4),
+                "responses": torch.zeros(3, width),
+                "attention_mask": torch.cat((prompt_mask, response_mask), dim=1),
+            },
+            batch_size=[3],
+        )
+        packed = values
+
+    result = no_padding_2_padding(packed, data)
+    expected = values.new_zeros(3, width, 3, 2)
+    expected[0, :2] = values.detach()[1:3]
+    expected[2, :3] = values.detach()[8:11]
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    grad = torch.arange(result.numel(), dtype=result.dtype).view_as(result)
+    grad[1] = torch.nan
+    result.backward(grad)
+    expected_grad = torch.zeros_like(values)
+    expected_grad[1:3] = grad[0, :2]
+    expected_grad[8:11] = grad[2, :3]
+    torch.testing.assert_close(values.grad, expected_grad, rtol=0, atol=0)
+
+
+def test_response_padding_scalar_reads_do_not_scale_with_batch_size():
+    """Device lengths used as Python slice bounds would synchronize every row."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class CountScalarReads(TorchDispatchMode):
+        def __init__(self):
+            self.count = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten._local_scalar_dense.default:
+                self.count += 1
+            return func(*args, **(kwargs or {}))
+
+    def reads(batch_size):
+        data = TensorDict(
+            {
+                "prompts": torch.zeros(batch_size, 2),
+                "responses": torch.zeros(batch_size, 3),
+                "attention_mask": torch.ones(batch_size, 5, dtype=torch.long),
+            },
+            batch_size=[batch_size],
+        )
+        packed = torch.zeros(batch_size * 5)
+        with CountScalarReads() as counter:
+            no_padding_2_padding(packed, data)
+        return counter.count
+
+    assert reads(32) <= reads(2)
+
+
 def test_no_padding_2_padding_varying_lengths():
     """Test no_padding_2_padding with varied prompt/response lengths."""
     batch_size = 4

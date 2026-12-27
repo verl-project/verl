@@ -313,16 +313,23 @@ def no_padding_2_padding(tensor: torch.Tensor, data: TensorDict) -> torch.Tensor
     assert sequence_offsets[-1].item() == values.shape[0]
     assert not prompt_lens.eq(0).any(), f"seq_offset - resp_len - 1 assumes prompt_len > 0. Got {prompt_lens}"
 
-    response_list = []
-    # Skip padding dimensions after sequence dimensions, if any.
-    skip_padding = (0, 0) * (values.ndim - 1)
-    for resp_len, seq_offset in zip(response_lens, sequence_offsets, strict=True):
-        pad_size = max_response_len - resp_len
-        # left-shift model output by one token for log_probs/values
-        response_list.append(F.pad(values[seq_offset - resp_len - 1 : seq_offset - 1], (*skip_padding, 0, pad_size)))
+    # A single long response needs only a slice, no token-sized index tensor.
+    if response_lens.numel() == 1:
+        length = response_lens.item()
+        pad = (0, 0) * (values.ndim - 1) + (0, max_response_len - length)
+        return F.pad(values[-length - 1 : -1], pad).unsqueeze(0)
 
-    output = torch.stack(response_list, dim=0)
-    return output
+    # Gather all rows together. Per-row slices synchronize device lengths with Python
+    # and each slice backward allocates a gradient the size of the packed input.
+    columns = torch.arange(max_response_len, device=values.device)
+    relative = columns - response_lens.to(values.device)[:, None]
+    padding = relative >= 0
+    # The final token predicts no response token. Route padding there so even an
+    # empty response stays in bounds, then zero it without propagating NaNs.
+    last = sequence_offsets.to(values.device)[:, None] - 1
+    output = values[last + relative.clamp_max_(0)]
+    padding = padding.view(padding.shape + (1,) * (values.ndim - 1))
+    return output.masked_fill_(padding, 0)
 
 
 def build_attention_mask_from_nested(input_ids: torch.Tensor, max_seq_len: int | None = None) -> torch.Tensor:
