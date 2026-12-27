@@ -465,6 +465,7 @@ class vLLMColocateWorkerExtension:
             result = self._exec_sharded_p2p_rpc(op, payload or {})
             return {"ok": True, "result": result}
         except Exception as exc:  # noqa: BLE001
+            logger.exception("sharded_p2p_rpc(%s) failed", op)
             return {
                 "ok": False,
                 "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
