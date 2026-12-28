@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/28/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -131,6 +131,20 @@ Custom Dataloader
 Defaults to ``null``. Leave unset or set ``data.custom_dataloader: null`` to use
 the default dataset, sampler, and dataloader. Do not combine a custom loader with
 ``data.custom_cls``.
+
+When the V1 agent loop writes a trajectory to TransferQueue, agent outputs
+take precedence over loader fields with the same name. For ``extra_fields``,
+the agent loop applies this rule to individual keys in a shallow merge.
+
+The agent loop reserves two top-level fields for the current trajectory.
+
+- ``rollout_log_probs`` stores the log probabilities of the sampled tokens.
+- ``rm_scores`` stores token-level reward scores for the response.
+
+The agent loop ignores loader values for these two fields when writing to
+TransferQueue, even if the corresponding values have not been computed yet.
+To keep cached values as metadata, use distinct names such as
+``cached_log_probs`` and ``cached_scores``.
 
 Actor/Rollout/Reference Policy
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

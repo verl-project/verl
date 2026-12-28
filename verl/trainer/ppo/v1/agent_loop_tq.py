@@ -240,6 +240,10 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 output.reward_score = final_output.reward_score
                 output.extra_fields["reward_extra_info"] = final_output.extra_fields["reward_extra_info"]
 
+        # These fields must stay absent if they were not computed for this trajectory.
+        prompt_fields = {k: v for k, v in kwargs.items() if k not in {"rollout_log_probs", "rm_scores"}}
+        prompt_extra_fields = prompt_fields.pop("extra_fields", None)
+
         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
         keys, fields, tags = [], [], []
         for i, output in enumerate(outputs):
@@ -253,8 +257,10 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             ).squeeze(0)
 
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
-            field = output.as_dict()
-            field.update(kwargs)
+            # Agent outputs take precedence over prompt data, including individual entries in extra_fields.
+            field = {**prompt_fields, **output.as_dict()}
+            if prompt_extra_fields is not None:
+                field["extra_fields"] = {**prompt_extra_fields, **field["extra_fields"]}
             # do not store raw image/video
             field.pop("multi_modal_data", None)
             # TODO: uniform response_mask and loss_mask

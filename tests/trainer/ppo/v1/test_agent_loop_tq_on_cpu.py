@@ -185,17 +185,194 @@ def _output(extra_fields: dict) -> AgentLoopOutput:
     )
 
 
-async def _postprocess(monkeypatch, worker: _DummyWorker, output: AgentLoopOutput, validate: bool):
+async def _postprocess(
+    monkeypatch, worker: _DummyWorker, output: AgentLoopOutput | list[AgentLoopOutput], validate: bool, **prompt_fields
+):
     captured = {}
 
     async def async_kv_batch_put(*, keys, fields, tags, partition_id):
         captured["fields"] = fields
+        captured["tags"] = tags
 
     monkeypatch.setattr(agent_loop_tq.tq, "async_kv_batch_put", async_kv_batch_put)
     await _WorkerTQ._agent_loop_postprocess(
-        worker, output, validate, uid="u0", session_id=0, global_steps=1, raw_prompt=[{"role": "user", "content": "hi"}]
+        worker,
+        output,
+        validate,
+        uid="u0",
+        session_id=0,
+        global_steps=1,
+        raw_prompt=[{"role": "user", "content": "hi"}],
+        **prompt_fields,
     )
-    return captured["fields"]
+    return captured["fields"], captured["tags"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate", [False, True], ids=["train", "val"])
+async def test_agent_loop_tq_preserves_tool_feedback_mask(monkeypatch, validate):
+    output = AgentLoopOutput(
+        prompt_ids=[11],
+        response_ids=[12, 13, 14],
+        response_mask=[1, 0, 1],  # Token 13 is a tool observation.
+        num_turns=4,
+        metrics=AgentLoopMetrics(),
+    )
+
+    fields, _ = await _postprocess(
+        monkeypatch, _DummyWorker(topk_log_probs=0), output, validate, response_mask=torch.ones(3, dtype=torch.long)
+    )
+
+    assert fields["response_mask"][0].tolist() == [1, 0, 1]
+    assert fields["loss_mask"][0].tolist() == [1, 0, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field, tokens",
+    [
+        pytest.param("prompts", [41, 42], id="different-prompt-length"),
+        pytest.param("responses", [25, 26], id="same-response-length"),
+    ],
+)
+async def test_agent_loop_tq_preserves_agent_tokens_and_lengths(monkeypatch, field, tokens):
+    output = _output({})
+
+    fields, tags = await _postprocess(
+        monkeypatch, _DummyWorker(topk_log_probs=0), output, validate=False, **{field: torch.tensor(tokens)}
+    )
+
+    assert fields["prompts"][0].tolist() == output.prompt_ids
+    assert fields["responses"][0].tolist() == output.response_ids
+    assert fields["input_ids"][0].tolist() == output.prompt_ids + output.response_ids
+    assert tags[0]["prompt_len"] == len(output.prompt_ids)
+    assert tags[0]["response_len"] == len(output.response_ids)
+    assert tags[0]["seq_len"] == fields["input_ids"][0].numel()
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_tq_preserves_custom_prompt_fields(monkeypatch):
+    cached_prompts = torch.tensor([41, 42])
+    source_mask = torch.tensor([0, 1])
+    fields, _ = await _postprocess(
+        monkeypatch,
+        _DummyWorker(topk_log_probs=0),
+        _output({}),
+        validate=False,
+        cached_prompts=cached_prompts,
+        source_mask=source_mask,
+        extra_info={"task_id": 7},
+    )
+
+    torch.testing.assert_close(fields["cached_prompts"][0], cached_prompts)
+    torch.testing.assert_close(fields["source_mask"][0], source_mask)
+    assert fields["extra_info"][0] == {"task_id": 7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_key", ["rollout_log_probs", "cached_log_probs"])
+@pytest.mark.parametrize("log_probs", [[-1.0, -2.0], None], ids=["generated", "absent"])
+async def test_agent_loop_tq_uses_only_agent_rollout_log_probs(monkeypatch, prompt_key, log_probs):
+    output = _output({})
+    output.response_logprobs = log_probs
+    cached = torch.tensor([-7.0, -8.0])
+
+    fields, _ = await _postprocess(
+        monkeypatch, _DummyWorker(topk_log_probs=0), output, validate=False, **{prompt_key: cached}
+    )
+
+    if log_probs is None:
+        assert "rollout_log_probs" not in fields.keys()
+    else:
+        torch.testing.assert_close(fields["rollout_log_probs"][0], torch.tensor(log_probs))
+    if prompt_key == "cached_log_probs":
+        torch.testing.assert_close(fields[prompt_key][0], cached)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_key", ["rm_scores", "cached_scores"])
+@pytest.mark.parametrize("score", [1.0, 0.0, None], ids=["positive", "zero", "absent"])
+async def test_agent_loop_tq_uses_only_trajectory_rewards(monkeypatch, prompt_key, score):
+    output = _output({})
+    output.reward_score = score
+    cached = torch.tensor([0.0, 9.0])
+
+    fields, _ = await _postprocess(
+        monkeypatch, _DummyWorker(topk_log_probs=0), output, validate=False, **{prompt_key: cached}
+    )
+
+    if score is None:
+        assert "rm_scores" not in fields.keys()
+    else:
+        torch.testing.assert_close(fields["rm_scores"][0], torch.tensor([0.0, score]))
+    if prompt_key == "cached_scores":
+        torch.testing.assert_close(fields[prompt_key][0], cached)
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_tq_preserves_generated_turn_count(monkeypatch):
+    fields, _ = await _postprocess(
+        monkeypatch, _DummyWorker(topk_log_probs=0), _output({}), validate=False, num_turns=99
+    )
+
+    assert fields["num_turns"][0] == 2
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_tq_keeps_prompt_metadata_when_agent_extras_are_empty(monkeypatch):
+    fields, _ = await _postprocess(
+        monkeypatch, _DummyWorker(topk_log_probs=0), _output({}), validate=False, extra_fields={"task_id": 7}
+    )
+
+    assert fields["extra_fields"][0] == {"task_id": 7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent_extra, expected_min, expected_max",
+    [
+        pytest.param({}, 2, 5, id="prompt-only"),
+        pytest.param({"min_global_steps": 0}, 0, 5, id="agent-min-only"),
+        pytest.param({"max_global_steps": 8}, 2, 8, id="agent-max-only"),
+    ],
+)
+async def test_agent_loop_tq_falls_back_to_prompt_version_tags(monkeypatch, agent_extra, expected_min, expected_max):
+    fields, tags = await _postprocess(
+        monkeypatch,
+        _DummyWorker(topk_log_probs=0),
+        _output(agent_extra),
+        validate=False,
+        extra_fields={"min_global_steps": 2, "max_global_steps": 5},
+    )
+
+    assert fields["extra_fields"][0] == {"min_global_steps": expected_min, "max_global_steps": expected_max}
+    assert tags[0]["min_global_steps"] == expected_min
+    assert tags[0]["max_global_steps"] == expected_max
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlap", [False, True], ids=["disjoint", "overlap"])
+async def test_agent_loop_tq_merges_extra_fields_per_output(monkeypatch, overlap):
+    prompt_extra = {"task_id": 7}
+    if overlap:
+        prompt_extra["min_global_steps"] = 99
+    original_prompt_extra = prompt_extra.copy()
+    agent_extras = [
+        {"min_global_steps": 2, "max_global_steps": 3, "tool_rewards": [1.0]},
+        {"min_global_steps": 4, "max_global_steps": 5},
+    ]
+    outputs = [_output(extra.copy()) for extra in agent_extras]
+
+    fields, tags = await _postprocess(
+        monkeypatch, _DummyWorker(topk_log_probs=0), outputs, validate=False, extra_fields=prompt_extra
+    )
+
+    assert prompt_extra == original_prompt_extra
+    for i, extra in enumerate(agent_extras):
+        assert outputs[i].extra_fields == extra
+        assert fields["extra_fields"][i] == {"task_id": 7, **extra}
+        assert tags[i]["min_global_steps"] == extra["min_global_steps"]
+        assert tags[i]["max_global_steps"] == extra["max_global_steps"]
 
 
 @pytest.mark.asyncio
@@ -204,7 +381,7 @@ async def test_agent_loop_tq_postprocess_stores_unpadded_rollout_topk(monkeypatc
         {"response_topk_ids": [[11, 13], [12, 14]], "response_topk_log_probs": [[-0.1, -2.0], [-0.2, -1.5]]}
     )
 
-    fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), output, validate=False)
+    fields, _ = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), output, validate=False)
 
     ids, log_probs = fields["rollout_topk_ids"][0], fields["rollout_topk_log_probs"][0]
     assert ids.shape == (5, 2) and ids.dtype == torch.int32
@@ -237,7 +414,7 @@ async def test_agent_loop_tq_postprocess_stores_nested_provider_coverage(monkeyp
             "response_support_complete": [False],
         },
     )
-    fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), [output, short_output], validate=False)
+    fields, _ = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), [output, short_output], validate=False)
     complete = fields["rollout_support_complete"]
     assert complete.is_nested and complete.dtype == torch.bool
     assert complete[0].tolist() == [True, True, True, False, True]
@@ -252,7 +429,7 @@ def test_greedy_reward_baseline_does_not_request_score_centering_heads():
 
 @pytest.mark.asyncio
 async def test_agent_loop_tq_postprocess_skips_rollout_topk_on_validate(monkeypatch):
-    fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), _output({}), validate=True)
+    fields, _ = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), _output({}), validate=True)
 
     assert "rollout_topk_ids" not in fields.keys()
     assert "rollout_topk_log_probs" not in fields.keys()
