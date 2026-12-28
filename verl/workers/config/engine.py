@@ -345,7 +345,8 @@ class VeOmniEngineConfig(EngineConfig):
             7. `native-sparse`
             default "flash_attention_2"
             Note: In case VeOmni add more attn_implementation, please check https://github.com/ByteDance-Seed/VeOmni/
-        moe_implementation (str): MoE implementation to use.
+        moe_implementation (Any): MoE implementation to use (backend name string or
+            VeOmni ``OpsSelection`` mapping).
             1. `eager`
             2. `fused`
             default "fused"
@@ -359,8 +360,15 @@ class VeOmniEngineConfig(EngineConfig):
             ``"npu"``.
         swiglu_mlp_implementation (str): SwiGLU MLP kernel. ``"eager"`` (default) or
             ``"liger_kernel"``.
-        gated_mlp_implementation (str): VeOmni gated-MLP slot. ``"eager"`` (default),
-            ``"liger_kernel"``, or another backend registered by VeOmni.
+        gated_mlp_implementation (Any): VeOmni gated-MLP slot (backend name string or
+            ``OpsSelection`` mapping). ``"eager"`` (default), ``"liger_kernel"``, ``"qat"``,
+            or another backend registered by VeOmni.
+        linear_implementation (Any): VeOmni dense-linear slot (backend name string or
+            ``OpsSelection`` mapping). ``"eager"`` (default), ``"qat"``, or another backend
+            registered by VeOmni.
+        kv_round_implementation (Any): VeOmni KV-cache / indexer rounding slot (backend name
+            string or ``OpsSelection`` mapping). ``"none"`` (default, disabled), ``"triton"``,
+            or ``"eager"``.
         rotary_pos_emb_implementation (str): RoPE kernel. ``"eager"`` (default), ``"triton"``
             (deterministic Triton bmm — required for bitwise-aligned RoPE on DeepSeek-V3 /
             Moonlight), ``"liger_kernel"``, ``"npu"``.
@@ -454,7 +462,7 @@ class VeOmniEngineConfig(EngineConfig):
     broadcast_model_weights_from_rank0: bool = False
     ep_sharded_stream_load: bool = True
     attn_implementation: str = "flash_attention_2"
-    moe_implementation: str = "fused"
+    moe_implementation: Any = "fused"
     # Kernel-backend selectors for VeOmni's per-model patches; passed into
     # OpsImplementationConfig and consumed by apply_per_model_patches in each
     # model's device_patch.py. Defaults match VeOmni's OpsImplementationConfig
@@ -462,7 +470,9 @@ class VeOmniEngineConfig(EngineConfig):
     cross_entropy_loss_implementation: str = "eager"
     rms_norm_implementation: str = "eager"
     swiglu_mlp_implementation: str = "eager"
-    gated_mlp_implementation: str = "eager"
+    gated_mlp_implementation: Any = "eager"
+    linear_implementation: Any = "eager"
+    kv_round_implementation: Any = "none"
     rotary_pos_emb_implementation: str = "eager"
     rotary_pos_emb_vision_implementation: str = "eager"
     load_balancing_loss_implementation: str = "eager"

@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
+from pathlib import Path
 
-from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig
+import pytest
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+from verl.utils.config import omega_conf_to_dataclass
+from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig, VeOmniEngineConfig
 
 
 class TestMcoreEngineConfig:
@@ -70,3 +75,52 @@ class TestFSDPEngineConfigCPU:
         test_policy = {"layer_class": "TransformerBlock"}
         config = FSDPEngineConfig(wrap_policy=test_policy)
         assert config.wrap_policy == test_policy
+
+
+class TestVeOmniEngineConfigCPU:
+    def test_per_family_qat_defaults(self):
+        config = VeOmniEngineConfig()
+        assert config.moe_implementation == "fused"
+        assert config.gated_mlp_implementation == "eager"
+        assert config.linear_implementation == "eager"
+        assert config.kv_round_implementation == "none"
+
+    def test_per_family_qat_overrides_and_ops_selection_dicts(self):
+        cfg = OmegaConf.create(
+            {
+                "_target_": "verl.workers.config.VeOmniEngineConfig",
+                "moe_implementation": {"impl": "qat", "dtype": "fp4"},
+                "gated_mlp_implementation": "qat",
+                "linear_implementation": "qat",
+                "kv_round_implementation": "triton",
+            }
+        )
+        config = omega_conf_to_dataclass(cfg)
+        assert isinstance(config, VeOmniEngineConfig)
+        assert config.moe_implementation == {"impl": "qat", "dtype": "fp4"}
+        assert config.gated_mlp_implementation == "qat"
+        assert config.linear_implementation == "qat"
+        assert config.kv_round_implementation == "triton"
+
+    def test_hydra_veomni_compose_and_ref_mirroring(self):
+        config_dir = str(Path(__file__).resolve().parents[3] / "verl" / "trainer" / "config")
+        with initialize_config_dir(config_dir=config_dir, version_base=None):
+            cfg = compose(
+                config_name="ppo_trainer",
+                overrides=[
+                    "model_engine=veomni",
+                    "actor_rollout_ref.actor.veomni.moe_implementation=qat",
+                    "actor_rollout_ref.actor.veomni.gated_mlp_implementation=qat",
+                    "actor_rollout_ref.actor.veomni.linear_implementation=qat",
+                    "actor_rollout_ref.actor.veomni.kv_round_implementation=triton",
+                ],
+            )
+        actor_cfg = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor)
+        ref_engine = omega_conf_to_dataclass(cfg.actor_rollout_ref.ref.veomni)
+        assert isinstance(ref_engine, VeOmniEngineConfig)
+        assert actor_cfg.veomni.moe_implementation == "qat"
+        assert actor_cfg.veomni.gated_mlp_implementation == "qat"
+        assert actor_cfg.veomni.linear_implementation == "qat"
+        assert actor_cfg.veomni.kv_round_implementation == "triton"
+        assert ref_engine.linear_implementation == "qat"
+        assert ref_engine.kv_round_implementation == "triton"
