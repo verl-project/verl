@@ -543,11 +543,15 @@ def test_multiturn_sft_vlm_dataloader_on_cpu(model_path, vlm_data_file):
         ("Qwen2.5-0.5B", "standalone_header"),
         ("Qwen2.5-0.5B", "partial_header"),
         ("Qwen2.5-0.5B", "role_whitespace"),
+        ("Qwen2.5-0.5B", "split_separator"),
         ("Qwen2.5-0.5B", "role_blank_line"),
+        ("Qwen2.5-0.5B", "trim_newlines"),
+        ("Qwen2.5-0.5B", "literal_newlines"),
         ("Qwen2.5-0.5B", "literal_whitespace"),
         ("Qwen2.5-0.5B", "literal_thinking"),
         ("Qwen2.5-0.5B", "literal_suffix"),
         ("Qwen2.5-0.5B", "requires_metadata"),
+        ("Qwen2.5-0.5B", "json_metadata"),
         ("Qwen2.5-0.5B", "conditional_header"),
         ("Qwen2.5-0.5B", "literal_role"),
         ("Qwen2.5-0.5B", "implicit_system"),
@@ -572,9 +576,15 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
             prompt, header = "<|im_start|>assistant\n thinking\n", "<|im_start|> assistant\n"
         elif case == "role_whitespace":
             prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant \n"
-        elif case == "role_blank_line":
+        elif case == "split_separator":
+            # Qwen2.5 encodes this separator as two tokens, " \t" and " \n".
+            prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant \t \n"
+        elif case in ("role_blank_line", "trim_newlines"):
             prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant\n\n"
             content = "{{ message.content | trim }}"
+        elif case == "literal_newlines":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>assistant{% if not message.content.startswith('\\n') %}\n\n{% endif %}"
         elif case == "literal_whitespace":
             prompt = "<|im_start|>assistant\n"
             header = "<|im_start|>assistant{% if not message.content.startswith(' ') %} \n{% endif %}"
@@ -590,6 +600,9 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
                 "{% if message.reasoning_content is not defined %}{{ raise_exception('missing field') }}{% endif %}"
                 "<|im_start|>assistant\n"
             )
+        elif case == "json_metadata":
+            prompt = "<|im_start|>assistant\n"
+            header = "{% set _ = message.reasoning_content | tojson %}" + prompt
         elif case == "literal_suffix":
             prompt, header = "<|im_start|>assistant\n<think>\n", "<|im_start|>assistant\n"
         elif case == "literal_thinking":
@@ -612,7 +625,7 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
         {"role": "user", "content": "Result?"},
         {"role": "assistant", "content": "#### 72"},
     ]
-    if case == "requires_metadata":
+    if case in ("requires_metadata", "json_metadata"):
         for message in messages:
             message["reasoning_content"] = "Test"
     elif case == "literal_role":
@@ -622,6 +635,11 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
         messages[1]["content"] = " \nB"
     elif case == "role_blank_line":
         messages[1]["content"] = " assistant "
+    elif case == "trim_newlines":
+        messages[1]["content"] = "\nB"
+        messages[3]["content"] = "Yes.\n"
+    elif case == "literal_newlines":
+        messages[1]["content"] = "\n\nB"
     elif case == "partial_header":
         messages[1]["content"] = " B "
     elif case == "literal_suffix":
@@ -638,9 +656,14 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
     dataset = MultiTurnSFTDataset(parquet_files=str(data_file), tokenizer=tokenizer, config=config)
     item = dataset[0]
     supervised = tokenizer.decode(item["input_ids"][item["loss_mask"] == 1])
+    trimmed = case in ("partial_header", "role_blank_line", "trim_newlines")
     expected = "".join(
-        (m["content"].strip() if case in ("partial_header", "role_blank_line") else m["content"]) + "<|im_end|>\n"
+        (m["content"].strip() if trimmed else m["content"]) + "<|im_end|>\n"
         for m in messages
         if m["role"] == "assistant"
     )
     assert supervised == expected
+    if case == "json_metadata":
+        # Only synthetic probes may fail without aborting a sample.
+        with pytest.raises(TypeError):
+            dataset._process_single_message(1, {"role": "assistant", "content": "B"}, messages)

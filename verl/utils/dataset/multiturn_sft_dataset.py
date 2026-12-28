@@ -204,19 +204,20 @@ class MultiTurnSFTDataset(Dataset):
             kwargs["enable_thinking"] = enable_thinking
 
         def render(content: str) -> list[int]:
-            tokens = apply_chat_template(
-                self.tokenizer,
-                messages=[{"role": "assistant", "content": content}],
-                add_generation_prompt=False,
-                **kwargs,
-            )
+            try:
+                tokens = apply_chat_template(
+                    self.tokenizer,
+                    messages=[{"role": "assistant", "content": content}],
+                    add_generation_prompt=False,
+                    **kwargs,
+                )
+            except (TemplateError, TypeError):
+                # A probe may lack real message fields, e.g. a value passed to Jinja's tojson.
+                return []
             return normalize_token_ids(tokens)[len(self.system_prompt) :]
 
-        try:
-            first, second = render("A"), render("B")
-        except TemplateError:
-            # A real turn may supply extra fields required by the template.
-            first = second = []
+        first = render("A")
+        second = render("B") if first else []
         header = first[: _common_prefix_len(first, second)] if first != second else []
         self._assistant_headers[enable_thinking] = header
         return header
@@ -301,19 +302,25 @@ class MultiTurnSFTDataset(Dataset):
                         prompt_len = matched
             elif (
                 1 < prompt_len < len(prompt)
-                and len(header) == prompt_len + 1
+                and len(header) > prompt_len
                 and prompt[0] in self.tokenizer.all_special_ids
                 and input_ids[offset : offset + len(header)].tolist() == header
-                and self.tokenizer.decode(header[1:-1]) == "assistant"
-                and re.fullmatch(r"[ \t]*\n+", self.tokenizer.decode(header[-1:]))
+                and self.tokenizer.decode(header[1:prompt_len]) == "assistant"
                 and self.tokenizer.decode(prompt[prompt_len : prompt_len + 1]).isspace()
             ):
-                # The role separators differ. A conditional template may omit the
-                # separator if the literal answer already starts with that whitespace.
+                separator = self.tokenizer.decode(header[prompt_len:])
                 content = message.get("content")
-                if isinstance(content, str):
+                if isinstance(content, str) and re.fullmatch(r"[ \t]*\n+", separator):
                     answer = self.tokenizer.decode(input_ids[offset + len(header) :])
-                    if answer.lstrip(" \t").startswith(content.strip(" \t")):
+                    # A template may trim the answer or omit part of the separator
+                    # when the literal answer already starts with those tokens.
+                    if answer.startswith(content) or (
+                        answer.startswith(content.strip())
+                        and not any(
+                            content.startswith(self.tokenizer.decode(header[i:]))
+                            for i in range(prompt_len, len(header))
+                        )
+                    ):
                         prompt_len = len(header)
             loss_mask[: offset + prompt_len] = 0
         else:
