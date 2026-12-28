@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import logging
 import os
 
@@ -42,6 +43,18 @@ def _mindspeed_repatch(engine_config):
         from verl.utils.megatron_utils import mapping_string_to_attn_backend
 
         repatch_config = mapping_string_to_attn_backend(dict(engine_config.get("override_transformer_config", {})))
+        # MindSpeed-only argparse flags (e.g. fix_router) can be injected as a JSON
+        # object in MINDSPEED_EXTRA_ARGS. They are set on the MindSpeed/Megatron
+        # argparse namespace by repatch(); putting them in override_transformer_config
+        # instead would trip ModelProvider.apply_overrides_and_finalize ("has no
+        # attribute ...").
+        extra_args = os.getenv("MINDSPEED_EXTRA_ARGS")
+        if extra_args:
+            parsed = json.loads(extra_args)
+            if not isinstance(parsed, dict):
+                raise ValueError("MINDSPEED_EXTRA_ARGS must be a JSON object")
+            repatch_config.update(parsed)
+            logger.info("MindSpeed extra args from MINDSPEED_EXTRA_ARGS: %s", parsed)
         # flash-attn-npu batch-invariant replaces DotProductAttention.forward; fusion attention
         # registers the same patch when use_flash_attn=True and causes "the patch of forward exist".
         if repatch_config.get("use_flash_attn_npu_batch_invariant"):

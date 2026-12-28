@@ -111,8 +111,16 @@ def set_backward_method(backward_method: int):
 
 def _ensure_ascend_triton_driver() -> None:
     """Select the Ascend NPU Triton driver when transfer_to_npu shims torch.cuda."""
-    if _triton_driver is None or _triton_driver._active is not None:
+    if _triton_driver is None:
         return
+    # Triton >= 3.3 stores the selected driver in the private ``_active`` slot.
+    # triton-ascend 3.2 has no ``_active``; it exposes the public ``active``
+    # attribute, which starts as the unresolved ``default`` LazyProxy.
+    if getattr(_triton_driver, "_active", None) is not None:
+        return
+    if not hasattr(_triton_driver, "_active"):
+        if getattr(_triton_driver, "active", None) is not getattr(_triton_driver, "default", None):
+            return
     try:
         from triton.backends import backends
 
