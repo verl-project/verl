@@ -345,8 +345,7 @@ class VeOmniEngineConfig(EngineConfig):
             7. `native-sparse`
             default "flash_attention_2"
             Note: In case VeOmni add more attn_implementation, please check https://github.com/ByteDance-Seed/VeOmni/
-        moe_implementation (Any): MoE implementation to use (backend name string or
-            VeOmni ``OpsSelection`` mapping).
+        moe_implementation (str): MoE implementation to use.
             1. `eager`
             2. `fused`
             default "fused"
@@ -360,15 +359,8 @@ class VeOmniEngineConfig(EngineConfig):
             ``"npu"``.
         swiglu_mlp_implementation (str): SwiGLU MLP kernel. ``"eager"`` (default) or
             ``"liger_kernel"``.
-        gated_mlp_implementation (Any): VeOmni gated-MLP slot (backend name string or
-            ``OpsSelection`` mapping). ``"eager"`` (default), ``"liger_kernel"``, ``"qat"``,
-            or another backend registered by VeOmni.
-        linear_implementation (Any): VeOmni dense-linear slot (backend name string or
-            ``OpsSelection`` mapping). ``"eager"`` (default), ``"qat"``, or another backend
-            registered by VeOmni.
-        kv_round_implementation (Any): VeOmni KV-cache / indexer rounding slot (backend name
-            string or ``OpsSelection`` mapping). ``"none"`` (default, disabled), ``"triton"``,
-            or ``"eager"``.
+        gated_mlp_implementation (str): VeOmni gated-MLP slot. ``"eager"`` (default),
+            ``"liger_kernel"``, or another backend registered by VeOmni.
         rotary_pos_emb_implementation (str): RoPE kernel. ``"eager"`` (default), ``"triton"``
             (deterministic Triton bmm — required for bitwise-aligned RoPE on DeepSeek-V3 /
             Moonlight), ``"liger_kernel"``, ``"npu"``.

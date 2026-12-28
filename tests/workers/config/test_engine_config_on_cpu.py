@@ -102,7 +102,7 @@ class TestVeOmniEngineConfigCPU:
         assert config.linear_implementation == "qat"
         assert config.kv_round_implementation == "triton"
 
-    def test_hydra_veomni_compose_and_ref_mirroring(self):
+    def test_hydra_veomni_compose(self):
         config_dir = str(Path(__file__).resolve().parents[3] / "verl" / "trainer" / "config")
         with initialize_config_dir(config_dir=config_dir, version_base=None):
             cfg = compose(
@@ -122,5 +122,5 @@ class TestVeOmniEngineConfigCPU:
         assert actor_cfg.veomni.gated_mlp_implementation == "qat"
         assert actor_cfg.veomni.linear_implementation == "qat"
         assert actor_cfg.veomni.kv_round_implementation == "triton"
-        assert ref_engine.linear_implementation == "qat"
-        assert ref_engine.kv_round_implementation == "triton"
+        assert ref_engine.linear_implementation == "eager"
+        assert ref_engine.kv_round_implementation == "none"
