@@ -32,6 +32,7 @@ catch each loader's final ``copy_``.
 from __future__ import annotations
 
 import glob
+import json
 import logging
 import os
 from collections.abc import Mapping, Sequence
@@ -289,7 +290,32 @@ def _run_entries(
     return copies
 
 
-def bake(model: torch.nn.Module, manifest_or_path: str | Mapping[str, Sequence[int]]) -> RankLocalPlan:
+def _resolve_model_type(
+    model: torch.nn.Module, manifest_or_path: str | Mapping[str, Sequence[int]], model_type: str | None
+) -> str | None:
+    if model_type is not None:
+        return model_type
+    cfg_model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if cfg_model_type is not None:
+        return str(cfg_model_type)
+    if isinstance(manifest_or_path, str):
+        cfg_path = os.path.join(manifest_or_path, "config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, encoding="utf-8") as f:
+                    mt = json.load(f).get("model_type")
+                if mt is not None:
+                    return str(mt)
+            except Exception:  # noqa: BLE001
+                pass
+    return None
+
+
+def bake(
+    model: torch.nn.Module,
+    manifest_or_path: str | Mapping[str, Sequence[int]],
+    model_type: str | None = None,
+) -> RankLocalPlan:
     """Single-pass dry-run of ``model.load_weights`` over checkpoint names; see the module docstring.
 
     Runs on the real parameters: a loader may still write before it reaches the weight (e.g. zeroing
@@ -297,6 +323,7 @@ def bake(model: torch.nn.Module, manifest_or_path: str | Mapping[str, Sequence[i
     """
     from verl.checkpoint_engine.sharded_p2p_layout import expand_fused_moe_entry
 
+    resolved_model_type = _resolve_model_type(model, manifest_or_path, model_type)
     manifest = read_manifest(manifest_or_path) if isinstance(manifest_or_path, str) else manifest_or_path
     device = next(model.parameters()).device
     owners = {p.untyped_storage().data_ptr(): (n, p) for n, p in model.named_parameters()}
@@ -309,7 +336,7 @@ def bake(model: torch.nn.Module, manifest_or_path: str | Mapping[str, Sequence[i
     for name, shape in manifest.items():
         shape_list = list(shape)
         if len(shape_list) == 3 and name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
-            expanded = expand_fused_moe_entry(name, tuple(shape_list), torch.bfloat16)
+            expanded = expand_fused_moe_entry(name, tuple(shape_list), torch.bfloat16, model_type=resolved_model_type)
             if len(expanded) > 1:
                 for e in expanded:
                     es = list(e.shape)

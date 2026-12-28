@@ -465,6 +465,24 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             return True
         return self.device == "npu" and os.getenv("VERL_P2P_HIXL_HOST_ONLY") == "1"
 
+    @staticmethod
+    def _cuda_expandable_segments_enabled() -> bool:
+        """Return True if PyTorch's CUDA caching allocator currently has expandable_segments enabled."""
+        for env_var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+            conf = os.getenv(env_var, "")
+            for item in conf.split(","):
+                key, sep, val = item.partition(":")
+                if sep and key.strip() == "expandable_segments" and val.strip().lower() in ("true", "1"):
+                    return True
+        try:
+            dev = torch.cuda.current_device()
+            for seg in torch.cuda.memory_snapshot():
+                if seg.get("device") == dev and seg.get("is_expandable"):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
     def _alloc_one_buffer(self, nbytes: int, platform: Any, is_loopback: bool) -> torch.Tensor:
         if self.device == "cpu":
             if not is_loopback:
@@ -487,7 +505,17 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 self._buf_keepalive.append(cp_buf)
                 return buf
             except ImportError:
-                buf = platform.alloc_p2p_device(nbytes)
+                # Without cupy, torch.empty under expandable_segments:True allocates VMM segments
+                # whose cudaIpcGetMemHandle fails, forcing UCX/NIXL off cuda_ipc onto slow host copy.
+                # Temporarily disable expandable_segments around the allocation when enabled.
+                expseg_was_enabled = self._cuda_expandable_segments_enabled()
+                if expseg_was_enabled:
+                    platform.set_allocator_settings("expandable_segments:False")
+                try:
+                    buf = platform.alloc_p2p_device(nbytes)
+                finally:
+                    if expseg_was_enabled:
+                        platform.set_allocator_settings("expandable_segments:True")
                 buf.zero_()
                 return buf
         if self.device == platform.device_name:

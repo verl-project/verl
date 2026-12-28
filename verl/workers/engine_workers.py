@@ -881,9 +881,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     f"model.lora.resync_base needs the naive weight sync, got {effective_mode!r}: other modes never "
                     "re-send the LoRA adapter, so discarding the rollout weights on sleep would lose it."
                 )
-            is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False)) or (
-                effective_mode == "sharded_p2p" and "rollout" in self.role
-            )
+            is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False))
             if is_colocated:
                 set_expandable_segments(False)
                 get_torch_device().empty_cache()

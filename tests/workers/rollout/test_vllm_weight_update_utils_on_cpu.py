@@ -1298,6 +1298,13 @@ def test_get_weight_ownership_rejects_eplb():
         layer0.mlp.expert_map_manager = types.SimpleNamespace(expert_map=canonical, ep_size=2, ep_rank=1)
         ownership = _make_worker(enable_eplb=False).get_weight_ownership()
         assert ownership["local_experts"] == {0: [3, 4, 5]}
+
+        # include_rank_local=False preserves EP ownership without invoking _get_rank_local_plan().
+        w_no_rl = _make_worker(enable_eplb=False)
+        w_no_rl._get_rank_local_plan = lambda: (_ for _ in ()).throw(AssertionError("should not bake"))
+        ownership_no_rl = w_no_rl.get_weight_ownership(include_rank_local=False)
+        assert ownership_no_rl["local_experts"] == {0: [3, 4, 5]}
+        assert "slices" not in ownership_no_rl
     finally:
         for k, prev in saved.items():
             if prev is None:
@@ -1723,3 +1730,69 @@ def test_checkpoint_layout_for_bake_restores_transposed_views():
     model._direct_reload_begun = True
     with _checkpoint_layout_for_bake(model):
         assert tuple(model.w2.shape) == (2, 4, 6)
+
+
+def test_rank_local_bake_keeps_gpt_oss_fused_3d_unexpanded(tmp_path):
+    """gpt_oss keeps 3-D fused MoE weights unexpanded, so rank_local_bake must not expand them."""
+    import json
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from verl.workers.rollout import rank_local_bake as bake
+
+    class _GptOssToyModel(torch.nn.Module):
+        def __init__(self, *, with_config: bool = False):
+            super().__init__()
+            if with_config:
+                self.config = SimpleNamespace(model_type="gpt_oss")
+            self.gate_up = torch.nn.Parameter(torch.zeros(2, 8, 4, dtype=torch.bfloat16))
+            self.down = torch.nn.Parameter(torch.zeros(2, 4, 4, dtype=torch.bfloat16))
+            self.q = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.bfloat16))
+            self.seen_names: list[str] = []
+
+        def load_weights(self, weights):
+            for name, w in weights:
+                self.seen_names.append(name)
+                if name == "model.layers.0.self_attn.q_proj.weight":
+                    self.q.data.copy_(w.narrow(0, 0, 2))
+                elif name == "model.layers.0.mlp.experts.gate_up_proj":
+                    self.gate_up.data.copy_(w)
+                elif name == "model.layers.0.mlp.experts.down_proj":
+                    self.down.data.copy_(w)
+                else:
+                    raise KeyError(f"unexpected weight {name!r}")
+
+    manifest = {
+        "model.layers.0.self_attn.q_proj.weight": [4, 4],
+        "model.layers.0.mlp.experts.gate_up_proj": [2, 8, 4],
+        "model.layers.0.mlp.experts.down_proj": [2, 4, 4],
+    }
+
+    # 1) Explicit model_type="gpt_oss" skips 3-D expansion (no bogus per-expert KeyErrors).
+    m1 = _GptOssToyModel()
+    p1 = bake.bake(m1, manifest, model_type="gpt_oss")
+    assert p1.errors == {}
+    assert set(p1.slices) == {"model.layers.0.self_attn.q_proj.weight"}
+    assert not any(".0.gate_proj" in n for n in m1.seen_names)
+
+    # 2) Auto-detected from model.config.model_type when model_type is omitted.
+    m2 = _GptOssToyModel(with_config=True)
+    p2 = bake.bake(m2, manifest)
+    assert p2.errors == {}
+    assert set(p2.slices) == {"model.layers.0.self_attn.q_proj.weight"}
+
+    # 3) Auto-detected from config.json inside checkpoint directory.
+    save_file(
+        {
+            "model.layers.0.self_attn.q_proj.weight": torch.zeros(4, 4, dtype=torch.bfloat16),
+            "model.layers.0.mlp.experts.gate_up_proj": torch.zeros(2, 8, 4, dtype=torch.bfloat16),
+            "model.layers.0.mlp.experts.down_proj": torch.zeros(2, 4, 4, dtype=torch.bfloat16),
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "gpt_oss"}), encoding="utf-8")
+    m3 = _GptOssToyModel()
+    p3 = bake.bake(m3, str(tmp_path))
+    assert p3.errors == {}
+    assert set(p3.slices) == {"model.layers.0.self_attn.q_proj.weight"}

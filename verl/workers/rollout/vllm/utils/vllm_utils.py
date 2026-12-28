@@ -480,13 +480,19 @@ class vLLMColocateWorkerExtension:
         return not all(reloads_directly(model) for model in self._iter_all_models())
 
     def _get_sharded_p2p_layout(self) -> Optional[dict]:
-        """Return RolloutLayout for sharded_p2p planning, or None when EPLB / layerwise reload disables it."""
-        if self._is_vllm_layerwise_reload():
-            return None
+        """Return RolloutLayout for sharded_p2p planning, or None when EPLB disables ownership."""
+        is_layerwise = self._is_vllm_layerwise_reload()
         try:
-            return self.get_weight_ownership()
+            layout = self.get_weight_ownership(include_rank_local=not is_layerwise)
         except NotImplementedError:
             return None
+        if is_layerwise and layout is not None:
+            # Layerwise reload runs model.load_weights() on full tensors; keep EP/PP ownership
+            # filtering while stripping TP rank-local slices and forcing named_tensors wire format.
+            layout = dict(layout)
+            layout.pop("slices", None)
+            layout["wire_formats"] = ["named_tensors"]
+        return layout
 
     def sharded_p2p_rpc(self, op: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Direct in-worker ShardedP2PCheckpointEngine RPC executed on every vLLM WorkerProc.
@@ -617,7 +623,7 @@ class vLLMColocateWorkerExtension:
         trainer_rank = int(trainer_rank_base) + local_rank if trainer_rank_base is not None else local_rank
         return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
 
-    def get_weight_ownership(self) -> dict:
+    def get_weight_ownership(self, *, include_rank_local: bool = True) -> dict:
         """This worker's parallel layout and resident experts, as a ``RolloutLayout`` dict."""
         from vllm.distributed import parallel_state as ps
 
@@ -666,10 +672,11 @@ class vLLMColocateWorkerExtension:
                 ep_rank = getattr(mod, "ep_rank", None) or getattr(mgr, "ep_rank", None)
                 if ep_size is not None:
                     out["ep_size"], out["ep_rank"] = int(ep_size), int(ep_rank or 0)
-        plan = self._get_rank_local_plan()
-        if plan is not None and plan.slices:
-            out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
-            out["slices"] = plan.slices
+        if include_rank_local:
+            plan = self._get_rank_local_plan()
+            if plan is not None and plan.slices:
+                out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
+                out["slices"] = plan.slices
         return out
 
     def _get_rank_local_plan(self):
@@ -693,8 +700,12 @@ class vLLMColocateWorkerExtension:
             ):
                 from verl.workers.rollout import rank_local_bake
 
+                hf_config = getattr(cfg.model_config, "hf_config", None)
+                model_type = getattr(hf_config, "model_type", None)
                 with _checkpoint_layout_for_bake(self.model_runner.model):
-                    self._rank_local_plan = rank_local_bake.bake(self.model_runner.model, cfg.model_config.model)
+                    self._rank_local_plan = rank_local_bake.bake(
+                        self.model_runner.model, cfg.model_config.model, model_type=model_type
+                    )
         return self._rank_local_plan
 
     def _has_unpreserved_device_engram(self) -> bool:

@@ -482,7 +482,7 @@ def test_prepare_standalone_skips_ceworker_on_plain_and_sub_resource_pools(monke
     assert [p.accelerator_ids for p in rep.placements] == [["2"], ["3"]]
 
 
-def test_vllm_worker_extension_layerwise_reload_clones_views_and_disables_layout():
+def test_vllm_worker_extension_layerwise_reload_clones_views_and_preserves_ownership():
     from contextlib import nullcontext
 
     pytest.importorskip("vllm")
@@ -498,6 +498,27 @@ def test_vllm_worker_extension_layerwise_reload_clones_views_and_disables_layout
     ext._sync_engram_weights_if_needed = lambda **kw: None
     ext._update_weights = lambda *a, **kw: None
 
+    ownership_calls: list[bool] = []
+
+    def _fake_ownership(*, include_rank_local: bool = True):
+        ownership_calls.append(include_rank_local)
+        out = {
+            "tp_size": 2,
+            "tp_rank": 0,
+            "pp_size": 2,
+            "pp_rank": 1,
+            "ep_size": 2,
+            "ep_rank": 1,
+            "layer_range": (16, 32),
+            "local_experts": {16: [2, 3]},
+        }
+        if include_rank_local:
+            out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
+            out["slices"] = {"q.weight": {"full_shape": [8, 8], "box": [[0, 4], [0, 8]]}}
+        return out
+
+    ext.get_weight_ownership = _fake_ownership
+
     class _RecordingReceiver:
         def __init__(self):
             self.layout_bound_val = "unset"
@@ -512,26 +533,41 @@ def test_vllm_worker_extension_layerwise_reload_clones_views_and_disables_layout
     rx = _RecordingReceiver()
     ext._sharded_p2p_receiver = rx
 
-    # Layerwise reload (direct_reload_active == False) must clone ring views and skip layout.
+    # Layerwise reload (direct_reload_active == False) must clone ring views, skip rank-local
+    # slicing, and preserve EP/PP ownership filtering.
     ext._iter_all_models = lambda: [SimpleNamespace(_direct_reload_begun=False)]
     env = ext.sharded_p2p_rpc("apply", {"global_steps": 1})
     assert env == {"ok": True, "result": None}
-    assert rx.layout_bound_val is None
+    assert ownership_calls == [False]
+    assert rx.layout_bound_val["local_experts"] == {16: [2, 3]}
+    assert rx.layout_bound_val["layer_range"] == (16, 32)
+    assert "slices" not in rx.layout_bound_val
+    assert rx.layout_bound_val["wire_formats"] == ["named_tensors"]
     assert rx.apply_kwargs["clone_device_views"] is True
 
+    # EPLB (NotImplementedError from get_weight_ownership) still falls back to None.
+    ext.get_weight_ownership = lambda *, include_rank_local=True: (_ for _ in ()).throw(NotImplementedError("EPLB"))
+    env = ext.sharded_p2p_rpc("apply", {"global_steps": 2})
+    assert env == {"ok": True, "result": None}
+    assert rx.layout_bound_val is None
+
     # Mixed main (direct) + MTP drafter (layerwise) must still clone ring views.
+    ext.get_weight_ownership = _fake_ownership
     ext._iter_all_models = lambda: [
         SimpleNamespace(_direct_reload_begun=True),
         SimpleNamespace(_direct_reload_begun=False),
     ]
-    env = ext.sharded_p2p_rpc("apply", {"global_steps": 2})
+    env = ext.sharded_p2p_rpc("apply", {"global_steps": 3})
     assert env == {"ok": True, "result": None}
     assert rx.apply_kwargs["clone_device_views"] is True
 
-    # All models in direct reload mode avoid cloning views.
+    # All models in direct reload mode avoid cloning views and keep rank-local slices.
+    ext._is_vllm_layerwise_reload = lambda: False
     ext._iter_all_models = lambda: [SimpleNamespace(_direct_reload_begun=True)]
-    env = ext.sharded_p2p_rpc("apply", {"global_steps": 3})
+    env = ext.sharded_p2p_rpc("apply", {"global_steps": 4})
     assert env == {"ok": True, "result": None}
+    assert ownership_calls[-1] is True
+    assert "slices" in rx.layout_bound_val
     assert rx.apply_kwargs["clone_device_views"] is False
 
 
@@ -579,12 +615,102 @@ def test_direct_sharded_p2p_omitted_global_steps_uses_shared_monotonic_sync_id()
     actor_wg = _FakeActorWG(world_size=2)
     mgr = _make_manager(actor_wg, reps)
 
+    mgr.update_weights(global_steps=1)
     mgr.update_weights()
+    mgr.update_weights(global_steps=5)
     mgr.update_weights()
 
     apply_payloads = [payload for name, payload in srv0.events if name == "rpc:apply"]
-    assert [p["global_steps"] for p in apply_payloads] == [1, 2]
-    assert not any(name == "set_global_steps" for name, _ in srv0.events)
+    assert [p["global_steps"] for p in apply_payloads] == [1, 2, 5, 6]
+    assert [payload for name, payload in srv0.events if name == "set_global_steps"] == [] or srv0.global_steps == 5
+
+
+def test_direct_sharded_p2p_failure_cancels_peer_and_finalizes():
+    # 1) Step 2 failure (duplicate peer_id) still runs best-effort finalize on trainers & rollouts.
+    srv_dup = _FakeRolloutServer("sdup", world_size=2, duplicate_peer_id="dup-peer")
+    actor_dup = _FakeActorWG(world_size=1)
+    mgr_dup = _make_manager(actor_dup, [_FakeReplica(srv_dup, RolloutMode.HYBRID)])
+    with pytest.raises(RuntimeError, match="duplicate peer_id"):
+        mgr_dup.update_weights(global_steps=1)
+    assert "finalize" in actor_dup.calls
+    assert any(name == "rpc:finalize" for name, _ in srv_dup.events)
+
+    # 2) Step 4 trainer crash cancels pending rollout apply task immediately and finalizes both sides.
+    rollout_cancelled = False
+
+    class _HangingApplyServer(_FakeRolloutServer):
+        async def _dispatch_sharded_p2p(self, op: str, payload: dict[str, Any]):
+            nonlocal rollout_cancelled
+            if op == "apply":
+                self.events.append((f"rpc:{op}", payload))
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    rollout_cancelled = True
+                    raise
+            return await super()._dispatch_sharded_p2p(op, payload)
+
+    class _FailingTrainerWG(_FakeActorWG):
+        def update_weights(self, global_steps=None, mode: str = "auto"):
+            self.calls.append(f"update_weights:{mode}")
+
+            async def _boom():
+                await asyncio.sleep(0.01)
+                raise RuntimeError("trainer step 4 crash")
+
+            return [_boom() for _ in range(self.world_size)]
+
+    srv_hang = _HangingApplyServer("shang", world_size=2)
+    actor_fail = _FailingTrainerWG(world_size=2)
+    mgr_fail = _make_manager(actor_fail, [_FakeReplica(srv_hang, RolloutMode.HYBRID)])
+
+    with pytest.raises(RuntimeError, match="trainer step 4 crash"):
+        mgr_fail.update_weights(global_steps=2)
+
+    assert rollout_cancelled is True
+    assert "finalize" in actor_fail.calls
+    assert any(name == "rpc:finalize" for name, _ in srv_hang.events)
+
+
+def test_sharded_p2p_alloc_one_buffer_disables_expandable_segments_without_cupy(monkeypatch):
+    import builtins
+
+    orig_import = builtins.__import__
+
+    def _no_cupy(name, *args, **kwargs):
+        if name == "cupy" or name.startswith("cupy."):
+            raise ImportError("simulated missing cupy")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_cupy)
+
+    events: list[str] = []
+
+    class _FakePlatform:
+        device_name = "cuda"
+
+        def set_allocator_settings(self, settings: str) -> None:
+            events.append(f"set:{settings}")
+
+        def alloc_p2p_device(self, nbytes: int) -> torch.Tensor:
+            events.append(f"alloc:{nbytes}")
+            return torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+
+    ce = ShardedP2PCheckpointEngine(bucket_size=64, is_master=True, device="cuda", p2p_backend="loopback")
+    plat = _FakePlatform()
+
+    # When expandable_segments is enabled, toggle False around alloc and restore True afterward.
+    monkeypatch.setattr(ShardedP2PCheckpointEngine, "_cuda_expandable_segments_enabled", staticmethod(lambda: True))
+    buf = ce._alloc_one_buffer(64, plat, is_loopback=False)
+    assert buf.numel() == 64
+    assert events == ["set:expandable_segments:False", "alloc:64", "set:expandable_segments:True"]
+
+    # When expandable_segments is disabled, do not touch allocator settings.
+    events.clear()
+    monkeypatch.setattr(ShardedP2PCheckpointEngine, "_cuda_expandable_segments_enabled", staticmethod(lambda: False))
+    buf = ce._alloc_one_buffer(64, plat, is_loopback=False)
+    assert buf.numel() == 64
+    assert events == ["alloc:64"]
 
 
 def test_receiver_dispatch_control_op_rejects_unknown_op():
