@@ -219,3 +219,40 @@ def test_register_hf_processor_hook_and_staticmethod_binding(tmp_path, monkeypat
     )
     proc_self = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
     assert proc_self is not None and callable(proc_self.get_rope_index)
+
+
+def test_compute_position_ids_popped_mm_token_type_ids_respects_signature():
+    """Supplied mm_token_type_ids must still be popped in-place, but only forwarded if get_rope_index accepts it."""
+    input_ids = torch.tensor([[11, 22, 33]], dtype=torch.long)
+    attention_mask = torch.ones_like(input_ids)
+
+    class _NoMmTokenTypeIdsProcessor:
+        def get_rope_index(self, input_ids, image_grid_thw=None, video_grid_thw=None, attention_mask=None):
+            del image_grid_thw, video_grid_thw, attention_mask
+            seq_len = input_ids.shape[-1]
+            return torch.arange(seq_len, device=input_ids.device).view(1, 1, seq_len).expand(3, 1, seq_len), None
+
+    worker_no_mm = type("Worker", (), {"processor": _NoMmTokenTypeIdsProcessor()})()
+    mm_inputs_no_mm = {"mm_token_type_ids": torch.tensor([[0, 1, 0]], dtype=torch.long)}
+    pos_no_mm = AgentLoopWorker._compute_position_ids(
+        worker_no_mm, input_ids, attention_mask, multi_modal_inputs=mm_inputs_no_mm
+    )
+    assert "mm_token_type_ids" not in mm_inputs_no_mm
+    assert pos_no_mm.shape == (1, 4, 3)
+
+    captured_kwargs = {}
+
+    class _VarKwargsProcessor:
+        def get_rope_index(self, input_ids, **kwargs):
+            captured_kwargs.update(kwargs)
+            seq_len = input_ids.shape[-1]
+            return torch.arange(seq_len, device=input_ids.device).view(1, 1, seq_len).expand(3, 1, seq_len), None
+
+    worker_var_kw = type("Worker", (), {"processor": _VarKwargsProcessor()})()
+    mm_inputs_var_kw = {"mm_token_type_ids": torch.tensor([[0, 1, 0]], dtype=torch.long)}
+    pos_var_kw = AgentLoopWorker._compute_position_ids(
+        worker_var_kw, input_ids, attention_mask, multi_modal_inputs=mm_inputs_var_kw
+    )
+    assert "mm_token_type_ids" not in mm_inputs_var_kw
+    assert torch.equal(captured_kwargs["mm_token_type_ids"], torch.tensor([[0, 1, 0]], dtype=torch.long))
+    assert pos_var_kw.shape == (1, 4, 3)
