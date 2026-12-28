@@ -86,6 +86,8 @@ def iter_megatron_groups(mpu):
 
 def iter_veomni_groups(ps):
     """Enumerate existing VeOmni meshes and flattened process groups without importing the training engine."""
+    if ps is None or ps.device_mesh is None:
+        return
     yield from iter_groups(ps.device_mesh)
     if ps.fsdp_enabled:
         yield from iter_groups(ps.fsdp_mesh)
@@ -97,8 +99,8 @@ def iter_veomni_groups(ps):
     ):
         if enabled:
             yield ps.device_mesh.get_group(name)
-    yield from iter_groups(ps.extra_parallel_fsdp_device_mesh)
-    yield from iter_groups(ps.extra_parallel_flat_device_mesh)
+    yield from iter_groups(getattr(ps, "extra_parallel_fsdp_device_mesh", None))
+    yield from iter_groups(getattr(ps, "extra_parallel_flat_device_mesh", None))
 
 
 def _switch(handle: CommSuspendHandle, suspend: bool, *, domain, group):
@@ -145,12 +147,13 @@ class TrainingCommCoordinator:
     def __init__(self, platform):
         self.platform = platform
         self.control = dist.new_group(backend="gloo", timeout=timedelta(seconds=120))
+        self.control_ranks = dist.get_process_group_ranks(self.control)
         self.held = {}
         self.idle = False
         self.failed = False
 
     def _gather(self, value):
-        result = [None] * dist.get_world_size(self.control)
+        result = [None] * len(self.control_ranks)
         dist.all_gather_object(result, value, group=self.control)
         return result
 
@@ -187,7 +190,7 @@ class TrainingCommCoordinator:
             raise RuntimeError(f"{self.domain} communication preflight failed: {reports}")
         # Every rank validates the same plan before anyone switches a communicator.
         members = {}
-        for rank, (_, keys, _) in enumerate(reports):
+        for rank, (_, keys, _) in zip(self.control_ranks, reports, strict=True):
             for key in keys:
                 members.setdefault(key, set()).add(rank)
         incomplete = {key for key, ready in members.items() if ready != set(key[1])}

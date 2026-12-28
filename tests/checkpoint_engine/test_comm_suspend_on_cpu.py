@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+import threading
 from copy import copy
 from types import SimpleNamespace
 
@@ -43,7 +45,8 @@ class Backend:
 @pytest.fixture
 def coordinator(monkeypatch):
     monkeypatch.setattr(comm.dist, "new_group", lambda **kwargs: object())
-    monkeypatch.setattr(comm.dist, "get_process_group_ranks", lambda pg: [0, 1])
+    # Use global ranks distinct from report indices in the Gloo control group.
+    monkeypatch.setattr(comm.dist, "get_process_group_ranks", lambda pg: [4, 7])
     ctrl = comm.TrainingCommCoordinator(
         SimpleNamespace(synchronize=lambda: None, get_comm_suspend_handle=lambda pg: copy(pg.backend))
     )
@@ -64,6 +67,20 @@ def test_megatron_discovers_extension_groups_without_scanning_timeout_registry()
         _global_process_group_list=[None, tp, unrelated],
     )
     assert list(comm.iter_megatron_groups(mpu)) == [tp, extra]
+
+
+def test_veomni_partial_initialization_and_legacy_mesh():
+    assert not list(comm.iter_veomni_groups(None))
+    assert not list(comm.iter_veomni_groups(SimpleNamespace(device_mesh=None)))
+    shard = comm.dist.ProcessGroup(0, 1)
+    state = SimpleNamespace(
+        device_mesh=SimpleNamespace(get_group={"dp_shard_sp": shard}.__getitem__),
+        fsdp_enabled=False,
+        dp_size=1,
+        dp_shard_enabled=True,
+        sp_enabled=False,
+    )
+    assert list(comm.iter_veomni_groups(state)) == [shard]
 
 
 def test_rollout_suspend_is_local_to_the_hybrid_pool(monkeypatch):
@@ -150,6 +167,32 @@ def test_remote_failure_stops_before_next_group(coordinator):
     assert not second.backend.calls
     with pytest.raises(RuntimeError, match="Restart"):
         coordinator.transition(False)
+
+
+def test_worker_switch_keeps_event_loop_responsive_and_binds_device(monkeypatch):
+    from verl.workers import engine_workers
+
+    device = threading.local()
+    device.index = 3
+    platform = SimpleNamespace(current_device=lambda: device.index, set_device=lambda i: setattr(device, "index", i))
+    monkeypatch.setattr(engine_workers, "get_platform", lambda: platform)
+    worker = object.__new__(engine_workers.ActorRolloutRefWorker)
+    worker._training_comms_lock = threading.Lock()
+    worker.actor = worker.ref = None
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        ready = threading.Event()
+
+        def transition(idle, groups):
+            assert idle and device.index == 3
+            loop.call_soon_threadsafe(ready.set)
+            assert ready.wait(timeout=5), "worker event loop was blocked"
+
+        worker._training_comms = SimpleNamespace(transition=transition)
+        await worker.set_training_comms_idle(True)
+
+    asyncio.run(run())
 
 
 def test_hybrid_sleep_before_resume():

@@ -15,6 +15,7 @@ import asyncio
 import functools
 import logging
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import nullcontext
 from copy import deepcopy
@@ -529,6 +530,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor: TrainingWorker | None = None
         self.ref: TrainingWorker | None = None
         self._training_comms = None
+        self._training_comms_lock = threading.Lock()
         self.rollout: BaseRollout = None
         assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
@@ -840,7 +842,20 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
-    def set_training_comms_idle(self, idle: bool):
+    async def set_training_comms_idle(self, idle: bool):
+        platform = get_platform()
+        device_id = platform.current_device()
+
+        def transition():
+            # Cancelling an await does not stop a running thread. Keep the lock
+            # there so a later RPC cannot overlap an unfinished collective.
+            with self._training_comms_lock:
+                platform.set_device(device_id)
+                self._transition_training_comms(idle)
+
+        await asyncio.to_thread(transition)
+
+    def _transition_training_comms(self, idle: bool):
         if self._training_comms is None:
             if not idle:
                 return
@@ -848,10 +863,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 if self.rank == 0:
                     logger.warning("Training communication suspend requires a Gloo control group")
                 return
-            # Even ranks without a live NCCL handle must take part in the Gloo preflight.
+            # Even ranks without a live handle must take part in the Gloo preflight.
             self._training_comms = TrainingCommCoordinator(get_platform())
         # TODO(hz): If the trainer switches to FusedWorker, include self.get_fused_worker_by_name("critic")
-        # so the coordinator can suspend colocated critic groups and deduplicate shared NCCL backends.
+        # so the coordinator can suspend colocated critic groups and deduplicate shared communicators.
         groups = (
             pg
             for worker in (self.actor, self.ref)
@@ -983,7 +998,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             # their offload and device cleanup before a leader wakes the rollout
             # workers; local device synchronization alone cannot prevent OOM on peers.
             if suspend_training_comms:
-                self.set_training_comms_idle(True)
+                await self.set_training_comms_idle(True)
             # The coordinator's final Gloo gather already synchronizes all training ranks.
             if not suspend_training_comms or self._training_comms is None:
                 await asyncio.to_thread(torch.distributed.barrier)
