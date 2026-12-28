@@ -382,7 +382,6 @@ def test_kl_penalty_k3_plus_uses_k2_gradient():
     assert torch.allclose(grad_plus, grad_k2)
 
 
-
 class TestAdaptiveKLController(unittest.TestCase):
     def test_large_n_steps_low_kl_stays_positive(self):
         # Regression test: with n_steps >> horizon and low KL, the
