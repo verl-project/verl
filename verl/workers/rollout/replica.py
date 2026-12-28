@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import logging
+import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ from verl.single_controller.ray.base import get_master_addr_port, sort_placement
 from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.rollout.telemetry import EndpointTelemetry
 
 logger = logging.getLogger(__file__)
 
@@ -574,6 +576,30 @@ class RolloutReplica(ABC):
     async def stop_profile(self):
         """Stop profiling on the replica."""
         await asyncio.gather(*[server.stop_profile.remote() for server in self.servers])
+
+    async def get_endpoint_snapshots(self) -> dict[str, EndpointTelemetry]:
+        """Return live per-endpoint telemetry keyed by ``server_id`` (``server_address``).
+
+        Unified replicas query their head request server and return a single-entry mapping
+        with ``role="unified"``, or ``{}`` when telemetry is unavailable/unsupported. PD
+        replicas override this to expose prefill and decode endpoints independently.
+        """
+        if not self._server_address or self._server_handle is None:
+            return {}
+        getter = getattr(self._server_handle, "get_telemetry_snapshot", None)
+        if getter is None:
+            return {}
+        raw = await getter.remote()
+        if raw is None:
+            return {}
+        return {
+            self._server_address: EndpointTelemetry.from_raw_snapshot(
+                server_id=self._server_address,
+                role="unified",
+                raw=raw,
+                observed_at_monotonic=time.monotonic(),
+            )
+        }
 
 
 @dataclass

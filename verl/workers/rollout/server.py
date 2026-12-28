@@ -46,6 +46,16 @@ class BaseRolloutHttpServer(ABC):
         """Record the global training step corresponding to the loaded model weights."""
         self.global_steps = global_steps
 
+    async def get_telemetry_snapshot(self) -> Optional[dict[str, Any]]:
+        """Return live KV-cache and scheduler queue metrics, or ``None`` if unsupported/unavailable.
+
+        Backends with live engine gauges override this hook to return a handle-free scalar
+        mapping (``kv_cache_usage``, ``num_waiting_requests``, ``num_running_requests``, plus
+        optional token-load / cache-hit fields). Backends without live telemetry or actors
+        running with stats disabled return ``None`` cleanly.
+        """
+        return None
+
     async def sharded_p2p_rpc(
         self,
         op: str,

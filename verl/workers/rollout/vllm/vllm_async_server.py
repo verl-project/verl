@@ -1189,28 +1189,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         await self.engine.wake_up(tags=["kv_cache"])
         await self._reset_prefix_cache()
 
-    async def snapshot(self) -> dict[str, Any]:
-        """Return live KV-cache and scheduler queue observations.
-
-        Values come from vLLM's PrometheusStatLogger gauges so callers can
-        route or admit traffic without scraping the HTTP metrics endpoint.
-
-        PD disaggregation is not supported: prefill and decode engines keep
-        independent KV pools and schedulers, so one engine's gauges are not a
-        replica snapshot.
-
-        Only node rank 0 owns AsyncLLM. Other actors in a multi-node replica
-        run vLLM headless and have no engine to observe.
-        """
-        # TODO: aggregate prefill + decode KV/scheduler stats for PD replicas.
-        if self._disaggregation_role != "null":
-            raise NotImplementedError("vLLMHttpServer.snapshot() does not support PD disaggregation")
-        # Match abort_all_requests: headless actors must fail before touching self.engine.
-        if self.node_rank != 0 or not hasattr(self, "engine"):
-            raise RuntimeError(
-                "vLLMHttpServer.snapshot() requires the node-rank-0 AsyncLLM; "
-                f"node_rank={self.node_rank} actors run headless and have no engine."
-            )
+    def _collect_prometheus_telemetry(self) -> dict[str, Any]:
+        """Read live KV-cache and scheduler queue gauges from the local AsyncLLM."""
         prometheus_logger = self._prometheus_logger
         kv_cache_usage = self._prometheus_values(
             prometheus_logger.gauge_kv_cache_usage,
@@ -1237,6 +1217,44 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                 )
             ),
         }
+
+    async def get_telemetry_snapshot(self) -> Optional[dict[str, Any]]:
+        """Return live per-endpoint KV-cache and scheduler queue telemetry, or ``None`` if unavailable.
+
+        Works on both unified and PD-disaggregated (prefill / decode) node-rank-0 servers so
+        callers such as :meth:`vLLMPDReplica.get_endpoint_snapshots` can observe each engine
+        independently without raising when stats are disabled or gauges are not yet ready.
+        """
+        if self.node_rank != 0 or not hasattr(self, "engine"):
+            return None
+        try:
+            return self._collect_prometheus_telemetry()
+        except RuntimeError:
+            return None
+
+    async def snapshot(self) -> dict[str, Any]:
+        """Return live KV-cache and scheduler queue observations.
+
+        Values come from vLLM's PrometheusStatLogger gauges so callers can
+        route or admit traffic without scraping the HTTP metrics endpoint.
+
+        PD disaggregation is not supported: prefill and decode engines keep
+        independent KV pools and schedulers, so one engine's gauges are not a
+        replica snapshot.
+
+        Only node rank 0 owns AsyncLLM. Other actors in a multi-node replica
+        run vLLM headless and have no engine to observe.
+        """
+        # TODO: aggregate prefill + decode KV/scheduler stats for PD replicas.
+        if self._disaggregation_role != "null":
+            raise NotImplementedError("vLLMHttpServer.snapshot() does not support PD disaggregation")
+        # Match abort_all_requests: headless actors must fail before touching self.engine.
+        if self.node_rank != 0 or not hasattr(self, "engine"):
+            raise RuntimeError(
+                "vLLMHttpServer.snapshot() requires the node-rank-0 AsyncLLM; "
+                f"node_rank={self.node_rank} actors run headless and have no engine."
+            )
+        return self._collect_prometheus_telemetry()
 
     @staticmethod
     def _prometheus_values(metrics_by_engine: dict[int, Any], sample_name: str) -> list[float]:
