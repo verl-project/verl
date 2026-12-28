@@ -588,6 +588,37 @@ def test_mxfp4_w4a16_qat_pairs_only_with_bf16_activation_rollout(moe_activation,
             dispatch_rollout_weight_quantizer(model_config=model, rollout_config=rollout, qat_config=qat)
 
 
+def test_mxfp4_w4a16_checkpoint_rolls_out_but_needs_an_override_for_qat():
+    def dispatch(moe_activation, qat_mode):
+        native = build_compressed_tensors_config(
+            linear=None, moe="MXFP4", moe_activation=moe_activation, ignore=[], config_file=None
+        )
+        hf_config = SimpleNamespace(model_type="qwen3_moe", text_config=None, quantization_config=native)
+        return dispatch_rollout_weight_quantizer(
+            model_config=SimpleNamespace(local_path="/model", hf_config=hf_config),
+            rollout_config=_rollout_config(),
+            qat_config=SimpleNamespace(enable=qat_mode is not None, mode=qat_mode),
+        )
+
+    assert isinstance(dispatch("bf16", None), CompressedTensorsWeightQuantizer)
+    assert isinstance(dispatch(None, "mxfp4"), CompressedTensorsWeightQuantizer)
+    with pytest.raises(ValueError, match="needs rollout.quantization.moe=MXFP4 with moe_activation=bf16"):
+        dispatch("bf16", "mxfp4_w4a16")
+
+
+@pytest.mark.parametrize("linear", [None, "MXFP8"])
+def test_sglang_refuses_mxfp4_w4a16(linear):
+    from verl.workers.rollout.sglang.utils.quant_utils import prepare_sglang_quantization, uses_sglang_refit_loader
+
+    config = build_compressed_tensors_config(
+        linear=linear, moe="MXFP4", moe_activation="bf16", ignore=[], config_file=None
+    )
+    with pytest.raises(ValueError, match="supported only with the vLLM rollout"):
+        prepare_sglang_quantization(config, [], {})
+    w4a8 = build_compressed_tensors_config(linear=None, moe="MXFP4", ignore=[], config_file=None)
+    assert uses_sglang_refit_loader(w4a8)
+
+
 @_skip_without_qat_tilelang
 def test_mxfp4_qat_weight_qdq_exactly_matches_export():
     from compressed_tensors.compressors import BaseCompressor

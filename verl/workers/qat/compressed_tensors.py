@@ -581,4 +581,10 @@ def dispatch_rollout_weight_quantizer(
 
     if qat_mode is not None and qat_modes != {qat_mode}:
         raise ValueError(f"QAT mode {qat_mode!r} does not match rollout quantization (QAT modes {qat_modes})")
+    if qat_mode == "mxfp4_w4a16" and not has_override:
+        # The rollout keeps the expert inputs in BF16 only for an override, not for the checkpoint's own config.
+        raise ValueError(
+            "QAT mode 'mxfp4_w4a16' needs rollout.quantization.moe=MXFP4 with moe_activation=bf16, or an equivalent "
+            "rollout.quantization.config_file"
+        )
     return quantizer

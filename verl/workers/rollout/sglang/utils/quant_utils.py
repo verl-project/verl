@@ -100,6 +100,8 @@ def _sglang_refit_kind(quantization_config: Mapping[str, Any]) -> _SGLangRefitKi
     modes = qat_modes_for_config(quantization_config)
     if "mxfp4_mxfp8" in modes:
         raise ValueError("SGLang does not support MXFP8 dense linear layers with MXFP4 routed experts.")
+    if "mxfp4_w4a16" in modes:
+        raise ValueError("MXFP4 routed experts with BF16 inputs (W4A16) are supported only with the vLLM rollout.")
     if any("mxfp4" in mode for mode in modes):
         return "mxfp4"
     return None
