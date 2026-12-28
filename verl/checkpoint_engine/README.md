@@ -20,7 +20,7 @@ Checkpoint Engine is an unified abstract layer to synchronize weights between va
 |nixl|NIXL|all_gather+ring p2p|Various transport backends (D2D, H2H, H2D, etc)<br>- UCX<br>- UCCL<br>- Mooncacke|Medium/High|High: dynamic adjust ring topology|Off-policy training<br>- Actor/rollout disaggregated<br>- Elastic rollout<br>- Rollout fault tolerance<br>- Heterogeneous hardware rollout
 |kimi_ckpt_engine|MOONCAKE+NCCL/HCCL|p2p+broadcast|NVIDIA/Ascend|High|Low: rebuild communication group|Off-policy training<br>- Actor/rollout disaggregated<br>- Save checkpoint each time
 |mooncake|Mooncake Transfer Engine|all_gather+ring p2p|NVIDIA/Ascend|High|High: dynamic adjust ring topology|Off-policy training<br>- Actor/rollout disaggregated<br>- Fixed clusters
-|sharded_p2p|P2PEngine (NIXL / HIXL)|p2p WRITE from every trainer rank, filtered by rollout TP/EP ownership|NVIDIA/AMD GPU (NIXL/UCX) & Ascend NPU (HIXL)|High|High: peers updated per sync, buffers registered once|Off-policy training<br>- Actor/rollout disaggregated<br>- MoE with rollout EP<br>- Rollout TP
+|sharded_p2p|P2PEngine (NIXL / HIXL)|One-sided P2P WRITE from every trainer rank, filtered by rollout TP/EP ownership (direct into vLLM WorkerProc)|NVIDIA/AMD GPU (NIXL/UCX) & Ascend NPU (HIXL)|Very High|High: peers updated per sync, buffers registered once (0 CEWorker on vLLM)|On-policy & off-policy training<br>- Actor/rollout colocated (hybrid) & disaggregated (standalone)<br>- Large MoE with rollout EP & TP
 
 ##### kimi_ckpt_engine detail:
 
@@ -53,10 +53,6 @@ In whitelist json file, you need to add IP addresses using the following format.
 export HCCL_INTRA_ROCE_ENABLE=1
 ```
 
-##### sharded_p2p detail:
-
-`sharded_p2p` (`ShardedP2PCheckpointEngine`) takes the training engine in `send_weights(engine, global_steps)`: every trainer rank exports only the shards it holds and performs one-sided P2P `WRITE`s (via `verl.plugin.platform.p2p` — NIXL on CUDA/ROCm, HIXL on Ascend NPU) into each rollout worker's registered bucket buffers, so there is no trainer-side all-gather. Each rollout worker reports its layout (`get_weight_ownership()`: TP/PP/EP ranks and resident experts) and receives only the parameters it loads; when vLLM reports its TP slices (`rank_local_named_tensors`), each TP rank receives only its slice. The bucket layout is computed once and cached, so steady-state syncs exchange no per-tensor metadata.
-
 ### Benchmark
 1. benchmark setup
 - model: Qwen/Qwen3-30B-A3B-Base
@@ -77,3 +73,134 @@ pytest tests/checkpoint_engine/test_special_server_adapter.py
 |Atlas A3 training products (2 × 16 NPUs within one supernode)| HCCL | ~11 | 5.3|
 |Atlas A3 training products (2 × 16 NPUs within one supernode)| kimi_ckpt_engine | offload: 7 update: 3.5 | 16.5|
 |2*8 H100, ConnectX-7 400 Gbps (InfiniBand)| mooncake | 5.93 | 9.44|
+
+---
+
+## Sharded P2P (`sharded_p2p`)
+
+### 1. Overview
+
+`sharded_p2p` (`ShardedP2PCheckpointEngine`) is a hardware-neutral, ownership-aware weight synchronization engine designed for large dense and MoE models across both **colocated/hybrid** and **standalone/separate-async** deployments:
+
+- **No trainer-side all-gather:** `send_weights(engine, global_steps)` exports only each trainer rank's local parameter shards (`get_per_tensor_param_shard` for FSDP/VeOmni, `get_per_tensor_param_hf_shard` for Megatron/MindSpeed). All trainer ranks transmit in parallel.
+- **One-sided P2P `WRITE` over pluggable `P2PEngine`:** Uses `verl.plugin.platform.p2p` — **NIXL/UCX** on NVIDIA/AMD GPUs, **HIXL** on Ascend NPUs, and **Loopback** for CPU CI — writing directly into each rollout worker's registered staging ring buffers without creating a cross-cluster NCCL/HCCL communicator.
+- **Ownership filtering & rank-local TP slicing:** Each rollout worker advertises its `RolloutLayout` (`get_weight_ownership()`: TP/PP/EP ranks and resident experts) and receives only the parameters it loads. When vLLM reports per-rank TP slice tables (`rank_local_named_tensors`, produced via single-pass `rank_local_bake` dry-run), each TP rank receives only its slice and scatters weights directly into parameter views; `TP=1` or layerwise reload automatically falls back to `named_tensors`.
+- **Direct server-driven vLLM receiver (zero `CEWorker` / zero `ServerAdapter`):** On vLLM (`rollout.name=vllm`, `checkpoint_engine.backend=sharded_p2p`, `disaggregation.enabled=False`), `ShardedP2PWeightReceiver` runs directly inside every model-owning vLLM `WorkerProc`, eliminating both the `ServerAdapter` IPC hop in colocated mode and all `CheckpointEngineWorker` actors in standalone mode.
+- **Static cached bucket layout:** Control-plane metadata is computed and cached on Step 1 (shrinking broadcast metadata from ~345–567 MB on cold start to ~1.18 MB in steady state), and multi-replica fan-out deduplicates shared sender slices via `merge_box_plans`.
+
+See [`docs/advance/sharded_p2p_weight_sync.md`](../../docs/advance/sharded_p2p_weight_sync.md) for protocol internals.
+
+### 2. Architecture (Colocated / Hybrid & Standalone / Separate Async)
+
+Both deployment modes share a single direct control-plane orchestration path in `CheckpointEngineManager._update_weights_direct_sharded_p2p()` via `RolloutPoolHandle` (`LLMServerManager`) and `vLLMHttpServer._dispatch_sharded_p2p()` -> `vLLMColocateWorkerExtension.sharded_p2p_rpc()`:
+
+![Direct Sharded P2P Architecture (Colocated / Hybrid & Standalone / Separate Async)](../../docs/advance/images/sharded_p2p/sharded_p2p_architecture.svg)
+
+#### Per-Sync Wire Protocol (Double-Buffered Ring, `NB = num_buffers >= 2`)
+
+```text
+  rollout worker g -> all trainers:   hello{sync_id, RolloutLayout or digest, cached digests}   (ZMQ)
+  trainer rank 0   -> all workers:    sync{sync_id, layout_digest, num_buckets [, layout]}      (ZMQ)
+  trainer rank r   -> worker g:       plan{sync_id, plan_key}  (only on cache miss)             (ZMQ)
+  for bucket k in 0 .. num_buckets - 1:
+      trainer r:  wait ACK(sync_id, k - NB) from every g;
+                  pack local slices into send_buf[k % NB];
+                  P2P WRITE -> g.recv_buf[k % NB]; send SNX{sync_id, k, r}                      (P2P + ZMQ)
+      worker g:   wait SNX from all trainers;
+                  receive_buckets(): reassemble >bucket tensors -> on_bucket() -> device sync;
+                  send ACK{sync_id, k} to all trainers                                          (ZMQ)
+```
+
+> **Note:** Non-vLLM rollouts or PD-disaggregated setups (`disaggregation.enabled=True`) automatically fall back to the `CheckpointEngineWorker` path. On vLLM 0.34+ direct reload, `bind_layout()` runs inside `_weight_reload_context()` and `rank_local_bake.bake()` runs inside `_checkpoint_layout_for_bake()` so dry-run probes see checkpoint-layout parameter views for PWAL-transposed weights (e.g., `vllm-ascend` `FusedMoE`).
+
+### 3. Configuration & Platform Notes
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    name: vllm
+    mode: async
+    checkpoint_engine:
+      backend: sharded_p2p
+      update_weights_bucket_megabytes: 512
+      engine_kwargs:
+        sharded_p2p:
+          device: auto             # "auto" (accelerator HBM, or "cpu" if backend lacks device RDMA), "cuda", "npu", or "cpu"
+          p2p_backend: auto        # "auto" (nixl on GPU, hixl on NPU), "nixl", "hixl", or "loopback"
+          rollout_dtype: bfloat16  # wire dtype for floating-point weights; match rollout model dtype
+          ownership: adapter       # "adapter" (rollout ownership + rank-local TP slicing) or "all"
+          ephemeral_buffers: true  # default: true in colocated mode, false in standalone mode
+```
+
+| Option | Default | Notes |
+|---|---|---|
+| `update_weights_bucket_megabytes` | `512` | Staging ring holds `num_buffers=2` buckets per process (`2 × bucket_size` on trainer and rollout). Lower to `256` under tight HBM. |
+| `device` | `"auto"` | Uses `cuda`/`npu` HBM when supported by the P2P backend, falling back to pinned host `"cpu"` staging on Host-RoCE-only setups. |
+| `p2p_backend` | `"auto"` | Selects `"nixl"` (CUDA/ROCm, requires `pip install nixl`) or `"hixl"` (Ascend CANN HIXL); `"loopback"` is available for CPU tests. |
+| `ownership` | `"adapter"` | Enables `RolloutLayout` filtering and `rank_local_named_tensors` TP slicing (`"all"` disables filtering for debugging). |
+| `ephemeral_buffers` | `True` (colocated)<br>`False` (standalone) | On CUDA/NIXL, `True` frees registered staging HBM in `finalize()` between syncs. On Ascend/HIXL (`supports_reregister=False`), staging buffers stay registered with a one-time warning if `True` is passed. |
+
+### 4. Performance & Correctness Benchmarks
+
+All evaluations below run end-to-end with real training engines (`VeOmni` / `Megatron-Core` / `MindSpeed` / `FSDP2`) and real **`vLLM 0.34.0`** (`VLLM_RELOAD_MODE=direct`, `bucket_mb=512`), reporting **steady-state median latency across Steps 2–4** (Step 1 cold start + Step 2 full weight mutation check + per-parameter bit-exact hash parity against the baseline backend + real `generate()` smoke verification).
+
+![Direct Sharded P2P End-to-End Performance Benchmarks](../../docs/advance/images/sharded_p2p/sharded_p2p_benchmark.svg)
+
+#### 4.1 Colocated / Hybrid Mode
+
+##### A. Ascend 950DT 64-NPU Cluster (4 × 16 NPUs, Atlas 950 SuperPoD, CANN `9.3.0.P036`, HIXL, 23 runs)
+
+| Model (BF16 Size) | Trainer Framework | Rollout Parallelism | `naive` IPC (s) | `sharded_p2p` (s) | Speedup | Steady Peak HBM Δ (`p2p − naive`) | Cross-Backend Bit-Exact |
+|---|---|---|---:|---:|---:|---:|---|
+| **Qwen3.5-122B-A10B** (245.1 GB) | VeOmni (`SP2/EP8`, `HSDP32/EP8`, `EP64`) | `TP4–16 / DP4–16 / EP64` | 12.20–12.61 | **3.81–4.38** | **2.78×–3.04×** | **-1.28 to -1.29 GB** | `67,584 / 67,584` (0 err) |
+| **Qwen3.5-122B-A10B** (245.1 GB) | Megatron / MindSpeed (4D–6D) | `TP4–8 / DP8–16 / EP64` | 10.62–12.30 | **3.68–4.22** | **2.88×–2.91×** | **-8.29 to -8.60 GB** | Zero-override + Step-2 + gen PASS |
+| **Qwen3-235B-A22B** (470.2 GB) | VeOmni (`SP2/EP16`, `HSDP32/EP16`, `EP64`) | `TP4–16 / DP4–16 / EP64` | 18.85–19.11 | **5.57–6.52** | **2.93×–3.15×** | **-0.83 GB** | `54,336 / 54,336` × 2 (0 err) |
+| **Qwen3-235B-A22B** (470.2 GB) | Megatron / MindSpeed (4D–6D) | `TP4–8 / DP8–16 / EP64` | 17.89–20.79 | **5.68–6.28** | **3.15×–3.31×** | **-2.57 to -2.71 GB** | `54,336 / 54,336` × 2 (0 err) |
+| **DeepSeek-V4.1-Flash** (552B / 1,104.1 GB) | VeOmni (`CP2/EP16`, `HSDP32/EP32`, `EP64`) | `TP1 / DP64 / EP64` (`2.02 TiB` wire) | 45.55–47.91 | **24.66–25.05** | **1.82×–1.91×** | **-1.00 to -2.66 GB** | `78,336 / 78,336` × 2 (0 err) |
+
+- **Highlights:** Lower steady-state peak HBM in **10/10** pairs (under Megatron 122B `TP2/PP2/EP8` at `gpu_memory_utilization=0.55`, `naive` OOMs while `sharded_p2p` succeeds at `3.83s`). On DeepSeek-V4.1-Flash 552B (`2.02 TiB` aggregate wire payload), `sharded_p2p` achieves **`~86.7–88.0 GB/s`** aggregate throughput and beats `naive` even on Step-1 cold start (`49.06–49.66s` vs `54.12–56.99s`). All 3 models achieve **`0 unsupported`** in `rank_local_bake` and shrink control-plane metadata from `345–567 MB` (Step 1) to `1.18 MB` (Steps 2–4).
+
+##### B. NVIDIA H20 16-GPU Cluster (2 × 8 H20-96GB, NVLink + 8×200 Gb/s RoCEv2, NIXL `1.5.2`)
+
+| Model (BF16 Size) | Trainer → Rollout Parallelism | `naive` IPC (s) | `vllm_ipc` (s) | `sharded_p2p` (s) | Speedup vs `naive` / `vllm_ipc` | Eff. Model Throughput |
+|---|---|---:|---:|---:|---:|---:|
+| **Qwen3.5-35B-A3B** (70.2 GB) | VeOmni `SP2/EP8` → `TP4/DP4/EP16` | 3.16 | 3.21 | **1.22** (send `0.69`) | **2.59× / 2.63×** | **57.7 GB/s** |
+| **Qwen3.5-122B-A10B** (245.1 GB) | VeOmni `SP2/EP8` → `TP4/DP4/EP16` | 6.63 | 5.96 | **2.39** (send `1.84`) | **2.78× / 2.50×** | **102.8 GB/s** |
+| **Qwen3-235B-A22B** (470.2 GB) | VeOmni `SP2/EP8` → `TP8/DP2/EP16` | 10.02 | 9.03 | **3.71** (send `3.08`) | **2.71× / 2.44×** | **126.9 GB/s** |
+| **Qwen3-235B-A22B** (470.2 GB) | VeOmni `EP16` (aligned) → `TP8/DP2/EP16` | 10.02 | 9.03 | **2.42** (send `1.68`) | **4.14× / 3.73×** | **194.3 GB/s** |
+| **Qwen3-235B-A22B** (470.2 GB) | Megatron `TP2/PP4/EP4` → `TP8/DP2/EP16` | 11.63 | 10.98 | **4.75** (send `4.00`) | **2.45× / 2.31×** | **99.0 GB/s** |
+
+#### 4.2 Standalone / Separate Async Mode (Cross-Node Disaggregated)
+
+##### Ascend 950DT 32-NPU Cross-Node (2 × 16 NPUs, `16T → 16R`, `sharded_p2p` [`ce_workers=0`] vs `HCCLCheckpointEngine` [`ce_workers=16`], 10 pairs / 20 runs)
+
+| Model (BF16 Size) | Trainer Framework & Parallelism | Rollout Parallelism | `HCCL` Sync1 / Steady (s) | `sharded_p2p` Sync1 / Steady (s) | Model Throughput | Steady Speedup | Cross-Backend Bit-Exact |
+|---|---|---|---:|---:|---:|---:|---|
+| **Qwen3.5-122B** (245.1 GB) | VeOmni `SP2/EP8/FSDP16` | `TP8 / DP2 / EP16` | 22.98 / 11.61 | **12.89 / 2.55** | **96.31 GB/s** | **4.56×** | `16,896 / 16,896` (0 err) |
+| **Qwen3.5-122B** (245.1 GB) | VeOmni `HSDP8(rep=2)/EP8` | `TP4 / DP4 / EP16` | 22.15 / 11.76 | **12.57 / 2.55** | **96.06 GB/s** | **4.61×** | `16,896 / 16,896` (0 err) |
+| **Qwen3.5-122B** (245.1 GB) | VeOmni `EP16/FSDP16` (aligned) | `TP16 / DP1 / EP16` | 22.06 / 11.32 | **12.59 / 2.36** | **103.73 GB/s** | **4.79×** | `16,896 / 16,896` (0 err) |
+| **Qwen3.5-122B** (245.1 GB) | VeOmni `SP2/EP8/FSDP16` | `TP2 / DP8 / EP16` | 23.36 / 11.55 | **13.30 / 2.50** | **98.24 GB/s** | **4.63×** | `16,896 / 16,896` (0 err) |
+| **Qwen3.5-122B** (245.1 GB) | Megatron `TP2/PP2/EP4/DP4` | `TP8 / DP2 / EP16` | 34.87 / 13.59 | 111.41 / **2.51** | **97.65 GB/s** | **5.41×** | `16,896 / 16,896` (0 err) |
+| **Qwen3.5-122B** (245.1 GB) | Megatron `TP2/PP2/CP2/EP2/ETP2/DP2` | `TP4 / DP4 / EP16` | 53.20 / 19.10 | 115.49 / **4.24** | **57.84 GB/s** | **4.51×** | `16,896 / 16,896` (0 err) |
+| **Qwen3-235B** (470.2 GB) | VeOmni `SP2/EP8/FSDP16` | `TP8 / DP2 / EP16` | 29.02 / 17.34 | **14.22 / 3.91** | **120.12 GB/s** | **4.43×** | `13,584 / 13,584` (0 err) |
+| **Qwen3-235B** (470.2 GB) | VeOmni `HSDP8(rep=2)/EP8` | `TP4 / DP4 / EP16` | 28.38 / 18.07 | **14.10 / 3.84** | **122.54 GB/s** | **4.71×** | `13,584 / 13,584` (0 err) |
+| **Qwen3-235B** (470.2 GB) | Megatron `TP2/PP4/EP2/DP2` | `TP8 / DP2 / EP16` | 53.18 / 17.43 | 73.97 / **3.85** | **122.05 GB/s** | **4.53×** | `13,584 / 13,584` (0 err) |
+| **Qwen3-235B** (470.2 GB) | Megatron `TP2/PP2/CP2/EP2/ETP2/DP2` | `TP4 / DP4 / EP16` | 47.19 / 19.39 | 108.89 / **5.41** | **86.89 GB/s** | **3.58×** | `13,584 / 13,584` (0 err) |
+
+- **Highlights:** **100% bit-exact across 10/10 pairs (`155,712 / 155,712` parameter slots, `0 mismatch`)** with `ce_workers = 0` (vs `16` in HCCL). On VeOmni, `sharded_p2p` is already **`1.75×–2.04×` faster on Sync 1** and reduces Trainer peak HBM by **`1.32–1.78 GB`**.
+- **64-NPU (`32T → 32R`) HCCL scaling reference:** On Qwen3.5-122B VeOmni `SP2/EP8/FSDP32 → TP8/DP4/EP32`, `HCCLCheckpointEngine` (`ce_workers=32`) slows down from `11.61s` (`16T→16R`) to **`12.95s`** (`+11.5%`) because of single-root Rank-0 broadcast, whereas `sharded_p2p` scales aggregate cross-node bandwidth across all participating ranks.
+
+#### 4.3 Multi-Replica Rollout Pools (Colocated & Standalone)
+
+Verified through `LLMServerManager` (`init_hybrid_pool` / `init_standalone_pool`) across `num_replicas = 2, 3, 4, 8` (all runs **100% inter-replica & cross-backend bit-exact**, `0 mismatch`):
+
+| Platform & Mode | Replicas | Model & Parallelism | Baseline (s) | `sharded_p2p` (s) | Speedup | Peak HBM (`base` → `p2p`) |
+|---|:-:|---|---:|---:|---:|---|
+| Ascend 32-NPU Colocated | `r = 2` | 122B VeOmni → `2 × (TP8/DP2/EP16)` | 11.72 (`naive`) | **3.21** | **3.65×** | 9.43 → **8.15 GB** |
+| Ascend 32-NPU Colocated | `r = 2` | 235B Megatron → `2 × (TP8/DP2/EP16)` | 18.19 (`naive`) | **4.61** | **3.94×** | 33.18 → **30.12 GB** |
+| Ascend 32-NPU Colocated | `r = 4` (2/node) | 122B VeOmni → `4 × (TP4/DP2/EP8)` | 11.72 (`naive`) | **3.55** | **3.30×** | 16.57 → **15.29 GB** |
+| Ascend 32-NPU Colocated | `r = 8` (4/node) | 122B VeOmni (offload) → `8 × (TP4/DP1/EP4)` (`1.89 TiB` fan-out) | 20.78 (`naive`) | **13.15** | **1.58×** | 9.43 → **8.15 GB** |
+| NVIDIA H20 8-GPU Standalone | `r = 2, 3, 4` | Qwen3-8B FSDP2 (`4T→4R`, `2T→6R` asymmetric) | 0.54–0.69 (`NCCL`) | **0.40–0.55** | **1.24×–1.41×** | 1.95–2.24 → **0.33–0.76 GB** |
+| NVIDIA H20 8-GPU Standalone | `r = 2` | Qwen3-30B-A3B FSDP2 → `2 × (TP2/DP1/EP2)` | 2.31 (`NCCL`) | **0.98** | **2.37×** | 2.19 → **0.34 GB** |
+
+> **Engineering note (Megatron Step-1 cold start):** On Megatron-Bridge models, Step 1 carries a one-time export/planning cost (`74–115s` in 32-NPU standalone, `202–352s` in 64-NPU colocated, with transient Step-1 HBM overhead) before dropping `33–95×` to `2.51–6.28s` steady-state on Steps 2–4.
