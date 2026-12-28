@@ -22,7 +22,7 @@ from verl.trainer.utils.debug.metrics import calculate_debug_metrics
 class TestMetrics(unittest.TestCase):
     def test_exact_pearson_for_matching_logprobs(self):
         log_probs = torch.tensor([[-60.0, -61.0, -62.0]], dtype=torch.float32)
-        tokens = torch.ones_like(log_probs, dtype=torch.long)
+        tokens = torch.ones_like(log_probs)
         data = DataProto.from_dict(
             {"rollout_log_probs": log_probs, "old_log_probs": log_probs, "response_mask": tokens, "responses": tokens}
         )
