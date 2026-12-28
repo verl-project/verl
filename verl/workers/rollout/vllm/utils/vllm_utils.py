@@ -21,6 +21,7 @@ import platform
 import re
 import signal
 import threading
+import traceback
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
@@ -154,6 +155,39 @@ def get_vision_placeholder_token_ids(processor) -> list[int]:
         if token_id is not None:
             token_ids.append(token_id)
     return token_ids
+
+
+@contextmanager
+def _checkpoint_layout_for_bake(model: torch.nn.Module):
+    """Temporarily view PWAL-relaid-out parameters in checkpoint layout during rank_local_bake.
+
+    No-op when ``begin_direct_reload`` is already active (colocated ``apply``) or when the model
+    has no recorded checkpoint layouts. Ensures standalone ``get_weight_ownership`` RPCs see the
+    same checkpoint layout as reload time (e.g. Ascend FusedMoE weights transposed by PWAL).
+    """
+    try:
+        from vllm.model_executor.model_loader.reload.direct import _checkpoint_views, direct_reload_active
+    except ImportError:
+        yield
+        return
+
+    if direct_reload_active(model) or not hasattr(model, "_ckpt_param_names"):
+        yield
+        return
+
+    views = _checkpoint_views(model)
+    if not views:
+        yield
+        return
+
+    saved = [(t, t.data) for t, _ in views]
+    try:
+        for t, view in views:
+            t.data = view
+        yield
+    finally:
+        for t, orig in saved:
+            t.data = orig
 
 
 class vLLMColocateWorkerExtension:
@@ -434,6 +468,95 @@ class vLLMColocateWorkerExtension:
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")
 
+    def _is_vllm_layerwise_reload(self) -> bool:
+        try:
+            from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
+        except ImportError:
+            return False
+        try:
+            from vllm.model_executor.model_loader.reload.lifecycle import reloads_directly
+        except ImportError:
+            return not bool(direct_reload_enabled())
+        return not all(reloads_directly(model) for model in self._iter_all_models())
+
+    def _get_sharded_p2p_layout(self) -> Optional[dict]:
+        """Return RolloutLayout for sharded_p2p planning, or None when EPLB disables ownership."""
+        is_layerwise = self._is_vllm_layerwise_reload()
+        try:
+            layout = self.get_weight_ownership(include_rank_local=not is_layerwise)
+        except NotImplementedError:
+            return None
+        if is_layerwise and layout is not None:
+            # Layerwise reload runs model.load_weights() on full tensors; keep EP/PP ownership
+            # filtering while stripping TP rank-local slices and forcing named_tensors wire format.
+            layout = dict(layout)
+            layout.pop("slices", None)
+            layout["wire_formats"] = ["named_tensors"]
+        return layout
+
+    def sharded_p2p_rpc(self, op: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Direct in-worker ShardedP2PCheckpointEngine RPC executed on every vLLM WorkerProc.
+
+        Returns an explicit ``{"ok": bool, ...}`` envelope so ``MultiprocExecutor.collective_rpc``
+        always drains every worker's response queue and surfaces full per-worker tracebacks.
+        """
+        try:
+            result = self._exec_sharded_p2p_rpc(op, payload or {})
+            return {"ok": True, "result": result}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("sharded_p2p_rpc(%s) failed", op)
+            return {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+            }
+
+    def _exec_sharded_p2p_rpc(self, op: str, payload: dict[str, Any]) -> Any:
+        from verl.checkpoint_engine.sharded_p2p_receiver import ShardedP2PWeightReceiver
+
+        receiver: Optional[ShardedP2PWeightReceiver] = getattr(self, "_sharded_p2p_receiver", None)
+        if op in ("finalize", "close"):
+            if receiver is not None:
+                receiver.dispatch_control_op(op, payload)
+                if op == "close":
+                    self._sharded_p2p_receiver = None
+            return None
+        if receiver is None:
+            receiver = ShardedP2PWeightReceiver()
+            self._sharded_p2p_receiver = receiver
+        if op in ("prepare", "init"):
+            return receiver.dispatch_control_op(op, payload)
+        if op == "apply":
+            device = self._ensure_device()
+            received_engram = False
+
+            def on_bucket(weights: list[tuple[str, torch.Tensor]]) -> None:
+                nonlocal received_engram
+                if (
+                    self._is_engram_model
+                    and not received_engram
+                    and any(is_engram_table_param(name) for name, _ in weights)
+                ):
+                    received_engram = True
+                self._update_weights(weights, peft_config=None, base_sync_done=False)
+
+            post_reload_engram = None
+            with torch.no_grad(), self._weight_reload_context() as copy_bucket_views:
+                # Bind rollout layout inside _weight_reload_context() so rank_local_bake dry-run
+                # probes see checkpoint-layout parameter views after start_reload() (e.g. Ascend
+                # FusedMoE weights that process_weights_after_loading transposes in runtime layout).
+                receiver.bind_layout(self._get_sharded_p2p_layout)
+                receiver.apply(
+                    device=device,
+                    on_bucket=on_bucket,
+                    global_steps=payload.get("global_steps"),
+                    clone_device_views=bool(copy_bucket_views),
+                )
+                post_reload_engram = self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram)
+            if post_reload_engram is not None:
+                post_reload_engram()
+            return None
+        raise ValueError(f"Unknown sharded_p2p_rpc op: {op!r}")
+
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
 
@@ -500,7 +623,7 @@ class vLLMColocateWorkerExtension:
         trainer_rank = int(trainer_rank_base) + local_rank if trainer_rank_base is not None else local_rank
         return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
 
-    def get_weight_ownership(self) -> dict:
+    def get_weight_ownership(self, *, include_rank_local: bool = True) -> dict:
         """This worker's parallel layout and resident experts, as a ``RolloutLayout`` dict."""
         from vllm.distributed import parallel_state as ps
 
@@ -549,10 +672,11 @@ class vLLMColocateWorkerExtension:
                 ep_rank = getattr(mod, "ep_rank", None) or getattr(mgr, "ep_rank", None)
                 if ep_size is not None:
                     out["ep_size"], out["ep_rank"] = int(ep_size), int(ep_rank or 0)
-        plan = self._get_rank_local_plan()
-        if plan is not None and plan.slices:
-            out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
-            out["slices"] = plan.slices
+        if include_rank_local:
+            plan = self._get_rank_local_plan()
+            if plan is not None and plan.slices:
+                out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
+                out["slices"] = plan.slices
         return out
 
     def _get_rank_local_plan(self):
@@ -576,7 +700,12 @@ class vLLMColocateWorkerExtension:
             ):
                 from verl.workers.rollout import rank_local_bake
 
-                self._rank_local_plan = rank_local_bake.bake(self.model_runner.model, cfg.model_config.model)
+                hf_config = getattr(cfg.model_config, "hf_config", None)
+                model_type = getattr(hf_config, "model_type", None)
+                with _checkpoint_layout_for_bake(self.model_runner.model):
+                    self._rank_local_plan = rank_local_bake.bake(
+                        self.model_runner.model, cfg.model_config.model, model_type=model_type
+                    )
         return self._rank_local_plan
 
     def _has_unpreserved_device_engram(self) -> bool:
