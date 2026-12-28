@@ -19,6 +19,8 @@ import inspect
 import logging
 import os
 from collections.abc import Iterable
+from contextlib import ExitStack, contextmanager
+from copy import copy
 from functools import wraps
 
 import torch
@@ -123,12 +125,13 @@ def patch_vllm_ascend_deepseek_v4_weight_loader() -> None:
     _patch_deepseek_v4_weight_loader(AscendDeepseekV4ForCausalLM)
 
 
-def patch_vllm_ascend_v030_sched_yield():
+def patch_vllm_ascend_sched_yield():
     """Disable sched_yield in vllm.distributed.utils on ARM hosts.
 
     On ARM hosts (e.g. Atlas A2 machines) the scheduler busy-wait with
     sched_yield degrades badly, so USE_SCHED_YIELD must stay disabled.
-    Drop this patch once the fix is included in the installed vllm-ascend release.
+    TODO: Remove this patch once the upstream issue
+    https://github.com/vllm-project/vllm/issues/52916 is resolved.
     """
     import sys
 
@@ -152,7 +155,7 @@ def _normalized_source(fn) -> str:
     try:
         return "".join(inspect.getsource(fn).split())
     except (OSError, TypeError) as exc:
-        raise RuntimeError(f"{_GLM52_PATCH_ENV} requires inspectable vllm/vllm-ascend 0.30.x Python sources.") from exc
+        raise RuntimeError(f"{_GLM52_PATCH_ENV} requires inspectable vllm/vllm-ascend Python sources.") from exc
 
 
 def _patch_glm52_ascend_rms_norm(layernorm_module) -> bool:
@@ -188,7 +191,7 @@ def patch_vllm_ascend_glm52() -> None:
     try:
         from vllm_ascend.ops import layernorm
     except (AttributeError, ImportError) as exc:
-        raise RuntimeError(f"{_GLM52_PATCH_ENV} could not load the required vllm-ascend 0.30.x patch targets.") from exc
+        raise RuntimeError(f"{_GLM52_PATCH_ENV} could not load the required vllm-ascend patch targets.") from exc
 
     patched = [
         _patch_glm52_ascend_rms_norm(layernorm),
@@ -197,98 +200,10 @@ def patch_vllm_ascend_glm52() -> None:
     logger.info("GLM-5.2 vllm-ascend compatibility patch %s", status)
 
 
-def patch_vllm_ascend_v030_fia_decode_mask():
-    import inspect
-    import textwrap
-
-    # Import vllm_ascend.ops first to break a circular import in vllm-ascend:
-    # attention_v1 -> device_op -> vllm_ascend.ops.* -> fused_moe -> device_op.
-    import vllm_ascend.ops  # noqa: F401
-    from vllm_ascend.attention import attention_v1
-
-    # The updatable graph refreshes sequence lengths at replay while retaining
-    # the captured mask and sparse mode. Keep the native FIA mask selection
-    # for graph replays with variable query lengths.
-    if hasattr(attention_v1, "FIAParamProvider"):
-        return
-
-    # Each entry is an (old, new) pair applied to the inspect.getsource +
-    # textwrap.dedent'ed source of the method (def line at 0, body at 4),
-    # mirroring the upstream diff exactly.
-    replacements = {
-        "full_graph_fia": [
-            (
-                "    attn_mask = attn_metadata.attn_mask\n"
-                "    sparse_mode = 4 if self.sliding_window else 3 if attn_metadata.causal else 0\n",
-                "    # attn_state is forced to DecodeOnly during FULL graph capture, including\n"
-                "    # mixed prefill-decode graphs and spec-decode verify batches, which still\n"
-                "    # need the causal mask. Only genuine single-token decode may skip the mask;\n"
-                "    # max_query_len is 1 for pure decode and for uniform-decode capture, but\n"
-                "    # equals num_tokens for mixed-batch capture and 1 + num_spec_tokens for\n"
-                "    # spec-decode capture.\n"
-                "    is_decode = attn_metadata.attn_state == AscendAttentionState.DecodeOnly"
-                " and attn_metadata.max_query_len == 1\n"
-                "    attn_mask, sparse_mode = (\n"
-                "        (None, 0)\n"
-                "        if is_decode and not self.sliding_window\n"
-                "        else (attn_metadata.attn_mask, 4 if self.sliding_window else 3"
-                " if attn_metadata.causal else 0)\n"
-                "    )\n",
-            )
-        ],
-        "forward_fused_infer_attention": [
-            (
-                "            attn_output, _ = DeviceOperator.npu_fused_infer_attention_score(\n"
-                "                query=query,\n"
-                "                key=key,\n"
-                "                value=value,\n"
-                "                atten_mask=attn_metadata.attn_mask,\n",
-                "            is_decode = (\n"
-                "                attn_metadata.attn_state == AscendAttentionState.DecodeOnly"
-                " and attn_metadata.max_query_len == 1\n"
-                "            )\n"
-                "            attn_output, _ = DeviceOperator.npu_fused_infer_attention_score(\n"
-                "                query=query,\n"
-                "                key=key,\n"
-                "                value=value,\n"
-                "                atten_mask=None if is_decode else attn_metadata.attn_mask,\n",
-            ),
-            (
-                "                is_prefill_no_cache=attn_metadata.attn_state == AscendAttentionState.PrefillNoCache,\n"
-                "                sparse_mode=3,\n",
-                "                is_prefill_no_cache=attn_metadata.attn_state == AscendAttentionState.PrefillNoCache,\n"
-                "                sparse_mode=0 if is_decode else 3,\n",
-            ),
-        ],
-    }
-
-    module_globals = vars(attention_v1)
-    for method_name, method_replacements in replacements.items():
-        src = textwrap.dedent(inspect.getsource(getattr(attention_v1.AscendAttentionBackendImpl, method_name)))
-        if "is_decode" in src:
-            # The installed vllm-ascend already contains the fix.
-            continue
-        try:
-            for old, new in method_replacements:
-                assert src.count(old) == 1
-                src = src.replace(old, new, 1)
-        except AssertionError:
-            logger.warning(
-                "Skip patching AscendAttentionBackendImpl.%s: the installed vllm-ascend source "
-                "does not match the expected releases/v0.30.0 code.",
-                method_name,
-            )
-            continue
-        assert method_name not in module_globals
-        exec(src, module_globals)
-        patched_method = module_globals.pop(method_name)
-        setattr(attention_v1.AscendAttentionBackendImpl, method_name, patched_method)
-
-
-def patch_vllm030_rotary_emb():
+def patch_npu_rotary_emb():
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
-    def vllm030_npu_rotary_embedding_init_impl(
+    def npu_rotary_embedding_init_impl(
         self,
         enforce_enable: bool = False,
         is_neox_style: bool = True,
@@ -299,7 +214,55 @@ def patch_vllm030_rotary_emb():
         self.enable_fp32_compute = enable_fp32_compute
         self.apply_rotary_emb_flash_attn = None
 
-    ApplyRotaryEmb.__init__ = vllm030_npu_rotary_embedding_init_impl
+    ApplyRotaryEmb.__init__ = npu_rotary_embedding_init_impl
+
+
+def patch_npu_routed_experts_capture() -> None:
+    """Fix vllm-ascend RoutedExpertsCapturer.capture for multi-DP with tp_size == 1.
+
+    In multi-DP All2All/MC2 on Ascend with ``tp_size == 1``, each DP rank right-pads
+    its local ``router_logits`` from ``token_num_per_dp`` up to ``max_tokens`` (or
+    ``_EXTRA_CTX.padded_num_tokens``) before expert selection without DP all-gather.
+    Upstream ``vllm_ascend.patch.worker.patch_routed_experts_capture.capture`` only
+    handles ``max_tokens`` padding under ``self.tp_size > 1`` and raises
+    ``AssertionError`` when ``self.tp_size == 1`` and ``n == max_tokens`` (e.g.,
+    dummy batches on an idle DP rank).
+    """
+    try:
+        import vllm_ascend.patch.worker.patch_routed_experts_capture  # noqa: F401
+        from vllm.forward_context import get_forward_context
+        from vllm.model_executor.layers.fused_moe.routed_experts_capturer import RoutedExpertsCapturer
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+    except Exception:
+        return
+
+    orig_capture = RoutedExpertsCapturer.capture
+    if getattr(orig_capture, "_verl_dp_tp1_padded_patched", False):
+        return
+
+    _LOCAL_DP_COMM_TYPES = frozenset({MoECommType.ALLTOALL, MoECommType.MC2, MoECommType.FUSED_MC2})
+
+    @wraps(orig_capture)
+    def _patched_capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
+        ctx = get_forward_context()
+        if ctx.dp_metadata is not None and self.tp_size == 1 and _EXTRA_CTX.moe_comm_type in _LOCAL_DP_COMM_TYPES:
+            num_tokens_dp = ctx.dp_metadata.num_tokens_across_dp_cpu
+            token_num_per_dp = int(num_tokens_dp[self.dp_rank].item())
+            n = topk_ids.shape[0]
+            max_tokens = int(num_tokens_dp.max().item())
+            padded_num_tokens = getattr(_EXTRA_CTX, "padded_num_tokens", None)
+            if n >= token_num_per_dp and (
+                n == token_num_per_dp
+                or n == max_tokens
+                or (isinstance(padded_num_tokens, int) and n == padded_num_tokens)
+            ):
+                if layer_id < self.device_buffer.shape[1]:
+                    self.device_buffer[:token_num_per_dp, layer_id, :] = topk_ids[:token_num_per_dp, :]
+                return
+        return orig_capture(self, layer_id, topk_ids)
+
+    _patched_capture._verl_dp_tp1_padded_patched = True
+    RoutedExpertsCapturer.capture = _patched_capture
 
 
 def apply_npu_vllm_patches() -> None:
@@ -310,20 +273,369 @@ def apply_npu_vllm_patches() -> None:
     if not is_torch_npu_available(check_device=False):
         return
 
-    import vllm
-    from packaging import version
+    try:
+        import vllm  # noqa: F401
+    except ImportError:
+        return
 
-    _VLLM_VERSION = version.parse(getattr(vllm, "__version__", "0.0.0"))
-    if version.parse("0.30.0") <= _VLLM_VERSION < version.parse("0.31.0"):
-        # On ARM hosts (e.g. Atlas A2) the scheduler busy-wait with sched_yield degrades badly.
-        patch_vllm_ascend_v030_sched_yield()
-        # Only genuine single-token decode may skip the causal attention mask; mixed
-        # prefill-decode and spec-decode FULL graph capture batches still need it.
-        patch_vllm_ascend_v030_fia_decode_mask()
-        patch_vllm_ascend_deepseek_v4_weight_loader()
-
-    # Disable flash_attn in RotaryEmbedding (NPU)
-
-    patch_vllm030_rotary_emb()
+    # On ARM hosts (e.g. Atlas A2) the scheduler busy-wait with sched_yield degrades badly.
+    patch_vllm_ascend_sched_yield()
+    patch_vllm_ascend_deepseek_v4_weight_loader()
+    # Disable flash_attn in RotaryEmbedding (NPU).
+    patch_npu_rotary_emb()
+    # Fix multi-DP + TP=1 routed-experts capture padding in vllm-ascend.
+    patch_npu_routed_experts_capture()
     if _glm52_patch_enabled():
         patch_vllm_ascend_glm52()
+
+
+def _reloads_directly(model: torch.nn.Module) -> bool:
+    """Whether ``model`` reloads directly (per-model on vLLM >= 0.35, global on 0.34)."""
+    from vllm.model_executor.model_loader.reload import direct as reload_direct
+
+    reloads_directly = getattr(reload_direct, "reloads_directly", None)
+    if reloads_directly is not None:
+        return reloads_directly(model)
+    return reload_direct.direct_reload_enabled()
+
+
+def _materialize_mxfp4(layer):
+    """Restore checkpoint loaders after Direct has switched the model to loading mode."""
+    from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+    from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
+    from vllm.model_executor.model_loader.reload.sanitize import restore_layer_refs
+
+    # NZ storage cannot be viewed as ND, and split experts lost their parameters.
+    # Use the same checkpoint metadata that Layerwise captured at construction.
+    info = get_layerwise_info(layer)
+    with info.restore_device:
+        for name in layer._mxfp4_original_shapes:
+            param = restore_layer_refs(info.restore_metadata[0][name], layer)
+            setattr(layer, name, materialize_meta_tensor(param))
+
+
+@contextmanager
+def _preserve_mxfp4_buffers(layer, direct):
+    """Keep graph references when Ascend 0.34 repacks a W4A8 layer."""
+    params, lists = {}, {}
+    for name in layer._mxfp4_original_shapes:
+        if hasattr(layer, name):
+            param = getattr(layer, name)
+            params[name] = (param, param.detach())
+        else:
+            lists[name + "_list"] = getattr(layer, name + "_list")
+
+    method = layer.quant_method
+
+    def repack(module):
+        method.process_weights_after_loading(module)
+        for name, original in lists.items():
+            for dst, src in zip(original, getattr(module, name), strict=True):
+                dst.copy_(src)
+            setattr(module, name, original)
+        e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+        for name, (param, data) in params.items():
+            loaded = getattr(module, name)
+            dst, src = data, loaded.detach()
+            untransposed = False
+            if name.endswith("weight"):
+                # Ascend 950 only copies contiguous, non-view NZ tensors.
+                dst = dst.transpose(-1, -2).detach()
+                src = src.transpose(-1, -2).detach()
+                untransposed = True
+            elif (
+                name.endswith("weight_scale")
+                and e8m0_dtype is not None
+                and dst.dtype == e8m0_dtype
+                and not dst.is_contiguous()
+            ):
+                # Ascend 950 AICPU Transpose fails (507018) on non-contiguous float8_e8m0fnu copy_.
+                # Untranspose back to the contiguous (g, n, k//2, 2) base view for the in-place copy.
+                dst = dst.transpose(-3, -2).detach()
+                src = src.transpose(-3, -2).detach()
+                untransposed = True
+            if direct:
+                dst.copy_(src)
+                param.data = data
+                setattr(module, name, param)
+            elif untransposed:
+                # Layerwise does its own copy immediately after this callback.
+                param.data, loaded.data = dst, src
+
+    # Adapt only this layer for this update. Release each layer's staging
+    # tensors as it is processed, without retaining a second packed model.
+    layer.quant_method = copy(method)
+    layer._mxfp4_transformed = False
+    try:
+        layer.quant_method.process_weights_after_loading = repack
+        yield
+    finally:
+        layer.quant_method = method
+        for name, (param, data) in params.items():
+            param.data = data
+            setattr(layer, name, param)
+
+
+@contextmanager
+def _preserve_indexer_qw_buffers(indexer):
+    """Apply DeepseekV41Indexer's FRACTAL_NZ + output-channel-first transform during layerwise reload.
+
+    ``DeepseekV41Indexer.process_weights_after_loading`` transposes ``wq_b`` back to (N, K) and
+    casts both ``wq_b.weight`` and ``weights_proj.weight`` to FRACTAL_NZ after initial loading.
+    vLLM's layerwise reload only invokes each leaf module's ``quant_method.process_weights_after_loading``,
+    so without this hook ``_copy_and_restore_kernel_tensors`` would attempt to copy ND tensors into
+    the saved FRACTAL_NZ kernel buffers and fail with ERR01007 on Ascend 950.
+    """
+    import torch_npu
+    from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
+
+    wq_b = getattr(indexer, "wq_b", None)
+    weights_proj = getattr(indexer, "weights_proj", None)
+    wq_b_method = getattr(wq_b, "quant_method", None)
+    wp_method = getattr(weights_proj, "quant_method", None)
+    n_out = indexer.n_heads * indexer.width
+
+    if wq_b is not None and wq_b_method is not None:
+
+        def repack_wq_b(module):
+            wq_b_method.process_weights_after_loading(module)
+            if module.weight_scale.shape[0] != n_out:
+                module.weight.data = torch_npu.npu_format_cast(module.weight.data.T.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+                module.weight_scale.data = module.weight_scale.data.transpose(0, 1).contiguous()
+
+        wq_b.quant_method = copy(wq_b_method)
+        wq_b.quant_method.process_weights_after_loading = repack_wq_b
+
+    if weights_proj is not None and wp_method is not None:
+
+        def repack_weights_proj(module):
+            wp_method.process_weights_after_loading(module)
+            module.weight.data = torch_npu.npu_format_cast(module.weight.data.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+
+        weights_proj.quant_method = copy(wp_method)
+        weights_proj.quant_method.process_weights_after_loading = repack_weights_proj
+
+    try:
+        yield
+    finally:
+        if wq_b is not None and wq_b_method is not None:
+            wq_b.quant_method = wq_b_method
+        if weights_proj is not None and wp_method is not None:
+            weights_proj.quant_method = wp_method
+
+
+@contextmanager
+def _skip_shared_expert_validation(shared_experts):
+    """Skip startup-only shared-expert consistency check during layerwise reload.
+
+    When ``multistream_overlap_shared_expert=True``, ``AscendSharedExperts`` wraps
+    ``routed_experts.quant_method.process_weights_after_loading`` to run
+    ``validate_consistency()``, which forwards through ``shared_experts``. During
+    layerwise reload ``routed_experts`` can finish loading before ``shared_experts``
+    is materialized off the ``meta`` device, causing that check to fail.
+    """
+    orig = shared_experts.validate_consistency
+    shared_experts.validate_consistency = lambda: None
+    try:
+        yield
+    finally:
+        shared_experts.validate_consistency = orig
+
+
+def _prepare_quantized_reload(models, patches):
+    direct_mxfp4 = []
+    for model, _ in models:
+        direct = _reloads_directly(model)
+        for layer in model.modules():
+            # One norm bias in a ModelSlim description creates zero biases on
+            # every Ascend RMSNorm. Dummy randomizes even the absent ones.
+            if getattr(layer, "bias_loaded", None) is False and getattr(layer, "bias", None) is not None:
+                from vllm_ascend.ops.layernorm import AscendRMSNorm
+
+                if isinstance(layer, AscendRMSNorm):
+                    with torch.no_grad():
+                        layer.bias.zero_()
+
+            # DeepseekV41Indexer transforms wq_b / weights_proj to FRACTAL_NZ in
+            # its parent process_weights_after_loading; mirror that inside leaf reload.
+            if getattr(layer, "fused_prologue_qw", None) is not None:
+                patches.enter_context(_preserve_indexer_qw_buffers(layer))
+
+            # Skip startup-only shared-expert validation while sibling modules may still be on meta.
+            shared_experts = getattr(layer, "ascend_shared_experts", None)
+            if shared_experts is not None and getattr(shared_experts, "multistream_overlap", False):
+                patches.enter_context(_skip_shared_expert_validation(shared_experts))
+
+            # ModelSlim and compressed-tensors share Ascend's one-shot repacking guards.
+            if getattr(layer, "_mxfp4_transformed", False):
+                if hasattr(layer, "_mxfp4_original_shapes"):
+                    patches.enter_context(_preserve_mxfp4_buffers(layer, direct))
+                    if direct:
+                        direct_mxfp4.append(layer)
+                else:
+                    layer._mxfp4_transformed = False
+            if getattr(layer, "_mxfp8_transformed", False):
+                # Direct needs the deleted expert parameters before start_reload.
+                # Layerwise recreates them from its own metadata.
+                if direct and hasattr(layer, "_mxfp8_moe_parameters") and not hasattr(layer, "w2_weight"):
+                    layer.quant_method.quant_method.restore_weights_for_rl_loading(layer)
+                else:
+                    layer._mxfp8_transformed = False
+    return direct_mxfp4
+
+
+def _decode_e8m0_to_fp32(tensor: torch.Tensor) -> torch.Tensor:
+    return (tensor.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
+
+
+def _wrap_npu_e8m0_weight_loader(weight_loader):
+    """Adapt NPU E8M0 scale tensors inside vLLM weight loaders during RL reload.
+
+    vLLM-Ascend allocates dense DeepSeek-V4/V4.1 FP8 ``weight_scale`` as float32
+    and routed-expert MXFP4 ``w13/w2_weight_scale`` as ``float8_e8m0fnu``.
+    Cold-start safetensors loading succeeds because PyTorch casts CPU E8M0 to
+    float32 before H2D copy, whereas RL IPC supplies device tensors and CANN's
+    ``aclnnInplaceCopy`` rejects NPU ``DT_FLOAT8_E8M0 -> DT_FLOAT`` (and
+    ``DT_UINT8 -> DT_FLOAT8_E8M0`` when a loader bypasses ``copy_weight_``).
+    """
+    if getattr(weight_loader, "_verl_npu_e8m0_loader_wrapped", False):
+        return weight_loader
+
+    @wraps(weight_loader)
+    def _loader(*args, **kwargs):
+        e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+        if e8m0_dtype is not None:
+            param = args[0] if len(args) >= 1 else kwargs.get("param")
+            loaded_weight = args[1] if len(args) >= 2 else kwargs.get("loaded_weight")
+            if isinstance(param, torch.Tensor) and isinstance(loaded_weight, torch.Tensor) and not param.is_meta:
+                converted = None
+                if param.dtype == torch.float32 and loaded_weight.dtype == e8m0_dtype:
+                    converted = _decode_e8m0_to_fp32(loaded_weight)
+                elif param.dtype == e8m0_dtype and loaded_weight.dtype == torch.uint8:
+                    converted = loaded_weight.view(e8m0_dtype)
+                if converted is not None:
+                    if len(args) >= 2:
+                        args = (args[0], converted, *args[2:])
+                    else:
+                        kwargs = {**kwargs, "loaded_weight": converted}
+        return weight_loader(*args, **kwargs)
+
+    _loader._verl_npu_e8m0_loader_wrapped = True
+    return _loader
+
+
+@contextmanager
+def _patch_layerwise_npu_e8m0_loaders():
+    """Wrap layerwise-reloaded loaders so E8M0 scales copy cleanly on NPU."""
+    try:
+        from vllm.model_executor.model_loader.reload import layerwise as reload_layerwise
+    except ImportError:
+        yield
+        return
+
+    orig_get_original = getattr(reload_layerwise, "_get_original_loader", None)
+    if not callable(orig_get_original):
+        yield
+        return
+
+    @wraps(orig_get_original)
+    def _patched_get_original_loader(tensor: torch.Tensor):
+        loader = orig_get_original(tensor)
+        if callable(loader):
+            return _wrap_npu_e8m0_weight_loader(loader)
+        return loader
+
+    reload_layerwise._get_original_loader = _patched_get_original_loader
+    try:
+        yield
+    finally:
+        reload_layerwise._get_original_loader = orig_get_original
+
+
+@contextmanager
+def _wrap_direct_npu_e8m0_loaders(models):
+    """Wrap direct-reloaded float32/E8M0 parameter loaders during Ascend reload."""
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0_dtype is None:
+        yield
+        return
+    try:
+        from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+    except ImportError:
+        default_weight_loader = None
+
+    patched: list[tuple[torch.nn.Parameter, bool, object]] = []
+    for model, _ in models:
+        if not _reloads_directly(model):
+            continue
+        for param in model.parameters():
+            if param.dtype not in (torch.float32, e8m0_dtype):
+                continue
+            had_loader = "weight_loader" in param.__dict__
+            orig_loader = param.__dict__.get("weight_loader")
+            base_loader = orig_loader if callable(orig_loader) else default_weight_loader
+            if callable(base_loader):
+                param.weight_loader = _wrap_npu_e8m0_weight_loader(base_loader)
+                patched.append((param, had_loader, orig_loader))
+    try:
+        yield
+    finally:
+        for param, had_loader, orig_loader in patched:
+            if had_loader:
+                param.weight_loader = orig_loader
+            else:
+                param.__dict__.pop("weight_loader", None)
+
+
+@contextmanager
+def ascend_weight_reload(runner, models, reload_context):
+    """Adapt Ascend quantization around the native vLLM reload lifecycle."""
+    # AscendMoERunner registers ``expert_ids_per_ep_rank`` as a non-persistent buffer
+    # on ``AscendRoutedExperts``. Upstream vLLM's ``SKIP_LOAD_TENSORS`` only lists
+    # ``_expert_map`` / ``expert_mask`` / routing tables, so without excluding it here
+    # ``get_layer_size(AscendRoutedExperts)`` stays larger than ``load_numel`` by
+    # ``expert_ids_per_ep_rank.numel()``, preventing layerwise processing from ever
+    # firing and causing every MoE layer's buffered experts (~7.2 GiB/layer) to
+    # accumulate until NPU OOM.
+    try:
+        from vllm.model_executor.model_loader.reload import meta as reload_meta
+    except ImportError:
+        reload_meta = None
+
+    if reload_meta is not None:
+        for attr in ("SKIP_LOAD_TENSORS", "SKIP_TENSORS"):
+            skip_set = getattr(reload_meta, attr, None)
+            if isinstance(skip_set, set):
+                skip_set.add("expert_ids_per_ep_rank")
+
+        # Ascend aclnnInplaceZero rejects DT_FLOAT8_E8M0 (EZ1001). Patch
+        # materialize_meta_tensor so E8M0 scale tensors are zeroed via a uint8 view.
+        _orig_materialize = getattr(reload_meta, "materialize_meta_tensor", None)
+        if callable(_orig_materialize) and not getattr(_orig_materialize, "_verl_npu_e8m0_patched", False):
+
+            @wraps(_orig_materialize)
+            def _npu_materialize_meta_tensor(meta_tensor: torch.Tensor) -> torch.Tensor:
+                e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+                if e8m0_dtype is not None and isinstance(meta_tensor, torch.Tensor) and meta_tensor.dtype == e8m0_dtype:
+                    tensor = torch.empty_strided(
+                        size=tuple(meta_tensor.size()),
+                        stride=tuple(meta_tensor.stride()),
+                        dtype=meta_tensor.dtype,
+                        requires_grad=False,
+                    )
+                    tensor.view(torch.uint8).zero_()
+                    tensor.__class__ = meta_tensor.__class__
+                    tensor.__dict__ = meta_tensor.__dict__.copy()
+                    return tensor
+                return _orig_materialize(meta_tensor)
+
+            _npu_materialize_meta_tensor._verl_npu_e8m0_patched = True
+            reload_meta.materialize_meta_tensor = _npu_materialize_meta_tensor
+
+    with ExitStack() as patches:
+        patches.enter_context(_patch_layerwise_npu_e8m0_loaders())
+        direct_mxfp4 = _prepare_quantized_reload(models, patches) if runner.vllm_config.quant_config is not None else ()
+        with reload_context as copy_views, _wrap_direct_npu_e8m0_loaders(models):
+            for layer in direct_mxfp4:
+                _materialize_mxfp4(layer)
+            yield copy_views

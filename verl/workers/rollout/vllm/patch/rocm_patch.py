@@ -14,6 +14,7 @@
 
 import logging
 import os
+from contextlib import contextmanager
 
 import torch
 
@@ -120,3 +121,17 @@ def refresh_rocm_attention_weight_caches(model):
             if rebuilt.data_ptr() != live.data_ptr():
                 live.copy_(rebuilt)
             module._dsv4_wo_a_bf16 = live
+
+
+@contextmanager
+def rocm_weight_reload(runner, models, reload_context):
+    """Wrap vLLM's native weight reload with ROCm EP-map repair and cache refresh."""
+    del runner
+    # Dummy initialization zeroes integer buffers on ROCm, including the
+    # expert routing maps, which no weight stream restores.
+    for model, _ in models:
+        restore_moe_expert_maps(model)
+    with reload_context as copy_views:
+        yield copy_views
+    for model, _ in models:
+        refresh_rocm_attention_weight_caches(model)

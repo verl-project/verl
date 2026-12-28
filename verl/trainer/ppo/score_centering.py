@@ -599,12 +599,4 @@ def score_centering_ppo_loss(
             "score centering is enabled but the logits processor did not run: the trainer must set the "
             "score_centering micro-batch flag (supported by the v1 trainer only)."
         )
-    if "sc_log_support_mass" in model_output:
-        # score the sampled token under the trainer renormalized over the sampler's support; the engines
-        # nest each output on its own offsets, so the shift is applied to the flat values
-        model_output = dict(model_output)
-        log_probs, log_support_mass = model_output["log_probs"], model_output.pop("sc_log_support_mass")
-        model_output["log_probs"] = torch.nested.nested_tensor_from_jagged(
-            log_probs.values() - log_support_mass.values(), log_probs.offsets()
-        )
     return ppo_loss(config, model_output, data, dp_group)

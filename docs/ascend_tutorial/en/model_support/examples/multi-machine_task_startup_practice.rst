@@ -63,6 +63,15 @@ Multi-machine task startup
 
 Load CANN in the training containers on **all nodes** and check whether the NPU is available. If CANN is installed in a different location, first set ``CANN_ENV`` to the corresponding environment script path. After the check passes, configure the environment variables and start training in the same shell.
 
+.. note::
+
+   Without ``/.dockerenv``, some Ascend drivers may fork a subprocess to detect the container
+   and deadlock when a Ray worker imports ``torch_npu``, leaving the actor in ``PENDING_CREATION``.
+   If the file is missing, run ``touch /.dockerenv`` inside the training container on the head node
+   and every worker node before starting Ray. If the root directory is read-only, add
+   ``RUN touch /.dockerenv`` to the Dockerfile when building the image.
+   You can skip this workaround once your driver includes the fix for `CANN driver issue #296 <https://gitcode.com/cann/driver/issues/296>`_.
+
 .. code-block:: bash
 
   source "${CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"

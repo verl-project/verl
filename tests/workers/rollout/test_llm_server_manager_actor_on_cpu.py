@@ -401,7 +401,13 @@ class _ReplicaStub:
     async def abort_all_requests(self, reject_request=False):
         self.calls.append(("abort", self.kwargs["replica_rank"], reject_request))
 
-    async def sleep(self):
+    async def drain_requests(self):
+        self.calls.append(("drain", self.kwargs["replica_rank"]))
+
+    async def disconnect_kv_transfer_peers(self):
+        self.calls.append(("disconnect", self.kwargs["replica_rank"]))
+
+    async def sleep_engines(self):
         self.calls.append(("sleep", self.kwargs["replica_rank"]))
 
     async def wake_up(self):
@@ -410,7 +416,7 @@ class _ReplicaStub:
     async def resume_generation(self):
         self.calls.append(("resume_generation", self.kwargs["replica_rank"]))
 
-    async def release_kv_cache(self):
+    async def release_kv_cache_engines(self):
         self.calls.append(("release_kv_cache", self.kwargs["replica_rank"]))
 
     async def resume_kv_cache(self):
@@ -1052,13 +1058,12 @@ def test_disable_pool_unroutes_then_rejects_then_sleeps(in_process_manager, monk
 
     asyncio.run(manager.disable_pool(manager.HYBRID_POOL))
 
-    assert calls == [
-        ("remove", ["addr-0", "addr-1"]),
-        ("abort", 0, True),
-        ("abort", 1, True),
-        ("sleep", 0),
-        ("sleep", 1),
-    ]
+    assert calls[0] == ("remove", ["addr-0", "addr-1"])
+    assert sorted(calls[1:3]) == [("abort", 0, True), ("abort", 1, True)]
+    assert sorted(calls[3:5]) == [("drain", 0), ("drain", 1)]
+    assert sorted(calls[5:7]) == [("disconnect", 0), ("disconnect", 1)]
+    assert sorted(calls[7:9]) == [("sleep", 0), ("sleep", 1)]
+    assert len(calls) == 9
     assert manager.global_load_balancer.get_all_servers() == []
 
 
@@ -1117,16 +1122,17 @@ def test_pool_state_calls_fan_out_to_every_replica_of_the_named_pool(in_process_
     asyncio.run(manager.release_kv_cache_pool(manager.HYBRID_POOL))
     asyncio.run(manager.resume_kv_cache_pool(manager.HYBRID_POOL))
 
-    assert standalone == [("sleep", 2), ("sleep", 3)]
-    assert hybrid == [
-        ("abort", 0, True),
-        ("abort", 1, True),
-        ("wake_up", 0),
-        ("wake_up", 1),
+    assert [call[0] for call in standalone] == ["drain", "drain", "disconnect", "disconnect", "sleep", "sleep"]
+    assert {rank for _, rank in standalone} == {2, 3}
+    assert sorted(call for call in hybrid if call[0] == "abort") == [("abort", 0, True), ("abort", 1, True)]
+    assert sorted(call for call in hybrid if call[0] == "wake_up") == [("wake_up", 0), ("wake_up", 1)]
+    assert sorted(call for call in hybrid if call[0] == "resume_generation") == [
         ("resume_generation", 0),
         ("resume_generation", 1),
-        ("release_kv_cache", 0),
-        ("release_kv_cache", 1),
+    ]
+    release_phase = [call[0] for call in hybrid if call[0] in {"drain", "disconnect", "release_kv_cache"}]
+    assert release_phase == ["drain", "drain", "disconnect", "disconnect", "release_kv_cache", "release_kv_cache"]
+    assert sorted(call for call in hybrid if call[0] == "resume_kv_cache") == [
         ("resume_kv_cache", 0),
         ("resume_kv_cache", 1),
     ]

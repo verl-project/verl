@@ -1,7 +1,7 @@
 FSDP-Turbo backend
 ==================
 
-Last updated: 11/02/2026.
+Last updated: 12/23/2026.
 
 FSDP-Turbo (``fsdp_turbo``) is a high-performance FSDP training backend built
 on top of the `fsdp-turbo <https://gitcode.com/Ascend/FSDPTurbo.git>`_ library.
@@ -109,11 +109,9 @@ fused kernels:
 
 * ``model_name_or_path`` — name of the model in Turbo's model registry
   (``qwen3_5`` for the dense Qwen3.5 scripts, ``qwen3_5_moe`` for the MoE
-  script).  When the name resolves to a Turbo model class, the engine
-  temporarily overrides ``verl.utils.tensor.model.get_hf_auto_model_class`` during
-  module construction so that Turbo's optimized implementation is loaded
-  instead of the plain Hugging Face auto class.  The override is restored as
-  soon as the module has been built.
+  script). The engine passes the registered model class directly to the
+  FSDP loader. With no matching registration, ordinary loading falls back to
+  the Hugging Face auto class.
 * ``use_fused_causal_conv1d`` / ``use_fused_gdn`` — enable Turbo's fused
   causal-conv1d and gated-delta-net kernels.  Both are applied to the model's
   ``hf_config`` through ``fsdp_turbo.utils.model.set_fused_overrides`` before
@@ -264,6 +262,96 @@ Both enable the dense-model fused kernels (``model_name_or_path=qwen3_5``,
 1 training step (``FSDP_SIZE=8``); the nightly script runs for 5
 (``FSDP_SIZE=4``).
 
+Qwen4 MoE with frozen n-gram tables on Ascend
+---------------------------------------------
+
+The Qwen4-35B-A3B GRPO example uses the Qwen4 MoE implementation in FSDP-Turbo,
+Transformers 5.26.0 and a Qwen4-capable vLLM and vLLM-Ascend installation.
+Both the actor and reference set ``fsdp_config.turbo_config.distributed.vp_plan.freeze=true``.
+Use a version of FSDP-Turbo that provides ``load_frozen_vocab_model`` and
+``export_hf_weights(..., include_frozen_vocab=True)``. The example freezes only
+the BF16 lookup tables selected by ``vp_plan.apply_modules``. Projections, gates
+and convolutions stay trainable on the actor. This mode requires LoRA to be disabled.
+
+The example enables Rollout Routing Replay (R3) for the actor by default.
+It requires FSDP-Turbo replay support in verl, a Qwen4 MoE router that calls
+``resolve_router_replay`` in FSDP-Turbo, and a vLLM build that returns routed
+expert IDs. The reference model retains its native routing.
+
+FSDP-Turbo reads ``head_dtype`` from the checkpoint unless
+``actor_rollout_ref.model.override_config.head_dtype`` overrides it.
+The example sets this and ``actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.head_dtype``
+to ``float32`` for matching LM head projections. If the checkpoint already sets
+``head_dtype`` to ``float32``, both overrides can be omitted.
+
+Frozen Host VP requires a registered Turbo model whose VP plan matches the
+frozen embeddings exactly. All workers must see the same immutable, indexed
+safetensors checkpoint under ``HF_MODEL_PATH``. Each BF16 table can be stored
+as one weight or as consecutive ``shard_0.weight``, ``shard_1.weight``, ... parts.
+The loader uses their actual row counts to copy each rank's local interval.
+
+Set ``VP`` to a positive divisor of the world size. It defaults to the number
+of devices per node (8 by default). The example uses ``host_by_cpu=true``,
+``prefetch=true`` and vocabulary FSDP size 1. At ``VP=8``, each rank holds about
+4.77 GiB of the 35B model's table in pinned host memory and lookups use all-to-all.
+With ``VP=1``, each rank loads the entire table (about 38.15 GiB) and looks up
+rows locally. Allow space for each model, including the reference when enabled.
+
+The rollout model must also support restoring the omitted Engram/PLE weights.
+The rollout worker loads frozen rows from the original checkpoint on first
+weight sync and restores them after sleep if needed. Training checkpoints
+omit the tables and require the same original model on resume. Standalone
+``hf_model`` exports stream the original BF16 shards from ``HF_MODEL_PATH``
+on rank 0 after all ranks have participated in gathering the ordinary weights.
+Use a fresh ``CHECKPOINT_DIR`` when switching from a trainable embedding run.
+
+Before launching, activate the Python environment and source CANN on each node.
+For AscendC, make ``fla_npu`` and MindSpeed-OPS importable and configure the
+custom operator and library paths for FLA and vLLM-Ascend. If Ray is already
+running, ensure that its workers have the same environment.
+
+.. warning::
+
+   The Qwen4 example defaults to ``TRUST_REMOTE_CODE=True`` for the model loader.
+   Review the checkpoint's Python code before running it. Set
+   ``TRUST_REMOTE_CODE=False`` to use the installed model implementation.
+
+Run the example from the verl repository root. By default, ``RAY_DATA_HOME``
+is ``$HOME/verl``. The example looks for weights under
+``$RAY_DATA_HOME/models/Qwen4-35B-A3B`` and Geo3K files under
+``$RAY_DATA_HOME/datasets/geo3k``. Override these paths with ``HF_MODEL_PATH``,
+``train_path`` and ``test_path``.
+
+The default is eight devices per node and rollout TP 4. Set ``NDEVICES_PER_NODE``
+and ``GEN_TP`` for your topology. ``FSDP`` and ``EP`` default to the device count
+per node. Both ``GDN_IMPLEMENTATION`` and ``CAUSAL_CONV1D_IMPLEMENTATION``
+default to ``ascendc``.
+
+.. code-block:: bash
+
+   bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh
+
+.. tip::
+
+   If actor update times vary widely on a host with multiple NUMA nodes,
+   try interleaving host memory allocations across the available nodes.
+   Compare the results with the default memory policy on your system.
+
+   .. code-block:: bash
+
+      numactl --interleave=all bash examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh
+
+   This command does not change the memory policy of existing Ray workers.
+
+The system test saves at step 2 and resumes in a fresh process for step 3.
+At each step it checks that the mean absolute difference between rollout and
+old-policy log probabilities is below 0.01 and that the actor's update forward
+matches its old-policy forward on all valid response tokens.
+
+.. code-block:: bash
+
+   bash tests/special_npu/run_qwen4_35b_fsdp_turbo.sh
+
 Source of truth
 ---------------
 
@@ -284,3 +372,19 @@ Source of truth
   exports ``PYTHONPATH``).
 * ``.github/workflows/nightly_ascend.yml``: NPU nightly CI workflow (turbo job
   ``nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend``, scheduled daily).
+
+Rollout Routing Replay
+----------------------
+
+``FSDPTurboEngineWithLMHead`` delegates Rollout Routing Replay
+directly to FSDPTurbo's ``rl_accelerate.router_replay_plan``. Configure explicit
+``rl_accelerate.router_replay_plan.apply_modules`` and ``num_experts`` in your FSDPTurbo YAML config
+(or via Hydra overrides as shown below; use ``["model.language_model.layers.{*}.mlp.gate"]`` for
+Qwen3.5 VLM models), then enable rollout capture and replay in verl:
+
+.. code-block:: bash
+
+   actor_rollout_ref.rollout.enable_rollout_routing_replay=true
+   +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3
+   +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.apply_modules='["model.layers.{*}.mlp.gate"]'
+   +actor_rollout_ref.actor.fsdp_config.turbo_config.rl_accelerate.router_replay_plan.num_experts=128

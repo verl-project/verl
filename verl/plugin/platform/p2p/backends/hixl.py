@@ -46,6 +46,7 @@ import concurrent.futures
 import json
 import logging
 import os
+import random
 import socket
 import threading
 import time
@@ -65,6 +66,10 @@ __all__ = ["HixlEngine"]
 
 _TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
 _CANN_HIXL_PARAM_INVALID = 103900
+# CANN HIXL returns 503900 (FAILED) both for transient ephemeral-port bind races and for
+# missing UB fullmesh topology (ResolveMeshDieIdFromTopo on CANN 9.2.1 Ascend 950DT).
+_CANN_HIXL_FAILED = 503900
+_HIXL_AUTO_PORT_MAX_RETRIES = 5
 _DEFAULT_HOST_ROCE_NET_INSTANCE_ID = "cluster_0"
 
 
@@ -126,6 +131,22 @@ def _is_param_invalid(ret: Any) -> bool:
     if param_invalid is not None and ret == param_invalid:
         return True
     return ret == _CANN_HIXL_PARAM_INVALID
+
+
+def _is_hixl_failed(ret: Any) -> bool:
+    failed = getattr(hixl, "FAILED", None)
+    if failed is not None and ret == failed:
+        return True
+    return ret == _CANN_HIXL_FAILED
+
+
+def _is_auto_lcr_fallback_ret(ret: Any) -> bool:
+    """True when auto-injected LocalCommRes failed and Host RoCE fallback should be attempted.
+
+    CANN 9.2.0 returns ``PARAM_INVALID`` (103900) on non-SuperPod Ascend 950 servers without UB
+    topology; CANN 9.2.1 returns ``FAILED`` (503900) from ``ResolveMeshDieIdFromTopo``.
+    """
+    return _is_param_invalid(ret) or _is_hixl_failed(ret)
 
 
 def _host_roce_local_comm_res(roce_ip: str, net_instance_id: Optional[str] = None) -> str:
@@ -322,6 +343,10 @@ class HixlEngine(P2PEngine):
             (defaults to ``VERL_P2P_HIXL_ORPHAN_DRAIN`` or ``5.0``).
     """
 
+    # HIXL exchanges its registered memory table at connect time, so buffers cannot be
+    # freed and re-registered across persistent peer connections.
+    supports_reregister: bool = False
+
     def __init__(
         self,
         role: Role = "initiator",
@@ -353,40 +378,34 @@ class HixlEngine(P2PEngine):
             torch.zeros(1, device=f"npu:{self._acl_device}")
 
         init_opts, auto_lcr_injected = _prepare_hixl_options(hixl_options, comm_mode=comm_mode)
-        # Pick ephemeral port right before initialize() to minimize TOCTOU races with ACL/option setup.
-        self.port = _pick_free_port(self.host) if auto_port else explicit_port
-        self.endpoint = _format_endpoint(self.host, self.port)
-        self.engine = hixl.Hixl()
-        ret = self.engine.initialize(self.endpoint, init_opts)
+        self.engine, self.port, self.endpoint, ret = self._init_with_auto_port_retry(
+            init_opts, auto_port=auto_port, explicit_port=explicit_port
+        )
         self._host_roce_only = _is_host_roce_only_options(init_opts)
-        if ret != hixl.SUCCESS and auto_lcr_injected and _is_param_invalid(ret):
+        if ret != hixl.SUCCESS and auto_lcr_injected and _is_auto_lcr_fallback_ret(ret):
             lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
             nic_name, roce_ip = _select_npu_roce_nic_and_ip()
             chosen_ip = roce_ip or self.host
             fallback_opts = dict(init_opts)
             fallback_opts[lcr_key] = _host_roce_local_comm_res(chosen_ip)
             failed_endpoint = self.endpoint
-            if auto_port:
-                # Re-pick a fresh free port after NIC discovery (npu-smi) to avoid EADDRINUSE races.
-                self.port = _pick_free_port(self.host)
-                self.endpoint = _format_endpoint(self.host, self.port)
             logger.warning(
-                "HIXL initialize(%s) with auto LocalCommRes failed (code=%s); retrying as %s with Host RoCE "
+                "HIXL initialize(%s) with auto LocalCommRes failed (code=%s); retrying with Host RoCE "
                 "(nic=%s, comm_id=%s)",
                 failed_endpoint,
                 ret,
-                self.endpoint,
                 nic_name or "fallback-host",
                 chosen_ip,
             )
-            fallback_engine = hixl.Hixl()
-            retry_ret = fallback_engine.initialize(self.endpoint, fallback_opts)
+            fallback_engine, fb_port, fb_endpoint, retry_ret = self._init_with_auto_port_retry(
+                fallback_opts, auto_port=auto_port, explicit_port=explicit_port
+            )
             if retry_ret != hixl.SUCCESS:
                 raise RuntimeError(
                     f"HIXL initialize({failed_endpoint}, {init_opts}) failed: code={ret}; "
-                    f"Host RoCE fallback ({self.endpoint}, {fallback_opts}) also failed: code={retry_ret}"
+                    f"Host RoCE fallback ({fb_endpoint}, {fallback_opts}) also failed: code={retry_ret}"
                 )
-            self.engine = fallback_engine
+            self.engine, self.port, self.endpoint = fallback_engine, fb_port, fb_endpoint
             self._host_roce_only = True
         elif ret != hixl.SUCCESS:
             raise RuntimeError(f"HIXL initialize({self.endpoint}, {init_opts}) failed: code={ret}")
@@ -399,9 +418,44 @@ class HixlEngine(P2PEngine):
         self._connected: dict[str, _PeerRegistration] = {}
         self._active_handles: set[int] = set()
         self._orphan_handles: set[int] = set()
+        self._handle_peers: dict[int, tuple[str, _PeerRegistration]] = {}
         self._reaped_results: dict[int, tuple[str, Any]] = {}
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._closed = False
+
+    def _init_with_auto_port_retry(
+        self,
+        init_opts: dict[str, str],
+        *,
+        auto_port: bool,
+        explicit_port: int,
+    ) -> tuple[Any, int, str, int]:
+        """Initialize ``hixl.Hixl``, retrying with a fresh ephemeral port on generic FAILED (503900) under auto_port."""
+        max_attempts = _HIXL_AUTO_PORT_MAX_RETRIES if auto_port else 1
+        engine = None
+        port = explicit_port
+        endpoint = ""
+        ret = -1
+        for attempt in range(max_attempts):
+            port = _pick_free_port(self.host) if auto_port else explicit_port
+            endpoint = _format_endpoint(self.host, port)
+            engine = hixl.Hixl()
+            ret = engine.initialize(endpoint, init_opts)
+            if ret == hixl.SUCCESS or not (auto_port and _is_hixl_failed(ret)):
+                break
+            if attempt + 1 < max_attempts:
+                delay = random.uniform(0.02, 0.05)
+                logger.warning(
+                    "HIXL initialize(%s) returned FAILED (code=%s, attempt %d/%d); "
+                    "retrying with a new ephemeral port in %.0fms",
+                    endpoint,
+                    ret,
+                    attempt + 1,
+                    max_attempts,
+                    delay * 1000,
+                )
+                time.sleep(delay)
+        return engine, port, endpoint, ret
 
     # -- memory ------------------------------------------------------------------------------
 
@@ -611,17 +665,20 @@ class HixlEngine(P2PEngine):
                     self._reaped_results[handle] = ("EXCEPTION", str(exc))
                 self._orphan_handles.discard(handle)
                 self._active_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
                 continue
             if param_invalid is not None and ret == param_invalid:
                 if was_active:
                     self._reaped_results[handle] = ("PARAM_INVALID", ret)
                 self._orphan_handles.discard(handle)
                 self._active_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
             elif ret != hixl.SUCCESS:
                 if was_active:
                     self._reaped_results[handle] = ("RET_ERROR", ret)
                 self._orphan_handles.discard(handle)
                 self._active_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
             else:
                 name = _status_name(st)
                 if name != "WAITING":
@@ -629,6 +686,7 @@ class HixlEngine(P2PEngine):
                         self._reaped_results[handle] = ("STATUS", name)
                     self._orphan_handles.discard(handle)
                     self._active_handles.discard(handle)
+                    self._handle_peers.pop(handle, None)
 
     async def _drain_orphan(self, handle: int) -> None:
         if self.orphan_drain_timeout <= 0:
@@ -640,17 +698,29 @@ class HixlEngine(P2PEngine):
                 ret, st = self.engine.get_transfer_status(handle)
             except Exception:
                 self._orphan_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
                 return
             if (param_invalid is not None and ret == param_invalid) or ret != hixl.SUCCESS:
                 self._orphan_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
                 return
             if _status_name(st) != "WAITING":
                 self._orphan_handles.discard(handle)
+                self._handle_peers.pop(handle, None)
                 return
             await asyncio.sleep(0.001)
 
     def quiesce(self, timeout: float = 60.0) -> None:
         """Wait for cancelled/abandoned HIXL transfers to leave ``WAITING`` before reusing buffers."""
+        self._reap_orphans(include_active=True)
+        if not self._orphan_handles and not self._active_handles:
+            return
+        # Cancelled siblings bypass the per-transfer timeout path that disconnects the peer;
+        # tear down the stalled registration so HIXL aborts WAITING handles instead of hanging.
+        for handle in list(self._orphan_handles | self._active_handles):
+            info = self._handle_peers.get(handle)
+            if info is not None:
+                self._invalidate_registration(*info)
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             self._reap_orphans(include_active=True)
@@ -693,6 +763,7 @@ class HixlEngine(P2PEngine):
             )
 
         self._active_handles.add(req)
+        self._handle_peers[req] = (peer, registration)
         terminal = False
         deadline = time.monotonic() + self.xfer_timeout if self.xfer_timeout > 0 else None
         param_invalid = getattr(hixl, "PARAM_INVALID", None)
@@ -761,6 +832,8 @@ class HixlEngine(P2PEngine):
             self._reaped_results.pop(req, None)
             if not terminal:
                 self._orphan_handles.add(req)
+            else:
+                self._handle_peers.pop(req, None)
 
     async def read_ranges(self, mem: _HixlMem, region: RemoteRegion, ranges: Sequence[ReadRange]) -> None:
         await self._xfer_ranges("READ", mem, region, ranges)

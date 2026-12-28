@@ -26,7 +26,6 @@ from typing import Any, Callable, Optional
 
 import ray
 import vllm.entrypoints.cli.serve
-from packaging import version
 from ray.actor import ActorHandle
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -45,7 +44,7 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
-    get_resource_name,
+    get_device_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
 )
@@ -60,7 +59,15 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.config.rollout import validate_vllm_head_dtype
+from verl.workers.rollout.replica import (
+    VLLM_NATIVE_BACKEND_NAMES,
+    RolloutMode,
+    RolloutReplica,
+    TokenOutput,
+    prefix_cache_salt,
+)
+from verl.workers.rollout.server import BaseRolloutHttpServer
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -68,6 +75,11 @@ from verl.workers.rollout.utils import (
     log_incomplete_topk_coverage,
     run_uvicorn,
     warn_topk_logprob_budget,
+)
+from verl.workers.rollout.vllm.kv_cache_pool import (
+    build_kv_transfer_config,
+    materialize_mooncake_config,
+    mooncake_json_path_for_pool,
 )
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
@@ -85,8 +97,6 @@ from verl.workers.rollout.vllm.utils.vllm_utils import (
     get_vision_placeholder_token_ids,
     get_vllm_max_lora_rank,
 )
-
-_VLLM_VERSION = version.parse(vllm.__version__)
 
 # vLLM args that verl sets from its own config, and the config that controls each one.
 # rollout.engine_kwargs.vllm passes everything else through but may not set these.
@@ -146,7 +156,7 @@ def _build_mooncake_decode_kv_params(
     return params
 
 
-class vLLMHttpServer:
+class vLLMHttpServer(BaseRolloutHttpServer):
     """vLLM http server in single node, this is equivalent to launch server with command line:
     ```
     vllm serve --tensor-parallel-size=8 ...
@@ -167,6 +177,7 @@ class vLLMHttpServer:
         disaggregation_role: str = "null",
         disaggregation_kv_transfer_config: Optional[dict] = None,
         placement_group: Any = None,
+        aggregation_kv_transfer_config: Optional[dict] = None,
     ):
         """
         Args:
@@ -180,6 +191,7 @@ class vLLMHttpServer:
             cuda_visible_devices (str): cuda visible devices.
             disaggregation_role: PD role, or ``"null"`` for normal rollout.
             disaggregation_kv_transfer_config: vLLM KVTransferConfig dict for PD.
+            aggregation_kv_transfer_config: Flat Store KVTransferConfig for non-PD kv_cache_pool.
         """
         if disaggregation_role not in ("null", "prefill", "decode"):
             raise ValueError(f"disaggregation_role must be 'null'|'prefill'|'decode', got {disaggregation_role!r}")
@@ -189,6 +201,7 @@ class vLLMHttpServer:
             )
         self._disaggregation_role = disaggregation_role
         self._disaggregation_kv_transfer_config = disaggregation_kv_transfer_config
+        self._aggregation_kv_transfer_config = aggregation_kv_transfer_config
         # Filled by vLLMPDReplica.set_pd_peer for prefill-side routing.
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_prefill_side_channel_port: Optional[int] = None
@@ -212,23 +225,21 @@ class vLLMHttpServer:
         self._validate_configs()
 
         if self.config.full_determinism:
-            from verl.utils.distributed.determinism import enable_full_determinism
+            from verl.utils.distributed.determinism import enable_full_determinism, share_prefix_hash_enabled
 
             rollout_seed = replica_rank + self.config.seed
-            enable_full_determinism(seed=rollout_seed)
+            enable_full_determinism(seed=rollout_seed, share_prefix_hash=share_prefix_hash_enabled())
             os.environ["VERL_FULL_DETERMINISM"] = "1"
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
 
+        super().__init__(node_rank=node_rank)
         self.rollout_mode = rollout_mode
         self.workers = workers
 
         self.replica_rank = replica_rank
-        self.node_rank = node_rank
         self.gpus_per_node = gpus_per_node
         self.nnodes = nnodes
-        # model weights version, set by ServerAdapter when update weights.
-        self.global_steps = None
         self._warned_missing_spec_decode_stats = False
 
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
@@ -242,6 +253,9 @@ class vLLMHttpServer:
 
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
+        if self._server_address:
+            # Propagate the node IP to non-Ray MP WorkerProcs so direct sharded_p2p binds ZMQ on a reachable IP.
+            os.environ.setdefault("VERL_ZMQ_IP", self._server_address)
         self._server_port = None
 
         # used for controlling vllm server profiler
@@ -334,6 +348,21 @@ class vLLMHttpServer:
             kwargs=kwargs,
         )
 
+    async def _dispatch_sharded_p2p(
+        self,
+        op: str,
+        payload: dict[str, Any],
+    ) -> list[dict[str, Any] | None]:
+        raw_results = await self.collective_rpc("sharded_p2p_rpc", args=(op, payload))
+        results: list[dict[str, Any] | None] = []
+        for worker_idx, item in enumerate(raw_results):
+            if not item["ok"]:
+                raise RuntimeError(
+                    f"vLLM sharded_p2p_rpc(op={op!r}) failed on worker {worker_idx}: {item.get('error')}"
+                )
+            results.append(item.get("result"))
+        return results
+
     async def init_weight_transfer_engine(self, init_info: dict[str, Any]):
         """Initialize vLLM's native weight transfer engine across all workers."""
         from vllm.distributed.weight_transfer.base import WeightTransferInitRequest
@@ -377,6 +406,8 @@ class vLLMHttpServer:
         self._pd_prefill_engine_id = prefill_engine_id
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
+        if self.config.kv_cache_pool.enabled:
+            materialize_mooncake_config(self.config, os.environ)
         if self.node_rank != 0:
             assert master_address and master_port and dp_rpc_port, (
                 "non-master node should provide master_address, master_port and dp_rpc_port"
@@ -407,7 +438,10 @@ class vLLMHttpServer:
         hf_overrides = self._apply_quantization()
         hf_quantization_config = getattr(self.model_config.hf_config, "quantization_config", None)
         effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
-        from verl.workers.rollout.vllm.patch.quant_patch import set_default_vllm_quantization_backends
+        from verl.workers.rollout.vllm.patch.quant_patch import (
+            check_nvfp4_per_token_rollout,
+            set_default_vllm_quantization_backends,
+        )
 
         set_default_vllm_quantization_backends(
             effective_quantization_config, engine_kwargs, hf_config=self.model_config.hf_config
@@ -416,8 +450,6 @@ class vLLMHttpServer:
         compilation_config = engine_kwargs.pop("compilation_config", None) or {}
         if isinstance(compilation_config, str):
             compilation_config = json.loads(compilation_config)
-        from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import check_nvfp4_per_token_rollout
-
         check_nvfp4_per_token_rollout(self.config, effective_quantization_config, compilation_config, engine_kwargs)
         compilation_config.setdefault("cudagraph_mode", "FULL_AND_PIECEWISE")
 
@@ -464,17 +496,13 @@ class vLLMHttpServer:
         # the engine profiler everywhere makes every replica log that profiling is enabled while
         # only the selected one is ever started.
         if self._should_profile():
-            # vLLM >= 0.13.0 takes the profiler config as a CLI arg and warns about the legacy
-            # VLLM_TORCH_PROFILER_* environment variables it no longer reads.
-            use_cli_args = _VLLM_VERSION >= version.parse("0.13.0")
             profiler_args = build_vllm_profiler_args(
                 self.profiler_controller.config,
                 self.profiler_controller.tool_config,
                 self.replica_rank,
-                legacy_env=not use_cli_args,
+                legacy_env=False,
             )
-            if use_cli_args:
-                args.update(profiler_args)
+            args.update(profiler_args)
 
         if self.config.prometheus.enable:
             if self.config.prometheus.served_model_name:
@@ -497,14 +525,17 @@ class vLLMHttpServer:
                 "gpus_per_node should be divisible by tensor_model_parallel_size"
             )
             data_parallel_size_local = self.gpus_per_node // self.config.tensor_model_parallel_size
-            assert len(self.workers) == data_parallel_size_local * self.config.tensor_model_parallel_size, (
-                f"num workers ({len(self.workers)}) should be equal to "
-                f"dp_size_local ({data_parallel_size_local}) * tp_size ({self.config.tensor_model_parallel_size})"
-            )
+            if self.workers:
+                assert len(self.workers) == data_parallel_size_local * self.config.tensor_model_parallel_size, (
+                    f"num workers ({len(self.workers)}) should be equal to "
+                    f"dp_size_local ({data_parallel_size_local}) * tp_size ({self.config.tensor_model_parallel_size})"
+                )
             dp_args = {
                 "data_parallel_size": self.config.data_parallel_size,
                 "data_parallel_size_local": data_parallel_size_local,
-                "data_parallel_address": self._master_address,
+                # For single-node DP replicas, use IPv4 loopback so vLLM's AF_INET
+                # stateless DP port binding works on IPv6-only clusters.
+                "data_parallel_address": "127.0.0.1" if self.nnodes == 1 else self._master_address,
                 "data_parallel_rpc_port": self._dp_rpc_port,
             }
             if self.node_rank > 0:
@@ -560,23 +591,16 @@ class vLLMHttpServer:
             args.update(lora_args)
 
         if self.config.enable_rollout_routing_replay:
-            # R3 (Rollout Router Replay) relies on vLLM's ``enable_return_routed_experts``
-            # path (RoutedExpertsManager / RoutedExpertsCapturer), which is only correct
-            # for hybrid-attention MoE models (e.g. Qwen3.5, whose linear + full attention
-            # layout produces >1 KV-cache group) starting from vLLM 0.22.0. Earlier
-            # releases either lack the feature or under-size the routed-experts host
-            # buffer and crash with an IndexError. Fail fast with an actionable message
-            # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
+            if "enable_return_routed_experts" not in inspect.signature(AsyncEngineArgs).parameters:
                 raise RuntimeError(
-                    "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
-                    f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
-                    "'vllm>=0.22.0'`) or disable enable_rollout_routing_replay."
+                    "rollout.enable_rollout_routing_replay=True requires vLLM support for enable_return_routed_experts."
                 )
-            args.update({"enable_return_routed_experts": True})
+            args["enable_return_routed_experts"] = True
 
         if self._disaggregation_role != "null":
             args["kv_transfer_config"] = json.dumps(self._disaggregation_kv_transfer_config)
+        elif self._aggregation_kv_transfer_config:
+            args["kv_transfer_config"] = json.dumps(self._aggregation_kv_transfer_config)
 
         RLInsightLogger.configure_vllm_tracing(args, self.replica_rank, self.config.trace)
 
@@ -609,6 +633,7 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        validate_vllm_head_dtype(self.model_config.hf_config, vllm_config.model_config)
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
@@ -795,7 +820,7 @@ class vLLMHttpServer:
             warned_signatures=budget_warnings,
         )
         self._topk_budget_warnings = budget_warnings
-        prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
+        prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor, image_count=len(image_data or []))
         multi_modal_data = {}
         if image_data is not None:
             multi_modal_data["image"] = image_data
@@ -966,7 +991,7 @@ class vLLMHttpServer:
                 "remote_bootstrap_addr": (f"http://127.0.0.1:{self._pd_prefill_side_channel_port}"),
                 "transfer_id": transfer_id,
             }
-        if connector == "MooncakeConnectorV1":
+        if connector == "MooncakeConnectorV2":
             return _build_mooncake_decode_kv_params(
                 prefill_kv_params,
                 remote_engine_id=self._pd_prefill_engine_id,
@@ -998,7 +1023,13 @@ class vLLMHttpServer:
     ) -> TokenOutput:
         """Select a round-robin decode peer, run prefill, then dispatch decode."""
         decode_peer = self._select_decode_peer()
-        connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
+        kv_cfg = self._disaggregation_kv_transfer_config or {}
+        connector = kv_cfg.get("kv_connector", "")
+        if connector == "MultiConnector":
+            children = (kv_cfg.get("kv_connector_extra_config") or {}).get("connectors") or []
+            if not children:
+                raise RuntimeError("MultiConnector missing connectors[0]")
+            connector = children[0].get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.
         prefill_sp = dict(sampling_params)
@@ -1104,7 +1135,18 @@ class vLLMHttpServer:
         # weights; with no connector it is a no-op success. Under "salt" those entries
         # are unreachable through their old salt, so the store, which other replicas may
         # still be reading and writing, is left intact.
-        await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        ok = await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        if ok is False:
+            raise RuntimeError("vLLM engine.reset_prefix_cache() returned False")
+
+    @RLInsightLogger.trace_state_decorator(
+        "resume_weights", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
+    )
+    async def resume_weights(self):
+        """Restore model weight buffers while leaving KV cache asleep."""
+        if self.node_rank != 0 or not self.config.free_cache_engine:
+            return
+        await self.engine.wake_up(tags=["weights"])
 
     @RLInsightLogger.trace_state_decorator(
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1121,11 +1163,16 @@ class vLLMHttpServer:
     )
     async def release_kv_cache(self):
         """Free the kv_cache pool for the duration of a weight sync."""
-        # TODO: use the real release_kv_cache() method after vllm supports it (vllm#44890/46438)
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
         if self.rollout_mode == RolloutMode.COLOCATED:
             return
+        if hasattr(self.engine, "release_kv_cache_memory"):
+            await self.engine.release_kv_cache_memory(
+                reset_connector=self.config.external_kv_cache_invalidation == "reset"
+            )
+            return
+        # Fallback for older vLLM builds without release_kv_cache_memory().
         # This sync path never re-sends LoRA adapters, so keep adapter-mode weights even with lora.resync_base.
         await self._engine_sleep(level=1 if self.lora_as_adapter else self._resolve_sleep_level())
         await self.engine.wake_up(tags=["weights"])
@@ -1248,10 +1295,6 @@ class vLLMHttpServer:
                 self.profiler_keep_global_ranks,
             )
 
-    async def set_global_steps(self, global_steps: int):
-        """Set the global steps of the model weights."""
-        self.global_steps = global_steps
-
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
 
@@ -1352,13 +1395,7 @@ class vLLMHttpServer:
             #    clears only the local caches via clear_kv_cache().
             reset_connector = self.config.external_kv_cache_invalidation == "reset"
             clear_cache = reset_prefix_cache and reset_connector
-            if _VLLM_VERSION >= version.parse("0.32.0"):
-                await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
-            else:
-                await self.engine.pause_generation(
-                    wait_for_inflight_requests=False,
-                    clear_cache=clear_cache,
-                )
+            await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
             if reset_prefix_cache and not reset_connector:
                 await self.clear_kv_cache()
 
@@ -1571,18 +1608,13 @@ class vLLMHttpServer:
                 "rollout.engine_kwargs.vllm may not set args that verl derives from its config: "
                 + "; ".join(f"{key} (set {_VERL_MANAGED_VLLM_ARGS[key.replace('-', '_')]})" for key in managed)
             )
-        if _VLLM_VERSION >= version.parse("0.27.1") and is_torch_npu_available(check_device=False):
+        if is_torch_npu_available(check_device=False):
             # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.
             additional_config = dict(engine_kwargs.get("additional_config") or {})
             rl_config = dict(additional_config.get("rl_config") or {})
             rl_config.setdefault("enabled", True)
             additional_config["rl_config"] = rl_config
             engine_kwargs["additional_config"] = additional_config
-
-        if _VLLM_VERSION < version.parse("0.22.0"):
-            # Work around multimodal processor cache desync across pause/resume.
-            # See: https://github.com/vllm-project/vllm/pull/43001/
-            engine_kwargs.setdefault("mm_processor_cache_gb", 0)
 
         from verl.checkpoint_engine.vllm_weight_transfer import resolve_vllm_weight_transfer_backend
 
@@ -1608,9 +1640,10 @@ class vLLMHttpServer:
                     )
                 engine_kwargs["distributed_executor_backend"] = "ray"
 
-        if getattr(checkpoint_config, "backend", None) == "sharded_nixl":
+        ce_backend = getattr(checkpoint_config, "backend", None)
+        if ce_backend == "sharded_p2p":
             if engine_kwargs.get("enable_eplb", False) or engine_kwargs.get("enable-eplb", False):
-                raise NotImplementedError("sharded_nixl with vLLM does not support EPLB")
+                raise NotImplementedError("sharded_p2p with vLLM does not support EPLB")
 
         lora_enabled = getattr(self, "lora_as_adapter", False) or bool(engine_kwargs.get("enable_lora"))
         if (
@@ -1619,7 +1652,11 @@ class vLLMHttpServer:
             and not engine_kwargs.get("quantization")
             and not lora_enabled
         ):
-            # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
+            # GPU/ROCm (vLLM >= 0.35): refits update weights in place (direct reload);
+            # sharded_rdt, LoRA, and online quant use layerwise.
+            # Ascend NPU (vLLM 0.34 / vllm-ascend 0.34) stays on layerwise by default
+            # until vllm-ascend >= 0.35 ships replace_parameter across quantized PWAL
+            # and vLLM's auto-fallback direct reload (users may still opt in via env).
             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
 
     def _get_override_generation_config(self) -> dict:
@@ -1682,8 +1719,7 @@ class vLLMHttpServer:
         to be restored by actor weight sync after level 2 sleep discards them.
         LoRA normally updates only adapter weights, so it requires level 1.
         With resync_base, hybrid mode restores discarded base weights on every
-        update and can use level 2. vllm-ascend < 0.30.0 requires level 1 to
-        avoid EP precision issues.
+        update and can use level 2.
         """
         mtp_config = getattr(self.config, "mtp", None)
         mtp_rollout_enabled = (
@@ -1703,8 +1739,6 @@ class vLLMHttpServer:
             isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
         )
         if mtp_rollout_enabled or sparse_update:
-            return 1
-        if _VLLM_VERSION < version.parse("0.30.0") and is_torch_npu_available(check_device=False):
             return 1
         if self.lora_as_adapter:
             return 2 if self.model_config.lora.get("resync_base", False) else 1
@@ -1756,6 +1790,35 @@ class vLLMReplica(RolloutReplica):
         )
         self.server_class = ray.remote(vLLMHttpServer)
 
+    def _prepare_kv_transfer_config(self) -> tuple[dict | None, dict]:
+        """Return ``(kv_transfer_config, env_vars)`` for a non-PD Store connector.
+
+        Reward and teacher replicas must not join the actor prefix pool. Enabling
+        ``kv_cache_pool`` on those replicas raises instead of attaching a connector.
+        PD replicas build their own MultiConnector and ignore this path.
+        """
+        pool = self.config.kv_cache_pool
+        if not pool.enabled:
+            return None, {}
+        if self.config.disaggregation.enabled:
+            return None, {}
+        if self.is_reward_model or self.is_teacher_model:
+            raise ValueError("kv_cache_pool.enabled=True is not supported on reward or teacher replicas")
+
+        kv_cfg = build_kv_transfer_config(
+            is_npu=get_device_name() == "npu",
+            kv_cache_pool=pool,
+            kv_buffer_device=get_device_name(),
+        )
+        job_id = ray.get_runtime_context().get_job_id()
+        env_vars = {
+            "PYTHONHASHSEED": "0",
+            "MOONCAKE_CONFIG_PATH": pool.mooncake_store.config_path
+            or mooncake_json_path_for_pool(job_id, pool, get_device_name() == "npu"),
+            "VERL_RAY_JOB_ID": job_id,
+        }
+        return kv_cfg, env_vars
+
     def _get_server_env_vars(self, node_ids: list[str]) -> dict[str, str]:
         """Environment variables of this replica's server actors (one per node, ``node_ids`` in node-rank order).
 
@@ -1767,30 +1830,28 @@ class vLLMReplica(RolloutReplica):
             **get_platform().rollout_env_vars(),
         }
 
+    def supports_direct_sharded_p2p(self) -> bool:
+        """Ordinary vLLM replicas handle sharded_p2p directly inside WorkerProc without CEWorker/ServerAdapter."""
+        config = getattr(self, "config", None)
+        return not bool(getattr(getattr(config, "disaggregation", None), "enabled", False))
+
+    def supports_server_driven_weight_sync(self) -> bool:
+        """Ordinary vLLM replicas run native and direct sharded_p2p transfers on server actors without CEWorkers."""
+        config = getattr(self, "config", None)
+        if bool(getattr(getattr(config, "disaggregation", None), "enabled", False)):
+            return False
+        ce_backend = getattr(getattr(config, "checkpoint_engine", None), "backend", None)
+        return ce_backend in VLLM_NATIVE_BACKEND_NAMES or ce_backend == "sharded_p2p"
+
     async def launch_servers(self):
         """Launch http server in each node."""
-        assert len(self.workers) == self.world_size, (
-            f"worker number {len(self.workers)} not equal to world size {self.world_size}"
-        )
+        kv_transfer_cfg, pool_env = self._prepare_kv_transfer_config()
 
-        # get (node_id, accelerator ids) of all workers; a worker that holds no accelerator has no ids
-        worker_infos = await asyncio.gather(
-            *[
-                worker.__ray_call__.remote(
-                    lambda self: (
-                        ray.get_runtime_context().get_node_id(),
-                        ray.get_runtime_context().get_accelerator_ids().get(get_resource_name(), []),
-                    )
-                )
-                for worker in self.workers
-            ]
-        )
-        worker_accelerator_ids = [worker_info[1] for worker_info in worker_infos]
-        worker_node_ids = [worker_info[0] for worker_info in worker_infos]
+        worker_node_ids, worker_accelerator_ids = await self.resolve_placements()
 
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node
-        env_vars = self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node])
+        env_vars = {**self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node]), **pool_env}
         placement_group = None
         vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
@@ -1849,6 +1910,7 @@ class vLLMReplica(RolloutReplica):
                 nnodes=nnodes,
                 cuda_visible_devices=node_cuda_visible_devices,
                 placement_group=placement_group,
+                aggregation_kv_transfer_config=kv_transfer_cfg,
             )
             self.servers.append(server)
 
@@ -1872,11 +1934,25 @@ class vLLMReplica(RolloutReplica):
             else f"{server_address}:{server_port}"
         )
 
-    async def sleep(self):
-        """Sleep each rollout server."""
-        # Drain DP engines for safe sleep.
+    @staticmethod
+    def _is_ascend_platform() -> bool:
+        return get_device_name() == "npu"
+
+    async def drain_requests(self):
+        """Drain DP engines for safe sleep or KV-cache release."""
         await self.servers[0].wait_for_requests_to_drain.remote()
-        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+
+    async def disconnect_kv_transfer_peers(self):
+        """On Ascend with kv_cache_pool, drain Store sends and drop Mooncake peers before unregister."""
+        if not self._is_ascend_platform() or not self.config.kv_cache_pool.enabled:
+            return
+        await self.servers[0].collective_rpc.remote(method="disconnect_kv_transfer_peers")
+
+    async def sleep(self):
+        """Drain, disconnect Ascend pool peers, then sleep each engine."""
+        await self.drain_requests()
+        await self.disconnect_kv_transfer_peers()
+        await self.sleep_engines()
 
     async def abort_all_requests(
         self,
@@ -1950,10 +2026,10 @@ class vLLMReplica(RolloutReplica):
         return await self.servers[0].snapshot.remote()
 
     async def release_kv_cache(self):
-        # Drain all in-flight requests so that vLLM worker threads go idle
-        # before we touch engine.release_kv_cache()
-        await self.servers[0].wait_for_requests_to_drain.remote()
-        await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
+        """Drain, disconnect Ascend pool peers, then release KV cache on each engine."""
+        await self.drain_requests()
+        await self.disconnect_kv_transfer_peers()
+        await self.release_kv_cache_engines()
 
     # -----------------------------------------------------------------------
     # Hook methods for subclass overrides
