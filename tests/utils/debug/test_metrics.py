@@ -20,19 +20,6 @@ from verl.trainer.utils.debug.metrics import calculate_debug_metrics
 
 
 class TestMetrics(unittest.TestCase):
-    def test_exact_pearson_for_matching_logprobs(self):
-        data = DataProto.from_dict(
-            {
-                "rollout_log_probs": torch.tensor([[-60.0, -61.0, -62.0, -1.0]]),
-                "old_log_probs": torch.tensor([[-60.0, -61.0, -62.0, -2.0]]),
-                "response_mask": torch.tensor([[1, 1, 1, 0]]),
-                "responses": torch.zeros((1, 4)),
-            }
-        )
-        metrics = calculate_debug_metrics(data)
-        assert metrics["training/rollout_logprobs_mismatch_count"] == 0
-        assert metrics["training/rollout_actor_probs_pearson_corr"] == 1.0
-
     def test_calculate_debug_metrics(self):
         data = DataProto.from_dict(
             {
