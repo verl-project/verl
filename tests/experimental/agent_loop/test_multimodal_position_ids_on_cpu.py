@@ -121,7 +121,19 @@ def test_compute_position_ids_fails_fast_when_media_grid_lacks_token_id():
     with pytest.raises(ValueError, match="video_token_id"):
         AgentLoopWorker._compute_position_ids(worker, ids, mask, {"video_grid_thw": torch.tensor([[1, 1, 2]])})
 
-    # 2. Pre-aligned mm_token_type_ids supplied by custom processor is preserved
+    # 2. Optional mm_token_type_ids=None parameter also validates/synthesizes when media grids are non-empty
+    class OptionalMmTypeOpaqueProcessor:
+        def get_rope_index(self, input_ids, image_grid_thw=None, video_grid_thw=None, mm_token_type_ids=None, **kw):
+            del input_ids, image_grid_thw, video_grid_thw, kw
+            assert mm_token_type_ids is not None
+            seq_len = mm_token_type_ids.shape[-1]
+            return mm_token_type_ids.unsqueeze(0).expand(3, 1, seq_len).long(), None
+
+    opt_worker = type("Worker", (), {"processor": OptionalMmTypeOpaqueProcessor()})()
+    with pytest.raises(ValueError, match="image_token_id"):
+        AgentLoopWorker._compute_position_ids(opt_worker, ids, mask, {"image_grid_thw": torch.tensor([[1, 1, 2]])})
+
+    # 3. Pre-aligned mm_token_type_ids supplied by custom processor is preserved
     aligned = torch.tensor([[0, 1, 1, 0]], dtype=torch.long)
     pos = AgentLoopWorker._compute_position_ids(
         worker,

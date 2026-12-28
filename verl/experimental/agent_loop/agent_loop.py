@@ -1070,22 +1070,24 @@ class AgentLoopWorker:
             mm_param = inspect.signature(self.processor.get_rope_index).parameters.get("mm_token_type_ids")
         except (TypeError, ValueError):
             mm_param = None
-        requires_mm_token_type_ids = (
-            mm_param is not None
-            and mm_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-            and mm_param.default is inspect.Parameter.empty
+        accepts_mm_token_type_ids = mm_param is not None and mm_param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        requires_mm_token_type_ids = accepts_mm_token_type_ids and mm_param.default is inspect.Parameter.empty
+        has_images = image_grid_thw is not None and (
+            image_grid_thw.numel() > 0 if hasattr(image_grid_thw, "numel") else len(image_grid_thw) > 0
+        )
+        has_videos = video_grid_thw is not None and (
+            video_grid_thw.numel() > 0 if hasattr(video_grid_thw, "numel") else len(video_grid_thw) > 0
         )
         if "mm_token_type_ids" not in multi_modal_kwargs and (
-            popped_mm_token_type_ids is not None or requires_mm_token_type_ids
+            popped_mm_token_type_ids is not None
+            or requires_mm_token_type_ids
+            or (accepts_mm_token_type_ids and (has_images or has_videos))
         ):
             image_token_id = get_processor_token_id(self.processor, "image")
             video_token_id = get_processor_token_id(self.processor, "video")
-            has_images = image_grid_thw is not None and (
-                image_grid_thw.numel() > 0 if hasattr(image_grid_thw, "numel") else len(image_grid_thw) > 0
-            )
-            has_videos = video_grid_thw is not None and (
-                video_grid_thw.numel() > 0 if hasattr(video_grid_thw, "numel") else len(video_grid_thw) > 0
-            )
             if (
                 popped_mm_token_type_ids is not None
                 and image_token_id is None
