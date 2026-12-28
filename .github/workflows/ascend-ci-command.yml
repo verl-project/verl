@@ -1,0 +1,125 @@
+name: Ascend CI command
+
+on:
+  issue_comment:
+    types: [created]
+
+# Metadata only. Never check out or execute PR code with this token.
+permissions:
+  actions: write
+  pull-requests: write
+
+jobs:
+  request:
+    if: >-
+      github.repository_owner == 'verl-project' && github.run_attempt == 1 &&
+      github.event.issue.pull_request && github.event.comment.body == '/ascend-all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Serialize with the dispatcher's mode job. Neither job may evict the
+    # other from the queue when several comments arrive during approval.
+    concurrency:
+      group: ascend-mode-${{ github.event.issue.number }}
+      queue: max
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const {issue, comment} = context.payload
+            const number = issue.number
+            const reply = async body => (await github.rest.issues.createComment({
+              ...context.repo, issue_number: number, body
+            })).data.id
+            const {data: user} = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo, username: comment.user.login
+            })
+            if (!['write', 'admin'].includes(user.permission)) {
+              return reply('Requesting full Ascend CI requires repository write access.')
+            }
+
+            const getPR = async () => (await github.rest.pulls.get({
+              ...context.repo, pull_number: number
+            })).data
+            const pr = await getPR()
+            const {head} = pr
+            if (pr.state !== 'open' || !head.repo || !/^(main|v0\.[^/]*)$/.test(pr.base.ref)) {
+              return reply('Full Ascend CI requires an open PR targeting main or v0.*.')
+            }
+
+            // Fork runs can have an empty pull_requests array. Match the
+            // dispatcher's stable title as well as the exact source revision.
+            const {data} = await github.rest.actions.listWorkflowRuns({
+              ...context.repo, workflow_id: 'precision-test-npu.yml',
+              event: 'pull_request', head_sha: head.sha, per_page: 100
+            })
+            const candidates = data.workflow_runs
+              .filter(run => run.head_repository?.id === head.repo.id && run.head_branch === head.ref)
+              .sort((a, b) => b.run_number - a.run_number)
+            const title = `Ascend CI for PR #${number}`
+            // Several PRs can share a branch and SHA. Skip runs identified
+            // as another PR, but never skip a newer run with an unknown title.
+            const hasPRTitle = run => /^Ascend CI for PR #\d+$/.test(run.display_title)
+            const match = candidates.find(run => run.display_title === title || !hasPRTitle(run))
+            if (!match || match.created_at >= comment.created_at) {
+              return reply('Could not find an Ascend CI run for this revision before your comment. Check the revision and retry /ascend-all.')
+            }
+
+            const {data: run} = await github.rest.actions.getWorkflowRun({
+              ...context.repo, run_id: match.id
+            })
+            const link = `[Ascend CI](${run.html_url})`
+            const awaiting = run.conclusion === 'action_required'
+            const rerun = run.status === 'completed' && !awaiting
+            // Before approval the custom title may not be available. Only
+            // accept a unique match in that case and never rerun it here.
+            const uniquePending = awaiting && candidates.length === 1 && !hasPRTitle(run)
+            if (run.display_title !== title && !uniquePending) {
+              return reply('Could not verify the Ascend CI run for this PR. Check the latest revision and retry /ascend-all.')
+            }
+            if (rerun) {
+              // A command sent during execution or cancellation must never
+              // turn into a second run just because this job waited in line.
+              if (run.updated_at >= comment.created_at) {
+                return reply(`${link} finished after this request. Retry /ascend-all to start a new attempt.`)
+              }
+            } else if (!awaiting) {
+              const {data: attempt} = await github.rest.actions.listJobsForWorkflowRunAttempt({
+                ...context.repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100
+              })
+              const mode = attempt.jobs.find(job => job.name === 'mode')
+              if (attempt.jobs.some(job => job.name === 'Select Ascend tests (full)')) {
+                return reply(`Full ${link} is already running.`)
+              }
+              // Only a queued mode job can still consume this request.
+              // Partial reruns may have no mode job at all.
+              const queued = mode
+                ? ['queued', 'pending', 'waiting'].includes(mode.status)
+                : run.status === 'queued' && attempt.jobs.length === 0
+              if (!queued) {
+                return reply(`${link} has already started. Wait for completion or cancel it, then retry /ascend-all.`)
+              }
+            }
+
+            const current = await getPR()
+            if (current.state !== 'open' || current.head.sha !== head.sha || current.base.ref !== pr.base.ref) {
+              return reply('The PR changed. Check the latest revision and retry /ascend-all.')
+            }
+
+            // Publish before requesting a rerun. Its mode job waits for this
+            // job to release the shared concurrency group before reading it.
+            const marker = `<!-- ascend-all ${run.id} ${head.sha} ${comment.id} -->`
+            const message = `Full ${link} requested for \`${head.sha}\` by @${comment.user.login}.`
+            const receiptId = await reply(
+              `${marker}\n${message}${awaiting ? ' Approve the PR workflows as usual.' : ''}`
+            )
+            if (rerun) {
+              try {
+                await github.rest.actions.reRunWorkflow({...context.repo, run_id: run.id})
+              } catch (error) {
+                await github.rest.issues.updateComment({
+                  ...context.repo, comment_id: receiptId,
+                  body: `Could not rerun ${link}. Check the run status before retrying /ascend-all.`
+                })
+                throw error
+              }
+            }

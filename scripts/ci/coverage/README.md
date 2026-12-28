@@ -16,17 +16,21 @@ flowchart TD
   end
   subgraph pr["PR recommendation · decide which workflows to run"]
     opened["Pull request targeting main, v0.*"]
-    opened --> lookup["Check target-branch maps from the past 14 days<br/>Prefer the latest complete map, then the broadest partial map"]
+    opened --> mode{"Accepted /ascend-all request<br/>for this run and head SHA?"}
+    mode -->|Yes| full["Select every workflow in pr_paths.json"]
+    mode -->|No| precision["Use precision selection"]
+    precision --> lookup["Check target-branch maps from the past 14 days<br/>Prefer the latest complete map, then the broadest partial map"]
     lookup --> usable{"Usable baseline found?"}
     usable -->|Yes| select["Match verl/ changes against the saved map<br/>and tests/, scripts/, examples/ paths against workflow commands"]
     select -->|Success| covered["Keep recommended names listed in the path rules"]
     usable -->|No| fallback["Use path matches alone"]
     select -->|Selector fails| fallback
-    opened --> paths["List changed paths in the PR diff<br/>Apply each workflow's include and exclude rules in order"]
+    precision --> paths["List changed paths in the PR diff<br/>Apply each workflow's include and exclude rules in order"]
     covered --> union["Combine both sets and remove duplicates"]
     paths --> union
     fallback --> union
     union --> run["Report the selection and run each chosen workflow once<br/>Coverage collection is off"]
+    full --> run
   end
   baseline -.->|Downloaded by a later PR run| lookup
 ```
@@ -54,6 +58,23 @@ flowchart TD
 </details>
 
 <!-- END workflow diagram -->
+
+## Request all Ascend PR tests
+
+For precision testing, approve the PR workflows as usual. To run every workflow in [pr_paths.json](pr_paths.json), a maintainer with repository write access or higher can post **`/ascend-all`** as a new, standalone PR conversation comment. Full mode skips coverage recommendation and path filtering. Nightly, multinode and documentation suites are outside this list.
+
+| Dispatcher state | What to do |
+| --- | --- |
+| Waiting for approval | Comment `/ascend-all`, wait for the bot to confirm the head SHA, then approve workflows as usual. |
+| Queued | The bot can accept a request until the dispatcher starts choosing the mode. Check the bot's reply. |
+| Running precision tests | The bot rejects the request. Wait for completion or cancel the **Precision tests (Ascend)** workflow. Once GitHub shows it has stopped, post a new `/ascend-all` comment. |
+| Running full tests | No further action is needed. A duplicate command cannot start another suite. |
+| Finished or cancelled | Comment `/ascend-all` to rerun the entire dispatcher for the same revision. GitHub's [rerun limits](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) apply. |
+| New push | The new revision defaults to precision testing. Request full testing again if needed. |
+
+Check the **Select Ascend tests (full)** job summary for the head SHA and workflow list. A rejected command never queues a later retry.
+
+The [command handler](../../../.github/workflows/ascend-ci-command.yml) runs from the default branch and only accesses GitHub metadata. It locates the PR run by its stable title, source repository, branch and SHA because fork runs can lack PR metadata. It shares a per-PR concurrency group with the [dispatcher's mode job](../../../.github/workflows/precision-test-npu.yml). The dispatcher checks the bot acknowledgement, original command and requester's write access before selecting one suite. An accepted request stays valid for reruns of the same run ID and head SHA while both comments remain in place.
 
 ## How selection works
 

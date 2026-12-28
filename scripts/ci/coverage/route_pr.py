@@ -49,14 +49,18 @@ class WorkflowSelection:
         return sorted(self.by_path | self.by_coverage)
 
 
+def workflow_rules():
+    return json.loads(Path(__file__).with_name("pr_paths.json").read_text())
+
+
 def select_workflows(paths, recommended=()):
     """Select Ascend workflows for repository-relative paths and coverage recommendations."""
-    rules = json.loads(Path(__file__).with_name("pr_paths.json").read_text())
+    rules = workflow_rules()
     by_path = {name for name, patterns in rules.items() if workflow_matches(paths, patterns)}
     return WorkflowSelection(by_path, set(recommended).intersection(rules))
 
 
-def main():
+def precision_selection(summary):
     diff = subprocess.check_output(
         ["git", "diff", "--name-only", "--no-renames", "-z", f"{os.environ['BASE_SHA']}...{os.environ['HEAD_SHA']}"]
     )
@@ -76,15 +80,21 @@ def main():
         "running": selected,
     }
     print(f"ascend_workflow_selection={json.dumps(comparison)}")
+    print(f"\nCoverage run: {os.environ['BASELINE_RUN'] or 'unavailable'} (selector: {outcome}).", file=summary)
+    coverage_choices = ", ".join(sorted(selection.by_coverage)) or ("none" if exported else "unavailable")
+    print(f"\nRecommended: {coverage_choices}.", file=summary)
+    print(f"\nSelected by path: {', '.join(sorted(selection.by_path)) or 'none'}.", file=summary)
+    return selected
+
+
+def main():
+    mode = os.environ.get("ASCEND_MODE", "precision")
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+        print(f"### Ascend PR tests ({mode}) for `{os.environ['HEAD_SHA']}`", file=summary)
+        selected = sorted(workflow_rules()) if mode == "full" else precision_selection(summary)
+        print(f"\nRunning: {', '.join(selected) or 'none'}.", file=summary)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         print(f"workflows={json.dumps(selected)}", file=output)
-    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
-        print("### Ascend test selection", file=summary)
-        print(f"\nCoverage run: {os.environ['BASELINE_RUN'] or 'unavailable'} (selector: {outcome}).", file=summary)
-        coverage_choices = ", ".join(sorted(selection.by_coverage)) or ("none" if exported else "unavailable")
-        print(f"\nRecommended: {coverage_choices}.", file=summary)
-        print(f"\nSelected by path: {', '.join(sorted(selection.by_path)) or 'none'}.", file=summary)
-        print(f"\nRunning: {', '.join(selected) or 'none'}.", file=summary)
 
 
 if __name__ == "__main__":

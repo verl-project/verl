@@ -1,4 +1,7 @@
 name: Precision tests (Ascend)
+# Fork workflow runs can have an empty pull_requests array. The command handler
+# uses this stable name together with the head SHA and source repository.
+run-name: 'Ascend CI for PR #${{ github.event.pull_request.number }}'
 on:
   pull_request:
     branches: [main, 'v0.*']
@@ -11,8 +14,52 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  coverage_recommendation:
+  mode:
     if: github.repository_owner == 'verl-project'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Serialize the one mode decision with /ascend-all on this PR.
+    concurrency:
+      group: ascend-mode-${{ github.event.pull_request.number }}
+      queue: max
+    permissions:
+      pull-requests: read
+    outputs:
+      selection: ${{ steps.resolve.outputs.result }}
+    steps:
+      - name: Resolve Ascend CI request after approval
+        id: resolve
+        uses: actions/github-script@v7
+        with:
+          retries: 3
+          result-encoding: string
+          script: |
+            const {number, head} = context.payload.pull_request
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: number})
+            if (pr.state !== 'open' || pr.head.sha !== head.sha) return 'stale'
+            // Only an accepted command for this dispatcher and revision
+            // counts. An ordinary /ascend-all comment may have been rejected.
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: number, per_page: 100
+            })
+            const prefix = `<!-- ascend-all ${context.runId} ${head.sha} `
+            const byId = new Map(comments.map(c => [String(c.id), c]))
+            // A deleted or edited command does not revoke earlier requests.
+            for (const receipt of comments.reverse()) {
+              if (receipt.user?.login !== 'github-actions[bot]' || !receipt.body?.startsWith(prefix)) continue
+              const id = receipt.body.slice(prefix.length).split(' ')[0]
+              const command = byId.get(id)
+              if (!command?.user || command.body?.toLowerCase() !== '/ascend-all') continue
+              const {data: user} = await github.rest.repos.getCollaboratorPermissionLevel({
+                ...context.repo, username: command.user.login
+              })
+              if (['write', 'admin'].includes(user.permission)) return 'full'
+            }
+            return 'precision'
+
+  coverage_recommendation:
+    needs: mode
+    if: needs.mode.outputs.selection == 'precision'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     continue-on-error: true
@@ -67,8 +114,9 @@ jobs:
           fi
 
   recommend:
-    needs: coverage_recommendation
-    if: ${{ !cancelled() && github.repository_owner == 'verl-project' }}
+    name: Select Ascend tests (${{ needs.mode.outputs.selection }})
+    needs: [mode, coverage_recommendation]
+    if: ${{ !cancelled() && (needs.mode.outputs.selection == 'precision' || needs.mode.outputs.selection == 'full') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -81,6 +129,7 @@ jobs:
       - name: Select runnable Ascend workflows
         id: route
         env:
+          ASCEND_MODE: ${{ needs.mode.outputs.selection }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASELINE_RUN: ${{ needs.coverage_recommendation.outputs.baseline_run }}
