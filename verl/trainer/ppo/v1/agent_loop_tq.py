@@ -18,8 +18,11 @@
 import asyncio
 import logging
 import os
+from collections import OrderedDict
+from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import ray
 import torch
 import transfer_queue as tq
@@ -33,6 +36,7 @@ from verl.experimental.agent_loop import (
 )
 from verl.trainer.ppo.v1 import tq_schema
 from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.logger.rollout_trace import RolloutTraceConfig
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
@@ -52,16 +56,139 @@ async def _settle_session_tasks(tasks: list[asyncio.Task[Any]]) -> list[BaseExce
     return [result for result in results if isinstance(result, BaseException)]
 
 
+def _normalize_trace_key(value: Any) -> Any:
+    """Convert tensor/array/scalar values into stable hashable keys for trace budgeting."""
+    if isinstance(value, torch.Tensor):
+        if value.numel() == 1:
+            return value.item()
+        return tuple(value.tolist())
+    if isinstance(value, np.ndarray):
+        if value.size == 1:
+            return value.item()
+        return tuple(value.tolist())
+    if hasattr(value, "item") and callable(value.item):
+        try:
+            return value.item()
+        except (TypeError, ValueError):
+            pass
+    if isinstance(value, str | bytes):
+        return value
+    if isinstance(value, Sequence):
+        return tuple(_normalize_trace_key(elem) for elem in value)
+    try:
+        hash(value)
+        return value
+    except TypeError:
+        return str(value)
+
+
+def _extract_batch_row_scalar(value: Any, row_idx: int, batch_size: int) -> Any:
+    """Extract and scalarize row ``row_idx`` from a batch field without slicing strings/bytes."""
+    if value is None or isinstance(value, str | bytes | bytearray):
+        return value
+    if isinstance(value, NonTensorStack):
+        elem = value[row_idx]
+        if isinstance(elem, NonTensorData):
+            elem = elem.data
+        return _normalize_trace_key(elem)
+    if isinstance(value, NonTensorData):
+        data = value.data
+        if data is None or isinstance(data, str | bytes | bytearray):
+            return data
+        if isinstance(data, torch.Tensor | np.ndarray):
+            if data.ndim == 0:
+                return data.item()
+            if data.shape[0] == batch_size:
+                return _normalize_trace_key(data[row_idx])
+            return _normalize_trace_key(data)
+        if isinstance(data, Sequence):
+            if len(data) == batch_size:
+                return _normalize_trace_key(data[row_idx])
+            return _normalize_trace_key(data)
+        return _normalize_trace_key(data)
+    if isinstance(value, torch.Tensor | np.ndarray):
+        if value.ndim == 0:
+            return value.item()
+        return _normalize_trace_key(value[row_idx])
+    if isinstance(value, Sequence):
+        return _normalize_trace_key(value[row_idx])
+    return _normalize_trace_key(value)
+
+
 @ray.remote
 class AgentLoopWorkerTQ(AgentLoopWorker):
+    _MAX_TRACE_STEP_BUCKETS = 8
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         tq.init()
         self.background_tasks = set()
+        self._traced_samples_by_mode: dict[bool, OrderedDict[Any, set[Any]]] = {
+            False: OrderedDict(),
+            True: OrderedDict(),
+        }
+
+    def _should_trace_sample(self, *, step: Any, validate: bool, sample_id: Any) -> bool:
+        """Determine whether a prompt should be traced under the online per-worker budget.
+
+        V1 ``StreamingDataloader`` may invoke ``generate_sequences`` multiple times for the
+        same ``global_steps`` as refills arrive. Keeping separate bounded LRU maps of admitted
+        unique prompt IDs per ``step`` for train (``validate=False``) and validation
+        (``validate=True``) enforces ``max_samples_per_step_per_worker`` across refills
+        without letting train steps evict an active validation step bucket:
+        - When no trace backend is configured, fast-path ``False``.
+        - When ``max_samples_per_step_per_worker is None``, trace all prompts.
+        - When ``max_samples_per_step_per_worker <= 0``, trace no prompts.
+        - Otherwise, admit up to ``max_samples_per_step_per_worker`` unique prompts per
+          ``step`` within each mode (re-checking an already admitted prompt returns ``True``),
+          evicting the least-recently-used step bucket in that mode once more than
+          ``_MAX_TRACE_STEP_BUCKETS`` buckets exist.
+        """
+        if RolloutTraceConfig.get_backend() is None:
+            return False
+
+        max_samples = RolloutTraceConfig.get_instance().max_samples_per_step_per_worker
+        if max_samples is None:
+            return True
+        if max_samples <= 0:
+            return False
+
+        traced_by_mode = getattr(self, "_traced_samples_by_mode", None)
+        if traced_by_mode is None:
+            traced_by_mode = {False: OrderedDict(), True: OrderedDict()}
+            self._traced_samples_by_mode = traced_by_mode
+
+        mode_buckets = traced_by_mode.setdefault(bool(validate), OrderedDict())
+        step_key = _normalize_trace_key(step)
+        traced_samples = mode_buckets.get(step_key)
+        if traced_samples is None:
+            traced_samples = set()
+            mode_buckets[step_key] = traced_samples
+            while len(mode_buckets) > self._MAX_TRACE_STEP_BUCKETS:
+                mode_buckets.popitem(last=False)
+        else:
+            mode_buckets.move_to_end(step_key)
+
+        normalized_sample_id = _normalize_trace_key(sample_id)
+        if normalized_sample_id in traced_samples:
+            return True
+        if len(traced_samples) < max_samples:
+            traced_samples.add(normalized_sample_id)
+            return True
+        return False
 
     async def generate_sequences(self, batch: TensorDict) -> None:
         """Spawn agent loop for each sample in the batch without waiting for the results."""
-        validate = batch["validate"] if "validate" in batch else False
+        if "validate" in batch:
+            raw_validate = batch["validate"]
+            if isinstance(raw_validate, torch.Tensor):
+                validate = bool(raw_validate.reshape(-1)[0].item()) if raw_validate.numel() > 0 else False
+            elif isinstance(raw_validate, np.ndarray):
+                validate = bool(raw_validate.reshape(-1)[0].item()) if raw_validate.size > 0 else False
+            else:
+                validate = bool(raw_validate)
+        else:
+            validate = False
         batch.pop("validate", None)
         config = self.config.actor_rollout_ref.rollout
         sampling_params = dict(
@@ -86,12 +213,33 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             default_agent_loop = config.agent.default_agent_loop
             batch["agent_name"] = NonTensorData(default_agent_loop)
 
-        trajectory_info = await get_trajectory_info(batch["global_steps"], batch["index"], validate)
+        batch_size = len(batch)
+        raw_global_steps = batch.get("global_steps") if "global_steps" in batch else None
+        raw_index = batch.get("index") if "index" in batch else None
+        raw_uid = batch.get("uid") if "uid" in batch else None
+
+        row_steps = [_extract_batch_row_scalar(raw_global_steps, i, batch_size) for i in range(batch_size)]
+        row_indices = [
+            _extract_batch_row_scalar(raw_index, i, batch_size) if raw_index is not None else i
+            for i in range(batch_size)
+        ]
+        row_uids = (
+            [_extract_batch_row_scalar(raw_uid, i, batch_size) for i in range(batch_size)]
+            if raw_uid is not None
+            else None
+        )
+        trajectory_info = await get_trajectory_info(
+            row_steps[0] if row_steps else None,
+            row_indices,
+            validate,
+        )
+        for i in range(batch_size):
+            trajectory_info[i]["step"] = row_steps[i]
+
+        trace_enabled = RolloutTraceConfig.get_backend() is not None
 
         # create background tasks for each sample in the batch
-        for i in range(len(batch)):
-            # TODO(wuxibin): add trace support
-            trace_this_sample = False
+        for i in range(batch_size):
             prompt = {}
             for k, v in batch.items():
                 if isinstance(v, torch.Tensor):
@@ -102,6 +250,23 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                     prompt[k] = v.data
                 else:
                     logger.exception(f"Unsupported type {type(v)} for key {k}")
+
+            if row_uids is not None:
+                prompt["uid"] = row_uids[i]
+            if raw_index is not None:
+                prompt["index"] = row_indices[i]
+            if raw_global_steps is not None:
+                prompt["global_steps"] = row_steps[i]
+
+            if trace_enabled:
+                sample_id = row_uids[i] if row_uids is not None and row_uids[i] is not None else row_indices[i]
+                trace_this_sample = self._should_trace_sample(
+                    step=row_steps[i],
+                    validate=validate,
+                    sample_id=sample_id,
+                )
+            else:
+                trace_this_sample = False
 
             # “fire-and-forget” background tasks
             task = asyncio.create_task(
@@ -122,6 +287,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         prompt: dict,
     ) -> None:
         key = tq_schema.session_key(uid, session_id)
+        session_trajectory = {**trajectory, "rollout_n": session_id}
         await tq.async_kv_put(
             key=key,
             partition_id=partition_id,
@@ -130,7 +296,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         try:
             await self._run_agent_loop(
                 sampling_params,
-                trajectory=trajectory,
+                trajectory=session_trajectory,
                 trace=trace,
                 session_id=session_id,
                 **prompt,

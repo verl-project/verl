@@ -16,6 +16,7 @@ import contextlib
 import functools
 import inspect
 import json
+import logging
 import os
 from contextvars import ContextVar
 from typing import Optional
@@ -23,6 +24,8 @@ from typing import Optional
 from pydantic import BaseModel
 
 from verl.utils.distributed.ray_utils import get_event_loop
+
+logger = logging.getLogger(__name__)
 
 _trace_enabled: ContextVar[bool] = ContextVar("_trace_enabled", default=True)
 _trace_attributes: ContextVar[dict | None] = ContextVar("_trace_attributes", default=None)
@@ -80,36 +83,34 @@ class RolloutTraceConfig:
         if config._initialized:
             return
 
-        config.backend = backend
-        config.token2text = token2text
-        config.project_name = project_name
-        config.experiment_name = experiment_name
-        config.max_samples_per_step_per_worker = max_samples_per_step_per_worker
-
         if backend == "weave":
             import weave
 
-            config.client = weave.init(project_name)
+            client = weave.init(project_name)
         elif backend == "mlflow":
             import mlflow
 
             mlflow.config.enable_async_logging()
-            config.client = mlflow
-
             MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "sqlite:////tmp/mlruns.db")
             mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-
             mlflow.set_experiment(project_name)
+            client = mlflow
         elif backend == "trackio":
             import trackio
             from trackio import context_vars
 
             if context_vars.current_run.get() is None:
                 trackio.init(project=project_name, name=experiment_name, config={"framework": "verl"})
-            config.client = trackio
+            client = trackio
         else:
-            config.client = None
+            client = None
 
+        config.backend = backend
+        config.client = client
+        config.token2text = token2text
+        config.project_name = project_name
+        config.experiment_name = experiment_name
+        config.max_samples_per_step_per_worker = max_samples_per_step_per_worker
         config._initialized = True
 
     @classmethod
@@ -176,19 +177,36 @@ def rollout_trace_attr(
         import weave
 
         try:
-            with weave.attributes(attributes):
+            attr_cm = weave.attributes(attributes)
+            attr_cm.__enter__()
+            try:
                 yield
+            except BaseException as e:
+                try:
+                    attr_cm.__exit__(type(e), e, e.__traceback__)
+                except BaseException:
+                    logger.warning("Failed to exit weave.attributes context", exc_info=True)
+                raise
+            else:
+                attr_cm.__exit__(None, None, None)
         finally:
             _trace_attributes.reset(token)
     elif backend == "mlflow":
         import mlflow
 
         try:
-            with mlflow.start_span(name=name) as span:
+            span_cm = mlflow.start_span(name=name)
+            span = span_cm.__enter__()
+            try:
                 trace_id = span.trace_id
                 for key, value in attributes.items():
                     mlflow.set_trace_tag(trace_id, str(key), str(value))
                 yield
+            except BaseException as e:
+                _exit_mlflow_span_on_error(span_cm, span, e, name, skip_generator_exit=True)
+                raise
+            else:
+                span_cm.__exit__(None, None, None)
         finally:
             _trace_attributes.reset(token)
     else:
@@ -361,6 +379,52 @@ async def _add_token2text(instance, inputs, output):
     return output_copy
 
 
+def _record_mlflow_base_exception(span, exc: BaseException) -> None:
+    """Record non-Exception BaseExceptions (e.g. asyncio.CancelledError) on an MLflow span.
+
+    MLflow's ``start_span`` context manager closes the span in ``finally``, but its
+    ``except Exception`` handler does not mark non-Exception cancellations as ERROR.
+    """
+    record_exception = getattr(span, "record_exception", None)
+    if callable(record_exception):
+        try:
+            record_exception(exc)
+        except BaseException:
+            try:
+                record_exception(f"{type(exc).__name__}: {exc}")
+            except BaseException:
+                logger.warning("Failed to record BaseException on MLflow span", exc_info=True)
+    set_status = getattr(span, "set_status", None)
+    if callable(set_status):
+        try:
+            set_status("ERROR")
+        except BaseException:
+            logger.warning("Failed to set ERROR status on MLflow span", exc_info=True)
+
+
+def _exit_mlflow_span_on_error(
+    span_cm, span, exc: BaseException, name: str, *, skip_generator_exit: bool = False
+) -> None:
+    """Record non-Exception BaseExceptions and close an MLflow span without masking ``exc``."""
+    try:
+        ignored = (Exception, GeneratorExit) if skip_generator_exit else Exception
+        if not isinstance(exc, ignored):
+            _record_mlflow_base_exception(span, exc)
+    except BaseException:
+        logger.warning("Failed to record error state on MLflow span for %s", name, exc_info=True)
+    finally:
+        try:
+            span_cm.__exit__(type(exc), exc, exc.__traceback__)
+        except BaseException:
+            logger.warning("Failed to close MLflow span for %s", name, exc_info=True)
+
+
+def _set_mlflow_span_outputs_if_unset(span, value) -> None:
+    """Record ``value`` on an MLflow span only if the decorated body has not set ``span.outputs``."""
+    if getattr(span, "outputs", None) is None:
+        span.set_outputs(value)
+
+
 def rollout_trace_op(func):
     @functools.wraps(func)
     async def async_wrapper(self, *args, **kwargs):
@@ -385,43 +449,49 @@ def rollout_trace_op(func):
             call = tracer.create_call(op=func.__qualname__, inputs=inputs, attributes=cur_attributes)
             try:
                 result = await func(self, *args, **kwargs)
-
-                if enable_token2text:
-                    _result = await _add_token2text(self, inputs, result)
-                    tracer.finish_call(call, output=_result)
-                else:
-                    tracer.finish_call(call, output=result)
-
+                traced_output = await _add_token2text(self, inputs, result) if enable_token2text else result
+            except BaseException as e:
+                try:
+                    tracer.finish_call(call, exception=e)
+                except BaseException:
+                    logger.warning("Failed to finalize weave call for %s", func.__qualname__, exc_info=True)
+                raise
+            else:
+                tracer.finish_call(call, output=traced_output)
                 return result
-
-            except Exception as e:
-                tracer.finish_call(call, exception=e)
-                raise e
         elif backend == "mlflow":
             import mlflow
 
-            with mlflow.start_span(name=func.__qualname__) as span:
+            span_cm = mlflow.start_span(name=func.__qualname__)
+            span = span_cm.__enter__()
+            try:
                 span.set_inputs(inputs)
                 result = await func(self, *args, **kwargs)
-                if enable_token2text:
-                    _result = await _add_token2text(self, inputs, result)
-                    span.set_outputs(_result)
-                else:
-                    span.set_outputs(result)
-
-            return result
+                traced_output = await _add_token2text(self, inputs, result) if enable_token2text else result
+            except BaseException as e:
+                _exit_mlflow_span_on_error(span_cm, span, e, func.__qualname__)
+                raise
+            else:
+                try:
+                    _set_mlflow_span_outputs_if_unset(span, traced_output)
+                except BaseException as e:
+                    _exit_mlflow_span_on_error(span_cm, span, e, func.__qualname__)
+                    raise
+                span_cm.__exit__(None, None, None)
+                return result
         elif backend == "trackio":
             try:
                 result = await func(self, *args, **kwargs)
-                if enable_token2text:
-                    _result = await _add_token2text(self, inputs, result)
-                    _log_trackio_trace(func.__qualname__, inputs, output=_result)
-                else:
-                    _log_trackio_trace(func.__qualname__, inputs, output=result)
+                traced_output = await _add_token2text(self, inputs, result) if enable_token2text else result
+            except BaseException as e:
+                try:
+                    _log_trackio_trace(func.__qualname__, inputs, exception=e)
+                except BaseException:
+                    logger.warning("Failed to log error trackio trace for %s", func.__qualname__, exc_info=True)
+                raise
+            else:
+                _log_trackio_trace(func.__qualname__, inputs, output=traced_output)
                 return result
-            except Exception as e:
-                _log_trackio_trace(func.__qualname__, inputs, exception=e)
-                raise e
 
         else:
             return await func(self, *args, **kwargs)
@@ -448,23 +518,49 @@ def rollout_trace_op(func):
             call = tracer.create_call(op=func.__qualname__, inputs=inputs, attributes=cur_attributes)
             try:
                 result = func(self, *args, **kwargs)
+            except BaseException as e:
+                try:
+                    tracer.finish_call(call, exception=e)
+                except BaseException:
+                    logger.warning("Failed to finalize weave call for %s", func.__qualname__, exc_info=True)
+                raise
+            else:
                 tracer.finish_call(call, output=result)
                 return result
-            except Exception as e:
-                tracer.finish_call(call, exception=e)
-                raise e
         elif backend == "mlflow":
             import mlflow
 
-            return mlflow.trace(func)(self, *args, **kwargs)
+            if inspect.isgeneratorfunction(func) or inspect.isasyncgenfunction(func):
+                return mlflow.trace(func)(self, *args, **kwargs)
+
+            span_cm = mlflow.start_span(name=func.__qualname__)
+            span = span_cm.__enter__()
+            try:
+                span.set_inputs(inputs)
+                result = func(self, *args, **kwargs)
+            except BaseException as e:
+                _exit_mlflow_span_on_error(span_cm, span, e, func.__qualname__)
+                raise
+            else:
+                try:
+                    _set_mlflow_span_outputs_if_unset(span, result)
+                except BaseException as e:
+                    _exit_mlflow_span_on_error(span_cm, span, e, func.__qualname__)
+                    raise
+                span_cm.__exit__(None, None, None)
+                return result
         elif backend == "trackio":
             try:
                 result = func(self, *args, **kwargs)
+            except BaseException as e:
+                try:
+                    _log_trackio_trace(func.__qualname__, inputs, exception=e)
+                except BaseException:
+                    logger.warning("Failed to log error trackio trace for %s", func.__qualname__, exc_info=True)
+                raise
+            else:
                 _log_trackio_trace(func.__qualname__, inputs, output=result)
                 return result
-            except Exception as e:
-                _log_trackio_trace(func.__qualname__, inputs, exception=e)
-                raise e
         else:
             return func(self, *args, **kwargs)
 
