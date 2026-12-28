@@ -21,7 +21,7 @@ import platform
 import re
 import signal
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
 
@@ -46,11 +46,9 @@ from verl.workers.rollout.vllm.patch.quant_patch import (
 from verl.workers.rollout.vllm.patch.rocm_patch import rocm_weight_reload
 from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
 from verl.workers.rollout.vllm.utils.engram import (
-    extract_engram_layer_ids,
-    find_model_engram_parameters,
     has_unpreserved_device_engram_params,
     is_engram_table_param,
-    iter_engram_safetensors_batches,
+    sync_engram_weights,
 )
 from verl.workers.rollout.vllm.utils.weight_update_utils import (
     apply_buffer_updates,
@@ -416,6 +414,7 @@ class vLLMColocateWorkerExtension:
             )
 
         reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
+        post_reload_engram = None
         with reload_context as copy_bucket_views:
             receiver = BucketedWeightReceiver(
                 zmq_handle=self._get_zmq_handle(),
@@ -425,7 +424,12 @@ class vLLMColocateWorkerExtension:
             )
             receiver.receive_weights(on_bucket_received=on_bucket_received)
             if lora_weights is None:
-                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
+                post_reload_engram = self._sync_engram_weights_if_needed(
+                    received_engram_from_ipc=received_engram_from_ipc
+                )
+
+        if post_reload_engram is not None:
+            post_reload_engram()
 
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")
@@ -587,46 +591,33 @@ class vLLMColocateWorkerExtension:
             models_with_prefix.append((self._get_drafter_model(), "draft."))
         return has_unpreserved_device_engram_params(models_with_prefix, preserve_patterns)
 
-    def _sync_engram_weights_if_needed(self, *, received_engram_from_ipc: bool) -> None:
+    def _sync_engram_weights_if_needed(self, *, received_engram_from_ipc: bool) -> Optional[Callable[[], None]]:
         if not self._is_engram_model:
-            return
+            return None
         if received_engram_from_ipc:
             self._engram_weights_loaded = True
-            return
-
+            return None
         if self._engram_weights_loaded:
-            return
+            return None
 
-        engram_params = find_model_engram_parameters(self._iter_all_models())
-        if not engram_params:
-            return
-        self._load_engram_weights_from_safetensors(local_layer_ids=extract_engram_layer_ids(engram_params))
-
-    def _load_engram_weights_from_safetensors(
-        self,
-        local_layer_ids: Optional[set[int]] = None,
-    ) -> int:
-        vllm_config = self.model_runner.vllm_config
-        model_config = vllm_config.model_config
+        model_config = self.model_runner.vllm_config.model_config
         model_path = getattr(model_config, "model_weights", None) or model_config.model
+        loaded, post_reload = sync_engram_weights(
+            models=list(self._iter_all_models()),
+            model_path=model_path,
+            load_batch=lambda batch: self._update_weights(batch, peft_config=None, base_sync_done=False),
+        )
+        if loaded:
+            self._engram_weights_loaded = True
+            return None
+        if post_reload is None:
+            return None
 
-        loaded_count = 0
-        for batch in iter_engram_safetensors_batches(
-            model_path,
-            local_layer_ids=local_layer_ids,
-        ):
-            self._update_weights(batch, peft_config=None, base_sync_done=False)
-            loaded_count += len(batch)
+        def _finish_post_reload() -> None:
+            post_reload()
+            self._engram_weights_loaded = True
 
-        if loaded_count == 0:
-            raise RuntimeError(
-                f"Rollout model expects Engram/PLE weights, but no matching tensors were found in safetensors "
-                f"under {model_path!r}."
-            )
-
-        self._engram_weights_loaded = True
-        logger.info(f"Loaded {loaded_count} Engram/PLE tensor(s) from safetensors under {model_path!r}")
-        return loaded_count
+        return _finish_post_reload
 
 
 class SuppressSignalInThread:
