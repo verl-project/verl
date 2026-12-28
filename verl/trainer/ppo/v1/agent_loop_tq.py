@@ -135,7 +135,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 session_id=session_id,
                 **prompt,
             )
-        except Exception:
+        except BaseException:
             await tq.async_kv_put(
                 key=key,
                 partition_id=partition_id,
@@ -202,6 +202,20 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             await tq.async_kv_put(
                 key=uid, partition_id=partition_id, tag=tq_schema.prompt_status_tag(tq_schema.PROMPT_FAILURE)
             )
+        except BaseException:
+            # Cancellation (CancelledError) is not an Exception: settle the
+            # sessions and publish a terminal status so the dataloader is not
+            # left waiting on PROMPT_RUNNING, then let the cancellation
+            # propagate instead of swallowing it.
+            logger.exception("Error in _run_prompt: cancelled or base failure")
+            try:
+                if tasks:
+                    await _settle_session_tasks(tasks)
+            finally:
+                await tq.async_kv_put(
+                    key=uid, partition_id=partition_id, tag=tq_schema.prompt_status_tag(tq_schema.PROMPT_FAILURE)
+                )
+            raise
 
     async def _agent_loop_postprocess(
         self, output: AgentLoopOutput | list[AgentLoopOutput], validate, **kwargs
