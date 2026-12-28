@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Manage idle NCCL communicators. Never use a suspended group for coordination."""
+"""Manage idle communicators. Never use a suspended group for coordination."""
 
 import logging
 import os
@@ -21,13 +21,7 @@ from datetime import timedelta
 
 import torch.distributed as dist
 
-try:
-    from torch.distributed import get_backend_impl
-except ImportError:
-    # PyTorch 2.12 expose NCCL suspend before the public backend lookup.
-    def get_backend_impl(pg, *, device):
-        return pg._get_backend(device)
-
+from verl.plugin.platform import CommSuspendHandle, get_platform
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -42,36 +36,29 @@ class CommSuspendPlan:
 
 
 def resolve_comm_suspend_plan(config, *, pool: str, backend: str) -> CommSuspendPlan:
-    """Allow NCCL communicator suspension only when training and rollout take turns on the same GPUs."""
+    """Allow suspension when training and rollout take turns on the same devices."""
     trainer = config.get("trainer", {})
     if not trainer.get("enable_comm_suspend", False) or pool != "hybrid":
         return CommSuspendPlan()
     if trainer.get("v1", {}).get("trainer_mode") not in ("sync", "colocate_async"):
         return CommSuspendPlan()
-    from verl.plugin.platform import get_platform
 
     rollout = config.actor_rollout_ref.rollout
-    if get_platform().vendor_name != "nvidia" or not rollout.free_cache_engine:
+    if not rollout.free_cache_engine:
         return CommSuspendPlan()
     if (rollout.get("disaggregation") or {}).get("enabled", False):
         return CommSuspendPlan()
-    if os.getenv("NCCL_CUMEM_ENABLE") == "0" or os.getenv("NCCL_DISABLE_MEM_MANAGER") == "1":
-        logger.warning("Skipping NCCL suspend because cuMem or the NCCL memory manager is disabled")
+    if rollout.name == "vllm":
+        if backend not in ("naive", "vllm_ipc") or not rollout.get("enable_sleep_mode", True):
+            return CommSuspendPlan()
+    elif rollout.name != "sglang" or backend != "naive":
         return CommSuspendPlan()
-    if rollout.name == "sglang" and backend == "naive":
-        return CommSuspendPlan(training=True)
-    if rollout.name == "vllm" and backend in ("naive", "vllm_ipc") and rollout.get("enable_sleep_mode", True):
-        return CommSuspendPlan(training=True, rollout=True)
-    return CommSuspendPlan()
 
-
-def comm_suspend_env(enabled, options):
-    """Override verl's legacy cuMem default only for opted-in NVIDIA hybrid replicas."""
-    if not enabled:
-        return {}
-    if not options.get("enable_nccl_comm_suspend", options.get("enable-nccl-comm-suspend", False)):
-        return {}
-    return {"NCCL_CUMEM_ENABLE": os.getenv("NCCL_CUMEM_ENABLE", "1")}
+    platform = get_platform()
+    return CommSuspendPlan(
+        training=platform.supports_training_comm_suspend(),
+        rollout=platform.supports_rollout_comm_suspend(rollout.name, backend),
+    )
 
 
 def iter_groups(value):
@@ -90,7 +77,10 @@ def iter_groups(value):
 def iter_megatron_groups(mpu):
     """Enumerate existing Megatron Core process groups without importing the training engine."""
     for name, value in vars(mpu).items():
-        if name.startswith("_") and "GROUP" in name and "GLOO" not in name:
+        if not name.startswith("_") or name.startswith("__") or "GLOO" in name:
+            continue
+        # Megatron's timeout registry also includes groups outside model parallelism.
+        if name != "_global_process_group_list":
             yield from iter_groups(value)
 
 
@@ -111,53 +101,22 @@ def iter_veomni_groups(ps):
     yield from iter_groups(ps.extra_parallel_flat_device_mesh)
 
 
-def nccl_suspend_available():
-    cls = getattr(dist, "ProcessGroupNCCL", None)
-    if os.getenv("NCCL_DISABLE_MEM_MANAGER") == "1" or os.getenv("NCCL_CUMEM_ENABLE") == "0":
-        return False
-    return all(hasattr(cls, name) for name in ("suspend", "resume", "memory_stats"))
-
-
-def nccl_handle(pg, device):
-    """Look up an existing collective using PyTorch's device-specific backend API."""
-    if not nccl_suspend_available():
-        return None
-    # WORLD can have both a Gloo CPU backend and an NCCL device backend.
-    if f"{device.type}:nccl" not in dist.get_backend_config(pg).split(","):
-        return None
-    backend = get_backend_impl(pg, device=device)
-    if not isinstance(backend, dist.ProcessGroupNCCL):
-        return None
-    try:
-        # memory_stats only looks up the collective. Lazy and P2P-only groups
-        # have no collective yet, and must not be warmed up here.
-        stats = backend.memory_stats()
-    except RuntimeError as exc:
-        unavailable = ("NCCL communicator not initialized", "requires NCCL", "MemStats not supported")
-        if any(msg in str(exc) for msg in unavailable):
-            return None
-        raise
-    if stats["suspended"]:
-        raise RuntimeError("An idle communicator is already suspended by another owner")
-    return backend if stats["suspend"] > 0 else None
-
-
-def _switch(backend, suspend, *, domain, group):
+def _switch(handle: CommSuspendHandle, suspend: bool, *, domain, group):
     start = time.perf_counter()
     if suspend:
-        backend.suspend()
+        handle.suspend()
     else:
-        backend.resume()
-    stats = backend.memory_stats()
-    if bool(stats["suspended"]) != suspend:
-        raise RuntimeError(f"NCCL did not reach requested suspended={suspend}")
+        handle.resume()
+    stats = handle.stats()
+    if stats.suspended != suspend:
+        raise RuntimeError(f"Communicator did not reach requested suspended={suspend}")
     logger.info(
-        "comm_suspend domain=%s group=%s suspended=%d duration_ms=%.3f suspendable_bytes=%d",
+        "comm_suspend domain=%s group=%s suspended=%d duration_ms=%.3f suspendable_bytes=%s",
         domain,
         group,
         suspend,
         (time.perf_counter() - start) * 1000,
-        stats["suspend"],
+        stats.suspendable_bytes,
     )
 
 
@@ -200,15 +159,15 @@ class TrainingCommCoordinator:
         for pg in groups:
             if pg.size() <= 1:
                 continue
-            backend = self.platform.get_comm_suspend_handle(pg)
-            if backend is None:
+            handle = self.platform.get_comm_suspend_handle(pg)
+            if handle is None:
                 continue
             # A shared mesh can appear in both the actor and the reference engine.
-            if backend in seen:
+            if handle.handle_key in seen:
                 continue
-            seen.add(backend)
+            seen.add(handle.handle_key)
             key = (pg.group_name, tuple(dist.get_process_group_ranks(pg)))
-            candidates[key] = backend
+            candidates[key] = handle
         return candidates
 
     def transition(self, suspend, groups=()):
@@ -226,7 +185,7 @@ class TrainingCommCoordinator:
         reports = self._gather((suspend, list(candidates), error))
         if any(direction != suspend or err for direction, _, err in reports):
             raise RuntimeError(f"{self.domain} communication preflight failed: {reports}")
-        # Every rank validates the same plan before anyone calls into NCCL.
+        # Every rank validates the same plan before anyone switches a communicator.
         members = {}
         for rank, (_, keys, _) in enumerate(reports):
             for key in keys:
@@ -241,11 +200,11 @@ class TrainingCommCoordinator:
             key = next((key for key in batch if key in local_plan), None)
             try:
                 if key is not None:
-                    backend = candidates[key]
-                    _switch(backend, suspend, domain=self.domain, group=key[0])
+                    handle = candidates[key]
+                    _switch(handle, suspend, domain=self.domain, group=key[0])
                     self.platform.synchronize()
                     if suspend:
-                        self.held[key] = backend
+                        self.held[key] = handle
                     else:
                         del self.held[key]
             except Exception as exc:

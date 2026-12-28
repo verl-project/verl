@@ -19,22 +19,19 @@ Utility classes for manage and request LLM servers:
 """
 
 import asyncio
-import copy
 import logging
 import os
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Optional
 from uuid import uuid4
 
 import numpy as np
 import ray
 from omegaconf import DictConfig, OmegaConf
-from packaging.version import InvalidVersion, Version
 
+from verl.plugin.platform import get_platform
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
-from verl.utils.distributed.device import get_vendor
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.logger.logging_utils import update_prometheus_config_async
 from verl.utils.logger.rollout_trace import rollout_trace_op
@@ -814,25 +811,6 @@ class LLMServerManager:
                 "Other rollout settings, such as gpu_memory_utilization, may differ."
             )
 
-    @staticmethod
-    def _with_comm_suspend(config):
-        if config.name != "vllm" or get_vendor() != "nvidia":
-            return config
-        options = config.engine_kwargs.get("vllm") or {}
-        if any(key.replace("-", "_") == "enable_nccl_comm_suspend" for key in options):
-            return config
-        if os.getenv("NCCL_CUMEM_ENABLE") == "0" or os.getenv("NCCL_DISABLE_MEM_MANAGER") == "1":
-            logger.warning("Skipping vLLM communication suspend because cuMem or the NCCL memory manager is disabled")
-            return config
-        try:
-            if Version(version("vllm")) < Version("0.30.0"):
-                return config
-        except (PackageNotFoundError, InvalidVersion):
-            return config
-        result = copy.deepcopy(config)
-        OmegaConf.update(result, "engine_kwargs.vllm.enable_nccl_comm_suspend", True, force_add=True)
-        return result
-
     async def init_hybrid_pool(
         self,
         worker_handles: list["ray.actor.ActorHandle"],
@@ -861,7 +839,7 @@ class LLMServerManager:
                 be a multiple of the replica world size.
             rollout_resource_pool: Resource pool of the training workers. Only
                 needed by TensorRT-LLM.
-            suspend_rollout_comms: Enable native NCCL suspend in colocated vLLM replicas.
+            suspend_rollout_comms: Enable platform-specific communicator suspension for this pool.
 
         Returns:
             The number of replicas created.
@@ -875,8 +853,9 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             rollout_config = self.rollout_config
+            server_env = {}
             if suspend_rollout_comms:
-                rollout_config = self._with_comm_suspend(rollout_config)
+                rollout_config, server_env = get_platform().configure_rollout_comm_suspend(rollout_config)
             _apply_kv_cache_pool_address(rollout_config, self.rollout_config)
             self._check_pool_absent(self.HYBRID_POOL)
             self._check_metrics_config(rollout_config)
@@ -911,9 +890,9 @@ class LLMServerManager:
             def replica_workers(index: int) -> list["ray.actor.ActorHandle"]:
                 return worker_handles[index * replica_world_size : (index + 1) * replica_world_size]
 
-            if suspend_rollout_comms and rollout_config.name == "vllm" and get_vendor() == "nvidia":
+            if server_env:
                 for replica in replicas:
-                    replica.suspend_rollout_comms = True
+                    replica.server_env_vars.update(server_env)
 
             if rollout_config.name == "trtllm":
                 # TODO: unify trtllm to init_hybrid

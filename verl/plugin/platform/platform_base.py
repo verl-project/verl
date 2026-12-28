@@ -12,9 +12,32 @@ import abc
 import os
 import shutil
 import subprocess
+from collections.abc import Hashable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from types import ModuleType
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Protocol
+
+
+@dataclass(frozen=True)
+class CommSuspendStats:
+    """Current communicator state. Some backends cannot report buffer sizes."""
+
+    suspended: bool
+    suspendable_bytes: int | None = None
+
+
+class CommSuspendHandle(Protocol):
+    """An initialized collective that can release and restore its buffers."""
+
+    @property
+    def handle_key(self) -> Hashable:
+        """Stable process-local identity shared by all aliases of this communicator."""
+        ...
+
+    def suspend(self) -> None: ...
+    def resume(self) -> None: ...
+    def stats(self) -> CommSuspendStats: ...
 
 
 class PlatformBase(abc.ABC):
@@ -290,8 +313,20 @@ class PlatformBase(abc.ABC):
     # Collective communication
     # ------------------------------------------------------------------
 
-    def get_comm_suspend_handle(self, pg) -> Any:
-        """Return an initialized, suspendable communication backend, if supported."""
+    def supports_training_comm_suspend(self) -> bool:
+        """Whether training workers may suspend idle communicators on this platform."""
+        return False
+
+    def supports_rollout_comm_suspend(self, rollout_name: str, backend: str) -> bool:
+        """Whether this rollout engine and weight transfer backend support suspension."""
+        return False
+
+    def configure_rollout_comm_suspend(self, rollout_config) -> tuple[Any, dict[str, str]]:
+        """Return a hybrid pool config and server env overrides without mutating the shared config."""
+        return rollout_config, {}
+
+    def get_comm_suspend_handle(self, pg) -> CommSuspendHandle | None:
+        """Return a handle for a live collective without initializing a new one."""
         return None
 
     def get_collective_module(self) -> Any:

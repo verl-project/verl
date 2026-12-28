@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Exercise real Megatron Core and VeOmni process groups with torchrun on NVIDIA GPUs.
+"""Exercise real Megatron Core and VeOmni process groups with torchrun on supported accelerators.
 
 Example: PYTHONPATH=. NCCL_CUMEM_ENABLE=1 torchrun --standalone --nproc-per-node=8 \
     tests/special_distributed/check_parallel_comm_suspend.py megatron --tp 2 --pp 2 --ep 2
@@ -71,11 +71,14 @@ def main():
         parser.add_argument(f"--{key}", type=int, default=1)
     args = parser.parse_args()
     platform = get_platform()
+    if not platform.supports_training_comm_suspend():
+        raise RuntimeError(f"Training communicator suspension is unavailable on {platform.vendor_name}")
+    backend = platform.communication_backend_name()
     platform.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device(platform.device_name, platform.current_device())
-    dist.init_process_group("nccl", timeout=timedelta(seconds=180))
+    dist.init_process_group(backend, timeout=timedelta(seconds=180))
     try:
-        unique = {pg.group_name: pg for pg in topology(args) if pg.size() > 1 and dist.get_backend(pg) == "nccl"}
+        unique = {pg.group_name: pg for pg in topology(args) if pg.size() > 1 and dist.get_backend(pg) == backend}
         groups = [unique[key] for key in sorted(unique)]
         assert groups, "No groups discovered"
         check_collectives(groups, device)

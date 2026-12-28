@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import copy
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
 
 from verl.checkpoint_engine.base import CheckpointEngineManager
+from verl.plugin.platform import CommSuspendStats, platform_cuda
+from verl.plugin.platform.platform_rocm import PlatformROCm
 from verl.utils.distributed import comm_suspend as comm
 from verl.workers.config import CheckpointEngineConfig
 
@@ -24,9 +28,10 @@ from verl.workers.config import CheckpointEngineConfig
 class Backend:
     def __init__(self):
         self.calls = []
+        self.handle_key = object()
 
-    def memory_stats(self):
-        return {"suspend": 1024, "suspended": len(self.calls) % 2}
+    def stats(self):
+        return CommSuspendStats(suspended=bool(len(self.calls) % 2))
 
     def suspend(self):
         self.calls.append("suspend")
@@ -40,7 +45,7 @@ def coordinator(monkeypatch):
     monkeypatch.setattr(comm.dist, "new_group", lambda **kwargs: object())
     monkeypatch.setattr(comm.dist, "get_process_group_ranks", lambda pg: [0, 1])
     ctrl = comm.TrainingCommCoordinator(
-        SimpleNamespace(synchronize=lambda: None, get_comm_suspend_handle=lambda pg: pg.backend)
+        SimpleNamespace(synchronize=lambda: None, get_comm_suspend_handle=lambda pg: copy(pg.backend))
     )
     ctrl._gather = lambda value: [value, value]
     return ctrl
@@ -48,6 +53,39 @@ def coordinator(monkeypatch):
 
 def group(name, backend):
     return SimpleNamespace(group_name=name, size=lambda: 2, backend=backend)
+
+
+def test_megatron_discovers_extension_groups_without_scanning_timeout_registry():
+    tp, extra, unrelated = (comm.dist.ProcessGroup(0, 1) for _ in range(3))
+    mpu = SimpleNamespace(
+        _TENSOR_MODEL_PARALLEL_GROUP=tp,
+        _EXTRA_PARALLEL={"shard": [extra]},
+        _DATA_PARALLEL_GROUP_GLOO=unrelated,
+        _global_process_group_list=[None, tp, unrelated],
+    )
+    assert list(comm.iter_megatron_groups(mpu)) == [tp, extra]
+
+
+def test_rollout_suspend_is_local_to_the_hybrid_pool(monkeypatch):
+    monkeypatch.delenv("NCCL_CUMEM_ENABLE", raising=False)
+    monkeypatch.delenv("NCCL_DISABLE_MEM_MANAGER", raising=False)
+    monkeypatch.setattr(platform_cuda, "version", lambda name: "0.30.0")
+    platform = platform_cuda.PlatformCUDA()
+    shared = OmegaConf.create({"name": "vllm", "engine_kwargs": {"vllm": {}}})
+    hybrid, env = platform.configure_rollout_comm_suspend(shared)
+    assert hybrid.engine_kwargs.vllm.enable_nccl_comm_suspend
+    assert env == {"NCCL_CUMEM_ENABLE": "1"}
+    assert not shared.engine_kwargs.vllm and platform.rollout_env_vars()["NCCL_CUMEM_ENABLE"] == "0"
+
+    shared.engine_kwargs.vllm["enable-nccl-comm-suspend"] = False
+    assert platform.configure_rollout_comm_suspend(shared) == (shared, {})
+
+
+def test_rocm_does_not_inherit_nccl_suspend():
+    platform = PlatformROCm()
+    assert not platform.supports_training_comm_suspend()
+    assert not platform.supports_rollout_comm_suspend("vllm", "naive")
+    assert platform.get_comm_suspend_handle(None) is None
 
 
 def test_disjoint_batches_are_independent_of_group_discovery_order():
