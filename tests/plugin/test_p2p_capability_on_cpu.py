@@ -719,6 +719,206 @@ def test_hixl_lifecycle_read_write_and_deferred_connect(hixl_env):
         target.close()
 
 
+@pytest.mark.parametrize("options, expected", [({}, 0.0005), ({"read_poll_interval": 0.001}, 0.001)])
+def test_hixl_read_poll_interval(hixl_env, monkeypatch, options, expected):
+    _, engine = hixl_env
+    target = engine(role="target", host="127.0.0.1")
+    client = PlatformNPU().new_p2p_engine(backend="hixl", host="127.0.0.1", **options)
+    waits = []
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    backend = sys.modules[engine.__module__]
+    monkeypatch.setattr(backend, "asyncio", SimpleNamespace(get_running_loop=asyncio.get_running_loop, sleep=sleep))
+    try:
+        region = target.register(torch.ones(64, dtype=torch.uint8)).remote_region
+        buf = client.register(torch.zeros(64, dtype=torch.uint8))
+        client.add_peer(target.connect_info())
+        _read(client, buf, region, [(0, 0, 64)])
+        _write(client, buf, region, [(0, 0, 64)])
+        assert waits == [expected, 0.0005]
+
+        # A longer configured sleep must not consume more than the remaining timeout.
+        client.xfer_timeout = 0.0002
+        ticks = iter([0.0, 0.00005, 1.0, 1.00005])
+        with monkeypatch.context() as scoped:
+            scoped.setattr(backend, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+            _read(client, buf, region, [(0, 0, 64)])
+            _write(client, buf, region, [(0, 0, 64)])
+        assert waits == pytest.approx([expected, 0.0005, 0.00015, 0.00015])
+    finally:
+        client.close()
+        target.close()
+
+
+@pytest.mark.parametrize("interval", [True, False, 0.0, -1.0, float("inf"), float("nan")])
+def test_hixl_rejects_invalid_read_poll_interval(hixl_env, interval):
+    _, engine = hixl_env
+    with pytest.raises(ValueError, match="read_poll_interval"):
+        engine(host="127.0.0.1", read_poll_interval=interval)
+
+
+@pytest.mark.parametrize("failure", ["status", "exception"])
+def test_hixl_failed_staging_rollback_keeps_buffer_until_retry(hixl_env, monkeypatch, failure, caplog):
+    from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
+
+    fake, HixlEngine = hixl_env
+    transport = HixlEngine(role="target", host="127.0.0.1")
+    trainer = ShardedP2PCheckpointEngine(bucket_size=256, device="cpu", p2p_backend="loopback")
+    trainer.p2p = transport
+    native = transport.engine
+    original_register, original_remove = native.register_mem, native.deregister_mem
+    retained = []
+    fail_registration = True
+    fail_deregister = True
+
+    def register_mem(desc, kind):
+        if fail_registration and retained:
+            return fake.FAILED, 0
+        result = original_register(desc, kind)
+        if not retained:
+            retained.append(result[1])
+        return result
+
+    def deregister_mem(handle):
+        if fail_deregister:
+            if failure == "exception":
+                raise OSError("injected deregister")
+            return fake.FAILED
+        return original_remove(handle)
+
+    monkeypatch.setattr(native, "register_mem", register_mem)
+    monkeypatch.setattr(native, "deregister_mem", deregister_mem)
+    try:
+        with pytest.raises(RuntimeError, match="HIXL register_mem"):
+            trainer.prepare()
+        assert "HIXL deregister_mem" in caplog.text
+        [handle] = retained
+        [mem] = transport.mems
+        assert mem.handle == handle and not mem._unregistered
+        assert handle in native.mems
+        assert not trainer.bufs and not trainer.regions
+        assert trainer.reg_mems == [mem]
+
+        fail_registration = False
+        with pytest.raises(RuntimeError, match="deregister_mem"):
+            trainer.prepare()
+        assert set(native.mems) == {handle}
+        assert trainer.reg_mems == [mem]
+        assert not trainer.bufs
+
+        fail_deregister = False
+        trainer.prepare()
+        assert mem._unregistered and handle not in native.mems
+        assert len(native.mems) == len(trainer.bufs) == trainer.num_buffers
+    finally:
+        fail_deregister = False
+        trainer.close()
+    assert not native.mems
+
+
+@pytest.mark.parametrize("failure", ["status", "exception"])
+def test_hixl_failed_disconnect_blocks_growth_until_link_retires(hixl_env, monkeypatch, failure):
+    from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
+
+    fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    transport = HixlEngine(role="target", host="127.0.0.1")
+    trainer = ShardedP2PCheckpointEngine(bucket_size=256, device="cpu", p2p_backend="loopback")
+    trainer.p2p = transport
+    native = transport.engine
+    native_disconnect = native.disconnect
+    fail_disconnect = True
+
+    def disconnect(peer, timeout_in_millis=1000):
+        if fail_disconnect:
+            if failure == "exception":
+                raise OSError("injected disconnect")
+            return fake.FAILED
+        result = native_disconnect(peer, timeout_in_millis)
+        # Once the last link has been retired the stub permits new registrations.
+        native.connected_called = bool(native.peers)
+        return result
+
+    try:
+        trainer.prepare()
+        region = target.register(torch.zeros(32, dtype=torch.uint8)).remote_region
+        info = target.connect_info()
+        peer = transport.add_peer(info)
+        trainer.peers[peer] = SimpleNamespace(name=peer, meta=SimpleNamespace(p2p_info=info))
+        _write(transport, trainer.reg_mems[0], region, [(0, 0, 32)])
+        old_handles = set(native.mems)
+        connect_count = len(native.connect_calls)
+        transfers = Mock(wraps=native.transfer_async)
+        monkeypatch.setattr(native, "transfer_async", transfers)
+        monkeypatch.setattr(native, "disconnect", disconnect)
+
+        with pytest.raises(RuntimeError, match="disconnect"):
+            trainer._ensure_send_capacity(1 << 20)
+        assert set(native.mems) == old_handles
+        assert peer in native.peers
+        # A new registration cannot turn the unconfirmed link into a usable link.
+        with pytest.raises(RuntimeError, match="disconnect"):
+            transport.add_peer(info)
+        with pytest.raises(RuntimeError, match="disconnect|unknown"):
+            _write(transport, trainer.reg_mems[0], region, [(0, 0, 32)])
+        assert len(native.connect_calls) == connect_count
+        transfers.assert_not_called()
+
+        fail_disconnect = False
+        trainer._ensure_send_capacity(1 << 20)
+        assert not old_handles.intersection(native.mems)
+        trainer.bufs[0][:32].fill_(19)
+        _write(transport, trainer.reg_mems[0], region, [(0, 0, 32)])
+        assert len(native.connect_calls) == connect_count + 1
+        assert torch.all(target.mems[0].tensor == 19)
+    finally:
+        fail_disconnect = False
+        trainer.close()
+        target.close()
+
+
+def test_hixl_close_retries_unconfirmed_deregistration(hixl_env, monkeypatch):
+    fake, HixlEngine = hixl_env
+    transport = HixlEngine(role="target", host="127.0.0.1")
+    mem = transport.register(torch.zeros(64, dtype=torch.uint8))
+    handle = mem.handle
+    original = transport.engine.deregister_mem
+    finalize = Mock(wraps=transport.engine.finalize)
+    with monkeypatch.context() as faults:
+        faults.setattr(transport.engine, "deregister_mem", lambda handle: fake.FAILED)
+        faults.setattr(transport.engine, "finalize", finalize)
+        with pytest.raises(RuntimeError, match="deregister_mem"):
+            transport.close()
+        assert transport.mems == [mem] and not mem._unregistered
+        assert handle in transport.engine.mems
+        finalize.assert_not_called()
+        faults.setattr(transport.engine, "deregister_mem", original)
+        transport.close()
+        finalize.assert_called_once()
+        assert not transport.mems and mem._unregistered
+
+
+def test_hixl_disconnect_not_connected_retires_link(hixl_env, monkeypatch):
+    fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    try:
+        region = target.register(torch.zeros(32, dtype=torch.uint8)).remote_region
+        mem = initiator.register(torch.ones(32, dtype=torch.uint8))
+        peer = initiator.add_peer(target.connect_info())
+        _write(initiator, mem, region, [(0, 0, 32)])
+        initiator.engine.peers.clear()
+        with monkeypatch.context() as faults:
+            faults.setattr(initiator.engine, "disconnect", lambda *args, **kwargs: fake.NOT_CONNECTED)
+            initiator.invalidate_peer(peer)
+        assert peer not in initiator._connected
+    finally:
+        initiator.close()
+        target.close()
+
+
 def test_hixl_unknown_peer_and_restarted_peer_same_port(hixl_env):
     _fake, HixlEngine = hixl_env
     target1 = HixlEngine(role="target", host="127.0.0.1")
@@ -959,6 +1159,59 @@ def test_hixl_async_connect_does_not_block_event_loop(hixl_env, monkeypatch):
 
         asyncio.run(_run())
         assert torch.all(dst.tensor == 9)
+    finally:
+        release.set()
+        initiator.close()
+        target.close()
+
+
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("second_op", ["write", "read"])
+def test_hixl_connect_failure_fences_queued_transfer(hixl_env, monkeypatch, raises, second_op):
+    """Both buckets using the failed registration must stop before transfer_async."""
+    _fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    started = threading.Event()
+    release = threading.Event()
+    original = initiator.engine.connect
+    calls = []
+
+    def fail_once(peer, timeout_in_millis):
+        calls.append(peer)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(5)
+            if raises:
+                raise RuntimeError("connect raised")
+            return 103900
+        return original(peer, timeout_in_millis=timeout_in_millis)
+
+    try:
+        slab = torch.zeros(32, dtype=torch.uint8)
+        region = target.register(slab).remote_region
+        src = initiator.register(torch.full((32,), 9, dtype=torch.uint8))
+        peer = initiator.add_peer(target.connect_info())
+        monkeypatch.setattr(initiator.engine, "connect", fail_once)
+
+        async def exercise():
+            first = asyncio.create_task(initiator.write_ranges(src, region, [(0, 0, 16)]))
+            assert await asyncio.to_thread(started.wait, 2)
+            transfer = getattr(initiator, f"{second_op}_ranges")
+            second = asyncio.create_task(transfer(src, region, [(16, 16, 16)]))
+            await asyncio.sleep(0)  # Queue the second transfer while the native connect is blocked.
+            release.set()
+            one, two = await asyncio.gather(first, second, return_exceptions=True)
+            assert isinstance(one, RuntimeError)
+            assert ("connect raised" if raises else "code=103900") in str(one)
+            assert isinstance(two, RuntimeError) and "registration" in str(two)
+            assert calls == [peer]
+            assert torch.all(slab == 0)
+            await initiator.write_ranges(src, region, [(0, 0, 32)])
+            assert calls == [peer, peer]
+            assert torch.all(slab == 9)
+
+        asyncio.run(exercise())
     finally:
         release.set()
         initiator.close()

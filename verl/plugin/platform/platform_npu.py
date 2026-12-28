@@ -175,7 +175,16 @@ class PlatformNPU(PlatformBase):
     def is_ipc_supported(self) -> bool:
         import subprocess
 
-        from verl.utils.distributed.device import AscendHardwareVersion, check_ipc_version_support, get_npu_versions
+        from verl.utils.distributed.device import (
+            AscendHardwareVersion,
+            check_ipc_version_support,
+            get_npu_hardware_version,
+            get_npu_versions,
+        )
+
+        # A5 supports IPC independently of driver and CANN versions.
+        if get_npu_hardware_version() == AscendHardwareVersion.A5:
+            return True
 
         try:
             hardware_version, software_version, cann_version = get_npu_versions()

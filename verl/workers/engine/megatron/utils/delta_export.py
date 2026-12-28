@@ -812,12 +812,21 @@ def _take_runs(lval: torch.Tensor, runs: list) -> torch.Tensor:
     return torch.cat([lval[start : start + length] for start, length in runs])
 
 
-def _shard_runs(rec: McoreParamExport, lval: torch.Tensor, slot_cache: dict) -> tuple:
+def _shard_runs(
+    rec: McoreParamExport,
+    lval: torch.Tensor,
+    slot_cache: dict,
+    *,
+    reference: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> tuple:
     """Discover, once, the contiguous local-shard runs whose concatenation is the
     full-shard entry's ``hf_val`` (slot-major, HF order) by pushing an int64
     position marker through the probe, validated against the NaN probe."""
-    lidx = torch.arange(lval.numel(), dtype=torch.int64, device=lval.device)
-    _slots, _dtype, counts, hf_idx, hf_val = mcore_hf_delta_entry(rec, 0, lidx, lval, slot_cache)
+    if reference is None:
+        lidx = torch.arange(lval.numel(), dtype=torch.int64, device=lval.device)
+        _slots, _dtype, counts, hf_idx, hf_val = mcore_hf_delta_entry(rec, 0, lidx, lval, slot_cache)
+    else:
+        lidx, counts, hf_idx, hf_val = reference
     ge = rec.grouped_export
     try:
         outs = _apply_grouped_transpose(rec.probe.megatron_to_hf(lidx.view(rec.param.shape), rec.module), ge)
@@ -1144,12 +1153,15 @@ def mcore_hf_shard_export(
     records_by_name: dict[str, McoreExportRow],
     slot_cache: dict,
     with_indices: bool = True,
+    *,
+    prime_runs: bool = False,
 ):
     """Convert complete local mcore shards into final HF-coordinate entries for
     the sharded checkpoint engines (``sharded_nixl`` / ``sharded_p2p``).
 
-    Identical to :func:`verl.workers.engine.utils.hf_shard_export`, except that
-    under ``ETP > 1`` any column-sharded (RowParallel) expert parameter is
+    With ``prime_runs=True``, use the indexed layout entry to validate the
+    value replay instead of probing the same full shard a second time.
+    Under ``ETP > 1`` any column-sharded (RowParallel) expert parameter is
     coalesced over ``etp_group`` so each expert emits 1 contiguous run instead
     of O(hidden_size) tiny scattered strips (preventing multi-million-slice
     planning / staging-padding explosions). ``delta_checkpoint_engine`` uses
@@ -1184,4 +1196,11 @@ def mcore_hf_shard_export(
         else:
             lidx = torch.empty(0, dtype=torch.int64, device=local.device)
             lval = torch.empty(0, dtype=local.dtype, device=local.device)
-        yield name, *mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg
+        entry = mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache)
+        if prime_runs and contributes and with_indices and lidx.numel():
+            # Rebuild even for unchanged shapes. A new layout can reorder the same source values.
+            _slots, _dtype, counts, hf_idx, hf_val = entry
+            # The indexed full-shard entry is already the independent NaN probe used by
+            # _shard_runs. Reuse it now so the values-only export does not run it again.
+            rec.shard_runs = _shard_runs(rec, lval, slot_cache, reference=(lidx, counts, hf_idx, hf_val))
+        yield name, *entry, pg

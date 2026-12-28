@@ -138,8 +138,12 @@ class P2PEngine(ABC):
 
     @abstractmethod
     def unregister(self, mem: MemHandle) -> None:
-        """Release a registration. Failure is logged, never raised: NIXL reports
-        ``no available backends for mem type 'DRAM_SEG'`` on teardown in some containers."""
+        """Release a registration according to the backend's completion contract.
+
+        NIXL logs teardown failures on a best-effort basis. HIXL raises if release
+        is unconfirmed. On failure, retain the handle and backing storage until
+        a retry succeeds. Do not reuse the storage or finalize the transport.
+        """
 
     def _bind_region(self, mem: MemHandle, peer: str) -> None:
         """Attach a :class:`RemoteRegion` to ``mem`` when this engine is a ``target``."""
@@ -159,6 +163,10 @@ class P2PEngine(ABC):
     @abstractmethod
     def add_peer(self, info: bytes) -> str:
         """Learn a peer from its :meth:`connect_info`; returns its id, as in ``RemoteRegion.peer``."""
+
+    def refresh_peers_after_local_registration(self) -> bool:
+        """Whether established links cache local memory registrations."""
+        return False
 
     def invalidate_peer(self, peer: str) -> None:  # noqa: B027
         """Forget a peer: it restarted, or a transfer against it failed.
