@@ -390,6 +390,77 @@ def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, fini
 
 
 @pytest.mark.parametrize(
+    "max_tokens,trace_length,expected",
+    [
+        (8, None, 8),
+        (8, 2, 2),
+        (4, 10, 4),
+        (4, 4, 4),
+        (4, 2, 2),
+        (None, None, None),
+        (None, 2, None),
+    ],
+)
+def test_resolved_response_budget_respects_trace_replay(max_tokens, trace_length, expected):
+    """Verify trace replay respects the already context-clamped generation budget."""
+    trace_token_ids = None if trace_length is None else list(range(trace_length))
+
+    params = SimpleNamespace(
+        max_tokens=max_tokens,
+        trace_decode_token_ids=trace_token_ids,
+    )
+
+    assert vllm_async_server._resolve_response_budget(params) == expected
+
+    # Computing telemetry must not mutate the actual generation parameters.
+    assert params.max_tokens == max_tokens
+    assert params.trace_decode_token_ids == trace_token_ids
+
+
+def test_resolved_response_budget_supports_legacy_vllm():
+    """Verify older vLLM versions without trace metadata retain their generation budget."""
+    params = SimpleNamespace(max_tokens=8)
+
+    assert vllm_async_server._resolve_response_budget(params) == 8
+
+
+@pytest.mark.parametrize(
+    "prompt_length,request_params,expected",
+    [
+        (3, {"max_tokens": 8}, 8),
+        (3, {"max_new_tokens": 6}, 6),
+        (3, {}, 16),
+        (40, {}, 8),
+        (60, {"max_tokens": 16}, 4),
+        (60, {"max_new_tokens": 16}, 4),
+    ],
+)
+def test_generate_reports_resolved_response_budget(monkeypatch, prompt_length, request_params, expected):
+    """Verify reported budgets match the sampling limits submitted to vLLM."""
+
+    async def main():
+        """Exercise explicit, default, and context-constrained generation budgets."""
+        request_output = _request_output([5, 9])
+        server = _make_generating_server(
+            monkeypatch,
+            vllm_async_server.vLLMHttpServer,
+            [request_output],
+        )
+
+        output = await server.generate(
+            [1] * prompt_length,
+            {"temperature": 1.0, **request_params},
+            "r",
+        )
+
+        assert server.engine.sampling_params[0].max_tokens == expected
+        assert output.resolved_max_tokens == expected
+        assert output.token_ids == [5, 9]
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
     ("n", "caller_kind", "expected_kind"),
     [
         (None, None, RequestOutputKind.FINAL_ONLY),

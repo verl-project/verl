@@ -79,6 +79,7 @@ class FakeRolloutServer:
             token_ids=[7] * generated,
             log_probs=None,
             stop_reason="length" if generated == max_tokens else "aborted",
+            resolved_max_tokens=max_tokens,
         )
 
 
@@ -170,3 +171,62 @@ async def test_config_without_rollout_section_is_tolerated(server):
     output = await _generate(SimpleNamespace(), 136, {"temperature": 1.0})
 
     assert len(output.token_ids) > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sampling_params,expected",
+    [
+        ({}, RESPONSE_LENGTH),
+        ({"max_tokens": 4500}, 4500),
+        ({"max_new_tokens": 5500}, 5500),
+    ],
+)
+async def test_resolved_response_budget_survives_resume(server, sampling_params, expected):
+    """Verify the complete response retains its cumulative budget across retries."""
+    output = await _generate(_config(), 136, sampling_params)
+
+    assert len(server.grants) > 1
+    assert server.grants[-1][1] < expected
+    assert len(output.token_ids) == expected
+    assert output.resolved_max_tokens == expected
+    assert output.stop_reason == "length"
+
+
+@pytest.mark.asyncio
+async def test_resolved_response_budget_respects_context_limit(server):
+    """Verify context clamping remains visible after partial rollout recovery."""
+    prompt_length = MAX_MODEL_LEN - 4500
+
+    output = await _generate(
+        _config(),
+        prompt_length,
+        {"max_tokens": RESPONSE_LENGTH},
+    )
+
+    assert len(server.grants) > 1
+    assert len(output.token_ids) == 4500
+    assert output.resolved_max_tokens == 4500
+
+
+@pytest.mark.asyncio
+async def test_missing_response_budget_remains_unknown(server, monkeypatch):
+    """Verify legacy backends without budget metadata preserve the unknown state."""
+    original_generate = server.generate
+
+    async def generate_without_budget(*args, **kwargs):
+        """Simulate a backend that does not publish its resolved generation budget."""
+        output = await original_generate(*args, **kwargs)
+        output.resolved_max_tokens = None
+        return output
+
+    async def legacy_generate(self, *args, **kwargs):
+        """Route the base client call to the simulated legacy backend."""
+        return await generate_without_budget(*args, **kwargs)
+
+    monkeypatch.setattr(llm_server.LLMServerClient, "generate", legacy_generate)
+
+    output = await _generate(_config(), 136, {"max_tokens": 4500})
+
+    assert len(output.token_ids) == 4500
+    assert output.resolved_max_tokens is None

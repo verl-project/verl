@@ -623,3 +623,122 @@ def test_reserve_resource_pools_reserves_a_shared_pool_once():
     trainer._reserve_resource_pools()
 
     assert reservations == ["global_pool"]
+
+
+@pytest.mark.parametrize(
+    "limits,expected",
+    [
+        ([6, 6, 6], 0.0),
+        ([2, 4, 8], 2 / 3),
+        ([2, 4, None], 1.0),
+        ([None, None, None], 1 / 3),
+    ],
+)
+def test_v1_response_limits_survive_queue_reordering_and_padding(
+    tq_init,
+    partition_id,
+    limits,
+    expected,
+):
+    """Verify request budgets survive real queue storage, reordering, and padding removal."""
+
+    keys = ["sample_0_0", "sample_1_0", "sample_2_0", "padding_0_0"]
+    lengths = [2, 4, 5, 1]
+    samples = []
+    tags = []
+
+    for index, length in enumerate(lengths):
+        samples.append(
+            {
+                "prompts": torch.ones(index + 2, dtype=torch.long),
+                "responses": torch.ones(length, dtype=torch.long),
+                "response_mask": torch.ones(length, dtype=torch.long),
+                "advantages": torch.ones(length),
+                "returns": torch.ones(length),
+                "rm_scores": torch.ones(length),
+                "num_turns": 2,
+            }
+        )
+
+        tag = {
+            "min_global_steps": 0,
+            "max_global_steps": 0,
+            "is_padding": index == 3,
+        }
+
+        if index == 3:
+            # This synthetic row reaches its own limit and must be excluded.
+            tag["effective_response_limit"] = 1
+        elif limits[index] is not None:
+            tag["effective_response_limit"] = limits[index]
+
+        tags.append(tag)
+
+    tq.kv_batch_put(
+        keys=keys,
+        partition_id=partition_id,
+        fields=list_of_dict_to_tensordict(samples),
+        tags=tags,
+    )
+
+    try:
+        # Read persisted tags rather than reusing the original Python objects.
+        stored = tq.kv_list(partition_id=partition_id)[partition_id]
+
+        assert set(stored) == set(keys)
+
+        batch = KVBatchMeta(
+            keys=keys,
+            partition_id=partition_id,
+            tags=[stored[key] for key in keys],
+        )
+
+        # Move the padding row into the middle of the batch.
+        batch.reorder([2, 3, 0, 1])
+
+        assert [tag.get("effective_response_limit") for tag in batch.tags] == [
+            limits[2],
+            1,
+            limits[0],
+            limits[1],
+        ]
+
+        trainer = _StubTrainer.__new__(_StubTrainer)
+        trainer.config = OmegaConf.create(
+            {
+                "algorithm": {"use_kl_in_reward": False},
+                "actor_rollout_ref": {
+                    "rollout": {},
+                    "model": {},
+                },
+            }
+        )
+        trainer.use_critic = False
+        trainer.global_steps = 1
+        trainer._rollout_moe_lb_metrics_accumulator = None
+        trainer.resource_pool_manager = SimpleNamespace(get_n_gpus=lambda: 1)
+
+        metric_data = trainer._fetch_metric_data(batch)
+
+        # Confirm the fetched tensors follow the reordered trajectory keys.
+        response_lengths = metric_data["data"]["responses"].offsets().diff()
+
+        assert response_lengths.tolist() == [5, 1, 2, 4]
+
+        metrics = {}
+
+        trainer._compute_metrics(
+            batch=batch,
+            metric_data=metric_data,
+            metrics=metrics,
+            timing_raw={"step": 1.0},
+            global_steps=1,
+            epoch=0,
+        )
+
+        assert metrics["response_length/mean"] == pytest.approx(11 / 3)
+        assert metrics["response_length/clip_ratio"] == pytest.approx(expected)
+        assert metrics["response_length_non_aborted/clip_ratio"] == pytest.approx(expected)
+
+    finally:
+        tq.kv_clear(keys=keys, partition_id=partition_id)

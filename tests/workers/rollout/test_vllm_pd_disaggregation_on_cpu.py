@@ -493,6 +493,45 @@ def test_select_decode_peer_distribution_balanced_at_32_with_3_peers():
     assert max(counts.values()) - min(counts.values()) <= 1
 
 
+@pytest.mark.parametrize("stop_reason", ["aborted", "abort"])
+def test_pd_dispatch_clears_internal_prefill_budget_on_abort(stop_reason):
+    """Verify an aborted prefill cannot expose its internal one-token budget."""
+    from unittest.mock import MagicMock
+
+    from verl.workers.rollout.replica import TokenOutput
+
+    server_cls = _import_http_server()
+    decode_peer = MagicMock()
+    stub = _DispatchStub(decode_peers=[decode_peer])
+
+    async def fake_generate(prompt_ids, sampling_params, request_id, **kwargs):
+        """Return an interrupted prefill with its internal generation budget."""
+        assert sampling_params["max_tokens"] == 1
+        return TokenOutput(
+            token_ids=[],
+            stop_reason=stop_reason,
+            resolved_max_tokens=1,
+            extra_fields={"global_steps": 7},
+        )
+
+    stub.generate = fake_generate
+
+    result = asyncio.run(
+        server_cls._pd_dispatch(
+            stub,
+            prompt_ids=[1, 2, 3],
+            sampling_params={"max_tokens": 16},
+            request_id="req-aborted",
+        )
+    )
+
+    assert result.stop_reason == stop_reason
+    assert result.token_ids == []
+    assert result.resolved_max_tokens is None
+    assert result.extra_fields["global_steps"] == 7
+    decode_peer.generate.remote.assert_not_called()
+
+
 def test_pd_dispatch_routes_prefill_leg_then_decode_peer():
     """End-to-end shape of ``_pd_dispatch``: prefill leg sets max_tokens=1 +
     do_remote_decode, decode leg gets the prefill's kv_transfer_params."""
@@ -504,7 +543,12 @@ def test_pd_dispatch_routes_prefill_leg_then_decode_peer():
     # a TokenOutput-shaped result.
     decode_peer = MagicMock()
     expected_decode_token_ids = [10, 20, 30]
-    decode_peer.generate.remote = MagicMock(return_value=_make_awaitable_token_output(expected_decode_token_ids))
+    decode_peer.generate.remote = MagicMock(
+        return_value=_make_awaitable_token_output(
+            expected_decode_token_ids,
+            resolved_max_tokens=48,
+        )
+    )
 
     # Stub server.generate: returns a TokenOutput with kv_transfer_params in
     # extra_fields, simulating the response NixlConnector populates.
@@ -563,6 +607,7 @@ def test_pd_dispatch_routes_prefill_leg_then_decode_peer():
     assert dkw.kwargs["priority"] == 0
 
     assert result.token_ids == expected_decode_token_ids
+    assert result.resolved_max_tokens == 48
 
 
 def test_pd_dispatch_mooncake_v2_constructs_decode_kv_params_locally():
@@ -719,12 +764,16 @@ def test_pd_dispatch_raises_when_prefill_returns_no_kv_params():
         )
 
 
-def _make_awaitable_token_output(token_ids):
+def _make_awaitable_token_output(token_ids, *, resolved_max_tokens=None):
     """Wrap a TokenOutput in an awaitable so the test can ``await`` the
     decode_peer.generate.remote(...) MagicMock return value."""
     from verl.workers.rollout.replica import TokenOutput
 
-    out = TokenOutput(token_ids=token_ids, stop_reason="completed")
+    out = TokenOutput(
+        token_ids=token_ids,
+        stop_reason="completed",
+        resolved_max_tokens=resolved_max_tokens,
+    )
 
     async def _coro():
         return out

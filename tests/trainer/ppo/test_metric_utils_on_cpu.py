@@ -19,8 +19,10 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 import torch
 
+from verl import DataProto
 from verl.trainer.ppo.metric_utils import (
     bootstrap_metric,
     calc_maj_val,
@@ -603,6 +605,132 @@ class TestProcessValidationMetrics(unittest.TestCase):
         self.assertAlmostEqual(result["acc_source"]["acc_success_only"]["mean@1"], 1.0)
         self.assertNotIn("acc", result["reward_source"])
         self.assertNotIn("acc_success_only", result["reward_source"])
+
+
+def _response_limit_batch(lengths, limits=None):
+    """Build a dynamically padded batch with optional request budgets."""
+    from tensordict import TensorDict
+
+    size = len(lengths)
+    width = max(lengths)
+    response_length = torch.tensor(lengths, dtype=torch.float32)
+    response_mask = torch.arange(width).unsqueeze(0) < response_length.unsqueeze(1)
+    tokens = torch.ones(size, width)
+
+    data = TensorDict(
+        {
+            "prompts": torch.ones(size, 2, dtype=torch.long),
+            "responses": torch.ones(size, width, dtype=torch.long),
+            "prompt_length": torch.full((size,), 2.0),
+            "response_length": response_length,
+            "response_mask": response_mask,
+            "advantages": tokens,
+            "returns": tokens,
+            "token_level_scores": tokens,
+            "token_level_rewards": tokens,
+        },
+        batch_size=[size],
+    )
+
+    batch = DataProto(batch=data)
+
+    if limits is not None:
+        batch.non_tensor_batch["effective_response_limit"] = np.asarray(limits, dtype=object)
+
+    return batch
+
+
+@pytest.mark.parametrize(
+    "lengths,limits,expected",
+    [
+        ([2, 3, 4, 4], [6, 6, 6, 6], 0.0),
+        ([2, 3, 6, 6], [6, 6, 6, 6], 0.5),
+        ([2, 3, 6, 6], [12, 12, 12, 12], 0.0),
+        ([2, 3, 6, 6], [6, 6, 6, 12], 0.25),
+        ([2, 4, 3, 5], [6, 4, 6, 8], 0.25),
+        ([2, 4, 3, 5], [6, None, 6, 8], 0.0),
+        ([2, 4, 3, 5], [6, 4, 6, None], 0.5),
+        ([2, 4, 3, 5], None, 0.25),
+        ([2, 4, 3, 5], [None] * 4, 0.25),
+    ],
+)
+def test_response_clip_ratio_respects_request_limits(lengths, limits, expected):
+    """Verify request-specific caps and backward-compatible fallback."""
+    batch = _response_limit_batch(lengths, limits)
+    metrics = compute_data_metrics(batch, use_critic=False)
+
+    assert metrics["response_length/clip_ratio"] == pytest.approx(expected)
+    assert metrics["response_length_non_aborted/clip_ratio"] == pytest.approx(expected)
+
+
+def test_response_limit_excludes_aborted_from_non_aborted_ratio():
+    """Verify aborted responses remain excluded from the non-aborted denominator."""
+    batch = _response_limit_batch([0, 3, 6, 6], [6, 6, 6, 6])
+
+    metrics = compute_data_metrics(batch, use_critic=False)
+
+    assert metrics["response_length/clip_ratio"] == pytest.approx(0.5)
+    assert metrics["response_length_non_aborted/clip_ratio"] == pytest.approx(2 / 3)
+
+
+@pytest.mark.parametrize("invalid_limit", [0, -1, True, 3.5, "6"])
+def test_response_limit_rejects_invalid_metadata(invalid_limit):
+    """Reject invalid request budgets instead of producing misleading metrics."""
+    batch = _response_limit_batch([2, 4], [6, invalid_limit])
+
+    with pytest.raises(ValueError, match="effective_response_limit"):
+        compute_data_metrics(batch, use_critic=False)
+
+
+def test_response_limit_count_must_match_batch():
+    """Reject metadata that cannot be aligned with the response rows."""
+    batch = _response_limit_batch([2, 4], [6])
+
+    with pytest.raises(ValueError, match="Response limit count"):
+        compute_data_metrics(batch, use_critic=False)
+
+
+def test_response_limits_follow_batch_selection():
+    """Verify per-request limits remain aligned after sample selection."""
+    batch = _response_limit_batch([2, 4, 6], [8, 4, 12])
+
+    selected = batch.select_idxs([1, 0])
+    metrics = compute_data_metrics(selected, use_critic=False)
+
+    assert metrics["response_length/clip_ratio"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    "limits,expected",
+    [
+        ([6, 6, 6, 6], 0.0),
+        ([6, 4, 6, 8], 0.25),
+        ([2, 4, 6, 8], 0.5),
+    ],
+)
+def test_response_limits_are_partition_invariant(limits, expected):
+    """Verify regrouping identical responses preserves sample-weighted clipping."""
+    lengths = [2, 4, 3, 5]
+
+    partitions = [
+        [[0, 1, 2, 3]],
+        [[0, 1], [2, 3]],
+        [[0, 2], [1, 3]],
+        [[0], [1], [2], [3]],
+    ]
+
+    for partition in partitions:
+        total = 0.0
+
+        for indices in partition:
+            batch = _response_limit_batch(
+                [lengths[i] for i in indices],
+                [limits[i] for i in indices],
+            )
+            metrics = compute_data_metrics(batch, use_critic=False)
+            total += len(indices) * metrics["response_length/clip_ratio"]
+
+        assert total / len(lengths) == pytest.approx(expected)
 
 
 if __name__ == "__main__":
