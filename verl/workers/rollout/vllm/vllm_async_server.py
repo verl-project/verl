@@ -253,6 +253,9 @@ class vLLMHttpServer(BaseRolloutHttpServer):
 
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
+        if self._server_address:
+            # Propagate the node IP to non-Ray MP WorkerProcs so direct sharded_p2p binds ZMQ on a reachable IP.
+            os.environ.setdefault("VERL_ZMQ_IP", self._server_address)
         self._server_port = None
 
         # used for controlling vllm server profiler
@@ -344,6 +347,21 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             args=args,
             kwargs=kwargs,
         )
+
+    async def _dispatch_sharded_p2p(
+        self,
+        op: str,
+        payload: dict[str, Any],
+    ) -> list[dict[str, Any] | None]:
+        raw_results = await self.collective_rpc("sharded_p2p_rpc", args=(op, payload))
+        results: list[dict[str, Any] | None] = []
+        for worker_idx, item in enumerate(raw_results):
+            if not item["ok"]:
+                raise RuntimeError(
+                    f"vLLM sharded_p2p_rpc(op={op!r}) failed on worker {worker_idx}: {item.get('error')}"
+                )
+            results.append(item.get("result"))
+        return results
 
     async def init_weight_transfer_engine(self, init_info: dict[str, Any]):
         """Initialize vLLM's native weight transfer engine across all workers."""
@@ -515,7 +533,9 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             dp_args = {
                 "data_parallel_size": self.config.data_parallel_size,
                 "data_parallel_size_local": data_parallel_size_local,
-                "data_parallel_address": self._master_address,
+                # For single-node DP replicas, use IPv4 loopback so vLLM's AF_INET
+                # stateless DP port binding works on IPv6-only clusters.
+                "data_parallel_address": "127.0.0.1" if self.nnodes == 1 else self._master_address,
                 "data_parallel_rpc_port": self._dp_rpc_port,
             }
             if self.node_rank > 0:
@@ -1810,13 +1830,18 @@ class vLLMReplica(RolloutReplica):
             **get_platform().rollout_env_vars(),
         }
 
+    def supports_direct_sharded_p2p(self) -> bool:
+        """Ordinary vLLM replicas handle sharded_p2p directly inside WorkerProc without CEWorker/ServerAdapter."""
+        config = getattr(self, "config", None)
+        return not bool(getattr(getattr(config, "disaggregation", None), "enabled", False))
+
     def supports_server_driven_weight_sync(self) -> bool:
-        """Ordinary vLLM replicas run native weight transfers directly on server actors without CEWorkers."""
+        """Ordinary vLLM replicas run native and direct sharded_p2p transfers on server actors without CEWorkers."""
         config = getattr(self, "config", None)
         if bool(getattr(getattr(config, "disaggregation", None), "enabled", False)):
             return False
         ce_backend = getattr(getattr(config, "checkpoint_engine", None), "backend", None)
-        return ce_backend in VLLM_NATIVE_BACKEND_NAMES
+        return ce_backend in VLLM_NATIVE_BACKEND_NAMES or ce_backend == "sharded_p2p"
 
     async def launch_servers(self):
         """Launch http server in each node."""
