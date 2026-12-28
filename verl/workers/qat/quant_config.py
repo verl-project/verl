@@ -65,11 +65,10 @@ MOE_ACTIVATIONS: dict[str, str] = {
     "bf16": "MXFP4",
 }
 
-# The only activation scheme verl runs for these presets, and their default:
-# NVFP4 has no static activation scales.
+# Required activation overrides: NVFP4 has no static activation scales.
 _REQUIRED_MOE_ACTIVATIONS: dict[str, str] = {"NVFP4": "nvfp4_per_token"}
 
-# ModelOpt QAT modes of the optional (preset, moe_activation) variants.
+# Optional activation overrides and their matching QAT modes.
 _OPTIONAL_ACTIVATION_QAT_MODES: dict[tuple[str, str], str] = {("MXFP4", "bf16"): "mxfp4_w4a16"}
 
 _MXFP4_VARIANTS = {("MXFP4", None), ("MXFP4", "bf16")}

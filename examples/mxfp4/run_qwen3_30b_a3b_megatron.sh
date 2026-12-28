@@ -5,10 +5,8 @@
 # experts; PRECISION=mxfp4_w4a16_qat is the same with BF16 expert activations (W4A16) on both sides;
 # PRECISION=mxfp4 quantizes the rollout's experts only (no QAT); PRECISION=bf16 runs the same job in BF16, as
 # the baseline. MXFP4 covers the routed experts only: dense layers, lm_head, embeddings and routers stay in BF16.
-# The rollout serves the experts through vLLM's DeepGEMM FP4 MoE kernel, which needs SM100/SM120; the W4A16 experts
-# are left to vLLM's compressed-tensors MXFP4 MoE method, which needs a newer vLLM than verl locks and is untested with
-# verl on NVIDIA GPUs. The defaults were tested on one 4xB300 node (4xB200 untested) and run without a validation set.
-# See docs/low_precision/mxfp4_qat.md.
+# The W4A8 rollout uses vLLM's DeepGEMM FP4 MoE kernel, which needs SM100/SM120. The defaults were tested on one 4xB300
+# node (4xB200 untested) and run without a validation set. See docs/low_precision/mxfp4_qat.md for the requirements.
 
 set -xeuo pipefail
 export CUDA_DEVICE_MAX_CONNECTIONS=1
@@ -74,10 +72,9 @@ case "${PRECISION}" in
         ;;
     mxfp4_w4a16_qat)
         PRECISION_ARGS=(
-            # MXFP4 rollout experts with BF16 activations (W4A16)
+            # W4A16 QAT: fake-quantize the expert weights only and keep their inputs in BF16, as in the rollout
             actor_rollout_ref.rollout.quantization.moe=MXFP4
             actor_rollout_ref.rollout.quantization.moe_activation=bf16
-            # ModelOpt QAT fake-quantizes the routed experts' weights only
             actor_rollout_ref.actor.megatron.qat.enable=True
             actor_rollout_ref.actor.megatron.qat.mode=mxfp4_w4a16
         )

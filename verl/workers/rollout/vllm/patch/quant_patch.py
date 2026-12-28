@@ -115,9 +115,9 @@ def set_default_vllm_quantization_backends(
         os.environ["VLLM_USE_DEEP_GEMM_E8M0"] = "0"
 
 
-# vLLM 0.34.0 refuses a quantization_config under verl's direct reload; vllm-project/vllm#65802 lifts that.
+# First vLLM version that accepts a quantization_config with verl's direct weight reload.
 _MIN_VLLM_FOR_BF16_MOE_REQUEST = Version("0.34.1rc0")
-# vLLM 0.34 and 0.35 do not read the request for compressed-tensors MXFP4 experts (vllm-project/vllm#71570).
+# First vLLM version that honours the activation request for MXFP4 experts; older ones ignore it.
 _MIN_VLLM_READING_BF16_MOE_REQUEST = Version("0.36.0rc0")
 
 
@@ -129,9 +129,8 @@ def _cuda_capability() -> int | None:
     return None if capability is None else capability.to_int()
 
 
-# GPU families (10 for SM10x) on which vLLM 0.34 and 0.35 quantize the inputs of weight-only MXFP4 experts, by
-# moe_backend: DeepGEMM to FP8, b12x to MXFP8. Any other backend, "marlin" included, quantizes them to MXFP4 on SM10x
-# and SM11x (CUTLASS). Elsewhere these versions keep BF16 inputs (Marlin) or stop with an error, as on ROCm.
+# CUDA architectures (10 for SM10x) where the moe_backend of older vLLM versions silently quantizes the inputs of
+# weight-only MXFP4 experts. Backends not listed here do so on SM10x and SM11x, through CUTLASS MXFP4.
 _OLD_VLLM_QUANTIZES_MOE_INPUTS = {"deep_gemm": (10, 12), "b12x": (12,)}
 
 
@@ -145,14 +144,9 @@ def _old_vllm_quantizes_mxfp4_moe_inputs(moe_backend: str) -> bool:
 def request_bf16_moe_activations(
     moe_activation: str | None, engine_kwargs: dict[str, Any], vllm_version: Version
 ) -> None:
-    """Ask vLLM to keep the routed experts' inputs in BF16 when the rollout quantizes only their weights.
+    """Ask vLLM to keep BF16 inputs for weight-only MXFP4 experts (W4A16), which it may otherwise quantize.
 
-    With ``moe_activation=bf16`` the compressed-tensors scheme has no input quantization for the experts, but vLLM
-    backends may still quantize a weight-only scheme's inputs (on ROCm, vLLM's AITER MXFP4 MoE runs them in MXFP8).
-    ``quantization_config.moe.activation: null`` requests unquantized inputs. vLLM reads it from 0.36.0rc0 on, and
-    raises for backends that cannot honour it (DeepGEMM, AITER's a8w4 MoE). Older versions ignore it, so this raises
-    where they would quantize the inputs. A ``quantization_config`` set in ``rollout.engine_kwargs.vllm`` is left as
-    is, and vLLM 0.34.0 gets no request.
+    Raises for older vLLM versions that would silently quantize them. A ``quantization_config`` set by the user is kept.
     """
     if moe_activation != "bf16":
         return
