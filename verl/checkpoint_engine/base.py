@@ -15,6 +15,7 @@ import asyncio
 import concurrent.futures
 import threading
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
 
@@ -518,7 +519,7 @@ class CheckpointEngineManager:
 
     # Managers constructed without __init__ for standalone transports start active too.
     comm_plan = CommSuspendPlan()
-    training_idle: bool = False
+    _training_idle: bool | None = False
 
     def __init__(
         self,
@@ -649,12 +650,27 @@ class CheckpointEngineManager:
         replicas_set = set(replicas)
         self.replicas = [r for r in self.replicas if r not in replicas_set]
 
+    @property
+    def training_idle(self) -> bool:
+        """Whether all training workers have acknowledged suspension."""
+        if self._training_idle is None:
+            raise RuntimeError("Training communicator state is unknown. Restart all workers.")
+        return self._training_idle
+
+    @contextmanager
+    def _training_comm_transition(self, *, idle: bool):
+        # A failed or cancelled RPC may leave only some ranks suspended. Block
+        # both weight export and further collectives until all ranks acknowledge.
+        self._training_idle = None
+        yield
+        self._training_idle = idle
+
     @auto_await
     async def resume_training_comms(self):
         """Resume idle training collectives once rollout has released its GPU memory."""
         if self.training_idle:
-            await asyncio.gather(*self.actor_wg.set_training_comms_idle(idle=False))
-            self.training_idle = False
+            with self._training_comm_transition(idle=False):
+                await asyncio.gather(*self.actor_wg.set_training_comms_idle(idle=False))
 
     @auto_await
     async def sleep_replicas(self):
@@ -749,9 +765,13 @@ class CheckpointEngineManager:
         if self.training_idle:
             raise RuntimeError("Sleep the hybrid pool before refreshing weights while training groups are suspended")
         if self.backend == "naive":
-            kwargs = {"suspend_training_comms": True} if self.comm_plan.training else {}
-            await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend, **kwargs))
-            self.training_idle = self.comm_plan.training
+            kwargs = {"global_steps": global_steps, "mode": self.backend}
+            if self.comm_plan.training:
+                # Suspension and KV cache wake share one RPC, so a failed wake leaves the outcome unknown.
+                with self._training_comm_transition(idle=True):
+                    await asyncio.gather(*self.actor_wg.update_weights(**kwargs, suspend_training_comms=True))
+            else:
+                await asyncio.gather(*self.actor_wg.update_weights(**kwargs))
             return {}
 
         if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
@@ -802,8 +822,8 @@ class CheckpointEngineManager:
 
         if is_colocated:
             if self.comm_plan.training:
-                await asyncio.gather(*self.actor_wg.set_training_comms_idle(idle=True))
-                self.training_idle = True
+                with self._training_comm_transition(idle=True):
+                    await asyncio.gather(*self.actor_wg.set_training_comms_idle(idle=True))
             await pool_targets.wake_up(tags=["kv_cache"])
         else:
             await self.resume_kv_cache_replicas()

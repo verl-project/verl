@@ -180,12 +180,42 @@ def test_hybrid_sleep_before_resume():
         mgr.close()
 
 
-def test_resume_failure_keeps_training_idle():
+def test_naive_wake_failure_blocks_weight_export_and_unsafe_resume():
+    events = []
+
+    async def update_weights(**kwargs):
+        assert kwargs["suspend_training_comms"]
+        events.append("suspend")
+        raise RuntimeError("KV cache wake failed")
+
+    async def sleep():
+        events.append("sleep")
+
+    actor = SimpleNamespace(update_weights=lambda **kw: [update_weights(**kw)])
+    mgr = CheckpointEngineManager(
+        CheckpointEngineConfig(backend="naive"),
+        actor,
+        replicas=[SimpleNamespace(sleep=sleep)],
+        comm_plan=comm.CommSuspendPlan(training=True),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="KV cache wake failed"):
+            mgr.update_weights()
+        with pytest.raises(RuntimeError, match="Restart all workers"):
+            mgr.sleep_replicas()
+        with pytest.raises(RuntimeError, match="Restart all workers"):
+            mgr.update_weights()
+        assert events == ["suspend", "sleep"]
+    finally:
+        mgr.close()
+
+
+def test_failed_resume_cannot_be_retried():
     async def resume(idle):
         assert idle is False
         raise RuntimeError("resume failed")
 
-    actor = SimpleNamespace(set_training_comms_idle=lambda idle: [resume(idle)])
+    actor = SimpleNamespace(update_weights=lambda **kw: [], set_training_comms_idle=lambda idle: [resume(idle)])
     mgr = CheckpointEngineManager(
         CheckpointEngineConfig(backend="naive"),
         actor,
@@ -193,24 +223,30 @@ def test_resume_failure_keeps_training_idle():
         comm_plan=comm.CommSuspendPlan(training=True),
     )
     try:
-        mgr.training_idle = True
+        mgr.update_weights()
+        assert mgr.training_idle
         with pytest.raises(RuntimeError, match="resume failed"):
             mgr.resume_training_comms()
-        assert mgr.training_idle
-        with pytest.raises(RuntimeError, match="Sleep the hybrid pool"):
+        with pytest.raises(RuntimeError, match="Restart all workers"):
+            mgr.resume_training_comms()
+        with pytest.raises(RuntimeError, match="Restart all workers"):
             mgr.update_weights()
     finally:
         mgr.close()
 
 
-def test_profiling_failure_restores_training_groups(monkeypatch):
+def test_profiling_restores_training_groups_only_after_success(monkeypatch):
     from verl.trainer.ppo.v1 import trainer_base
 
     events = []
     workers = SimpleNamespace(set_training_comms_idle=lambda idle: [idle])
     monkeypatch.setattr(trainer_base.ray, "get", events.extend)
+    with trainer_base._profile_with_idle_training(workers, enabled=True):
+        events.append("sleep")
+    assert events == [True, "sleep", False]
+
+    events.clear()
     with pytest.raises(ValueError, match="engine initialization"):
         with trainer_base._profile_with_idle_training(workers, enabled=True):
-            assert events == [True]
             raise ValueError("engine initialization")
-    assert events == [True, False]
+    assert events == [True]

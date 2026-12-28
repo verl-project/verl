@@ -120,10 +120,10 @@ def _profile_with_idle_training(workers, enabled):
         yield
         return
     ray.get(workers.set_training_comms_idle(idle=True))
-    try:
-        yield
-    finally:
-        ray.get(workers.set_training_comms_idle(idle=False))
+    yield
+    # Only a successful pool sleep guarantees room to restore the training buffers.
+    # On startup failure leave recovery to the worker restart.
+    ray.get(workers.set_training_comms_idle(idle=False))
 
 
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:

@@ -564,6 +564,32 @@ def test_ipc_suspends_after_export_and_resumes_after_rollout_sleep():
         mgr.close()
 
 
+def test_ipc_partial_suspend_failure_blocks_weight_export():
+    events = []
+
+    class Actor(_FakeActorWG):
+        def set_training_comms_idle(self, idle):
+            async def fail():
+                raise RuntimeError("partial suspend")
+
+            return [_DoneAwaitable(), fail()]
+
+    mgr = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend="vllm_ipc"),
+        actor_wg=Actor(events),
+        replicas=[_FakeReplica(events, events, "r0", 2)],
+        comm_plan=CommSuspendPlan(training=True, rollout=True),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="partial suspend"):
+            mgr.update_weights(global_steps=7)
+        with pytest.raises(RuntimeError, match="Restart all workers"):
+            mgr.update_weights(global_steps=7)
+        assert events.count(("actor.update_weights", "vllm_ipc", 7)) == 1
+    finally:
+        mgr.close()
+
+
 def test_checkpoint_engine_manager_vllm_native_colocated_and_disaggregated():
     # 1. Colocated vllm_ipc lifecycle.
     trace, server_log = [], []
