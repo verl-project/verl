@@ -1,6 +1,6 @@
 # MXFP4 MoE QAT on Blackwell
 
-Last updated: 12/27/2026
+Last updated: 12/28/2026
 
 MXFP4 is the OCP microscaling FP4 format: E2M1 elements with one E8M0 scale per 32-element block. In verl it covers
 the routed experts of MoE models. The rollout serves MXFP4 expert weights, quantized on the trainer side, and
@@ -171,6 +171,11 @@ Besides the gfx950 requirements above, the MXFP4 arms need:
   BF16 expert inputs, and AITER with [ROCm/aiter#9336](https://github.com/ROCm/aiter/pull/9336), for AITER to run SiLU
   experts with BF16 inputs and MXFP4 weights on gfx950. Neither is merged yet, so no release of vLLM or AITER has
   them; vLLM 0.36.0 stops with an error at startup.
+
+The CK grouped GEMM needs Transformer Engine 2.21
+([ROCm/TransformerEngine#783](https://github.com/ROCm/TransformerEngine/pull/783)), which `rocm/primus:v26.10` has. With
+an older one, `run_qwen3_30b_a3b_megatron.sh` can stop in the QAT arm with `OutOfResources: shared memory` if
+`NVTE_USE_GROUPED_GEMM_TRITON=1`, as in `docker/rocm/Dockerfile.rocm`; set it to 0.
 
 `docker/rocm/Dockerfile.rocm103` (vLLM 0.34.0, TileLang 0.1.15) does not meet these requirements yet.
 

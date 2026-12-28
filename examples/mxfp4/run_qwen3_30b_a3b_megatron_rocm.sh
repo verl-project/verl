@@ -1,21 +1,14 @@
 #!/usr/bin/env bash
-# GRPO | Qwen3-30B-A3B (MoE) | DAPO-Math-17k | Megatron training | MXFP4 routed experts | AMD Instinct MI350 / MI355 (gfx950)
+# GRPO | Qwen3-30B-A3B (MoE) | DAPO-Math-17k | Megatron training | MXFP4 routed experts | AMD gfx950 (4 GPUs)
 #
-# ROCm version of examples/mxfp4/run_qwen3_30b_a3b_megatron.sh for one 4-GPU node, with the defaults of
-# examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh. PRECISION=mxfp4_qat trains in BF16 with ModelOpt MXFP4 QAT on the
-# routed experts and serves the rollout with MXFP4 experts; PRECISION=mxfp4_w4a16_qat is the same with BF16 expert
-# activations (W4A16) on both sides; PRECISION=mxfp4 and PRECISION=mxfp4_w4a16 quantize the rollout's experts only (no
-# QAT); PRECISION=bf16 is the MXFP8 script's bf16 arm, the baseline. MXFP4 covers the routed experts only: dense
-# layers, lm_head, embeddings and routers stay in BF16. See docs/low_precision/mxfp4_qat.md for the vLLM, AITER and
-# TileLang support the MXFP4 arms need on gfx950. Run from the verl repo root.
+# MXFP4 quantization applies to the routed experts only. PRECISION:
+#   bf16             BF16 baseline
+#   mxfp4            W4A8 rollout
+#   mxfp4_qat        W4A8 rollout and QAT
+#   mxfp4_w4a16      W4A16 rollout
+#   mxfp4_w4a16_qat  W4A16 rollout and QAT
 #
-# Other ROCm settings: vLLM serves the MXFP4 experts with AITER's fused MoE (a8w4, or a16w4 for W4A16) only with
-# VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 and otherwise emulates them with BF16 expert inputs, so the MXFP4
-# arms export both unless they are set; as in the MXFP8 script, the bf16 arm leaves them to the caller. Megatron
-# attention_backend=fused matches the image's NVTE_FLASH_ATTN=0 / NVTE_FUSED_ATTN=1; system python (the uv extras in
-# uv.lock are CUDA builds).
-#
-# Rollout: four TP1 vLLM engines, one per GPU, with AITER's unified attention and gpu_memory_utilization 0.6.
+# See docs/low_precision/mxfp4_qat.md for requirements and usage.
 
 set -xeuo pipefail
 export CUDA_DEVICE_MAX_CONNECTIONS=1
@@ -52,7 +45,7 @@ actor_ep=${ACTOR_EP:-4}
 actor_etp=${ACTOR_ETP:-1}
 # offload parameters and optimizer state while the rollout runs
 offload=${OFFLOAD:-True}
-# keep the whole optimizer on the CPU (on 4x MI355X, Adam's FP32 state on the GPU runs update_actor out of memory)
+# keep the optimizer on the CPU to avoid GPU OOM during actor updates
 optimizer_cpu_offload=${OPTIMIZER_CPU_OFFLOAD:-True}
 # activation recompute: selective (RECOMPUTE_MODULES only) | full (every layer, as upstream) | none
 recompute=${RECOMPUTE:-selective}
@@ -86,20 +79,17 @@ REF_TF=actor_rollout_ref.ref.megatron.override_transformer_config
 case "${PRECISION}" in
     mxfp4_qat)
         PRECISION_ARGS=(
-            # MXFP4 rollout experts: verl exports MXFP4 expert weights (1x32 groups, E8M0 scales); AITER quantizes the
-            # expert activations to FP8 (1x32) at run time
+            # W4A8 QAT: fake-quantize the expert weights to MXFP4 and their inputs to MXFP8, as in the rollout
             actor_rollout_ref.rollout.quantization.moe=MXFP4
-            # ModelOpt QAT fake-quantizes the routed experts the same way during training (MXFP4 weights, MXFP8 inputs)
             actor_rollout_ref.actor.megatron.qat.enable=True
             actor_rollout_ref.actor.megatron.qat.mode=mxfp4
         )
         ;;
     mxfp4_w4a16_qat)
         PRECISION_ARGS=(
-            # MXFP4 rollout experts with BF16 activations (W4A16)
+            # W4A16 QAT: fake-quantize the expert weights only and keep their inputs in BF16, as in the rollout
             actor_rollout_ref.rollout.quantization.moe=MXFP4
             actor_rollout_ref.rollout.quantization.moe_activation=bf16
-            # ModelOpt QAT fake-quantizes the routed experts' weights only
             actor_rollout_ref.actor.megatron.qat.enable=True
             actor_rollout_ref.actor.megatron.qat.mode=mxfp4_w4a16
         )
@@ -116,10 +106,7 @@ case "${PRECISION}" in
         )
         ;;
     bf16)
-        # BF16 expert GEMMs on Transformer Engine's CK grouped GEMM (one launch for all local experts; needs TE with
-        # ROCm/TransformerEngine#783, as in rocm/primus:v26.10). Without it the experts run one hipBLASLt GEMM per
-        # expert: TE's Triton grouped GEMM (NVTE_USE_GROUPED_GEMM_TRITON=1) is skipped when
-        # fuse_wgrad_accumulation is on, which Megatron enables.
+        # run the BF16 expert GEMMs on Transformer Engine's CK grouped GEMM
         export NVTE_USE_CK_GROUPED_GEMM=1
         PRECISION_ARGS=()
         ;;
@@ -240,7 +227,6 @@ REF=(
     ++${REF_TF}.moe_grouped_gemm=True
     ++${REF_TF}.moe_token_dispatcher_type=alltoall
     ++${REF_TF}.moe_router_dtype=fp32
-    # Megatron asserts attention_backend agrees with the image's NVTE_FLASH_ATTN=0 / NVTE_FUSED_ATTN=1
     ++${REF_TF}.attention_backend=fused
 )
 

@@ -5,11 +5,8 @@
 # experts; PRECISION=mxfp4_w4a16_qat is the same with BF16 expert activations (W4A16) on both sides;
 # PRECISION=mxfp4 quantizes the rollout's experts only (no QAT); PRECISION=bf16 runs the same job in BF16, as
 # the baseline. MXFP4 covers the routed experts only: dense layers, lm_head, embeddings and routers stay in BF16.
-# The rollout serves the experts through vLLM's DeepGEMM FP4 MoE kernel, which needs SM100/SM120; on AMD gfx950
-# (MI350X/MI355X) through AITER's a8w4 fused MoE. The W4A16 experts are left to vLLM's compressed-tensors MXFP4 MoE
-# method, which needs a newer vLLM than verl locks and is untested with verl on NVIDIA GPUs. The defaults were tested on
-# one 4xB300 node (4xB200 untested), the mxfp4_qat arm also on one 4xMI350X node, and run without a validation set. See
-# docs/low_precision/mxfp4_qat.md.
+# The W4A8 rollout uses DeepGEMM on NVIDIA Blackwell and AITER's FlyDSL MoE kernels on AMD gfx950; W4A16 keeps the
+# expert activations in BF16. See docs/low_precision/mxfp4_qat.md for hardware and software requirements.
 
 set -xeuo pipefail
 export CUDA_DEVICE_MAX_CONNECTIONS=1
@@ -97,16 +94,8 @@ case "${PRECISION}" in
         ;;
 esac
 
-# ROCm: vLLM serves the MXFP4 experts with AITER's fused MoE only when its AITER MoE is enabled; otherwise it emulates
-# them with BF16 expert inputs. Megatron asserts that attention_backend agrees with NVTE_FLASH_ATTN / NVTE_FUSED_ATTN,
-# which the ROCm images (rocm/primus, docker/rocm/Dockerfile.rocm103) export as 0 / 1, so the actor runs Megatron's
-# fused attention (the reference model inherits the actor's override_transformer_config). The uv extras in uv.lock are
-# CUDA builds, so the job runs on the image's python. Values already exported take precedence.
-# ModelOpt's QAT turns off fused wgrad accumulation on the quantized expert linears, which makes Transformer Engine run
-# them on its Triton grouped GEMM where NVTE_USE_GROUPED_GEMM_TRITON=1 (docker/rocm/Dockerfile.rocm sets it,
-# Dockerfile.rocm103 does not). Before ROCm/TransformerEngine#783 (TE 2.21, in rocm/primus:v26.10 but not v26.4), its
-# gfx950 configs for these shapes need more shared memory than the GPU has (OutOfResources: shared memory); with such a
-# TE, run the QAT arm with NVTE_USE_GROUPED_GEMM_TRITON=0, which puts it on TE's default grouped GEMM.
+# ROCm: enable AITER MoE for the MXFP4 rollout, use fused attention to match the image's Transformer Engine settings, and
+# use the image's python instead of the CUDA-only uv dependencies.
 ROCM_ARGS=()
 if [ "$(python3 -c 'import torch; print(int(torch.version.hip is not None))')" = 1 ]; then
     export VLLM_ROCM_USE_AITER=${VLLM_ROCM_USE_AITER:-1} VLLM_ROCM_USE_AITER_MOE=${VLLM_ROCM_USE_AITER_MOE:-1}
