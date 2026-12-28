@@ -389,19 +389,17 @@ class _CliArgsBuilt(Exception):
     """Stops launch_server once the CLI arguments are built, before the engine starts."""
 
 
-def _launch_server_cli_args(monkeypatch, *, vllm_version, cuda_capability=None, vllm_kwargs=None, **quantization):
+def _launch_server_cli_args(monkeypatch, *, vllm_version, **quantization):
     """CLI arguments that ``vLLMHttpServer.launch_server`` builds for a rollout quantization."""
     from verl.workers.config import RolloutConfig
     from verl.workers.config.rollout import RolloutQuantizationConfig
     from verl.workers.rollout.vllm import vllm_async_server
-    from verl.workers.rollout.vllm.patch import quant_patch
 
     server = object.__new__(vllm_async_server.vLLMHttpServer)
     server.config = RolloutConfig(
         name="vllm",
         max_model_len=1024,
         quantization=RolloutQuantizationConfig(**quantization),
-        engine_kwargs={"vllm": vllm_kwargs or {}},
     )
     server.model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="qwen3_moe"),
@@ -417,7 +415,6 @@ def _launch_server_cli_args(monkeypatch, *, vllm_version, cuda_capability=None, 
     # keep launch_server's own VLLM_RELOAD_MODE default out of the other tests
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     monkeypatch.setattr(vllm_async_server.vllm, "__version__", vllm_version)
-    monkeypatch.setattr(quant_patch, "_cuda_capability", lambda: cuda_capability)
     built = []
 
     def capture(args):
@@ -431,21 +428,16 @@ def _launch_server_cli_args(monkeypatch, *, vllm_version, cuda_capability=None, 
 
 
 @pytest.mark.parametrize(
-    ("quantization", "vllm_version", "requested"),
+    ("quantization", "requested"),
     [
-        ({"moe": "MXFP4", "moe_activation": "bf16"}, "0.36.0rc1.dev63+g0ee82a2db", '{"moe": {"activation": null}}'),
-        (
-            {"linear": "MXFP8", "moe": "MXFP4", "moe_activation": "bf16"},
-            "0.36.0rc1.dev63+g0ee82a2db",
-            '{"moe": {"activation": null}}',
-        ),
-        ({"moe": "MXFP4", "moe_activation": "bf16"}, "0.34.0", None),
-        ({"moe": "MXFP4"}, "0.36.0rc1.dev63+g0ee82a2db", None),
-        ({}, "0.36.0rc1.dev63+g0ee82a2db", None),
+        ({"moe": "MXFP4", "moe_activation": "bf16"}, '{"moe": {"activation": null}}'),
+        ({"linear": "MXFP8", "moe": "MXFP4", "moe_activation": "bf16"}, '{"moe": {"activation": null}}'),
+        ({"moe": "MXFP4"}, None),
+        ({}, None),
     ],
 )
-def test_launch_server_requests_bf16_moe_activations_only_for_w4a16(monkeypatch, quantization, vllm_version, requested):
-    args = _launch_server_cli_args(monkeypatch, vllm_version=vllm_version, **quantization)
+def test_launch_server_requests_bf16_moe_activations_only_for_w4a16(monkeypatch, quantization, requested):
+    args = _launch_server_cli_args(monkeypatch, vllm_version="0.36.0rc1.dev63+g0ee82a2db", **quantization)
     assert ("--quantization_config" in args) is (requested is not None)
     if requested is not None:
         assert args[args.index("--quantization_config") + 1] == requested
@@ -466,24 +458,11 @@ def test_launch_server_requests_bf16_moe_activations_for_a_w4a16_config_file(mon
     assert args[args.index("--quantization_config") + 1] == '{"moe": {"activation": null}}'
 
 
-def test_launch_server_refuses_w4a16_where_vllm_quantizes_the_inputs(monkeypatch, tmp_path):
-    launch = dict(vllm_version="0.35.0", cuda_capability=100, vllm_kwargs={"moe_backend": "deep_gemm"})
+def test_launch_server_refuses_w4a16_on_older_vllm(monkeypatch, tmp_path):
     for w4a16 in ({"moe": "MXFP4", "moe_activation": "bf16"}, {"config_file": _w4a16_config_file(tmp_path)}):
-        with pytest.raises(ValueError, match="vLLM 0.36.0rc0 or later"):
-            _launch_server_cli_args(monkeypatch, **launch, **w4a16)
-    assert "--quantization_config" not in _launch_server_cli_args(monkeypatch, **launch, moe="MXFP4")
-
-
-@pytest.mark.parametrize(("is_cuda", "expected"), [(True, 103), (False, None)])
-def test_cuda_capability_is_read_from_the_vllm_platform(monkeypatch, is_cuda, expected):
-    import vllm.platforms
-    from vllm.platforms.interface import DeviceCapability
-
-    from verl.workers.rollout.vllm.patch import quant_patch
-
-    platform = SimpleNamespace(is_cuda=lambda: is_cuda, get_device_capability=lambda: DeviceCapability(10, 3))
-    monkeypatch.setattr(vllm.platforms, "current_platform", platform)
-    assert quant_patch._cuda_capability() == expected
+        with pytest.raises(ValueError, match="needs vLLM 0.36.0rc0 or later"):
+            _launch_server_cli_args(monkeypatch, vllm_version="0.35.0", **w4a16)
+    assert "--quantization_config" not in _launch_server_cli_args(monkeypatch, vllm_version="0.35.0", moe="MXFP4")
 
 
 if __name__ == "__main__":

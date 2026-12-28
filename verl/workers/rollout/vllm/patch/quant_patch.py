@@ -115,30 +115,8 @@ def set_default_vllm_quantization_backends(
         os.environ["VLLM_USE_DEEP_GEMM_E8M0"] = "0"
 
 
-# First vLLM version that accepts a quantization_config with verl's direct weight reload.
-_MIN_VLLM_FOR_BF16_MOE_REQUEST = Version("0.34.1rc0")
-# First vLLM version that honours the activation request for MXFP4 experts; older ones ignore it.
-_MIN_VLLM_READING_BF16_MOE_REQUEST = Version("0.36.0rc0")
-
-
-def _cuda_capability() -> int | None:
-    """CUDA capability of the rollout GPU (100 for SM100), None off CUDA."""
-    from vllm.platforms import current_platform
-
-    capability = current_platform.get_device_capability() if current_platform.is_cuda() else None
-    return None if capability is None else capability.to_int()
-
-
-# CUDA architectures (10 for SM10x) where the moe_backend of older vLLM versions silently quantizes the inputs of
-# weight-only MXFP4 experts. Backends not listed here do so on SM10x and SM11x, through CUTLASS MXFP4.
-_OLD_VLLM_QUANTIZES_MOE_INPUTS = {"deep_gemm": (10, 12), "b12x": (12,)}
-
-
-def _old_vllm_quantizes_mxfp4_moe_inputs(moe_backend: str) -> bool:
-    if moe_backend == "b12x" and os.environ.get("VLLM_B12X_MOE_FP4_FORCE_A16", "0") != "0":
-        return False
-    capability = _cuda_capability()
-    return capability is not None and capability // 10 in _OLD_VLLM_QUANTIZES_MOE_INPUTS.get(moe_backend, (10, 11))
+# Older vLLM versions ignore the request for BF16 expert inputs and may silently quantize them.
+_MIN_VLLM_FOR_W4A16 = Version("0.36.0rc0")
 
 
 def request_bf16_moe_activations(
@@ -146,20 +124,15 @@ def request_bf16_moe_activations(
 ) -> None:
     """Ask vLLM to keep BF16 inputs for weight-only MXFP4 experts (W4A16), which it may otherwise quantize.
 
-    Raises for older vLLM versions that would silently quantize them. A ``quantization_config`` set by the user is kept.
+    Raises for vLLM versions that ignore the request. A ``quantization_config`` set by the user is kept.
     """
     if moe_activation != "bf16":
         return
-    if vllm_version < _MIN_VLLM_READING_BF16_MOE_REQUEST:
-        moe_backend = engine_kwargs.get("moe_backend") or engine_kwargs.get("moe-backend") or "auto"
-        if _old_vllm_quantizes_mxfp4_moe_inputs(moe_backend.lower().replace("-", "_")):
-            raise ValueError(
-                "rollout.quantization asks for BF16 inputs of the MXFP4 experts (W4A16), but vLLM "
-                f"{vllm_version} would quantize them on this GPU (moe_backend={moe_backend}) without saying so. Use "
-                "vLLM 0.36.0rc0 or later with rollout.engine_kwargs.vllm.moe_backend=auto."
-            )
-    if vllm_version < _MIN_VLLM_FOR_BF16_MOE_REQUEST:
-        return
+    if vllm_version < _MIN_VLLM_FOR_W4A16:
+        raise ValueError(
+            "rollout.quantization asks for BF16 inputs of the MXFP4 experts (W4A16), which needs vLLM "
+            f"{_MIN_VLLM_FOR_W4A16} or later: older versions may silently quantize them. Found vLLM {vllm_version}."
+        )
     if "quantization_config" in engine_kwargs or "quantization-config" in engine_kwargs:
         return
     engine_kwargs["quantization_config"] = {"moe": {"activation": None}}
