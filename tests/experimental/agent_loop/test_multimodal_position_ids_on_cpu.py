@@ -135,7 +135,7 @@ def test_compute_position_ids_fails_fast_when_media_grid_lacks_token_id():
     )
     assert grid_pos.shape == (1, 4, 4)
 
-    # 3. Pre-aligned mm_token_type_ids supplied by custom processor is preserved
+    # 3. Pre-aligned mm_token_type_ids supplied by custom processor is preserved (even when only one modality ID exists)
     aligned = torch.tensor([[0, 1, 1, 0]], dtype=torch.long)
     pos = AgentLoopWorker._compute_position_ids(
         worker,
@@ -144,6 +144,19 @@ def test_compute_position_ids_fails_fast_when_media_grid_lacks_token_id():
         {"image_grid_thw": torch.tensor([[1, 1, 2]]), "mm_token_type_ids": aligned},
     )
     torch.testing.assert_close(pos[:, 1:], aligned.unsqueeze(1).expand(1, 3, 4))
+
+    class PartialTokenIdProcessor(OpaqueMediaProcessor):
+        image_token_id = 10  # video_token_id intentionally missing
+
+    partial_worker = type("Worker", (), {"processor": PartialTokenIdProcessor()})()
+    aligned_video = torch.tensor([[0, 2, 2, 0]], dtype=torch.long)
+    pos_video = AgentLoopWorker._compute_position_ids(
+        partial_worker,
+        ids,
+        mask,
+        {"video_grid_thw": torch.tensor([[1, 1, 2]]), "mm_token_type_ids": aligned_video},
+    )
+    torch.testing.assert_close(pos_video[:, 1:], aligned_video.unsqueeze(1).expand(1, 3, 4))
 
 
 def test_register_hf_processor_hook_and_staticmethod_binding(tmp_path, monkeypatch):
@@ -221,6 +234,13 @@ def test_register_hf_processor_hook_and_staticmethod_binding(tmp_path, monkeypat
     )
     proc_self = tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
     assert proc_self is not None and callable(proc_self.get_rope_index)
+
+    # 4. Invalid return type or failure in an explicitly registered hook propagates instead of returning None
+    import pytest
+
+    register_hf_processor("self_contained_vlm", lambda _proc, _cfg: "not_a_type")
+    with pytest.raises(TypeError, match="hf_processor hook must return a model class or None"):
+        tok_mod.hf_processor(str(tmp_path), trust_remote_code=True)
 
 
 def test_compute_position_ids_popped_mm_token_type_ids_respects_signature():

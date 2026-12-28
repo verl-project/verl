@@ -303,6 +303,7 @@ def hf_processor(name_or_path, **kwargs):
     except Exception as e:
         warnings.warn(f"Failed to create verl native processor: {e}", stacklevel=1)
 
+    hook: Callable[[Any, Any], type | None] | None = None
     try:
         processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
         # In newer transformers, AutoProcessor may legitimately fall back to a
@@ -372,6 +373,8 @@ def hf_processor(name_or_path, **kwargs):
             if hasattr(model_class, "get_vision_position_ids"):
                 _bind_processor_method(processor, model_class, "get_vision_position_ids")
     except Exception as e:
+        if hook is not None:
+            raise
         processor = None
         # TODO(haibin.lin): try-catch should be removed after adding transformer version req to setup.py to avoid
         # silent failure

@@ -1091,10 +1091,12 @@ class AgentLoopWorker:
         if "mm_token_type_ids" not in multi_modal_kwargs and should_inject_mm_token_type_ids:
             image_token_id = get_processor_token_id(self.processor, "image")
             video_token_id = get_processor_token_id(self.processor, "video")
+            missing_required_token_id: bool = (has_images and image_token_id is None) or (
+                has_videos and video_token_id is None
+            )
             if (
                 popped_mm_token_type_ids is not None
-                and image_token_id is None
-                and video_token_id is None
+                and (missing_required_token_id or (image_token_id is None and video_token_id is None))
                 and torch.as_tensor(popped_mm_token_type_ids).shape == input_ids.shape
             ):
                 mm_token_type_ids = torch.as_tensor(
