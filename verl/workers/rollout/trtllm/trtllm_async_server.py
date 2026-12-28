@@ -394,8 +394,17 @@ class TRTLLMHttpServer:
                 holding them. Pass True when this server is leaving the load balancer with no
                 resume coming soon, so the client re-routes them to an active replica.
         """
-        self._generation_allowed.clear()
         self._rejecting = reject_request
+        if reject_request:
+            # Swap in a fresh cleared event before signalling the previous one so
+            # requests already parked behind an earlier plain pause wake up, observe
+            # the closed gate with _rejecting=True, and fail over instead of hanging
+            # until a future resume_generation().
+            prev_event = self._generation_allowed
+            self._generation_allowed = asyncio.Event()
+            prev_event.set()
+        else:
+            self._generation_allowed.clear()
         await self.llm.pause_generation()
         # TODO: remove once TRT-LLM is upgraded to a version where pause_generation()
         # drains internally (https://github.com/NVIDIA/TensorRT-LLM/pull/13784).
@@ -415,7 +424,10 @@ class TRTLLMHttpServer:
         Returns None once generation is allowed, or an aborted TokenOutput telling the client
         to re-route. Rejection is checked before waiting, so the request never reaches the engine.
         """
-        while not self._generation_allowed.is_set():
+        while True:
+            event = self._generation_allowed
+            if event.is_set():
+                return None
             if self._rejecting:
                 logger.debug("rejecting request %s: server left rotation while generation is blocked", request_id)
                 return TokenOutput(
@@ -424,8 +436,7 @@ class TRTLLMHttpServer:
                     stop_reason="aborted",
                     extra_fields={"global_steps": self.global_steps},
                 )
-            await self._generation_allowed.wait()
-        return None
+            await event.wait()
 
     async def clear_kv_cache(self):
         """Invalidate prefix cache entries after weight update."""

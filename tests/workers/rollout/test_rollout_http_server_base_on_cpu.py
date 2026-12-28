@@ -274,3 +274,132 @@ def test_sglang_server_inherits_base_and_enforces_tags_and_gate(monkeypatch):
         assert await parked is None
 
     asyncio.run(_run())
+
+
+def _import_vllm_http_server(monkeypatch):
+    """Import vLLMHttpServer with real vllm if present, else minimal vllm stubs."""
+    try:
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+        return vLLMHttpServer
+    except ModuleNotFoundError as exc:
+        if exc.name and not exc.name.startswith("vllm"):
+            raise
+
+    stub_names = (
+        "vllm",
+        "vllm.engine",
+        "vllm.engine.arg_utils",
+        "vllm.entrypoints",
+        "vllm.entrypoints.cli",
+        "vllm.entrypoints.cli.serve",
+        "vllm.entrypoints.openai",
+        "vllm.entrypoints.openai.api_server",
+        "vllm.entrypoints.openai.parser",
+        "vllm.entrypoints.openai.parser.harmony_utils",
+        "vllm.inputs",
+        "vllm.lora",
+        "vllm.lora.lora_model",
+        "vllm.lora.request",
+        "vllm.lora.utils",
+        "vllm.lora.worker_manager",
+        "vllm.outputs",
+        "vllm.sampling_params",
+        "vllm.usage",
+        "vllm.usage.usage_lib",
+        "vllm.utils",
+        "vllm.utils.argparse_utils",
+        "vllm.v1",
+        "vllm.v1.engine",
+        "vllm.v1.engine.async_llm",
+        "vllm.v1.engine.exceptions",
+        "vllm.v1.metrics",
+        "vllm.v1.metrics.loggers",
+    )
+    stubs: dict[str, ModuleType] = {}
+    for name in stub_names:
+        mod = ModuleType(name)
+        mod.__path__ = []
+        stubs[name] = mod
+
+    class _EngineDeadError(Exception):
+        pass
+
+    import msgspec
+
+    class _LoRARequest(msgspec.Struct):
+        pass
+
+    stubs["vllm"].SamplingParams = object
+    stubs["vllm.engine.arg_utils"].AsyncEngineArgs = object
+    stubs["vllm.entrypoints.cli.serve"].run_headless = lambda *a, **kw: None
+    stubs["vllm.entrypoints.openai.api_server"].build_app = lambda *a, **kw: None
+    stubs["vllm.entrypoints.openai.api_server"].init_app_state = lambda *a, **kw: None
+    stubs["vllm.entrypoints.openai.parser.harmony_utils"].get_encoding = lambda *a, **kw: None
+    stubs["vllm.inputs"].TokensPrompt = object
+    stubs["vllm.lora.lora_model"].LoRAModel = object
+    stubs["vllm.lora.request"].LoRARequest = _LoRARequest
+    stubs["vllm.lora.utils"].get_adapter_absolute_path = lambda p: p
+    stubs["vllm.lora.worker_manager"].LRUCacheWorkerLoRAManager = object
+    stubs["vllm.outputs"].STREAM_FINISHED = object()
+    stubs["vllm.outputs"].RequestOutput = object
+    stubs["vllm.sampling_params"].RequestOutputKind = SimpleNamespace(FINAL_ONLY="FINAL_ONLY")
+    stubs["vllm.usage.usage_lib"].UsageContext = SimpleNamespace(OPENAI_API_SERVER="OPENAI_API_SERVER")
+    stubs["vllm.utils.argparse_utils"].FlexibleArgumentParser = object
+    stubs["vllm.v1.engine.async_llm"].AsyncLLM = object
+    stubs["vllm.v1.engine.exceptions"].EngineDeadError = _EngineDeadError
+    stubs["vllm.v1.metrics.loggers"].PrometheusStatLogger = object
+
+    for name, mod in stubs.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(sys.modules, "verl.workers.rollout.vllm.vllm_async_server", raising=False)
+    mod = importlib.import_module("verl.workers.rollout.vllm.vllm_async_server")
+    return mod.vLLMHttpServer
+
+
+def test_vllm_server_reject_request_wakes_parked_requests(monkeypatch):
+    vLLMHttpServer = _import_vllm_http_server(monkeypatch)
+
+    async def _run():
+        srv = object.__new__(vLLMHttpServer)
+        srv.node_rank = 0
+        srv.global_steps = 7
+        srv.config = SimpleNamespace(external_kv_cache_invalidation="reset")
+        srv._submission_paused = False
+        srv._admitting = 0
+        srv._resume_event = asyncio.Event()
+        srv._resume_event.set()
+        srv._rejecting = False
+        srv.engine = SimpleNamespace(
+            output_processor=SimpleNamespace(request_states={}, parent_requests={}),
+            pause_generation=AsyncMock(),
+            resume_generation=AsyncMock(),
+        )
+
+        # Plain pause parks concurrent submissions.
+        await srv.abort_all_requests(reject_request=False)
+        parked_1 = asyncio.create_task(srv._park_until_admitted("req-1"))
+        parked_2 = asyncio.create_task(srv._park_until_admitted("req-2"))
+        await asyncio.sleep(0.05)
+        assert not parked_1.done() and not parked_2.done()
+
+        # Upgrading to reject_request=True must wake and fail over already-parked requests.
+        await srv.abort_all_requests(reject_request=True)
+        out_1, out_2 = await asyncio.wait_for(asyncio.gather(parked_1, parked_2), timeout=2)
+        for out in (out_1, out_2):
+            assert out is not None and out.stop_reason == "aborted"
+            assert out.token_ids == []
+            assert out.extra_fields["global_steps"] == 7
+        assert srv._admitting == 0
+        assert srv._submission_paused is True
+
+        # Following plain pause parks new arrivals until resume_generation() opens the gate.
+        await srv.abort_all_requests(reject_request=False)
+        parked_3 = asyncio.create_task(srv._park_until_admitted("req-3"))
+        await asyncio.sleep(0.05)
+        assert not parked_3.done()
+        await srv.resume_generation()
+        assert await asyncio.wait_for(parked_3, timeout=2) is None
+        assert srv._admitting == 1
+
+    asyncio.run(_run())
