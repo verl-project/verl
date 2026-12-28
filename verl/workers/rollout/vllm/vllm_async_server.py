@@ -244,6 +244,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         self.replica_rank = replica_rank
         self.gpus_per_node = gpus_per_node
         self.nnodes = nnodes
+        self._shutdown_task: asyncio.Task | None = None
         self._warned_missing_spec_decode_stats = False
 
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
@@ -1370,6 +1371,29 @@ class vLLMHttpServer(BaseRolloutHttpServer):
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
 
+    async def shutdown_engine(self) -> None:
+        """Stop the local MP engine while its Ray owner and resource tracker are still alive."""
+        if self.node_rank != 0 or self.nnodes != 1 or self._disaggregation_role != "null":
+            return
+        if self.engine.vllm_config.parallel_config.distributed_executor_backend != "mp":
+            return
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(self._drain_and_shutdown())
+            self._resume_event.set()  # Wake parked submissions so they observe terminal shutdown.
+        await asyncio.shield(self._shutdown_task)
+
+    async def _drain_and_shutdown(self) -> None:
+        async def drain():
+            while self._admitting:
+                await asyncio.sleep(0.01)
+            await self.wait_for_requests_to_drain()
+
+        try:
+            await asyncio.wait_for(drain(), timeout=15)
+        finally:
+            # AsyncLLM.shutdown synchronously joins the engine processes.
+            await asyncio.to_thread(self.engine.shutdown, timeout=30)
+
     async def abort_all_requests(
         self,
         reset_prefix_cache: bool = True,
@@ -1506,8 +1530,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         client to re-route. Rejection is checked before waiting, so a rejecting gate never
         parks anyone and the request never reaches the engine.
         """
-        while self._submission_paused:
-            if self._rejecting:
+        while self._submission_paused or self._shutdown_task is not None:
+            if self._rejecting or self._shutdown_task is not None:
                 logger.debug("rejecting request %s: server left rotation behind a closed gate", request_id)
                 return TokenOutput(
                     token_ids=[],
@@ -2012,6 +2036,11 @@ class vLLMReplica(RolloutReplica):
     @staticmethod
     def _is_ascend_platform() -> bool:
         return get_device_name() == "npu"
+
+    async def shutdown_engines(self) -> None:
+        """Shut down the single-node, non-PD server; headless nodes have a different lifecycle."""
+        if self.nnodes == 1 and not self.config.disaggregation.enabled:
+            await self.server_handle.shutdown_engine.remote()
 
     async def drain_requests(self):
         """Drain DP engines for safe sleep or KV-cache release."""

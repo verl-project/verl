@@ -29,7 +29,7 @@ _preprocess_sampling_params before admission, _postprocess_output after release.
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -116,6 +116,9 @@ def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server.node_rank = node_rank
     server.global_steps = 7
     server.engine = _FakeEngine()
+    server.nnodes = 1
+    server._shutdown_task = None
+    server.engine.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(distributed_executor_backend="mp"))
     server.engine.server = server
     server._submission_paused = False
     server._admitting = 0
@@ -124,6 +127,51 @@ def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server._rejecting = False
     server._disaggregation_role = "null"
     return server
+
+
+def test_shutdown_engine_rejects_late_requests_and_closes_once():
+    async def main():
+        server = _make_server()
+        server.engine.shutdown = Mock()
+        server._submission_paused = True
+        server._resume_event.clear()
+        parked = asyncio.create_task(server._park_until_admitted("parked"))
+        await asyncio.sleep(0)
+        server._admitting = 1
+        closing = asyncio.create_task(server.shutdown_engine())
+        assert (await asyncio.wait_for(parked, timeout=2)).stop_reason == "aborted"
+        assert server.engine.drain_calls == 0
+        server._admitting = 0
+        await asyncio.gather(closing, server.shutdown_engine())
+        await server.open_submission_gate()
+        assert (await server._park_until_admitted("late")).stop_reason == "aborted"
+        assert server.engine.drain_calls == 1
+        server.engine.shutdown.assert_called_once()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    "node_rank,nnodes,role,backend", [(1, 2, "null", "mp"), (0, 1, "decode", "mp"), (0, 1, "null", "ray")]
+)
+def test_shutdown_engine_skips_unowned_processes(node_rank, nnodes, role, backend):
+    server = _make_server(node_rank)
+    server.nnodes = nnodes
+    server._disaggregation_role = role
+    server.engine.vllm_config.parallel_config.distributed_executor_backend = backend
+    server.engine.shutdown = Mock()
+    asyncio.run(server.shutdown_engine())
+    server.engine.shutdown.assert_not_called()
+    assert server.engine.drain_calls == 0
+
+
+def test_shutdown_engine_still_closes_when_drain_fails():
+    server = _make_server()
+    server.engine.shutdown = Mock()
+    server.engine.wait_for_requests_to_drain = AsyncMock(side_effect=TimeoutError("drain timed out"))
+    with pytest.raises(TimeoutError, match="drain timed out"):
+        asyncio.run(server.shutdown_engine())
+    server.engine.shutdown.assert_called_once()
 
 
 def test_abort_does_not_pause_until_inflight_admissions_land():

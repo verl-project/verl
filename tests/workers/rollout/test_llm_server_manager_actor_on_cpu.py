@@ -473,6 +473,47 @@ def in_process_manager(monkeypatch):
     return manager
 
 
+def test_shutdown_rollout_engines_waits_for_siblings_and_leaves_training_workers_alone(in_process_manager):
+    manager = in_process_manager
+    _record_pool(manager, manager.HYBRID_POOL)
+    _record_pool(manager, manager.STANDALONE_POOL, size=1)
+    first, second = manager._pools[manager.HYBRID_POOL].replicas
+    standalone = manager._pools[manager.STANDALONE_POOL].replicas[0]
+    closed = []
+
+    async def close_second():
+        await asyncio.sleep(0)
+        closed.append(second.replica_rank)
+
+    first.shutdown_engines = AsyncMock(side_effect=RuntimeError("engine failed"))
+    second.shutdown_engines = close_second
+    standalone.shutdown_engines = AsyncMock()
+    with pytest.raises(RuntimeError, match="engine failed"):
+        asyncio.run(manager.shutdown_rollout_engines())
+    assert closed == [second.replica_rank]
+    standalone.shutdown_engines.assert_not_called()
+    assert manager.global_load_balancer.get_all_servers() == ["addr-2"]
+    assert not first.calls and not second.calls
+
+
+def test_shutdown_still_closes_engines_when_router_fails(in_process_manager):
+    manager = in_process_manager
+    _record_pool(manager, manager.HYBRID_POOL, size=1)
+    replica = manager._pools[manager.HYBRID_POOL].replicas[0]
+    replica.shutdown_engines = AsyncMock()
+    manager.global_load_balancer.remove_servers = Mock(side_effect=RuntimeError("router unavailable"))
+    asyncio.run(manager.shutdown_rollout_engines())
+    replica.shutdown_engines.assert_awaited_once_with()
+
+
+def test_shutdown_without_hybrid_pool_or_shutdown_hook(in_process_manager):
+    manager = in_process_manager
+    asyncio.run(manager.shutdown_rollout_engines())
+    _record_pool(manager, manager.HYBRID_POOL)
+    asyncio.run(manager.shutdown_rollout_engines())
+    assert manager.global_load_balancer.get_all_servers() == ["addr-0", "addr-1"]
+
+
 def test_rejected_servers_leave_no_pool_behind(in_process_manager):
     """A balancer that routes part of the servers and then raises must leave
     neither a pool record nor a routable server behind."""

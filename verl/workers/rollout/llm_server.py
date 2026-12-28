@@ -809,13 +809,8 @@ class LLMServerManager:
                 ray.kill(actor)
 
     @staticmethod
-    async def _launch_all(coroutines: list) -> None:
-        """Wait for every launch to finish; raise the first failure after they all ended.
-
-        A failed launch must not leave its siblings running: they could still create
-        actors after the caller cleaned up. All of them are awaited before the caller
-        is told about the failure.
-        """
+    async def _wait_for_all(coroutines: list) -> None:
+        """Let every replica finish launching or shutting down before propagating the first failure."""
         results = await asyncio.gather(*coroutines, return_exceptions=True)
         failure = next((result for result in results if isinstance(result, BaseException)), None)
         if failure is not None:
@@ -932,7 +927,7 @@ class LLMServerManager:
             self._reserved_ranks[self.HYBRID_POOL] = range(num_replicas)
 
         try:
-            await self._launch_all(launches)
+            await self._wait_for_all(launches)
             async with self._pool_lock:
                 self._commit_pool(self.HYBRID_POOL, replicas, rollout_config)
         except BaseException:
@@ -1014,7 +1009,7 @@ class LLMServerManager:
         try:
             for replica in replicas:
                 await replica.prepare_standalone()
-            await self._launch_all([replica.launch_servers() for replica in replicas])
+            await self._wait_for_all([replica.launch_servers() for replica in replicas])
             async with self._pool_lock:
                 self._commit_pool(self.STANDALONE_POOL, replicas, rollout_config)
         except BaseException:
@@ -1077,6 +1072,23 @@ class LLMServerManager:
     async def _call_pool(self, name: str, method: str, **kwargs) -> None:
         """Run an async replica method on every replica of a pool."""
         await asyncio.gather(*[getattr(replica, method)(**kwargs) for replica in self._pool(name).replicas])
+
+    async def shutdown_rollout_engines(self) -> None:
+        """Finalize hybrid engines at trainer exit, never their shared training workers."""
+        async with self._pool_lock:
+            pool = self._pools.get(self.HYBRID_POOL)
+            if pool is None:
+                return
+            # Only replicas with a terminal shutdown hook opt in. Custom backends keep their lifecycle.
+            replicas = [replica for replica in pool.replicas if hasattr(replica, "shutdown_engines")]
+            if not replicas:
+                return
+            try:
+                self.global_load_balancer.remove_servers(pool.server_addresses)
+            except Exception:
+                # A router plugin failure must not prevent the engines from releasing their queues.
+                logger.warning("Failed to remove hybrid servers during shutdown", exc_info=True)
+            await self._wait_for_all([replica.shutdown_engines() for replica in replicas])
 
     async def sleep_pool(self, name: str) -> None:
         """Sleep the engines of a pool: free weight and KV cache device memory."""

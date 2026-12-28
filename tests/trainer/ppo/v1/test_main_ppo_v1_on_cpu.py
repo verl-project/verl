@@ -69,6 +69,39 @@ def test_task_runner_creates_node_affined_dataloader_with_trainer_dependencies(m
     }
 
 
+@pytest.mark.parametrize("fail_fit", [False, True])
+def test_task_runner_shuts_down_rollout_after_dispatch_stops(monkeypatch, fail_fit):
+    runner = _runner()
+    config = OmegaConf.create({"transfer_queue": {}, "trainer": {"v1": {"trainer_mode": "sync"}}})
+    events = []
+    manager = SimpleNamespace(shutdown_rollout_engines=SimpleNamespace(remote=lambda: "rollout"))
+
+    def fit(**kwargs):
+        events.append("fit")
+        if fail_fit:
+            raise RuntimeError("training failed")
+
+    def wait(ref, timeout):
+        assert 0 < timeout < float("inf")
+        events.append(ref)
+        if fail_fit:
+            raise TimeoutError("shutdown timed out")
+
+    trainer = SimpleNamespace(init_tokenizer=lambda: None, init=lambda **kw: None, fit=fit, llm_server_manager=manager)
+    monkeypatch.setattr(trainer_v1, "get_trainer_cls", lambda mode: lambda config: trainer)
+    monkeypatch.setattr(runner, "init_streaming_dataloader", lambda: None)
+    monkeypatch.setattr(runner, "_shutdown_streaming_dataloader", lambda: events.append("dataloader"))
+    monkeypatch.setattr(main_ppo.ray, "get", wait)
+    monkeypatch.setattr(tq, "init", lambda config: None)
+    monkeypatch.setattr(tq, "close", lambda: events.append("tq"))
+    if fail_fit:
+        with pytest.raises(RuntimeError, match="training failed"):
+            runner.run(config)
+    else:
+        runner.run(config)
+    assert events == ["fit", "dataloader", "rollout", "tq"]
+
+
 def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_timeout(monkeypatch):
     runner = _runner()
     config = OmegaConf.create(
