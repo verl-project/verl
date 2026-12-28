@@ -1,7 +1,8 @@
 # Per-module recipe for DeepSeek-V4.1-Flash QAT multimodal VLM RL (verl + VeOmni SeedOmni).
 # Default topology targets 64 GPUs (8 nodes x 8 H100): EP=16, CP=2 (ViT Ulysses=2), EMB=64 -> DP=32.
-# Uses default `low_precision_all_gather: ["auto"]` (FP32-direct MXFP4 experts + FP32 QAT dense,
-# zero BF16 intermediate rounding) with SwapAdamW CPU state offload and manual param_offload.
+# Uses FSDP2 CPUOffloadPolicy (offload=true, pin_memory=false) together with default
+# `low_precision_all_gather: ["auto"]` (FP32-direct MXFP4 experts + FP32 QAT dense, zero BF16
+# intermediate rounding) so 560B fits comfortably on 64x 80 GiB H100s alongside colocated vLLM.
 
 deepseek_v41_vision:
   model_path: deepseek_v41_vision
@@ -14,6 +15,8 @@ deepseek_v41_vision:
       enable: false
     fsdp_config:
       fsdp_mode: fsdp2
+      offload: true
+      offload_pin_memory: false
       reshard_after_forward: true
       mixed_precision:
         enable: true
@@ -86,9 +89,7 @@ deepseek_v41_llm:
     rms_norm_implementation: liger_kernel
   optimizer:
     type: adamw
-    state_offload: cpu
-    state_offload_pin_memory: false
-    state_offload_device_memory_fraction: 0.25
+    state_offload: none
   accelerator:
     cp_size: 2
     ulysses_size: 1
@@ -99,7 +100,7 @@ deepseek_v41_llm:
       enable_reentrant: false
     fsdp_config:
       fsdp_mode: fsdp2
-      offload: false
+      offload: true
       offload_pin_memory: false
       reshard_after_forward: true
       reshard_after_backward: true
