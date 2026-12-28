@@ -721,3 +721,61 @@ def test_pf_ppo_resamples_whole_trajectories_for_both_updates(tq_init, partition
             assert offset == len(sources)
         assert [sorted(window) for window in actual] == expected
     sample.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["fixed_trajectory", "fixed_sample"])
+def test_pf_ppo_shuffled_epochs_preserve_draw_and_clear_padding(tq_init, partition_id, mode):
+    """Five sampled rows need one temporary row to split evenly across two ranks."""
+    keys = [f"{uid}_0_0" for uid in "abcde"]
+    samples = [
+        {"uid": uid, "responses": torch.tensor([i]), "loss_mask": torch.ones(1, dtype=torch.long)}
+        for i, uid in enumerate("abcde")
+    ]
+    batch = tq.kv_batch_put(
+        keys=keys,
+        partition_id=partition_id,
+        fields=list_of_dict_to_tensordict(samples),
+        tags=[{"seq_len": 2}] * len(keys),
+    )
+    draw = [1, 3, 1, 2, 4]
+    batch.extra_info = {"pf_ppo_indices": draw}
+    role = dict(ppo_mini_batch_size=2, use_dynamic_bsz=True, shuffle=True, ppo_epochs=2, data_loader_seed=42)
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {"actor_rollout_ref": {"actor": role, "rollout": {"n": 1}}, "trainer": {"v1": {"mini_batch_mode": mode}}}
+    )
+    trainer.tokenizer = SimpleNamespace(eos_token_id=7)
+    trainer.global_steps = trainer.local_trigger_step = 1
+    worker = SimpleNamespace(_dispatch_info={"actor": [SimpleNamespace(dp_rank=i) for i in range(2)]})
+    batches = trainer._balanced_batches(
+        batch,
+        worker_group=worker,
+        mesh_name="actor",
+        extra_info={},
+        model_config=trainer.config.actor_rollout_ref.actor,
+    )
+    previous_padding = set()
+    for epoch, view in zip(range(2), batches, strict=True):
+        assert view.extra_info["epochs"] == 1
+        assert view.extra_info["is_last_epoch_dispatch"] == (epoch == 1)
+        padding_keys = set(tq.kv_list(partition_id)[partition_id]) - set(keys)
+        assert len(padding_keys) == 1
+        assert previous_padding.isdisjoint(padding_keys)
+        previous_padding = padding_keys
+        sizes = view.extra_info["global_mini_batch_sizes"]
+        padding = view.extra_info["global_mini_batch_padding_counts"]
+        assert sum(sizes) == len(draw) + 1
+        assert sum(padding) == 1
+        shards = [tq.get_client().get_data(shard) for shard in view.chunk(chunks=2)]
+        sources = []
+        offset = 0
+        for size, pad in zip(sizes, padding, strict=True):
+            end = offset + size // 2
+            rows = [int(td["responses"][i][0]) for td in shards for i in range(offset, end) if td["loss_mask"][i][0]]
+            assert size - len(rows) == pad
+            if mode == "fixed_sample":
+                assert len(set(rows)) == 2
+            sources.extend(rows)
+            offset = end
+        assert sorted(sources) == sorted(draw)
+    assert set(tq.kv_list(partition_id)[partition_id]) == set(keys)
