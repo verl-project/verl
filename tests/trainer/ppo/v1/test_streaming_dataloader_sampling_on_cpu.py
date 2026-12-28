@@ -1369,3 +1369,239 @@ def test_sync_deterministic_refills_materialize_in_dispatch_order(tq_init, parti
         assert batch.keys == [key for spec in prompts for key in spec.trajectory_keys]
     finally:
         _clear_partition(partition_id)
+
+
+@pytest.mark.parametrize(
+    "mode, deterministic", [("sync", False), ("sync", True), ("colocate_async", False), ("separate_async", False)]
+)
+@pytest.mark.parametrize("colocated", [False, True])
+def test_validation_window_crosses_batches_and_counts_terminal_groups(tq_init, mode, deterministic, colocated):
+    from unittest.mock import MagicMock
+
+    import ray
+
+    from verl.trainer.ppo.v1 import PPOTrainerSync
+
+    actor = _make_rb(trainer_mode=mode)
+    if deterministic:
+        actor._dispatch_order = defaultdict(dict)
+    trainer = object.__new__(PPOTrainerSync)
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {"v1": {"max_inflight_val_prompts": 2}},
+            "actor_rollout_ref": {"rollout": {"val_kwargs": {"n": 2}}},
+            "data": {},
+        }
+    )
+    trainer.global_steps = 5
+    trainer.streaming_dataloader = MagicMock()
+    trainer.reward_loop_manager = MagicMock()
+    trainer.reward_loop_manager.reward_loop_worker_handles = None if colocated else []
+    trainer.checkpoint_manager = MagicMock()
+    trainer.val_dataloader = [
+        {"raw_prompt": ["slow"], "__rollout_n__": [1]},
+        {"raw_prompt": ["failed", "fast", "last"]},
+    ]
+    events = []
+    uids = {}
+
+    def generate(chunk):
+        assert chunk["validate"] and chunk["global_steps"] == 5
+        if deterministic:
+            assert chunk["__dispatch_index__"].tolist() == list(range(len(events), len(events) + len(chunk)))
+        for name, uid in zip(chunk["raw_prompt"], chunk["uid"], strict=True):
+            events.append(name)
+            uids[name] = uid
+            # Hold the first prompt open until the final prompt has been admitted.
+            if name == "slow":
+                continue
+            if name == "failed":
+                _set_prompt_status("val", uid, "failure", 5)
+                continue
+            specs = [PromptSpec(uid, "finished", sessions=2)]
+            if name == "last":
+                specs.append(PromptSpec(uids["slow"], "finished"))
+            _produce("val", specs).join_and_check()
+
+    def step(global_steps, chunks, active):
+        async def poll():
+            return await asyncio.wait_for(actor.sample_validation(global_steps, chunks, active), timeout=5)
+
+        assert len(active) == 2
+        return ray.put(asyncio.run(poll()))
+
+    actor.agent_loop_manager = MagicMock()
+    actor.agent_loop_manager.generate_sequences.side_effect = generate
+    trainer.streaming_dataloader.sample_validation.remote.side_effect = step
+    trainer.checkpoint_manager.sleep_replicas.side_effect = lambda: events.append("sleep")
+    trainer._compute_reward_colocate = lambda batch: batch
+    counts = {}
+    _clear_partition("val")
+    try:
+        batches = list(trainer._validation_batches(counts))
+        assert events == ["slow", "failed", "fast", "last"] + (["sleep"] if colocated else [])
+        assert list(counts.values()) == [1, 2, 2, 2]
+        assert [len(batch) for batch in batches] == [2, 3]
+        assert _uids_of(batches[0].keys) == {uids["fast"]}
+        assert _uids_of(batches[1].keys) == {uids["slow"], uids["last"]}
+        if deterministic:
+            assert batches[1].keys == [
+                _trajectory_key(uids["slow"], 0),
+                _trajectory_key(uids["last"], 0),
+                _trajectory_key(uids["last"], 1),
+            ]
+        if colocated:
+            trainer.checkpoint_manager.update_weights.assert_called_once_with(global_steps=5)
+        if mode != "sync":
+            assert actor._validation_active
+    finally:
+        _clear_partition("val")
+
+
+def test_validation_rejects_all_failed_window(tq_init):
+    from unittest.mock import MagicMock
+
+    import ray
+
+    from verl.trainer.ppo.v1 import PPOTrainerSync
+
+    actor = _make_rb()
+    trainer = object.__new__(PPOTrainerSync)
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {"v1": {"max_inflight_val_prompts": 2}, "log_val_generations": 0},
+            "actor_rollout_ref": {"rollout": {"val_kwargs": {"n": 1}}},
+            "data": {},
+        }
+    )
+    trainer.global_steps = 5
+    trainer.streaming_dataloader = MagicMock()
+    trainer.reward_loop_manager = MagicMock()
+    trainer.reward_loop_manager.reward_loop_worker_handles = []
+    trainer.val_dataloader = [{"raw_prompt": ["a", "b", "c"]}]
+
+    def fail_every_prompt(chunk):
+        for uid in chunk["uid"]:
+            _set_prompt_status("val", uid, "failure", 5)
+
+    def step(global_steps, chunks, active):
+        async def poll():
+            return await asyncio.wait_for(actor.sample_validation(global_steps, chunks, active), timeout=5)
+
+        return ray.put(asyncio.run(poll()))
+
+    actor.agent_loop_manager = MagicMock()
+    actor.agent_loop_manager.generate_sequences.side_effect = fail_every_prompt
+    trainer.streaming_dataloader.sample_validation.remote.side_effect = step
+    _clear_partition("val")
+    try:
+        with pytest.raises(RuntimeError, match="no completed sessions for 3 prompts"):
+            trainer._validate()
+    finally:
+        _clear_partition("val")
+
+
+def _sync_window_actor(limit, *, filter_groups=False, replace_failed=False):
+    actor = _make_rb(train_batch_size=4, gen_batch_size=4, filter_groups_metric="acc" if filter_groups else None)
+    actor.config = OmegaConf.create(
+        {
+            "trainer": {
+                "v1": {
+                    "sync": {"max_inflight_sessions": limit},
+                    "sampler": {"sync_refill_failed_groups": replace_failed},
+                }
+            },
+            "actor_rollout_ref": {"rollout": {"n": 2}},
+            "algorithm": {"filter_groups": {"enable": filter_groups}},
+            "data": {"train_batch_size": 4},
+        }
+    )
+    actor._init_refill_policy()
+    return actor
+
+
+@pytest.mark.parametrize("limit", [False, 0, -1, 1, 2.5, "4"])
+def test_sync_session_limit_requires_positive_whole_group_capacity(limit):
+    with pytest.raises(ValueError, match="max_inflight_sessions"):
+        _sync_window_actor(limit)
+
+
+@pytest.mark.parametrize("option", ["filter_groups", "replace_failed"])
+def test_sync_session_limit_rejects_replacement_modes(option):
+    assert _sync_window_actor(None, **{option: True}).sync_session_limit is None
+    with pytest.raises(ValueError, match="max_inflight_sessions"):
+        _sync_window_actor(4, **{option: True})
+
+
+def test_sync_session_limit_rejects_prompt_overrides_before_dispatch():
+    actor = _sync_window_actor(4)
+    actor._next_train_batch = lambda size: {"__rollout_n__": [1, 2, 2, 1]}
+    with pytest.raises(ValueError, match="fixed rollout.n"):
+        _run_sample(actor, global_steps=3, partition_id="train", batch_size=4)
+
+
+def test_sync_window_rejects_wrong_batch_size_before_dispatch():
+    actor = _sync_window_actor(4)
+    with pytest.raises(ValueError, match="Expected 4 sync train prompts"):
+        asyncio.run(actor.sample(3, 4, "train", tu.get_tensordict({"index": torch.arange(3)})))
+
+
+@pytest.mark.parametrize("limit, expected", [(2, [1, 1, 1, 1]), (4, [2, 1, 1]), (5, [2, 1, 1]), (8, [4]), (12, [4])])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_sync_window_refills_from_partial_sessions_in_one_training_batch(
+    tq_init, limit, expected, explicit, deterministic
+):
+    from unittest.mock import MagicMock
+
+    actor = _sync_window_actor(limit)
+    if deterministic:
+        actor._dispatch_order = defaultdict(dict)
+    uids = [_uid() for _ in range(4)]
+    batch = tu.get_tensordict({"uid": uids, "index": torch.arange(4)})
+    tu.assign_non_tensor_data(batch, "global_steps", 3)
+    actor._next_train_batch = MagicMock(return_value=batch)
+    actor.agent_loop_manager = MagicMock()
+    sent = []
+    sizes = []
+
+    def generate(chunk):
+        assert chunk["global_steps"] == 3
+        new = list(chunk["uid"])
+        if deterministic:
+            assert chunk["__dispatch_index__"].tolist() == list(range(len(sent), len(sent) + len(new)))
+        sizes.append(len(new))
+        sent.extend(new)
+        assert sent == uids[: len(sent)]
+        if limit in (4, 5) and len(sent) == 2:
+            # Neither prompt is terminal. One settled session in each frees a whole group.
+            for uid in new:
+                _set_prompt_status("train", uid, "running", 3)
+                tq.kv_put(
+                    key=tq_schema.session_key(uid, 0), partition_id="train", tag=tq_schema.session_tag("finished", 0)
+                )
+            return
+        if limit in (4, 5) and len(sent) == 4:
+            new += uids[:2]
+        _produce("train", [PromptSpec(uid, "finished", sessions=2, global_steps=3) for uid in new]).join_and_check()
+
+    actor.agent_loop_manager.generate_sequences.side_effect = generate
+    _clear_partition("train")
+    try:
+        request = actor.sample(3, 4, "train", batch if explicit else None)
+        result, _, _ = asyncio.run(asyncio.wait_for(request, timeout=10))
+        if explicit:
+            actor._next_train_batch.assert_not_called()
+        else:
+            actor._next_train_batch.assert_called_once_with(4)
+        assert sizes == expected
+        assert sent == uids
+        expected_keys = [_trajectory_key(uid, j) for uid in uids for j in range(2)]
+        if deterministic:
+            assert result.keys == expected_keys
+        else:
+            assert set(result.keys) == set(expected_keys)
+        assert len(result.keys) == 8
+        assert {tag["global_steps"] for tag in result.tags} == {3}
+    finally:
+        _clear_partition("train")

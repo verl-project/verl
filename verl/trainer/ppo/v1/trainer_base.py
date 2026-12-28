@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -147,6 +148,10 @@ class PPOTrainer(ABC):
         self.use_teacher_policy = need_teacher_policy(self.config)
         if self.config.algorithm.use_kl_in_reward:
             self.kl_ctrl_in_reward = core_algos.get_kl_controller(self.config.algorithm.kl_ctrl)
+
+        limit = self.config.trainer.get("v1", {}).get("max_inflight_val_prompts")
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError("trainer.v1.max_inflight_val_prompts must be a positive integer or null")
 
         self.trainer_mode = self.config.trainer.v1.trainer_mode
         self.parameter_sync_step = self.config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
@@ -958,7 +963,11 @@ class PPOTrainer(ABC):
         )
         self.val_dataloader = StatefulDataLoader(
             dataset=self.val_dataset,
-            batch_size=self.config.data.val_batch_size or len(self.val_dataset),
+            batch_size=(
+                self.config.data.val_batch_size
+                or self.config.trainer.get("v1", {}).get("max_inflight_val_prompts")
+                or len(self.val_dataset)
+            ),
             num_workers=self.config.data["dataloader_num_workers"],
             shuffle=self.config.data.get("validation_shuffle", True),
             drop_last=False,
@@ -1161,23 +1170,7 @@ class PPOTrainer(ABC):
             trainer=self, global_step=self.global_steps, checkpoint_dir=local_global_step_folder, async_save=False
         )
 
-    def _validate(self) -> dict[str, float]:
-        # Lists to collect samples for the table
-        sample_uids = []
-        sample_inputs = []
-        sample_outputs = []
-        sample_gts = []
-        sample_scores = []
-        sample_turns = []
-        data_sources = []
-        reward_extra_infos_dict: dict[str, list] = defaultdict(list)
-        dump_all_inputs: list[str] = []
-        dump_all_outputs: list[str] = []
-        dump_all_keys: list[str] = []
-        session_to_sample_idx: dict[str, int] = {}
-        # To avoid failure sessions
-        expected_acc_counts: dict[tuple[str, str], int] = {}
-
+    def _validation_prompts(self, expected_acc_counts):
         for batch_dict in self.val_dataloader:
             if self.config.data.get("custom_dataloader") is not None:
                 validate_custom_batch(batch_dict, split="val", batch_size=self._custom_val_batch_size)
@@ -1199,6 +1192,65 @@ class PPOTrainer(ABC):
             batch = tu.get_tensordict(batch_dict)
             tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
             tu.assign_non_tensor_data(batch, "validate", True)
+            yield batch
+
+    def _bounded_validation(self, prompts, limit: int):
+        """Refill before yielding results, so rollout overlaps decoding and TQ cleanup."""
+        active = set()
+        remaining = None
+        completed = None
+        while True:
+            chunks = []
+            while len(active) < limit:
+                if remaining is None:
+                    remaining = next(prompts, None)
+                    if remaining is None:
+                        break
+                take = min(limit - len(active), len(remaining))
+                chunk = remaining[:take]
+                remaining = remaining[take:] if take < len(remaining) else None
+                chunks.append(chunk)
+                active.update(chunk["uid"])
+
+            if not active:
+                break
+            request = self.streaming_dataloader.sample_validation.remote(self.global_steps, chunks, active.copy())
+            if completed is not None and len(completed):
+                yield completed
+            completed, ready = ray.get(request)
+            active.difference_update(ready)
+
+        if completed is not None and len(completed):
+            yield completed
+
+    def _score_validation_batches(self, batches):
+        """Run colocated scoring with exclusive GPU access and restore rollout before yielding."""
+        if self.checkpoint_manager is not None:
+            self.checkpoint_manager.sleep_replicas()
+        try:
+            return [self._compute_reward_colocate(batch) for batch in batches]
+        finally:
+            if self.checkpoint_manager is not None:
+                self.checkpoint_manager.update_weights(global_steps=self.global_steps)
+
+    def _validation_batches(self, expected_acc_counts):
+        prompts = self._validation_prompts(expected_acc_counts)
+        limit = self.config.trainer.get("v1", {}).get("max_inflight_val_prompts")
+        colocated = self.reward_loop_manager.reward_loop_worker_handles is None
+        if limit is not None:
+            results = self._bounded_validation(prompts, limit)
+            if not colocated:
+                yield from results
+                return
+
+            # A colocated RM needs exclusive use of the rollout GPUs. Drain generation
+            # first, retaining only metadata here (trajectories remain in TransferQueue).
+            batches = list(results)
+            if batches:
+                yield from self._score_validation_batches(batches)
+            return
+
+        for batch in prompts:
             # The streaming actor owns validation dispatch too, keeping AgentLoopManager ownership singular.
             batch, _, _ = self._sample_replay(
                 global_steps=self.global_steps,
@@ -1207,14 +1259,32 @@ class PPOTrainer(ABC):
                 prompts=batch,
             )
 
-            # 3. [OPTIONAL] compute reward score with colocated reward model
-            if self.reward_loop_manager.reward_loop_worker_handles is None:
-                if self.checkpoint_manager is not None:
-                    self.checkpoint_manager.sleep_replicas()
-                batch = self._compute_reward_colocate(batch)
-                if self.checkpoint_manager is not None:
-                    self.checkpoint_manager.update_weights(global_steps=self.global_steps)
+            if not batch.keys:
+                continue
+            if colocated:
+                yield from self._score_validation_batches([batch])
+            else:
+                yield batch
 
+    def _validate(self) -> dict[str, float]:
+        start = time.perf_counter()
+        # Lists to collect samples for the table
+        sample_uids = []
+        sample_inputs = []
+        sample_outputs = []
+        sample_gts = []
+        sample_scores = []
+        sample_turns = []
+        data_sources = []
+        reward_extra_infos_dict: dict[str, list] = defaultdict(list)
+        dump_all_inputs: list[str] = []
+        dump_all_outputs: list[str] = []
+        dump_all_keys: list[str] = []
+        session_to_sample_idx: dict[str, int] = {}
+        # To avoid failure sessions
+        expected_acc_counts: dict[tuple[str, str], int] = {}
+
+        for batch in self._validation_batches(expected_acc_counts):
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.
             # Keep only the highest trajectory index per session.
@@ -1290,6 +1360,9 @@ class PPOTrainer(ABC):
             # 5. cleanup transfer queue
             tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
+        if not sample_scores:
+            raise RuntimeError(f"Validation produced no completed sessions for {len(expected_acc_counts)} prompts")
+
         # logger to wandb
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
 
@@ -1323,13 +1396,18 @@ class PPOTrainer(ABC):
                 dump_path=val_data_dir,
             )
 
-        return self._val_metrics_update(
+        metrics = self._val_metrics_update(
             data_sources,
             sample_uids,
             reward_extra_infos_dict,
             sample_turns,
             expected_acc_counts=expected_acc_counts,
         )
+        metrics["val-aux/elapsed_s"] = time.perf_counter() - start
+        metrics["val-aux/prompts"] = len(expected_acc_counts)
+        metrics["val-aux/expected_sessions"] = sum(expected_acc_counts.values())
+        metrics["val-aux/completed_sessions"] = len(sample_scores)
+        return metrics
 
     def _maybe_log_val_generations(self, inputs, outputs, scores):
         """Log a table of validation samples to the configured logger (wandb or swanlab)"""

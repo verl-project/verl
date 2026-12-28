@@ -115,6 +115,7 @@ class StreamingDataloader:
     _persist_prompt_fields = False
     _dispatch_order: dict[str, dict[str, int]] | None = None
     _dispatch_step: int | None = None
+    sync_session_limit: int | None = None
     input_exhausted: bool = False
 
     def __init__(
@@ -260,6 +261,17 @@ class StreamingDataloader:
         filter_groups = self.config.algorithm.get("filter_groups", None)
         self.train_batch_size = self.config.data.train_batch_size
         self.sync_refill_failed_groups = bool(sampler_cfg.get("sync_refill_failed_groups", False))
+        self.sync_session_limit = self.config.trainer.v1.get("sync", {}).get("max_inflight_sessions")
+        if self.sync_session_limit is not None:
+            n = self.config.actor_rollout_ref.rollout.n
+            if type(self.sync_session_limit) is not int or type(n) is not int or n < 1 or self.sync_session_limit < n:
+                raise ValueError("trainer.v1.sync.max_inflight_sessions must be an integer >= rollout.n > 0")
+            if self.filter_groups_metric is not None or self.sync_refill_failed_groups:
+                raise ValueError(
+                    "trainer.v1.sync.max_inflight_sessions is incompatible with group filtering or "
+                    "sync_refill_failed_groups. Leave it null to use the replacement policy."
+                )
+
         self.max_inflight_gen_batches = (
             filter_groups.get("max_inflight_gen_batches", 1) if self.filter_groups_metric is not None else 1
         )
@@ -317,6 +329,32 @@ class StreamingDataloader:
         """
         return await self._execute_sample(global_steps, batch_size, partition_id, prompts)
 
+    async def sample_validation(
+        self, global_steps: int, chunks: list[TensorDict], active: set[str]
+    ) -> tuple[KVBatchMeta, set[str]]:
+        """Submit new rows, then drain all terminal groups in this validation window.
+
+        The trainer issues only one request at a time. Like _submit_request, pause
+        async training refill until the next train request, including between polls.
+        """
+        self.global_steps = global_steps
+        SkipManager.set_step(global_steps)
+        self._validation_active = True
+        for chunk in chunks:
+            self._submit_batch_to_rollout(chunk, "val")
+
+        while True:
+            terminal, *_ = self._poll_and_evict(global_steps, "val")
+            ready = terminal & active
+            if ready:
+                # Failed prompts can have zero trajectories. Count UIDs, never output rows.
+                selected = list(ready)
+                if self._dispatch_order is not None:
+                    selected.sort(key=self._dispatch_order["val"].__getitem__)
+                return self._materialize_batch("val", selected, self.partitions["val"]), ready
+            self._maybe_log_progress("val")
+            await asyncio.sleep(self.poll_interval)
+
     async def _execute_sample(
         self,
         global_steps: int,
@@ -327,7 +365,16 @@ class StreamingDataloader:
         """Sync sampling: dispatch prompts on demand, poll until ready, and leave nothing in flight."""
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
-        if prompts is not None:
+        remaining = None
+        if partition_id == "train" and self.sync_session_limit is not None:
+            # Fetch once to preserve the synchronous batch and loader checkpoint boundary.
+            batch = prompts if prompts is not None else self._next_train_batch(batch_size)
+            if "__rollout_n__" in batch:
+                raise ValueError("Bounded sync rollout requires fixed rollout.n without prompt overrides")
+            if len(batch) != batch_size:
+                raise ValueError(f"Expected {batch_size} sync train prompts, got {len(batch)}")
+            remaining = self._submit_sync_window(batch, occupied=0)
+        elif prompts is not None:
             self._submit_batch_to_rollout(prompts, partition_id)
         elif partition_id == "train":
             self._refill_exact(batch_size)
@@ -343,6 +390,11 @@ class StreamingDataloader:
                 _accumulate_eviction_metrics(acc_metrics, metrics)
             has_enough = len(sampleable_keys) >= batch_size
             inflight_count = len(self.pending_keys[partition_id]) + len(self.running_keys[partition_id])
+
+            if remaining is not None:
+                # Only whole groups may be submitted. Completed siblings free individual slots.
+                occupied = self.unfinished_session_count(partition_id, self.config.actor_rollout_ref.rollout.n)
+                remaining = self._submit_sync_window(remaining, occupied)
 
             if not dapo_enabled and failed_count > 0 and not has_enough:
                 self._refill_exact(failed_count)
@@ -523,6 +575,19 @@ class StreamingDataloader:
         self.agent_loop_manager.generate_sequences(batch)
         return len(batch)
 
+    def _submit_sync_window(self, batch: TensorDict, occupied: int) -> TensorDict | None:
+        """Submit whole groups from the current step and return the undispatched suffix."""
+        assert self.sync_session_limit is not None
+        free = self.sync_session_limit - occupied
+        count = free // self.config.actor_rollout_ref.rollout.n
+        if count <= 0:
+            return batch
+        if count >= len(batch):
+            self._submit_batch_to_rollout(batch, "train")
+            return None
+        self._submit_batch_to_rollout(batch[:count], "train")
+        return batch[count:]
+
     def _refill_exact(self, num_prompts: int) -> int:
         if num_prompts <= 0:
             return 0
@@ -537,6 +602,24 @@ class StreamingDataloader:
 
     def _session_status_sets(self) -> tuple[dict[str, set[str]], ...]:
         return (self.running_session_keys, self.finished_session_keys, self.failure_session_keys)
+
+    def unfinished_session_count(self, partition_id: str, default_rollout_n: int) -> int:
+        """Count session slots still occupied by pending or running prompt groups."""
+        if default_rollout_n <= 0:
+            raise RuntimeError(f"Invalid rollout_n={default_rollout_n}")
+        terminal_sessions = self.finished_session_keys[partition_id] | self.failure_session_keys[partition_id]
+        completed_by_uid = Counter(tq_schema.uid_of(key) for key in terminal_sessions)
+
+        total = 0
+        for uid in self.pending_keys[partition_id] | self.running_keys[partition_id]:
+            completed = completed_by_uid[uid]
+            if completed > default_rollout_n:
+                raise RuntimeError(
+                    f"Prompt {uid} has inconsistent session progress: "
+                    f"rollout_n={default_rollout_n}, completed={completed}"
+                )
+            total += default_rollout_n - completed
+        return total
 
     def _maybe_log_progress(self, partition_id: str) -> None:
         now = time.time()
@@ -1207,24 +1290,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
     def outstanding_group_count(self, partition_id: str) -> int:
         """Count prompt groups dispatched but not yet consumed (in flight + terminal)."""
         return sum(len(status_keys[partition_id]) for status_keys in self._prompt_status_sets())
-
-    def unfinished_session_count(self, partition_id: str, default_rollout_n: int) -> int:
-        """Count session slots still occupied by pending or running prompt groups."""
-        if default_rollout_n <= 0:
-            raise RuntimeError(f"Invalid rollout_n={default_rollout_n}")
-        terminal_sessions = self.finished_session_keys[partition_id] | self.failure_session_keys[partition_id]
-        completed_by_uid = Counter(tq_schema.uid_of(key) for key in terminal_sessions)
-
-        total = 0
-        for uid in self.pending_keys[partition_id] | self.running_keys[partition_id]:
-            completed = completed_by_uid[uid]
-            if completed > default_rollout_n:
-                raise RuntimeError(
-                    f"Prompt {uid} has inconsistent session progress: "
-                    f"rollout_n={default_rollout_n}, completed={completed}"
-                )
-            total += default_rollout_n - completed
-        return total
 
     # ------------------------------------------------------------------ #
     # In-flight checkpoint recovery
