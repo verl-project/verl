@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/28/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -657,6 +657,8 @@ Trainer
      experiment_name: gsm8k
      logger: ['console', 'wandb']
      log_val_generations: 0
+     rollout_data_dir: null
+     validation_data_dir: null
      nnodes: 1
      n_gpus_per_node: 8
      save_freq: -1
@@ -677,6 +679,8 @@ Trainer
 - ``trainer.experiment_name``: For wandb, swanlab, mlflow
 - ``trainer.logger``: Support console, wandb, swanlab, mlflow, tensorboard, trackio, and rl_insight.
 - ``trainer.log_val_generations``: The number of logged generation during validation (default ``0``)
+- ``trainer.rollout_data_dir``: Directory to dump training rollout generations as per-step JSONL files (default ``null``, disabled).
+- ``trainer.validation_data_dir``: Directory to dump validation generations as per-step JSONL files (default ``null``, disabled). See :doc:`../advance/rollout_audit` for the JSONL schema and offline auditing workflow.
 - ``trainer.nnodes``: Number of nodes used in the training.
 - ``trainer.n_gpus_per_node``: Number of GPUs per node.
 - ``trainer.save_freq``: The frequency (by iteration) to save checkpoint
