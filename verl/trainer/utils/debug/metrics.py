@@ -117,7 +117,14 @@ def calculate_debug_metrics(data: DataProto) -> dict:
             "training/rollout_logprobs_diff_mean": float("nan"),
         }
 
-    pearson_corrcoef = pearson_correlation_coefficient(actor_probs, rollout_probs, response_mask_bool)
+    # A nonconstant vector correlates exactly with itself, even if exp or corrcoef loses precision.
+    actor_log_probs = actor_old_log_probs[response_mask_bool]
+    rollout_log_probs = rollout_old_log_probs[response_mask_bool]
+    if torch.equal(actor_log_probs, rollout_log_probs) and torch.isfinite(actor_log_probs).all():
+        low, high = torch.aminmax(actor_log_probs)
+        pearson_corrcoef = 1.0 if low != high else float("nan")
+    else:
+        pearson_corrcoef = pearson_correlation_coefficient(actor_probs, rollout_probs, response_mask_bool)
     rollout_probs_diff = calculate_log_prob_diff(actor_probs, rollout_probs, response_mask_bool)
     rollout_logprobs_diff = calculate_log_prob_diff(
         actor_old_log_probs.float(), rollout_old_log_probs.float(), response_mask_bool
