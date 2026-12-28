@@ -304,6 +304,28 @@ class FSDPEngine(BaseEngine):
                     if hasattr(module, attr):
                         delattr(module, attr)
                         logger.info(f"Stripped unused sub-module '{attr}' to reduce memory")
+
+                shared_ve = getattr(self.model_config, "shared_vision_encoder", None)
+                if (
+                    shared_ve is not None
+                    and getattr(shared_ve, "enable", False)
+                    and getattr(shared_ve, "strip_train_vision_tower", True)
+                ):
+                    from verl.experimental.shared_vision_encoder import get_vision_encoder_adapter
+
+                    adapter = get_vision_encoder_adapter(self.model_config.hf_config.model_type)
+                    stripped = adapter.strip_vision_tower(module)
+                    if stripped:
+                        if getattr(shared_ve, "reattach_vision_on_save", True):
+                            module._stripped_vision_tower_info = (
+                                self.model_config.local_path,
+                                self.model_config.hf_config.model_type,
+                            )
+                        logger.info(
+                            "[SharedVisionEncoder] Stripped frozen vision tower %s from FSDP %s model",
+                            stripped,
+                            "ref/forward_only" if self.engine_config.forward_only else "actor",
+                        )
             else:
                 from verl.utils.tensor.model import load_valuehead_model
 
@@ -707,7 +729,14 @@ class FSDPEngine(BaseEngine):
         # and _build_fsdp_module, so self.scaler may not be set.
         scaler = getattr(self, "scaler", None)
 
-        for micro_batch_idx, micro_batch in enumerate(micro_batches):
+        prefetcher = self._maybe_create_shared_ve_prefetcher(micro_batches)
+        mb_iterator = (
+            prefetcher
+            if prefetcher is not None
+            else ((idx, mb, None) for idx, mb in enumerate(micro_batches))
+        )
+
+        for micro_batch_idx, micro_batch, prefetched_embeds in mb_iterator:
             sync_ctx = (
                 nullcontext()
                 if forward_only
@@ -718,24 +747,93 @@ class FSDPEngine(BaseEngine):
             # inside; here every micro-batch forward (and, when training, its backward) becomes a
             # distinguishable "micro_batch<i>" row -- nested under the update loop's "mini_batch<i>"
             # when training, or directly under the stage for log-prob.
-            with ctx, sync_ctx, torch.profiler.record_function(f"micro_batch{micro_batch_idx}"):
-                loss, meta_info = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
+            self._active_prefetched_image_embeds = prefetched_embeds
+            try:
+                with ctx, sync_ctx, torch.profiler.record_function(f"micro_batch{micro_batch_idx}"):
+                    loss, meta_info = self.forward_step(
+                        micro_batch, loss_function=loss_function, forward_only=forward_only
+                    )
 
-                if not forward_only:
-                    if scaler is not None:
-                        scaler.scale(loss).backward()
-                    else:
-                        loss.backward()
-                    if not return_model_output:
-                        # Standard training discards model_output (train_batch pops it); keeping it accumulates
-                        # full-length nested tensors across the mini-batch (∝ ppo_mini_batch * rollout_n) → OOM.
-                        # Specialized callers such as Tinker may opt in when their response requires these outputs.
-                        meta_info.pop("model_output", None)
+                    if not forward_only:
+                        if scaler is not None:
+                            scaler.scale(loss).backward()
+                        else:
+                            loss.backward()
+                        if not return_model_output:
+                            # Standard training discards model_output (train_batch pops it); keeping it accumulates
+                            # full-length nested tensors across the mini-batch (∝ ppo_mini_batch * rollout_n) → OOM.
+                            # Specialized callers such as Tinker may opt in when their response requires these outputs.
+                            meta_info.pop("model_output", None)
+            finally:
+                self._active_prefetched_image_embeds = None
 
             output_lst.append(meta_info)
 
+        if prefetcher is not None and prefetcher.stats.total_refs > 0 and self.rank == 0:
+            st = prefetcher.stats
+            stage_name = (
+                "ref/fwd"
+                if (forward_only and self.engine_config.forward_only)
+                else ("old_lp" if forward_only else "actor")
+            )
+            msg = (
+                f"[SharedVisionEncoder][Path B-1] stage={stage_name} micro_batches={len(micro_batches)} "
+                f"refs={st.total_refs} unique_mb_keys={st.unique_microbatch_keys} dedup={st.dedup_ratio:.2f}x "
+                f"local_cache_hits={st.cache_hits} misses={st.cache_misses} store_fetches={st.store_fetches} "
+                f"store_mb={st.bytes_fetched_from_store / (1024 * 1024):.1f} "
+                f"h2d_mb={st.h2d_unique_bytes / (1024 * 1024):.1f} fetch={st.fetch_time_s:.3f}s"
+            )
+            logger.info(msg)
+
         # postprocess and return
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
+
+    def _get_shared_ve_store_and_cache(self):
+        shared_ve = getattr(self.model_config, "shared_vision_encoder", None)
+        if shared_ve is None or not getattr(shared_ve, "enable", False):
+            return None, None
+        if str(getattr(shared_ve, "storage_mode", "transfer_queue")) != "transfer_queue":
+            return None, None
+
+        cls = FSDPEngine
+        partition = str(getattr(shared_ve, "store_partition", "shared_vision_embeds"))
+        if getattr(cls, "_shared_ve_store_by_partition", None) is None:
+            cls._shared_ve_store_by_partition = {}
+        if partition not in cls._shared_ve_store_by_partition:
+            from verl.experimental.shared_vision_encoder import (
+                LocalEmbeddingCache,
+                TransferQueueEmbeddingStore,
+            )
+
+            max_gb = float(getattr(shared_ve, "worker_cache_max_gb", 4.0))
+            cls._shared_ve_store_by_partition[partition] = (
+                TransferQueueEmbeddingStore(partition_id=partition),
+                LocalEmbeddingCache(max_bytes=int(max_gb * 1024**3)),
+            )
+        return cls._shared_ve_store_by_partition[partition]
+
+    def _maybe_create_shared_ve_prefetcher(self, micro_batches):
+        store, local_cache = self._get_shared_ve_store_and_cache()
+        if store is None or local_cache is None:
+            return None
+        from verl.experimental.shared_vision_encoder import (
+            SharedEmbeddingPrefetcher,
+            extract_microbatch_mm_embed_keys,
+        )
+
+        if not any(extract_microbatch_mm_embed_keys(mb) for mb in micro_batches):
+            return None
+        shared_ve = self.model_config.shared_vision_encoder
+        prefetch_depth = int(getattr(shared_ve, "prefetch_depth", 2))
+        dev_name = get_device_name()
+        prefetch_device = "cpu" if dev_name == "cpu" else f"{dev_name}:{get_device_id()}"
+        return SharedEmbeddingPrefetcher(
+            micro_batches,
+            store=store,
+            local_cache=local_cache,
+            device=prefetch_device,
+            prefetch_depth=prefetch_depth,
+        )
 
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):
         raise NotImplementedError("forward_step must be implemented in subclass")
@@ -1165,6 +1263,51 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         multi_modal_inputs = extract_multi_modal_inputs(micro_batch.get("multi_modal_inputs", []))
         input_ids = micro_batch["input_ids"]
+        if "mm_embed_key" in multi_modal_inputs and "pixel_values" not in multi_modal_inputs:
+            from verl.experimental.shared_vision_encoder import get_vision_encoder_adapter
+
+            embed_keys = multi_modal_inputs.pop("mm_embed_key")
+            image_embeds = getattr(self, "_active_prefetched_image_embeds", None)
+            if image_embeds is None:
+                store, local_cache = self._get_shared_ve_store_and_cache()
+                if store is None:
+                    raise RuntimeError("Received mm_embed_key without active TransferQueueEmbeddingStore")
+                unique_keys = list(dict.fromkeys(embed_keys))
+                resolved = {}
+                missing = []
+                for k in unique_keys:
+                    c = local_cache.get(k) if local_cache is not None else None
+                    if c is not None:
+                        resolved[k] = c
+                    else:
+                        missing.append(k)
+                if missing:
+                    fetched = store.batch_get(missing)
+                    for k, t in fetched.items():
+                        if local_cache is not None:
+                            local_cache.put(k, t)
+                        resolved[k] = t
+                image_embeds = torch.cat([resolved[k] for k in embed_keys], dim=0).to(
+                    device=input_ids.device, non_blocking=True
+                )
+            target_dtype = getattr(self, "_autocast_dtype", None) or self.dtype
+            if target_dtype is not None and image_embeds.dtype != target_dtype:
+                image_embeds = image_embeds.to(dtype=target_dtype)
+            adapter = get_vision_encoder_adapter(self.model_config.hf_config.model_type)
+            multi_modal_inputs["mm_encoder_outputs"] = adapter.build_hf_mm_encoder_outputs(
+                image_embeds, hf_config=self.model_config.hf_config
+            )
+        elif "image_embeds" in multi_modal_inputs and "pixel_values" not in multi_modal_inputs:
+            from verl.experimental.shared_vision_encoder import get_vision_encoder_adapter
+
+            adapter = get_vision_encoder_adapter(self.model_config.hf_config.model_type)
+            target_dtype = getattr(self, "_autocast_dtype", None) or self.dtype
+            image_embeds = multi_modal_inputs.pop("image_embeds").to(device=input_ids.device, non_blocking=True)
+            if target_dtype is not None and image_embeds.dtype != target_dtype:
+                image_embeds = image_embeds.to(dtype=target_dtype)
+            multi_modal_inputs["mm_encoder_outputs"] = adapter.build_hf_mm_encoder_outputs(
+                image_embeds, hf_config=self.model_config.hf_config
+            )
         position_ids = micro_batch["position_ids"]
         pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False)
 

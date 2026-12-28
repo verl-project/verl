@@ -553,6 +553,21 @@ actor_rollout_ref:
       freeze_vision_projection: true
       freeze_language_model: true
       enable_tower_connector_lora: true
+    shared_vision_encoder:
+      _target_: verl.workers.config.SharedVisionEncoderConfig
+      enable: false
+      num_workers: 1
+      device: auto
+      dtype: bfloat16
+      strip_train_vision_tower: true
+      offload_to_cpu: false
+      storage_mode: transfer_queue
+      store_partition: shared_vision_embeds
+      prefetch_depth: 2
+      worker_cache_max_gb: 4.0
+      reattach_vision_on_save: true
+      vllm_ec_transfer: false
+      ec_shared_storage_path: /dev/shm/verl_sve_ec
   hybrid_engine: true
   nccl_timeout: 600
 data:
@@ -814,6 +829,21 @@ critic:
       freeze_vision_projection: true
       freeze_language_model: true
       enable_tower_connector_lora: true
+    shared_vision_encoder:
+      _target_: verl.workers.config.SharedVisionEncoderConfig
+      enable: false
+      num_workers: 1
+      device: auto
+      dtype: bfloat16
+      strip_train_vision_tower: true
+      offload_to_cpu: false
+      storage_mode: transfer_queue
+      store_partition: shared_vision_embeds
+      prefetch_depth: 2
+      worker_cache_max_gb: 4.0
+      reattach_vision_on_save: true
+      vllm_ec_transfer: false
+      ec_shared_storage_path: /dev/shm/verl_sve_ec
 custom_reward_function:
   path: null
   name: null

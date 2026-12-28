@@ -158,11 +158,12 @@ def patch_vlm_mixed_batch_forward(model_class: type, dummy_visual_fn: DummyVisua
         )
 
         if not (has_image or has_video or has_precomputed_mm) and inputs_embeds is None and input_ids is not None:
-            inputs_embeds = self.get_input_embeddings()(input_ids)
-            inputs_embeds = dummy_visual_fn(self, inputs_embeds)
-            input_ids = None
-            if position_ids is None and past_key_values is None:
-                self.rope_deltas = None
+            if getattr(self, "visual", None) is not None:
+                inputs_embeds = self.get_input_embeddings()(input_ids)
+                inputs_embeds = dummy_visual_fn(self, inputs_embeds)
+                input_ids = None
+                if position_ids is None and past_key_values is None:
+                    self.rope_deltas = None
 
         forward_kwargs = dict(kwargs)
         if mm_encoder_outputs is not None:

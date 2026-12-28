@@ -40,28 +40,47 @@ class SingleTurnAgentLoop(AgentLoopBase):
         priority = int(priority)
         messages = list(kwargs["raw_prompt"])
 
-        # 1. extract multimodal inputs from messages
-        multi_modal_data = await self.process_multi_modal_info(messages)
-        images = multi_modal_data.get("images")
-        videos = multi_modal_data.get("videos")
-        audios = multi_modal_data.get("audios")
-        mm_processor_kwargs = self._get_mm_processor_kwargs(audios)
+        precomputed_mm = kwargs.get("__precomputed_mm__")
+        if precomputed_mm is not None:
+            # Shared Vision Encoder fast path: reuse precomputed prompt tokens and visual embeddings.
+            prompt_ids = list(precomputed_mm.prompt_ids)
+            mm_processor_kwargs = precomputed_mm.mm_processor_kwargs
+            mm_processor_output = None
+            use_ec_transfer = bool(precomputed_mm.ec_image_uuids)
+            image_payload = precomputed_mm.to_vllm_image_data(metadata_only=use_ec_transfer)
+            multi_modal_uuids = precomputed_mm.to_vllm_multi_modal_uuids()
+            # When EC transfer carries precomputed embeddings by UUID, omit mm_processor_kwargs
+            # so vLLM uses the client-provided UUID verbatim as mm_hash (has_hash_factors=False).
+            rollout_mm_processor_kwargs = None if use_ec_transfer else mm_processor_kwargs
+            videos = None
+            audios = None
+            multi_modal_data = {"precomputed_mm": precomputed_mm}
+        else:
+            # 1. extract multimodal inputs from messages
+            multi_modal_data = await self.process_multi_modal_info(messages)
+            images = multi_modal_data.get("images")
+            videos = multi_modal_data.get("videos")
+            audios = multi_modal_data.get("audios")
+            mm_processor_kwargs = self._get_mm_processor_kwargs(audios)
 
-        # 2. build the initial prompt with Continuous Token (the only tokenization path).
-        # Multimodal inputs require a VL builder + processor; fail loudly otherwise.
-        self._assert_mm_supported(bool(multi_modal_data))
-        mm_inputs = {}
-        prompt_ids = await self.ct_build_initial_tokens(
-            messages,
-            images=images,
-            videos=videos,
-            audios=audios,
-            mm_inputs_out=mm_inputs,
-        )
+            # 2. build the initial prompt with Continuous Token (the only tokenization path).
+            # Multimodal inputs require a VL builder + processor; fail loudly otherwise.
+            self._assert_mm_supported(bool(multi_modal_data))
+            mm_inputs = {}
+            prompt_ids = await self.ct_build_initial_tokens(
+                messages,
+                images=images,
+                videos=videos,
+                audios=audios,
+                mm_inputs_out=mm_inputs,
+            )
 
-        # Capture the processor features so SGLang can be handed the video (see
-        # AgentLoopBase.build_sglang_video_payload); without this they are computed and dropped.
-        mm_processor_output = self.build_sglang_video_payload(videos, mm_inputs)
+            # Capture the processor features so SGLang can be handed the video (see
+            # AgentLoopBase.build_sglang_video_payload); without this they are computed and dropped.
+            mm_processor_output = self.build_sglang_video_payload(videos, mm_inputs)
+            image_payload = images
+            multi_modal_uuids = None
+            rollout_mm_processor_kwargs = mm_processor_kwargs
 
         # 3. generate sequences
         metrics = {}
@@ -71,11 +90,12 @@ class SingleTurnAgentLoop(AgentLoopBase):
                 request_id=request_id,
                 prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
-                image_data=images,
+                image_data=image_payload,
                 audio_data=audios,
                 video_data=videos,
                 mm_processor_output=mm_processor_output,
-                mm_processor_kwargs=mm_processor_kwargs,
+                mm_processor_kwargs=rollout_mm_processor_kwargs,
+                multi_modal_uuids=multi_modal_uuids,
                 priority=priority,
             )
         if metrics.get("num_preempted") is None:

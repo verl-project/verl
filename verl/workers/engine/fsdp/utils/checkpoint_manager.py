@@ -175,6 +175,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
 
         shard, shard_bytes, total_size = {}, 0, 0
         tmp_shards: list[tuple[str, list[str]]] = []
+        written_names: set[str] = set()
 
         def flush_shard():
             nonlocal shard, shard_bytes
@@ -183,19 +184,32 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             tmp_shards.append((tmp_path, list(shard)))
             shard, shard_bytes = {}, 0
 
+        def add_tensor(name: str, tensor: torch.Tensor):
+            nonlocal shard_bytes, total_size
+            nbytes = tensor.numel() * tensor.element_size()
+            if shard and shard_bytes + nbytes > max_shard_bytes:
+                flush_shard()
+            shard[name] = tensor.detach().contiguous().to("cpu", copy=True)
+            written_names.add(name)
+            shard_bytes += nbytes
+            total_size += nbytes
+
         for name, tensor in weights:
             if name in tied_aliases:
                 continue
             if self.hf_export_dtype is not None and tensor.dtype == torch.float32 and name not in preserved_names:
                 tensor = tensor.to(self.hf_export_dtype)
-            nbytes = tensor.numel() * tensor.element_size()
-            if shard and shard_bytes + nbytes > max_shard_bytes:
-                flush_shard()
-            # Yielded tensors may be views of a buffer the generator overwrites later (EP broadcast),
-            # so copy them out before advancing.
-            shard[name] = tensor.detach().contiguous().to("cpu", copy=True)
-            shard_bytes += nbytes
-            total_size += nbytes
+            add_tensor(name, tensor)
+
+        stripped_info = getattr(unwrap_model, "_stripped_vision_tower_info", None)
+        if stripped_info is not None:
+            from verl.experimental.shared_vision_encoder import iter_reattached_frozen_vision_weights
+
+            base_model_path, model_type = stripped_info
+            for vis_name, vis_tensor in iter_reattached_frozen_vision_weights(
+                base_model_path, model_type, already_written_keys=written_names
+            ):
+                add_tensor(vis_name, vis_tensor)
 
         if shard:
             flush_shard()
