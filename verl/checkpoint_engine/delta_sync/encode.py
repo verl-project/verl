@@ -13,8 +13,8 @@
 # limitations under the License.
 """On-wire schema for delta sync: per-parameter manifest, flush container, checksum.
 
-One layout: a uint8 positions blob (``indices`` encoding -- int32 absolute
-positions, 4 bytes / nnz) plus a parameter-dtype values tensor, described by a
+One layout: a uint8 positions blob (``indices`` encoding -- int32 or int64
+absolute positions) plus a parameter-dtype values tensor, described by a
 per-parameter manifest. Values are sent verbatim in the parameter's dtype.
 """
 
@@ -44,7 +44,7 @@ class DeltaParam:
     shape: list[int]
     pos_start: int
     pos_end: int
-    pos_width: int  # 2 or 4
+    pos_width: int  # 4 or 8 bytes per absolute position
     val_start: int
     val_end: int
 

@@ -758,7 +758,7 @@ def test_hixl_unknown_peer_and_restarted_peer_same_port(hixl_env):
         target1.close()
 
 
-def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
+def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env, monkeypatch):
     fake, HixlEngine = hixl_env
     target = HixlEngine(role="target", host="127.0.0.1")
     initiator = HixlEngine(role="initiator", host="127.0.0.1", xfer_timeout=0.02, orphan_drain_timeout=0.05)
@@ -773,9 +773,6 @@ def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
         assert region.peer in initiator.engine.disconnect_calls
         assert not initiator._orphan_handles
 
-        # Re-register peer, then cancel an in-flight write and verify quiesce() drains it.
-        initiator.add_peer(target.connect_info())
-
         async def _start_and_cancel():
             task = asyncio.create_task(initiator.write_ranges(buf_mem, region, [(0, 0, 256)]))
             while not initiator._active_handles:
@@ -784,11 +781,25 @@ def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
             with pytest.raises(asyncio.CancelledError):
                 await task
 
+        # Cancelled orphan disconnects the stalled peer during quiesce() and drains cleanly.
+        initiator.add_peer(target.connect_info())
+        disconnects_before = len(initiator.engine.disconnect_calls)
         asyncio.run(_start_and_cancel())
         assert len(initiator._orphan_handles) == 1
+        initiator.quiesce(timeout=0.5)
+        assert not initiator._orphan_handles
+        assert len(initiator.engine.disconnect_calls) == disconnects_before + 1
+
+        # If a handle still remains WAITING even after disconnect(), quiesce() fails until terminal.
+        initiator.add_peer(target.connect_info())
+        asyncio.run(_start_and_cancel())
+        assert len(initiator._orphan_handles) == 1
+        orig_disconnect = initiator.engine.disconnect
+        monkeypatch.setattr(initiator.engine, "disconnect", lambda peer, timeout_in_millis=1000: fake.SUCCESS)
         with pytest.raises(RuntimeError, match="still running"):
             initiator.quiesce(timeout=0.01)
 
+        monkeypatch.setattr(initiator.engine, "disconnect", orig_disconnect)
         req = next(iter(initiator._orphan_handles))
         initiator.engine._requests[req] = [fake.TransferStatus.COMPLETED]
         initiator.quiesce(timeout=0.5)
@@ -1547,5 +1558,67 @@ def test_hixl_isolated_visible_devices_keeps_acl_logical_and_selects_physical_ni
         assert json.loads(eng.engine.options["LocalCommRes"])["endpoint_list"] == [
             {"protocol": "roce", "comm_id": "28.42.1.5", "placement": "host"}
         ]
+    finally:
+        eng.close()
+
+
+def test_hixl_auto_port_retries_on_503900_port_conflict(hixl_env, monkeypatch):
+    """Auto-selected HIXL ports retry 503900 conflicts and fall back to Host RoCE on 103900/503900."""
+    fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    monkeypatch.setattr(hixl_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda: ("xscale_0", "28.42.1.5"))
+    orig_init = fake.Hixl.initialize
+
+    def _init_with(ports, fail_pred, **kw):
+        seen: list[str] = []
+        it = iter(ports)
+        monkeypatch.setattr(hixl_mod, "_pick_free_port", lambda _h: next(it))
+
+        def _hook(self, eid, opts):
+            seen.append(eid)
+            err = fail_pred(seen, opts)
+            return err if err is not None else orig_init(self, eid, opts)
+
+        monkeypatch.setattr(fake.Hixl, "initialize", _hook)
+        return seen, HixlEngine(role="target", device="cpu", host="127.0.0.1", **kw)
+
+    # 1. Primary auto_port retries 503900 with fresh ephemeral ports.
+    seen, eng = _init_with([41001, 41002, 41003], lambda s, _: 503900 if len(s) < 3 else None, port=0)
+    try:
+        assert seen == ["127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003"] and eng.port == 41003
+    finally:
+        eng.close()
+
+    # 2. Explicit port remains single-shot on 503900.
+    seen_exp: list[str] = []
+    monkeypatch.setattr(fake.Hixl, "initialize", lambda self, eid, opts: (seen_exp.append(eid), 503900)[1])
+    with pytest.raises(RuntimeError, match="code=503900"):
+        HixlEngine(role="target", device="cpu", host="127.0.0.1", port=42000, comm_mode="comm")
+    assert seen_exp == ["127.0.0.1:42000"]
+
+    # 3. Host-RoCE fallback (103900 -> 503900 -> SUCCESS) also retries auto_port.
+    seen, eng = _init_with(
+        [43001, 43002, 43003],
+        lambda s, o: fake.PARAM_INVALID
+        if "endpoint_list" not in o.get("LocalCommRes", "")
+        else (503900 if len(s) == 2 else None),
+        port=0,
+    )
+    try:
+        assert seen == ["127.0.0.1:43001", "127.0.0.1:43002", "127.0.0.1:43003"]
+        assert eng._host_roce_only is True and eng.port == 43003
+    finally:
+        eng.close()
+
+    # 4. CANN 9.2.1 Ascend 950DT returns 503900 on auto LocalCommRes -> exhaust retries then Host-RoCE fallback.
+    seen, eng = _init_with(
+        range(44001, 44007),
+        lambda _s, o: 503900 if "endpoint_list" not in o.get("LocalCommRes", "") else None,
+        port=0,
+    )
+    try:
+        assert seen == [f"127.0.0.1:{p}" for p in range(44001, 44007)]
+        assert eng._host_roce_only is True and eng.port == 44006
     finally:
         eng.close()

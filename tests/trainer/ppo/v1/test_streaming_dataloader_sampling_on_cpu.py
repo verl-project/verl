@@ -23,7 +23,9 @@ import asyncio
 import threading
 import time
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -947,35 +949,42 @@ def test_reward_failure_filter_preserves_validation(tq_init):
         _clear_partition("val")
 
 
-def test_reward_failure_refill_is_bounded_per_batch(tq_init, partition_id):
-    def produce(failed):
-        spec = PromptSpec(uid=_uid(), status="finished", sessions=2)
-        _produce(partition_id, [spec]).join_and_check()
-        if failed:
-            tq.kv_put(key=_trajectory_key(spec.uid), partition_id=partition_id, tag={"reward_failed": True})
-        return spec.uid
+def _produce_reward_failure(partition_id):
+    spec = PromptSpec(uid=_uid(), status="finished", sessions=2)
+    _produce(partition_id, [spec]).join_and_check()
+    tq.kv_put(key=_trajectory_key(spec.uid), partition_id=partition_id, tag={"reward_failed": True})
 
+
+def test_reward_failure_budget_resets_after_materialization(tq_init, partition_id):
+    refill = FakeRefiller(partition_id, global_steps=1, sessions=2)
+    rb = _make_rb(sync_refill_failed_groups=True, max_reward_failure_groups=1, refill_fn=refill)
+    try:
+        # Two batches in the same global step must each get one replacement.
+        for i in range(2):
+            _produce_reward_failure(partition_id)
+            batch, metrics = _run_sample(rb, global_steps=1, partition_id=partition_id, batch_size=1)
+            assert refill.calls == [1] * (i + 1)
+            assert _uids_of(batch.keys) == {refill.produced_uids[i]}
+            assert metrics["training/reward_failure/evicted_samples"] == 1
+    finally:
+        _clear_partition(partition_id)
+
+
+def test_reward_failure_refill_is_bounded_per_batch(tq_init, partition_id):
     calls = []
 
     def refill(count):
         calls.append(count)
-        assert len(calls) <= 2
-        produce(failed=len(calls) == 2)
+        assert calls == [1]
+        _produce_reward_failure(partition_id)
         return 1
 
     rb = _make_rb(sync_refill_failed_groups=True, max_reward_failure_groups=1, refill_fn=refill)
     try:
-        failed_uid = produce(failed=True)
-        batch, metrics = _run_sample(rb, global_steps=1, partition_id=partition_id, batch_size=1)
-        assert failed_uid not in _uids_of(batch.keys)
-        assert metrics["training/reward_failure/evicted_samples"] == 1
-        assert calls == [1]
-
-        # A new batch gets a fresh budget, but its replacement also fails.
-        produce(failed=True)
+        _produce_reward_failure(partition_id)
         with pytest.raises(RuntimeError, match="max_reward_failure_groups=1"):
             _sample(rb, partition_id, 1)
-        assert calls == [1, 1]
+        assert calls == [1]
     finally:
         _clear_partition(partition_id)
 
@@ -1219,6 +1228,48 @@ def test_sync_dapo_does_not_refill_when_filtered_surplus_leaves_a_full_batch(tq_
         _clear_partition(partition_id)
 
 
+@pytest.mark.parametrize("early_uid", ["A", "C", "D"])
+def test_sync_deterministic_dapo_preserves_next_step_prompts(tq_init, partition_id, early_uid):
+    rb = _make_rb(filter_groups_metric="acc")
+    rb._dispatch_order = defaultdict(dict)
+    source = iter("ABCDEFG")
+    dispatched = []
+    pending = []
+
+    def take(n):
+        return tu.get_tensordict({"uid": [next(source) for _ in range(n)], "index": torch.arange(n)})
+
+    def generate(batch):
+        dispatched.append("".join(batch["uid"]))
+        pending.extend(batch["uid"])
+
+    rb.agent_loop_manager = SimpleNamespace(generate_sequences=generate)
+    rb._refill_exact = lambda n: rb._submit_batch_to_rollout(take(n), partition_id)
+    poll = rb._poll_and_evict
+
+    def poll_with_completions(step, partition):
+        # Finish one prompt a poll early. A's credit must survive until B finishes,
+        # while C's credit must not consume E before D finishes.
+        assert pending, "sampler stalled without any outstanding prompts"
+        ready = [early_uid] if early_uid in pending else pending.copy()
+        specs = []
+        for uid in ready:
+            pending.remove(uid)
+            rewards = [1.0, 1.0] if uid in ("A", "C") else [0.0, 1.0]
+            specs.append(PromptSpec(uid, "finished", sessions=2, global_steps=step, rewards=rewards))
+        _produce(partition, specs).join_and_check()
+        return poll(step, partition)
+
+    rb._poll_and_evict = poll_with_completions
+    try:
+        for step, expected in [(1, "BD"), (2, "EF")]:
+            batch, _, _ = asyncio.run(rb.sample(step, 2, partition_id, prompts=take(2)))
+            assert batch.keys == [_trajectory_key(uid, i) for uid in expected for i in range(2)]
+        assert dispatched == ["AB", "CD", "EF"]
+    finally:
+        _clear_partition(partition_id)
+
+
 def test_sync_dapo_streams_refill_credit_with_bounded_inflight(tq_init, partition_id):
     all_same = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     slow_valid = PromptSpec(uid=_uid(), status="running", sessions=2, rewards=[0.0, 1.0])
@@ -1377,3 +1428,21 @@ def test_register_prompts_marks_pending_groups(tq_init, trainer_mode, persists_f
             assert list(stored["index"]) == [0, 1]
     finally:
         tq.kv_clear(keys=uids, partition_id="train")
+
+
+def test_sync_deterministic_refills_materialize_in_dispatch_order(tq_init, partition_id):
+    rb = _make_rb()
+    rb._dispatch_order = defaultdict(dict)
+    dispatched = []
+    rb.agent_loop_manager = SimpleNamespace(generate_sequences=dispatched.append)
+    prompts = [PromptSpec(uid=_uid(), status="finished", sessions=n) for n in (12, 1, 2)]
+    try:
+        for chunk in (prompts[:2], prompts[2:]):
+            batch = tu.get_tensordict({"uid": [spec.uid for spec in chunk], "index": torch.zeros(len(chunk))})
+            rb._submit_batch_to_rollout(batch, partition_id)
+        assert [b["__dispatch_index__"].tolist() for b in dispatched] == [[0, 1], [2]]
+        _produce(partition_id, list(reversed(prompts))).join_and_check()
+        batch = _sample(rb, partition_id, batch_size=3)
+        assert batch.keys == [key for spec in prompts for key in spec.trajectory_keys]
+    finally:
+        _clear_partition(partition_id)

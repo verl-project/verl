@@ -55,7 +55,8 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
         pip install torchvision==0.25.0+cpu --index-url https://download.pytorch.org/whl/cpu/; \
     fi && \
     # Install vllm-ascend
-    cd vllm-ascend && pip install -r requirements.txt && \
+    cd vllm-ascend && pip install -r requirements.txt \
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly && \
     export COMPILE_CUSTOM_KERNELS=1 && pip install --no-build-isolation --no-deps -v -e . && cd .. && \
     # Install Megatron & MindSpeed
     pip install -e Megatron-LM && \
@@ -98,6 +99,11 @@ RUN git clone --branch release/v0.10.0 --recursive https://github.com/verl-proje
 
 # Show install results
 RUN pip list
+
+# Let Ascend DCMI detect containers without forking during torch_npu import in Ray workers.
+# TODO: Remove this workaround once the Ascend driver includes the upstream fix.
+# https://gitcode.com/cann/driver/issues/296
+RUN touch /.dockerenv
 
 # Setting Default Commands
 CMD ["/bin/bash"]

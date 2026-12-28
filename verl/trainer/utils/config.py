@@ -15,7 +15,7 @@
 
 from typing import Any, Literal, get_args
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from verl.utils.misc.config import omega_conf_to_dataclass
 
@@ -131,34 +131,10 @@ def validate_config(
         use_reference_policy (bool): is ref policy needed
         use_critic (bool): is critic needed
     """
-    # number of GPUs total
+    from verl.trainer.ppo.utils import validate_minibatching_config
+
+    validate_minibatching_config(config)
     n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
-
-    if not config.actor_rollout_ref.actor.use_dynamic_bsz:
-        if config.actor_rollout_ref.actor.strategy == "megatron":
-            model_parallel_size = (
-                config.actor_rollout_ref.actor.megatron.tensor_model_parallel_size
-                * config.actor_rollout_ref.actor.megatron.pipeline_model_parallel_size
-            )
-            assert (
-                n_gpus % (model_parallel_size * config.actor_rollout_ref.actor.megatron.context_parallel_size) == 0
-            ), (
-                f"n_gpus ({n_gpus}) must be divisible by model_parallel_size ({model_parallel_size}) times "
-                f"context_parallel_size ({config.actor_rollout_ref.actor.megatron.context_parallel_size})"
-            )
-            megatron_dp = n_gpus // (
-                model_parallel_size * config.actor_rollout_ref.actor.megatron.context_parallel_size
-            )
-            minimal_bsz = megatron_dp * config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu
-        else:
-            minimal_bsz = n_gpus
-
-        # 1. Check total batch size for data correctness
-        real_train_batch_size = config.data.train_batch_size * config.actor_rollout_ref.rollout.n
-        assert real_train_batch_size % minimal_bsz == 0, (
-            f"real_train_batch_size ({real_train_batch_size}) must be divisible by minimal possible batch size "
-            f"({minimal_bsz})"
-        )
 
     # A helper function to check "micro_batch_size" vs "micro_batch_size_per_gpu"
     # We throw an error if the user sets both. The new convention is "..._micro_batch_size_per_gpu".
@@ -180,6 +156,15 @@ def validate_config(
                     f"[{name}] You have set both '{name}.{param}' AND '{name}.{param_per_gpu}'. Please remove "
                     f"'{name}.{param}' because only '*_{param_per_gpu}' is supported (the former is deprecated)."
                 )
+
+    trainer_mode = OmegaConf.select(config, "trainer.v1.trainer_mode")
+    pool_enabled = bool(OmegaConf.select(config, "actor_rollout_ref.rollout.kv_cache_pool.enabled", default=False))
+    if trainer_mode == "separate_async" and pool_enabled:
+        raise ValueError(
+            "trainer.v1.trainer_mode='separate_async' does not support "
+            "actor_rollout_ref.rollout.kv_cache_pool.enabled=True yet. "
+            "Leave kv_cache_pool disabled, or use trainer_mode 'sync' or 'colocate_async'."
+        )
 
     # Actor validation done in ActorConfig.__post_init__ and validate()
     actor_config = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
@@ -230,9 +215,10 @@ def validate_config(
     lora_rank = lora_config.get("rank", 0)
     if lora_rank <= 0:
         lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
-    if lora_rank > 0 and config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend") == "sharded_nixl":
+    ce_backend = config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend")
+    if lora_rank > 0 and ce_backend == "sharded_p2p":
         raise NotImplementedError(
-            "checkpoint_engine.backend='sharded_nixl' does not support LoRA: its shard export bypasses the "
+            f"checkpoint_engine.backend={ce_backend!r} does not support LoRA: its shard export bypasses the "
             "trainer-side LoRA merge and adapter export"
         )
     if lora_config.get("merge", False):

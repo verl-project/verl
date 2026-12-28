@@ -461,6 +461,27 @@ actor_rollout_ref:
       transfer_backend: nixl
       bootstrap_port: null
       ib_device: null
+    kv_cache_pool:
+      enabled: false
+      extra_config: {}
+      mooncake_master:
+        auto_start: true
+        address: null
+        port: null
+        eviction_high_watermark_ratio: 0.9
+        eviction_ratio: 0.1
+        default_kv_lease_ttl: 60000
+        client_ttl: 120
+        log_output: false
+      mooncake_store:
+        config_path: null
+        protocol: null
+        global_segment_size: 4GB
+        local_buffer_size: 4GB
+        device_name: ''
+      kv_connector:
+        load_async: null
+        save_decode_cache: true
   model:
     _target_: verl.workers.config.HFModelConfig
     path: ~/models/deepseek-llm-7b-chat
@@ -1047,6 +1068,7 @@ trainer:
   device: cuda
   use_v1: true
   v1:
+    mini_batch_mode: fixed_trajectory
     trainer_mode: sync
     sync: {}
     colocate_async:

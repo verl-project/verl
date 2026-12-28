@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Static bucket layout and write planning for the ``sharded_nixl`` checkpoint engine.
+"""Static bucket layout and write planning for the ``sharded_p2p`` checkpoint engine.
 
 Pure planning, no transfers. Every trainer rank exports its local shard of every parameter in
 the same order (``engine.get_per_tensor_param_shard()``), so every rank computes the same
@@ -56,6 +56,7 @@ __all__ = [
     "WriteSlice",
     "align_up",
     "box_local_shape",
+    "build_bucket_layout",
     "clip_segments",
     "contribution_range",
     "contribution_ranges",
@@ -284,6 +285,7 @@ class LayoutBuilder:
 
 
 def build_bucket_layout(entries: Iterable[ParamEntry], bucket_size: int, align: int = DEFAULT_ALIGN) -> BucketLayout:
+    """Pack ``entries`` in stream order into a :class:`BucketLayout` using :class:`LayoutBuilder`."""
     b = LayoutBuilder(bucket_size, align)
     for e in entries:
         b.add(e)
@@ -330,6 +332,43 @@ def expand_fused_moe_entry(
     return [ParamEntry(src_name, shape, dtype, src_name, 0)]
 
 
+def split_indexed_runs_for_expanded(
+    expanded: list[ParamEntry],
+    slot_runs: list[tuple[int, int, int]],
+) -> list[tuple[ParamEntry, list[tuple[int, int, int]]]]:
+    """Clip a 3-D fused-MoE slot's :func:`index_runs` into its expanded per-expert sub-entries.
+
+    ``expanded`` is the sorted, contiguous partition returned by :func:`expand_fused_moe_entry`
+    with ``len(expanded) > 1``. Only sub-entries receiving at least one element from ``slot_runs``
+    are returned, each rebased to ``src_elem_offset=0`` with sub-entry-local
+    ``(hf_elem, value_elem, n)`` runs.
+    """
+    if not slot_runs:
+        return []
+    starts = [e.src_elem_offset for e in expanded]
+    out: dict[int, list[tuple[int, int, int]]] = {}
+    for hf, val, n in slot_runs:
+        run_end = hf + n
+        idx = bisect.bisect_right(starts, hf) - 1
+        if idx < 0:
+            idx = 0
+        while idx < len(expanded):
+            sub = expanded[idx]
+            sub_start = sub.src_elem_offset
+            if sub_start >= run_end:
+                break
+            sub_end = sub_start + sub.numel
+            lo = max(hf, sub_start)
+            hi = min(run_end, sub_end)
+            if lo < hi:
+                out.setdefault(idx, []).append((lo - sub_start, val + (lo - hf), hi - lo))
+            idx += 1
+    return [
+        (ParamEntry(expanded[i].name, expanded[i].shape, expanded[i].dtype, expanded[i].src_name, 0), runs)
+        for i, runs in sorted(out.items())
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Trainer-side contribution range and write planning
 # ---------------------------------------------------------------------------
@@ -354,7 +393,7 @@ def contribution_range(spec: ShardSpec, local_numel: int, itemsize: int) -> Opti
     if place.is_flat_contiguous:
         return place.flat_offset * itemsize, nbytes
     raise NotImplementedError(
-        "sharded_nixl supports only flat-contiguous shards (FSDP2 Shard(0), replicated, HSDP); "
+        "sharded_p2p supports only flat-contiguous shards (FSDP2 Shard(0), replicated, HSDP); "
         f"got local_shape={place.local_shape} global_offset={place.global_offset} full_shape={place.full_shape}"
     )
 
