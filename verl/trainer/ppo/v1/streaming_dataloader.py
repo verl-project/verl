@@ -114,6 +114,7 @@ class StreamingDataloader:
     # Whether train prompt fields are stored under their prompt keys (enabled by async for checkpoint recovery).
     _persist_prompt_fields = False
     input_exhausted: bool = False
+    max_num_gen_batches: int = 0
 
     def __init__(
         self,
@@ -259,6 +260,9 @@ class StreamingDataloader:
             filter_groups.get("max_inflight_gen_batches", 1) if self.filter_groups_metric is not None else 1
         )
         if self.filter_groups_metric is not None:
+            self.max_num_gen_batches = filter_groups.get("max_num_gen_batches", 0)
+            if type(self.max_num_gen_batches) is not int:
+                raise ValueError("max_num_gen_batches must be an integer")
             if not isinstance(self.max_inflight_gen_batches, int) or self.max_inflight_gen_batches <= 0:
                 raise ValueError("max_inflight_gen_batches must be a positive integer")
 
@@ -329,6 +333,8 @@ class StreamingDataloader:
 
         dapo_enabled = partition_id != "val" and self.filter_groups_metric is not None
         acc_metrics: dict = {}
+        # Count rollout submissions, not individual prompt fetches or polling iterations.
+        gen_batches = 1
         refill_credit = 0
         draining = False
 
@@ -351,10 +357,18 @@ class StreamingDataloader:
                 elif not draining:
                     refill_credit += 2 * dapo_count + failed_count
 
-                if not draining and refill_credit > 0:
+                at_limit = 0 < self.max_num_gen_batches <= gen_batches
+                if at_limit and not has_enough and inflight_count == 0:
+                    raise RuntimeError(
+                        f"Sync DAPO exhausted max_num_gen_batches={self.max_num_gen_batches}: "
+                        f"{len(sampleable_keys)} eligible, {batch_size} required."
+                    )
+
+                if not at_limit and not draining and refill_credit > 0:
                     dispatch = self._compute_dapo_dispatch(refill_credit, inflight_count)
                     if dispatch > 0:
                         self._refill_exact(dispatch)
+                        gen_batches += 1
                         refill_credit -= dispatch
                         continue
 

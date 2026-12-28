@@ -1307,3 +1307,132 @@ def test_register_prompts_marks_pending_groups(tq_init, trainer_mode, persists_f
             assert list(stored["index"]) == [0, 1]
     finally:
         tq.kv_clear(keys=uids, partition_id="train")
+
+
+def _limited_dapo(mode, limit):
+    actor = _make_rb(trainer_mode=mode, filter_groups_metric="reward")
+    actor.config = OmegaConf.create(
+        {
+            "data": {"train_batch_size": 2},
+            "trainer": {"v1": {"sampler": {}}},
+            "actor_rollout_ref": {"rollout": {"n": 2}},
+            "algorithm": {"filter_groups": {"max_num_gen_batches": limit}},
+        }
+    )
+    actor._init_refill_policy()
+    return actor
+
+
+def test_sync_dapo_generation_budget():
+    actor = _limited_dapo("sync", 2)
+    dispatched = []
+
+    def refill(n):
+        if sum(dispatched) + n > 4:
+            pytest.fail("dispatched a third batch despite max_num_gen_batches=2")
+        dispatched.append(n)
+        return n
+
+    actor._refill_exact = refill
+    actor._poll_and_evict = lambda *_: (set(), {}, 2, 0)
+    with pytest.raises(RuntimeError, match="max_num_gen_batches"):
+        asyncio.run(actor._execute_sample(1, 2, "train", None))
+    assert dispatched == [2, 2]
+
+
+@pytest.mark.parametrize("mode", ["colocate_async", "separate_async"])
+def test_async_dapo_ignores_sync_generation_limit(mode):
+    actor = _limited_dapo(mode, 1)
+    actor._refill_exact = lambda n: n
+    assert actor._refill_to_watermark() == 4
+
+
+def test_sync_dapo_limit_with_real_queue(tq_init):
+    actor = _limited_dapo("sync", 2)
+    actor.filter_groups_metric = "acc"
+    refiller = FakeRefiller("train", global_steps=1, sessions=2, rewards=[0.0, 0.0])
+    actor._refill_exact = refiller
+
+    async def sample():
+        with pytest.raises(RuntimeError, match="max_num_gen_batches"):
+            await asyncio.wait_for(actor.sample(1, 2, "train"), timeout=10)
+
+    try:
+        asyncio.run(sample())
+        assert sum(refiller.calls) == 4
+    finally:
+        _clear_partition("train")
+
+
+@pytest.mark.parametrize("limit", [0, -1, 2])
+def test_sync_dapo_last_generation_can_succeed(tq_init, limit):
+    actor = _limited_dapo("sync", limit)
+    actor.filter_groups_metric = "acc"
+    refiller = FakeRefiller("train", global_steps=1, sessions=2, rewards=[1.0, 1.0])
+
+    def refill(count):
+        if refiller.calls:
+            refiller.rewards = [0.0, 1.0]
+        return refiller(count)
+
+    actor._refill_exact = refill
+    try:
+        batch, metrics = _run_sample(actor, global_steps=1, partition_id="train", batch_size=2)
+        assert len(_uids_of(batch.keys)) == 2
+        assert metrics["training/filter_groups/evicted_samples"] == 2
+        assert refiller.calls == [2, 2]
+    finally:
+        _clear_partition("train")
+
+
+def test_sync_dapo_drains_pending_at_limit():
+    actor = _limited_dapo("sync", 1)
+    calls = []
+    actor._refill_exact = calls.append
+    actor._maybe_log_progress = lambda *_: None
+
+    def poll(*args):
+        if not actor.pending_keys["train"]:
+            actor.pending_keys["train"].add("last")
+            return set(), {}, 1, 0
+        actor.pending_keys["train"].clear()
+        return {"last"}, {}, 0, 0
+
+    actor._poll_and_evict = poll
+    with pytest.raises(RuntimeError, match="1 eligible, 2 required"):
+        asyncio.run(asyncio.wait_for(actor.sample(1, 2, "train"), timeout=5))
+    assert calls == [2]
+
+
+def test_sync_dapo_partial_refill_counts_as_one_batch():
+    actor = _limited_dapo("sync", 2)
+    calls = []
+
+    def refill(n):
+        calls.append(n)
+        assert len(calls) <= 2
+
+    actor._refill_exact = refill
+    actor._poll_and_evict = lambda *_: ({"ready"}, {}, 0, 1)
+    for step in (1, 2):
+        calls.clear()
+        with pytest.raises(RuntimeError, match="max_num_gen_batches"):
+            asyncio.run(actor._execute_sample(step, 2, "train", None))
+        assert calls == [2, 1]
+
+
+@pytest.mark.parametrize("limit", [True, 1.5, "2"])
+def test_sync_dapo_rejects_invalid_generation_limit(limit):
+    with pytest.raises(ValueError, match="max_num_gen_batches"):
+        _limited_dapo("sync", limit)
+
+
+def test_sync_dapo_generation_limit_does_not_filter_validation(tq_init):
+    actor = _limited_dapo("sync", 1)
+    group = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
+    _produce("val", [group]).join_and_check()
+    try:
+        batch, _ = _run_sample(actor, global_steps=1, partition_id="val", batch_size=1)
+        assert _uids_of(batch.keys) == {group.uid}
+    finally:
+        _clear_partition("val")

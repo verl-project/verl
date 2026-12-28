@@ -189,7 +189,7 @@ class PPOTrainer(ABC):
             "after sampling."
         )
         max_num_gen_batches = filter_groups.get("max_num_gen_batches", 0)
-        if max_num_gen_batches > 0:
+        if self.trainer_mode != "sync" and max_num_gen_batches > 0:
             logger.warning(
                 "algorithm.filter_groups.max_num_gen_batches=%s is ignored by the built-in V1 dataloader; "
                 "use max_inflight_gen_batches to bound concurrent Sync DAPO generation.",
