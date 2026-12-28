@@ -45,14 +45,24 @@ def calculate_token_list_diff(tensor1: torch.Tensor, tensor2: torch.Tensor, mask
     return diff_counts
 
 
-def pearson_correlation_coefficient(tensor1: torch.Tensor, tensor2: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    # implemention of https://arxiv.org/pdf/2506.13585
+def pearson_correlation_coefficient(
+    tensor1: torch.Tensor, tensor2: torch.Tensor, mask: torch.Tensor, *, from_log_probs: bool = False
+) -> float:
+    """Compute masked Pearson correlation, optionally converting logprobs to probabilities."""
     if tensor1.shape != tensor2.shape or mask.shape != tensor1.shape or mask.shape != tensor2.shape:
         return 0
     mt1 = torch.masked_select(tensor1, mask)
     mt2 = torch.masked_select(tensor2, mask)
+    if mt1.numel() < 2:
+        return float("nan")
+    # Check equality before exp can round distinct logprobs to the same probability.
+    if torch.equal(mt1, mt2) and torch.isfinite(mt1).all():
+        low, high = torch.aminmax(mt1)
+        return 1.0 if low != high else float("nan")
+    if from_log_probs:
+        mt1, mt2 = mt1.exp(), mt2.exp()
     result = torch.corrcoef(torch.stack([mt1, mt2], dim=0))
-    return result[0][1].detach().item()
+    return float(result[0, 1].detach())
 
 
 def calculate_log_prob_diff(log_probs1: torch.Tensor, log_probs2: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -117,14 +127,9 @@ def calculate_debug_metrics(data: DataProto) -> dict:
             "training/rollout_logprobs_diff_mean": float("nan"),
         }
 
-    # A nonconstant vector correlates exactly with itself, even if exp or corrcoef loses precision.
-    actor_log_probs = actor_old_log_probs[response_mask_bool]
-    rollout_log_probs = rollout_old_log_probs[response_mask_bool]
-    if torch.equal(actor_log_probs, rollout_log_probs) and torch.isfinite(actor_log_probs).all():
-        low, high = torch.aminmax(actor_log_probs)
-        pearson_corrcoef = 1.0 if low != high else float("nan")
-    else:
-        pearson_corrcoef = pearson_correlation_coefficient(actor_probs, rollout_probs, response_mask_bool)
+    pearson_corrcoef = pearson_correlation_coefficient(
+        actor_old_log_probs, rollout_old_log_probs, response_mask_bool, from_log_probs=True
+    )
     rollout_probs_diff = calculate_log_prob_diff(actor_probs, rollout_probs, response_mask_bool)
     rollout_logprobs_diff = calculate_log_prob_diff(
         actor_old_log_probs.float(), rollout_old_log_probs.float(), response_mask_bool
