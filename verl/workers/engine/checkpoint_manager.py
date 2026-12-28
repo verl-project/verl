@@ -114,10 +114,20 @@ class BaseCheckpointManager:
         return getattr(self.checkpoint_config, "save_lora_only", False)
 
     @staticmethod
-    def is_lora_only_state_dict(state_dict: dict) -> bool:
-        if not state_dict:
+    def _is_lora_token_key(key: str) -> bool:
+        # PEFT stores one Parameter per adapter, alongside the frozen base_layer.
+        return key.rpartition(".")[0].endswith(".token_adapter.trainable_tokens_delta")
+
+    @classmethod
+    def _is_lora_adapter_key(cls, key: str) -> bool:
+        return "lora_" in key or ".adapter_" in key or cls._is_lora_token_key(key)
+
+    @classmethod
+    def is_lora_only_state_dict(cls, state_dict: dict) -> bool:
+        # Extra token rows alone must not opt a checkpoint into non-strict loading.
+        if not state_dict or not all(cls._is_lora_adapter_key(k) for k in state_dict):
             return False
-        return all("lora_" in k or ".adapter_" in k for k in state_dict)
+        return any(not cls._is_lora_token_key(k) for k in state_dict)
 
     @property
     def should_load_model(self) -> bool:

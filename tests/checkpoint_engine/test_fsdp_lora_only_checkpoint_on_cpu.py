@@ -47,6 +47,16 @@ class TestBaseCheckpointManagerLoraOnly:
         mgr = self._make_manager(checkpoint_config={"save_lora_only": True})
         assert mgr.should_save_lora_only is True
 
+    def test_trainable_token_rows_need_a_lora_adapter(self):
+        rows = "model.embed_tokens.token_adapter.trainable_tokens_delta.default"
+        base = "model.embed_tokens.token_adapter.base_layer.weight"
+        lora = "model.q_proj.lora_A.default.weight"
+
+        assert BaseCheckpointManager.is_lora_only_state_dict({lora: None, rows: None})
+        assert not BaseCheckpointManager.is_lora_only_state_dict({rows: None})
+        assert not BaseCheckpointManager.is_lora_only_state_dict({lora: None, rows: None, base: None})
+        assert not BaseCheckpointManager.is_lora_only_state_dict({lora: None, rows + ".weight": None})
+
     def test_is_lora_only_state_dict_empty(self):
         assert BaseCheckpointManager.is_lora_only_state_dict({}) is False
 
@@ -207,6 +217,51 @@ class TestFSDPCheckpointManagerLoraOnly:
 
         assert model_after._fsdp_wrapped_module.base_weight.item() == 99.0
         assert model_after._fsdp_wrapped_module.lora_A_weight.item() == 0.5
+
+    @pytest.mark.parametrize("tied", [False, True])
+    def test_trainable_token_rows_round_trip(self, tmp_path, tied):
+        import torch
+        from peft import LoraConfig, get_peft_model
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        def make_model():
+            config = LlamaConfig(
+                vocab_size=32,
+                hidden_size=16,
+                intermediate_size=32,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                tie_word_embeddings=tied,
+            )
+            adapter = LoraConfig(r=2, target_modules=["q_proj"], trainable_token_indices=[7, 11])
+            return get_peft_model(LlamaForCausalLM(config), adapter)
+
+        model = make_model()
+        rows = model.get_input_embeddings().token_adapter.trainable_tokens_delta["default"]
+        with torch.no_grad():
+            rows.fill_(0.25)
+        writer = self._make_fsdp_manager({"save_lora_only": True, "save_contents": ["model"]}, model=model)
+        writer.save_checkpoint(local_path=str(tmp_path), global_step=1)
+
+        shard = tmp_path / "model_world_size_1_rank_0.pt"
+        state = torch.load(shard, weights_only=True)
+        assert set(state) == {k for k, p in model.named_parameters(remove_duplicate=False) if p.requires_grad}
+
+        restored = make_model()
+        embeddings = restored.get_input_embeddings()
+        frozen_row = embeddings(torch.tensor([3])).detach().clone()
+        reader = self._make_fsdp_manager({"load_contents": ["model"]}, model=restored)
+        reader.load_checkpoint(local_path=str(tmp_path))
+        torch.testing.assert_close(embeddings(torch.tensor([7, 11])), rows)
+        torch.testing.assert_close(embeddings(torch.tensor([3])), frozen_row)
+
+        if tied:
+            torch.testing.assert_close(restored.get_output_embeddings().weight[[7, 11]], rows)
+
+        # Older adapter-only shards kept the projections but discarded the learned rows.
+        torch.save({k: v for k, v in state.items() if "lora_" in k}, shard)
+        with pytest.raises(ValueError, match="trainable token"):
+            reader.load_checkpoint(local_path=str(tmp_path))
 
     def test_load_full_checkpoint_still_works(self, tmp_path):
         model = _FakeFSDPModel(has_lora=True)
