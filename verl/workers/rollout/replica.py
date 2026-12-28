@@ -510,10 +510,11 @@ class RolloutReplica(ABC):
     def _create_standalone_worker_group(self, master_addr: str, master_port: str) -> None:
         """Create the checkpoint-engine worker group of this standalone replica on its resource pool.
 
-        The constructor only submits the worker actors' creation; it does make
-        synchronous Ray state queries (the node and placement-group tables), so
-        it runs off the caller's event loop. A restart calls it again to
-        respawn the workers on the pool the replica already owns.
+        The constructor only submits the worker actors' creation, but it does make
+        synchronous Ray state queries (the node and placement-group tables). The
+        first launch calls it directly, on the manager's loop, before any client
+        exists; a restart runs it on a thread to respawn the workers on the pool
+        the replica already owns.
         """
         # These workers share each bundle's device with the rollout engine's own workers. Where a
         # device cannot be shared between processes (TPU), they must not claim it.
@@ -702,8 +703,8 @@ class RolloutReplica(ABC):
         only case that gets a thread; none of these waits is given up on a
         timeout, so no thread is left behind here. That addr/port fetch is
         unbounded: it completes once the bundle's CPU is free. A replica whose
-        bundle never frees stays RESTARTING, a state the supervisor neither
-        probes nor counts as unavailable (a known limit).
+        bundle never frees stays RESTARTING, a state the supervisor does not
+        probe (a known limit).
 
         ``weight_source`` is the checkpoint cold-start source: it rides the
         launch chain; backends without restart support keep the

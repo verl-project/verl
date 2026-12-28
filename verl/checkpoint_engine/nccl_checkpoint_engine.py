@@ -314,7 +314,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 send or relay weights; ranks at or above it consume them.
             group_generation: rollout fault-tolerance fencing generation — when set,
                 this worker joins the derived fenced name (``{base}_ft_g{N}``)
-                so a membership change or a sync retry forces a fresh group.
+                so a membership change forces a fresh group.
                 ``None`` keeps current behavior.
         """
         self.num_senders = num_senders
@@ -328,7 +328,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
         if group_generation:
             fenced_name = f"{self._base_group_name}_ft_g{group_generation}"
             if self.group_name != fenced_name and collective.is_group_initialized(self.group_name):
-                # Generation changed (membership or retry): destroy the
+                # Generation changed: destroy the
                 # previous group so the rename cannot leak communicators.
                 try:
                     collective.destroy_collective_group(self.group_name)

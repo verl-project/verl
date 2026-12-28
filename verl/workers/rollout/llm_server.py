@@ -38,7 +38,6 @@ from verl.utils.logger.logging_utils import update_prometheus_config_async
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout.fault_tolerance import (
-    CONVICTED_MEMBER_POLL_S,
     EngineRecovery,
     is_engine_failure,
     make_engine_recovery,
@@ -663,9 +662,8 @@ class LLMServerManager:
     _fatal_error: str | None = None
     """Set once rollout.fault_tolerance has given up on every replica of the
     standalone pool. From then on a request to the pool fails at once with the
-    reason, instead of waiting for a server that cannot come back, the next
-    weight update fails instead of running, and a trainer waiting for samples
-    fails when it reads the reason (``sample_wait_verdict``)."""
+    reason, instead of waiting for a server that cannot come back, and the next
+    weight update fails instead of running."""
 
     def __init__(
         self,
@@ -875,17 +873,6 @@ class LLMServerManager:
         pool fail at once from now on, and its next weight update fails instead
         of running — the job-level fail-closed paths."""
         self._fatal_error = message
-
-    def sample_wait_verdict(self) -> Optional[str]:
-        """Why a trainer waiting for samples must give up, or ``None`` while its wait
-        can still end: the pool's fatal error (every replica DEAD), or every replica
-        unavailable for the supervisor's grace window with no weight sync in flight.
-        The trainer reads this while it waits; nothing here looks at the trainer."""
-        if self._fatal_error is not None:
-            return self._fatal_error
-        if self.fault_supervisor is None:
-            return None
-        return self.fault_supervisor.unavailable_grace_expired()
 
     async def weight_sync_succeeded(self, global_steps: Optional[int] = None) -> None:
         """Weight-sync completion: the notification that a sync installing
@@ -1364,73 +1351,26 @@ class LLMServerManager:
             await asyncio.gather(*[replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
             await finish_replicas_after_drain(pool.replicas, "sleep_engines")
 
+    def _reached_replicas(self, name: str) -> list[RolloutReplica]:
+        """The replicas a pool call reaches: every replica of the pool, or, for the
+        standalone pool under ``rollout.fault_tolerance``, those a weight update can
+        use. A replica that is being restarted must not stop the others from being
+        aborted, released or resumed."""
+        replicas = self._pool(name).replicas
+        supervisor = self.fault_supervisor
+        if name != self.STANDALONE_POOL or supervisor is None:
+            return replicas
+        return [replica for replica in replicas if supervisor.is_syncable(replica)]
+
     async def _call_pool(self, name: str, method: str, **kwargs) -> None:
-        """Run an async replica method on every replica of a pool.
-
-        Under ``rollout.fault_tolerance`` the standalone pool only reaches the
-        replicas a weight update can use: a replica that is being restarted
-        must not stop the others from being aborted, released or resumed. A
-        failure on a replica that is reached fails the call, as it does without
-        fault tolerance; a replica that is convicted while the call is pending
-        is dropped from it instead (see :meth:`_call_replica`).
-        """
-        replicas = self._pool(name).replicas
-        supervisor = self.fault_supervisor
-        if name != self.STANDALONE_POOL or supervisor is None:
-            await asyncio.gather(*[getattr(replica, method)(**kwargs) for replica in replicas])
-            return
-        reached = [replica for replica in replicas if supervisor.is_syncable(replica)]
-        await asyncio.gather(*[self._call_replica(replica, method, **kwargs) for replica in reached])
-
-    async def _call_replica(self, replica: RolloutReplica, method: str, **kwargs) -> None:
-        """Run an async method on one replica of the supervised standalone pool.
-
-        The call is polled rather than awaited, so that a replica convicted
-        while it is pending is dropped: its engine is gone, so it would
-        otherwise hold the call, and the weight sync behind it, until the
-        trainer's bound runs out. This holds for every pool call, weight-sync
-        or not. A replica convicted as a member of the sync in flight is held
-        ISOLATED until that sync ends, so the poll always sees it; one
-        convicted outside a sync may be RESTARTING by the next poll, and a
-        call pending on it then fails as it does without the poll.
-        """
-        call = asyncio.ensure_future(getattr(replica, method)(**kwargs))
-        try:
-            while True:
-                done, _ = await asyncio.wait({call}, timeout=CONVICTED_MEMBER_POLL_S)
-                if done:
-                    call.result()
-                    return
-                if self.fault_supervisor.is_convicted(replica):
-                    logger.warning(
-                        "replica %s: dropped from %s — convicted while the call was pending",
-                        replica.replica_rank,
-                        method,
-                    )
-                    return
-        finally:
-            call.cancel()  # nothing once the call has ended; ends the local wait if the caller is cancelled
-
-    async def _finish_pool_after_drain(self, name: str, finish_method: str) -> None:
-        """Drain every replica of a pool, disconnect its KV peers, then run ``finish_method``.
-
-        Without ``rollout.fault_tolerance`` this is :func:`finish_replicas_after_drain`. With it
-        each step reaches only the replicas a weight update can use, one replica at a time, so a
-        replica convicted while a step is pending on it is dropped from that step (see
-        :meth:`_call_replica`) and the others still drain, disconnect and finish.
-        """
-        replicas = self._pool(name).replicas
-        supervisor = self.fault_supervisor
-        if name != self.STANDALONE_POOL or supervisor is None:
-            await finish_replicas_after_drain(replicas, finish_method)
-            return
-        reached = [replica for replica in replicas if supervisor.is_syncable(replica)]
-        for step in ("drain_requests", "disconnect_kv_transfer_peers", finish_method):
-            await asyncio.gather(*[self._call_replica(replica, step) for replica in reached if hasattr(replica, step)])
+        """Run an async replica method on every replica a pool call reaches
+        (:meth:`_reached_replicas`). A failure on a replica that is reached fails
+        the call, as it does without fault tolerance."""
+        await asyncio.gather(*[getattr(replica, method)(**kwargs) for replica in self._reached_replicas(name)])
 
     async def sleep_pool(self, name: str) -> None:
         """Sleep the engines of a pool: free weight and KV cache device memory."""
-        await self._finish_pool_after_drain(name, "sleep_engines")
+        await finish_replicas_after_drain(self._reached_replicas(name), "sleep_engines")
 
     async def wake_up_pool(self, name: str) -> None:
         """Wake the engines of a pool: recover KV cache and weights device memory."""
@@ -1451,7 +1391,7 @@ class LLMServerManager:
 
     async def release_kv_cache_pool(self, name: str) -> None:
         """Release only the KV cache memory of a pool, keeping its model weights in place."""
-        await self._finish_pool_after_drain(name, "release_kv_cache_engines")
+        await finish_replicas_after_drain(self._reached_replicas(name), "release_kv_cache_engines")
 
     async def resume_kv_cache_pool(self, name: str) -> None:
         """Restore the KV cache memory of a pool after a weight sync."""
@@ -1475,20 +1415,9 @@ class LLMServerManager:
         targets = collect_rollout_pool_targets(await supervisor.probe_syncable_replicas())
         return replace(targets, group_generation=self._group_generation, fatal_error=self._fatal_error)
 
-    def issued_member_convicted(self, name: str) -> bool:
-        """Whether a replica the pool issued for its in-flight weight sync has been
-        convicted since, so that the sync can stop waiting on it.
-
-        Read-only: unlike the sync entry it runs no detection round and leaves
-        the in-flight bookkeeping alone."""
-        supervisor = self.fault_supervisor
-        if name != self.STANDALONE_POOL or supervisor is None:
-            return False
-        return supervisor.issued_member_convicted()
-
     async def pool_fault_tolerance(self, name: str) -> bool:
         """Whether the pool runs rollout.fault_tolerance, in which case a weight
-        update of it waits and retries around failed replicas.
+        update of it reaches the replicas the pool offers.
 
         The mode is fixed when the pool is created, so a weight update asks once
         and need not read the rollout config itself."""

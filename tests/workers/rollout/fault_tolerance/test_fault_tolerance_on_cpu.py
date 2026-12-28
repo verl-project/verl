@@ -417,8 +417,7 @@ def test_fault_tolerance_disabled_keeps_current_behavior():
 def test_a_fatal_pool_fails_a_request_at_once():
     """Once rollout fault tolerance has given up on every replica, a request fails with the
     reason as soon as it asks for a server, instead of spending its recovery window on a
-    server that cannot come back. A trainer waiting for samples reads the same reason back
-    through the manager actor."""
+    server that cannot come back."""
     ray.init(ignore_reinit_error=True)
 
     class _Manager(LLMServerManager):
@@ -428,26 +427,12 @@ def test_a_fatal_pool_fails_a_request_at_once():
         manager = await _Manager.create(config=_client_config())
         client = LLMServerClient(config=_client_config(), load_balancer_handle=manager)
         ray.get(manager.mark_fatal.remote("all rollout replicas are DEAD"))
-        assert ray.get(manager.sample_wait_verdict.remote()) == "all rollout replicas are DEAD"
 
         with pytest.raises(RuntimeError, match="fatal state: all rollout replicas are DEAD"):
             await asyncio.wait_for(client.generate("req", prompt_ids=[1], sampling_params={}), timeout=30)
         ray.kill(manager)
 
     asyncio.run(scenario())
-
-
-def test_the_manager_tells_a_waiting_trainer_why_it_must_give_up():
-    """A trainer waiting for samples reads one answer: the fatal flag first, then the
-    supervisor's unavailable window, and nothing without a supervisor."""
-    unavailable = "all rollout replicas have been unavailable for over 300s"
-    window = SimpleNamespace(unavailable_grace_expired=lambda: unavailable)
-    manager = SimpleNamespace(_fatal_error=None, fault_supervisor=None)
-    assert LLMServerManager.sample_wait_verdict(manager) is None
-    manager.fault_supervisor = window
-    assert LLMServerManager.sample_wait_verdict(manager) == unavailable
-    manager._fatal_error = "all rollout replicas are DEAD"
-    assert LLMServerManager.sample_wait_verdict(manager) == "all rollout replicas are DEAD"
 
 
 def test_raised_engine_failure_is_replayed_like_the_receipt():
@@ -1004,34 +989,6 @@ class TestDetection:
         assert supervisor.get_state("0") is ReplicaRuntimeState.COLD_START
         assert manager._group_generation == 1
 
-    @pytest.mark.parametrize("ends_with", ["its completion notification", "the in-flight bound"])
-    def test_a_member_of_the_sync_in_flight_restarts_only_after_it(self, ends_with):
-        """A restart kills the replica's weight-sync workers, which may sit in a collective while
-        the sync is in flight: a member convicted meanwhile is fenced at once but restarted only
-        after the sync has ended."""
-        dead = EngineDeadError("engine core died")
-        replica = _ProbeReplica(0, [None, dead, dead])  # healthy when the sync targets were taken
-        isolated = []
-        supervisor, _ = self._supervisor([replica], isolated)
-
-        async def scenario():
-            assert await supervisor.probe_syncable_replicas() == [replica]
-            await supervisor.detect_faults()  # it dies inside the sync: proven, so convicted now
-            await asyncio.gather(*supervisor._recovery_tasks)
-            assert (replica.restarts, supervisor.get_state("0")) == (0, ReplicaRuntimeState.ISOLATED)
-            assert supervisor.issued_member_convicted() and supervisor.is_convicted(replica)  # what the sync waits read
-
-            if ends_with == "the in-flight bound":  # no completion notification ever comes
-                supervisor._weight_sync_issued_at -= ft_module._WEIGHT_SYNC_IN_FLIGHT_CAP_S + 1.0
-            else:
-                await supervisor.weight_sync_succeeded(12)
-            await supervisor.detect_faults()  # a polling round retries the fenced replica
-            await asyncio.gather(*supervisor._recovery_tasks)
-            assert (replica.restarts, supervisor.get_state("0")) == (1, ReplicaRuntimeState.COLD_START)
-            assert not supervisor.issued_member_convicted()  # the rebuilt replica is no conviction
-
-        asyncio.run(scenario())
-
     def test_the_update_entry_round_fences_out_a_replica_that_just_died(self):
         released = {}
 
@@ -1091,42 +1048,5 @@ class TestDetection:
             await stale
             await asyncio.gather(*supervisor._recovery_tasks)
             assert (replica.restarts, supervisor.get_state("0")) == (1, ReplicaRuntimeState.COLD_START)
-
-        asyncio.run(scenario())
-
-    def test_the_unavailable_grace_is_reported_to_a_starved_trainer_and_never_marks_fatal(self):
-        """Every replica COLD_START or DEAD with no weight sync in flight opens the grace
-        window, and an in-flight sync keeps it closed. Once the window has elapsed the
-        supervisor reports why a trainer waiting for samples must give up — and nothing
-        else: a trainer that is mid-step recovers those replicas at its next weight sync,
-        so the pool is never marked fatal here. A pool that recovered in between is never
-        reported, not even before a polling round has seen the recovery."""
-        replica = _ProbeReplica(0, [None])
-        supervisor, manager = self._supervisor([replica], [])
-        supervisor._states["0"] = ReplicaRuntimeState.COLD_START
-
-        async def scenario():
-            await supervisor.detect_faults()
-            assert supervisor.unavailable_grace_expired() is None  # the window has just opened
-
-            supervisor._last_issued_syncable_keys = {"0"}  # a weight sync in flight closes it
-            supervisor._weight_sync_issued_at = time.monotonic()
-            await supervisor.detect_faults()
-            assert supervisor._unavailable_since is None
-
-            supervisor._last_issued_syncable_keys = None
-            supervisor._weight_sync_issued_at = None
-            await supervisor.detect_faults()
-            supervisor._unavailable_since -= ft_module._UNAVAILABLE_GRACE_S + 1.0
-            await supervisor.detect_faults()
-            assert "unavailable" in supervisor.unavailable_grace_expired()
-            assert manager._fatal_error is None
-
-            # A replica that recovered since closes the window at once, before any polling
-            # round has seen it; the next outage starts a fresh window.
-            supervisor._states["0"] = ReplicaRuntimeState.SERVING
-            assert supervisor.unavailable_grace_expired() is None
-            supervisor._states["0"] = ReplicaRuntimeState.COLD_START
-            assert supervisor.unavailable_grace_expired() is None
 
         asyncio.run(scenario())

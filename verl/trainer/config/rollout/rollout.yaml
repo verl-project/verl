@@ -393,17 +393,13 @@ fault_tolerance:
   # argument; a load-balancer plugin without remove_server_if_current removes
   # servers unconditionally; node failures are not recovered (a replica is
   # relaunched on its original node); a replica that dies during a weight
-  # transfer is left out of the retried sync. The job fails instead of waiting
-  # forever for samples when the supervisor finds every replica DEAD, or finds
-  # every replica unavailable (waiting for a weight sync, or DEAD) with no sync
-  # in flight for over 300s; a trainer that keeps stepping is not affected and
-  # recovers those replicas at its next weight sync (see weight_source). Only
-  # a trainer that is waiting for samples acts on it, and it finds out within
-  # 2 minutes. A sync counts as in flight until the trainer reports that it
-  # completed, for at most 50 minutes. A rebuild depends on Ray's state API,
-  # which the head node's dashboard serves: it confirms through it that the old
-  # server actors are gone. The rollout manager actor is not pinned to a node,
-  # so on more than one node start the head with --dashboard-host=0.0.0.0
+  # transfer fails the job, as a weight sync is never retried. A trainer that
+  # waits for samples is left alone: it waits as it does without fault
+  # tolerance, even when every replica is DEAD or waiting for a weight sync
+  # (see weight_source). A rebuild depends on Ray's state API, which the head
+  # node's dashboard serves: it confirms through it that the old server actors
+  # are gone. The rollout manager actor is not pinned to a node, so on more
+  # than one node start the head with --dashboard-host=0.0.0.0
   # (docs/start/multinode.rst); otherwise a killed replica goes DEAD without
   # being rebuilt and the job continues on the survivors.
   enabled: false

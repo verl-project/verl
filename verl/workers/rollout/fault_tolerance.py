@@ -32,11 +32,7 @@ path that predates this module). Rules for any change to this module:
   instead of freezing the loop.
 - Stay inside the rollout side. The module neither calls into the trainer nor hooks its
   loops; what a weight update needs from it (the syncable replicas, the fencing
-  generation, the fatal flag) travels with the pool's weight-transfer targets, and what
-  a trainer waiting for samples needs (``LLMServerManager.sample_wait_verdict``: the
-  fatal flag, or the unavailable window) is read back through the manager, as is whether
-  a replica a weight sync was issued to has been convicted since
-  (``LLMServerManager.issued_member_convicted``). Reading a
+  generation, the fatal flag) travels with the pool's weight-transfer targets. Reading a
   documented trainer config key is fine: the cold start takes its checkpoint directory
   from ``trainer.default_local_dir``.
 """
@@ -65,8 +61,8 @@ logger = logging.getLogger(__name__)
 
 # ── Internal tunables (exposed knobs live in RolloutFaultToleranceConfig) ──────────
 
-# Bound for the replica calls that do not reach the engine: the best-effort abort of an
-# isolated replica and the resume of a falsely convicted one.
+# Bound for the replica call that does not reach the engine: the best-effort abort of an
+# isolated replica.
 PROBE_TIMEOUT_S = 10.0
 
 # Bound for the step of one process-death probe sent to a replica's node (see
@@ -106,7 +102,7 @@ _HEALTH_PROBE_TIMEOUT_S = _GENERATE_PROBE_TIMEOUT_S + 5.0
 
 # Bound for the update_weights-entry detection round (see
 # ReplicaFaultSupervisor.probe_syncable_replicas): a round that overruns falls
-# back to the last replica states — the commit watchdog remains the backstop.
+# back to the last replica states; a replica that died meanwhile fails the sync itself.
 _ENTRY_ROUND_TIMEOUT_S = 30.0
 
 # Bound for re-pointing the metrics targets after a recovery (``_refresh_metrics``). The
@@ -117,24 +113,6 @@ _METRICS_REFRESH_TIMEOUT_S = 30.0
 # Upper bound for the step of the checkpoint cold-start locate (a hung shared FS must not stall
 # the cold start); like every node task it may run longer by the startup allowance.
 _LOCATE_TIMEOUT_S = 30.0
-
-# Grace window in which a trainer waiting for samples keeps waiting while every replica is
-# COLD_START / DEAD (none SERVING, none self-recovering) with no weight sync in flight.
-# A COLD_START replica whose promotion failed is retried by the polling rounds meanwhile; one
-# that holds no synced version yet recovers only through the trainer's next weight sync, which
-# a trainer blocked on samples never reaches. Once the window has elapsed,
-# ``unavailable_grace_expired`` reports it and that trainer fails its job. It is not a
-# fatal state: a trainer that is mid-step reaches its sync by itself, and that sync is
-# what recovers those replicas.
-_UNAVAILABLE_GRACE_S = 300.0
-
-# A restart is not started for a replica that belongs to a weight sync still in flight (see
-# ReplicaFaultSupervisor._in_flight_sync_member). The trainer takes the sync targets before
-# every attempt and reports each success; a sync that ends any other way is covered by this
-# bound, counted from the last time the targets were taken. Sized to exceed the sum of
-# preparation, transfer (_BOUNDED_ABORT_S=1800s), finalize, and resume timeouts so the hold
-# cannot expire while a transfer watchdog is still active.
-_WEIGHT_SYNC_IN_FLIGHT_CAP_S = 3000.0
 
 # Request-path bounded replay (replay is inherent to fault_tolerance.enabled=true —
 # there is deliberately no disable switch). The replay count is the user knob
@@ -152,7 +130,7 @@ FT_UNSUPPORTED_BACKENDS = {
     "delta_sharded": "it sends sparse deltas after the first full sync, "
     "so a rebuilt replica would silently install wrong weights",
     "kimi_ckpt_engine": "it does not rebuild its process group after a failed sync (rebuild_group "
-    "does so only after a completed one), so a retry never rendezvouses with a changed membership",
+    "does so only after a completed one), so it cannot follow a changed membership",
 }
 
 
@@ -577,12 +555,6 @@ def _locate_cold_start_checkpoint(root: str) -> tuple[str, int]:
 
 
 _SYNCABLE_STATES = (ReplicaRuntimeState.SERVING, ReplicaRuntimeState.COLD_START)
-# A replica in one of these states was convicted: nothing still waiting on it can complete.
-_CONVICTED_STATES = (ReplicaRuntimeState.ISOLATED, ReplicaRuntimeState.DEAD)
-
-# How often a weight sync checks whether a replica it is still waiting on has been convicted
-# meanwhile: the trainer's commit wait and the pool's calls on the replicas.
-CONVICTED_MEMBER_POLL_S = 1.0
 
 
 def _query_actor_state(handle) -> tuple[bool, Optional[dict]]:
@@ -654,8 +626,6 @@ class ReplicaFaultSupervisor:
         the bump answers about the incarnation that was replaced (see _probe_and_classify)."""
         self._poll_task: asyncio.Task | None = None
         self._last_issued_syncable_keys: set[str] | None = None
-        self._weight_sync_issued_at: float | None = None
-        self._unavailable_since: float | None = None
         self._synced_version: int | None = None
         """Version of the last weight sync that completed with a version stamp."""
         self._pending_promotions: dict[str, int] = {}
@@ -724,8 +694,6 @@ class ReplicaFaultSupervisor:
         await asyncio.gather(
             *(self._probe_and_classify(replica, self._replica_key(replica), proven_deaths_only) for replica in replicas)
         )
-        if not proven_deaths_only:
-            self._check_unavailable_grace()
 
     async def _probe_replica(self, replica) -> Optional[FaultEvidence]:
         """One health pass: actor states from Ray's state API (authoritative) + engine probe."""
@@ -753,8 +721,8 @@ class ReplicaFaultSupervisor:
             # RESTARTING / VERIFYING are driven by their own recovery task; DEAD is terminal.
             return
         if state == ReplicaRuntimeState.ISOLATED:
-            # Conviction is irreversible in v1: once isolated (e.g. restart deferred by
-            # in-flight weight sync or cooldown), retry recovery on the next regular poll
+            # Conviction is irreversible in v1: once isolated (e.g. a restart deferred by the
+            # anti-flap cooldown, or one that failed), retry recovery on the next regular poll
             # without requiring another failed probe.
             if proven_deaths_only or key in self._recovering:
                 return
@@ -779,7 +747,6 @@ class ReplicaFaultSupervisor:
             self._failed_rounds.pop(key, None)
             if (
                 not proven_deaths_only
-                and not self._has_in_flight_sync()
                 and key in self._pending_promotions
                 and self._states.get(key) == ReplicaRuntimeState.COLD_START
             ):
@@ -849,13 +816,6 @@ class ReplicaFaultSupervisor:
         # the next sync rebuilds under a new group name (also holds on DEAD).
         await self._isolate(replica, key)
         self._manager.invalidate_group()
-        if self._in_flight_sync_member(key):
-            # A restart kills the replica's weight-sync workers. Inside a sync they may be in a
-            # collective, and killing them fails the sync for every member: stay ISOLATED and let
-            # the polling rounds retry once the sync has ended.
-            self._states[key] = ReplicaRuntimeState.ISOLATED
-            logger.info("restart for replica %s deferred until the weight sync in flight has ended", key)
-            return
 
         budget = self._budgets.get(key)
         if budget is None:
@@ -937,7 +897,6 @@ class ReplicaFaultSupervisor:
         COLD_START while a sync was already in flight, or one a failed checkpoint cold start left
         stamped with an older version. Without a version nothing is promoted; a failed promotion
         returns the replica to COLD_START, to be retried by the polling rounds."""
-        self._weight_sync_issued_at = None  # the sync that took the targets has ended
         if global_steps is None:
             logger.info(
                 "weight sync without a version stamp completed; COLD_START replicas wait for the next versioned sync"
@@ -1093,7 +1052,7 @@ class ReplicaFaultSupervisor:
 
     def _schedule_promotion_retry(self, replica, key: str) -> None:
         """One promotion retry at a time per replica. The replica stays COLD_START while it
-        runs, so the unavailable window of a trainer waiting for samples keeps running."""
+        runs."""
         self._promoting.add(key)
         task = asyncio.create_task(self._retry_promotion(replica, key))
         self._recovery_tasks.add(task)
@@ -1138,55 +1097,6 @@ class ReplicaFaultSupervisor:
             # fails closed.
             self._manager.mark_fatal(message)
 
-    def _has_in_flight_sync(self) -> bool:
-        if self._last_issued_syncable_keys is None or self._weight_sync_issued_at is None:
-            return False
-        return (time.monotonic() - self._weight_sync_issued_at) <= _WEIGHT_SYNC_IN_FLIGHT_CAP_S
-
-    def _pool_unavailable(self) -> bool:
-        """Whether no replica can serve or recover on its own right now: every replica is
-        COLD_START or DEAD, and no weight sync is in flight."""
-        replicas = self._replicas()
-        return (
-            bool(replicas)
-            and not self._has_in_flight_sync()
-            and all(
-                self._state_of(replica) in (ReplicaRuntimeState.COLD_START, ReplicaRuntimeState.DEAD)
-                for replica in replicas
-            )
-        )
-
-    def _check_unavailable_grace(self) -> None:
-        """One polling round's bookkeeping of the unavailable window: it opens once the
-        pool is unavailable (``_pool_unavailable``) and closes as soon as that changes.
-        The round acts on nothing; the window is read by ``unavailable_grace_expired``
-        for a trainer that waits for samples."""
-        if not self._pool_unavailable():
-            self._unavailable_since = None
-        elif self._unavailable_since is None:
-            self._unavailable_since = time.monotonic()
-
-    def unavailable_grace_expired(self) -> Optional[str]:
-        """Why a trainer waiting for samples must give up once every replica has been
-        unavailable for the grace window, else ``None``. The manager answers the trainer's
-        wait from here, so the supervisor stays inside the rollout side.
-
-        The pool is checked again rather than taken from the last polling round: a replica
-        that recovered since (promoted by a weight sync, or rebuilt on its own) closes the
-        window at once. A round can come late, with a long ``probe_interval_s`` or
-        actor-state queries waiting out their timeout, and a verdict read in that gap
-        would fail a job whose replicas are serving again."""
-        if not self._pool_unavailable():
-            self._unavailable_since = None
-            return None
-        since = self._unavailable_since
-        if since is None or time.monotonic() - since < _UNAVAILABLE_GRACE_S:
-            return None
-        return (
-            "all rollout replicas have been unavailable (waiting for weight sync or DEAD) "
-            f"for over {_UNAVAILABLE_GRACE_S:.0f}s"
-        )
-
     # ── membership authority ──────────────────────────────────────────────────
 
     def _state_of(self, replica) -> ReplicaRuntimeState:
@@ -1200,18 +1110,6 @@ class ReplicaFaultSupervisor:
         """Whether a weight update has to reach the replica: it is serving, or it is
         rebuilt and waits for the update to install its weights."""
         return self._state_of(replica) in _SYNCABLE_STATES
-
-    def is_convicted(self, replica) -> bool:
-        """Whether the replica was convicted since (ISOLATED, or DEAD): a pool call that is
-        still waiting on it is dropped, because its engine is gone and it will not answer."""
-        return self._state_of(replica) in _CONVICTED_STATES
-
-    def issued_member_convicted(self) -> bool:
-        """Whether a replica the last weight sync was issued to has been convicted since: it can
-        no longer answer that sync. Read-only, for the trainer's commit wait: unlike
-        ``syncable_replicas`` it runs no detection round, re-fences nothing and leaves the
-        in-flight bookkeeping alone."""
-        return any(self._states.get(key) in _CONVICTED_STATES for key in (self._last_issued_syncable_keys or ()))
 
     def syncable_replicas(self) -> list:
         """The replicas the next weight sync has to reach: those in SERVING or
@@ -1238,12 +1136,11 @@ class ReplicaFaultSupervisor:
 
         The periodic poll's view can be up to ``probe_interval_s`` stale: a
         replica that died inside that window would otherwise enter the sync
-        group as SERVING and stall the transfer until the commit watchdog
-        fails the attempt. One fresh round convicts a proven death here, so
+        group as SERVING and stall the transfer until the backend's own
+        timeout fails it. One fresh round convicts a proven death here, so
         the survivors sync without waiting for the rebuild (which rejoins at
         the following sync); an unproven failure stays with the periodic poll.
-        A round that overruns or raises falls back to the last replica states
-        (the commit watchdog is the backstop).
+        A round that overruns or raises falls back to the last replica states.
         """
         try:
             await asyncio.wait_for(self.detect_faults(proven_deaths_only=True), timeout=_ENTRY_ROUND_TIMEOUT_S)
@@ -1254,21 +1151,7 @@ class ReplicaFaultSupervisor:
             )
         except Exception:
             logger.warning("update_weights-entry detection round failed (non-fatal)", exc_info=True)
-        # From here until the completion notification, the replicas issued below may have their
-        # weight-sync workers inside a collective (see _in_flight_sync_member).
-        self._weight_sync_issued_at = time.monotonic()
         return self.syncable_replicas()
-
-    def _in_flight_sync_member(self, key: str) -> bool:
-        """Whether ``key`` belongs to a weight sync that may still be transferring: the trainer
-        took the sync targets with the replica among them, and no completion notification has
-        arrived since. A replica the entry round itself leaves out is not among them."""
-        issued_at = self._weight_sync_issued_at
-        return (
-            issued_at is not None
-            and time.monotonic() - issued_at < _WEIGHT_SYNC_IN_FLIGHT_CAP_S
-            and key in (self._last_issued_syncable_keys or ())
-        )
 
     # ── applicability gate ────────────────────────────────────────────────────
 
@@ -1355,7 +1238,7 @@ class ReplicaFaultSupervisor:
                 f"(checkpoint_engine.backend={backend})"
             )
         # An engine asks for the fencing generation with needs_group_generation, and the manager
-        # sends it only from the first build after a conviction or a failed attempt. An engine that
+        # sends it from the first build after the membership changed. An engine that
         # asks without a way to take it, or takes it without asking, would show that only there.
         parameters = inspect.signature(engine_cls.init_process_group).parameters
         takes_generation = "group_generation" in parameters

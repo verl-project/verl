@@ -1,6 +1,6 @@
 # Fault Tolerance
 
-Last updated: 12/25/2026.
+Last updated: 12/28/2026.
 
 Fault tolerance keeps an RL job running when one of its processes fails. Without it, a process-level fault ends the job. It has to be restarted from its latest checkpoint, which loses the steps trained since. With fault tolerance on, verl detects the failed member, recovers it in place, and lets the rest of the job keep running.
 
@@ -106,8 +106,6 @@ The teardown is verified, not assumed. If the old processes cannot be confirmed 
 
 Each replica has a restart budget: at most `max_restarts` restarts within a sliding one-hour window, at least 30 s apart. A replica that exhausts it goes `DEAD`.
 
-A restart also waits for a weight sync in flight to end. The replica's workers may be inside a collective, and killing them would fail the sync for every member.
-
 #### Weight Recovery
 
 A rebuilt replica has no weights. There are two routes:
@@ -129,22 +127,15 @@ A rebuilt replica that waits for a weight sync returns to service only after a s
 
 Every weight update asks the pool which replicas to reach. The pool answers after a fresh detection round, so a replica that died since the last poll is left out, and the survivors sync without waiting for its rebuild. A rebuilt replica joins the next sync as a target.
 
-Each conviction and each change of the target set raises a *fencing generation*. The next sync then builds its communication group under a name never used before, so no replica reuses a group that still contains a dead member.
+Each conviction and each change of the target set raises a *fencing generation*. The next sync then builds its communication group under a name never used before, so no replica reuses a group that still contains a dead member. Engines that reconnect to their peers on every sync, such as `sharded_p2p`, need no generation: they drop the vanished replica and connect to the rebuilt one themselves.
 
-One update under fault tolerance:
+A weight sync is never retried. A failure anywhere inside one fails the job, which has to be restarted from a checkpoint. Recovery happens between two syncs: a replica that fails there is rebuilt and receives the next sync. A replica convicted while a sync is running is restarted at once; the restart ends that sync, and the job.
 
-| Step | Bound | On overrun |
-| ---- | ----- | ---------- |
-| Quiesce: pause generation, release KV cache | 120 s | The job fails |
-| Build the communication group | 600 s | The job fails |
-| Transfer and commit, all or nothing | 1800 s | The attempt is retried |
-| Finalize | 30 s | Logged; the update still succeeds |
-| Resume generation | 120 s | The job fails |
+The update itself runs as it does without fault tolerance and adds no time bound of its own. A worker that dies fails the update through Ray, and a collective with a dead member ends at the backend's collective timeout. A worker that hangs without being detected holds the job, as it does without fault tolerance.
 
-- A failed attempt is retried after a 30 s grace, with whatever replicas the pool offers then and under a new fenced name. The limit is three attempts. A failed attempt leaves every replica on its last installed version.
-- A quiesce, group build or resume that overruns its bound fails the job at once. The manager cannot un-wedge a stuck worker; the job has to be restarted from a checkpoint.
-- If no replica can receive the update because all are being rebuilt, the update waits for up to 30 minutes for one to recover, then fails. This wait does not count as an attempt.
+- If no replica can receive the update because all are being rebuilt, the update waits for up to 30 minutes for one to recover, then fails. The wait ends as soon as a replica is back; the bound only ends a wait for a rebuild that never completes.
 - If every replica is `DEAD`, the update fails at once.
+- Once the version is installed on every target, the pool is told. A replica that was rebuilt without weights is checked against that version and returns to service (see [Weight Recovery](#weight-recovery)).
 
 ### Request Replay
 
@@ -158,18 +149,16 @@ A request that finds no server at all, because every replica is being rebuilt, w
 
 ### When the Job Fails
 
-Fault tolerance fails closed instead of waiting forever:
+Fault tolerance fails the job on these faults:
 
-- **Every replica is `DEAD`.** The pool is marked fatal. New requests fail at once, the next weight update fails, and a trainer waiting for samples fails at its next check.
-- **Every replica is unavailable (`COLD_START` or `DEAD`) for 300 s, with no weight sync in flight.** Only a trainer that is blocked waiting for samples acts on it, at its next check. A trainer that is still stepping is not affected: its next weight sync recovers those replicas.
-
-A trainer waiting for samples keeps no clock of its own. Every 120 s it asks the manager for a verdict, and raises `RuntimeError` when there is one.
+- **Every replica is `DEAD`.** The pool is marked fatal. New requests fail at once with the reason, and the next weight update fails.
+- **A weight sync fails.** A worker that dies or raises inside a weight update ends the job; see [Weight Sync Under Faults](#weight-sync-under-faults).
 
 Not bounded, and known:
 
 - A stall while every replica is `SERVING`, for example in the dataloader or the agent loop.
-- A rollout manager that stops answering: each verdict read gives up after 120 s, and the trainer keeps waiting.
-- A relaunch that never returns: the replica stays `RESTARTING`, which is neither probed nor counted as unavailable.
+- A trainer waiting for samples while every replica is `DEAD` or waiting for a weight sync. Fault tolerance does not watch that wait: it ends as it does without fault tolerance. A trainer that still has samples to train on reaches its next weight sync, which recovers those replicas.
+- A relaunch that never returns: the replica stays `RESTARTING`, which is not probed.
 
 ### Configuration
 
@@ -209,12 +198,12 @@ Recovery can be followed in the logs of the rollout manager. The lines below are
 | `checkpoint cold start from <path> (version N)`, or `replica <replica> relaunched without a checkpoint weight source` | Which weight-recovery route was taken |
 | `replica <replica> recovered via checkpoint cold start at version N`, or `replica <replica> recovered at version N (verified, registered)` | The replica is back in the load balancer |
 | `rollout request <id> hit an engine failure (...); replay 1/3 in 5s` | A request is being replayed |
-| `weight sync attempt 1/3 failed (...)` | A weight sync is being retried |
+| `no rollout replica can receive the weight update — waiting for recovery` | Every replica is being rebuilt when a weight update starts; the update waits for one to come back |
 | `restart budget exhausted for replica <replica>`, `all rollout replicas are DEAD` | Terminal states |
 
 ### Known Limitations
 
-- **A fault inside a weight sync, before the trainer has published.** The trainer's sending process and the other replicas' workers sit in one collective with the dead member, which user space cannot leave. The job fails closed once the backend's collective timeout expires (about 10 minutes on the verification cluster, with `HCCL_EXEC_TIMEOUT=600`), and has to be restarted from a checkpoint. After the trainer has published, a convicted replica is dropped instead, and the attempt is retried.
+- **A fault inside a weight sync.** The job fails and has to be restarted from a checkpoint; the sync is not retried and has no time bound of its own. A worker that dies fails the update through Ray. With a collective transport such as `nccl`, a member that dies leaves the other workers inside a collective that user space cannot leave, so the job fails when the backend's collective timeout expires (about 10 minutes on the verification cluster, with `HCCL_EXEC_TIMEOUT=600`). A worker that hangs without being detected holds the job, as it does without fault tolerance.
 - **An engine that is alive but no longer generating.** Detecting it needs vLLM >= 0.35. Older versions detect dead engines only, and training waits. This detection has not been verified on a real engine yet.
 - **Outside this stage.** SGLang, PD disaggregation, node failures and trainer fault tolerance are planned for later stages; see [Scope](#scope).
 

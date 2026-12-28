@@ -12,16 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU tests for the fault-tolerant weight sync (verl/checkpoint_engine/base.py).
+"""CPU tests for the weight sync under rollout fault tolerance (verl/checkpoint_engine/base.py).
 
-Long-term guards only: the pool decides whether an update is fault tolerant,
-a wedged preparation and an exhausted retry budget fail closed instead of
-hanging, a group rebuild waits out the backend's collective timeout, a fatal
-rollout state stops the sync, a failed commit leaves the weights marked dirty,
-a target replica convicted mid-commit abandons the attempt once the trainer
-has published and the next attempt completes, the fencing state is the one
-the pool reports, the engine joins a fresh group for a new fence, and with
-fault tolerance disabled the sync keeps failing fast.
+Long-term guards only: the pool decides whether an update is fault tolerant and
+which replicas it reaches, the fencing state is the one the pool reports, a fatal
+rollout state and a wait without any available replica end the job, a failed
+update is not retried, the pool hears which version a complete update installed,
+the engine joins a fresh group for a new fence, and with fault tolerance
+disabled the sync fails fast.
 """
 
 import asyncio
@@ -30,7 +28,7 @@ from types import SimpleNamespace
 import pytest
 
 import verl.checkpoint_engine.base as base_mod
-from verl.checkpoint_engine.base import CheckpointEngineManager, RolloutPoolHandle, WeightSyncWedgedError
+from verl.checkpoint_engine.base import CheckpointEngineManager, RolloutPoolHandle
 from verl.workers.config import CheckpointEngineConfig
 from verl.workers.rollout.replica import RolloutPoolTargets
 
@@ -59,12 +57,9 @@ class _FakePool:
         self.asked = 0
         self.notified = []
         self.resumed = []
-        self.convicted = False  # whether the pool convicted a replica the sync in flight was issued to
-        self.conviction_asks = 0
         manager = SimpleNamespace(
             get_pool_weight_transfer_targets=SimpleNamespace(remote=self._targets),
             pool_fault_tolerance=SimpleNamespace(remote=self._fault_tolerance),
-            issued_member_convicted=SimpleNamespace(remote=self._convicted),
             abort_pool=SimpleNamespace(remote=self._record("abort")),
             release_kv_cache_pool=SimpleNamespace(remote=self._record("release_kv_cache")),
             resume_kv_cache_pool=SimpleNamespace(remote=self._record("resume_kv_cache")),
@@ -83,10 +78,6 @@ class _FakePool:
         self.asked += 1
         return self.fault_tolerance
 
-    async def _convicted(self, name):
-        self.conviction_asks += 1
-        return self.convicted and self.conviction_asks > 1  # reported on a later poll: the replica dies mid-sync
-
     def _record(self, what):
         async def _call(name, **kwargs):
             self.resumed.append(what)
@@ -98,14 +89,13 @@ class _FakePool:
 
 
 def _manager_half_object(pool=None, *, fault_tolerant=True):
-    """Plumbing for the update loops. The mode is set directly here; how a manager
+    """Plumbing for the update entry. The mode is set directly here; how a manager
     learns it from the pool is the subject of one test of its own."""
     pool = pool or _FakePool(_targets(), fault_tolerance=fault_tolerant)
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
     manager.backend = "nccl"
     manager._fault_tolerant = fault_tolerant
     manager._group_generation = 0
-    manager._retry_epoch = 0
     manager._fatal_error = None
     manager._rollout = pool.handle
     manager.pool = pool
@@ -114,42 +104,42 @@ def _manager_half_object(pool=None, *, fault_tolerant=True):
 
 def _naive_pipeline_manager(manager, actor_update_weights):
     """Half-object plumbing for the naive pipeline (a colocated stub): the
-    pipeline's gather is the only surface the wait-retry loop exercises."""
+    pipeline's gather is the only surface the update entry exercises."""
     manager.backend = "naive"
     manager.actor_wg = SimpleNamespace(update_weights=actor_update_weights)
     return manager
 
 
-class TestManagerFencing:
+class TestManagerEntry:
     def test_the_pool_decides_whether_an_update_is_fault_tolerant(self):
         """The first update asks the pool whether it runs rollout fault tolerance and keeps
         the answer, so the trainer reads no rollout config to switch the mode on. A manager
         that keeps its own replica list, or updates in process with the naive backend, never
-        becomes fault tolerant and does not ask."""
+        becomes fault tolerant and does not ask; only a fault-tolerant update takes the
+        replicas it reaches from the pool."""
 
-        def _update_kind(kind):
-            return lambda global_steps: taken.append(kind) or _resolved({})
-
-        # (backend, keeps its own replicas, the pool runs fault tolerance) -> asks, update
-        for backend, own_replicas, declared, asks, update in (
-            ("nccl", False, False, 1, "pipeline"),
-            ("nccl", False, True, 1, "retry"),
-            ("naive", False, True, 0, "pipeline"),
-            ("nccl", True, True, 0, "pipeline"),
+        # (backend, keeps its own replicas, the pool runs fault tolerance) -> asks, takes targets
+        for backend, own_replicas, declared, asks, takes_targets in (
+            ("nccl", False, False, 1, False),
+            ("nccl", False, True, 1, True),
+            ("naive", False, True, 0, False),
+            ("nccl", True, True, 0, False),
         ):
             pool = _FakePool(_targets(), fault_tolerance=declared)
             manager = _manager_half_object(pool, fault_tolerant=None)
             manager.backend, manager._rollout = backend, (None if own_replicas else pool.handle)
             taken = []
-            manager._update_weights_pipeline, manager._update_weights_with_retry = (
-                _update_kind("pipeline"),
-                _update_kind("retry"),
-            )
+
+            async def _pipeline(global_steps=None, pool_targets=None, taken=taken):
+                taken.append(pool_targets is not None)
+                return {}
+
+            manager._update_weights_pipeline = _pipeline
 
             manager.update_weights(1)
             manager.update_weights(2)
 
-            assert taken == [update, update]
+            assert taken == [takes_targets] * 2
             assert pool.asked == asks  # once per manager, whatever the answer was
 
     def test_update_weights_raises_on_fatal(self):
@@ -162,39 +152,16 @@ class TestManagerFencing:
         assert manager._fatal_error == "all rollout replicas are DEAD"
 
     def test_fencing_state_is_what_the_pool_reports(self):
-        """Each attempt adopts the generation and the fatal flag answered together
-        with its targets, so the group name matches the set of replicas."""
+        """Each update adopts the generation and the fatal flag answered together with its
+        targets, so the group name matches the set of replicas."""
         pool = _FakePool(_targets(replicas=2, group_generation=4))
         manager = _manager_half_object(pool)
-        calls = []
-
-        def _fail_first_then_pass(**kwargs):
-            calls.append(1)
-            if len(calls) == 1:
-                raise RuntimeError("member still dead")
-            return []
-
-        _naive_pipeline_manager(manager, _fail_first_then_pass)
+        _naive_pipeline_manager(manager, lambda **kwargs: [])
 
         manager.update_weights(1)
-        assert calls == [1, 1]
-        # Entry of the first attempt, entry of the second: one answer per attempt.
-        assert pool.answered == 2
-        assert manager._group_generation == 4 and manager._fatal_error is None
-        assert manager._retry_epoch == 1
+        assert (pool.answered, manager._group_generation, manager._fatal_error) == (1, 4, None)
 
-
-class TestManagerWaitAndRetry:
-    """The driver-side wait-and-retry loop: bounded, fail-closed on fatal and
-    on exhausted attempts, holds only for the fault-detection grace window
-    (never for a rebuild to settle — the survivors sync first); with no
-    replica to sync to it waits for recovery instead of burning attempts."""
-
-    @pytest.fixture(autouse=True)
-    def _fast_waits(self, monkeypatch):
-        monkeypatch.setattr(base_mod, "_PROBE_GRACE_S", 0.0)
-
-    def test_update_weights_fails_closed_after_max_attempts(self):
+    def test_a_failed_update_is_not_retried(self):
         calls = []
 
         def _always_fail(**kwargs):
@@ -204,24 +171,12 @@ class TestManagerWaitAndRetry:
         manager = _manager_half_object()
         _naive_pipeline_manager(manager, _always_fail)
 
-        with pytest.raises(RuntimeError, match="weight sync failed"):
+        with pytest.raises(RuntimeError, match="member still dead"):
             manager.update_weights(1)
-        assert len(calls) == base_mod._MAX_SYNC_ATTEMPTS
-
-    def test_update_weights_waits_for_a_replica_to_recover(self, monkeypatch):
-        monkeypatch.setattr(base_mod, "_EMPTY_MEMBERSHIP_POLL_S", 0.0)
-        # Every replica is mid-restart when the update starts; one recovers before
-        # the poll asks again.
-        pool = _FakePool(_targets(replicas=1), empty_answers=1)
-        manager = _manager_half_object(pool)
-        attempts = []
-        _naive_pipeline_manager(manager, lambda **kwargs: attempts.append(1) or [])
-
-        manager.update_weights(1)
-        # The entry found nobody to sync to, asked again, and did not burn an attempt on it.
-        assert (pool.answered, attempts) == (2, [1])
+        assert calls == [1]
 
     def test_update_weights_without_fault_tolerance_fails_fast(self):
+        """Without fault tolerance the update neither asks the pool nor retries."""
         calls = []
 
         def _always_fail(**kwargs):
@@ -233,7 +188,30 @@ class TestManagerWaitAndRetry:
 
         with pytest.raises(RuntimeError, match="member died"):
             manager.update_weights(1)
-        assert calls == [1]  # no retries without fault tolerance
+        assert calls == [1] and manager.pool.answered == 0
+
+    def test_update_weights_waits_for_a_replica_to_recover(self, monkeypatch):
+        monkeypatch.setattr(base_mod, "_EMPTY_MEMBERSHIP_POLL_S", 0.0)
+        # Every replica is mid-restart when the update starts; one recovers on the
+        # third answer, so a re-polled answer is checked as well.
+        pool = _FakePool(_targets(replicas=1), empty_answers=2)
+        manager = _manager_half_object(pool)
+        calls = []
+        _naive_pipeline_manager(manager, lambda **kwargs: calls.append(1) or [])
+
+        manager.update_weights(1)
+        assert (pool.answered, calls) == (3, [1])
+
+    def test_no_replica_available_fails_at_the_recovery_bound(self, monkeypatch):
+        monkeypatch.setattr(base_mod, "_EMPTY_MEMBERSHIP_POLL_S", 0.0)
+        monkeypatch.setattr(base_mod, "_RECOVERY_WAIT_TIMEOUT_S", 0.0)
+        manager = _manager_half_object(_FakePool(_targets(replicas=1), empty_answers=10))
+        calls = []
+        _naive_pipeline_manager(manager, lambda **kwargs: calls.append(1) or [])
+
+        with pytest.raises(RuntimeError, match="no rollout replica became available"):
+            manager.update_weights(1)
+        assert calls == []
 
 
 class _FakeBackend:
@@ -253,7 +231,7 @@ class _FakePeerBackend(_FakeBackend):
 
     needs_group_generation = False
 
-    def init_process_group(self, role, rank, world_size, peers, num_trainers, attempt=0):
+    def init_process_group(self, role, rank, world_size, peers, num_trainers):
         pass
 
 
@@ -273,17 +251,12 @@ def _make_actor_worker_group():
     )
 
 
-async def _async_noop():
-    return None
-
-
 async def _resolved(value):
     return value
 
 
 @pytest.fixture()
 def make_manager(monkeypatch):
-    monkeypatch.setattr(base_mod, "_SYNC_PREPARE_TIMEOUT_S", 0.05)
     managers = []
 
     def _make(*, fault_tolerant=True, replicas=1, backend_cls=_FakeBackend):
@@ -303,62 +276,11 @@ def make_manager(monkeypatch):
         manager.close()
 
 
-def test_wedged_preparation_fails_closed(make_manager, monkeypatch):
-    manager = make_manager()
-    monkeypatch.setattr(base_mod, "_GROUP_BUILD_TIMEOUT_S", 0.05)
-
-    async def wedged_quiesce():
-        await asyncio.sleep(5)
-
-    async def wedged_build(_rollout):
-        raise AssertionError("the group build must never run when the quiesce is wedged")
-
-    monkeypatch.setattr(manager, "_quiesce_replicas", wedged_quiesce)
-    monkeypatch.setattr(manager, "build_process_group_async", wedged_build)
-    with pytest.raises(WeightSyncWedgedError, match="replica quiesce"):
-        asyncio.run(manager._prepare_sync_bounded(rollout=SimpleNamespace()))
-
-    async def slow_build(_rollout):
-        await asyncio.sleep(0.5)
-
-    monkeypatch.setattr(manager, "_quiesce_replicas", _async_noop)
-    monkeypatch.setattr(manager, "build_process_group_async", slow_build)
-    with pytest.raises(WeightSyncWedgedError, match="group build"):
-        asyncio.run(manager._prepare_sync_bounded(rollout=SimpleNamespace()))
-
-
-def _commit_stub_manager(make_manager, *, install):
-    """A manager whose rollout side resolves to ``install(global_steps)``."""
-    manager = make_manager()
-    rollout = SimpleNamespace(
-        world_size=1,
-        update_weights=install,
-        execute_checkpoint_engine=lambda *args, **kwargs: [],
-    )
-    return manager, rollout
-
-
-def test_failed_fault_tolerant_commit_leaves_the_weights_dirty(make_manager):
-    async def _dead_transfer(global_steps):
-        raise RuntimeError("member died")
-
-    manager, rollout = _commit_stub_manager(make_manager, install=lambda global_steps: [_dead_transfer(global_steps)])
-    manager._applied_global_steps = 3
-
-    with pytest.raises(RuntimeError, match="weight sync commit failed"):
-        asyncio.run(manager._commit_update(rollout=rollout, trainer_published=[_resolved({})], global_steps=7))
-
-    # The retry loop owns the follow-up: until a complete transfer the
-    # replicas must not be resumed as if the weights were consistent.
-    assert manager._applied_global_steps == 3
-    assert manager._weights_dirty is True
-    assert manager.pool.notified == [] and manager.pool.resumed == []
-
-
-def test_commit_without_fault_tolerance_installs_and_resumes(make_manager):
-    """The commit path of every job without fault tolerance: the transfer is awaited, both sides
-    finalize, the rollout is resumed and the trainer's sync metrics are returned. Nobody waits for
-    a completion notification there, so none is sent."""
+@pytest.mark.parametrize("fault_tolerant", [True, False])
+def test_commit_installs_and_resumes(make_manager, fault_tolerant):
+    """The commit path of every job: the transfer is awaited, both sides finalize, the rollout is
+    resumed and the trainer's sync metrics are returned. Under fault tolerance the pool is then
+    told which version was installed, for the replicas rebuilt without weights; nobody else is."""
 
     async def _transfer(global_steps):
         transferred.append(global_steps)
@@ -368,7 +290,7 @@ def test_commit_without_fault_tolerance_installs_and_resumes(make_manager):
         finalized.append((args[0][0], list(transferred)))
         return []
 
-    manager = make_manager(fault_tolerant=False)
+    manager = make_manager(fault_tolerant=fault_tolerant)
     transferred = []
     finalized = []
     manager.actor_wg.execute_checkpoint_engine = _execute
@@ -384,33 +306,32 @@ def test_commit_without_fault_tolerance_installs_and_resumes(make_manager):
     assert transferred == [7]  # the rollout side installed the version before anything resumed
     assert finalized == [("finalize", [7]), ("finalize", [7])]
     assert manager.pool.resumed == ["resume_kv_cache", "resume_generation"]
-    assert manager.pool.notified == []
+    assert manager.pool.notified == ([7] if fault_tolerant else [])
 
 
 def test_group_build_passes_the_fence_to_every_worker(make_manager):
     """The fencing generation reaches every worker on both sides as ``group_generation``: the
     engines rename their group to it, so a survivor never reuses a group built for another set of
-    replicas. Without fault tolerance, or at fence zero (no conviction, no failed attempt), the
+    replicas. Without fault tolerance, or at fence zero (the membership never changed), the
     engines get no extra argument; an engine that does not need it never does."""
 
     def _execute(*args, **kwargs):
         sent.append(kwargs)
         return []
 
-    # (fault tolerant, group generation, retry epoch, engine) -> the fence every worker receives
-    for fault_tolerant, generation, retry_epoch, backend_cls, fence in (
-        (True, 3, 1, _FakeBackend, 4),
-        (False, 3, 1, _FakeBackend, None),
-        (True, 0, 0, _FakeBackend, None),
-        (True, 0, 1, _FakeBackend, 1),
-        (True, 3, 1, _FakePeerBackend, None),
-        (True, 3, 1, _FakeForwardingBackend, 4),
+    # (fault tolerant, group generation, engine) -> the fence every worker receives
+    for fault_tolerant, generation, backend_cls, fence in (
+        (True, 3, _FakeBackend, 3),
+        (False, 3, _FakeBackend, None),
+        (True, 0, _FakeBackend, None),
+        (True, 3, _FakePeerBackend, None),
+        (True, 3, _FakeForwardingBackend, 3),
     ):
         manager = make_manager(fault_tolerant=fault_tolerant, backend_cls=backend_cls)
         sent = []
         manager.actor_wg.execute_checkpoint_engine = _execute
         rollout = SimpleNamespace(world_size=2, execute_checkpoint_engine=_execute)
-        manager._group_generation, manager._retry_epoch = generation, retry_epoch
+        manager._group_generation = generation
 
         manager.build_process_group(rollout)
 
@@ -418,69 +339,6 @@ def test_group_build_passes_the_fence_to_every_worker(make_manager):
         assert len(inits) == 2
         for call in inits:
             assert call.get("group_generation") == ([fence] * len(call["method"]) if fence is not None else None)
-
-
-def test_a_stalled_fault_tolerant_commit_fails_at_the_commit_bound(make_manager, monkeypatch):
-    """A transfer that neither completes nor fails is given up at the commit bound. The bound
-    only backstops a hang: it is far above any healthy transfer."""
-
-    async def _stalled(global_steps):
-        await asyncio.sleep(60)
-
-    manager, rollout = _commit_stub_manager(make_manager, install=lambda global_steps: [_stalled(global_steps)])
-    monkeypatch.setattr(base_mod, "_BOUNDED_ABORT_S", 0.05)
-
-    with pytest.raises(RuntimeError, match="stalled within 0.05s"):
-        asyncio.run(manager._commit_update(rollout=rollout, trainer_published=[_resolved({})], global_steps=7))
-
-    assert manager.pool.notified == []  # a version was never fully installed
-
-
-def test_a_convicted_target_ends_the_commit_wait_once_the_trainer_published(make_manager, monkeypatch):
-    """A target replica convicted while the sync is in flight never answers, so once every
-    trainer worker has published the commit is abandoned at once instead of sitting out the
-    commit bound, and the retry loop runs the next attempt. Before the publish is complete
-    the conviction does not cut the wait: the survivors may still be inside a collective
-    with the dead member."""
-
-    async def _never(*args, **kwargs):
-        await asyncio.sleep(60)
-
-    manager, rollout = _commit_stub_manager(make_manager, install=lambda global_steps: [_never(global_steps)])
-    monkeypatch.setattr(base_mod, "CONVICTED_MEMBER_POLL_S", 0.01)
-    manager.pool.convicted = True  # the pool reports it on its second answer, as for a replica that dies mid-sync
-
-    # The trainer has published: the wait ends at the poll that hears of the conviction. The
-    # bound is left wide, so that a slow machine cannot reach it first.
-    monkeypatch.setattr(base_mod, "_BOUNDED_ABORT_S", 1.0)
-    with pytest.raises(RuntimeError, match="commit abandoned: a target replica was convicted"):
-        asyncio.run(manager._commit_update(rollout=rollout, trainer_published=[_resolved({})], global_steps=7))
-    assert manager.pool.conviction_asks == 2  # asked again until it reports the conviction
-    assert manager._weights_dirty is True and manager.pool.notified == []  # the retry loop owns the follow-up
-
-    # The trainer has not published: the conviction does not cut the wait, which ends at the bound.
-    monkeypatch.setattr(base_mod, "_BOUNDED_ABORT_S", 0.05)
-    with pytest.raises(RuntimeError, match="stalled within 0.05s"):
-        asyncio.run(manager._commit_update(rollout=rollout, trainer_published=[_never({})], global_steps=7))
-    assert manager.pool.conviction_asks == 2  # the pool was not asked before the publish
-
-    # The retry loop runs the next attempt, which the pool issues without the replica.
-    monkeypatch.setattr(base_mod, "_PROBE_GRACE_S", 0.0)
-    monkeypatch.setattr(base_mod, "_BOUNDED_ABORT_S", 1.0)
-    attempts = []
-
-    async def _commit(global_steps):
-        return await manager._commit_update(
-            rollout=rollout, trainer_published=[_resolved({})], global_steps=global_steps
-        )
-
-    async def _pipeline(global_steps, pool_targets):
-        attempts.append(1)
-        manager.pool.convicted = len(attempts) == 1
-        return "synced" if len(attempts) > 1 else await _commit(global_steps)
-
-    monkeypatch.setattr(manager, "_update_weights_pipeline", _pipeline)
-    assert asyncio.run(manager._update_weights_with_retry(7)) == "synced" and attempts == [1, 1]
 
 
 def test_fault_tolerant_update_weights_runs_end_to_end(make_manager, monkeypatch):
@@ -498,6 +356,8 @@ def test_fault_tolerant_update_weights_runs_end_to_end(make_manager, monkeypatch
             order.append("group")
 
         def execute_checkpoint_engine(self, *args, **kwargs):
+            # prepare and finalize come positionally, the group build by keyword
+            order.append("init_process_group" if kwargs else args[0][0])
             return []
 
         def fetch_rollout_layout(self):
@@ -520,10 +380,9 @@ def test_fault_tolerant_update_weights_runs_end_to_end(make_manager, monkeypatch
     manager.actor_wg.update_weights = lambda **kwargs: [_publishes(kwargs["global_steps"])]
 
     assert manager.update_weights(7) == {"publish_time_s": 0.1}
-    assert order == ["group", "layout", "publish", "install"]
+    assert order == ["group", "prepare", "init_process_group", "layout", "publish", "install", "finalize"]
     assert manager.pool.resumed[-2:] == ["resume_kv_cache", "resume_generation"]
     assert manager.pool.notified == [7]
-    assert manager._applied_global_steps == 7 and manager._weights_dirty is False
 
 
 def test_the_engine_joins_a_fresh_group_for_a_new_fence(monkeypatch):
