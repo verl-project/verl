@@ -48,12 +48,14 @@ Notes:
 - QAT and Transformer Engine FP8 training are mutually exclusive; the engine refuses the combination.
 - `moe_activation: bf16` with `qat.mode: mxfp4_w4a16` runs the MXFP4 experts as W4A16: the rollout and the QAT quantize
   only their weights and keep their inputs in BF16. The example script runs this pair as `PRECISION=mxfp4_w4a16_qat`.
-  verl refuses a QAT mode that does not match the rollout quantization.
-- For W4A16, verl starts vLLM with `quantization_config.moe.activation: null`, which asks it not to quantize the expert
-  inputs. A `quantization_config` set in `rollout.engine_kwargs.vllm` replaces this request. Older vLLM versions ignore
-  it and may silently quantize the inputs, so verl refuses W4A16 on vLLM before 0.36.0rc0.
+  verl refuses a QAT mode that does not match the rollout quantization. This QAT mode needs these settings (or an
+  equivalent `config_file`) even if the checkpoint itself is W4A16, and the vLLM rollout: SGLang is not supported.
+- For W4A16 set through `rollout.quantization`, verl starts vLLM with `quantization_config.moe.activation: null`, which
+  asks it not to quantize the expert inputs. A `quantization_config` set in `rollout.engine_kwargs.vllm` replaces this
+  request. Older vLLM versions ignore it and may silently quantize the inputs, so verl refuses these settings on vLLM
+  before 0.36.0rc0. A checkpoint's own W4A16 config gets neither the request nor this check.
 - W4A16 on NVIDIA GPUs (untested with verl) needs `rollout.engine_kwargs.vllm.moe_backend: auto`, because verl's default,
-  `deep_gemm`, has no kernel with BF16 inputs.
+  `deep_gemm`, has no kernel with BF16 inputs. The example script sets it.
 - W4A16 on ROCm needs vLLM and AITER versions with support for these experts, pending upstream. Without it, vLLM stops
   with an error when its AITER MoE is enabled.
 
@@ -63,13 +65,14 @@ Notes:
 is the MXFP4 counterpart of the MXFP8 Qwen3-30B-A3B example, with the same data and hyper-parameters on one
 4-GPU Blackwell node (tested on 4×B300; 4×B200 untested): training TP2 × EP2 with full recompute and the whole
 optimizer on the CPU, the rollout vLLM with TP2. `PRECISION` selects the arm: `mxfp4_qat` (MXFP4 rollout experts and
-MXFP4 QAT), `mxfp4` (MXFP4 rollout experts only) and `bf16` (the baseline). The script reads DAPO-Math-17k in verl's
-format from `TRAIN_FILE`, as
+MXFP4 QAT), `mxfp4_w4a16_qat` (the same with BF16 expert inputs), `mxfp4` (MXFP4 rollout experts only) and `bf16` (the
+baseline). The script reads DAPO-Math-17k in verl's format from `TRAIN_FILE`, as
 [verl-recipe's `dapo/prepare_dapo_data.sh`](https://github.com/verl-project/verl-recipe/blob/main/dapo/prepare_dapo_data.sh)
 downloads it, and runs without a validation set.
 
 ```bash
 PRECISION=mxfp4_qat TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
+VERL_USE_UV=0 PRECISION=mxfp4_w4a16_qat TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
 PRECISION=mxfp4 TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
 PRECISION=bf16 TOTAL_TRAINING_STEPS=10 bash examples/mxfp4/run_qwen3_30b_a3b_megatron.sh
 ```

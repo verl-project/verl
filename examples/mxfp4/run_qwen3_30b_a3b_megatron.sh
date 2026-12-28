@@ -75,6 +75,8 @@ case "${PRECISION}" in
             # W4A16 QAT: fake-quantize the expert weights only and keep their inputs in BF16, as in the rollout
             actor_rollout_ref.rollout.quantization.moe=MXFP4
             actor_rollout_ref.rollout.quantization.moe_activation=bf16
+            # verl's default on NVIDIA GPUs, deep_gemm, has no kernel with BF16 inputs
+            ++actor_rollout_ref.rollout.engine_kwargs.vllm.moe_backend=auto
             actor_rollout_ref.actor.megatron.qat.enable=True
             actor_rollout_ref.actor.megatron.qat.mode=mxfp4_w4a16
         )
