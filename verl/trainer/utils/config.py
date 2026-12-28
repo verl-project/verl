@@ -225,7 +225,7 @@ def validate_config(
             from verl.utils.misc.fs import copy_to_local
             from verl.utils.tensor.model import get_lora_rank_from_adapter
 
-            adapter_rank = get_lora_rank_from_adapter(copy_to_local(adapter_path))
+            adapter_rank = get_lora_rank_from_adapter(copy_to_local(adapter_path, use_shm=model.get("use_shm", False)))
             if nested_rank and nested_rank != adapter_rank:
                 raise ValueError(
                     f"actor_rollout_ref.model.lora.rank={nested_rank} conflicts with "

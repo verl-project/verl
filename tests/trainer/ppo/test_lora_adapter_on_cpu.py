@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+from unittest.mock import patch
 
 import pytest
 from hydra import compose, initialize_config_module
@@ -115,13 +116,17 @@ def test_empty_adapter_path_is_rejected(adapter_config):
         validate_config(adapter_config, use_reference_policy=True, use_critic=False)
 
 
-def test_infers_rank_from_local_copy(adapter_config, tmp_path, monkeypatch):
+@pytest.mark.parametrize("adapter_path, use_shm", [("hdfs://cluster/adapter", False), ("org/adapter", True)])
+def test_infers_rank_from_local_copy(adapter_config, tmp_path, adapter_path, use_shm):
     model = adapter_config.actor_rollout_ref.model
-    model.lora_adapter_path = "hdfs://cluster/adapter"
-    monkeypatch.setattr("verl.utils.misc.fs.copy_to_local", lambda path: str(tmp_path))
-    validate_config(adapter_config, use_reference_policy=True, use_critic=False)
+    model.lora_adapter_path = adapter_path
+    if use_shm:
+        model.use_shm = True
+    with patch("verl.utils.misc.fs.copy_to_local", return_value=str(tmp_path)) as copy_to_local:
+        validate_config(adapter_config, use_reference_policy=True, use_critic=False)
+    copy_to_local.assert_called_once_with(adapter_path, use_shm=use_shm)
     assert model.lora_rank == 8
-    assert model.lora_adapter_path == "hdfs://cluster/adapter"
+    assert model.lora_adapter_path == adapter_path
 
 
 def test_sharded_p2p_rejects_inferred_lora_rank(adapter_config):
