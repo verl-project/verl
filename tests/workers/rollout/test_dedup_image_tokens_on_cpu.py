@@ -21,6 +21,7 @@ from verl.workers.rollout.utils import dedup_image_tokens
 START, END, IMAGE_PAD, VIDEO_PAD = 151652, 151653, 151655, 151656
 BOI, IMAGE, EOI = 255999, 258880, 258882
 GLM_BOI, GLM_EOI, GLM_IMAGE, GLM_VIDEO = 151339, 151340, 151343, 151344
+DSV41_IMAGE = 129264
 
 
 class Qwen2_5_VLProcessor(SimpleNamespace):
@@ -37,6 +38,10 @@ class Glm46VProcessor(SimpleNamespace):
 
 class Gemma4Processor(SimpleNamespace):
     """Stands in for transformers' Gemma4Processor, which the dedup matches by class name."""
+
+
+class DeepseekV41Processor(SimpleNamespace):
+    """Stands in for verl's DeepseekV41Processor, which the dedup matches by class name."""
 
 
 def make_gemma4_processor(cls=Gemma4Processor):
@@ -82,8 +87,38 @@ def test_sglang_preserves_gemma4_boundaries_for_each_image():
     assert expanded == trajectory
 
 
+def test_deepseek_v41_image_pads_collapse_to_one_pad():
+    processor = DeepseekV41Processor(image_token_id=DSV41_IMAGE)
+    text_only = [0, 1, 10, 11]
+    assert dedup_image_tokens(text_only, processor, image_count=0) == text_only
+
+    single_image = [0, 1] + [DSV41_IMAGE] * 198 + [10, 11]
+    assert dedup_image_tokens(single_image, processor) == [0, 1, DSV41_IMAGE, 10, 11]
+    assert dedup_image_tokens(single_image, processor, image_count=1) == [0, 1, DSV41_IMAGE, 10, 11]
+
+    separated_multi_image = [0] + [DSV41_IMAGE] * 4 + [10] + [DSV41_IMAGE] * 3 + [11]
+    assert dedup_image_tokens(separated_multi_image, processor, image_count=2) == [0, DSV41_IMAGE, 10, DSV41_IMAGE, 11]
+
+    # DeepSeek-V4.1 has no image boundary tokens, so adjacent images without separating
+    # tokens collapse into a single placeholder and fail fast when image_count is provided.
+    adjacent_multi_image = [0] + [DSV41_IMAGE] * 7 + [11]
+    with pytest.raises(ValueError, match="Prompt has 1 image placeholders but received 2 images"):
+        dedup_image_tokens(adjacent_multi_image, processor, image_count=2)
+
+
 def test_other_processors_are_untouched():
     prompt_ids = [1] + image_block(3) + [2]
 
     assert dedup_image_tokens(prompt_ids, make_gemma4_processor(SimpleNamespace)) == prompt_ids
+    assert dedup_image_tokens(prompt_ids, make_gemma4_processor(SimpleNamespace), image_count=0) == prompt_ids
     assert dedup_image_tokens(prompt_ids, None) == prompt_ids
+    assert dedup_image_tokens(prompt_ids, None, image_count=0) == prompt_ids
+
+
+def test_unadapted_processor_raises_on_multimodal_request():
+    prompt_ids = [1, 2, 3]
+
+    with pytest.raises(NotImplementedError, match="SimpleNamespace"):
+        dedup_image_tokens(prompt_ids, SimpleNamespace(), image_count=1)
+    with pytest.raises(NotImplementedError, match="NoneType"):
+        dedup_image_tokens(prompt_ids, None, image_count=1)

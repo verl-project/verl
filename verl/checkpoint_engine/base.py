@@ -529,12 +529,6 @@ class CheckpointEngineManager:
         self.actor_wg = actor_wg
         self.replicas = replicas
         self._rollout = rollout
-        # set while a sync is writing rollout weights; a failed sync leaves it set, so generation stays
-        # blocked until a later sync completes. It lives in this manager, so a replica resumed through
-        # another handle (fully_async rollouter rebalance) bypasses it; move it onto the server actors
-        # if those paths need it
-        self._weights_dirty = False
-        self._applied_global_steps = None
 
         self._update_ticket = None
         self._background_loop = asyncio.new_event_loop()
@@ -678,11 +672,6 @@ class CheckpointEngineManager:
     @auto_await
     async def resume_generation_replicas(self):
         """Resume generation on all replicas after abort_all_requests."""
-        if self._weights_dirty:
-            raise RuntimeError(
-                "rollout weights are mixed after a failed weight sync (last complete sync: global step "
-                f"{self._applied_global_steps}); run update_weights again before resuming generation"
-            )
         if self._rollout_pool is not None:
             await self._rollout_pool.resume_generation()
             return
@@ -756,12 +745,7 @@ class CheckpointEngineManager:
             published = await self._update_ticket.wait_published()
             return self._merge_sync_metrics(published)
         else:
-            try:
-                return await self._update_ticket.wait_committed()
-            except Exception:
-                # raised to this caller already, so a retry must not raise it again from the wait above
-                self._update_ticket = None
-                raise
+            return await self._update_ticket.wait_committed()
 
     async def _update_weights_vllm_native(self, global_steps: int | None = None) -> dict[str, Any]:
         """Drive vLLM's native WeightTransferEngine directly from trainer to vLLM servers."""
@@ -770,16 +754,12 @@ class CheckpointEngineManager:
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
         if pool_targets is None:
             pool_targets = collect_rollout_pool_targets(self.replicas)
-        server_handles = pool_targets.server_handles
-        replica_world_sizes = pool_targets.replica_world_sizes
-        wake_servers = pool_targets.wake_server_handles
-        if not server_handles:
+        if not pool_targets.server_handles:
             return {}
 
         is_colocated = bool(getattr(self.backend_cls, "is_colocated", False))
         if is_colocated:
-            if wake_servers:
-                await asyncio.gather(*[h.wake_up.remote(tags=["weights"]) for h in wake_servers])
+            await pool_targets.wake_up(tags=["weights"])
         else:
             await self.abort_replicas()
             await self.release_kv_cache_replicas()
@@ -788,20 +768,19 @@ class CheckpointEngineManager:
         await asyncio.gather(
             *self.actor_wg.execute_checkpoint_engine(
                 ["configure_targets"] * n,
-                server_handles=[server_handles] * n,
-                replica_world_sizes=[replica_world_sizes] * n,
+                server_handles=[pool_targets.server_handles] * n,
+                replica_world_sizes=[pool_targets.replica_world_sizes] * n,
             )
         )
         results = await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
         await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n))
 
-        await asyncio.gather(*[h.clear_kv_cache.remote() for h in server_handles])
+        await pool_targets.clear_kv_cache()
         if global_steps is not None:
-            await asyncio.gather(*[h.set_global_steps.remote(global_steps) for h in server_handles])
+            await pool_targets.set_global_steps(global_steps)
 
         if is_colocated:
-            if wake_servers:
-                await asyncio.gather(*[h.wake_up.remote(tags=["kv_cache"]) for h in wake_servers])
+            await pool_targets.wake_up(tags=["kv_cache"])
         else:
             await self.resume_kv_cache_replicas()
             await self.resume_generation_replicas()
@@ -864,11 +843,8 @@ class CheckpointEngineManager:
             await self.abort_replicas()
             await self.release_kv_cache_replicas()
 
-        self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
         results = await asyncio.gather(*trainer_published, *rollout_committed)
-        self._weights_dirty = False
-        self._applied_global_steps = global_steps
 
         await asyncio.gather(
             *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),

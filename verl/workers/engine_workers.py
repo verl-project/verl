@@ -734,26 +734,36 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 3. build rollout engine
         if "rollout" in self.role:
+            from verl.workers.rollout.replica import resolve_hybrid_weight_sync_backend
+
             rollout_config: RolloutConfig = omega_conf_to_dataclass(self.config.rollout)
-
-            # TODO: move rollout_device_mesh into ServerAdapter
-            # 3.1 build rollout device mesh (sglang need only)
-            infer_tp = rollout_config.tensor_model_parallel_size * rollout_config.data_parallel_size
-            infer_pp = rollout_config.pipeline_model_parallel_size
-            infer_world_size = infer_tp * infer_pp
-            dp = self.world_size // infer_world_size
-            assert self.world_size % infer_world_size == 0, (
-                f"rollout world_size: {self.world_size} is not divisible by infer_world_size: {infer_world_size}"
-            )
-            rollout_device_mesh = init_device_mesh(
-                get_device_name(), mesh_shape=(dp, infer_tp, infer_pp), mesh_dim_names=["dp", "infer_tp", "infer_pp"]
+            skip_server_adapter = "actor" in self.role and (
+                resolve_hybrid_weight_sync_backend(rollout_config, model_config) != "naive"
             )
 
-            # 3.2 initialize rollout engine
-            rollout_cls: type[BaseRollout] = get_rollout_class(rollout_config.name, rollout_config.mode)
-            self.rollout = rollout_cls(
-                config=rollout_config, model_config=model_config, device_mesh=rollout_device_mesh
-            )
+            if not skip_server_adapter:
+                # TODO: move rollout_device_mesh into ServerAdapter
+                # 3.1 build rollout device mesh (sglang need only)
+                infer_tp = rollout_config.tensor_model_parallel_size * rollout_config.data_parallel_size
+                infer_pp = rollout_config.pipeline_model_parallel_size
+                infer_world_size = infer_tp * infer_pp
+                dp = self.world_size // infer_world_size
+                assert self.world_size % infer_world_size == 0, (
+                    f"rollout world_size: {self.world_size} is not divisible by infer_world_size: {infer_world_size}"
+                )
+                rollout_device_mesh = init_device_mesh(
+                    get_device_name(),
+                    mesh_shape=(dp, infer_tp, infer_pp),
+                    mesh_dim_names=["dp", "infer_tp", "infer_pp"],
+                )
+
+                # 3.2 initialize rollout engine
+                rollout_cls: type[BaseRollout] = get_rollout_class(rollout_config.name, rollout_config.mode)
+                self.rollout = rollout_cls(
+                    config=rollout_config, model_config=model_config, device_mesh=rollout_device_mesh
+                )
+            else:
+                self.rollout = None
 
             # used for LoRA (base_sync_done is unused in merge-only mode but kept for Phase 2 adapter path)
             self.base_sync_done: bool = "dummy" not in self.config.rollout.load_format

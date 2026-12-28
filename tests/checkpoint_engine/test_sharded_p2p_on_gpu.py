@@ -166,12 +166,10 @@ async def _run(
     rank_local: bool = False,
     model_path: str | None = None,
     trainer_kwargs: dict | None = None,
-    retry: bool = False,
     backend_name: str = "sharded_p2p",
 ):
     """Run ``num_syncs`` weight syncs, checking the received weights after each one, and return
-    the per-sync metrics. With ``expect_error`` the first sync must raise it instead; with ``retry``
-    generation must then stay blocked, and the syncs run afterwards, starting at the failed step."""
+    the per-sync metrics. With ``expect_error`` the first sync must raise it instead."""
     model_path = os.path.expanduser(model_path or _model)
     for attempt in range(3):
         try:
@@ -221,10 +219,7 @@ async def _run(
         if expect_error is not None:
             with pytest.raises(Exception, match=expect_error):
                 await manager.update_weights(global_steps=1)
-            if not retry:
-                return None
-            with pytest.raises(RuntimeError, match="failed weight sync"):
-                await manager.resume_generation_replicas()
+            return None
         all_metrics = []
         for step in range(num_syncs):
             metrics = await manager.update_weights(global_steps=step + 1)
@@ -262,38 +257,6 @@ async def test_sharded_p2p_correctness(device, num_trainer, num_rollout):
     assert abs(steady["checkpoint_engine/payload_mbytes"] - model_mb * num_rollout) < 1.0
     if num_trainer > 1:
         assert steady["checkpoint_engine/local_payload_mbytes_max"] < model_mb * num_rollout * 0.75
-
-
-@pytest.mark.skipif(_ngpus < 2, reason="needs >= 2 accelerators")
-@auto_await
-async def test_sharded_p2p_retry_after_failure():
-    """Fail the second WRITE once, block generation, then retry the same step on the real transport."""
-
-    def failing_engine_factory():
-        engine = get_platform().new_p2p_engine(role="target")
-        write_ranges = engine.write_ranges
-        writes = 0
-
-        async def fail_second_write(mem, region, ranges):
-            nonlocal writes
-            writes += 1
-            if writes == 2:
-                raise RuntimeError("injected P2P WRITE failure")
-            await write_ranges(mem, region, ranges)
-
-        engine.write_ranges = fail_second_write
-        return engine
-
-    options = {"ack_timeout_s": 60, "notif_timeout_s": 60}
-    await _run(
-        {**options, "engine_factory": failing_engine_factory},
-        1,
-        1,
-        rollout_backend_kwargs=options,
-        expect_error="injected P2P WRITE failure",
-        retry=True,
-        num_syncs=2,
-    )
 
 
 @pytest.mark.skipif(_ngpus < 2, reason="needs >= 2 accelerators")
