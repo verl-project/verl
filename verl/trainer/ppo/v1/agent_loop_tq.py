@@ -39,6 +39,48 @@ from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+# Trajectory fields owned by AgentLoopOutput.as_dict(), _agent_loop_postprocess(), or downstream
+# V1 PPO trainer stages. Same-named dataloader fields are stripped before merging so custom
+# batches cannot overwrite agent outputs or inject stale optional tensors (such as
+# rollout_log_probs or rm_scores) when the current trajectory did not produce them.
+_RESERVED_TRAJECTORY_FIELDS = frozenset(
+    {
+        # Always or optionally emitted by AgentLoopOutput.as_dict()
+        "prompts",
+        "responses",
+        "response_mask",
+        "rollout_log_probs",
+        "routed_experts",
+        "rm_scores",
+        "num_turns",
+        "metrics",
+        "extra_fields",
+        "mm_processor_kwargs",
+        "mm_processor_output",
+        "teacher_ids",
+        "teacher_logprobs",
+        "rollout_topk_ids",
+        "rollout_topk_log_probs",
+        "rollout_support_complete",
+        # Derived or explicitly excluded by _agent_loop_postprocess()
+        "loss_mask",
+        "input_ids",
+        "position_ids",
+        "multi_modal_inputs",
+        "multi_modal_data",
+        # Written by downstream V1 PPO trainer stages
+        "old_log_probs",
+        "entropy",
+        "ref_log_prob",
+        "values",
+        "advantages",
+        "returns",
+        "token_level_scores",
+        "token_level_rewards",
+        "rollout_is_weights",
+    }
+)
+
 
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
     # Greedy REMAX baselines are used for their rewards, not score-centering training heads.
@@ -241,6 +283,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 output.extra_fields["reward_extra_info"] = final_output.extra_fields["reward_extra_info"]
 
         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
+        sample_fields = {k: v for k, v in kwargs.items() if k not in _RESERVED_TRAJECTORY_FIELDS}
         keys, fields, tags = [], [], []
         for i, output in enumerate(outputs):
             prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
@@ -253,8 +296,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             ).squeeze(0)
 
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
-            field = output.as_dict()
-            field.update(kwargs)
+            field = dict(sample_fields)
+            field.update(output.as_dict())
             # do not store raw image/video
             field.pop("multi_modal_data", None)
             # TODO: uniform response_mask and loss_mask
