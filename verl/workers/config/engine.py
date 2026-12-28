@@ -454,7 +454,7 @@ class VeOmniEngineConfig(EngineConfig):
     broadcast_model_weights_from_rank0: bool = False
     ep_sharded_stream_load: bool = True
     attn_implementation: str = "flash_attention_2"
-    moe_implementation: str = "fused"
+    moe_implementation: Any = "fused"
     # Kernel-backend selectors for VeOmni's per-model patches; passed into
     # OpsImplementationConfig and consumed by apply_per_model_patches in each
     # model's device_patch.py. Defaults match VeOmni's OpsImplementationConfig
@@ -462,7 +462,9 @@ class VeOmniEngineConfig(EngineConfig):
     cross_entropy_loss_implementation: str = "eager"
     rms_norm_implementation: str = "eager"
     swiglu_mlp_implementation: str = "eager"
-    gated_mlp_implementation: str = "eager"
+    gated_mlp_implementation: Any = "eager"
+    linear_implementation: Any = "eager"
+    kv_round_implementation: Any = "none"
     rotary_pos_emb_implementation: str = "eager"
     rotary_pos_emb_vision_implementation: str = "eager"
     load_balancing_loss_implementation: str = "eager"

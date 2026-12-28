@@ -73,6 +73,8 @@ def _build_ops_implementation_config(engine_config: VeOmniEngineConfig) -> OpsIm
     still at its verl default, and rejected otherwise, so a kernel the user explicitly asked
     for is never silently downgraded to whatever that VeOmni version does by default.
     """
+    from omegaconf import OmegaConf
+
     accepted = {f.name for f in fields(OpsImplementationConfig)}
 
     kwargs, unsupported, skipped = {}, {}, []
@@ -80,6 +82,8 @@ def _build_ops_implementation_config(engine_config: VeOmniEngineConfig) -> OpsIm
         if not f.name.endswith("_implementation"):
             continue
         value = getattr(engine_config, f.name)
+        if OmegaConf.is_config(value):
+            value = OmegaConf.to_container(value, resolve=True)
         if f.name in accepted:
             kwargs[f.name] = value
         elif value != f.default:
