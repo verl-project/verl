@@ -72,10 +72,9 @@ case "${PRECISION}" in
         ;;
     mxfp4_w4a16_qat)
         PRECISION_ARGS=(
-            # MXFP4 rollout experts with BF16 activations (W4A16)
+            # W4A16 QAT: fake-quantize the expert weights only and keep their inputs in BF16, as in the rollout
             actor_rollout_ref.rollout.quantization.moe=MXFP4
             actor_rollout_ref.rollout.quantization.moe_activation=bf16
-            # ModelOpt QAT fake-quantizes the routed experts' weights only
             actor_rollout_ref.actor.megatron.qat.enable=True
             actor_rollout_ref.actor.megatron.qat.mode=mxfp4_w4a16
         )

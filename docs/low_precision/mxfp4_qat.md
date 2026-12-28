@@ -55,24 +55,16 @@ Notes:
   grouped expert linears included, so tensor and expert parallelism can be combined. All expert weights of a grouped
   linear are fake-quantized in one kernel launch.
 - QAT and Transformer Engine FP8 training are mutually exclusive; the engine refuses the combination.
-- `moe_activation: bf16` requests BF16 inputs for the MXFP4 experts (W4A16): the rollout scheme has no input
-  quantization, and the QAT mode `mxfp4_w4a16` fake-quantizes only the expert weights. verl refuses a QAT mode that
-  does not match the rollout quantization; the example script runs this pair as `PRECISION=mxfp4_w4a16_qat`. verl
-  leaves such experts, those of a `config_file` included, to vLLM's own compressed-tensors MXFP4 MoE method and starts
-  vLLM with `quantization_config.moe.activation: null`, vLLM's explicit request for unquantized expert inputs: without
-  it, vLLM may quantize the inputs of these weight-only experts. A `quantization_config` set in
-  `rollout.engine_kwargs.vllm` replaces the request, and vLLM 0.34.0 gets none, since it refuses one under verl's
-  direct weight reload.
-- vLLM reads that request from 0.36.0rc0 on
-  ([vllm-project/vllm#71570](https://github.com/vllm-project/vllm/pull/71570)). vLLM 0.34 and 0.35 (verl locks 0.35.0)
-  ignore it and pick the experts' kernel by `moe_backend` and GPU. On CUDA, they quantize the expert inputs to FP8 with
-  verl's default `moe_backend`, `deep_gemm`, on SM10x and SM12x, and to MXFP4 with `auto` or `marlin` on SM10x and
-  SM11x (B200 and B300 are SM100 and SM103). The rollout would then not match the `mxfp4_w4a16` QAT, so verl raises
-  instead of starting it.
-- W4A16 on B200 and B300 therefore needs vLLM 0.36.0rc0 or later and `rollout.engine_kwargs.vllm.moe_backend: auto`,
-  with which vLLM picks a kernel that keeps BF16 inputs; with `deep_gemm` it refuses the request. This is untested
-  with verl on NVIDIA GPUs. On ROCm, W4A16 needs vLLM and AITER versions with ROCm support for these experts, pending
-  upstream; without them, vLLM 0.34 to 0.36.0 stop with an error when vLLM's AITER MoE is enabled.
+- `moe_activation: bf16` with `qat.mode: mxfp4_w4a16` runs the MXFP4 experts as W4A16: the rollout and the QAT quantize
+  only their weights and keep their inputs in BF16. The example script runs this pair as `PRECISION=mxfp4_w4a16_qat`.
+  verl refuses a QAT mode that does not match the rollout quantization.
+- For W4A16, verl starts vLLM with `quantization_config.moe.activation: null`, which asks it not to quantize the expert
+  inputs. A `quantization_config` set in `rollout.engine_kwargs.vllm` replaces this request.
+- W4A16 on NVIDIA GPUs (untested with verl) needs `rollout.engine_kwargs.vllm.moe_backend: auto`, because verl's default,
+  `deep_gemm`, has no kernel with BF16 inputs. SM10x and SM11x, B200 and B300 included, also need vLLM 0.36.0rc0 or
+  later. verl raises where an older vLLM would silently quantize the expert inputs.
+- W4A16 on ROCm needs vLLM and AITER versions with support for these experts, pending upstream. Without it, vLLM stops
+  with an error when its AITER MoE is enabled.
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 
