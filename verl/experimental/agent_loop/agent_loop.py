@@ -1085,11 +1085,10 @@ class AgentLoopWorker:
         has_videos = video_grid_thw is not None and (
             video_grid_thw.numel() > 0 if hasattr(video_grid_thw, "numel") else len(video_grid_thw) > 0
         )
-        if (
-            "mm_token_type_ids" not in multi_modal_kwargs
-            and accepts_mm_token_type_ids
-            and (popped_mm_token_type_ids is not None or requires_mm_token_type_ids or has_images or has_videos)
-        ):
+        should_inject_mm_token_type_ids = (
+            accepts_mm_token_type_ids and popped_mm_token_type_ids is not None
+        ) or requires_mm_token_type_ids
+        if "mm_token_type_ids" not in multi_modal_kwargs and should_inject_mm_token_type_ids:
             image_token_id = get_processor_token_id(self.processor, "image")
             video_token_id = get_processor_token_id(self.processor, "video")
             if (
