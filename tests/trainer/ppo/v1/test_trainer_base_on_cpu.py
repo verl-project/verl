@@ -755,6 +755,7 @@ def test_pf_ppo_shuffled_epochs_preserve_draw_and_clear_padding(tq_init, partiti
         model_config=trainer.config.actor_rollout_ref.actor,
     )
     previous_padding = set()
+    epoch_windows = []
     for epoch, view in zip(range(2), batches, strict=True):
         assert view.extra_info["epochs"] == 1
         assert view.extra_info["is_last_epoch_dispatch"] == (epoch == 1)
@@ -767,7 +768,7 @@ def test_pf_ppo_shuffled_epochs_preserve_draw_and_clear_padding(tq_init, partiti
         assert sum(sizes) == len(draw) + 1
         assert sum(padding) == 1
         shards = [tq.get_client().get_data(shard) for shard in view.chunk(chunks=2)]
-        sources = []
+        windows = []
         offset = 0
         for size, pad in zip(sizes, padding, strict=True):
             end = offset + size // 2
@@ -775,7 +776,10 @@ def test_pf_ppo_shuffled_epochs_preserve_draw_and_clear_padding(tq_init, partiti
             assert size - len(rows) == pad
             if mode == "fixed_sample":
                 assert len(set(rows)) == 2
-            sources.extend(rows)
+            windows.append(sorted(rows))
             offset = end
-        assert sorted(sources) == sorted(draw)
+        assert sorted(i for window in windows for i in window) == sorted(draw)
+        epoch_windows.append(windows)
+    # Seed 42 changes window membership in both modes, independent of rank order within each window.
+    assert epoch_windows[0] != epoch_windows[1]
     assert set(tq.kv_list(partition_id)[partition_id]) == set(keys)
