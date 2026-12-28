@@ -46,6 +46,33 @@ class _StubTrainer(PPOTrainer):
         pass
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_spec_decode_metrics_follow_rollout_mtp(enabled):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "model": {"mtp": {"enable": not enabled, "enable_rollout": True}},
+                "rollout": {"mtp": {"enable": enabled, "enable_rollout": True}},
+            },
+        }
+    )
+    assert trainer._rollout_mtp_enabled() is enabled
+
+
+def test_spec_decode_window_uses_deltas_per_server():
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    start = np.array([[12, 2, 4], [6, 1, 2]])
+    trainer._snapshot_spec_decode_counters = lambda: np.array([[15, 2, 5], [15, 7, 5]])
+    assert trainer._spec_decode_window_metrics(start) == {
+        "rollout/spec_accept_rate": 0.5,
+        "rollout/spec_accept_length": 2.5,
+    }
+    # Growth on one server must not hide a reset on another.
+    trainer._snapshot_spec_decode_counters = lambda: np.array([[0, 0, 0], [30, 8, 10]])
+    assert trainer._spec_decode_window_metrics(start) == {}
+
+
 def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync") -> _StubTrainer:
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.trainer_mode = trainer_mode

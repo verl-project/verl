@@ -63,7 +63,6 @@ from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
-    extract_vllm_spec_decode_counters,
     get_max_position_embeddings,
     get_node_visible_devices,
     log_incomplete_topk_coverage,
@@ -75,6 +74,7 @@ from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_sampled_logprobs,
     validate_topk_logprob_request,
 )
+from verl.workers.rollout.vllm.utils.spec_decode import extract_spec_decode_counters
 from verl.workers.rollout.vllm.utils.vllm_utils import (
     VLLM_LORA_INT_ID,
     VLLM_LORA_NAME,
@@ -100,6 +100,8 @@ _VERL_MANAGED_VLLM_ARGS = {
     "enable_tower_connector_lora": "actor_rollout_ref.model.lora",
     "enable_return_routed_experts": "rollout.enable_rollout_routing_replay",
 }
+
+_HAS_REQUEST_SPEC_METRICS = "per_request_spec_decode_metrics" in inspect.signature(AsyncEngineArgs).parameters
 
 # Max wait for admissions already past the submission gate to reach the engine.
 _GATE_BARRIER_TIMEOUT_S = 60.0
@@ -487,6 +489,11 @@ class vLLMHttpServer:
                 args["served_model_name"] = served_model_name
 
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
+            if not _HAS_REQUEST_SPEC_METRICS:
+                # Older vLLM needs engine logging for the Prometheus fallback.
+                args["disable_log_stats"] = False
+            elif "per-request-spec-decode-metrics" not in args:
+                args.setdefault("per_request_spec_decode_metrics", "summary")
             args["speculative_config"] = build_mtp_speculative_config(
                 self.config.mtp.method,
                 self.config.mtp.num_speculative_tokens,
@@ -922,17 +929,11 @@ class vLLMHttpServer:
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            spec_decode_counters = extract_vllm_spec_decode_counters(final_res)
-            if not spec_decode_counters:
-                if not self._warned_missing_spec_decode_stats:
-                    logger.warning(
-                        "vLLM MTP rollout metrics do not include complete per-request speculative decoding stats; "
-                        "acceptance metrics for this request segment will be skipped. "
-                        "For native vLLM metrics, set engine_kwargs.vllm.per_request_spec_decode_metrics=summary."
-                    )
-                    self._warned_missing_spec_decode_stats = True
-            else:
-                extra_fields.update(spec_decode_counters)
+            counters = extract_spec_decode_counters(final_res)
+            extra_fields.update(counters)
+            if not counters and stop_reason != "aborted" and not self._warned_missing_spec_decode_stats:
+                logger.warning("vLLM returned no per-request speculative decoding statistics.")
+                self._warned_missing_spec_decode_stats = True
         output = TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
@@ -1141,6 +1142,24 @@ class vLLMHttpServer:
             return
         await self.engine.wake_up(tags=["kv_cache"])
         await self._reset_prefix_cache()
+
+    async def get_spec_decode_counters(self) -> tuple[int, int, int] | None:
+        """Read cumulative drafts, accepts and verify steps on older vLLM engines."""
+        if _HAS_REQUEST_SPEC_METRICS or self._disaggregation_role != "null":
+            return None
+        try:
+            prom = self._prometheus_logger.spec_decoding_prom
+            totals = []
+            for name in ("num_draft_tokens", "num_accepted_tokens", "num_drafts"):
+                counters = getattr(prom, f"counter_spec_decode_{name}")
+                values = self._prometheus_values(counters, f"vllm:spec_decode_{name}_total")
+                if not values:
+                    return None
+                totals.append(int(sum(values)))
+            return tuple(totals)
+        except (AttributeError, RuntimeError):
+            logger.warning("vLLM speculative decoding counters unavailable", exc_info=True)
+            return None
 
     async def snapshot(self) -> dict[str, Any]:
         """Return live KV-cache and scheduler queue observations.
