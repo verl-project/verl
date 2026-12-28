@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/28/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -445,6 +445,10 @@ Reference model will be enabled when ``actor.use_kl_loss`` or/and ``algorithm.us
 
 - ``actor_rollout_ref.rollout.tensor_model_parallel_size``: TP size for rollout. Only effective
   for vllm.
+
+- ``actor_rollout_ref.rollout.data_parallel_size`` controls data parallelism within a rollout replica.
+  For offline generation with TP=2 and DP=2, each replica uses four GPUs. The configured GPU
+  budget must fit at least one complete replica.
 
 - ``actor_rollout_ref.rollout.log_prob_micro_batch_size``: [Will be deprecate, use log_prob_micro_batch_size_per_gpu]
   The batch size for one forward pass in the computation of ``log_prob``. The value represent the global num.
