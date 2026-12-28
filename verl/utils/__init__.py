@@ -19,6 +19,7 @@ from .tokenizer import (
     hf_processor,
     hf_tokenizer,
     normalize_token_ids,
+    register_hf_processor,
 )
 
 __all__ = [
@@ -28,5 +29,6 @@ __all__ = [
     "hf_tokenizer",
     "normalize_token_ids",
     "omega_conf_to_dataclass",
+    "register_hf_processor",
     "update_dict_with_config",
 ]

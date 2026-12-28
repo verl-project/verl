@@ -16,15 +16,19 @@
 import inspect
 import types
 import warnings
+from collections.abc import Callable
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 
 _VISION_PAD_PROCESSORS = frozenset({"Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor"})
+_HF_PROCESSOR_HOOKS: dict[str, Callable[[Any, Any], type | None]] = {}
 
 __all__ = [
     "hf_tokenizer",
     "hf_processor",
+    "register_hf_processor",
     "normalize_token_ids",
     "build_multimodal_processor_inputs",
     "get_processor_token_id",
@@ -235,6 +239,40 @@ def hf_tokenizer(name_or_path, correct_pad_token=True, correct_gemma2=True, **kw
     return tokenizer
 
 
+def register_hf_processor(
+    key: str,
+    hook: Callable[[Any, Any], type | None] | None = None,
+) -> Callable:
+    """Register an explicit setup hook for ``hf_processor`` keyed by ``model_type`` or processor class name.
+
+    ``model_type`` hooks run before built-in processor-class rules so custom checkpoints reusing a built-in
+    processor (e.g. ``Qwen3VLProcessor``) can override ``get_rope_index``. A hook ``fn(processor, config)``
+    may return a model class whose ``get_rope_index`` (and optional ``get_vision_position_ids``) should be
+    bound onto ``processor``, or ``None`` when ``processor`` needs no model binding (e.g. 1D-RoPE VLMs).
+    """
+    if not isinstance(key, str) or not key:
+        raise ValueError(f"Processor hook key must be a non-empty string, got {key!r}")
+
+    def _decorator(fn: Callable[[Any, Any], type | None]) -> Callable[[Any, Any], type | None]:
+        if not callable(fn):
+            raise TypeError(f"Processor hook for {key!r} must be callable, got {type(fn).__name__}")
+        _HF_PROCESSOR_HOOKS[key] = fn
+        return fn
+
+    return _decorator(hook) if hook is not None else _decorator
+
+
+def _bind_processor_method(processor: Any, model_class: type, attr: str) -> None:
+    """Bind ``getattr(model_class, attr)`` onto ``processor``, preserving ``@staticmethod`` / ``@classmethod``."""
+    raw = inspect.getattr_static(model_class, attr)
+    bound = (
+        getattr(model_class, attr)
+        if isinstance(raw, staticmethod | classmethod)
+        else types.MethodType(getattr(model_class, attr), processor)
+    )
+    setattr(processor, attr, bound)
+
+
 def hf_processor(name_or_path, **kwargs):
     """Create a huggingface processor to process multimodal data.
 
@@ -278,48 +316,61 @@ def hf_processor(name_or_path, **kwargs):
         # Bind vlm model's get_rope_index method to processor.
         processor.config = config
         model_class = None
-        match processor.__class__.__name__:
-            case "Qwen2VLProcessor":
-                from transformers.models.qwen2_vl import Qwen2VLModel
+        model_type = getattr(config, "model_type", None)
+        hook = (_HF_PROCESSOR_HOOKS.get(model_type) if isinstance(model_type, str) else None) or (
+            _HF_PROCESSOR_HOOKS.get(processor.__class__.__name__)
+        )
+        if hook is not None:
+            model_class = hook(processor, config)
+            if model_class is not None and not isinstance(model_class, type):
+                raise TypeError(
+                    f"hf_processor hook must return a model class or None, got {type(model_class).__name__}"
+                )
+        else:
+            match processor.__class__.__name__:
+                case "Qwen2VLProcessor":
+                    from transformers.models.qwen2_vl import Qwen2VLModel
 
-                model_class = Qwen2VLModel
-            case "Qwen2_5_VLProcessor":
-                from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
+                    model_class = Qwen2VLModel
+                case "Qwen2_5_VLProcessor":
+                    from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
 
-                model_class = Qwen2_5_VLModel
-            case "Qwen3VLProcessor":
-                from transformers.models.qwen3_vl import Qwen3VLModel
+                    model_class = Qwen2_5_VLModel
+                case "Qwen3VLProcessor":
+                    from transformers.models.qwen3_vl import Qwen3VLModel
 
-                model_class = Qwen3VLModel
-            case "Glm4vProcessor":
-                from transformers.models.glm4v import Glm4vModel
+                    model_class = Qwen3VLModel
+                case "Glm4vProcessor":
+                    from transformers.models.glm4v import Glm4vModel
 
-                model_class = Glm4vModel
-            case "Glm46VProcessor":
-                from transformers.models.glm46v import Glm46VModel
+                    model_class = Glm4vModel
+                case "Glm46VProcessor":
+                    from transformers.models.glm46v import Glm46VModel
 
-                model_class = Glm46VModel
-            case "MllamaProcessor":
-                pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
-            case "MiniMaxVLProcessor" | "MiniMaxM3VLProcessor" if config.model_type == "minimax_m3_vl":
-                pass  # Text positions are 1D; vision RoPE is applied inside the vision tower.
-            case "Gemma4Processor":
-                # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
-                # per-image-token check (which Qwen's processor lacks).
-                processor.validate_inputs = lambda *args, **kwargs: None
-            case _ if uses_vision_token_expansion(processor):
-                # Resolve the matching RoPE implementation for custom checkpoint processors.
-                from transformers.models.auto.configuration_auto import CONFIG_MAPPING
-                from transformers.models.auto.modeling_auto import MODEL_MAPPING
+                    model_class = Glm46VModel
+                case "MllamaProcessor":
+                    pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
+                case "MiniMaxVLProcessor" | "MiniMaxM3VLProcessor" if config.model_type == "minimax_m3_vl":
+                    pass  # Text positions are 1D; vision RoPE is applied inside the vision tower.
+                case "Gemma4Processor":
+                    # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
+                    # per-image-token check (which Qwen's processor lacks).
+                    processor.validate_inputs = lambda *args, **kwargs: None
+                case _ if uses_vision_token_expansion(processor):
+                    # Resolve the matching RoPE implementation for custom checkpoint processors.
+                    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+                    from transformers.models.auto.modeling_auto import MODEL_MAPPING
 
-                model_class = MODEL_MAPPING[CONFIG_MAPPING[config.model_type]]
-            case _:
-                raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
+                    model_class = MODEL_MAPPING[CONFIG_MAPPING[config.model_type]]
+                case _ if callable(getattr(processor, "get_rope_index", None)):
+                    pass
+                case _:
+                    raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
 
         if model_class is not None:
-            processor.get_rope_index = types.MethodType(model_class.get_rope_index, processor)
+            _bind_processor_method(processor, model_class, "get_rope_index")
             if hasattr(model_class, "get_vision_position_ids"):
-                processor.get_vision_position_ids = types.MethodType(model_class.get_vision_position_ids, processor)
+                _bind_processor_method(processor, model_class, "get_vision_position_ids")
     except Exception as e:
         processor = None
         # TODO(haibin.lin): try-catch should be removed after adding transformer version req to setup.py to avoid
