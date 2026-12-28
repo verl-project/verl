@@ -1052,11 +1052,9 @@ class AgentLoopWorker:
 
         if multi_modal_inputs is None:
             multi_modal_inputs = {}
-        image_grid_thw = multi_modal_inputs.get("image_grid_thw")
-        video_grid_thw = multi_modal_inputs.get("video_grid_thw")
         multi_modal_kwargs = {
-            "image_grid_thw": image_grid_thw,
-            "video_grid_thw": video_grid_thw,
+            "image_grid_thw": multi_modal_inputs.get("image_grid_thw"),
+            "video_grid_thw": multi_modal_inputs.get("video_grid_thw"),
         }
         # For transformers>=5.3.0, mm_token_type_ids is only used to calculate position ids.
         popped_mm_token_type_ids = multi_modal_inputs.pop("mm_token_type_ids", None)
@@ -1065,6 +1063,8 @@ class AgentLoopWorker:
         get_rope_index_kwargs = getattr(self.processor, "get_rope_index_kwargs", None)
         if get_rope_index_kwargs is not None:
             multi_modal_kwargs.update(get_rope_index_kwargs(multi_modal_inputs))
+        image_grid_thw = multi_modal_kwargs.get("image_grid_thw")
+        video_grid_thw = multi_modal_kwargs.get("video_grid_thw")
 
         try:
             rope_params = inspect.signature(self.processor.get_rope_index).parameters

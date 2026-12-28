@@ -121,6 +121,14 @@ def test_compute_position_ids_fails_fast_when_media_grid_lacks_token_id():
     with pytest.raises(ValueError, match="video_token_id"):
         AgentLoopWorker._compute_position_ids(worker, ids, mask, {"video_grid_thw": torch.tensor([[1, 1, 2]])})
 
+    class HookGridOpaqueProcessor(OpaqueMediaProcessor):
+        def get_rope_index_kwargs(self, multi_modal_inputs):
+            return {"image_grid_thw": multi_modal_inputs.get("hook_grid")}
+
+    hook_grid_worker = type("Worker", (), {"processor": HookGridOpaqueProcessor()})()
+    with pytest.raises(ValueError, match="image_token_id"):
+        AgentLoopWorker._compute_position_ids(hook_grid_worker, ids, mask, {"hook_grid": torch.tensor([[1, 1, 2]])})
+
     # 2. Optional mm_token_type_ids=None or **kwargs without popped IDs does NOT force synthesis on grid-only processors
     class GridOnlyVarKwargsProcessor:
         def get_rope_index(self, input_ids, **kwargs):
