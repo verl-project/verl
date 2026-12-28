@@ -14,6 +14,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import torch
@@ -208,6 +209,22 @@ async def _postprocess(
     return captured["fields"], captured["tags"]
 
 
+async def _assert_rejected_before_write(monkeypatch, outputs, match, **prompt_fields):
+    put = AsyncMock()
+    monkeypatch.setattr(agent_loop_tq.tq, "async_kv_batch_put", put)
+    with pytest.raises(ValueError, match=match):
+        await _WorkerTQ._agent_loop_postprocess(
+            _DummyWorker(topk_log_probs=0),
+            outputs,
+            validate=False,
+            uid="u0",
+            session_id=0,
+            global_steps=10,
+            **prompt_fields,
+        )
+    put.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("validate", [False, True], ids=["train", "val"])
 async def test_agent_loop_tq_preserves_tool_feedback_mask(monkeypatch, validate):
@@ -290,6 +307,35 @@ async def test_agent_loop_tq_uses_only_agent_rollout_log_probs(monkeypatch, prom
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [0, 1], ids=["missing-first", "missing-last"])
+@pytest.mark.parametrize("cached", [False, True], ids=["no-cache", "loader-collision"])
+async def test_agent_loop_tq_rejects_mixed_rollout_log_probs(monkeypatch, missing, cached):
+    outputs = [_output({}), _output({})]
+    outputs[1 - missing].response_logprobs = [-1.0, -2.0]
+    prompt = {"rollout_log_probs": torch.tensor([-7.0, -8.0])} if cached else {}
+
+    await _assert_rejected_before_write(monkeypatch, outputs, "rollout_log_probs", **prompt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generated", [False, True], ids=["all-absent", "all-present"])
+async def test_agent_loop_tq_preserves_uniform_rollout_log_probs(monkeypatch, generated):
+    outputs = [_output({}), _output({})]
+    if generated:
+        outputs[0].response_logprobs = [-1.0, -2.0]
+        outputs[1].response_logprobs = [-3.0, -4.0]
+
+    fields, _ = await _postprocess(
+        monkeypatch, _DummyWorker(0), outputs, validate=False, rollout_log_probs=torch.tensor([-7.0, -8.0])
+    )
+
+    if generated:
+        torch.testing.assert_close(fields["rollout_log_probs"], torch.tensor([[-1.0, -2.0], [-3.0, -4.0]]))
+    else:
+        assert "rollout_log_probs" not in fields.keys()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prompt_key", ["rm_scores", "cached_scores"])
 @pytest.mark.parametrize("score", [1.0, 0.0, None], ids=["positive", "zero", "absent"])
 async def test_agent_loop_tq_uses_only_trajectory_rewards(monkeypatch, prompt_key, score):
@@ -329,25 +375,55 @@ async def test_agent_loop_tq_keeps_prompt_metadata_when_agent_extras_are_empty(m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "agent_extra, expected_min, expected_max",
+    "agent_extra, expected",
     [
-        pytest.param({}, 2, 5, id="prompt-only"),
-        pytest.param({"min_global_steps": 0}, 0, 5, id="agent-min-only"),
-        pytest.param({"max_global_steps": 8}, 2, 8, id="agent-max-only"),
+        pytest.param({}, (2, 5), id="prompt-only"),
+        pytest.param({"min_global_steps": None, "max_global_steps": None}, (2, 5), id="unknown-agent"),
+        pytest.param({"min_global_steps": 0, "max_global_steps": 0}, (0, 0), id="agent-step-zero"),
+        pytest.param({"min_global_steps": 6, "max_global_steps": 8}, (6, 8), id="agent-pair"),
     ],
 )
-async def test_agent_loop_tq_falls_back_to_prompt_version_tags(monkeypatch, agent_extra, expected_min, expected_max):
+async def test_agent_loop_tq_uses_one_source_for_version_tags(monkeypatch, agent_extra, expected):
     fields, tags = await _postprocess(
         monkeypatch,
         _DummyWorker(topk_log_probs=0),
         _output(agent_extra),
         validate=False,
+        extra_fields={"min_global_steps": 2, "max_global_steps": 5, "task_id": 7},
+    )
+
+    assert fields["extra_fields"][0] == {"min_global_steps": expected[0], "max_global_steps": expected[1], "task_id": 7}
+    assert (tags[0]["min_global_steps"], tags[0]["max_global_steps"]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent_extra",
+    [
+        pytest.param({"min_global_steps": 8}, id="start-after-loader-end"),
+        pytest.param({"max_global_steps": 1}, id="end-before-loader-start"),
+        pytest.param({"min_global_steps": 0}, id="ordered-but-mixed"),
+        pytest.param({"min_global_steps": None, "max_global_steps": 8}, id="null-start"),
+        pytest.param({"min_global_steps": 8, "max_global_steps": 5}, id="reversed-agent"),
+        pytest.param({"min_global_steps": 1.5, "max_global_steps": 2}, id="non-integer"),
+        pytest.param({"min_global_steps": False, "max_global_steps": 1}, id="boolean-start"),
+    ],
+)
+async def test_agent_loop_tq_rejects_invalid_agent_versions(monkeypatch, agent_extra):
+    await _assert_rejected_before_write(
+        monkeypatch,
+        [_output({"min_global_steps": 1, "max_global_steps": 2}), _output(agent_extra)],
+        "min_global_steps.*max_global_steps",
         extra_fields={"min_global_steps": 2, "max_global_steps": 5},
     )
 
-    assert fields["extra_fields"][0] == {"min_global_steps": expected_min, "max_global_steps": expected_max}
-    assert tags[0]["min_global_steps"] == expected_min
-    assert tags[0]["max_global_steps"] == expected_max
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_extra", [{"max_global_steps": 5}, {"min_global_steps": 5, "max_global_steps": 2}])
+async def test_agent_loop_tq_rejects_invalid_prompt_version_fallback(monkeypatch, prompt_extra):
+    await _assert_rejected_before_write(
+        monkeypatch, _output({}), "min_global_steps.*max_global_steps", extra_fields=prompt_extra
+    )
 
 
 @pytest.mark.asyncio

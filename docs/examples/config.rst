@@ -136,6 +136,14 @@ When the V1 agent loop writes a trajectory to TransferQueue, agent outputs
 take precedence over loader fields with the same name. For ``extra_fields``,
 the agent loop applies this rule to individual keys in a shallow merge.
 
+The agent loop reads ``min_global_steps`` and ``max_global_steps`` as a pair
+from the agent's ``extra_fields``. It falls back to the loader's pair only
+when both agent values are missing or ``None``. Only provide loader versions
+for the same rollout. The selected pair must contain two integers with
+``min_global_steps <= max_global_steps``. A partial or invalid pair causes
+the session to fail before any trajectories are written. V1 training
+metrics and rollout replay require both versions.
+
 The agent loop reserves two top-level fields for the current trajectory.
 
 - ``rollout_log_probs`` stores the log probabilities of the sampled tokens.
@@ -145,6 +153,11 @@ The agent loop ignores loader values for these two fields when writing to
 TransferQueue, even if the corresponding values have not been computed yet.
 To keep cached values as metadata, use distinct names such as
 ``cached_log_probs`` and ``cached_scores``.
+
+If one agent call returns multiple trajectories, they must all provide
+log probabilities or all omit them. Mixed results fail before the batch
+is written to TransferQueue. PPO bypass mode requires log probabilities
+for every trajectory.
 
 Actor/Rollout/Reference Policy
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

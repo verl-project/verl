@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import logging
 import os
+from numbers import Integral
 from typing import Any
 
 import ray
@@ -46,6 +47,24 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
     params["top_p"] = 1.0
     params["top_k"] = -1
     params["temperature"] = 0
+
+
+def _merge_extra_fields(prompt: dict[str, Any], agent: dict[str, Any]) -> dict[str, Any]:
+    """Merge metadata per trajectory, keeping the generation version range from one source."""
+    merged = {**prompt, **agent}
+    start, end = agent.get("min_global_steps"), agent.get("max_global_steps")
+    if start is None and end is None:
+        start, end = prompt.get("min_global_steps"), prompt.get("max_global_steps")
+    if start is None and end is None:
+        return merged
+    both_integers = all(isinstance(step, Integral) and not isinstance(step, bool) for step in (start, end))
+    if not both_integers or start > end:
+        raise ValueError(
+            "Expected min_global_steps and max_global_steps to be an ordered pair of integers from the same "
+            f"source, got ({start!r}, {end!r})."
+        )
+    merged.update(min_global_steps=int(start), max_global_steps=int(end))
+    return merged
 
 
 async def _settle_session_tasks(tasks: list[asyncio.Task[Any]]) -> list[BaseException]:
@@ -242,7 +261,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
         # These fields must stay absent if they were not computed for this trajectory.
         prompt_fields = {k: v for k, v in kwargs.items() if k not in {"rollout_log_probs", "rm_scores"}}
-        prompt_extra_fields = prompt_fields.pop("extra_fields", None)
+        prompt_extra_fields = prompt_fields.pop("extra_fields", None) or {}
 
         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
         keys, fields, tags = [], [], []
@@ -259,8 +278,10 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             # Agent outputs take precedence over prompt data, including individual entries in extra_fields.
             field = {**prompt_fields, **output.as_dict()}
-            if prompt_extra_fields is not None:
-                field["extra_fields"] = {**prompt_extra_fields, **field["extra_fields"]}
+            # The TensorDict packer takes its keys from the first trajectory in the session.
+            if fields and ("rollout_log_probs" in field) != ("rollout_log_probs" in fields[0]):
+                raise ValueError("All trajectories in a session must either provide rollout_log_probs or omit them.")
+            field["extra_fields"] = _merge_extra_fields(prompt_extra_fields, field["extra_fields"])
             # do not store raw image/video
             field.pop("multi_modal_data", None)
             # TODO: uniform response_mask and loss_mask
