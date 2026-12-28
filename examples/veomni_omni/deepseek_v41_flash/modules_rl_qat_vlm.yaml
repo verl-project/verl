@@ -12,7 +12,8 @@ deepseek_v41_vision:
     ulysses_size: 2
     cp_size: 1
     gradient_checkpointing:
-      enable: false
+      enable: true
+      enable_reentrant: false
     fsdp_config:
       fsdp_mode: fsdp2
       offload: true
