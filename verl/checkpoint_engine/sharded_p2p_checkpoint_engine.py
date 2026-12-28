@@ -511,6 +511,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 expseg_was_enabled = self._cuda_expandable_segments_enabled()
                 if expseg_was_enabled:
                     platform.set_allocator_settings("expandable_segments:False")
+                    platform.empty_cache()
                 try:
                     buf = platform.alloc_p2p_device(nbytes)
                 finally:
@@ -664,20 +665,22 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         """Quiesce local transfers and release ephemeral staging buffers when supported by the transport."""
         self._quiesce_inflight()
         self._notifs = {}
-        if self.ephemeral_buffers and self.bufs:
-            if self.p2p is not None and not self.p2p.supports_reregister:
-                if not self._warned_ephemeral_unsupported:
-                    self._warned_ephemeral_unsupported = True
-                    logger.warning(
-                        "sharded_p2p: ephemeral_buffers=True is ignored because transport %s does not support "
-                        "buffer re-registration across persistent connections; keeping staging buffers allocated.",
-                        type(self.p2p).__name__,
-                    )
-            else:
-                self._free_buffers()
-                platform = get_platform()
-                if self.device != "cpu" and platform.is_available():
-                    platform.empty_cache()
+        if self.ephemeral_buffers:
+            if self.bufs:
+                if self.p2p is not None and not self.p2p.supports_reregister:
+                    if not self._warned_ephemeral_unsupported:
+                        self._warned_ephemeral_unsupported = True
+                        logger.warning(
+                            "sharded_p2p: ephemeral_buffers=True is ignored because transport %s does not support "
+                            "buffer re-registration across persistent connections; keeping staging buffers allocated.",
+                            type(self.p2p).__name__,
+                        )
+                else:
+                    self._free_buffers()
+            platform = get_platform()
+            if platform.is_available():
+                platform.synchronize()
+                platform.empty_cache()
 
     def _quiesce_inflight(self) -> None:
         """Cancel unfinished WRITE tasks and wait for transport-level DMA to stop before freeing buffers."""

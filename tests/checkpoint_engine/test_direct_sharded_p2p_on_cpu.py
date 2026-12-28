@@ -692,6 +692,9 @@ def test_sharded_p2p_alloc_one_buffer_disables_expandable_segments_without_cupy(
         def set_allocator_settings(self, settings: str) -> None:
             events.append(f"set:{settings}")
 
+        def empty_cache(self) -> None:
+            events.append("empty_cache")
+
         def alloc_p2p_device(self, nbytes: int) -> torch.Tensor:
             events.append(f"alloc:{nbytes}")
             return torch.empty(nbytes, dtype=torch.uint8, device="cpu")
@@ -699,11 +702,16 @@ def test_sharded_p2p_alloc_one_buffer_disables_expandable_segments_without_cupy(
     ce = ShardedP2PCheckpointEngine(bucket_size=64, is_master=True, device="cuda", p2p_backend="loopback")
     plat = _FakePlatform()
 
-    # When expandable_segments is enabled, toggle False around alloc and restore True afterward.
+    # When expandable_segments is enabled, toggle False + flush cached expandable blocks around alloc.
     monkeypatch.setattr(ShardedP2PCheckpointEngine, "_cuda_expandable_segments_enabled", staticmethod(lambda: True))
     buf = ce._alloc_one_buffer(64, plat, is_loopback=False)
     assert buf.numel() == 64
-    assert events == ["set:expandable_segments:False", "alloc:64", "set:expandable_segments:True"]
+    assert events == [
+        "set:expandable_segments:False",
+        "empty_cache",
+        "alloc:64",
+        "set:expandable_segments:True",
+    ]
 
     # When expandable_segments is disabled, do not touch allocator settings.
     events.clear()
@@ -711,6 +719,36 @@ def test_sharded_p2p_alloc_one_buffer_disables_expandable_segments_without_cupy(
     buf = ce._alloc_one_buffer(64, plat, is_loopback=False)
     assert buf.numel() == 64
     assert events == ["alloc:64"]
+
+
+def test_sharded_p2p_finalize_flushes_device_cache_even_without_reregister(monkeypatch):
+    """Colocated ephemeral finalize() flushes cached device HBM even when transport keeps staging buffers."""
+    import verl.checkpoint_engine.sharded_p2p_checkpoint_engine as mod
+
+    events: list[str] = []
+
+    class _FakePlatform:
+        def is_available(self) -> bool:
+            return True
+
+        def synchronize(self) -> None:
+            events.append("sync")
+
+        def empty_cache(self) -> None:
+            events.append("empty_cache")
+
+    ce = ShardedP2PCheckpointEngine(
+        bucket_size=64, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+    )
+    try:
+        ce.prepare()
+        ce.p2p.supports_reregister = False
+        monkeypatch.setattr(mod, "get_platform", lambda: _FakePlatform())
+        ce.finalize()
+        assert len(ce.bufs) == ce.num_buffers
+        assert events == ["sync", "empty_cache"]
+    finally:
+        ce.close()
 
 
 def test_receiver_dispatch_control_op_rejects_unknown_op():
