@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# dependency: NPU vllm==0.18.0, vllm-ascend@<54879467>, transformers==5.21.0, fsdp_turbo
 # FSDP-Turbo smoke test for Qwen3.5-2B (dense) on Ascend NPU.
 
 set -xeuo pipefail
@@ -41,12 +40,11 @@ REF_TURBO="actor_rollout_ref.ref.fsdp_config.turbo_config"
 
 MODEL_NAME="qwen3_5"
 
+# Qwen3.5-2B ties embed_tokens and lm_head. Let the root FSDP group own their shared weight.
 FSDP_APPLY_MODULES='{model.visual.blocks.\{*\}:{},'\
 'model.visual.patch_embed:{},'\
 'model.visual.pos_embed:{},'\
-'model.language_model.embed_tokens:{},'\
-'model.language_model.layers.\{*\}:{},'\
-'lm_head:{}}'
+'model.language_model.layers.\{*\}:{}}'
 
 HOOK_MODULES="['model.language_model.layers.{*}']"
 RECOMPUTE_PLAN="['model.language_model.layers.{*}','model.visual.blocks.{*}']"
