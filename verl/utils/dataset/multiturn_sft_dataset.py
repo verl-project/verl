@@ -299,6 +299,22 @@ class MultiTurnSFTDataset(Dataset):
                         input_ids[offset + matched :]
                     ).lstrip(" \t").startswith(content.strip(" \t")):
                         prompt_len = matched
+            elif (
+                1 < prompt_len < len(prompt)
+                and len(header) == prompt_len + 1
+                and prompt[0] in self.tokenizer.all_special_ids
+                and input_ids[offset : offset + len(header)].tolist() == header
+                and self.tokenizer.decode(header[1:-1]) == "assistant"
+                and re.fullmatch(r"[ \t]*\n+", self.tokenizer.decode(header[-1:]))
+                and self.tokenizer.decode(prompt[prompt_len : prompt_len + 1]).isspace()
+            ):
+                # The role separators differ. A conditional template may omit the
+                # separator if the literal answer already starts with that whitespace.
+                content = message.get("content")
+                if isinstance(content, str):
+                    answer = self.tokenizer.decode(input_ids[offset + len(header) :])
+                    if answer.lstrip(" \t").startswith(content.strip(" \t")):
+                        prompt_len = len(header)
             loss_mask[: offset + prompt_len] = 0
         else:
             loss_mask = torch.zeros_like(attention_mask)

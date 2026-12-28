@@ -542,6 +542,9 @@ def test_multiturn_sft_vlm_dataloader_on_cpu(model_path, vlm_data_file):
         ("Qwen2.5-0.5B", "assistant_first"),
         ("Qwen2.5-0.5B", "standalone_header"),
         ("Qwen2.5-0.5B", "partial_header"),
+        ("Qwen2.5-0.5B", "role_whitespace"),
+        ("Qwen2.5-0.5B", "role_blank_line"),
+        ("Qwen2.5-0.5B", "literal_whitespace"),
         ("Qwen2.5-0.5B", "literal_thinking"),
         ("Qwen2.5-0.5B", "literal_suffix"),
         ("Qwen2.5-0.5B", "requires_metadata"),
@@ -567,6 +570,14 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
         if case == "partial_header":
             content = "{{ message.content | trim }}"
             prompt, header = "<|im_start|>assistant\n thinking\n", "<|im_start|> assistant\n"
+        elif case == "role_whitespace":
+            prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant \n"
+        elif case == "role_blank_line":
+            prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant\n\n"
+            content = "{{ message.content | trim }}"
+        elif case == "literal_whitespace":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>assistant{% if not message.content.startswith(' ') %} \n{% endif %}"
         elif case == "conditional_header":
             prompt = "<|im_start|>assistant\n"
             header = "<|im_start|>{% if enable_thinking %}assistant\n{% endif %}"
@@ -606,6 +617,11 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
             message["reasoning_content"] = "Test"
     elif case == "literal_role":
         messages[1]["content"] = " assistant"
+    elif case == "literal_whitespace":
+        # The rendered turn is identical to role_whitespace, but the whitespace belongs to the answer.
+        messages[1]["content"] = " \nB"
+    elif case == "role_blank_line":
+        messages[1]["content"] = " assistant "
     elif case == "partial_header":
         messages[1]["content"] = " B "
     elif case == "literal_suffix":
@@ -623,7 +639,7 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
     item = dataset[0]
     supervised = tokenizer.decode(item["input_ids"][item["loss_mask"] == 1])
     expected = "".join(
-        (m["content"].strip() if case == "partial_header" else m["content"]) + "<|im_end|>\n"
+        (m["content"].strip() if case in ("partial_header", "role_blank_line") else m["content"]) + "<|im_end|>\n"
         for m in messages
         if m["role"] == "assistant"
     )
