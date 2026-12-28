@@ -389,6 +389,11 @@ class StreamingDataloader:
         return batch, acc_metrics, len(batch)
 
     def _compute_dapo_dispatch(self, refill_credit: int, inflight_count: int) -> int:
+        # In deterministic mode, wait for the entire round before spending refill credit.
+        # Otherwise completion timing can change where the next step starts in the dataset.
+        if self._dispatch_order is not None and inflight_count > 0:
+            return 0
+
         max_inflight = self.max_inflight_gen_batches * self.train_batch_size
         available = max(0, max_inflight - inflight_count)
         # Round up so credit < gen_batch_size still dispatches when nothing is in flight.
