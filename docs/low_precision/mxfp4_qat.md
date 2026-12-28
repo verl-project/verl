@@ -27,7 +27,8 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
   compile, and [tile-ai/tilelang#5299](https://github.com/tile-ai/tilelang/pull/5299), without which a block whose
   amax is `6 * 2^k` gets twice its scale.
 - Training: the Megatron-Bridge model path; QAT uses NVIDIA ModelOpt.
-- Rollout: vLLM (the version verl locks).
+- Rollout: vLLM (the version verl locks). W4A16 needs vLLM 0.36.0rc0 or later, which is newer than the locked version:
+  install it separately and run the example script with `VERL_USE_UV=0`.
 
 ## Configuration
 
@@ -59,10 +60,10 @@ Notes:
   only their weights and keep their inputs in BF16. The example script runs this pair as `PRECISION=mxfp4_w4a16_qat`.
   verl refuses a QAT mode that does not match the rollout quantization.
 - For W4A16, verl starts vLLM with `quantization_config.moe.activation: null`, which asks it not to quantize the expert
-  inputs. A `quantization_config` set in `rollout.engine_kwargs.vllm` replaces this request.
+  inputs. A `quantization_config` set in `rollout.engine_kwargs.vllm` replaces this request. Older vLLM versions ignore
+  it and may silently quantize the inputs, so verl refuses W4A16 on vLLM before 0.36.0rc0.
 - W4A16 on NVIDIA GPUs (untested with verl) needs `rollout.engine_kwargs.vllm.moe_backend: auto`, because verl's default,
-  `deep_gemm`, has no kernel with BF16 inputs. SM10x and SM11x, B200 and B300 included, also need vLLM 0.36.0rc0 or
-  later. verl raises where an older vLLM would silently quantize the expert inputs.
+  `deep_gemm`, has no kernel with BF16 inputs.
 - W4A16 on ROCm needs vLLM and AITER versions with support for these experts, pending upstream. Without it, vLLM stops
   with an error when its AITER MoE is enabled.
 
