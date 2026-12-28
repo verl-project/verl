@@ -153,8 +153,15 @@ def test_register_hf_processor_hook_and_staticmethod_binding(tmp_path, monkeypat
         def get_vision_position_ids(start_idx: int, length: int) -> torch.Tensor:
             return torch.arange(start_idx, start_idx + length, dtype=torch.long)
 
-    # 1. model_type hook overrides built-in Qwen3VLProcessor default and preserves @staticmethod helper
-    register_hf_processor("custom_qwen_derived_vlm", lambda _proc, _cfg: CustomRopeModel)
+    # 1. model_type hook overrides built-in Qwen3VLProcessor default (even for falsy callable objects)
+    class FalsyModelHook:
+        def __bool__(self) -> bool:
+            return False
+
+        def __call__(self, _proc, _cfg):
+            return CustomRopeModel
+
+    register_hf_processor("custom_qwen_derived_vlm", FalsyModelHook())
     Qwen3VLProcessorStub = type("Qwen3VLProcessor", (), {})
     monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda *a, **kw: Qwen3VLProcessorStub())
     monkeypatch.setattr(

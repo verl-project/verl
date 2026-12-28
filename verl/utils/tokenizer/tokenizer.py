@@ -317,9 +317,9 @@ def hf_processor(name_or_path, **kwargs):
         processor.config = config
         model_class = None
         model_type = getattr(config, "model_type", None)
-        hook = (_HF_PROCESSOR_HOOKS.get(model_type) if isinstance(model_type, str) else None) or (
-            _HF_PROCESSOR_HOOKS.get(processor.__class__.__name__)
-        )
+        hook = _HF_PROCESSOR_HOOKS.get(model_type) if isinstance(model_type, str) else None
+        if hook is None:
+            hook = _HF_PROCESSOR_HOOKS.get(processor.__class__.__name__)
         if hook is not None:
             model_class = hook(processor, config)
             if model_class is not None and not isinstance(model_class, type):
