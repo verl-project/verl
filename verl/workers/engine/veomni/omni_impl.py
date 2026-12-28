@@ -50,6 +50,10 @@ from verl.utils.distributed.device import get_device_id, get_device_name, get_to
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.workers.config import CheckpointConfig, HFModelConfig, OptimizerConfig, VeOmniOmniEngineConfig
+from verl.workers.engine.fsdp.utils.ulysses import (
+    get_ulysses_sequence_parallel_group,
+    set_ulysses_sequence_parallel_group,
+)
 from verl.workers.engine.fused_lm_head import (
     fused_lm_head_forward,
     resolve_and_validate_fused_backend,
@@ -530,22 +534,21 @@ class VeOmniOmniEngine(BaseEngine):
 
     def get_per_tensor_param(self, **kwargs):
         del kwargs
-        device_name = get_device_name()
-        if self.is_param_offload_enabled:
-            self.to(device_name, model=True, optimizer=False, grad=False)
-
+        # Under manual param_offload or FSDP2 CPUOffloadPolicy the actor shards sit on CPU
+        # and ``_iter_hf_source_weights`` stages one parameter at a time onto the accelerator
+        # inside ``export_weights()``, avoiding whole-model reload alongside awake vLLM weights.
         raw_stream = self._iter_hf_source_weights(skip_frozen_modules=True)
         if self._rollout_weight_quantizer is not None:
             raw_stream = self._rollout_weight_quantizer(raw_stream)
 
-        def _stream_and_offload():
+        def _stream_and_cleanup():
             try:
                 yield from raw_stream
             finally:
-                if self.is_param_offload_enabled:
-                    self.to("cpu", model=True, optimizer=False, grad=False)
+                if self.is_param_offload_enabled or self.engine_config.enable_fsdp_offload:
+                    get_torch_device().empty_cache()
 
-        return _stream_and_offload(), None
+        return _stream_and_cleanup(), None
 
 
 class _OmniEngineModeCtx(BaseEngineCtx):
@@ -661,6 +664,12 @@ class VeOmniOmniEngineWithLMHead(VeOmniOmniEngine):
             packed_batch.update(mm_inputs)
         if "image_mask" in micro_batch.keys():
             packed_batch["image_mask"] = micro_batch["image_mask"]
+        elif mm_inputs and mm_inputs.get("pixel_values") is not None:
+            image_token_id = getattr(self.model_config.hf_config, "image_token_id", None)
+            if image_token_id is None and self.model_config.processor is not None:
+                image_token_id = getattr(self.model_config.processor, "image_token_id", None)
+            if image_token_id is not None:
+                packed_batch["image_mask"] = (flat_ids == int(image_token_id)).unsqueeze(0)
 
         return packed_batch, local_shift_labels, offsets, orig_total_len, pad_size
 
@@ -727,31 +736,49 @@ class VeOmniOmniEngineWithLMHead(VeOmniOmniEngine):
         local_shift_labels: torch.Tensor,
         temperature: float,
         calculate_entropy: bool,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        topk_labels: Optional[torch.Tensor] = None,
+        return_logits: bool = False,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
         text_rt = self.model.module_runtimes[self._text_encoder_name]
         empty_shard = local_hidden_states.shape[0] == 0
         hidden_in = (
             local_hidden_states.new_zeros((1, local_hidden_states.shape[-1])) if empty_shard else local_hidden_states
         )
         labels_in = local_shift_labels.new_zeros((1,)) if empty_shard else local_shift_labels
+        topk_in = None
+        if topk_labels is not None:
+            topk_in = topk_labels.new_zeros((1, topk_labels.shape[-1])) if empty_shard else topk_labels
 
+        topk_log_probs: Optional[torch.Tensor] = None
+        logits_out: Optional[torch.Tensor] = None
         with text_rt._scoped():
             lm_head = getattr(text_rt.model, "lm_head", None) or text_rt.omni_module.lm_head
-            if lm_head is not None and self.model_config.use_fused_kernels and self._fused_backend is not None:
-                log_probs, _, entropy = fused_lm_head_forward(
+            if (
+                lm_head is not None
+                and self.model_config.use_fused_kernels
+                and self._fused_backend is not None
+                and not return_logits
+            ):
+                log_probs, topk_lp, entropy = fused_lm_head_forward(
                     lm_head,
                     hidden_in.unsqueeze(0),
                     labels_in.unsqueeze(0),
                     temperature,
                     self._fused_backend,
+                    topk_labels=topk_in.unsqueeze(0) if topk_in is not None else None,
                     head_spec=self._lm_head_spec,
                 )
                 log_probs = log_probs.squeeze(0)
+                if topk_lp is not None:
+                    topk_log_probs = topk_lp.squeeze(0)
                 entropy = entropy.squeeze(0) if calculate_entropy and entropy is not None else None
             else:
                 logits = lm_head(hidden_in) if lm_head is not None else text_rt.omni_module._project(hidden_in)
                 logits = logits / temperature
-                log_probs = verl_F.logprobs_from_logits(logits, labels_in)
+                inplace_backward = not (calculate_entropy or return_logits)
+                log_probs = verl_F.logprobs_from_logits(logits, labels_in, inplace_backward=inplace_backward)
+                if return_logits:
+                    logits_out = logits
                 entropy = None
                 if calculate_entropy:
                     if self.engine_config.entropy_from_logits_with_chunking:
@@ -762,8 +789,13 @@ class VeOmniOmniEngineWithLMHead(VeOmniOmniEngine):
                         entropy = verl_F.entropy_from_logits(logits)
 
         if empty_shard:
-            return log_probs[:0], (entropy[:0] if entropy is not None else None)
-        return log_probs, entropy
+            return (
+                log_probs[:0],
+                (topk_log_probs[:0] if topk_log_probs is not None else None),
+                (entropy[:0] if entropy is not None else None),
+                (logits_out[:0] if logits_out is not None else None),
+            )
+        return log_probs, topk_log_probs, entropy, logits_out
 
     def forward_backward_batch(
         self,
@@ -810,17 +842,68 @@ class VeOmniOmniEngineWithLMHead(VeOmniOmniEngine):
                 )
                 total_len = orig_total_len + pad_size
                 self._arm_router_replay(micro_batch, total_len=total_len, pad_size=pad_size)
+                score_centering = bool(
+                    loss_function is not None
+                    and tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+                )
 
                 with grad_ctx, torch.profiler.record_function(f"omni_micro_batch{micro_step}"):
                     dag_out = self.model.forward(packed_batch, hook_prefix=self.args.train.hook_prefix)
                     local_hidden_states = dag_out["hidden_states"][f"{self._primary_backbone_name}.forward"]
                     if local_hidden_states.dim() == 3 and local_hidden_states.size(0) == 1:
                         local_hidden_states = local_hidden_states.squeeze(0)
-                    local_log_probs, local_entropy = self._compute_log_probs_and_entropy(
-                        local_hidden_states,
-                        local_shift_labels,
-                        temperature=temperature,
-                        calculate_entropy=calculate_entropy,
+
+                    sharded_lm = ps.sp_size > 1 and ps.skip_sp_gather_between_modules
+                    local_topk_labels: Optional[torch.Tensor] = None
+                    use_fused_sc = (
+                        score_centering and self.model_config.use_fused_kernels and self._fused_backend is not None
+                    )
+                    if score_centering:
+                        # Align last SP rank's tail to ``local_len`` so it matches
+                        # ``score_centering_logits_processor``'s Ulysses pad+slice width.
+                        if sharded_lm:
+                            local_len = sp_local_len(total_len, int(ps.sp_size))
+                            tail = local_len - local_hidden_states.shape[0]
+                            if tail > 0:
+                                local_hidden_states = torch.cat(
+                                    [
+                                        local_hidden_states,
+                                        local_hidden_states.new_zeros((tail, local_hidden_states.shape[-1])),
+                                    ],
+                                    dim=0,
+                                )
+                                local_shift_labels = torch.cat(
+                                    [local_shift_labels, local_shift_labels.new_zeros((tail,))],
+                                    dim=0,
+                                )
+                        if use_fused_sc:
+                            topk_nested = micro_batch["rollout_topk_ids"]
+                            full_topk = (
+                                topk_nested.values()
+                                if topk_nested.is_nested
+                                else topk_nested.reshape(-1, topk_nested.shape[-1])
+                            ).to(self.device, non_blocking=True)
+                            if pad_size > 0:
+                                full_topk = torch.nn.functional.pad(full_topk, (0, 0, 0, pad_size), value=0)
+                            if sharded_lm:
+                                local_len = sp_local_len(total_len, int(ps.sp_size))
+                                sp_pad = local_len * int(ps.sp_size) - total_len
+                                if sp_pad > 0:
+                                    full_topk = torch.nn.functional.pad(full_topk, (0, 0, 0, sp_pad), value=0)
+                                shard_start = int(ps.sp_rank) * local_len
+                                local_topk_labels = full_topk[shard_start : shard_start + local_len].contiguous()
+                            else:
+                                local_topk_labels = full_topk.contiguous()
+
+                    local_log_probs, local_topk_log_probs, local_entropy, local_logits = (
+                        self._compute_log_probs_and_entropy(
+                            local_hidden_states,
+                            local_shift_labels,
+                            temperature=temperature,
+                            calculate_entropy=calculate_entropy,
+                            topk_labels=local_topk_labels,
+                            return_logits=(score_centering and not use_fused_sc),
+                        )
                     )
 
                     full_log_probs = self._gather_sp_token_tensor(local_log_probs, total_len, orig_total_len)
@@ -830,6 +913,29 @@ class VeOmniOmniEngineWithLMHead(VeOmniOmniEngine):
                     if local_entropy is not None:
                         full_entropy = self._gather_sp_token_tensor(local_entropy, total_len, orig_total_len)
                         model_output["entropy"] = torch.nested.nested_tensor_from_jagged(full_entropy, offsets)
+
+                    if score_centering:
+                        lp_kwargs: dict[str, Any] = {"data": micro_batch}
+                        if self.engine_config.pad_to_length:
+                            bucket = max(int(ps.sp_size), int(self.engine_config.pad_to_length_bucket))
+                            if bucket % int(ps.sp_size) != 0:
+                                bucket = ((bucket + int(ps.sp_size) - 1) // int(ps.sp_size)) * int(ps.sp_size)
+                            lp_kwargs["pad_to_length_bucket"] = bucket
+                        prev_sp_group = get_ulysses_sequence_parallel_group()
+                        try:
+                            set_ulysses_sequence_parallel_group(ps.sp_group if sharded_lm else None)
+                            if local_topk_log_probs is not None:
+                                sc_outputs = loss_function(
+                                    student_topk_log_probs=local_topk_log_probs.unsqueeze(0), **lp_kwargs
+                                )
+                            else:
+                                assert local_logits is not None
+                                sc_outputs = loss_function(student_logits=local_logits.unsqueeze(0), **lp_kwargs)
+                        finally:
+                            set_ulysses_sequence_parallel_group(prev_sp_group)
+                        for k, v in sc_outputs.items():
+                            full_v = self._gather_sp_token_tensor(v.squeeze(0), total_len, orig_total_len)
+                            model_output[k] = torch.nested.nested_tensor_from_jagged(full_v, offsets)
 
                     if self._router_replay is not None:
                         if self._router_replay.action is RouterReplayAction.RECORD:
