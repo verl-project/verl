@@ -199,22 +199,31 @@ class PlatformCUDA(PlatformBase):
     def configure_rollout_comm_suspend(self, rollout_config) -> tuple[Any, dict[str, str]]:
         if rollout_config.name != "vllm" or not _nccl_memory_enabled():
             return rollout_config, {}
-        env = {"NCCL_CUMEM_ENABLE": os.getenv("NCCL_CUMEM_ENABLE", "1")}
         options = rollout_config.engine_kwargs.get("vllm") or {}
-        for key in ("enable_nccl_comm_suspend", "enable-nccl-comm-suspend"):
-            if key in options:
-                return rollout_config, env if options[key] else {}
+        key = "enable_nccl_comm_suspend"
+        alias = "enable-nccl-comm-suspend"
+        # vLLM drops null options. Resolve both spellings before deriving the CLI flag and cuMem setting.
+        enabled = options.get(key)
+        if options.get(alias) is not None:
+            if enabled is not None and enabled != options[alias]:
+                raise ValueError(f"Conflicting vLLM options: {key}={enabled} and {alias}={options[alias]}")
+            enabled = options[alias]
 
-        try:
-            if Version(version("vllm")) < Version("0.30.0"):
+        if enabled is None:
+            try:
+                if Version(version("vllm")) < Version("0.30.0"):
+                    return rollout_config, {}
+            except (PackageNotFoundError, InvalidVersion):
                 return rollout_config, {}
-        except (PackageNotFoundError, InvalidVersion):
-            return rollout_config, {}
+            enabled = True
 
-        from omegaconf import OmegaConf
+        from omegaconf import OmegaConf, open_dict
 
         result = copy.deepcopy(rollout_config)
-        OmegaConf.update(result, "engine_kwargs.vllm.enable_nccl_comm_suspend", True, force_add=True)
+        OmegaConf.update(result, f"engine_kwargs.vllm.{key}", enabled, force_add=True)
+        with open_dict(result.engine_kwargs.vllm):
+            result.engine_kwargs.vllm.pop(alias, None)
+        env = {"NCCL_CUMEM_ENABLE": os.getenv("NCCL_CUMEM_ENABLE", "1")} if enabled else {}
         return result, env
 
     def get_comm_suspend_handle(self, pg) -> CommSuspendHandle | None:

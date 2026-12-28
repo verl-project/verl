@@ -83,19 +83,40 @@ def test_veomni_partial_initialization_and_legacy_mesh():
     assert list(comm.iter_veomni_groups(state)) == [shard]
 
 
-def test_rollout_suspend_is_local_to_the_hybrid_pool(monkeypatch):
+@pytest.fixture
+def cuda_platform(monkeypatch):
     monkeypatch.delenv("NCCL_CUMEM_ENABLE", raising=False)
     monkeypatch.delenv("NCCL_DISABLE_MEM_MANAGER", raising=False)
     monkeypatch.setattr(platform_cuda, "version", lambda name: "0.30.0")
-    platform = platform_cuda.PlatformCUDA()
-    shared = OmegaConf.create({"name": "vllm", "engine_kwargs": {"vllm": {}}})
-    hybrid, env = platform.configure_rollout_comm_suspend(shared)
-    assert hybrid.engine_kwargs.vllm.enable_nccl_comm_suspend
-    assert env == {"NCCL_CUMEM_ENABLE": "1"}
-    assert not shared.engine_kwargs.vllm and platform.rollout_env_vars()["NCCL_CUMEM_ENABLE"] == "0"
+    return platform_cuda.PlatformCUDA()
 
-    shared.engine_kwargs.vllm["enable-nccl-comm-suspend"] = False
-    assert platform.configure_rollout_comm_suspend(shared) == (shared, {})
+
+@pytest.mark.parametrize("options", [{}, {"enable_nccl_comm_suspend": None}, {"enable-nccl-comm-suspend": None}])
+def test_rollout_suspend_is_local_to_the_hybrid_pool(cuda_platform, options):
+    shared = OmegaConf.create({"name": "vllm", "engine_kwargs": {"vllm": options}})
+    hybrid, env = cuda_platform.configure_rollout_comm_suspend(shared)
+    assert hybrid.engine_kwargs.vllm == {"enable_nccl_comm_suspend": True}
+    assert env == {"NCCL_CUMEM_ENABLE": "1"}
+    assert shared.engine_kwargs.vllm == options
+    assert cuda_platform.rollout_env_vars()["NCCL_CUMEM_ENABLE"] == "0"
+
+
+def test_rollout_suspend_resolves_cli_aliases_before_launch(cuda_platform):
+    shared = OmegaConf.create({"name": "vllm", "engine_kwargs": {"vllm": {"enable_nccl_comm_suspend": None}}})
+    options = shared.engine_kwargs.vllm
+    options["enable-nccl-comm-suspend"] = False
+    hybrid, env = cuda_platform.configure_rollout_comm_suspend(shared)
+    assert hybrid.engine_kwargs.vllm == {"enable_nccl_comm_suspend": False}
+    assert not env
+
+    options.enable_nccl_comm_suspend = True
+    with pytest.raises(ValueError, match="Conflicting.*enable_nccl_comm_suspend.*enable-nccl-comm-suspend"):
+        cuda_platform.configure_rollout_comm_suspend(shared)
+
+    options["enable-nccl-comm-suspend"] = True
+    hybrid, env = cuda_platform.configure_rollout_comm_suspend(shared)
+    assert hybrid.engine_kwargs.vllm == {"enable_nccl_comm_suspend": True}
+    assert env == {"NCCL_CUMEM_ENABLE": "1"}
 
 
 def test_rocm_does_not_inherit_nccl_suspend():
