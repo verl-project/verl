@@ -505,11 +505,12 @@ class TrainingWorker(Worker, DistProfilerExtension):
     def probe_storage_visibility(self, root_path: str, driver_probe_relpath: str, expected_driver_token: str):
         from verl.workers.engine.checkpoint_lifecycle import worker_probe_storage_visibility
 
+        role_label = getattr(self, "role", None) or getattr(self.config, "model_type", "worker")
         return worker_probe_storage_visibility(
             root_path=root_path,
             driver_probe_relpath=driver_probe_relpath,
             expected_driver_token=expected_driver_token,
-            worker_id=f"{self.role}_rank_{self.rank}",
+            worker_id=f"{role_label}_rank_{self.rank}",
         )
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
