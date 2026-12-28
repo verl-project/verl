@@ -16,6 +16,7 @@
 """TransferQueue adapter for AgentLoopManager and AgentLoopWorker"""
 
 import asyncio
+import hashlib
 import logging
 import os
 from typing import Any
@@ -167,17 +168,26 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             if not trajectory["validate"] and not do_sample:
                 apply_greedy_sampling_params(run_sampling_params)
 
+            dispatch_index = prompt.pop("__dispatch_index__", None)
             tasks = []
             for i in range(n):
+                session_prompt, session_params = prompt, run_sampling_params
+                if dispatch_index is not None and config.full_determinism:
+                    # TQ UIDs are random and dataset indices can repeat. Keep scheduling priority independent.
+                    request_id = f"det-{partition_id}-{int(trajectory['step'])}-{int(dispatch_index)}-{i}"
+                    session_prompt = dict(prompt, __request_id__=request_id)
+                    if config.name == "vllm":
+                        digest = hashlib.blake2b(f"{config.seed}:{request_id}".encode(), digest_size=8).digest()
+                        session_params = dict(run_sampling_params, seed=int.from_bytes(digest, "big") >> 1)
                 task = asyncio.create_task(
                     self._run_session(
                         uid=uid,
                         session_id=i,
                         partition_id=partition_id,
-                        sampling_params=run_sampling_params,
+                        sampling_params=session_params,
                         trajectory=trajectory,
                         trace=trace,
-                        prompt=prompt,
+                        prompt=session_prompt,
                     )
                 )
                 tasks.append(task)
