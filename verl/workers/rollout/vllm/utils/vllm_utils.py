@@ -533,6 +533,7 @@ class vLLMColocateWorkerExtension:
                     received_engram = True
                 self._update_weights(weights, peft_config=None, base_sync_done=False)
 
+            post_reload_engram = None
             with torch.no_grad(), self._weight_reload_context() as copy_bucket_views:
                 # Bind rollout layout inside _weight_reload_context() so rank_local_bake dry-run
                 # probes see checkpoint-layout parameter views after start_reload() (e.g. Ascend
@@ -544,7 +545,9 @@ class vLLMColocateWorkerExtension:
                     global_steps=payload.get("global_steps"),
                     clone_device_views=bool(copy_bucket_views),
                 )
-                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram)
+                post_reload_engram = self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram)
+            if post_reload_engram is not None:
+                post_reload_engram()
             return None
         raise ValueError(f"Unknown sharded_p2p_rpc op: {op!r}")
 
