@@ -21,7 +21,7 @@ Utility classes for manage and request LLM servers:
 import asyncio
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -40,6 +40,7 @@ from verl.workers.rollout.replica import (
     RolloutReplica,
     TokenOutput,
     collect_rollout_pool_targets,
+    disable_replicas,
     finish_replicas_after_drain,
     get_rollout_replica_class,
     wait_for_replica_tasks,
@@ -118,6 +119,8 @@ class RolloutPool:
     (:attr:`disable_log_stats`, ``prometheus``) apply to this pool only."""
     server_addresses: list[str]
     server_handles: list["ray.actor.ActorHandle"]
+    # A failing shutdown must not block routing changes for the other pool.
+    transition_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False, compare=False)
 
 
 class LLMServerClient:
@@ -886,7 +889,7 @@ class LLMServerManager:
             self._reserved_ranks[self.HYBRID_POOL] = range(num_replicas)
 
         try:
-            await wait_for_replica_tasks(launches)
+            await wait_for_replica_tasks(*launches)
             async with self._pool_lock:
                 self._commit_pool(self.HYBRID_POOL, replicas, rollout_config)
         except BaseException:
@@ -968,7 +971,7 @@ class LLMServerManager:
         try:
             for replica in replicas:
                 await replica.prepare_standalone()
-            await wait_for_replica_tasks([replica.launch_servers() for replica in replicas])
+            await wait_for_replica_tasks(*(replica.launch_servers() for replica in replicas))
             async with self._pool_lock:
                 self._commit_pool(self.STANDALONE_POOL, replicas, rollout_config)
         except BaseException:
@@ -999,8 +1002,8 @@ class LLMServerManager:
                 the next turn of a multi-turn request can move to a replica of
                 the newly enabled pool.
         """
-        async with self._pool_lock:
-            pool = self._pool(name)
+        pool = self._pool(name)
+        async with pool.transition_lock:
             routed = set(self.global_load_balancer.get_all_servers())
             missing = {
                 address: handle
@@ -1019,14 +1022,13 @@ class LLMServerManager:
         balancer, its in-flight requests are aborted and late arrivals are
         rejected instead of parked, and its engines go to sleep. A pool whose
         creation has not finished is unknown here: wait for it to be recorded.
-        The pool lock is held for all three steps, so that the pool is not
-        enabled again while its engines are being put to sleep.
+        Each pool serializes its own routing changes until all operations
+        in the current step have finished, including on partial failure.
         """
-        async with self._pool_lock:
-            pool = self._pool(name)
+        pool = self._pool(name)
+        async with pool.transition_lock:
             self.global_load_balancer.remove_servers(pool.server_addresses)
-            await wait_for_replica_tasks([replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
-            await finish_replicas_after_drain(pool.replicas, "sleep_engines")
+            await disable_replicas(pool.replicas)
 
     async def _call_pool(self, name: str, method: str, **kwargs) -> None:
         """Run an async replica method on every replica of a pool."""

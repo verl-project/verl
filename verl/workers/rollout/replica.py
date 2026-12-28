@@ -15,6 +15,7 @@ import asyncio
 import logging
 import uuid
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
@@ -60,7 +61,11 @@ def prefix_cache_salt(config: RolloutConfig, global_steps: Optional[int]) -> Opt
     return f"{config.prefix_cache_namespace}:{global_steps}"
 
 
-async def wait_for_replica_tasks(tasks: list) -> None:
+# Per task, not per replica: a concurrent checkpoint must still fail fast.
+_disabling_pool = ContextVar("disabling_pool", default=False)
+
+
+async def wait_for_replica_tasks(*tasks) -> list[Any]:
     """Finish every operation in a pool transition before propagating a failure.
 
     A sibling left running by a failed gather could launch an actor after
@@ -70,26 +75,45 @@ async def wait_for_replica_tasks(tasks: list) -> None:
     for result in results:
         if isinstance(result, BaseException):
             raise result
+    return results
 
 
-async def _call_server(method, **kwargs) -> None:
-    """Submit inside the task so a synchronous Ray error cannot orphan earlier RPCs."""
-    await method.remote(**kwargs)
+async def gather_server_calls(methods, **kwargs) -> list[Any]:
+    """Settle nested RPCs during disable without changing ordinary checkpoint calls."""
+    if not _disabling_pool.get():
+        return await asyncio.gather(*(method.remote(**kwargs) for method in methods))
+
+    async def submit(method):
+        # A synchronous Ray submission error must not orphan previous RPCs.
+        return await method.remote(**kwargs)
+
+    return await wait_for_replica_tasks(*(submit(method) for method in methods))
+
+
+async def disable_replicas(replicas) -> None:
+    """Scope the shutdown barrier to this operation and the tasks it spawns."""
+    token = _disabling_pool.set(True)
+    try:
+        await wait_for_replica_tasks(*(replica.abort_all_requests(reject_request=True) for replica in replicas))
+        await finish_replicas_after_drain(replicas, "sleep_engines")
+    finally:
+        _disabling_pool.reset(token)
 
 
 async def finish_replicas_after_drain(replicas, finish_method: str) -> None:
     """Drain every replica, disconnect KV peers on replicas that support it, then run ``finish_method``."""
     if not replicas:
         return
-    await wait_for_replica_tasks([replica.drain_requests() for replica in replicas])
+    gather = wait_for_replica_tasks if _disabling_pool.get() else asyncio.gather
+    await gather(*(replica.drain_requests() for replica in replicas))
     disconnects = [
         replica.disconnect_kv_transfer_peers()
         for replica in replicas
         if hasattr(replica, "disconnect_kv_transfer_peers")
     ]
     if disconnects:
-        await wait_for_replica_tasks(disconnects)
-    await wait_for_replica_tasks([getattr(replica, finish_method)() for replica in replicas])
+        await gather(*disconnects)
+    await gather(*(getattr(replica, finish_method)() for replica in replicas))
 
 
 class TokenOutput(BaseModel):
@@ -524,7 +548,7 @@ class RolloutReplica(ABC):
 
     async def sleep_engines(self):
         """Sleep each rollout server after drain."""
-        await wait_for_replica_tasks([_call_server(server.sleep) for server in self.servers])
+        await gather_server_calls([server.sleep for server in self.servers])
 
     async def sleep(self):
         """Sleep each rollout server."""
@@ -541,9 +565,7 @@ class RolloutReplica(ABC):
                 Backends that cannot intercept their own admission path log a warning
                 and ignore it.
         """
-        await wait_for_replica_tasks(
-            [_call_server(server.abort_all_requests, reject_request=reject_request) for server in self.servers]
-        )
+        await gather_server_calls([server.abort_all_requests for server in self.servers], reject_request=reject_request)
 
     async def resume_generation(self):
         """Resume generation on all servers after abort_all_requests."""
@@ -555,7 +577,7 @@ class RolloutReplica(ABC):
 
     async def release_kv_cache_engines(self):
         """Release KV cache on each server after drain."""
-        await wait_for_replica_tasks([_call_server(server.release_kv_cache) for server in self.servers])
+        await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
 
     async def release_kv_cache(self):
         """Release only the kv_cache GPU memory, keeping model weights in place."""

@@ -1076,13 +1076,17 @@ def test_failed_disable_waits_for_siblings_before_reenabling(in_process_manager,
     name = manager.HYBRID_POOL
     calls = _record_pool(manager, name)
     first, second = manager._pool(name).replicas
-    failed, release = asyncio.Event(), asyncio.Event()
+    other = manager.STANDALONE_POOL
+    _record_pool(manager, other, size=1)
+    started, failed, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def fail(**kwargs):
+        await started.wait()
         failed.set()
         raise RuntimeError("replica failed")
 
     async def slow(**kwargs):
+        started.set()
         await release.wait()
 
     setattr(first, method, fail)
@@ -1093,41 +1097,119 @@ def test_failed_disable_waits_for_siblings_before_reenabling(in_process_manager,
         await failed.wait()
         completed_steps = list(calls)
         enable = asyncio.create_task(manager.enable_pool(name))
-        done, _ = await asyncio.wait({disable, enable}, timeout=0.05)
-        release.set()
+        try:
+            # An unrelated pool can still change its routing while this one is stuck.
+            await manager.disable_pool(other)
+            assert not manager.global_load_balancer.get_all_servers()
+            await manager.enable_pool(other)
+            assert manager.global_load_balancer.get_all_servers() == ["addr-2"]
+            assert not disable.done()
+            assert not enable.done()
+        finally:
+            release.set()
         with pytest.raises(RuntimeError, match="replica failed"):
             await disable
         await enable
-        assert not done
         assert calls == completed_steps  # Do not advance to the next shutdown step.
-        assert sorted(manager.global_load_balancer.get_all_servers()) == ["addr-0", "addr-1"]
+        assert sorted(manager.global_load_balancer.get_all_servers()) == ["addr-0", "addr-1", "addr-2"]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+@pytest.mark.parametrize("step", ["drain_requests", "release_kv_cache_engines"])
+def test_checkpoint_release_still_reports_failure_while_a_sibling_is_pending(in_process_manager, step):
+    """A concurrent checkpoint must not inherit the shutdown barrier, even on the same replicas."""
+    manager = in_process_manager
+    name = manager.STANDALONE_POOL
+    _record_pool(manager, name)
+    first, second = manager._pool(name).replicas
+    sleeping, started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def sleep():
+        sleeping.set()
+        await release.wait()
+
+    async def fail():
+        await started.wait()
+        raise RuntimeError("release failed")
+
+    async def slow():
+        started.set()
+        await release.wait()
+
+    async def scenario():
+        first.sleep_engines = sleep
+        disable = asyncio.create_task(manager.disable_pool(name))
+        await sleeping.wait()
+        setattr(first, step, fail)
+        setattr(second, step, slow)
+        try:
+            with pytest.raises(RuntimeError, match="release failed"):
+                await manager.release_kv_cache_pool(name)
+        finally:
+            release.set()
+            await disable
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=5))
 
 
 @pytest.mark.parametrize("fail_on_submit", [False, True])
 @pytest.mark.parametrize(
-    "method,rpc",
+    "backend,method,rpc",
     [
-        ("abort_all_requests", "abort_all_requests"),
-        ("sleep_engines", "sleep"),
-        ("release_kv_cache_engines", "release_kv_cache"),
+        ("base", "abort_all_requests", "abort_all_requests"),
+        ("base", "sleep_engines", "sleep"),
+        ("vllm", "abort_all_requests", "abort_all_requests"),
+        ("pd", "abort_all_requests", "abort_all_requests"),
+        ("pd", "drain_requests", "wait_for_requests_to_drain"),
+        ("pd", "disconnect_kv_transfer_peers", "collective_rpc"),
+        ("pd", "sleep_engines", "sleep"),
     ],
 )
-def test_replica_waits_for_all_servers_on_failure(method, rpc, fail_on_submit):
+def test_replica_waits_for_all_servers_on_failure(in_process_manager, backend, method, rpc, fail_on_submit):
+    from test_pd_contracts_on_cpu import REPLICA, SERVER, _load_functions
+
+    manager = in_process_manager
+    name = manager.HYBRID_POOL
+    _record_pool(manager, name, size=1)
+    replica = manager._pool(name).replicas[0]
+    owner = RolloutReplica
+    if backend != "base":
+        path, cls = (REPLICA, "vLLMPDReplica") if backend == "pd" else (SERVER, "vLLMReplica")
+        owner = _load_functions(path, [method], cls, gather_server_calls=replica_module.gather_server_calls)
+    setattr(replica, method, getattr(owner, method).__get__(replica))
+
     async def scenario():
         pending = asyncio.get_running_loop().create_future()
+        failed = asyncio.Event()
+
+        def fail(**kwargs):
+            failed.set()
+            raise RuntimeError("server failed")
+
         # A later RPC can fail either at submission or when its result is awaited.
-        failing = (Mock if fail_on_submit else AsyncMock)(side_effect=RuntimeError("server failed"))
+        failing = (Mock if fail_on_submit else AsyncMock)(side_effect=fail)
         servers = [
             SimpleNamespace(**{rpc: SimpleNamespace(remote=submit)}) for submit in (Mock(return_value=pending), failing)
         ]
-        operation = asyncio.create_task(getattr(RolloutReplica, method)(SimpleNamespace(servers=servers)))
+        replica.servers = servers
+        if backend == "pd":
+            replica._is_ascend_platform = lambda: True
+            replica.config = SimpleNamespace(kv_cache_pool=SimpleNamespace(enabled=True))
+            replica._release_consumers_first = lambda: True
+            other_role = Mock()
+            replica._prefill_servers, replica._decode_servers = (
+                ([other_role], servers) if rpc == "sleep" else (servers, [other_role])
+            )
+        operation = asyncio.create_task(manager.disable_pool(name))
+        await failed.wait()
         done, _ = await asyncio.wait({operation}, timeout=0.05)
         failing.assert_called_once()  # Still submit concurrently with the pending RPC.
         pending.set_result(None)
         with pytest.raises(RuntimeError, match="server failed"):
             await operation
+        if backend == "pd":
+            assert not other_role.method_calls
         assert not done
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=5))

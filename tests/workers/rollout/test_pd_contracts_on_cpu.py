@@ -26,6 +26,7 @@ import os
 import socket
 import types
 import uuid
+from contextvars import ContextVar
 from ipaddress import ip_address
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -54,6 +55,14 @@ def _load_functions(path, names, owner=None, **namespace):
     scope = {"asyncio": asyncio, "uuid": uuid, "logger": logging.getLogger(__name__), **namespace}
     exec(compile(ast.fix_missing_locations(module), str(ROOT / path), "exec"), scope)
     return types.SimpleNamespace(**{name: scope[name] for name in names})
+
+
+def _load_server_calls():
+    return _load_functions(
+        BASE_REPLICA,
+        ["gather_server_calls", "wait_for_replica_tasks"],
+        _disabling_pool=ContextVar("disabling_pool", default=False),
+    ).gather_server_calls
 
 
 def _remote(function):
@@ -710,7 +719,7 @@ def _bind_replica_lifecycle(stub, path, owner):
         BASE_REPLICA,
         ["sleep_engines", "release_kv_cache_engines"],
         "RolloutReplica",
-        **vars(_load_functions(BASE_REPLICA, ["wait_for_replica_tasks", "_call_server"])),
+        gather_server_calls=_load_server_calls(),
     )
     for name in ("sleep_engines", "release_kv_cache_engines"):
         setattr(stub, name, types.MethodType(getattr(base, name), stub))
