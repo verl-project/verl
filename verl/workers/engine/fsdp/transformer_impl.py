@@ -1041,7 +1041,7 @@ class FSDPEngine(BaseEngine):
             per_tensor_param = unfuse_moe_params(
                 per_tensor_param,
                 self.model_config.hf_config.model_type,
-                local_expert_ids=kwargs.get("local_expert_ids"),
+                expert_export_plan=kwargs.get("expert_export_plan"),
             )
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None

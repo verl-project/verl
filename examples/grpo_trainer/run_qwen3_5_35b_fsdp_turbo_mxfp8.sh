@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qwen3.5-35B-A3B GRPO on eight Ascend NPUs using FSDPTurbo and vLLM V2.
+# Qwen3.5-35B-A3B GRPO on Ascend NPUs using FSDPTurbo and vLLM V2.
 # Use the original BF16 checkpoint. The actor compresses weights for rollout.
 #   bash examples/grpo_trainer/run_qwen3_5_35b_fsdp_turbo_mxfp8.sh --mxfp8-opt 1 --total-steps 3
 # Append --cfg job to inspect the Hydra configuration without starting training.
@@ -19,11 +19,23 @@ actor_micro_batch=4
 old_log_prob_micro_batch=1
 ref_micro_batch=2
 
-# Eight-way data and expert parallelism for rollout, with one pipeline stage.
-rollout_tp=1
-rollout_dp=8
-rollout_ep=8
-train_ep=8
+# With two 8-device nodes, ROLLOUT_TP=1 and ROLLOUT_DP=8 give two EP8
+# replicas. Set ROLLOUT_DP=16 to span both nodes with a single EP16 replica.
+nodes=${NNODES:-1}
+devices=${NPUS_PER_NODE:-8}
+rollout_tp=${ROLLOUT_TP:-1}
+rollout_dp=${ROLLOUT_DP:-$devices}
+train_ep=${TRAIN_EP:-$devices}
+for size in "$nodes" "$devices" "$rollout_tp" "$rollout_dp" "$train_ep"; do
+    [[ "$size" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid parallel size: $size" >&2; exit 2; }
+done
+world_size=$((nodes * devices))
+rollout_ep=$((rollout_tp * rollout_dp))
+if ((world_size % rollout_ep || world_size % train_ep || devices % rollout_tp ||
+    (devices % rollout_ep && rollout_ep % devices))); then
+    echo "Check training EP, rollout replica size, TP and per-node device alignment" >&2
+    exit 2
+fi
 
 # Pass unrecognized arguments through to Hydra.
 opt=0
@@ -154,8 +166,8 @@ TRAINER_CONFIG=(
     'trainer.logger=[console]'
     trainer.project_name=GRPO-Qwen3_5
     "trainer.experiment_name=Qwen35-Geo3K-2K6K-MXFP8"
-    trainer.n_gpus_per_node=8
-    trainer.nnodes=1
+    "trainer.n_gpus_per_node=$devices"
+    "trainer.nnodes=$nodes"
     trainer.balance_batch=True
     trainer.resume_mode=disable
     trainer.val_before_train=False
@@ -183,7 +195,7 @@ QUANT_CONFIG=(
 for role in actor ref; do
     turbo="actor_rollout_ref.$role.fsdp_config.turbo_config"
     TURBO_CONFIG+=(
-        "++$turbo.distributed.fully_shard_parallel_size=8"
+        "++$turbo.distributed.fully_shard_parallel_size=$world_size"
         "++$turbo.distributed.expert_parallel_size=${train_ep}"
         "++$turbo.distributed.split_com_groups=True"
         "++$turbo.distributed.ulysses_parallel_size=1"

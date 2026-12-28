@@ -13,24 +13,77 @@
 # limitations under the License.
 
 
-def validate_layout(records, endpoints) -> dict[str, tuple[int, ...]] | None:
-    """Accept only one complete, static Qwen EP8 replica."""
-    if not isinstance(records, list) or len(records) != 8 or len(endpoints) != 8 or len(set(endpoints)) != 8:
+import re
+from dataclasses import dataclass
+
+from verl.workers.rollout.base import RolloutLayout
+
+_EXPERT_LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts\.")
+
+
+@dataclass
+class ExpertExportPlan:
+    """Static routing information for the receiver paired with one colocated trainer."""
+
+    layout: RolloutLayout
+    num_experts: dict[int, int]
+
+    def ids_for(self, name: str, count: int) -> list[int] | range:
+        """Only filter packed tensors with a known layer and matching expert dimension."""
+        match = _EXPERT_LAYER.search(name)
+        if match is not None:
+            layer = int(match.group(1))
+            if self.num_experts.get(layer) == count:
+                return self.layout.local_experts[layer]
+        return range(count)
+
+
+def validate_layout(records, endpoints) -> dict[tuple[str, str], ExpertExportPlan] | None:
+    """Match node-local IPC receivers and verify a full logical partition per layer and replica."""
+    size = len(endpoints)
+    if size < 2 or len(set(endpoints)) != size or not isinstance(records, (list, tuple)) or len(records) != size:
         return None
-    layout = {}
-    blocks = set()
+    plans = {}
+    ranks = set()
+    owners = {}
+    counts = None
     for record in records:
-        if not isinstance(record, (list, tuple)) or len(record) != 2:
+        if not isinstance(record, dict):
             return None
-        endpoint, ids = record
-        if not isinstance(endpoint, str) or not isinstance(ids, (list, tuple)) or len(ids) != 32:
+        endpoint = (record.get("node"), record.get("ipc"))
+        if not all(isinstance(key, str) and key for key in endpoint) or endpoint not in endpoints or endpoint in plans:
             return None
-        if not all(type(i) is int for i in ids) or ids[0] not in range(0, 256, 32):
+        raw = record.get("layout")
+        sizes = record.get("num_experts")
+        if not isinstance(raw, dict) or "ep_rank" not in raw or not isinstance(sizes, dict) or not sizes:
             return None
-        if list(ids) != list(range(ids[0], ids[0] + 32)):
+        try:
+            layout = RolloutLayout.from_dict(raw)
+            sizes = {int(k): v for k, v in sizes.items()}
+        except (AttributeError, TypeError, ValueError):
             return None
-        layout[endpoint] = tuple(ids)
-        blocks.add(ids[0])
-    if set(layout) != set(endpoints) or len(blocks) != 8:
+        rank = layout.ep_rank
+        if layout.pp_size != 1 or layout.ep_size != size:
+            return None
+        if type(rank) is not int or not 0 <= rank < size or rank in ranks:
+            return None
+        ranks.add(rank)
+        if counts is None:
+            counts = sizes
+        if sizes != counts or layout.local_experts.keys() != counts.keys():
+            return None
+        for layer, ids in layout.local_experts.items():
+            n = counts[layer]
+            if layer < 0 or type(n) is not int or n <= 0 or not ids:
+                return None
+            seen = owners.setdefault(layer, set())
+            for expert in ids:
+                if type(expert) is not int or not 0 <= expert < n or expert in seen:
+                    return None
+                seen.add(expert)
+            # Match the full export order, including round-robin and uneven placements.
+            ids.sort()
+        plans[endpoint] = ExpertExportPlan(layout, counts)
+    if any(len(ids) != counts[layer] for layer, ids in owners.items()):
         return None
-    return layout
+    return plans

@@ -917,15 +917,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             and getattr(self.actor.engine.engine_config, "strategy", None) == "fsdp_turbo"
             and self.config.rollout.name == "vllm"
             and getattr(self.actor.engine, "_rollout_weight_quantizer", None) is not None
-            and self.actor.engine.model_config.hf_config.model_type == "qwen3_5_moe"
         ):
-            export_kwargs["local_expert_ids"] = await self.rollout.get_ep_local_export_ids()
-            ids = export_kwargs["local_expert_ids"]
+            plan = await self.rollout.get_ep_local_export_plan()
+            export_kwargs["expert_export_plan"] = plan
             logger.info(
-                "EP_LOCAL_EXPORT rank=%s experts=%s first=%s",
+                "EP_LOCAL_EXPORT rank=%s replica=%s ep=%s layers=%s local_expert_slots=%s",
                 torch.distributed.get_rank(),
-                len(ids) if ids else "full",
-                ids[0] if ids else None,
+                self.rollout.replica_rank,
+                plan.layout.ep_size if plan else "full",
+                len(plan.num_experts) if plan else 0,
+                sum(map(len, plan.layout.local_experts.values())) if plan else "full",
             )
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
             layered_summon=self.layered_summon, base_sync_done=True, **export_kwargs

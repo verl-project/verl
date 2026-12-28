@@ -190,40 +190,53 @@ class ServerAdapter(BaseRollout):
         future = self.server_handle.collective_rpc.remote(method, timeout=timeout, args=args, kwargs=kwargs)
         return future if non_block else await future
 
-    async def get_ep_local_export_ids(self):
+    async def get_ep_local_export_plan(self):
+        """Query once per rollout replica, before trainers enter shared DTensor collectives."""
         import asyncio
 
         from verl.workers.engine.fsdp.expert_export import validate_layout
 
-        dist = torch.distributed
-        if (
-            dist.get_world_size() != 8
-            or self.config.expert_parallel_size != 8
-            or (self.config.tensor_model_parallel_size, self.config.data_parallel_size) not in ((4, 2), (2, 4), (1, 8))
-            or self.config.pipeline_model_parallel_size != 1
-            or self._pd_role is not None
-        ):
+        if self._pd_role is not None or self.config.pipeline_model_parallel_size != 1:
+            return None
+        ep_size = self.config.expert_parallel_size
+        if ep_size <= 1 or ep_size != self.config.tensor_model_parallel_size * self.config.data_parallel_size:
             return None
 
-        endpoints = [None] * 8
-        dist.all_gather_object(endpoints, self.zmq_handle)
+        dist = torch.distributed
+        group = self.device_mesh.get_group("infer_tp")
+        if dist.get_world_size(group) != ep_size:
+            return None
+        endpoint = (ray.get_runtime_context().get_node_id(), self.zmq_handle)
+        endpoints = [None] * ep_size
+        dist.all_gather_object(endpoints, endpoint, group=group)
+
         result = [None, None]
-        if dist.get_rank() == 0:
+        leader = dist.get_global_rank(group, 0)
+        if dist.get_rank() == leader:
             try:
                 reports = await asyncio.wait_for(
                     self._execute_method("get_ep_local_export_layout", timeout=60), timeout=75
                 )
-                if reports:
-                    result[0] = validate_layout(reports[0], endpoints)
+                result[0] = validate_layout(reports, endpoints)
                 if result[0] is None:
-                    logger.warning("EP-local export: incomplete or unsupported ownership; sending full expert weights")
+                    logger.warning(
+                        "EP-local export: incomplete or unsupported ownership in replica %s", self.replica_rank
+                    )
             except Exception as exc:
-                result[1] = f"{type(exc).__name__}: {exc}"
-        dist.broadcast_object_list(result, src=0)
-        layout, error = result
-        if error is not None:
-            raise RuntimeError(f"EP-local export layout query failed on rank 0: {error}")
-        return None if layout is None else layout[self.zmq_handle]
+                result[1] = f"replica {self.replica_rank}: {type(exc).__name__}: {exc}"
+        dist.broadcast_object_list(result, src=leader, group=group)
+        plans, error = result
+
+        # FSDP can span multiple rollout replicas. Agree on failure/fallback before full_tensor().
+        status = (error, plans is not None)
+        statuses = [status]
+        if dist.get_world_size() > ep_size:
+            statuses = [None] * dist.get_world_size()
+            dist.all_gather_object(statuses, status)
+        for failure, _ in statuses:
+            if failure is not None:
+                raise RuntimeError(f"EP-local export layout query failed on {failure}")
+        return plans[endpoint] if all(valid for _, valid in statuses) else None
 
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.

@@ -65,7 +65,7 @@ VLLM_LORA_INT_ID = 123
 VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
 
-_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {
@@ -74,6 +74,13 @@ ENGRAM_MODEL_ARCHITECTURES = frozenset(
         "Qwen4MoeForConditionalGeneration",
     }
 )
+
+
+def _get_expert_map(module):
+    # Some backends expose a binary mask on the module, not the global-to-local map.
+    manager = getattr(module, "expert_map_manager", None)
+    mapping = getattr(manager, "expert_map", None)
+    return mapping if mapping is not None else getattr(module, "expert_map", None)
 
 
 def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config: Any) -> int:
@@ -480,45 +487,64 @@ class vLLMColocateWorkerExtension:
             logger.info(f"vLLM load weights, loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}")
 
     def get_ep_local_export_layout(self):
-        """Collect receiver ownership before Actor generators enter DTensor collectives."""
+        """Report this worker only. The server flattens results across DP engines."""
         from vllm.distributed import get_ep_group
-        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+        try:
+            from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+        except ImportError:
+            # Older vLLM versions cannot report the layout of the packed expert weights.
+            return None
+
+        config = self.model_runner.vllm_config
+        pc = config.parallel_config
+        node = os.environ.get("VERL_RAY_NODE_ID")
+        if (
+            not node
+            or not pc.enable_expert_parallel
+            or pc.enable_eplb
+            or pc.pipeline_parallel_size != 1
+            or config.speculative_config
+            or config.lora_config
+        ):
+            return None
 
         group = get_ep_group()
-        if group.world_size != 8:
+        counts = {}
+        local = {}
+        for name, mod in self.model_runner.get_model().named_modules():
+            if not isinstance(mod, RoutedExperts):
+                continue
+            moe = getattr(mod, "moe_config", None)
+            match = _LAYER_RE.search(name + ".")
+            if (
+                not match
+                or moe is None
+                or getattr(mod, "dynamic_eplb", False)
+                or moe.num_experts != moe.num_logical_experts
+                or moe.tp_size != 1
+            ):
+                return None
+            layer = int(match.group(1))
+            expert_map = _get_expert_map(mod)
+            if layer in counts or expert_map is None or expert_map.shape != (moe.num_logical_experts,):
+                return None
+            counts[layer] = int(moe.num_logical_experts)
+            local[layer] = (expert_map >= 0).nonzero(as_tuple=True)[0].tolist()
+        if not local:
             return None
-        record = None
-        modules = [m for m in self.model_runner.get_model().modules() if isinstance(m, RoutedExperts)]
-        config = self.model_runner.vllm_config
-        if (
-            len(modules) == 40
-            and not config.parallel_config.enable_eplb
-            and not config.speculative_config
-            and not config.lora_config
-        ):
-            ids = None
-            for mod in modules:
-                if (
-                    getattr(mod, "dynamic_eplb", False)
-                    or mod.moe_config.num_experts != 256
-                    or mod.moe_config.num_logical_experts != 256
-                    or mod.moe_config.tp_size != 1
-                ):
-                    break
-                expert_map = getattr(mod, "expert_map", None)
-                if expert_map is None or expert_map.shape != (256,):
-                    break
-                local = (expert_map >= 0).nonzero(as_tuple=True)[0].tolist()
-                if ids is not None and local != ids:
-                    break
-                ids = local
-            else:
-                record = (self._get_zmq_handle(), ids)
-        records = [None] * group.world_size
-        torch.distributed.all_gather_object(records, record, group=group.cpu_group)
-        # The DP client returns results only from the first engine. Each of
-        # those TP workers now has the complete cross-DP layout.
-        return records
+        return {
+            "node": node,
+            "ipc": self._get_zmq_handle(),
+            "num_experts": counts,
+            "layout": {
+                "tp_size": int(pc.tensor_parallel_size),
+                "tp_rank": int(self.local_rank) % pc.tensor_parallel_size,
+                "ep_size": int(group.world_size),
+                "ep_rank": int(group.rank_in_group),
+                "local_experts": local,
+            },
+        }
 
     def _get_zmq_handle(self) -> str:
         """Get ZMQ handle for communication.
@@ -571,9 +597,7 @@ class vLLMColocateWorkerExtension:
             # an AITER kernel is active, which would make every expert look resident.
             for name, mod in model.named_modules():
                 mgr = getattr(mod, "expert_map_manager", None)
-                emap = getattr(mgr, "expert_map", None) if mgr is not None else None
-                if emap is None:
-                    emap = getattr(mod, "expert_map", None)
+                emap = _get_expert_map(mod)
                 if emap is None:
                     continue
                 m = _LAYER_RE.search(name + ".")
