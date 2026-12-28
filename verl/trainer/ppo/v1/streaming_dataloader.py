@@ -77,6 +77,41 @@ FILTER_GROUPS_REWARD_METRIC = "reward"
 # --------------------------------------------------------------------------- #
 
 
+def _query_ray_actor_states() -> dict[str, str]:
+    """Return Ray actor states keyed by actor id hex."""
+    try:
+        from ray._private import state as ray_state
+
+        actors = ray_state.actors()
+    except Exception:
+        logger.debug("Failed to query Ray actor states while checking rollout workers", exc_info=True)
+        return {}
+    if not isinstance(actors, dict):
+        return {}
+    return {
+        actor_id: info["State"]
+        for actor_id, info in actors.items()
+        if isinstance(info, dict) and info.get("State")
+    }
+
+
+def _first_dead_rollout_worker(workers: list[Any]) -> int | None:
+    """Return the index of the first rollout worker actor that Ray reports as DEAD."""
+    actor_ids: list[tuple[str, int]] = []
+    for index, worker in enumerate(workers):
+        actor_id = getattr(worker, "_ray_actor_id", None)
+        if actor_id is None:
+            continue
+        actor_ids.append((actor_id.hex() if hasattr(actor_id, "hex") else str(actor_id), index))
+    if not actor_ids:
+        return None
+    states = _query_ray_actor_states()
+    for actor_id, index in actor_ids:
+        if states.get(actor_id) == "DEAD":
+            return index
+    return None
+
+
 def _accumulate_eviction_metrics(acc: dict, new: dict) -> None:
     """Merge one poll iteration's eviction metrics into ``acc`` in place."""
     stale_key = next((k for k in new if k.endswith("/off_policy/evicted_samples")), None)
@@ -333,6 +368,7 @@ class StreamingDataloader:
         draining = False
 
         while True:
+            self._check_rollout_workers_alive()
             sampleable_keys, metrics, dapo_count, failed_count = self._poll_and_evict(global_steps, partition_id)
             if metrics:
                 _accumulate_eviction_metrics(acc_metrics, metrics)
@@ -518,6 +554,19 @@ class StreamingDataloader:
 
     def _session_status_sets(self) -> tuple[dict[str, set[str]], ...]:
         return (self.running_session_keys, self.finished_session_keys, self.failure_session_keys)
+
+    def _rollout_workers(self) -> list[Any]:
+        manager = getattr(self, "agent_loop_manager", None)
+        return list(getattr(manager, "agent_loop_workers", None) or [])
+
+    def _check_rollout_workers_alive(self) -> None:
+        """Raise when a rollout worker process died, because its in-flight prompts cannot finish."""
+        workers = self._rollout_workers()
+        dead_index = _first_dead_rollout_worker(workers)
+        if dead_index is not None:
+            raise RuntimeError(
+                f"Rollout worker {dead_index} of {len(workers)} died, its in-flight prompts will never finish"
+            )
 
     def _maybe_log_progress(self, partition_id: str) -> None:
         now = time.time()
@@ -1015,6 +1064,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
             if not self._train_state_ready or request.partition_id != "train":
                 return
         elif self._train_state_ready and not self._validation_active:
+            # Keep the actor alive without dispatching more prompts; the next request reports the dead worker.
+            if _first_dead_rollout_worker(self._rollout_workers()) is not None:
+                return
             _, metrics, _ = self.poll_once(self.global_steps, "train", 0)
             _accumulate_eviction_metrics(self._pending_metrics, metrics)
         else:
@@ -1030,6 +1082,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 request.future.set_result(result)
 
     def _serve_request(self, request: _SampleRequest) -> None:
+        self._check_rollout_workers_alive()
         target = {
             _RequestKind.SAMPLE: request.batch_size,
             _RequestKind.WAIT: request.target_count,
