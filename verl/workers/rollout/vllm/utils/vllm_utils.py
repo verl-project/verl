@@ -64,7 +64,7 @@ VLLM_LORA_INT_ID = 123
 VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
 
-_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {

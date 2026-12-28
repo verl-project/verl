@@ -79,6 +79,96 @@ __all__ = [
 _HIGH_PRECISION_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # Trainers export these checkpoints under their own names, in their mixed FP8/FP4 layout.
 _DEEPSEEK_V4_MODEL_TYPES = frozenset({"deepseek_v4", "deepseek_v41"})
+_DEEPSEEK_V4_FP8_DENSE_SUFFIXES: tuple[str, ...] = (
+    ".attn.wq_a.weight",
+    ".attn.wq_b.weight",
+    ".attn.wkv.weight",
+    ".attn.wo_a.weight",
+    ".attn.wo_b.weight",
+    ".attn.indexer.wq_b.weight",
+    ".engram.wkv.weight",
+    ".ffn.shared_experts.w1.weight",
+    ".ffn.shared_experts.w2.weight",
+    ".ffn.shared_experts.w3.weight",
+    ".main_proj.weight",
+    # DeepSeek-V4 non-MLA / MLA linear projection release names
+    ".attn.wkv_a.weight",
+    ".attn.wkv_b.weight",
+    ".attn.wo.weight",
+    ".ffn.w1.weight",
+    ".ffn.w2.weight",
+    ".ffn.w3.weight",
+)
+
+
+def _recipe_for_ct_scheme(scheme: "QuantizationScheme", *, scale_key: str = "weight_scale"):
+    """Convert a compressed-tensors ``QuantizationScheme`` to a Stage-1 :class:`BlockQuantRecipe`."""
+    from verl.workers.qat.sharded_quant import BlockQuantRecipe
+
+    preset = _preset_of(scheme)
+    if preset == ("MXFP8", None):
+        return BlockQuantRecipe(
+            block_rows=1,
+            block_cols=int(scheme.weights.group_size),
+            pack_factor=1,
+            weight_dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.uint8,
+            scale_fmt="e8m0",
+            weight_key="weight",
+            scale_key=scale_key,
+            is_fp4=False,
+        )
+    if preset == ("MXFP4", None):
+        return BlockQuantRecipe(
+            block_rows=1,
+            block_cols=int(scheme.weights.group_size),
+            pack_factor=2,
+            weight_dtype=torch.uint8,
+            scale_dtype=torch.uint8,
+            scale_fmt="e8m0",
+            weight_key="weight_packed",
+            scale_key=scale_key,
+            is_fp4=True,
+        )
+    if preset == ("FP8_BLOCK", None):
+        rows, cols = scheme.weights.block_structure
+        return BlockQuantRecipe(
+            block_rows=int(rows),
+            block_cols=int(cols),
+            pack_factor=1,
+            weight_dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.float32,
+            scale_fmt=None,
+            weight_key="weight",
+            scale_key=scale_key,
+            is_fp4=False,
+        )
+    # Generic 2D FP8 block scheme (e.g. 32x32 or custom block_structure)
+    from compressed_tensors.quantization import QuantizationStrategy, QuantizationType
+
+    args = scheme.weights
+    if (
+        args is not None
+        and args.strategy == QuantizationStrategy.BLOCK
+        and args.type == QuantizationType.FLOAT
+        and args.num_bits == 8
+        and args.symmetric
+        and args.block_structure
+    ):
+        rows, cols = args.block_structure
+        is_e8m0 = str(getattr(args, "scale_dtype", "")).endswith("e8m0fnu")
+        return BlockQuantRecipe(
+            block_rows=int(rows),
+            block_cols=int(cols),
+            pack_factor=1,
+            weight_dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.uint8 if is_e8m0 else torch.float32,
+            scale_fmt="e8m0" if is_e8m0 else None,
+            weight_key="weight",
+            scale_key=scale_key,
+            is_fp4=False,
+        )
+    return None
 
 
 def _weight_min_max(weight: torch.Tensor, args: "QuantizationArgs") -> tuple[torch.Tensor, torch.Tensor]:
@@ -268,6 +358,30 @@ class CompressedTensorsWeightQuantizer:
             return None
         return self._module_scheme(name[: -len(".weight")])
 
+    @property
+    def supports_sharded_quant(self) -> bool:
+        return bool(self.schemes) and all(
+            _recipe_for_ct_scheme(s, scale_key=self._compressed_key("weight_scale")) is not None for s in self.schemes
+        )
+
+    def recipe_for_shard(self, name: str, full_shape: tuple[int, ...], dtype: torch.dtype):
+        """Return the :class:`BlockQuantRecipe` for an HF-named shard, or ``None`` for passthrough."""
+        if not name.endswith(".weight") or len(full_shape) != 2 or dtype not in _HIGH_PRECISION_DTYPES:
+            return None
+        scheme = self._module_scheme(name[: -len(".weight")])
+        if scheme is None:
+            return None
+        recipe = _recipe_for_ct_scheme(scheme, scale_key=self._compressed_key("weight_scale"))
+        if recipe is None:
+            raise NotImplementedError(f"Sharded quantization does not support scheme {_preset_of(scheme) or scheme}")
+        return recipe
+
+    def quantize_shards(self, shards):
+        """Quantize an HF-mapped ``(name, local_shard, ShardSpec)`` stream in Stage-1 local mode."""
+        from verl.workers.qat.sharded_quant import quantize_shard_stream
+
+        return quantize_shard_stream(shards, self.recipe_for_shard)
+
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in weights:
             packed = _PACKED_EXPERTS.match(name) if tensor.ndim == 3 else None
@@ -301,6 +415,10 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
     With ``bf16_expert_layers`` (NVFP4 training), every exported routed-expert
     weight is checked against the training carve-out under its exported name.
     """
+
+    @property
+    def supports_sharded_quant(self) -> bool:
+        return False
 
     def __init__(self, ct_config: Mapping[str, Any], *, bf16_expert_layers: Optional[Iterable[int]] = None):
         super().__init__(ct_config)
@@ -385,34 +503,119 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
     compressed-tensors' ``weight_scale``.  The quantization calculation is
     shared with the compressed-tensors FP8_BLOCK exporter.
 
-    DeepSeek-V4 uses this dispatcher entry too, but the quantizer passes through
-    its private mixed FP8/FP4 layout already exported by Megatron-Bridge.
+    DeepSeek-V4 / V4.1 also use this dispatcher entry: full-tensor export
+    (``__call__``) passes through the already-quantized layout from the
+    backend's converter, while sharded export (``quantize_shards``) quantizes
+    BF16 release-named shards locally using the config's ``weight_block_size``,
+    ``scale_fmt``, and ``expert_dtype`` (e.g. ``32x32`` UE8M0 FP8 dense +
+    ``1x32`` E8M0 FP4 routed experts).
     """
 
     def __init__(self, fp8_config: Mapping[str, Any], *, model_types: Iterable[Optional[str]] = ()):
+        from verl.workers.qat.sharded_quant import BlockQuantRecipe
+
         quant_method = str(fp8_config.get("quant_method", "")).lower()
-        self.passthrough = bool(_DEEPSEEK_V4_MODEL_TYPES & set(model_types))
-        if self.passthrough:
+        self.model_types = set(model_types)
+        self.is_deepseek_v4 = bool(_DEEPSEEK_V4_MODEL_TYPES & self.model_types)
+        self.passthrough = self.is_deepseek_v4
+        if self.is_deepseek_v4:
+            wbs = fp8_config.get("weight_block_size") or [32, 32]
+            if isinstance(wbs, list | tuple) and len(wbs) == 2:
+                br, bc = int(wbs[0]), int(wbs[1])
+            else:
+                br = bc = int(wbs)
+            scale_fmt = str(fp8_config.get("scale_fmt") or "ue8m0")
+            expert_dtype = fp8_config.get("expert_dtype")
+            use_e8m0_scale_dtype = "deepseek_v41" in self.model_types or str(expert_dtype or "").lower() == "fp4"
+            self._dsv4_dense_recipe = BlockQuantRecipe(
+                block_rows=br,
+                block_cols=bc,
+                pack_factor=1,
+                weight_dtype=torch.float8_e4m3fn,
+                scale_dtype=torch.float8_e8m0fnu if use_e8m0_scale_dtype else torch.float32,
+                scale_fmt=scale_fmt if scale_fmt in ("e8m0", "ue8m0") else None,
+                weight_key="weight",
+                scale_key="scale",
+                is_fp4=False,
+            )
+            if str(expert_dtype or "").lower() == "fp4":
+                self._dsv4_expert_recipe = BlockQuantRecipe(
+                    block_rows=1,
+                    block_cols=32,
+                    pack_factor=2,
+                    weight_dtype=torch.uint8,
+                    scale_dtype=torch.uint8,
+                    scale_fmt="e8m0",
+                    weight_key="weight",
+                    scale_key="scale",
+                    is_fp4=True,
+                )
+            else:
+                self._dsv4_expert_recipe = self._dsv4_dense_recipe
+            self.ignore = []
+            self.schemes = []
+            self.linear_scheme = None
             return
+
         activation_scheme = fp8_config.get("activation_scheme")
         block_size = fp8_config.get("weight_block_size")
         store_dtype = fp8_config.get("store_dtype")
+        scale_fmt = fp8_config.get("scale_fmt")
         if "fp8" not in quant_method:
             raise ValueError(f"Expected an FP8 quantization config, got quant_method={quant_method!r}")
-        if activation_scheme != "dynamic" or block_size != [128, 128] or store_dtype is not None:
+        if (
+            activation_scheme != "dynamic"
+            or not isinstance(block_size, list | tuple)
+            or len(block_size) != 2
+            or store_dtype is not None
+        ):
             raise NotImplementedError(
-                "Trainer-side native Fp8Config export currently supports only standard "
-                "FP8_BLOCK (dynamic activations, 128x128 weights, no mixed expert store_dtype); "
+                "Trainer-side native Fp8Config export currently supports dynamic blockwise FP8 "
+                "(no mixed expert store_dtype); "
                 f"got activation_scheme={activation_scheme!r}, weight_block_size={block_size!r}, "
                 f"store_dtype={store_dtype!r}"
             )
+        br, bc = int(block_size[0]), int(block_size[1])
         self.ignore = list(fp8_config.get("ignored_layers") or fp8_config.get("modules_to_not_convert") or [])
         self.ignore_match_mode = fp8_config.get("ignored_layers_match_mode", "exact")
         if self.ignore_match_mode not in ("exact", "substring", "suffix"):
             raise ValueError(f"Unsupported ignored_layers_match_mode={self.ignore_match_mode!r}")
         self.scheme = _scheme_for_preset("FP8_BLOCK", ["Linear"])
+        if [br, bc] != [128, 128]:
+            self.scheme = self.scheme.model_copy(
+                update={"weights": self.scheme.weights.model_copy(update={"block_structure": [br, bc]})}
+            )
         self.schemes = [self.scheme]
         self.linear_scheme = self.scheme
+        use_e8m0 = scale_fmt in ("e8m0", "ue8m0")
+        self._native_fp8_recipe = BlockQuantRecipe(
+            block_rows=br,
+            block_cols=bc,
+            pack_factor=1,
+            weight_dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.float8_e8m0fnu if use_e8m0 else torch.float32,
+            scale_fmt=scale_fmt if use_e8m0 else None,
+            weight_key="weight",
+            scale_key="weight_scale_inv",
+            is_fp4=False,
+        )
+
+    @property
+    def supports_sharded_quant(self) -> bool:
+        return True
+
+    def recipe_for_shard(self, name: str, full_shape: tuple[int, ...], dtype: torch.dtype):
+        if not name.endswith(".weight") or len(full_shape) != 2 or dtype not in _HIGH_PRECISION_DTYPES:
+            return None
+        if self.is_deepseek_v4:
+            if ".experts." in name:
+                return self._dsv4_expert_recipe
+            if name.endswith(_DEEPSEEK_V4_FP8_DENSE_SUFFIXES):
+                return self._dsv4_dense_recipe
+            return None
+        if self._is_ignored(name[: -len(".weight")]):
+            return None
+        return self._native_fp8_recipe
 
     def _is_ignored(self, module: str) -> bool:
         if _matches(module, DEFAULT_IGNORE):
@@ -431,9 +634,9 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         if self.passthrough:
-            # Megatron-Bridge already exported DeepSeek-V4's private FP8/FP4
-            # layout. vLLM allocated the expert bytes as uint8, so only
-            # reinterpret the packed values and E8M0 scales before transfer.
+            # Megatron-Bridge / VeOmni export_weights already exported DeepSeek-V4's
+            # private FP8/FP4 layout. vLLM allocated the expert bytes as uint8, so
+            # only reinterpret the packed values and E8M0 scales before transfer.
             for name, tensor in weights:
                 if ".experts." in name and tensor.dtype in (torch.int8, torch.float8_e8m0fnu):
                     tensor = tensor.view(torch.uint8)
@@ -449,6 +652,21 @@ class SGLangMxfp8WeightQuantizer:
         if not is_all_mxfp8_config(ct_config):
             raise ValueError("SGLang native MXFP8 weight export requires every config group to use MXFP8")
         self.compressed_tensors = CompressedTensorsWeightQuantizer(ct_config)
+
+    @property
+    def supports_sharded_quant(self) -> bool:
+        return self.compressed_tensors.supports_sharded_quant
+
+    def recipe_for_shard(self, name: str, full_shape: tuple[int, ...], dtype: torch.dtype):
+        from dataclasses import replace
+
+        recipe = self.compressed_tensors.recipe_for_shard(name, full_shape, dtype)
+        return None if recipe is None else replace(recipe, scale_key="weight_scale_inv")
+
+    def quantize_shards(self, shards):
+        from verl.workers.qat.sharded_quant import quantize_shard_stream
+
+        return quantize_shard_stream(shards, self.recipe_for_shard)
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in self.compressed_tensors(weights):
@@ -538,12 +756,6 @@ def dispatch_rollout_weight_quantizer(
             "deltas bypass the trainer-side rollout weight quantizer"
         )
 
-    if ce_backend == "sharded_p2p":
-        raise NotImplementedError(
-            f"checkpoint_engine.backend={ce_backend!r} does not support quantized rollouts: its shard "
-            "export bypasses the trainer-side rollout weight quantizer"
-        )
-
     quant_method = str(quantization_config.get("quant_method", "")).lower()
     per_token = quant_method == "compressed-tensors" and any(
         is_nvfp4_per_token_scheme(scheme.weights, scheme.input_activations)
@@ -576,6 +788,13 @@ def dispatch_rollout_weight_quantizer(
     else:
         raise NotImplementedError(
             f"Trainer-side rollout weight export does not support native quant_method={quant_method!r}"
+        )
+
+    if ce_backend == "sharded_p2p" and not getattr(quantizer, "supports_sharded_quant", False):
+        raise NotImplementedError(
+            f"checkpoint_engine.backend='sharded_p2p' does not support {type(quantizer).__name__} "
+            f"(quantization_config={quantization_config!r}); Stage-1 sharded quantization supports "
+            "MXFP8, MXFP4, FP8_BLOCK, and DeepSeek-V4/V4.1 block FP8/FP4 schemes."
         )
 
     if qat_mode is not None and qat_modes != {qat_mode}:

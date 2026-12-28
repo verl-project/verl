@@ -1,0 +1,859 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU unit and loopback E2E tests for Stage-1 sharded block quantization and unified HF shard export.
+
+Covers:
+1. BF16 passthrough + ``preserve_dtype`` FP32 preservation on unified ``get_per_tensor_param_shard``.
+2. Native ``compressed-tensors`` (e.g. Kimi-K3) and verl override quantization
+   (``MXFP8``, ``MXFP4``, ``FP8_BLOCK``, mixed ``MXFP8 + MXFP4``, SGLang MXFP8) across
+   FSDP/VeOmni ``BlockPlacement`` (``Shard(0)``, HSDP, ``EP+FSDP Shard(1)``) and
+   Megatron ``BlockPlacement`` / ``IndexedPlacement`` (TP Column/RowParallel + interleaved runs).
+3. Native ``Fp8Config`` and DeepSeek-V4 / DeepSeek-V4.1 ``quantization_config``
+   (32x32 UE8M0 FP8 dense + 1x32 E8M0 FP4 routed experts + EP ownership filtering).
+4. Stage-1 strict non-crossing block-boundary fail-fast ``ValueError`` assertions.
+5. Open-VeOmni ``ExportNameMapper`` + ``veomni_shard_export`` + ``delta_sync`` integration.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from verl.checkpoint_engine import CheckpointEngineRegistry, ShardedP2PCheckpointEngine
+from verl.workers.engine.spec import BlockPlacement, IndexedPlacement, ShardSpec
+from verl.workers.engine.utils import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
+from verl.workers.qat.compressed_tensors import (
+    CompressedTensorsWeightQuantizer,
+    Fp8ConfigWeightQuantizer,
+    SGLangMxfp8WeightQuantizer,
+    build_compressed_tensors_config,
+    dispatch_rollout_weight_quantizer,
+)
+from verl.workers.qat.sharded_quant import (
+    BlockQuantRecipe,
+    index_runs_1d,
+    quantize_2d_tensor,
+    quantize_param_shard,
+)
+from verl.workers.rollout.base import RolloutLayout
+
+
+def _assert_bit_exact(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape, f"shape mismatch: {actual.shape} vs {expected.shape}"
+    assert actual.dtype == expected.dtype, f"dtype mismatch: {actual.dtype} vs {expected.dtype}"
+    if actual.element_size() == 1:
+        torch.testing.assert_close(actual.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+async def _run_loopback_sync(
+    trainer_models: list[object],
+    *,
+    num_generators: int = 1,
+    gen_layouts: list[RolloutLayout | None] | None = None,
+    bucket_size: int = 65536,
+    rollout_dtype: torch.dtype = torch.bfloat16,
+    steps: tuple[int, ...] = (1,),
+) -> list[list[dict[str, torch.Tensor]]]:
+    num_trainers = len(trainer_models)
+    trainers = [
+        CheckpointEngineRegistry.new(
+            "sharded_p2p",
+            bucket_size=bucket_size,
+            is_master=(r == 0),
+            device="cpu",
+            p2p_backend="loopback",
+            rollout_dtype=rollout_dtype,
+        )
+        for r in range(num_trainers)
+    ]
+    generators = [
+        CheckpointEngineRegistry.new(
+            "sharded_p2p",
+            bucket_size=bucket_size,
+            is_master=False,
+            device="cpu",
+            p2p_backend="loopback",
+            rollout_dtype=rollout_dtype,
+        )
+        for _ in range(num_generators)
+    ]
+    if gen_layouts is not None:
+        for g, layout in zip(generators, gen_layouts, strict=True):
+            if layout is not None:
+                g.set_rollout_layout(layout)
+
+    metas = [t.prepare() for t in trainers] + [g.prepare() for g in generators]
+    tkw, gkw = ShardedP2PCheckpointEngine.build_topology(num_trainers, num_generators, metas)
+    for i, t in enumerate(trainers):
+        t.init_process_group(**{k: v[i] for k, v in tkw.items()})
+    for j, g in enumerate(generators):
+        g.init_process_group(**{k: v[j] for k, v in gkw.items()})
+
+    per_step: list[list[dict[str, torch.Tensor]]] = []
+    try:
+        for step in steps:
+
+            async def _recv_all(gen: ShardedP2PCheckpointEngine, *, _step: int = step) -> dict[str, torch.Tensor]:
+                out: dict[str, torch.Tensor] = {}
+                async for name, w in gen.receive_weights(global_steps=_step):
+                    out[name] = w.clone()
+                return out
+
+            send_tasks = [
+                asyncio.create_task(t.send_weights(m, global_steps=step))
+                for t, m in zip(trainers, trainer_models, strict=True)
+            ]
+            recv_tasks = [asyncio.create_task(_recv_all(g)) for g in generators]
+            results = await asyncio.gather(*send_tasks, *recv_tasks)
+            per_step.append(results[num_trainers:])
+    finally:
+        for eng in (*trainers, *generators):
+            eng.finalize()
+    return per_step
+
+
+def _expected_quantized_reference(
+    full_tensors: dict[str, torch.Tensor],
+    quantizer,
+    *,
+    preserve_dtype_names: set[str] | None = None,
+    rollout_dtype: torch.dtype = torch.bfloat16,
+) -> dict[str, torch.Tensor]:
+    """Compute full-tensor reference outputs directly from ``quantizer.recipe_for_shard``."""
+    preserve = preserve_dtype_names or set()
+    out: dict[str, torch.Tensor] = {}
+    for name, full in full_tensors.items():
+        recipe = None if quantizer is None else quantizer.recipe_for_shard(name, tuple(full.shape), full.dtype)
+        if recipe is None:
+            out[name] = full.clone() if name in preserve else full.to(rollout_dtype)
+            continue
+        q, s = quantize_2d_tensor(full, recipe)
+        prefix = name[: -len("weight")]
+        out[prefix + recipe.weight_key] = q
+        out[prefix + recipe.scale_key] = s
+    return out
+
+
+class _UnifiedBlockTrainer:
+    """Fake VeOmni/FSDP2 trainer exercising Shard(0), HSDP replicas, and EP+FSDP Shard(1)."""
+
+    def __init__(
+        self,
+        full_tensors: dict[str, torch.Tensor],
+        rank: int,
+        world_size: int,
+        *,
+        quantizer=None,
+        shard_dim_by_name: dict[str, int] | None = None,
+        hsdp_replicas: int = 1,
+        preserve_dtype_names: set[str] | None = None,
+        model_type: str = "qwen3",
+    ) -> None:
+        self.full_tensors = full_tensors
+        self.rank = rank
+        self.world_size = world_size
+        self._rollout_weight_quantizer = quantizer
+        self.shard_dim_by_name = shard_dim_by_name or {}
+        self.hsdp_replicas = hsdp_replicas
+        self.preserve_dtype_names = preserve_dtype_names or set()
+        self.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
+
+    def get_per_tensor_param_shard(self, with_indices: bool = True):
+        shard_size = self.world_size // self.hsdp_replicas
+        replica_id = self.rank // shard_size
+        shard_rank = self.rank % shard_size
+
+        def _gen():
+            for name, full in self.full_tensors.items():
+                preserve = name in self.preserve_dtype_names
+                if full.ndim == 2:
+                    sdim = self.shard_dim_by_name.get(name, 0)
+                    dim_len = full.shape[sdim]
+                    chunk = dim_len // shard_size
+                    start = shard_rank * chunk
+                    if sdim == 0:
+                        local = full[start : start + chunk, :].contiguous()
+                        place = BlockPlacement((chunk, full.shape[1]), (start, 0), tuple(full.shape))
+                    else:
+                        local = full[:, start : start + chunk].contiguous()
+                        place = BlockPlacement((full.shape[0], chunk), (0, start), tuple(full.shape))
+                    spec = ShardSpec(
+                        full_shape=tuple(full.shape),
+                        place=place,
+                        contributes=(replica_id == 0),
+                        preserve_dtype=preserve,
+                    )
+                else:
+                    local = full.contiguous()
+                    place = BlockPlacement(tuple(full.shape), tuple([0] * full.ndim), tuple(full.shape))
+                    spec = ShardSpec(
+                        full_shape=tuple(full.shape),
+                        place=place,
+                        contributes=(self.rank == 0),
+                        preserve_dtype=preserve,
+                    )
+                yield name, local, spec
+
+        return _gen(), None
+
+
+class _UnifiedMegatronTrainer:
+    """Fake Megatron trainer exercising TP ColumnParallel, RowParallel, and IndexedPlacement."""
+
+    def __init__(
+        self,
+        full_tensors: dict[str, torch.Tensor],
+        rank: int,
+        world_size: int,
+        *,
+        quantizer=None,
+        mode_by_name: dict[str, str] | None = None,
+        preserve_dtype_names: set[str] | None = None,
+    ) -> None:
+        self.full_tensors = full_tensors
+        self.rank = rank
+        self.world_size = world_size
+        self._rollout_weight_quantizer = quantizer
+        self.mode_by_name = mode_by_name or {}
+        self.preserve_dtype_names = preserve_dtype_names or set()
+
+    def get_per_tensor_param_shard(self, with_indices: bool = True):
+        def _gen():
+            for name, full in self.full_tensors.items():
+                preserve = name in self.preserve_dtype_names
+                mode = self.mode_by_name.get(name, "col")
+                if full.ndim == 2 and mode == "col":
+                    rows = full.shape[0] // self.world_size
+                    r0 = self.rank * rows
+                    local = full[r0 : r0 + rows, :].contiguous()
+                    place = BlockPlacement((rows, full.shape[1]), (r0, 0), tuple(full.shape))
+                    spec = ShardSpec(
+                        full_shape=tuple(full.shape), place=place, contributes=True, preserve_dtype=preserve
+                    )
+                elif full.ndim == 2 and mode == "row":
+                    cols = full.shape[1] // self.world_size
+                    c0 = self.rank * cols
+                    local = full[:, c0 : c0 + cols].contiguous()
+                    place = BlockPlacement((full.shape[0], cols), (0, c0), tuple(full.shape))
+                    spec = ShardSpec(
+                        full_shape=tuple(full.shape), place=place, contributes=True, preserve_dtype=preserve
+                    )
+                elif full.ndim == 2 and mode == "indexed_1x32":
+                    # Interleaved 32-element horizontal strips per rank (non-rectangular IndexedPlacement).
+                    flat = full.contiguous().view(-1)
+                    n_blocks = flat.numel() // 32
+                    idx = torch.cat(
+                        [
+                            torch.arange(b * 32, (b + 1) * 32, dtype=torch.int64)
+                            for b in range(self.rank, n_blocks, self.world_size)
+                        ]
+                    )
+                    local = flat[idx].contiguous()
+                    runs = index_runs_1d(idx)
+                    place = IndexedPlacement(
+                        full_shape=tuple(full.shape), runs=runs, indices=idx if with_indices else None
+                    )
+                    spec = ShardSpec(
+                        full_shape=tuple(full.shape), place=place, contributes=True, preserve_dtype=preserve
+                    )
+                else:
+                    local = full.contiguous()
+                    place = BlockPlacement(tuple(full.shape), tuple([0] * full.ndim), tuple(full.shape))
+                    spec = ShardSpec(
+                        full_shape=tuple(full.shape),
+                        place=place,
+                        contributes=(self.rank == 0),
+                        preserve_dtype=preserve,
+                    )
+                yield name, local, spec
+
+        return _gen(), None
+
+
+# ---------------------------------------------------------------------------
+# 1. BF16 passthrough + preserve_dtype FP32 on unified get_per_tensor_param_shard
+# ---------------------------------------------------------------------------
+
+
+def test_bf16_sharded_p2p_unified_veomni_and_megatron():
+    g = torch.Generator().manual_seed(11)
+    full = {
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(64, 64, generator=g, dtype=torch.float32),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.attn.attn_sink": torch.randn(16, generator=g, dtype=torch.float32),
+    }
+    preserve = {"layers.0.attn.attn_sink"}
+    expected = _expected_quantized_reference(full, None, preserve_dtype_names=preserve, rollout_dtype=torch.bfloat16)
+
+    # VeOmni/FSDP HSDP (2 replicas x 2 shards = 4 ranks)
+    veomni_trainers = [
+        _UnifiedBlockTrainer(
+            full,
+            rank=r,
+            world_size=4,
+            hsdp_replicas=2,
+            shard_dim_by_name={"model.layers.0.self_attn.o_proj.weight": 1},
+            preserve_dtype_names=preserve,
+        )
+        for r in range(4)
+    ]
+    res_v = asyncio.run(_run_loopback_sync(veomni_trainers, steps=(1, 2)))
+    for step_res in res_v:
+        got = step_res[0]
+        assert set(got.keys()) == set(expected.keys())
+        for k, exp in expected.items():
+            _assert_bit_exact(got[k], exp)
+
+    # Megatron TP Column + RowParallel (2 ranks)
+    mcore_trainers = [
+        _UnifiedMegatronTrainer(
+            full,
+            rank=r,
+            world_size=2,
+            mode_by_name={
+                "model.layers.0.self_attn.q_proj.weight": "col",
+                "model.layers.0.self_attn.o_proj.weight": "row",
+            },
+            preserve_dtype_names=preserve,
+        )
+        for r in range(2)
+    ]
+    res_m = asyncio.run(_run_loopback_sync(mcore_trainers, steps=(1, 2)))
+    for step_res in res_m:
+        got = step_res[0]
+        assert set(got.keys()) == set(expected.keys())
+        for k, exp in expected.items():
+            _assert_bit_exact(got[k], exp)
+
+
+# ---------------------------------------------------------------------------
+# 2. Compressed-Tensors (native Kimi-K3 + verl override + SGLang MXFP8)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["mxfp8", "mxfp4", "fp8_block_128", "mixed_kimi_k3", "sglang_mxfp8"],
+)
+def test_compressed_tensors_sharded_p2p_e2e_bit_exact(case):
+    pytest.importorskip("compressed_tensors")
+    g = torch.Generator().manual_seed(42)
+
+    if case == "fp8_block_128":
+        ct_cfg = build_compressed_tensors_config(linear="FP8_BLOCK", moe="FP8_BLOCK", ignore=[], config_file=None)
+        quantizer = CompressedTensorsWeightQuantizer(ct_cfg)
+        full = {
+            "model.layers.0.self_attn.q_proj.weight": torch.randn(256, 256, generator=g, dtype=torch.bfloat16),
+            "model.layers.0.mlp.experts.0.gate_proj.weight": torch.randn(256, 256, generator=g, dtype=torch.bfloat16),
+            "lm_head.weight": torch.randn(32, 64, generator=g, dtype=torch.bfloat16),
+        }
+    elif case == "mxfp8":
+        ct_cfg = build_compressed_tensors_config(linear="MXFP8", moe="MXFP8", ignore=[], config_file=None)
+        quantizer = CompressedTensorsWeightQuantizer(ct_cfg)
+        full = {
+            "model.layers.0.self_attn.q_proj.weight": torch.randn(64, 128, generator=g, dtype=torch.bfloat16),
+            "model.layers.0.self_attn.o_proj.weight": torch.randn(64, 128, generator=g, dtype=torch.bfloat16),
+            "model.layers.0.input_layernorm.weight": torch.randn(64, generator=g, dtype=torch.bfloat16),
+        }
+    elif case == "mxfp4":
+        ct_cfg = build_compressed_tensors_config(linear=None, moe="MXFP4", ignore=[], config_file=None)
+        quantizer = CompressedTensorsWeightQuantizer(ct_cfg)
+        full = {
+            "model.layers.0.self_attn.q_proj.weight": torch.randn(64, 128, generator=g, dtype=torch.bfloat16),
+            "model.layers.0.mlp.experts.0.down_proj.weight": torch.randn(64, 128, generator=g, dtype=torch.bfloat16),
+            "model.embed_tokens.weight": torch.randn(32, 64, generator=g, dtype=torch.bfloat16),
+        }
+    elif case == "mixed_kimi_k3":
+        # Native Kimi-K3 style compressed-tensors: MXFP8 dense + MXFP4 routed experts (w1/w2/w3)
+        ct_cfg = build_compressed_tensors_config(linear="MXFP8", moe="MXFP4", ignore=[], config_file=None)
+        quantizer = CompressedTensorsWeightQuantizer(ct_cfg)
+        full = {
+            "model.layers.0.self_attn.q_proj.weight": torch.randn(64, 128, generator=g, dtype=torch.bfloat16),
+            "model.layers.0.block_sparse_moe.experts.0.w1.weight": torch.randn(
+                64, 128, generator=g, dtype=torch.bfloat16
+            ),
+            "model.layers.0.block_sparse_moe.experts.0.w2.weight": torch.randn(
+                64, 128, generator=g, dtype=torch.bfloat16
+            ),
+            "model.layers.0.block_sparse_moe.experts.1.w3.weight": torch.randn(
+                64, 128, generator=g, dtype=torch.bfloat16
+            ),
+            "model.layers.0.block_sparse_moe.gate.weight": torch.randn(4, 64, generator=g, dtype=torch.bfloat16),
+            "lm_head.weight": torch.randn(32, 64, generator=g, dtype=torch.bfloat16),
+        }
+    else:
+        ct_cfg = build_compressed_tensors_config(linear="MXFP8", moe="MXFP8", ignore=[], config_file=None)
+        quantizer = SGLangMxfp8WeightQuantizer(ct_cfg)
+        full = {
+            "model.layers.0.self_attn.q_proj.weight": torch.randn(64, 128, generator=g, dtype=torch.bfloat16),
+            "lm_head.weight": torch.randn(32, 64, generator=g, dtype=torch.bfloat16),
+        }
+
+    expected = _expected_quantized_reference(full, quantizer)
+
+    # A) VeOmni/FSDP HSDP (2 replicas x 2 shard ranks = 4 ranks) + EP Shard(1) on experts
+    shard_dims = {k: (1 if ".experts." in k else 0) for k in full}
+    veomni_trainers = [
+        _UnifiedBlockTrainer(
+            full,
+            rank=r,
+            world_size=4,
+            hsdp_replicas=2,
+            quantizer=quantizer,
+            shard_dim_by_name=shard_dims,
+        )
+        for r in range(4)
+    ]
+    res_v = asyncio.run(_run_loopback_sync(veomni_trainers, steps=(1, 2)))
+    for step_res in res_v:
+        got = step_res[0]
+        assert set(got.keys()) == set(expected.keys())
+        for k, exp in expected.items():
+            _assert_bit_exact(got[k], exp)
+
+    # B) Megatron TP ColumnParallel + RowParallel + non-rectangular IndexedPlacement (for 1x32)
+    modes = {}
+    for k in full:
+        if k.endswith("o_proj.weight") or ".w2." in k or "down_proj" in k:
+            modes[k] = "row"
+        elif case in ("mxfp8", "mxfp4", "mixed_kimi_k3") and ".w1." in k:
+            modes[k] = "indexed_1x32"
+        else:
+            modes[k] = "col"
+    mcore_trainers = [
+        _UnifiedMegatronTrainer(full, rank=r, world_size=2, quantizer=quantizer, mode_by_name=modes) for r in range(2)
+    ]
+    res_m = asyncio.run(_run_loopback_sync(mcore_trainers, steps=(1, 2)))
+    for step_res in res_m:
+        got = step_res[0]
+        assert set(got.keys()) == set(expected.keys())
+        for k, exp in expected.items():
+            _assert_bit_exact(got[k], exp)
+
+
+# ---------------------------------------------------------------------------
+# 3. DeepSeek-V4.1 & DeepSeek-V4 native quantization_config + generic Fp8Config
+# ---------------------------------------------------------------------------
+
+
+def test_deepseek_v41_native_quant_sharded_p2p_e2e_and_ep_filtering():
+    dsv41_qcfg = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    }
+    model_cfg = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="deepseek_v41", quantization_config=dsv41_qcfg),
+        local_path=None,
+    )
+    rollout_cfg = SimpleNamespace(
+        name="vllm",
+        quantization=None,
+        checkpoint_engine=SimpleNamespace(backend="sharded_p2p"),
+    )
+    quantizer = dispatch_rollout_weight_quantizer(model_config=model_cfg, rollout_config=rollout_cfg)
+    assert isinstance(quantizer, Fp8ConfigWeightQuantizer)
+    assert quantizer.supports_sharded_quant
+
+    g = torch.Generator().manual_seed(77)
+    full = {
+        "embed.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.attn.wq_a.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.attn.wo_b.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.attn.attn_sink": torch.randn(16, generator=g, dtype=torch.float32),
+        "layers.0.ffn.gate.bias": torch.randn(4, generator=g, dtype=torch.float32),
+        "layers.0.ffn.shared_experts.w1.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.ffn.experts.0.w1.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.ffn.experts.0.w2.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.ffn.experts.1.w3.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.ffn.experts.2.w1.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.ffn.experts.3.w2.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+    }
+    preserve = {"layers.0.attn.attn_sink", "layers.0.ffn.gate.bias"}
+    expected = _expected_quantized_reference(full, quantizer, preserve_dtype_names=preserve)
+
+    # Verify exact DeepSeek-V4.1 wire dtypes & names
+    assert expected["layers.0.attn.wq_a.weight"].dtype == torch.float8_e4m3fn
+    assert expected["layers.0.attn.wq_a.scale"].dtype == torch.float8_e8m0fnu
+    assert expected["layers.0.attn.wq_a.scale"].shape == (2, 2)
+    assert expected["layers.0.ffn.experts.0.w1.weight"].dtype == torch.uint8
+    assert expected["layers.0.ffn.experts.0.w1.weight"].shape == (64, 32)
+    assert expected["layers.0.ffn.experts.0.w1.scale"].dtype == torch.uint8
+    assert expected["layers.0.ffn.experts.0.w1.scale"].shape == (64, 2)
+    assert expected["layers.0.attn.attn_sink"].dtype == torch.float32
+    assert expected["layers.0.ffn.gate.bias"].dtype == torch.float32
+    assert expected["embed.weight"].dtype == torch.bfloat16
+
+    # 2 rollout EP workers: worker 0 owns experts {0, 1}, worker 1 owns experts {2, 3}.
+    gen_layouts = [
+        RolloutLayout(tp_size=1, tp_rank=0, pp_size=1, pp_rank=0, ep_size=2, ep_rank=0, local_experts={0: [0, 1]}),
+        RolloutLayout(tp_size=1, tp_rank=0, pp_size=1, pp_rank=0, ep_size=2, ep_rank=1, local_experts={0: [2, 3]}),
+    ]
+    trainers = [
+        _UnifiedBlockTrainer(
+            full,
+            rank=r,
+            world_size=2,
+            quantizer=quantizer,
+            shard_dim_by_name={"layers.0.attn.wo_b.weight": 1, "layers.0.ffn.experts.0.w2.weight": 1},
+            preserve_dtype_names=preserve,
+            model_type="deepseek_v41",
+        )
+        for r in range(2)
+    ]
+    res = asyncio.run(_run_loopback_sync(trainers, num_generators=2, gen_layouts=gen_layouts, steps=(1, 2)))
+    for step_res in res:
+        got0, got1 = step_res
+        # Worker 0 receives dense + experts 0,1 (.weight and .scale) and NEVER experts 2,3
+        assert not any(".experts.2." in k or ".experts.3." in k for k in got0)
+        assert "layers.0.ffn.experts.0.w1.weight" in got0
+        assert "layers.0.ffn.experts.0.w1.scale" in got0
+        assert "layers.0.ffn.experts.1.w3.scale" in got0
+        # Worker 1 receives dense + experts 2,3 (.weight and .scale) and NEVER experts 0,1
+        assert not any(".experts.0." in k or ".experts.1." in k for k in got1)
+        assert "layers.0.ffn.experts.2.w1.weight" in got1
+        assert "layers.0.ffn.experts.2.w1.scale" in got1
+        assert "layers.0.ffn.experts.3.w2.scale" in got1
+        for k, v in got0.items():
+            _assert_bit_exact(v, expected[k])
+        for k, v in got1.items():
+            _assert_bit_exact(v, expected[k])
+
+
+def test_deepseek_v4_fp8_experts_and_generic_fp8_config():
+    # DeepSeek-V4 with expert_dtype="fp8" uses FP32 UE8M0 scales and quantizes mtp.*.main_proj.weight
+    dsv4_qcfg = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp8",
+    }
+    q_dsv4 = Fp8ConfigWeightQuantizer(dsv4_qcfg, model_types={"deepseek_v4"})
+    r_mtp = q_dsv4.recipe_for_shard("mtp.0.main_proj.weight", (64, 64), torch.bfloat16)
+    r_exp = q_dsv4.recipe_for_shard("layers.0.ffn.experts.0.w1.weight", (64, 64), torch.bfloat16)
+    assert r_mtp is not None and r_mtp.scale_dtype == torch.float32 and r_mtp.scale_fmt == "ue8m0"
+    assert r_exp is not None and not r_exp.is_fp4 and r_exp.scale_dtype == torch.float32
+
+    # Generic native Fp8Config -> emits .weight_scale_inv and honors ignored_layers
+    pytest.importorskip("compressed_tensors")
+    native_fp8_cfg = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "ignored_layers": ["model.layers.0.mlp.gate"],
+    }
+    q_fp8 = Fp8ConfigWeightQuantizer(native_fp8_cfg)
+    g = torch.Generator().manual_seed(99)
+    full = {
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "model.layers.0.mlp.gate.weight": torch.randn(32, 64, generator=g, dtype=torch.bfloat16),
+    }
+    expected = _expected_quantized_reference(full, q_fp8)
+    assert "model.layers.0.self_attn.q_proj.weight_scale_inv" in expected
+    assert expected["model.layers.0.self_attn.q_proj.weight_scale_inv"].dtype == torch.float32
+    assert "model.layers.0.mlp.gate.weight_scale_inv" not in expected
+    assert expected["model.layers.0.mlp.gate.weight"].dtype == torch.bfloat16
+
+    trainers = [_UnifiedBlockTrainer(full, rank=r, world_size=2, quantizer=q_fp8) for r in range(2)]
+    got = asyncio.run(_run_loopback_sync(trainers))[0][0]
+    assert set(got.keys()) == set(expected.keys())
+    for k, exp in expected.items():
+        _assert_bit_exact(got[k], exp)
+
+
+# ---------------------------------------------------------------------------
+# 4. Stage-1 strict non-crossing block-boundary fail-fast assertions
+# ---------------------------------------------------------------------------
+
+
+def test_stage1_non_crossing_boundary_assertions():
+    recipe_32x32 = BlockQuantRecipe(
+        block_rows=32,
+        block_cols=32,
+        pack_factor=1,
+        weight_dtype=torch.float8_e4m3fn,
+        scale_dtype=torch.float8_e8m0fnu,
+        scale_fmt="ue8m0",
+        weight_key="weight",
+        scale_key="scale",
+        is_fp4=False,
+    )
+    recipe_1x32_fp4 = BlockQuantRecipe(
+        block_rows=1,
+        block_cols=32,
+        pack_factor=2,
+        weight_dtype=torch.uint8,
+        scale_dtype=torch.uint8,
+        scale_fmt="e8m0",
+        weight_key="weight_packed",
+        scale_key="weight_scale",
+        is_fp4=True,
+    )
+
+    # 2D 32x32: r0 % 32 != 0
+    with pytest.raises(ValueError, match="cross .* block boundaries"):
+        quantize_param_shard(
+            "layers.0.attn.wq_a.weight",
+            torch.zeros(32, 64, dtype=torch.bfloat16),
+            ShardSpec(full_shape=(96, 64), place=BlockPlacement((32, 64), (16, 0), (96, 64)), contributes=True),
+            recipe_32x32,
+        )
+
+    # 2D 32x32: nr < 32 (nr % 32 != 0)
+    with pytest.raises(ValueError, match="cross .* block boundaries"):
+        quantize_param_shard(
+            "layers.0.attn.wq_a.weight",
+            torch.zeros(16, 64, dtype=torch.bfloat16),
+            ShardSpec(full_shape=(64, 64), place=BlockPlacement((16, 64), (0, 0), (64, 64)), contributes=True),
+            recipe_32x32,
+        )
+
+    # 2D 32x32: c0 % 32 != 0
+    with pytest.raises(ValueError, match="cross .* block boundaries"):
+        quantize_param_shard(
+            "layers.0.attn.wo_b.weight",
+            torch.zeros(64, 32, dtype=torch.bfloat16),
+            ShardSpec(full_shape=(64, 96), place=BlockPlacement((64, 32), (0, 16), (64, 96)), contributes=True),
+            recipe_32x32,
+        )
+
+    # 1x32 MXFP4: dim-1 cut crossing 32-element group boundary
+    with pytest.raises(ValueError, match="cross .* block boundaries"):
+        quantize_param_shard(
+            "model.layers.0.mlp.experts.0.down_proj.weight",
+            torch.zeros(32, 16, dtype=torch.bfloat16),
+            ShardSpec(full_shape=(32, 64), place=BlockPlacement((32, 16), (0, 0), (32, 64)), contributes=True),
+            recipe_1x32_fp4,
+        )
+
+    # IndexedPlacement: unaligned 1x32 run
+    with pytest.raises(ValueError, match="Stage-1"):
+        quantize_param_shard(
+            "model.layers.0.self_attn.q_proj.weight",
+            torch.zeros(24, dtype=torch.bfloat16),
+            ShardSpec(
+                full_shape=(4, 64),
+                place=IndexedPlacement(full_shape=(4, 64), runs=((8, 0, 24),)),
+                contributes=True,
+            ),
+            recipe_1x32_fp4,
+        )
+
+    # IndexedPlacement: non-rectangular runs (row 0 cols 0..31 + row 1 cols 32..63) cannot satisfy 2D block_rows > 1
+    with pytest.raises(ValueError, match="rectangular"):
+        quantize_param_shard(
+            "layers.0.attn.wq_a.weight",
+            torch.zeros(64, dtype=torch.bfloat16),
+            ShardSpec(
+                full_shape=(64, 64),
+                place=IndexedPlacement(full_shape=(64, 64), runs=((0, 0, 32), (96, 32, 32))),
+                contributes=True,
+            ),
+            recipe_32x32,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 5. Open-VeOmni ExportNameMapper + veomni_shard_export + delta_sync integration
+# ---------------------------------------------------------------------------
+
+
+def test_veomni_export_name_mappers_and_shard_export():
+    veomni_ckpt = pytest.importorskip("veomni.models.checkpoint")
+    from veomni.models.transformers.deepseek_v4.checkpoint_tensor_converter import (
+        DeepseekV4CheckpointTensorConverter,
+    )
+    from veomni.models.transformers.deepseek_v41.checkpoint_tensor_converter import (
+        DeepseekV41ReleaseSourceConverter,
+        _build_release_key_map,
+    )
+    from veomni.models.transformers.kimi_k3.checkpoint_tensor_converter import (
+        KimiK3CheckpointTensorConverter,
+    )
+
+    from verl.workers.engine.veomni.utils.veomni_utils import veomni_shard_export
+
+    # --- A) Kimi-K3 ExportNameMapper + veomni_shard_export + Stage-1 MXFP8/MXFP4 ---
+    pytest.importorskip("compressed_tensors")
+
+    class _TinyKimiK3(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="kimi_k3")
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+            self.model.layers[0].self_attn = torch.nn.Module()
+            self.model.layers[0].self_attn.q_proj = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+            self.model.layers[0].block_sparse_moe = torch.nn.Module()
+            self.model.layers[0].block_sparse_moe.experts = torch.nn.Module()
+            self.model.layers[0].block_sparse_moe.experts.gate_up_proj = torch.nn.Parameter(
+                torch.randn(2, 128, 64, dtype=torch.bfloat16)
+            )
+            self.model.layers[0].block_sparse_moe.experts.down_proj = torch.nn.Parameter(
+                torch.randn(2, 64, 64, dtype=torch.bfloat16)
+            )
+
+        @staticmethod
+        def _create_checkpoint_tensor_converter(_model=None):
+            return KimiK3CheckpointTensorConverter(num_experts=2)
+
+    kimi = _TinyKimiK3()
+    mapper = veomni_ckpt.get_export_name_mapper(kimi)
+    assert mapper is not None
+    raw_shards = list(veomni_shard_export(kimi)[0])
+    names = [n for n, _, _ in raw_shards]
+    assert names == [
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+        "model.layers.0.block_sparse_moe.experts.0.w3.weight",
+        "model.layers.0.block_sparse_moe.experts.1.w1.weight",
+        "model.layers.0.block_sparse_moe.experts.1.w3.weight",
+        "model.layers.0.block_sparse_moe.experts.0.w2.weight",
+        "model.layers.0.block_sparse_moe.experts.1.w2.weight",
+    ]
+    # Verify exact gate/up split values
+    shard_map = {n: t for n, t, _ in raw_shards}
+    _assert_bit_exact(
+        shard_map["model.layers.0.block_sparse_moe.experts.1.w1.weight"],
+        kimi.model.layers[0].block_sparse_moe.experts.gate_up_proj.detach()[1, :64],
+    )
+    _assert_bit_exact(
+        shard_map["model.layers.0.block_sparse_moe.experts.1.w3.weight"],
+        kimi.model.layers[0].block_sparse_moe.experts.gate_up_proj.detach()[1, 64:],
+    )
+
+    # Pipe directly into Stage-1 quantizer (MXFP8 dense + MXFP4 routed experts)
+    ct_q = CompressedTensorsWeightQuantizer(
+        build_compressed_tensors_config(linear="MXFP8", moe="MXFP4", ignore=[], config_file=None)
+    )
+    q_shards = {n: (t, s) for n, t, s in ct_q.quantize_shards(veomni_shard_export(kimi)[0])}
+    assert q_shards["model.layers.0.self_attn.q_proj.weight"][0].dtype == torch.float8_e4m3fn
+    assert q_shards["model.layers.0.self_attn.q_proj.weight_scale"][0].dtype == torch.uint8
+    assert q_shards["model.layers.0.block_sparse_moe.experts.0.w1.weight_packed"][0].dtype == torch.uint8
+    assert q_shards["model.layers.0.block_sparse_moe.experts.0.w1.weight_packed"][1].full_shape == (64, 32)
+    assert q_shards["model.layers.0.block_sparse_moe.experts.0.w1.weight_packed"][0].numel() == 64 * 32
+    assert q_shards["model.layers.0.block_sparse_moe.experts.0.w1.weight_scale"][1].full_shape == (64, 2)
+    assert q_shards["model.layers.0.block_sparse_moe.experts.0.w1.weight_scale"][0].numel() == 64 * 2
+
+    # --- B) DeepSeek-V4.1 ExportNameMapper + veomni_shard_export + Fp8ConfigWeightQuantizer ---
+    v41_text_cfg = SimpleNamespace(
+        num_hidden_layers=1,
+        num_nextn_predict_layers=0,
+        engram_layer_ids=[],
+        compress_ratios=[0],
+    )
+    v41_cfg = SimpleNamespace(
+        model_type="deepseek_v41",
+        text_config=v41_text_cfg,
+        enable_vision=False,
+        quantization_config={
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4",
+        },
+    )
+    exact_map, expert_prefixes = _build_release_key_map(v41_cfg, bare_backbone=False)
+
+    class _TinyDSV41(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = v41_cfg
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = torch.nn.Embedding(32, 64, dtype=torch.bfloat16)
+            self.model.ngram = torch.nn.Module()
+            self.model.ngram.table = torch.nn.Parameter(torch.zeros(8, 8, dtype=torch.bfloat16), requires_grad=False)
+            self.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+            layer0 = self.model.layers[0]
+            layer0.self_attn = torch.nn.Module()
+            layer0.self_attn.wq_a = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+            layer0.self_attn.attn_sink = torch.nn.Parameter(torch.randn(8, dtype=torch.float32))
+            layer0.mlp = torch.nn.Module()
+            layer0.mlp.experts = torch.nn.Module()
+            layer0.mlp.experts.gate_up_proj = torch.nn.Parameter(torch.randn(2, 128, 64, dtype=torch.bfloat16))
+            layer0.mlp.experts.down_proj = torch.nn.Parameter(torch.randn(2, 64, 64, dtype=torch.bfloat16))
+
+        def _create_checkpoint_tensor_converter(self, _model=None):
+            return DeepseekV41ReleaseSourceConverter(
+                v41_cfg,
+                inner=None,  # type: ignore[arg-type]
+                bare_backbone=False,
+                exact_map=exact_map,
+                expert_prefixes=expert_prefixes,
+            )
+
+    dsv41 = _TinyDSV41()
+    v41_shards = list(veomni_shard_export(dsv41)[0])
+    v41_names = [n for n, _, _ in v41_shards]
+    assert "model.ngram.table" not in v41_names  # frozen engram skipped
+    assert v41_names == [
+        "embed.weight",
+        "layers.0.attn.attn_sink",
+        "layers.0.attn.wq_a.weight",
+        "layers.0.ffn.experts.0.w1.weight",
+        "layers.0.ffn.experts.0.w3.weight",
+        "layers.0.ffn.experts.1.w1.weight",
+        "layers.0.ffn.experts.1.w3.weight",
+        "layers.0.ffn.experts.0.w2.weight",
+        "layers.0.ffn.experts.1.w2.weight",
+    ]
+    sink_spec = dict((n, sp) for n, _, sp in v41_shards)["layers.0.attn.attn_sink"]
+    assert sink_spec.preserve_dtype is True
+
+    # Quantize V4.1 shards via Fp8ConfigWeightQuantizer
+    q_v41 = Fp8ConfigWeightQuantizer(v41_cfg.quantization_config, model_types={"deepseek_v41"})
+    v41_q_map = {n: (t, sp) for n, t, sp in q_v41.quantize_shards(veomni_shard_export(dsv41)[0])}
+    assert v41_q_map["layers.0.attn.wq_a.weight"][0].dtype == torch.float8_e4m3fn
+    assert v41_q_map["layers.0.attn.wq_a.scale"][0].dtype == torch.float8_e8m0fnu
+    assert v41_q_map["layers.0.ffn.experts.0.w1.weight"][0].dtype == torch.uint8
+    assert v41_q_map["layers.0.ffn.experts.0.w1.scale"][0].dtype == torch.uint8
+    assert v41_q_map["layers.0.attn.attn_sink"][0].dtype == torch.float32
+    assert v41_q_map["embed.weight"][0].dtype == torch.bfloat16
+
+    # --- C) DeepSeek-V4 ExportNameMapper ---
+    dsv4_conv = DeepseekV4CheckpointTensorConverter(num_experts=4)
+    dsv4_mapper = dsv4_conv.get_export_name_mapper(SimpleNamespace(config=SimpleNamespace(model_type="deepseek_v4")))
+    assert dsv4_mapper.map_dense("model.layers.0.self_attn.wq_a.weight") == "layers.0.attn.wq_a.weight"
+    assert dsv4_mapper.map_expert("model.layers.0.mlp.experts.gate_up_proj", 3) == [
+        ("layers.0.ffn.experts.3.w1.weight", "gate"),
+        ("layers.0.ffn.experts.3.w3.weight", "up"),
+    ]
+    assert dsv4_mapper.map_expert("model.layers.0.mlp.experts.down_proj", 3) == [
+        ("layers.0.ffn.experts.3.w2.weight", "down"),
+    ]
+
+    # --- D) Unified delta_sync works directly on veomni_shard_export's HF-mapped stream ---
+    snaps: dict[str, torch.Tensor] = {}
+    prime_delta_snapshots(veomni_shard_export(kimi)[0], snaps, pin=False)
+    with torch.no_grad():
+        kimi.model.layers[0].block_sparse_moe.experts.gate_up_proj[1, 65, 3] += 1.0
+    deltas = list(hf_delta_export(veomni_shard_export(kimi)[0], snaps, _hf_entry_identity))
+    non_empty = [(slots, idx, val) for slots, _dt, counts, idx, val, _pg in deltas if counts[0].item() > 0]
+    assert len(non_empty) == 1
+    slots, idx, val = non_empty[0]
+    assert slots == [("model.layers.0.block_sparse_moe.experts.1.w3.weight", (64, 64))]
+    assert idx.tolist() == [1 * 64 + 3]
+    _assert_bit_exact(
+        val,
+        kimi.model.layers[0].block_sparse_moe.experts.gate_up_proj.detach()[1, 65, 3].view(1),
+    )

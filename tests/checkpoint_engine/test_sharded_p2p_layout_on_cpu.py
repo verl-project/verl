@@ -801,35 +801,54 @@ def _cpu_engine(name: str | None = None, bucket_size: int = 1024, **kwargs):
     return eng
 
 
-def test_sharded_p2p_rejects_quantized_rollout_and_qat():
-    """``sharded_p2p`` shard export bypasses the trainer-side rollout weight quantizer, so a
-    quantized checkpoint (also one under ``text_config``) or QAT must fail at startup; BF16 and
-    other backends pass."""
+def test_sharded_p2p_quantizer_dispatch_accepts_stage1_and_rejects_nvfp4():
+    """``sharded_p2p`` accepts Stage-1 block quantizers (DeepSeek-V4/V4.1 FP8/FP4, native FP8_BLOCK,
+    MXFP8, MXFP4) and fails fast on schemes requiring cross-rank global scales (per-token NVFP4)."""
     from types import SimpleNamespace
 
-    from verl.workers.qat import dispatch_rollout_weight_quantizer
+    from verl.workers.qat import Fp8ConfigWeightQuantizer, dispatch_rollout_weight_quantizer
 
-    def _rollout(backend="sharded_p2p"):
+    def _rollout(backend="sharded_p2p", linear=None, moe=None):
         return SimpleNamespace(
             name="vllm",
             checkpoint_engine=SimpleNamespace(backend=backend),
-            quantization=SimpleNamespace(linear=None, moe=None, ignore=[], config_file=None),
+            quantization=SimpleNamespace(linear=linear, moe=moe, ignore=[], config_file=None, moe_activation=None),
         )
 
-    def _model(quantization_config=None, text_config=None, model_type="deepseek_v4"):
+    def _model(quantization_config=None, text_config=None, model_type="deepseek_v41"):
         hf_config = SimpleNamespace(
             model_type=model_type, quantization_config=quantization_config, text_config=text_config
         )
         return SimpleNamespace(local_path="/model", hf_config=hf_config)
 
-    fp8 = {"quant_method": "fp8"}
+    dsv41_fp8 = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    }
+    native_fp8 = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [128, 128],
+    }
     assert dispatch_rollout_weight_quantizer(model_config=_model(), rollout_config=_rollout()) is None
-    # DeepSeek-V4's native FP8 still passes through for the other backends
-    assert dispatch_rollout_weight_quantizer(model_config=_model(fp8), rollout_config=_rollout("nixl")) is not None
-    vlm = _model(text_config=SimpleNamespace(model_type="qwen3", quantization_config=fp8), model_type="qwen3_vl")
-    for model, qat in ((_model(fp8), None), (vlm, None), (_model(fp8), SimpleNamespace(enable=True, mode="fp8"))):
-        with pytest.raises(NotImplementedError, match="sharded_p2p"):
-            dispatch_rollout_weight_quantizer(model_config=model, rollout_config=_rollout(), qat_config=qat)
+    q_dsv41 = dispatch_rollout_weight_quantizer(model_config=_model(dsv41_fp8), rollout_config=_rollout())
+    assert isinstance(q_dsv41, Fp8ConfigWeightQuantizer) and q_dsv41.supports_sharded_quant
+    q_fp8 = dispatch_rollout_weight_quantizer(
+        model_config=_model(native_fp8, model_type="qwen3"), rollout_config=_rollout()
+    )
+    assert isinstance(q_fp8, Fp8ConfigWeightQuantizer) and q_fp8.supports_sharded_quant
+    q_mxfp = dispatch_rollout_weight_quantizer(
+        model_config=_model(model_type="qwen3_moe"), rollout_config=_rollout(linear="MXFP8", moe="MXFP4")
+    )
+    assert q_mxfp is not None and q_mxfp.supports_sharded_quant
+    # Per-token NVFP4 requires cross-rank global_scale reduction and must fail fast on sharded_p2p.
+    with pytest.raises(NotImplementedError, match="sharded_p2p"):
+        dispatch_rollout_weight_quantizer(
+            model_config=_model(model_type="qwen3_moe"), rollout_config=_rollout(moe="NVFP4")
+        )
 
 
 @pytest.mark.parametrize("model", [{"lora_rank": 8}, {"lora_rank": 8, "lora": {"merge": True}}, {"lora": {"rank": 8}}])
@@ -1024,15 +1043,18 @@ def test_empty_etp_rank_sends_completed_buckets_before_next_collective(rank_loca
     ce.channel.send_notif = lambda peer, msg: sent.append(mod._SNX_HDR.unpack_from(msg, 3)[1])
 
     def export(with_indices):
+        from verl.workers.engine.spec import IndexedPlacement, ShardSpec
+
         for i in range(2):
             if i and not with_indices:
                 # The next call may block in NCCL. The fourth bucket is still open.
                 assert sent == [0, 1, 2]
             name = f"model.layers.0.mlp.experts.{i}.down_proj.weight"
-            idx = torch.empty(0, dtype=torch.int32) if with_indices else None
-            yield name, [(name, (32, 64))], "bfloat16", torch.tensor([0]), idx, torch.empty(0, dtype=BF16), None
+            place = IndexedPlacement(full_shape=(32, 64), runs=(), indices=None)
+            spec = ShardSpec(full_shape=(32, 64), place=place, contributes=False)
+            yield name, torch.empty(0, dtype=BF16), spec
 
-    engine = SimpleNamespace(get_per_tensor_param_hf_shard=lambda with_indices: (export(with_indices), None))
+    engine = SimpleNamespace(get_per_tensor_param_shard=lambda with_indices=True: (export(with_indices), None))
     try:
         asyncio.run(ce.send_weights(engine))
         assert sent == list(range(8))
@@ -1052,8 +1074,11 @@ def test_split_indexed_runs_for_expanded():
 
 
 def test_hf_grouped_moe_layout(monkeypatch):
-    """EP=2 x ETP=2: both local expert rows share the same stacked HF keys."""
+    """EP=2 x ETP=2: unified Megatron grouped MoE shard export expands to per-expert 2D HF entries."""
     from types import SimpleNamespace
+
+    from verl.workers.engine.megatron.utils import delta_export as de
+    from verl.workers.engine.spec import ShardSpec
 
     cls = _load_sharded_p2p_engine_mod().ShardedP2PCheckpointEngine
     prefix = "model.language_model.layers.0.mlp.experts."
@@ -1062,40 +1087,82 @@ def test_hf_grouped_moe_layout(monkeypatch):
     gate_idx = torch.arange(gate_up.numel(), dtype=torch.int32).view(4, 2, 2, -1)  # expert, gate/up, ETP, offset
     down_idx = torch.arange(down.numel(), dtype=torch.int32).view(4, -1)
 
-    def record(src, key, weight, idx):
+    def _raw_record(src, key, weight, idx):
         idx = idx.flatten()
         slots = [(prefix + key, tuple(weight.shape))]
         return src, slots, "bfloat16", torch.tensor([idx.numel()]), idx, weight.flatten()[idx], None
 
-    records, metadata = [], []
+    records, row_objs = [], []
     for rank in range(4):
         ep, etp = divmod(rank, 2)
-        rows, active = [], []
+        rows, objs = [], []
         for local in range(2):
             e = ep * 2 + local
             owner = etp == local  # down_proj alternates between ETP owners
-            rows.append(record(f"fc1.weight{e}", "gate_up_proj", gate_up, gate_idx[e, :, etp]))
-            rows.append(record(f"fc2.weight{e}", "down_proj", down, down_idx[e] if owner else down_idx[e, :0]))
-            active.append([(f"{prefix}{e}.{p}_proj.weight", (6, 4), "bfloat16") for p in ("gate", "up")])
-            active.append([(f"{prefix}{e}.down_proj.weight", (4, 6), "bfloat16")] if owner else [])
+            rows.append(_raw_record(f"fc1.weight{e}", "gate_up_proj", gate_up, gate_idx[e, :, etp]))
+            rows.append(_raw_record(f"fc2.weight{e}", "down_proj", down, down_idx[e] if owner else down_idx[e, :0]))
+            objs.append(
+                de.McoreParamExport(
+                    f"fc1.weight{e}",
+                    None,
+                    ShardSpec(full_shape=(12, 4)),
+                    None,
+                    None,
+                    slots=[(prefix + "gate_up_proj", tuple(gate_up.shape))],
+                    grouped_export=de._GroupedExportMeta(expert_id=e, num_experts=4),
+                )
+            )
+            objs.append(
+                de.McoreParamExport(
+                    f"fc2.weight{e}",
+                    None,
+                    ShardSpec(full_shape=(4, 6)),
+                    None,
+                    None,
+                    slots=[(prefix + "down_proj", tuple(down.shape))],
+                    grouped_export=de._GroupedExportMeta(expert_id=e, num_experts=4),
+                )
+            )
         records.append(rows)
-        metadata.append(active)
+        row_objs.append(objs)
 
-    def gather(out, local):
-        assert local == metadata[len(layouts)]
-        out[:] = metadata
+    # Simulate _build_grouped_row_expansion across all 4 ranks.
+    all_local_meta = []
+    for objs in row_objs:
+        local_meta = []
+        for obj in objs:
+            ge = obj.grouped_export
+            items = []
+            for sname, sshape in obj.slots:
+                parts = de._expand_grouped_slot_for_expert(sname, sshape, ge.expert_id)
+                if parts:
+                    for sub_name, sub_shape, sub_off in parts:
+                        items.append((sub_name, sub_shape, sname, sub_off))
+            local_meta.append(items)
+        all_local_meta.append(local_meta)
+
+    def gather(out, _local):
+        out[:] = all_local_meta
 
     layouts, writes = [], []
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-    for rows in records:
+    for rows, objs in zip(records, row_objs, strict=True):
+        by_name = {o.megatron_name: o for o in objs}
+        monkeypatch.setattr(de, "mcore_hf_shard_export", lambda _g, _b, _s, with_indices=True, rows=rows: iter(rows))
+        plan_cache = {}
         ce = cls(bucket_size=512, device="cpu", rollout_dtype=BF16)
-        engine = SimpleNamespace(get_per_tensor_param_hf_shard=lambda with_indices, rows=rows: (iter(rows), None))
-        layouts.append(ce._build_hf_layout(engine))
-        for src, _, _, _, _, values, _ in rows:
-            raw = values.view(torch.uint8).numpy().tobytes()
-            for s in ce._plan_cache[src][1]:
+        engine = SimpleNamespace(
+            get_per_tensor_param_shard=lambda with_indices=True, objs=objs, by_name=by_name, pc=plan_cache: (
+                de.mcore_unified_hf_shard_export(iter(()), objs, by_name, {}, pc, with_indices=with_indices),
+                None,
+            )
+        )
+        layouts.append(ce._build_layout(engine))
+        for src_name, local, _spec in engine.get_per_tensor_param_shard(with_indices=False)[0]:
+            raw = local.view(torch.uint8).numpy().tobytes()
+            for s in ce._plan_cache[src_name][1]:
                 writes.append((s, raw[s.src_offset : s.src_offset + s.length]))
 
     assert len({lay.digest for lay in layouts}) == 1

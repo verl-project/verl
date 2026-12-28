@@ -1148,24 +1148,40 @@ class MegatronEngine(BaseEngine):
         index = self._mcore_export_index()
         return mcore_local_shards(self._raw_export_index if raw else index, get_device_id())
 
-    def get_per_tensor_param_shard(self, **kwargs):
-        """Yield each rank's *local* mcore shard ``(name, local_flat_bf16,
-        ShardSpec)`` -- the spec carries only the wire merge group (the
-        comm-stubbed probe owns all shard geometry). Pure export, no side
-        effects. Params owned by another pipeline stage yield an empty shard
-        (zero-count lockstep rows; see the index builder)."""
-        return self._mcore_local_shards(raw=True), None
+    def get_per_tensor_param_shard(self, with_indices: bool = True, **kwargs):
+        """Yield each rank's *local* HF-mapped shard ``(hf_name, local_flat, ShardSpec)``.
 
-    def get_per_tensor_param_hf_shard(self, with_indices: bool = True):
-        """Yield complete local shards converted into final HF coordinates.
-        ``with_indices=False`` reuses cached source runs where available;
-        values keep the ``with_indices=True`` order."""
-        from .utils.delta_export import mcore_hf_shard_export
+        Pure ``weight -> HF safetensor`` mapping (unquantized), unified across
+        Megatron, VeOmni, and FSDP backends: ``megatron_to_hf`` probing, grouped
+        MoE expansion, and ETP RowParallel coalescing happen inside this backend
+        method; rollout quantization is applied uniformly by the consuming
+        checkpoint engine. ``with_indices=False`` reuses cached source runs and
+        placements without allocating HF index tensors.
+        """
+        from .utils.delta_export import mcore_unified_hf_shard_export
 
+        model_type = getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None)
+        self._mcore_shard_plan_cache: dict = getattr(self, "_mcore_shard_plan_cache", {})
         gen = self._mcore_local_shards()
-        return mcore_hf_shard_export(
-            gen, self._delta_export_by_name, self._delta_slot_cache, with_indices=with_indices
-        ), None
+        out = mcore_unified_hf_shard_export(
+            gen,
+            self._delta_export_index,
+            self._delta_export_by_name,
+            self._delta_slot_cache,
+            self._mcore_shard_plan_cache,
+            with_indices=with_indices,
+            model_type=model_type,
+        )
+        return out, None
+
+    def prime_delta_snapshots(self) -> None:
+        """Snapshot raw local Megatron shards as the delta diff base."""
+        from verl.utils.distributed.device import is_cuda_available
+        from verl.workers.engine.utils import prime_delta_snapshots
+
+        self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
+        gen = self._mcore_local_shards(raw=True)
+        prime_delta_snapshots(gen, self._delta_shard_snap, pin=is_cuda_available and self.delta_pin_snapshots)
 
     def get_per_tensor_param_delta_shard(self, **kwargs):
         """Yield FINAL HF-coordinate deltas per parameter or declared fusion group.

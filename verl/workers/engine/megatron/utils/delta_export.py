@@ -60,7 +60,13 @@ from typing import Any, Optional
 
 import torch
 
-from verl.workers.engine.spec import ShardSpec, derive_dtensor_placement
+from verl.workers.engine.spec import (
+    BlockPlacement,
+    IndexedPlacement,
+    ShardSpec,
+    derive_dtensor_placement,
+    runs_to_block_placement,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1185,3 +1191,240 @@ def mcore_hf_shard_export(
             lidx = torch.empty(0, dtype=torch.int64, device=local.device)
             lval = torch.empty(0, dtype=local.dtype, device=local.device)
         yield name, *mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg
+
+
+def _expand_grouped_slot_for_expert(
+    slot_name: str,
+    slot_shape: tuple[int, ...],
+    expert_id: int,
+    model_type: Optional[str] = None,
+) -> Optional[list[tuple[str, tuple[int, ...], int]]]:
+    """Return ``[(sub_name, sub_shape, elem_offset)]`` for one expert of a 3D fused MoE slot, or ``None``."""
+    shape = tuple(int(d) for d in slot_shape)
+    if len(shape) != 3 or model_type == "gpt_oss":
+        return None
+    if slot_name.endswith(".mlp.experts.gate_up_proj"):
+        _e, two_i, h = shape
+        assert two_i % 2 == 0, f"{slot_name}: dim 1 ({two_i}) is not 2*intermediate"
+        inter = two_i // 2
+        base = slot_name.removesuffix(".gate_up_proj")
+        start = expert_id * two_i * h
+        return [
+            (f"{base}.{expert_id}.gate_proj.weight", (inter, h), start),
+            (f"{base}.{expert_id}.up_proj.weight", (inter, h), start + inter * h),
+        ]
+    if slot_name.endswith(".mlp.experts.down_proj"):
+        _e, h, inter = shape
+        base = slot_name.removesuffix(".down_proj")
+        return [(f"{base}.{expert_id}.down_proj.weight", (h, inter), expert_id * h * inter)]
+    return None
+
+
+def _build_grouped_row_expansion(
+    rows: list[McoreExportRow],
+    model_type: Optional[str] = None,
+) -> dict[str, list[tuple[str, tuple[int, ...], str, int]]]:
+    """Synchronize per-row expanded MoE sub-entries across ranks once (metadata only, O(1) tensor memory).
+
+    Returns ``{megatron_name: [(sub_name, sub_shape, parent_slot_name, parent_elem_offset), ...]}``
+    for rows carrying 3D grouped-export MoE slots, identical on every rank.
+    """
+    local_per_row: list[list[tuple[str, tuple[int, ...], str, int]]] = []
+    has_any = False
+    for row in rows:
+        if isinstance(row, _FusedExportGroup):
+            local_per_row.append([])
+            continue
+        rec = row.shard_view or row
+        ge = rec.grouped_export
+        row_items: list[tuple[str, tuple[int, ...], str, int]] = []
+        if ge is not None and rec.slots:
+            for sname, sshape in rec.slots:
+                parts = _expand_grouped_slot_for_expert(sname, sshape, ge.expert_id, model_type)
+                if parts is not None:
+                    has_any = True
+                    for sub_name, sub_shape, sub_off in parts:
+                        row_items.append((sub_name, sub_shape, sname, sub_off))
+        local_per_row.append(row_items)
+
+    if not has_any:
+        return {}
+
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        gathered: list[list[list[tuple[str, tuple[int, ...], str, int]]]] = [
+            None  # type: ignore[list-item]
+        ] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(gathered, local_per_row)
+    else:
+        gathered = [local_per_row]
+
+    out: dict[str, list[tuple[str, tuple[int, ...], str, int]]] = {}
+    seen: set[str] = set()
+    for row_idx, row in enumerate(rows):
+        merged: list[tuple[str, tuple[int, ...], str, int]] = []
+        for rank_rows in gathered:
+            for item in rank_rows[row_idx]:
+                if item[0] not in seen:
+                    seen.add(item[0])
+                    merged.append(item)
+        if merged:
+            out[row.megatron_name] = merged
+    return out
+
+
+def _clip_runs_to_subrange(
+    runs: tuple[tuple[int, int, int], ...],
+    sub_start: int,
+    sub_numel: int,
+) -> tuple[tuple[tuple[int, int, int], ...], list[tuple[int, int]]]:
+    """Clip ``(hf_elem, val_elem, n)`` runs to ``[sub_start, sub_start + sub_numel)``.
+
+    Returns ``(rebased_runs, val_slices)`` where ``rebased_runs`` have ``hf_elem``
+    relative to ``sub_start`` and ``val_elem`` rebased from 0, and ``val_slices``
+    are ``(orig_val_start, length)`` slices into the parent slot's value buffer.
+    """
+    sub_end = sub_start + sub_numel
+    out_runs: list[tuple[int, int, int]] = []
+    val_slices: list[tuple[int, int]] = []
+    cursor = 0
+    for hf, val, n in runs:
+        lo = max(hf, sub_start)
+        hi = min(hf + n, sub_end)
+        if lo < hi:
+            length = hi - lo
+            out_runs.append((lo - sub_start, cursor, length))
+            val_slices.append((val + (lo - hf), length))
+            cursor += length
+    return tuple(out_runs), val_slices
+
+
+def _slice_values(values: torch.Tensor, val_slices: list[tuple[int, int]]) -> torch.Tensor:
+    if not val_slices:
+        return values[:0]
+    if len(val_slices) == 1:
+        start, length = val_slices[0]
+        return values[start : start + length]
+    return torch.cat([values[s : s + length] for s, length in val_slices])
+
+
+def _place_from_runs(
+    runs: tuple[tuple[int, int, int], ...],
+    full_shape: tuple[int, ...],
+    indices: Optional[torch.Tensor],
+) -> BlockPlacement | IndexedPlacement:
+    if not runs:
+        return IndexedPlacement(full_shape=full_shape, runs=(), indices=None)
+    block = runs_to_block_placement(runs, full_shape)
+    if block is not None:
+        return block
+    return IndexedPlacement(full_shape=full_shape, runs=runs, indices=indices)
+
+
+def mcore_unified_hf_shard_export(
+    gen,
+    rows: list[McoreExportRow],
+    records_by_name: dict[str, McoreExportRow],
+    slot_cache: dict,
+    plan_cache: dict,
+    *,
+    with_indices: bool = True,
+    model_type: Optional[str] = None,
+):
+    """Yield unified HF-mapped ``(hf_name, local_flat, ShardSpec)`` entries for Megatron.
+
+    Unifies Megatron's shard export with FSDP/VeOmni: every yielded entry is a
+    single final HF safetensor (3D grouped-export MoE slots are expanded into
+    per-expert 2D HF tensors deterministically across ranks), with rectangular
+    TP/EP shards promoted to :class:`BlockPlacement` and general permutations
+    carried as :class:`IndexedPlacement`. Step-2+ calls with ``with_indices=False``
+    replay cached placements and value slices without allocating HF index tensors.
+    """
+    from verl.workers.qat.sharded_quant import index_runs_1d
+
+    grouped_expansion = plan_cache.get("__grouped_expansion__")
+    if grouped_expansion is None:
+        grouped_expansion = _build_grouped_row_expansion(rows, model_type=model_type)
+        plan_cache["__grouped_expansion__"] = grouped_expansion
+
+    for src_name, slots, _dtype_name, counts, indices, values, pg in mcore_hf_shard_export(
+        gen, records_by_name, slot_cache, with_indices=with_indices
+    ):
+        counts_list = [int(c) for c in counts.tolist()]
+        val_offsets: list[int] = []
+        cursor = 0
+        for c in counts_list:
+            val_offsets.append(cursor)
+            cursor += c
+
+        cached_row = plan_cache.get(src_name)
+        if cached_row is None:
+            if indices is None:
+                raise RuntimeError(
+                    f"{src_name}: mcore_unified_hf_shard_export requires with_indices=True on first pass"
+                )
+            slot_runs_by_name: dict[str, tuple[tuple[int, int, int], ...]] = {}
+            slot_idx_by_name: dict[str, Optional[torch.Tensor]] = {}
+            slot_pos_by_name: dict[str, int] = {}
+            for s_i, (sname, _sshape) in enumerate(slots):
+                v0 = val_offsets[s_i]
+                c = counts_list[s_i]
+                s_idx = indices[v0 : v0 + c]
+                slot_runs_by_name[sname] = index_runs_1d(s_idx)
+                slot_idx_by_name[sname] = s_idx if c > 0 else None
+                slot_pos_by_name[sname] = s_i
+
+            expanded_meta = grouped_expansion.get(src_name)
+            expanded_parents = {parent for _, _, parent, _ in expanded_meta} if expanded_meta else set()
+            row_plan: list[
+                tuple[str, tuple[int, ...], int, list[tuple[int, int]], BlockPlacement | IndexedPlacement]
+            ] = []
+
+            for s_i, (sname, sshape) in enumerate(slots):
+                if sname in expanded_parents:
+                    continue
+                shape = tuple(int(d) for d in sshape)
+                runs = slot_runs_by_name[sname]
+                c = counts_list[s_i]
+                place = _place_from_runs(runs, shape, slot_idx_by_name[sname] if with_indices else None)
+                val_slices = [(0, c)] if c > 0 else []
+                row_plan.append((sname, shape, s_i, val_slices, place))
+
+            if expanded_meta:
+                for sub_name, sub_shape, parent_name, parent_off in expanded_meta:
+                    s_i = slot_pos_by_name[parent_name]
+                    sub_numel = 1
+                    for d in sub_shape:
+                        sub_numel *= int(d)
+                    sub_runs, val_slices = _clip_runs_to_subrange(slot_runs_by_name[parent_name], parent_off, sub_numel)
+                    place = _place_from_runs(sub_runs, sub_shape, None)
+                    row_plan.append((sub_name, sub_shape, s_i, val_slices, place))
+
+            # Store index-free placements in cache so GPU index tensors are never retained across steps.
+            cached_row = [
+                (
+                    en,
+                    es,
+                    si,
+                    vs,
+                    IndexedPlacement(full_shape=pl.full_shape, runs=pl.runs, indices=None)
+                    if isinstance(pl, IndexedPlacement)
+                    else pl,
+                )
+                for en, es, si, vs, pl in row_plan
+            ]
+            plan_cache[src_name] = cached_row
+            emit_plan = row_plan
+        else:
+            emit_plan = cached_row
+
+        for hf_name, hf_shape, s_i, val_slices, place in emit_plan:
+            v0 = val_offsets[s_i]
+            c = counts_list[s_i]
+            slot_vals = values[v0 : v0 + c]
+            sub_vals = _slice_values(slot_vals, val_slices)
+            contributes = sub_vals.numel() > 0
+            yield (
+                hf_name,
+                sub_vals,
+                ShardSpec(full_shape=hf_shape, place=place, gather_group=pg, contributes=contributes),
+            )

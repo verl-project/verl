@@ -182,15 +182,22 @@ def _check_delta(entry, slot, positions, reference, group):
 
 
 def _check_hf_shard(entry, slot, reference, positions, group, layout=None):
-    name, slots, dtype, counts, indices, values, pg = entry
-    assert name == _SRC_NAMES[0] and slots == [slot] and dtype == "bfloat16" and pg is group
-    assert counts.tolist() == [positions.numel()]
+    from verl.workers.engine.spec import translate_flat_indices
+
+    hf_name, values, spec = entry
+    assert hf_name == slot[0] and tuple(spec.full_shape) == slot[1] and values.dtype == torch.bfloat16
+    assert spec.gather_group is group
+    assert values.numel() == positions.numel()
+    if positions.numel():
+        lidx = torch.arange(values.numel(), dtype=torch.int64)
+        gidx = translate_flat_indices(lidx, spec.place).long()
+    else:
+        gidx = torch.empty(0, dtype=torch.int64)
     if layout is None:
-        assert indices is not None
-        layout = indices.long()
+        layout = gidx
         torch.testing.assert_close(layout.sort().values, positions, atol=0, rtol=0)
-    elif indices is not None:  # The values-only consumer also accepts the full-probe fallback.
-        torch.testing.assert_close(indices.long(), layout, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(gidx, layout, atol=0, rtol=0)
     torch.testing.assert_close(values, reference.flatten()[layout], atol=0, rtol=0)
     return layout
 
@@ -206,8 +213,7 @@ def test_glm_fused_delta_five_rounds(monkeypatch, _gloo_world1, fusion):
 
     engine.prime_delta_snapshots()
     assert [role for role, _ in calls] == list(roles)
-    raw, _ = engine.get_per_tensor_param_shard()
-    raw = list(raw)
+    raw = list(engine._mcore_local_shards(raw=True))
     assert [name for name, _, _ in raw] == [_SRC_NAMES[1], _NORM_SRC, _SRC_NAMES[0]]
     norm_weights = torch.tensor([2, 5, 9], dtype=torch.bfloat16)
     for (_, local, _), expected in zip(raw, (weights[1], norm_weights, weights[0]), strict=True):
@@ -297,18 +303,18 @@ def test_glm_fused_hf_shard_two_rounds(monkeypatch, _gloo_world1, fusion):
     positions = torch.arange(expected.numel())
     norm_ref = torch.tensor([2, 5, 9], dtype=torch.bfloat16)
 
-    entries, _ = engine.get_per_tensor_param_hf_shard(with_indices=True)
+    entries, _ = engine.get_per_tensor_param_shard(with_indices=True)
     fused, norm = entries
-    assert norm[0] == _NORM_SRC
-    torch.testing.assert_close(norm[5], norm_ref, atol=0, rtol=0)
+    assert norm[0] == _NORM_SLOT[0]
+    torch.testing.assert_close(norm[1], norm_ref, atol=0, rtol=0)
     layout = _check_hf_shard(fused, slot, expected, positions, group=None)
 
     weights[0][-1, 0] = -11
     weights[1][0, 1] = 0
-    entries, _ = engine.get_per_tensor_param_hf_shard(with_indices=False)
+    entries, _ = engine.get_per_tensor_param_shard(with_indices=False)
     fused, norm = entries
-    assert norm[0] == _NORM_SRC
-    torch.testing.assert_close(norm[5], norm_ref, atol=0, rtol=0)
+    assert norm[0] == _NORM_SLOT[0]
+    torch.testing.assert_close(norm[1], norm_ref, atol=0, rtol=0)
     _check_hf_shard(fused, slot, _full_reference(weights, widths), positions, group=None, layout=layout)
 
 
@@ -349,10 +355,10 @@ def _pp_tp_worker(rank, rendezvous):
                 _check_delta(fused, slot, positions, expected, group=world)
                 assert [role for role, _ in calls] == (list(roles) if owns_weights else [])
 
-                entries, _ = engine.get_per_tensor_param_hf_shard(with_indices=True)
+                entries, _ = engine.get_per_tensor_param_shard(with_indices=True)
                 fused, _norm = entries
                 layout = _check_hf_shard(fused, slot, expected, covered, group=world)
-                entries, _ = engine.get_per_tensor_param_hf_shard(with_indices=False)
+                entries, _ = engine.get_per_tensor_param_shard(with_indices=False)
                 fused, _norm = entries
                 _check_hf_shard(fused, slot, expected, covered, group=world, layout=layout)
                 if not owns_weights:

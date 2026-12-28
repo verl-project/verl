@@ -26,7 +26,7 @@ from verl.checkpoint_engine import (
     ShardedP2PCheckpointEngine,
     sharded_p2p_checkpoint_engine,
 )
-from verl.workers.engine.spec import BlockPlacement, ShardSpec
+from verl.workers.engine.spec import BlockPlacement, IndexedPlacement, ShardSpec
 from verl.workers.rollout.base import RolloutLayout
 
 
@@ -74,14 +74,16 @@ class _FakeFSDPTrainer:
 
 
 class _FakeMegatronTrainer:
-    """Deterministic Megatron ``get_per_tensor_param_hf_shard`` exporter with non-contiguous index runs."""
+    """Deterministic Megatron unified ``get_per_tensor_param_shard`` exporter with non-contiguous index runs."""
 
     def __init__(self, full_tensors: dict[str, torch.Tensor], rank: int, world_size: int) -> None:
         self.full_tensors = full_tensors
         self.rank = rank
         self.world_size = world_size
 
-    def get_per_tensor_param_hf_shard(self, with_indices: bool = True):
+    def get_per_tensor_param_shard(self, with_indices: bool = True):
+        from verl.workers.qat.sharded_quant import index_runs_1d
+
         def _gen():
             for name, full in self.full_tensors.items():
                 flat = full.contiguous().view(-1)
@@ -96,16 +98,14 @@ class _FakeMegatronTrainer:
                     ]
                 )
                 vals = flat.index_select(0, idx).contiguous()
-                counts = torch.tensor([vals.numel()], dtype=torch.int64)
-                yield (
-                    name,
-                    [(name, tuple(full.shape))],
-                    str(full.dtype),
-                    counts,
-                    idx if with_indices else None,
-                    vals,
-                    None,
+                runs = index_runs_1d(idx)
+                place = IndexedPlacement(
+                    full_shape=tuple(full.shape),
+                    runs=runs,
+                    indices=idx if with_indices else None,
                 )
+                spec = ShardSpec(full_shape=tuple(full.shape), place=place, contributes=vals.numel() > 0)
+                yield name, vals, spec
 
         return _gen(), None
 

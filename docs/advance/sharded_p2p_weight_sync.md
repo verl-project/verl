@@ -28,11 +28,11 @@ The weights are already sharded on the trainer; ``sharded_p2p`` keeps them shard
 ``CheckpointEngineManager`` -> ``CheckpointEngineWorker`` flow as the other engines.
 
 **Export.** The engine takes the training engine in ``send_weights(engine, global_steps)`` and exports
-each rank's local shards: ``get_per_tensor_param_shard()`` for FSDP (a ``Shard(0)`` or replicated shard
-is one byte interval of the flattened tensor) and ``get_per_tensor_param_hf_shard()`` for Megatron (local
-shards in final HF coordinates, reusing the ``delta_sharded`` Megatron-Bridge probe). Nothing is sent
-twice: TP-sharded Megatron parameters come from data-parallel rank 0 only, and replicated experts
-round-robin over the expert-data-parallel group.
+each rank's local shards via the unified ``get_per_tensor_param_shard()`` contract across FSDP, VeOmni,
+and Megatron (each backend performs its own HF safetensor name mapping and optional Stage-1 block
+quantization, returning ``BlockPlacement`` for rectangular shards or ``IndexedPlacement`` for arbitrary
+Megatron run maps). Nothing is sent twice: TP-sharded Megatron parameters come from data-parallel rank 0
+only, and replicated experts round-robin over the expert-data-parallel group.
 
 **Ownership.** Before the first sync every rollout worker reports a ``RolloutLayout`` through
 ``BaseRollout.get_weight_ownership()``: TP/PP/EP ranks, layer range, resident experts and accepted wire
