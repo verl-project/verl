@@ -501,7 +501,12 @@ class vLLMHttpServer:
             logger.info("Weight update check: load_format=%s -> safetensors", self.config.load_format)
             print("Weight update check: loading independent safetensors reference")
 
-        server_args = ["serve", self.model_config.local_path] + build_cli_args_from_config(args)
+        model_path = self.model_config.local_path
+        if self._weight_reference_loaded and self.config.checkpoint_engine.get("fp8_reference_dir"):
+            model_path = self.config.checkpoint_engine.fp8_reference_dir
+            if not os.path.isfile(os.path.join(model_path, "model.safetensors.index.json")):
+                raise RuntimeError(f"FP8 reference is not visible on this worker: {model_path}")
+        server_args = ["serve", model_path] + build_cli_args_from_config(args)
 
         if self.replica_rank == 0:
             pprint(server_args)
@@ -1025,7 +1030,9 @@ class vLLMHttpServer:
             if not getattr(self, "_weight_reference_loaded", False) or self.global_steps is not None:
                 raise RuntimeError("weight check requires an independent safetensors reference before the first sync")
             if self.lora_as_adapter:
-                raise ValueError("weight update check requires full weight sync; adapter-only sync cannot restore reset weights")
+                raise ValueError(
+                    "weight update check requires full weight sync; adapter-only sync cannot restore reset weights"
+                )
             checker.validate()
             return {"success": True}
 
