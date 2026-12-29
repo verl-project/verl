@@ -544,6 +544,8 @@ def test_multiturn_sft_vlm_dataloader_on_cpu(model_path, vlm_data_file):
         ("Qwen2.5-0.5B", "partial_header"),
         ("Qwen2.5-0.5B", "role_whitespace"),
         ("Qwen2.5-0.5B", "split_separator"),
+        ("Qwen2.5-0.5B", "mixed_separator"),
+        ("Qwen2.5-0.5B", "trim_mixed_separator"),
         ("Qwen2.5-0.5B", "role_blank_line"),
         ("Qwen2.5-0.5B", "trim_newlines"),
         ("Qwen2.5-0.5B", "literal_newlines"),
@@ -579,6 +581,12 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
         elif case == "split_separator":
             # Qwen2.5 encodes this separator as two tokens, " \t" and " \n".
             prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant \t \n"
+        elif case == "mixed_separator":
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>assistant \t {{ '' if message.content.startswith('\\n') else '\\n' }}"
+        elif case == "trim_mixed_separator":
+            prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant \t \n"
+            content = "{{ message.content | trim }}"
         elif case in ("role_blank_line", "trim_newlines"):
             prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant\n\n"
             content = "{{ message.content | trim }}"
@@ -640,6 +648,10 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
         messages[3]["content"] = "Yes.\n"
     elif case == "literal_newlines":
         messages[1]["content"] = "\n\nB"
+    elif case in ("mixed_separator", "trim_mixed_separator"):
+        # Identical rendered turns. Only the first answer in mixed_separator owns the newline.
+        messages[1]["content"] = "\nB"
+        messages[3]["content"] = "B"
     elif case == "partial_header":
         messages[1]["content"] = " B "
     elif case == "literal_suffix":
@@ -656,12 +668,15 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
     dataset = MultiTurnSFTDataset(parquet_files=str(data_file), tokenizer=tokenizer, config=config)
     item = dataset[0]
     supervised = tokenizer.decode(item["input_ids"][item["loss_mask"] == 1])
-    trimmed = case in ("partial_header", "role_blank_line", "trim_newlines")
+    trimmed = case in ("partial_header", "role_blank_line", "trim_newlines", "trim_mixed_separator")
     expected = "".join(
         (m["content"].strip() if trimmed else m["content"]) + "<|im_end|>\n"
         for m in messages
         if m["role"] == "assistant"
     )
+    if case == "mixed_separator":
+        # Keep the inseparable " \n" token, but not the preceding template-only " \t".
+        expected = " " + expected
     assert supervised == expected
     if case == "json_metadata":
         # Only synthetic probes may fail without aborting a sample.

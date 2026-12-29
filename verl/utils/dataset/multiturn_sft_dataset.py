@@ -222,6 +222,38 @@ class MultiTurnSFTDataset(Dataset):
         self._assistant_headers[enable_thinking] = header
         return header
 
+    def _maskable_separator_tokens(self, token_ids, message, turn_ids, tools, template_kwargs) -> int:
+        """Count whole separator tokens before any literal leading answer whitespace."""
+        content = message["content"]
+        separator = self.tokenizer.decode(token_ids)
+        # The answer can begin inside a token, e.g. the newline in [" \t", " \n"].
+        start = next((i for i in range(len(separator)) if content.startswith(separator[i:])), None)
+        if start is None:
+            return len(token_ids)
+
+        # Repeating the first whitespace character leaves a trimmed answer unchanged.
+        # Probe only ambiguous turns, retaining the original metadata and options.
+        try:
+            probe = apply_chat_template(
+                self.processor if self.processor is not None else self.tokenizer,
+                messages=[{**message, "content": content[0] + content}],
+                tools=tools,
+                add_generation_prompt=False,
+                return_dict=True,
+                return_tensors="pt",
+                **template_kwargs,
+            )
+        except (TemplateError, TypeError):
+            pass  # If the probe fails, keep the ambiguous token supervised.
+        else:
+            if torch.equal(probe["input_ids"][0], turn_ids):
+                return len(token_ids)
+
+        for i in range(len(token_ids)):
+            if len(self.tokenizer.decode(token_ids[: i + 1])) > start:
+                return i
+        return len(token_ids)
+
     def _process_single_message(
         self,
         index: int,
@@ -261,7 +293,8 @@ class MultiTurnSFTDataset(Dataset):
         )
 
         inputs = dict(inputs)
-        input_ids = inputs.pop("input_ids")[0]
+        turn_ids = inputs.pop("input_ids")[0]
+        input_ids = turn_ids
         attention_mask = inputs.pop("attention_mask")[0]
 
         # remove system prompt if exists
@@ -312,16 +345,12 @@ class MultiTurnSFTDataset(Dataset):
                 content = message.get("content")
                 if isinstance(content, str) and re.fullmatch(r"[ \t]*\n+", separator):
                     answer = self.tokenizer.decode(input_ids[offset + len(header) :])
-                    # A template may trim the answer or omit part of the separator
-                    # when the literal answer already starts with those tokens.
-                    if answer.startswith(content) or (
-                        answer.startswith(content.strip())
-                        and not any(
-                            content.startswith(self.tokenizer.decode(header[i:]))
-                            for i in range(prompt_len, len(header))
-                        )
-                    ):
+                    if answer.startswith(content):
                         prompt_len = len(header)
+                    elif answer.startswith(content.strip()):
+                        prompt_len += self._maskable_separator_tokens(
+                            header[prompt_len:], message, turn_ids, tools, apply_chat_template_kwargs
+                        )
             loss_mask[: offset + prompt_len] = 0
         else:
             loss_mask = torch.zeros_like(attention_mask)
