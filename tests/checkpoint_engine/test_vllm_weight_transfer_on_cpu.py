@@ -519,6 +519,12 @@ class _FakePoolManager:
                 self.calls.append((method, name, {}))
                 return _DoneAwaitable(collect_rollout_pool_targets(self.replicas))
 
+        elif method == "pool_fault_tolerance":
+
+            def remote(name):
+                self.calls.append((method, name, {}))
+                return _DoneAwaitable(False)
+
         elif method in self.REPLICA_METHODS:
 
             def remote(name, **kwargs):
@@ -591,6 +597,7 @@ def test_rollout_pool_handle_sends_each_call_to_the_pool():
     asyncio.run(handle.release_kv_cache())
     asyncio.run(handle.resume_kv_cache())
     assert asyncio.run(handle.weight_transfer_targets()) == RolloutPoolTargets([], [], [], [], False)
+    assert asyncio.run(handle.runs_fault_tolerance()) is False
 
     assert pool.calls == [
         ("sleep_pool", "hybrid", {}),
@@ -600,6 +607,7 @@ def test_rollout_pool_handle_sends_each_call_to_the_pool():
         ("release_kv_cache_pool", "hybrid", {}),
         ("resume_kv_cache_pool", "hybrid", {}),
         ("get_pool_weight_transfer_targets", "hybrid", {}),
+        ("pool_fault_tolerance", "hybrid", {}),
     ]
 
 
@@ -626,9 +634,10 @@ def test_pool_manager_forwards_the_abort_flag_to_the_pool():
 
 @pytest.mark.parametrize("backend", ["vllm_ipc", "vllm_nccl"])
 def test_checkpoint_engine_manager_vllm_native_through_a_pool_handle(backend):
-    """A manager that works on a pool asks the actor for the rollout targets before the update
-    and drives abort, release and resume through the actor, which applies them to the replicas
-    it holds: the rollout side sees the same sequence as with a replica list."""
+    """A manager that works on a pool asks the actor once whether it runs rollout fault
+    tolerance, then for the rollout targets before the update, and drives abort, release and
+    resume through the actor, which applies them to the replicas it holds: the rollout side
+    sees the same sequence as with a replica list."""
     colocated = backend == "vllm_ipc"
     trace, server_log = [], []
     replica = _FakeReplica(trace, server_log, "r0", 2, pd=not colocated)
@@ -645,7 +654,7 @@ def test_checkpoint_engine_manager_vllm_native_through_a_pool_handle(backend):
 
     assert metrics == {"checkpoint_engine/sync_time_s": 0.1}
     handles, world_sizes = ([replica.servers[0]], [2]) if colocated else (replica.servers[:2], [2, 4])
-    pool_calls = [("get_pool_weight_transfer_targets", "hybrid", {})]
+    pool_calls = [("pool_fault_tolerance", "hybrid", {}), ("get_pool_weight_transfer_targets", "hybrid", {})]
     replica_trace = []
     server_calls = [("clear_kv_cache", {})] * len(replica.servers)
     server_calls += [("set_global_steps", {})] * len(replica.servers)
@@ -674,7 +683,8 @@ def test_checkpoint_engine_manager_vllm_native_through_a_pool_handle(backend):
 
 def test_pool_manager_refuses_an_update_without_global_steps_when_a_replica_salts_its_cache():
     """The requirement is read from the pool: one replica that tells weight versions apart by
-    ``global_steps`` makes the manager refuse an update that carries none, before the pool is touched."""
+    ``global_steps`` makes the manager refuse an update that carries none, before any replica is
+    touched."""
     replica = _FakeReplica([], [], "r0", 2)
     replica.config.external_kv_cache_invalidation = "salt"
     pool = _FakePoolManager([replica])
@@ -690,7 +700,7 @@ def test_pool_manager_refuses_an_update_without_global_steps_when_a_replica_salt
     finally:
         manager.close()
 
-    assert pool.calls == [("get_pool_weight_transfer_targets", "hybrid", {})]
+    assert pool.calls == [("pool_fault_tolerance", "hybrid", {}), ("get_pool_weight_transfer_targets", "hybrid", {})]
     assert trace == []
 
 

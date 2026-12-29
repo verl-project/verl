@@ -15,6 +15,7 @@ import asyncio
 import concurrent.futures
 import logging
 import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
@@ -34,6 +35,13 @@ from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
 from verl.workers.rollout.replica import RolloutMode, RolloutPoolTargets, collect_rollout_pool_targets
 
 logger = logging.getLogger(__name__)
+
+# Wait while no replica can receive an update under rollout fault tolerance (a single-replica
+# deployment, or every replica mid-rebuild): poll cadence and overall bound. The bound only
+# ends a wait for a rebuild that never completes: the pool puts no bound on a relaunch, and
+# without one the job would hang where a job without fault tolerance fails at once.
+_EMPTY_MEMBERSHIP_POLL_S = 10.0
+_RECOVERY_WAIT_TIMEOUT_S = 1800.0
 
 
 @dataclass
@@ -152,6 +160,13 @@ class CheckpointEngine(ABC):
     # True: ``CheckpointEngineWorker.fetch_rollout_layout`` passes the rollout worker's
     # ``RolloutLayout`` to ``set_rollout_layout`` once, before its first receive.
     needs_rollout_layout: bool = False
+
+    # True: the engine keeps its communication group across syncs, so ``init_process_group`` takes
+    # ``group_generation`` and rebuilds or renames its group by it. Rollout fault tolerance sends a
+    # new one after a membership change, and refuses an engine whose declaration and signature
+    # disagree. An engine that rebuilds its peers every round keeps this False and
+    # takes no such argument.
+    needs_group_generation: bool = False
 
     def set_rollout_layout(self, layout) -> None:  # noqa: B027
         """Receive this worker's :class:`~verl.workers.rollout.base.RolloutLayout` (or ``None``)."""
@@ -464,6 +479,17 @@ class RolloutPoolHandle:
     async def weight_transfer_targets(self) -> RolloutPoolTargets:
         return await self._manager.get_pool_weight_transfer_targets.remote(self.name)
 
+    async def runs_fault_tolerance(self) -> bool:
+        """Whether the pool runs rollout fault tolerance. Its mode is fixed when it
+        is created, so a weight update asks once and reads no rollout config."""
+        return await self._manager.pool_fault_tolerance.remote(self.name)
+
+    def notify_weight_sync_succeeded(self, global_steps: int | None) -> None:
+        """Tell the pool that an update installing ``global_steps`` finished, so that
+        rebuilt replicas holding that version return to service. Not awaited: a
+        lost notification is repeated by the next update."""
+        self._manager.weight_sync_succeeded.remote(global_steps)
+
 
 class CheckpointEngineManager:
     """Checkpoint engine manager to coordinate weight synchronization between actor and rollout replicas.
@@ -516,6 +542,18 @@ class CheckpointEngineManager:
             Mutually exclusive with ``replicas``.
     """
 
+    # Rollout fault tolerance. Whether an update is fault tolerant is the pool's decision:
+    # the first update asks the pool (RolloutPoolHandle.runs_fault_tolerance) and remembers
+    # the answer. Under it the pool's owner decides which replicas an update reaches and
+    # reports the fencing state with the targets; this manager keeps no replica state of
+    # its own.
+    _fault_tolerant: bool | None = None
+    """``None`` until the first update asked the pool whether it runs rollout fault
+    tolerance; from then on ``True`` for such a pool (the update reaches the replicas the
+    pool offers) and ``False`` for every other."""
+    _group_generation: int = 0
+    _fatal_error: str | None = None
+
     def __init__(
         self,
         config: CheckpointEngineConfig,
@@ -565,29 +603,44 @@ class CheckpointEngineManager:
         if not loop.is_closed():
             loop.close()
 
-    def build_process_group(self, rollout: RayWorkerGroup):
-        """Build process group for actor worker group and rollout replicas."""
-        actor_wg = self.actor_wg
+    def _group_init_kwargs(self, actor_world_size: int, rollout_world_size: int, metadata) -> tuple[dict, dict]:
+        """The ``init_process_group`` arguments of both sides: the communication topology
+        between all workers, under the fencing state of this build."""
+        actor_wg_kwargs, rollout_kwargs = self.backend_cls.build_topology(
+            actor_world_size, rollout_world_size, metadata
+        )
+        for kwargs, world_size, side in (
+            (actor_wg_kwargs, actor_world_size, "actor_wg_kwargs"),
+            (rollout_kwargs, rollout_world_size, "rollout_kwargs"),
+        ):
+            for name, values in kwargs.items():
+                assert len(values) == world_size, f"{side}[{name}] must have length of {world_size}"
+        actor_wg_kwargs["method"] = ["init_process_group"] * actor_world_size
+        rollout_kwargs["method"] = ["init_process_group"] * rollout_world_size
 
+        # Membership fencing: the generation is the manager's count of membership changes,
+        # so an update after one builds under a never-used name (each worker destroys its
+        # previous group on the rename). An engine that rebuilds its peers every round takes
+        # no such argument, so it is sent only to one that asks for it.
+        fence = self._group_generation
+        if self._fault_tolerant and fence > 0 and self.backend_cls.needs_group_generation:
+            actor_wg_kwargs["group_generation"] = [fence] * actor_world_size
+            rollout_kwargs["group_generation"] = [fence] * rollout_world_size
+        return actor_wg_kwargs, rollout_kwargs
+
+    def build_process_group(self, rollout: RayWorkerGroup):
+        """Build process group for actor worker group and rollout replicas.
+
+        Blocking: for a caller without an event loop (the fail-fast weight update).
+        """
+        actor_wg = self.actor_wg
         # 1. prepare all workers
         metadata = ray.get(
             actor_wg.execute_checkpoint_engine(["prepare"] * actor_wg.world_size)
             + rollout.execute_checkpoint_engine(["prepare"] * rollout.world_size)
         )
-
-        # 2. build communication topology between all workers
-        actor_wg_kwargs, rollout_kwargs = self.backend_cls.build_topology(
-            actor_wg.world_size, rollout.world_size, metadata
-        )
-        for k, v in actor_wg_kwargs.items():
-            assert len(v) == actor_wg.world_size, f"actor_wg_kwargs[{k}] must have length of {actor_wg.world_size}"
-        for k, v in rollout_kwargs.items():
-            assert len(v) == rollout.world_size, f"rollout_kwargs[{k}] must have length of {rollout.world_size}"
-
-        actor_wg_kwargs["method"] = ["init_process_group"] * actor_wg.world_size
-        rollout_kwargs["method"] = ["init_process_group"] * rollout.world_size
-
-        # 3. init process group between all workers
+        actor_wg_kwargs, rollout_kwargs = self._group_init_kwargs(actor_wg.world_size, rollout.world_size, metadata)
+        # 2. init process group between all workers
         ray.get(
             actor_wg.execute_checkpoint_engine(**actor_wg_kwargs) + rollout.execute_checkpoint_engine(**rollout_kwargs)
         )
@@ -731,21 +784,100 @@ class CheckpointEngineManager:
 
         Args:
             global_steps: The global steps of the actor worker group.
+
+        For a pool that runs rollout fault tolerance the update reaches the replicas the
+        pool offers and nothing in it is retried: a failure anywhere inside the update
+        fails the job. Which of the two applies is the pool's decision: the first update
+        asks it (:meth:`_pool_runs_fault_tolerance`).
         """
+        if self._fault_tolerant is None:
+            self._fault_tolerant = await self._pool_runs_fault_tolerance()
+        if not self._fault_tolerant:
+            return await self._update_weights_pipeline(global_steps)
+        pool_targets = await self._sync_entry_targets()
+        self._gate_on_fatal()
+        pool_targets = await self._wait_for_syncable_replicas(pool_targets)
+        metrics = await self._update_weights_pipeline(global_steps, pool_targets)
+        # The pool checks a replica rebuilt without weights against this version and
+        # returns it to service. Issued here, so that every transport reaches it.
+        self._rollout_pool.notify_weight_sync_succeeded(global_steps)
+        return metrics
+
+    async def _pool_runs_fault_tolerance(self) -> bool:
+        """Whether the pool runs rollout fault tolerance.
+
+        Only a manager that works on a rollout pool can be fault tolerant: the
+        pool's owner detects and rebuilds a failed replica, decides which replicas
+        an update reaches, and tells rebuilt replicas when an update has installed
+        their weights. A manager that keeps its own replica list has nobody to do
+        either, so it does not ask. Nor does the naive backend, which updates
+        colocated replicas in process and never involves the pool."""
+        if self._rollout_pool is None or self.backend == "naive":
+            return False
+        return await self._rollout_pool.runs_fault_tolerance()
+
+    async def _sync_entry_targets(self) -> RolloutPoolTargets:
+        """Ask the pool for the replicas this update has to reach, and adopt
+        the fencing state reported with them.
+
+        Under fault tolerance the pool answers after one fresh detection
+        round, so a replica that died since the last poll is left out here.
+        The targets and the fencing generation come from the same answer, so
+        they describe the same set of replicas."""
+        targets = await self._rollout_pool.weight_transfer_targets()
+        self._group_generation = targets.group_generation
+        self._fatal_error = targets.fatal_error
+        return targets
+
+    def _gate_on_fatal(self) -> None:
+        if self._fatal_error is not None:
+            raise RuntimeError(f"rollout fault tolerance is in a fatal state: {self._fatal_error}")
+
+    async def _wait_for_syncable_replicas(self, pool_targets: RolloutPoolTargets) -> RolloutPoolTargets:
+        """Hold while no replica can receive the update (every replica is
+        mid-rebuild): there is nobody to transfer to. A replica offers its
+        checkpoint-engine workers or, for the direct sharded_p2p sync, its
+        server. Ends with the first offer that has either; the fatal flag (every
+        replica DEAD) and the overall bound end the job."""
+        if pool_targets.worker_handles or pool_targets.server_handles:
+            return pool_targets
+        logger.warning("no rollout replica can receive the weight update — waiting for recovery")
+        deadline = time.monotonic() + _RECOVERY_WAIT_TIMEOUT_S
+        while True:
+            self._gate_on_fatal()
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"no rollout replica became available within {_RECOVERY_WAIT_TIMEOUT_S:.0f}s; "
+                    "restart the job from a checkpoint"
+                )
+            await asyncio.sleep(_EMPTY_MEMBERSHIP_POLL_S)
+            pool_targets = await self._sync_entry_targets()
+            if pool_targets.worker_handles or pool_targets.server_handles:
+                return pool_targets
+
+    async def _update_weights_pipeline(self, global_steps: int = None, pool_targets: RolloutPoolTargets | None = None):
+        """Run one weight update. ``pool_targets`` are the rollout-side actors
+        of a pool, when the caller already asked the pool for them; otherwise
+        they are looked up here."""
         # 0. update weights for sync training with colocated actor and rollout
         if self.backend == "naive":
             await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
             return {}
 
         if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
-            return await self._update_weights_vllm_native(global_steps=global_steps)
+            # Without targets keep the pre-pool call shape, so an override with the older
+            # signature still works (as with submit_update below).
+            if pool_targets is None:
+                return await self._update_weights_vllm_native(global_steps=global_steps)
+            return await self._update_weights_vllm_native(global_steps=global_steps, pool_targets=pool_targets)
 
         # Wait previous update to be committed
         if self._update_ticket is not None:
             await self._update_ticket.wait_committed()
 
         if self.backend == "sharded_p2p":
-            pool_targets = await self._pool_targets()
+            if pool_targets is None:
+                pool_targets = await self._pool_targets()
             if pool_targets is None:
                 pool_targets = collect_rollout_pool_targets(self.replicas)
             if pool_targets.supports_direct_sharded_p2p:
@@ -754,16 +886,23 @@ class CheckpointEngineManager:
                     pool_targets=pool_targets,
                 )
 
-        self._update_ticket = await self.submit_update(global_steps=global_steps)
+        if pool_targets is None:
+            # Keeps the pre-pool call shape, so overrides and doubles of submit_update(global_steps) still work.
+            self._update_ticket = await self.submit_update(global_steps=global_steps)
+        else:
+            self._update_ticket = await self.submit_update(global_steps=global_steps, pool_targets=pool_targets)
         if self.backend_cls.support_publish_weights:
             published = await self._update_ticket.wait_published()
             return self._merge_sync_metrics(published)
         else:
             return await self._update_ticket.wait_committed()
 
-    async def _update_weights_vllm_native(self, global_steps: int | None = None) -> dict[str, Any]:
+    async def _update_weights_vllm_native(
+        self, global_steps: int | None, pool_targets: RolloutPoolTargets | None = None
+    ) -> dict[str, Any]:
         """Drive vLLM's native WeightTransferEngine directly from trainer to vLLM servers."""
-        pool_targets = await self._pool_targets()
+        if pool_targets is None:
+            pool_targets = await self._pool_targets()
         if global_steps is None and self._requires_global_steps(pool_targets):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
         if pool_targets is None:
@@ -973,10 +1112,16 @@ class CheckpointEngineManager:
 
         return self._merge_sync_metrics(list(trainer_results))
 
-    async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
+    async def submit_update(
+        self,
+        global_steps: int | None,
+        rollout_quiesced: bool = False,
+        pool_targets: RolloutPoolTargets | None = None,
+    ) -> WeightUpdateTicket:
+        if pool_targets is None:
+            pool_targets = await self._pool_targets()
         # Salted external KV caches tell weights apart only by global_steps, and the shared KV store
         # is no longer wiped, so a weight change without a new version would serve stale KV.
-        pool_targets = await self._pool_targets()
         if global_steps is None and self._requires_global_steps(pool_targets):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
 
@@ -987,6 +1132,10 @@ class CheckpointEngineManager:
             workers = []
             for replica in self.replicas:
                 workers.extend(replica.workers)
+        # An empty set must fail here with a clear error: an empty worker list would surface
+        # as an opaque single-controller TypeError.
+        if not workers:
+            raise RuntimeError("no rollout replica is available for the weight update")
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
         if not self.backend_cls.support_publish_weights:

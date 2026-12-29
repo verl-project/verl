@@ -39,6 +39,7 @@ __all__ = [
     "RolloutConfig",
     "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
+    "RolloutFaultToleranceConfig",
 ]
 
 
@@ -148,6 +149,68 @@ class CheckpointEngineConfig(BaseConfig):
     # backend is instantiated, allowing custom backends to register themselves
     # in CheckpointEngineRegistry.
     custom_backend_module: Optional[str] = None
+
+
+@dataclass
+class RolloutFaultToleranceConfig(BaseConfig):
+    """Rollout-side fault tolerance.
+
+    ``enabled`` defaults to False; every hook the feature adds is off in that
+    case, so the default behaviour is unchanged.
+
+    It covers standalone vLLM replicas that each fit on one node, started by the
+    separate_async trainer with ``hybrid_rollout.enable_switch=False``. Hybrid and
+    PD-disaggregated replicas, other inference engines, quantized rollout weights and
+    the checkpoint engines that cannot reach a changed set of replicas (naive, delta_sharded,
+    kimi_ckpt_engine) or that bypass the fenced weight sync (the vLLM-native transfers) are refused
+    before any engine launches (the trainer at its construction, the pool again when it is created);
+    every other engine is admitted, fault-injection verified only for nccl (the name the hccl engine
+    registers under on Ascend).
+    """
+
+    enabled: bool = False
+
+    weight_source: str = "checkpoint"
+    """``checkpoint`` = cold start from the checkpoint HF export first, with
+    automatic fallback to the next weight sync when no valid checkpoint
+    exists; ``next_weight_sync`` = always defer to the next weight sync.
+
+    ``checkpoint`` requires the checkpoint directory (``trainer.default_local_dir``)
+    to be readable on every rollout node, because a rebuilt replica loads the
+    export where it runs. With rollout replicas on more than one node, put the
+    directory on storage that all of them share. A rollout node that cannot read
+    it makes its rebuilt replicas fall back to the next weight sync instead of
+    cold-starting, which recovers them at the next weight sync rather than right
+    after the restart.
+
+    A cold start needs an HF export of the actor weights in the checkpoint (``hf_model``
+    in the actor's ``save_contents``, no ``async_save``) under an absolute
+    ``default_local_dir``. With the defaults there is none, and a rebuilt replica always
+    waits for the next weight sync.
+
+    An export is valid when it holds tokenizer files, a ``.safetensors`` file and a
+    ``config.json`` with a JSON object, and its weights are complete: a non-empty
+    ``model.safetensors``, or a weight index whose every shard is present and non-empty.
+    The check runs on the replica's node before the cold start; an export that fails it is
+    not used, and the replica waits for the next weight sync."""
+
+    max_restarts: int = 3
+    """Per-replica restarts allowed within the internal 1h sliding window (anti-flapping)."""
+
+    probe_interval_s: float = 5.0
+    """Manager-side polling interval for the detection channel. A failure that proves
+    the replica is dead (Ray's actor state, a dead engine) convicts in that round, with a
+    worst-case latency ≈ probe_interval_s + the health probe's 25s wait; any other failure
+    must fail two consecutive rounds, ≈ 2 × (probe_interval_s + 25s). The client's
+    request-level replay is paced by the same value: it waits one interval before its
+    first replay, doubling it per failed replay, so the manager's next detection round
+    has fenced a dead server out first. Detecting an engine that is alive but stopped
+    generating needs vLLM's ``check_health_generate`` (vLLM >= 0.35); older vLLM detects
+    dead engines only."""
+
+    max_request_replays: int = 3
+    """Replays a single request may spend on engine failures before it fails
+    (within the internal 5-minute recovery window)."""
 
 
 @dataclass
@@ -432,6 +495,10 @@ class RolloutConfig(BaseConfig):
 
     # Checkpoint Engine config for update weights from trainer to rollout
     checkpoint_engine: CheckpointEngineConfig = field(default_factory=CheckpointEngineConfig)
+
+    # Rollout-side fault tolerance. Everything it adds is gated by
+    # fault_tolerance.enabled (default False): merged code has zero default impact.
+    fault_tolerance: RolloutFaultToleranceConfig = field(default_factory=RolloutFaultToleranceConfig)
 
     profiler: Optional[ProfilerConfig] = None
 

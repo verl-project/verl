@@ -90,16 +90,27 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         )
         # Read by PPOTrainer._setup() (triggered by init()).
         self._enable_hybrid_replicas = self.hybrid_rollout_config.enable_switch
+        rollout_cfg = self.config.get("actor_rollout_ref", {}).get("rollout", {})
         if self.hybrid_rollout_config.enable_switch:
             # No support for PD disaggregation for switching
-            rollout_cfg = self.config.get("actor_rollout_ref", {}).get("rollout", {})
             disaggregation_cfg = rollout_cfg.get("disaggregation", {})
             if bool(disaggregation_cfg.get("enabled", False)):
                 raise ValueError(
                     "trainer.v1.separate_async.hybrid_rollout.enable_switch does not support rollout disaggregation: "
                     "step-boundary redistribution relies on paused replicas queueing new requests"
                 )
+            # The standalone pool is requested before the hybrid pool, so the manager's own
+            # check would come after the standalone engines launched.
+            LLMServerManager.check_fault_tolerance_support(
+                rollout_cfg, self.config.actor_rollout_ref.get("model", None), hybrid=True
+            )
             self._init_hybrid_rollout_state()
+        else:
+            # With parallel_rollout_init the standalone pool is created while the trainer
+            # initializes, and its own refusal would surface only after the checkpoint load.
+            LLMServerManager.check_fault_tolerance_support(
+                rollout_cfg, self.config.actor_rollout_ref.get("model", None)
+            )
 
     def _init_resource_pool_mgr(self):
         super()._init_resource_pool_mgr()
