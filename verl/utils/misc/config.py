@@ -23,6 +23,8 @@ __all__ = ["omega_conf_to_dataclass", "update_dict_with_config"]
 def omega_conf_to_dataclass(config: DictConfig | dict, dataclass_type: Optional[type[Any]] = None) -> Any:
     """Convert an OmegaConf DictConfig to a dataclass.
 
+    Interpolations in a nested DictConfig can reference the surrounding configuration.
+
     Args:
         config: The OmegaConf DictConfig or dict to convert.
         dataclass_type: The dataclass type to convert to. When dataclass_type is None,
@@ -50,13 +52,14 @@ def omega_conf_to_dataclass(config: DictConfig | dict, dataclass_type: Optional[
 
     if not is_dataclass(dataclass_type):
         raise ValueError(f"{dataclass_type} must be a dataclass")
-    cfg = OmegaConf.create(config)  # in case it's a dict
+    # DictConfig.copy() keeps the parent and key for interpolations evaluated during merge.
+    cfg = config.copy() if isinstance(config, DictConfig) else OmegaConf.create(config)
+    # Keep the schema detached so the parent's struct flag cannot restrict free-form dictionaries.
     cfg_from_dataclass = OmegaConf.structured(dataclass_type)
-    # let cfg override the existing vals in `cfg_from_dataclass`
     cfg_merged = OmegaConf.merge(cfg_from_dataclass, cfg)
-    # now convert to `dataclass_type`
-    config_object = OmegaConf.to_object(cfg_merged)
-    return config_object
+    cfg_merged._set_parent(cfg._get_parent())
+    cfg_merged._set_key(cfg._key())
+    return OmegaConf.to_object(cfg_merged)
 
 
 def update_dict_with_config(dictionary: dict, config: DictConfig):
