@@ -7,7 +7,11 @@ Last updated: 12/22/2026.
 镜像获取与公开镜像地址
 --------------------------
 
-昇腾在 `quay.io/ascend/verl <https://quay.io/repository/ascend/verl?tab=tags&tag=latest>`_ 中托管每日构建的 A2/A3/950 镜像，基于 `Dockerfile <https://github.com/verl-project/verl/tree/main/docker/ascend>`_ 构建。
+昇腾每天基于 `Dockerfile <https://github.com/verl-project/verl/tree/main/docker/ascend>`_ 构建 A2、A3 和 950 镜像，并发布到 ``quay.io/ascend/verl``。
+
+* `最新每日构建镜像 <https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:latest->`_\ （例如 ``latest-vllm-a3-ubuntu``）
+* `按日期归档的镜像 <https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:nightly->`_\ （例如 ``nightly-YYYYMMDD-vllm-a3-ubuntu``，保留 30 天）
+* `全部标签（含发布版本） <https://quay.io/repository/ascend/verl?tab=tags>`_
 
 最新构建镜像名格式：latest-{推理后端}-{适用产品信息}-{操作系统}-{其他字段}
 

@@ -104,7 +104,9 @@ Deployment Guide
 1. Obtaining, building, and using Docker images
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-We recommend using the existing image provided by `quay.io/ascend/verl <https://quay.io/repository/ascend/verl?tab=tags&tag=latest>`_ first to reduce environment configuration and dependency installation effort.
+Choose a prebuilt image for your hardware from the `latest daily builds <https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:latest->`_ on Quay.io.
+For a specific date or release, browse the `nightly builds <https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:nightly->`_ (kept for 30 days) or `all tags <https://quay.io/repository/ascend/verl?tab=tags>`_.
+
 If you need a custom environment, you can also build the image yourself based on the Dockerfile. For methods to obtain, build, and use the image, refer to
 `Ascend Image Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/dockerfile_build_guidance.html>`_\ .
 
