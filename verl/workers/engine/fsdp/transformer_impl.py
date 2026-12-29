@@ -84,7 +84,8 @@ from ..utils import (
     postprocess_batch_func,
     prepare_micro_batches,
 )
-from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
+from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy
+from .utils.moe_weight_export import materialize_rollout_params
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -264,8 +265,19 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
-    def _build_module(self):
-        from verl.utils.tensor.model import get_hf_auto_model_class
+    def _init_language_model(self, model_cls, torch_dtype):
+        if model_cls is None:
+            from verl.utils.tensor.model import get_hf_auto_model_class
+
+            model_cls = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+        return model_cls.from_pretrained(
+            pretrained_model_name_or_path=self.model_config.local_path,
+            torch_dtype=torch_dtype,
+            config=self.model_config.hf_config,
+            trust_remote_code=self.model_config.trust_remote_code,
+        )
+
+    def _build_module(self, model_cls=None):
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
@@ -284,14 +296,7 @@ class FSDPEngine(BaseEngine):
             warnings.simplefilter("ignore")
 
             if self.model_config.model_type == "language_model":
-                auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
-
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+                module = self._init_language_model(model_cls, torch_dtype)
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
                 # talker / code2wav for Qwen3-Omni Thinker-only training).
@@ -969,8 +974,8 @@ class FSDPEngine(BaseEngine):
     def set_rollout_weight_quantizer(self, quantizer) -> None:
         self._rollout_weight_quantizer = quantizer
 
-    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, expert_fragments=False, **kwargs):
-        """HF-keyed weights, optionally using a backend's negotiated fragment protocol."""
+    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        """Full HF-keyed weights in training precision, before any rollout quantization."""
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
         # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
@@ -1026,19 +1031,11 @@ class FSDPEngine(BaseEngine):
         if peft_config is not None and base_sync_done:
             per_tensor_param = params.items()
         else:
-            per_tensor_param = self._iter_rollout_parameters(params, expert_fragments=expert_fragments)
+            device = get_device_id()  # used when fsdp2 set cpu_offload_policy
+            per_tensor_param = materialize_rollout_params(params, device, self.model_config.hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
-
-    def _iter_rollout_parameters(self, params, *, expert_fragments=False):
-        """Export complete HF tensors unless a backend overrides the fragment protocol."""
-        device = get_device_id()
-        weights = (
-            (name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param)
-            for name, param in params.items()
-        )
-        return unfuse_moe_params(weights, self.model_config.hf_config.model_type)
 
     def _merged_lora_per_tensor_param(self):
         """Stream merged (base + LoRA) weights for rollout weight sync.

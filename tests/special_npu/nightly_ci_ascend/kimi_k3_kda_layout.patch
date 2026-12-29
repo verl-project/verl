@@ -1,0 +1,92 @@
+--- a/fsdp_turbo/ops/npu/chunk_kda_ascendc.py
++++ b/fsdp_turbo/ops/npu/chunk_kda_ascendc.py
+@@ -7,6 +7,7 @@
+ # Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+
+
++import inspect
+ import warnings
+
+ import torch
+@@ -24,6 +25,11 @@
+     autocast_custom_fwd,
+     input_guard,
+ )
++
++
++# Single-layout fla_npu takes d_o, beta and raw_g in token order.
++# The earlier A3 interface used head order for all three tensors.
++_SINGLE_LAYOUT = "layout" in inspect.signature(ascendc_chunk_kda_bwd).parameters
+
+
+ def fused_beta_sigmoid_fwd(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+@@ -506,31 +512,29 @@
+                 raise RuntimeError("Fused AscendC KDA backward does not support final-state gradients.")
+
+             is_varlen = ctx.cu_seqlens_host is not None
++            layout_kwargs = {}
++            if _SINGLE_LAYOUT:
++                # Keep token tensors in BSND/TND. The saved forward caches
++                # already have the head-major layout expected by the kernel.
++                layout_kwargs["layout"] = "TND" if is_varlen else "BSND"
++
++                def to_token(x):
++                    return (x.squeeze(0) if is_varlen else x).contiguous()
++
++                q_head, k_head, v_head = map(to_token, (q, k, v))
++                beta_head, do_head = to_token(beta), to_token(do)
++                raw_g_head = to_token(g_input) if ctx.use_gate_in_kernel else None
++            else:
++                to_head = _bsnd_to_ntd if is_varlen else _bsnd_to_bnsd
++                q_head, k_head, v_head = map(to_head, (q, k, v))
++                beta_head = _bsh_to_nt(beta) if is_varlen else _bsh_to_bhs(beta)
++                do_head = to_head(do)
++                raw_g_head = to_head(g_input) if ctx.use_gate_in_kernel else None
++
++            caches = (g_cumsum, Aqk, Akk, w, qg, kg, v_new, h)
+             if is_varlen:
+-                q_head = _bsnd_to_ntd(q)
+-                k_head = _bsnd_to_ntd(k)
+-                v_head = _bsnd_to_ntd(v)
+-                beta_head = _bsh_to_nt(beta)
+-                do_head = _bsnd_to_ntd(do)
+-                raw_g_head = _bsnd_to_ntd(g_input) if ctx.use_gate_in_kernel else None
+-                gk_head = _varlen_saved_tensor(g_cumsum)
+-                Aqk_head = _varlen_saved_tensor(Aqk)
+-                Akk_head = _varlen_saved_tensor(Akk)
+-                w_head = _varlen_saved_tensor(w)
+-                qg_head = _varlen_saved_tensor(qg)
+-                kg_head = _varlen_saved_tensor(kg)
+-                v_new_head = _varlen_saved_tensor(v_new)
+-                h_head = _varlen_saved_tensor(h)
+-            else:
+-                q_head = _bsnd_to_bnsd(q)
+-                k_head = _bsnd_to_bnsd(k)
+-                v_head = _bsnd_to_bnsd(v)
+-                beta_head = _bsh_to_bhs(beta)
+-                do_head = _bsnd_to_bnsd(do)
+-                raw_g_head = _bsnd_to_bnsd(g_input) if ctx.use_gate_in_kernel else None
+-                gk_head, Aqk_head, Akk_head = g_cumsum, Aqk, Akk
+-                w_head, qg_head, kg_head = w, qg, kg
+-                v_new_head, h_head = v_new, h
++                caches = tuple(map(_varlen_saved_tensor, caches))
++            gk_head, Aqk_head, Akk_head, w_head, qg_head, kg_head, v_new_head, h_head = caches
+
+             gate_A_log = A_log if ctx.use_gate_in_kernel else None
+             gate_dt_bias = None
+@@ -566,9 +570,14 @@
+                 disable_recompute=True,
+                 use_exp2=True,
+                 state_v_first=False,
++                **layout_kwargs,
+             )
+
+-            if is_varlen:
++            if _SINGLE_LAYOUT:
++                dq, dk, dv, db, dg = dq_head, dk_head, dv_head, db_head, dg_head
++                if is_varlen:
++                    dq, dk, dv, db, dg = (x.unsqueeze(0) for x in (dq, dk, dv, db, dg))
++            elif is_varlen:
+                 dq, dk, dv = map(_ntd_to_bsnd, (dq_head, dk_head, dv_head))
+                 db, dg = _nt_to_bsh(db_head), _ntd_to_bsnd(dg_head)
+             else:

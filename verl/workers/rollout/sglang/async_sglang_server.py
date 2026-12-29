@@ -57,6 +57,7 @@ from verl.utils.profiler import (
 )
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.server import BaseRolloutHttpServer
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -156,7 +157,7 @@ def _extract_prompt_logprobs_sglang(
     result_dict["prompt_logprobs"] = prompt_logprobs_ls
 
 
-class SGLangHttpServer:
+class SGLangHttpServer(BaseRolloutHttpServer):
     """SGLang http server in single node, this is equivalent to launch server with command line:
     ```
     python -m sglang.launch_server --node-rank 0 --nnode 1 ...
@@ -209,20 +210,22 @@ class SGLangHttpServer:
                     f"max_model_len ({self.config.max_model_len}) should be less than or equal to "
                     f"max_position_embeddings ({max_position_embeddings})"
                 )
+        super().__init__(node_rank=node_rank)
         self.rollout_mode = rollout_mode
         self.workers = workers
 
         self.replica_rank = replica_rank
-        self.node_rank = node_rank
         self.nnodes = nnodes
         self.base_gpu_id = base_gpu_id
-        # model weights version, set by ServerAdapter when update weights.
-        self.global_steps = None
         self._topk_budget_warnings: set[tuple] = set()
         self._topk_coverage_warnings: set[tuple] = set()
         # Cleared before the tokenizer manager pauses, set after it resumes.
         self._generation_allowed = asyncio.Event()
         self._generation_allowed.set()
+        self._rejecting = False
+        # Tracks currently offloaded SGLang memory tags once any release runs on this server.
+        # ``None`` means no release has been observed yet on this instance.
+        self._offloaded_tags: Optional[set[str]] = None
 
         # PD peer linkage populated post-launch by SGLangPDReplica.set_pd_peer.
         self._pd_decode_peers: list[ActorHandle] = []
@@ -506,6 +509,51 @@ class SGLangHttpServer:
         self._server_port, self._server_task = await run_uvicorn(app, server_args, self._server_address)
         self.tokenizer_manager.server_status = ServerStatus.Up
 
+    @staticmethod
+    def _check_flush_cache_result(res: Any) -> None:
+        if getattr(res, "success", True) is False:
+            raise RuntimeError(f"SGLang tokenizer_manager.flush_cache() failed: {res!r}")
+
+    async def _release_memory_tags(self, tags: list[str]) -> None:
+        if not tags:
+            return
+        obj = ReleaseMemoryOccupationReqInput(tags=list(tags))
+        await self.tokenizer_manager.release_memory_occupation(obj, None)
+        offloaded = getattr(self, "_offloaded_tags", None)
+        if offloaded is None:
+            self._offloaded_tags = set(tags)
+        else:
+            offloaded.update(tags)
+
+    async def _resume_memory_tags(self, tags: list[str]) -> None:
+        if not tags:
+            return
+        offloaded = getattr(self, "_offloaded_tags", None)
+        if offloaded is not None:
+            # SGLang's resume_memory_occupation removes tags from an internal set (KeyError on
+            # already-resident tags) and interprets an empty list as "resume all".
+            to_resume = [tag for tag in tags if tag in offloaded]
+            if not to_resume:
+                return
+        else:
+            to_resume = list(tags)
+        obj = ResumeMemoryOccupationReqInput(tags=to_resume)
+        await self.tokenizer_manager.resume_memory_occupation(obj, None)
+        if offloaded is not None:
+            offloaded.difference_update(to_resume)
+
+    @RLInsightLogger.trace_state_decorator(
+        "resume_weights", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
+    )
+    async def resume_weights(self):
+        """Restore model weight buffers while leaving KV cache asleep."""
+        if self.node_rank != 0 or not self.config.free_cache_engine:
+            return
+        if getattr(self, "_offloaded_tags", None) is None:
+            if self.rollout_mode == RolloutMode.STANDALONE or lora_base_kept_on_sleep(self.model_config):
+                return
+        await self._resume_memory_tags(["weights"])
+
     @RLInsightLogger.trace_state_decorator(
         "wake_up", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
     )
@@ -520,14 +568,12 @@ class SGLangHttpServer:
             # Resume exactly what sleep() released; adapter mode keeps the base weights resident
             # unless lora.resync_base is set.
             tags = ["kv_cache"] if lora_base_kept_on_sleep(self.model_config) else ["kv_cache", "weights"]
-            obj = ResumeMemoryOccupationReqInput(tags=tags)
-            await self.tokenizer_manager.resume_memory_occupation(obj, None)
-            await self.tokenizer_manager.flush_cache()
+            await self._resume_memory_tags(tags)
+            self._check_flush_cache_result(await self.tokenizer_manager.flush_cache())
         elif self.rollout_mode == RolloutMode.STANDALONE:
             # In standalone mode, resume kv_cache if free_cache_engine is enabled
-            obj = ResumeMemoryOccupationReqInput(tags=["kv_cache"])
-            await self.tokenizer_manager.resume_memory_occupation(obj, None)
-            await self.tokenizer_manager.flush_cache()
+            await self._resume_memory_tags(["kv_cache"])
+            self._check_flush_cache_result(await self.tokenizer_manager.flush_cache())
 
     @property
     def lora_as_adapter(self) -> bool:
@@ -550,23 +596,17 @@ class SGLangHttpServer:
         else:
             tags = ["kv_cache", "weights"]
 
-        if self.rollout_mode == RolloutMode.HYBRID:
-            obj = ReleaseMemoryOccupationReqInput(tags=tags)
-            await self.tokenizer_manager.release_memory_occupation(obj, None)
-        elif self.rollout_mode == RolloutMode.COLOCATED:
-            obj = ReleaseMemoryOccupationReqInput(tags=tags)
-            await self.tokenizer_manager.release_memory_occupation(obj, None)
+        if self.rollout_mode in (RolloutMode.HYBRID, RolloutMode.COLOCATED):
+            await self._release_memory_tags(tags)
         elif self.rollout_mode == RolloutMode.STANDALONE:
-            # In standalone mode, resume kv_cache if free_cache_engine is enabled
-            obj = ReleaseMemoryOccupationReqInput(tags=["kv_cache"])
-            await self.tokenizer_manager.release_memory_occupation(obj, None)
+            await self._release_memory_tags(["kv_cache"])
 
     @RLInsightLogger.trace_state_decorator(
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
     )
     async def clear_kv_cache(self):
         if self.node_rank == 0:
-            await self.tokenizer_manager.flush_cache()
+            self._check_flush_cache_result(await self.tokenizer_manager.flush_cache())
 
     @RLInsightLogger.trace_state_decorator(
         "release_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -575,8 +615,7 @@ class SGLangHttpServer:
         """Release only kv_cache GPU memory, keeping model weights intact."""
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
-        obj = ReleaseMemoryOccupationReqInput(tags=["kv_cache"])
-        await self.tokenizer_manager.release_memory_occupation(obj, None)
+        await self._release_memory_tags(["kv_cache"])
 
     @RLInsightLogger.trace_state_decorator(
         "resume_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -585,9 +624,8 @@ class SGLangHttpServer:
         """Restore kv_cache GPU memory after a weight sync. Counterpart to release_kv_cache()."""
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
-        obj = ResumeMemoryOccupationReqInput(tags=["kv_cache"])
-        await self.tokenizer_manager.resume_memory_occupation(obj, None)
-        await self.tokenizer_manager.flush_cache()
+        await self._resume_memory_tags(["kv_cache"])
+        self._check_flush_cache_result(await self.tokenizer_manager.flush_cache())
 
     async def _generate_disaggregated(
         self,
@@ -861,6 +899,9 @@ class SGLangHttpServer:
         # (prefill only materialises KV and pushes via NIXL). Random peer
         # choice avoids systematic skew from heavy-tailed RL prompt lengths.
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and bootstrap_room is None:
+            rejected = await self._park_until_admitted(request_id)
+            if rejected is not None:
+                return rejected
             return await self._generate_disaggregated(prompt_ids, sampling_params, request_id, image_data, video_data)
 
         # TODO(@wuxibin): switch to `/generate` http endpoint once multi-modal support ready.
@@ -912,13 +953,12 @@ class SGLangHttpServer:
         if self.lora_as_adapter:
             generate_request.lora_path = SGLANG_LORA_NAME
 
+        # Gate every request on business pause (_generation_allowed). For salted KV caches, compute
+        # cache_salt after passing the gate so parked requests are salted with the weights they run on.
+        rejected = await self._park_until_admitted(request_id)
+        if rejected is not None:
+            return rejected
         if self.config.external_kv_cache_invalidation == "salt":
-            # A request submitted while paused waits inside generate_request() and then runs on
-            # the updated weights, so wait out the pause here and salt it with those weights.
-            # The gate closes before the tokenizer manager pauses, so a request that passes it
-            # either reaches the engine first and is aborted, or waits behind this gate. This
-            # relies on generate_request() not yielding before its own pause check.
-            await self._generation_allowed.wait()
             generate_request.cache_salt = prefix_cache_salt(self.config, self.global_steps)
 
         with RLInsightLogger.trace_state(
@@ -978,18 +1018,32 @@ class SGLangHttpServer:
             extra_fields=extra_fields,
         )
 
-    async def set_global_steps(self, global_steps: int):
-        """Set the global steps of the model weights."""
-        self.global_steps = global_steps
+    async def _park_until_admitted(self, request_id: str) -> Optional[TokenOutput]:
+        """Wait out a closed pause gate, or fail fast when rejecting."""
+        gen_allowed = getattr(self, "_generation_allowed", None)
+        while gen_allowed is not None and not gen_allowed.is_set():
+            if getattr(self, "_rejecting", False):
+                logger.debug("rejecting request %s: SGLang server left rotation behind a closed gate", request_id)
+                return TokenOutput(
+                    token_ids=[],
+                    log_probs=None,
+                    routed_experts=None,
+                    stop_reason="aborted",
+                    extra_fields={"global_steps": self.global_steps},
+                )
+            await gen_allowed.wait()
+        return None
 
-    async def abort_all_requests(self):
+    async def abort_all_requests(self, reject_request: bool = False):
         if self.node_rank != 0:
             return
+        self._rejecting = reject_request
         self._generation_allowed.clear()
         try:
             await self.tokenizer_manager.pause_generation(PauseGenerationReqInput(mode="abort"))
         except Exception:
             # Not paused, so do not hold requests behind the gate.
+            self._rejecting = False
             self._generation_allowed.set()
             raise
 
@@ -997,6 +1051,7 @@ class SGLangHttpServer:
         if self.node_rank != 0:
             return
         await self.tokenizer_manager.continue_generation(ContinueGenerationReqInput())
+        self._rejecting = False
         self._generation_allowed.set()
 
     async def start_profile(self, **kwargs):
@@ -1164,16 +1219,7 @@ class SGLangReplica(RolloutReplica):
         SGLang control RPCs are only served by the node-rank 0 server for a
         multi-node replica, so avoid broadcasting this call to every server.
         """
-        if reject_request:
-            # SGLang blocks new requests inside its own tokenizer manager, so verl has no
-            # admission point to fail them at. Requests routed here after the pause wait
-            # until continue_generation(). TODO: add a verl-side gate in front of
-            # tokenizer_manager.pause_generation() so this replica can reject them too.
-            logger.warning(
-                "SGLang rollout ignores reject_request=True: requests arriving while generation "
-                "is paused will wait for the next resume_generation() instead of failing over."
-            )
-        await self.servers[0].abort_all_requests.remote()
+        await self.servers[0].abort_all_requests.remote(reject_request=reject_request)
 
     async def resume_generation(self):
         """Resume generation on the primary server after abort_all_requests."""

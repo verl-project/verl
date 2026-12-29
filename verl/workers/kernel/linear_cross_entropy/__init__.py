@@ -108,7 +108,11 @@ def linear_cross_entropy(
             Supported by ``"triton"`` and ``"tilelang"`` on CUDA GPUs and Ascend NPUs.
             Defaults to ``None``.
         impl_backend (str, optional): Kernel implementation backend to dispatch to:
-            - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs.
+            - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs. On AMD gfx950 GPUs
+              (MI350X / MI355X) with bfloat16 inputs and ``reduction="none"`` it dispatches to the
+              Triton Gluon implementation (``triton/lce_rocm_kernel_gfx950.py``; set
+              ``VERL_LCE_TRITON_ROCM_GLUON=0`` to opt out); other ROCm GPUs (e.g. gfx942) and inputs use
+              the Triton kernels.
             - ``"tilelang"``: TileLang fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"liger"``: Liger FLSCE / TP-FLSCE kernel (multi-label only without TP).
             Defaults to ``"triton"``.
@@ -134,6 +138,25 @@ def linear_cross_entropy(
         reduction = "none"
 
     if impl_backend == "triton":
+        if hidden.device.type == "cuda" and torch.version.hip is not None:
+            # AMD gfx950: Triton Gluon implementation tuned for the CDNA4 memory hierarchy (160 KiB LDS,
+            # direct-to-LDS async copies), which gfx942 cannot satisfy. Unsupported devices / inputs keep
+            # the Triton kernels below. Imported lazily: the Gluon kernels load only when selected.
+            from .triton.lce_rocm_kernel_gfx950 import use_rocm_gluon
+
+            if use_rocm_gluon(hidden, weight, reduction):
+                from .triton.lce_rocm_kernel_gfx950 import linear_cross_entropy as rocm_gluon_lce
+
+                return rocm_gluon_lce(
+                    hidden,
+                    weight,
+                    labels,
+                    float(temperature),
+                    dist_process_group,
+                    bias,
+                    softcap,
+                )
+
         from .triton import linear_cross_entropy as triton_lce
 
         return triton_lce(

@@ -182,11 +182,20 @@ def set_backward_method(backward_method: BackwardEnum):
     _config._backward = backward_method
 
 
+def _select_block_size_k(hidden: torch.Tensor, use_tma: bool) -> int:
+    """Use K=64 for 16-bit TMA tiles to preserve GEMM throughput with BLOCK_SIZE_N=128.
+
+    Non-TMA (e.g. SM80) and FP32 inputs stay on K=32 to keep shared memory within SM120's
+    99 KB budget and avoid register spilling on SM80.
+    """
+    return 64 if use_tma and hidden.element_size() <= 2 else 32
+
+
 # The inner strides are deliberately left unannotated so that Triton specializes them to 1 and can prove
 # contiguity (an annotated int argument is never specialized). The outer strides keep `tl.int64` for 64-bit
 # address arithmetic.
 @triton.autotune(
-    configs=[triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32}, num_stages=3, num_warps=8)],
+    configs=[triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128}, num_stages=3, num_warps=8)],
     key=["num_tokens", "hidden_size", "vocab_size", "HAS_BIAS", "HAS_SOFTCAP"],
 )
 @triton.jit
@@ -711,6 +720,8 @@ def efficient_entropy_forward(
         # Cap per-tile query block width so large multi-label queries (e.g. topk=129)
         # do not hold wide [BLOCK_SIZE_M, next_pow2(topk)] tensors live across the GEMM loop.
         query_block_size = min(triton.next_power_of_2(topk), 32)
+        use_tma = SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1
+        block_size_k = _select_block_size_k(hidden, use_tma)
         efficient_entropy_kernel_general_mainloop[mainloop_grid](
             _rank,
             hidden,
@@ -739,7 +750,8 @@ def efficient_entropy_forward(
             1.0 / temperature,
             softcap_val,
             inv_softcap_val,
-            USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+            BLOCK_SIZE_K=block_size_k,
+            USE_TMA=use_tma,
             TOPK=topk,
             QUERY_BLOCK_SIZE=query_block_size,
             HAS_BIAS=has_bias,
@@ -840,6 +852,7 @@ def efficient_entropy_forward(
 # NOTE: merge d_weight & d_hidden here, split along M & N
 @triton.jit
 def _selected_logprob_grad(
+    d_logits,
     probs,
     labels,
     d_logprobs,
@@ -855,7 +868,7 @@ def _selected_logprob_grad(
     QUERY_BLOCK_SIZE: tl.constexpr = 1,
 ):
     mask = global_ids[None, :] == labels[:, None]
-    d_logits = d_logprobs[:, None] * (probs - mask)
+    d_logits += d_logprobs[:, None] * (probs - mask)
     if TOPK > 1:
         # Every query contributes to the softmax term, even on other TP ranks.
         # Keep its accumulation order independent of the local matches.
@@ -1069,10 +1082,11 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
     else:
         logits *= rcp_temperature
 
-    exp_logits = tl.exp(logits - maximum[:, None])
-
+    probs = tl.exp(logits - maximum[:, None]) * accu_rcp[:, None]
+    d_logits = d_entropy[:, None] * (-probs) * (logits - entropy_b[:, None])
     d_logits = _selected_logprob_grad(
-        exp_logits * accu_rcp[:, None],
+        d_logits,
+        probs,
         labels,
         d_logprobs,
         labels_ptr,
@@ -1085,7 +1099,6 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
         TOPK,
         BLOCK_SIZE_M,
     )
-    d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
     # apply softcap chain rule and scale d_logits by temperature
     if HAS_SOFTCAP:
@@ -1400,7 +1413,7 @@ def efficient_entropy_backward_kernel_d_weight(
 @triton.autotune(
     configs=[
         triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 16},
+            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 16},
             num_stages=3,
             num_warps=8,
         ),
@@ -1557,10 +1570,11 @@ def efficient_entropy_backward_kernel_general_d_logits(
     else:
         logits *= rcp_temperature
 
-    exp_logits = tl.exp(logits - maximum[:, None])
-
+    probs = tl.exp(logits - maximum[:, None]) * accu_rcp[:, None]
+    d_logits = d_entropy[:, None] * (-probs) * (logits - entropy_b[:, None])
     d_logits = _selected_logprob_grad(
-        exp_logits * accu_rcp[:, None],
+        d_logits,
+        probs,
         labels,
         d_logprobs,
         labels_ptr,
@@ -1573,7 +1587,6 @@ def efficient_entropy_backward_kernel_general_d_logits(
         TOPK,
         BLOCK_SIZE_M,
     )
-    d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
     # apply softcap chain rule and scale d_logits by temperature
     if HAS_SOFTCAP:
@@ -1598,7 +1611,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
 @triton.autotune(
     configs=[
         triton.Config(
-            {"BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 16},
+            {"BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 16},
             num_stages=3,
             num_warps=8,
         ),
@@ -1734,10 +1747,11 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     else:
         logits *= rcp_temperature
 
-    exp_logits = tl.exp(logits - maximum[:, None])
-
+    probs = tl.exp(logits - maximum[:, None]) * accu_rcp[:, None]
+    d_logits = d_entropy[:, None] * (-probs) * (logits - entropy_b[:, None])
     d_logits = _selected_logprob_grad(
-        exp_logits * accu_rcp[:, None],
+        d_logits,
+        probs,
         labels,
         d_logprobs,
         labels_ptr,
@@ -1751,7 +1765,6 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         BLOCK_SIZE_M,
         QUERY_BLOCK_SIZE,
     )
-    d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
     if HAS_SOFTCAP:
         d_logits *= (1.0 - tanh_val * tanh_val) * rcp_temperature
@@ -1927,6 +1940,8 @@ def efficient_entropy_backward(
             def d_logits_grid(meta):
                 return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * triton.cdiv(vocab_size, meta["BLOCK_SIZE_N"]),)
 
+            use_tma = SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1
+            block_size_k = _select_block_size_k(hidden, use_tma)
             efficient_entropy_backward_kernel_general_d_logits[d_logits_grid](
                 num_tokens,
                 hidden_size,
@@ -1959,7 +1974,8 @@ def efficient_entropy_backward(
                 1.0 / temperature,
                 softcap_val,
                 inv_softcap_val,
-                USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+                BLOCK_SIZE_K=block_size_k,
+                USE_TMA=use_tma,
                 TOPK=topk,
                 HAS_BIAS=has_bias,
                 COMPUTE_BIAS_GRAD=need_bias_grad,
@@ -1978,6 +1994,8 @@ def efficient_entropy_backward(
             cols = triton.cdiv(meta["split_width"], meta["BLOCK_SIZE_N"])
             return (rows * cols,)
 
+        use_tma = SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1
+        block_size_k = _select_block_size_k(hidden, use_tma)
         for vocab_start, _d_logits in _iter_d_logits_splits(hidden, vocab_size):
             split_width = _d_logits.size(1)
             efficient_entropy_backward_kernel_general_d_logits_split_N[d_logits_grid](
@@ -2014,7 +2032,8 @@ def efficient_entropy_backward(
                 1.0 / temperature,
                 softcap_val,
                 inv_softcap_val,
-                USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
+                BLOCK_SIZE_K=block_size_k,
+                USE_TMA=use_tma,
                 TOPK=topk,
                 QUERY_BLOCK_SIZE=query_block_size,
                 BLOCK_SIZE_M=64 if query_block_size > 1 else 128,

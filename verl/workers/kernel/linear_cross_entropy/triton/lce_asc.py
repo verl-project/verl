@@ -157,6 +157,20 @@ def _pad_local_labels_i32(
     return padded, padded_topk
 
 
+@triton.jit
+def _ascend_tanh_scaled_fp32(x, inv_softcap):
+    """Compute tanh(x * inv_softcap) in fp32 via elementwise exp to preserve sub-block splitting.
+
+    triton-ascend >= 3.6.0.post3 lowers tl.math.tanh to a 1D-flattened hivm.hir.custom("tanh_fp32")
+    with a full-tile extra buffer, which reverts hivm-bind-sub-block and overflows 192KB UB on
+    Ascend 910 (A2/A3). Folding -2.0 * inv_softcap as a scalar and computing
+    2 / (1 + exp((-2 * inv_softcap) * x)) - 1 stays purely elementwise (keeping 2x AIV sub-block
+    splitting), matches fp32 tanh within 1 ULP, and saturates cleanly to +/-1.0 on extreme inputs.
+    """
+    neg_two_inv_softcap = -2.0 * inv_softcap
+    return 2.0 / (1.0 + tl.exp(x * neg_two_inv_softcap)) - 1.0
+
+
 @triton.jit(do_not_specialize=["topk"])
 def efficient_entropy_kernel_general_mainloop(
     hidden_ptr,
@@ -248,7 +262,7 @@ def efficient_entropy_kernel_general_mainloop(
             logits = logits + _bias[None, :]
 
         if HAS_SOFTCAP:
-            logits = tl.math.tanh(logits * inv_softcap) * (softcap * rcp_temperature)
+            logits = _ascend_tanh_scaled_fp32(logits, inv_softcap) * (softcap * rcp_temperature)
         else:
             logits = logits * rcp_temperature
         logits_for_lse = tl.where(mask_n[None, :], logits, -float("inf"))
@@ -860,7 +874,7 @@ def _compute_tile_d_logits(
         _bias = tl.load(bias_ptr + offs_bn.to(tl.int64), mask=mask_n, other=0.0).to(tl.float32)
         logits = logits + _bias[None, :]
     if HAS_SOFTCAP:
-        tanh_val = tl.math.tanh(logits * inv_softcap)
+        tanh_val = _ascend_tanh_scaled_fp32(logits, inv_softcap)
         logits = tanh_val * (softcap * rcp_temperature)
     else:
         logits = logits * rcp_temperature
@@ -1011,7 +1025,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
             logits = logits + _bias[None, :]
 
         if HAS_SOFTCAP:
-            tanh_val = tl.math.tanh(logits * inv_softcap)
+            tanh_val = _ascend_tanh_scaled_fp32(logits, inv_softcap)
             logits = tanh_val * (softcap * rcp_temperature)
             dlogit_scale = (1.0 - tanh_val * tanh_val) * rcp_temperature
         else:

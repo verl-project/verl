@@ -1,7 +1,7 @@
 Add models with the FSDP backend
 ================================
 
-Last updated: 07/29/2026.
+Last updated: 12/29/2026.
 
 The FSDP and FSDP2 engines use Hugging Face model implementations directly.
 If a checkpoint can be loaded by the installed ``transformers`` version, and
@@ -54,6 +54,12 @@ materializes each DTensor as needed and emits Hugging Face checkpoint names.
 The rollout adapter consumes that stream in buckets. For vLLM, the adapter
 passes the tensors to the rollout model's ``load_weights`` implementation and
 runs model post-processing after all buckets have arrived.
+
+For sharded MoE ``gate_up_proj`` and ``down_proj`` tensors, FSDP broadcasts
+one expert range at a time before splitting it into Hugging Face weights.
+If every shard holds part of every expert, FSDP divides the experts into
+batches by shard group size. All ranks must consume the stream in the
+same order. GPT-OSS keeps its packed tensors.
 
 The former per-model DTensor weight-loader registry is no longer part of the
 FSDP synchronization path. If weight synchronization fails, first determine

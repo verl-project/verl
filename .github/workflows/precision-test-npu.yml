@@ -27,11 +27,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: ci-config
           persist-credentials: false
           sparse-checkout: |
             .github/workflows
-            scripts/ci/coverage
+            examples
+            scripts
+            tests
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
@@ -39,22 +40,20 @@ jobs:
       - name: Select a usable base-branch workflow map
         id: baseline
         continue-on-error: true
-        working-directory: ci-config
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_REF: ${{ github.base_ref }}
-        run: python scripts/ci/coverage/baseline.py select ../baseline
+        run: python scripts/ci/coverage/baseline.py select baseline
       - name: Recommend workflows from the saved map
         id: precision
         if: steps.baseline.outputs.run != ''
         continue-on-error: true
-        uses: lb-actions/precision-test@bfb3e55498caa78e9cce1559a3c293e325c559c1 # v1.1.1
+        uses: lb-actions/precision-test@f5b619ae9965ca88d492c7f70fb88306bde79826 # v1.1.7
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           repo: verl
-          # The action masks this literal. Keep a slash so the mask cannot match a workflow filename.
-          coverage-dir: ./coverage
+          repo-root: ${{ github.workspace }}
           source-dir: baseline/covstub
           map-file: baseline/test_case_map.json
           github-pr: '${{ github.repository }}#${{ github.event.pull_request.number }}'

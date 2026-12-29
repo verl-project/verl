@@ -111,6 +111,9 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
     # Upgrade Triton-Ascend to 3.6.0.post2 after requirements-npu.txt installs its shared 3.2.2 pin
     pip uninstall -y triton triton-ascend && \
     pip install triton-ascend==3.6.0.post2 && \
+    # Install torchaudio CPU build so its extensions never link libtorch_cuda.so;
+    # keep --no-deps so pip never replaces the image's NPU build of torch
+    pip install --no-deps torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge
@@ -121,6 +124,11 @@ ENV SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
 
 # Show install results
 RUN pip list
+
+# Let Ascend DCMI detect containers without forking during torch_npu import in Ray workers.
+# TODO: Remove this workaround once the Ascend driver includes the upstream fix.
+# https://gitcode.com/cann/driver/issues/296
+RUN touch /.dockerenv
 
 # Setting Default Commands
 ENTRYPOINT ["/bin/bash", "-c", "source /usr/local/Ascend/ascend-toolkit/set_env.sh && source /usr/local/Ascend/cann-9.1.0/share/info/ascendnpu-ir/bin/set_env.sh && source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && exec \"$@\"", "--"]

@@ -14,10 +14,13 @@
 
 import sys
 import types
+from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from verl.workers.engine.fsdp import fsdp_turbo_impl, transformer_impl
 from verl.workers.engine.fsdp.fsdp_turbo_impl import FSDPTurboEngineWithLMHead
@@ -148,7 +151,8 @@ def test_backward_compat_without_callable_export_hf_weights(monkeypatch, turbo):
     assert [name for name, _ in weights] == ["w"]
 
 
-def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
+@pytest.mark.parametrize(("head_dtype", "expected"), [(None, torch.bfloat16), ("float32", torch.float32)])
+def test_build_fsdp_module_retains_turbo_instance_and_head_dtype(monkeypatch, head_dtype, expected):
     created = []
 
     class _FakeFSDPTurbo:
@@ -167,14 +171,46 @@ def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
     monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", lambda *a, **kw: None)
 
     engine = object.__new__(FSDPTurboEngineWithLMHead)
-    engine.fsdp_turbo_config = object()
+    plan = SimpleNamespace(output_dtype="bf16")
+    engine.fsdp_turbo_config = SimpleNamespace(distributed=SimpleNamespace(fsdp_plan=plan))
+    engine.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(head_dtype=head_dtype), override_config={}, use_fused_kernels=False
+    )
     engine.engine_config = SimpleNamespace(offload_policy=False, forward_only=False)
-    module = torch.nn.Linear(2, 2)
+    module = torch.nn.Module()
+    module.lm_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
 
     out = engine._build_fsdp_module(module)
     assert out is module
     assert len(created) == 1
     assert engine._turbo is created[0]
+    assert out.lm_head(torch.ones(1, 2, dtype=torch.bfloat16)).dtype == expected
+    assert plan.output_dtype == (None if expected == torch.float32 else "bf16")
+
+
+def test_fp32_projection_preserves_custom_head_and_weight():
+    class CustomHead(torch.nn.Linear):
+        def forward(self, hidden, loss=None):
+            if loss is not None:
+                return loss(hidden, self.weight)
+            return super().forward(hidden), None
+
+    model = torch.nn.Module()
+    model.lm_head = CustomHead(4, 8, bias=False, dtype=torch.bfloat16)
+    weight = model.lm_head.weight
+    fsdp_turbo_impl._enable_fp32_projection(model)
+
+    hidden = torch.randn(2, 4, dtype=torch.bfloat16)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        logits, loss = model.lm_head(hidden, loss=None)
+        loss_output = model.lm_head(hidden, loss=torch.nn.functional.linear)
+    assert loss is None
+    assert loss_output.dtype == torch.bfloat16
+    torch.testing.assert_close(logits, torch.nn.functional.linear(hidden.float(), weight.float()))
+    logits.sum().backward()
+    assert weight.grad is not None
+    assert model.lm_head.weight is weight
+    assert list(model.state_dict()) == ["lm_head.weight"]
 
 
 def test_lora_hf_checkpoint_export_delegates_once_to_export_hf_weights(monkeypatch):
@@ -198,3 +234,58 @@ def test_lora_hf_checkpoint_export_delegates_once_to_export_hf_weights(monkeypat
     assert peft_config is None
     assert [name for name, _ in ckpt_weights] == ["hf.merged.w"]
     assert len(calls) == 1
+
+
+def test_frozen_vocab_only_requested_for_standalone_hf_export(monkeypatch):
+    calls = []
+
+    def export(weights, *, include_frozen_vocab=False):
+        calls.append(include_frozen_vocab)
+        yield from weights
+        if include_frozen_vocab:
+            yield "table.weight", torch.ones(1)
+
+    engine = _make_engine(turbo=SimpleNamespace(export_hf_weights=export))
+    engine._freeze_vocab = True
+    monkeypatch.setattr(
+        transformer_impl.FSDPEngineWithLMHead,
+        "_get_per_tensor_param",
+        lambda *args, **kwargs: (iter([("buffer", torch.tensor([0, 6]))]), None),
+    )
+    assert [key for key, _ in engine.get_per_tensor_param()[0]] == ["buffer"]
+    assert [key for key, _ in engine._get_hf_export_per_tensor_param()[0]] == ["buffer", "table.weight"]
+    assert calls == [False, True]
+
+
+def _hf_write_failure_worker(rank, tmp_path):
+    from verl.workers.engine.fsdp.utils import checkpoint_manager
+
+    def weights():
+        for i in range(3):
+            tensor = torch.ones(1)
+            dist.all_reduce(tensor)
+            yield f"layer_{i}.weight", tensor
+        if rank == 0:
+            yield "ngram_embedding.weight", torch.ones(1)
+
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=2, init_method=(tmp_path / "rdzv").as_uri(), timeout=timedelta(seconds=30)
+    )
+    try:
+        model = torch.nn.Module()
+        model.get_expanded_tied_weights_keys = lambda **kwargs: {}
+        manager = checkpoint_manager.FSDPCheckpointManager(
+            model=model, optimizer=None, per_tensor_param_fn=lambda: (weights(), None)
+        )
+        with patch.object(checkpoint_manager, "save_file", side_effect=OSError("disk full")):
+            # Fail before the last all-reduce, while consuming the frozen table, and on the final flush.
+            for shard_bytes in (4, 12, 16):
+                with pytest.raises(RuntimeError, match="disk full"):
+                    manager._save_hf_weights_from_per_tensor_param(str(tmp_path), max_shard_bytes=shard_bytes)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_hf_writer_failure_reaches_both_ranks(tmp_path):
+    torch.multiprocessing.spawn(_hf_write_failure_worker, args=(tmp_path,), nprocs=2)

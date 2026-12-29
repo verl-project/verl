@@ -20,7 +20,7 @@ transport (``nixl``, ``hixl``, or ``loopback``); there is no trainer-side all-ga
 generator reports its ``RolloutLayout`` and receives only the parameters it loads. The bucket
 layout follows from the rank-identical export order, so it is built once and cached on the
 generators by digest. The trainers cache each generator's ``RolloutLayout`` by digest: a
-generator sends it until a sync succeeds, and again after a failed or missed sync.
+generator sends it on the first sync and whenever its layout changes.
 Planning lives in ``sharded_p2p_layout``.
 
 Per-sync protocol (S = sync id, NB staging buffers per worker)::
@@ -107,6 +107,9 @@ def _resolve_zmq_bind_ip() -> str:
             return ray.util.get_node_ip_address().strip("[]")
     except Exception:  # noqa: BLE001
         pass
+    p2p_host = os.getenv("VERL_P2P_HOST")
+    if p2p_host:
+        return p2p_host.strip("[]")
     return "127.0.0.1"
 
 
@@ -217,11 +220,6 @@ class _ZmqSideChannel:
             self._route_packet(packet)
         return self.get_new_notifs()
 
-    def drop_all(self) -> None:
-        self._drain_nonblocking()
-        self.messages.clear()
-        self.notifs.clear()
-
     def close(self) -> None:
         for peer_id in list(self.clients):
             self.disconnect_peer(peer_id)
@@ -242,7 +240,49 @@ class ShardedP2PWorkerMeta:
     zmq_port: int
     bucket_size: int
     num_buffers: int
-    attempt: int = 0
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        """Serialize to built-in primitives safe for msgpack / ZMQ / collective_rpc transport."""
+        return {
+            "peer_id": self.peer_id,
+            "p2p_info": bytes(self.p2p_info),
+            "regions": [
+                {
+                    "peer": str(r.peer),
+                    "addr": int(r.addr),
+                    "nbytes": int(r.nbytes),
+                    "kind": str(r.kind),
+                    "dev_id": int(r.dev_id),
+                }
+                for r in self.regions
+            ],
+            "zmq_ip": self.zmq_ip,
+            "zmq_port": int(self.zmq_port),
+            "bucket_size": int(self.bucket_size),
+            "num_buffers": int(self.num_buffers),
+        }
+
+    @classmethod
+    def from_wire_dict(cls, data: dict[str, Any]) -> ShardedP2PWorkerMeta:
+        """Reconstruct from :meth:`to_wire_dict`."""
+        return cls(
+            peer_id=str(data["peer_id"]),
+            p2p_info=bytes(data["p2p_info"]),
+            regions=[
+                RemoteRegion(
+                    peer=str(r["peer"]),
+                    addr=int(r["addr"]),
+                    nbytes=int(r["nbytes"]),
+                    kind=str(r["kind"]),
+                    dev_id=int(r.get("dev_id", 0)),
+                )
+                for r in data["regions"]
+            ],
+            zmq_ip=str(data["zmq_ip"]),
+            zmq_port=int(data["zmq_port"]),
+            bucket_size=int(data["bucket_size"]),
+            num_buffers=int(data["num_buffers"]),
+        )
 
 
 @dataclass
@@ -287,6 +327,10 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         ownership: ``"adapter"`` (filter by the rollout worker's ``get_weight_ownership``) or
             ``"all"`` (send every parameter to every generator).
         ack_timeout_s / notif_timeout_s: fail instead of hanging.
+        ephemeral_buffers: if ``True``, release registered staging buffers in :meth:`finalize` and
+            re-allocate/re-register them in :meth:`prepare` on the next sync (useful in Colocate mode
+            on CUDA/NIXL to avoid holding staging HBM during rollout/training; ignored on HIXL due to
+            its register-before-connect requirement).
         engine_factory: optional zero-arg factory returning a :class:`P2PEngine` (for tests).
     """
 
@@ -306,6 +350,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         ownership: str = "adapter",
         ack_timeout_s: float = 600.0,
         notif_timeout_s: float = 600.0,
+        ephemeral_buffers: bool = False,
         engine_factory: Optional[Callable[[], P2PEngine]] = None,
         _debug_sync_offset: int = 0,
     ) -> None:
@@ -331,6 +376,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self.ownership = ownership
         self.ack_timeout_s = float(ack_timeout_s)
         self.notif_timeout_s = float(notif_timeout_s)
+        self.ephemeral_buffers = bool(ephemeral_buffers)
+        self._warned_ephemeral_unsupported = False
         self._debug_sync_offset = int(_debug_sync_offset)  # test hook: sync-id mismatch between peers
         self.needs_rollout_layout = ownership == "adapter"
 
@@ -339,6 +386,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self.channel: Optional[_ZmqSideChannel] = None
         self.bufs: list[torch.Tensor] = []
         self._buf_keepalive: list[Any] = []  # cupy arrays behind self.bufs when allocated via cupy
+        self._cupy_pool: Any = None  # private cupy MemoryPool so _free_buffers never touches global pool
+        self._alloc_size: int = self.bucket_size  # remembers grown trainer capacity across ephemeral cycles
         self.reg_mems: list[Any] = []
         self.regions: list[RemoteRegion] = []
         self.peers: dict[str, _Peer] = {}
@@ -355,7 +404,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self._uses_hf_shard_export = False
         self._hf_runs: dict[str, list[list[tuple[int, int, int]]]] = {}  # src_name -> index_runs per entry
         self._sync_counter = 0
-        self._attempt = 0
+        self._layouts_by_digest: dict[str, tuple[Optional[RolloutLayout], Any, Optional[str]]] = {}
         self._rollout_layout: Optional[RolloutLayout] = None
         self._rollout_layout_digest = ""
         # rank_local_named_tensors, trainer side: local-shapes key -> layout; plan_key -> this rank's
@@ -366,7 +415,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self._named_need: Optional[int] = None
         self.active_wire_format = NAMED
         # per sync
-        self._sync_task: Optional[asyncio.Task] = None  # the running send_weights / receive
         self._inflight: dict[int, list[asyncio.Task]] = {}  # bucket -> in-flight WRITE+SNX tasks
         self._notifs: dict[tuple, bytes] = {}  # (peer, kind, sync, bucket) -> parked notification
 
@@ -396,14 +444,11 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     self.device,
                 )
                 self.device = "cpu"
-        else:
-            self._drop_stale_traffic()
         if not self.bufs:
-            self._alloc_buffers(self.bucket_size)
+            self._alloc_buffers(self._alloc_size)
         peer_id = self.regions[0].peer
         if self.channel is None:
             self.channel = _ZmqSideChannel(peer_id)
-        self._attempt += 1
         return ShardedP2PWorkerMeta(
             peer_id=peer_id,
             p2p_info=self.p2p.connect_info(),
@@ -412,30 +457,31 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             zmq_port=self.channel.listen_port,
             bucket_size=self.bucket_size,
             num_buffers=self.num_buffers,
-            attempt=self._attempt,
         )
-
-    def _drop_stale_traffic(self) -> None:
-        """Quiesce leftover transfers and drop stale messages/notifications from a failed sync.
-
-        The manager returns as soon as one side fails, so the other side may still be running;
-        ``finalize`` waits for every outstanding P2P WRITE to stop touching staging memory (or fails
-        ``prepare`` if one is still running at the deadline) before the staging buffers are reused,
-        and each retry advances ``_attempt`` so delayed notifications or ZMQ messages cannot match
-        the new sync.
-        """
-        # prepare runs on the actor's event loop, so the old task cannot poll again before it unwinds
-        if self._sync_task is not None and not self._sync_task.done():
-            self._sync_task.cancel()
-        self.finalize()
-        if self.channel is not None:
-            self.channel.drop_all()
 
     def _is_host_only_p2p(self) -> bool:
         """True when the active P2P engine only supports host memory (e.g. Ascend 950 Host RoCE)."""
         if getattr(self.p2p, "_host_roce_only", False):
             return True
         return self.device == "npu" and os.getenv("VERL_P2P_HIXL_HOST_ONLY") == "1"
+
+    @staticmethod
+    def _cuda_expandable_segments_enabled() -> bool:
+        """Return True if PyTorch's CUDA caching allocator currently has expandable_segments enabled."""
+        for env_var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+            conf = os.getenv(env_var, "")
+            for item in conf.split(","):
+                key, sep, val = item.partition(":")
+                if sep and key.strip() == "expandable_segments" and val.strip().lower() in ("true", "1"):
+                    return True
+        try:
+            dev = torch.cuda.current_device()
+            for seg in torch.cuda.memory_snapshot():
+                if seg.get("device") == dev and seg.get("is_expandable"):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     def _alloc_one_buffer(self, nbytes: int, platform: Any, is_loopback: bool) -> torch.Tensor:
         if self.device == "cpu":
@@ -449,14 +495,28 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 with patch("importlib.metadata.distributions", return_value=[]):
                     import cupy as cp
 
-                # cupy allocation sidesteps the registration error torch's
-                # expandable_segments allocator causes on UCX/NIXL.
-                cp_buf = cp.zeros(nbytes, dtype=cp.uint8)
+                # Allocate from a private cupy MemoryPool so NIXL/UCX registration avoids torch's
+                # expandable_segments allocator and _free_buffers only releases this engine's blocks.
+                if self._cupy_pool is None:
+                    self._cupy_pool = cp.cuda.MemoryPool()
+                with cp.cuda.using_allocator(self._cupy_pool.malloc):
+                    cp_buf = cp.zeros(nbytes, dtype=cp.uint8)
                 buf = torch.as_tensor(cp_buf, dtype=torch.uint8)
                 self._buf_keepalive.append(cp_buf)
                 return buf
             except ImportError:
-                buf = platform.alloc_p2p_device(nbytes)
+                # Without cupy, torch.empty under expandable_segments:True allocates VMM segments
+                # whose cudaIpcGetMemHandle fails, forcing UCX/NIXL off cuda_ipc onto slow host copy.
+                # Temporarily disable expandable_segments around the allocation when enabled.
+                expseg_was_enabled = self._cuda_expandable_segments_enabled()
+                if expseg_was_enabled:
+                    platform.set_allocator_settings("expandable_segments:False")
+                    platform.empty_cache()
+                try:
+                    buf = platform.alloc_p2p_device(nbytes)
+                finally:
+                    if expseg_was_enabled:
+                        platform.set_allocator_settings("expandable_segments:True")
                 buf.zero_()
                 return buf
         if self.device == platform.device_name:
@@ -503,12 +563,19 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
 
     def _free_buffers(self) -> None:
         if self.p2p is not None:
-            for mem in self.reg_mems:
+            while self.reg_mems:
+                mem = self.reg_mems.pop()
                 try:
                     self.p2p.unregister(mem)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("sharded_p2p: unregister staging buffer failed: %s", exc)
+                del mem
         self.reg_mems, self.bufs, self.regions, self._buf_keepalive = [], [], [], []
+        if self._cupy_pool is not None:
+            try:
+                self._cupy_pool.free_all_blocks()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("sharded_p2p: private cupy pool cleanup failed: %s", exc)
 
     def _ensure_send_capacity(self, nbytes: int) -> None:
         """Trainer only: grow the staging buffers to ``nbytes``.
@@ -525,6 +592,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         new = align_up(nbytes, 1 << 20)
         old = self.bufs[0].numel() if self.bufs else 0
         logger.warning(f"sharded_p2p: growing trainer staging buffers {old} -> {new} bytes ({self.active_wire_format})")
+        self._alloc_size = max(self._alloc_size, new)
         self._free_buffers()
         self._alloc_buffers(new)
 
@@ -533,14 +601,12 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         """Full bipartite topology: every trainer gets every generator's metadata and vice versa."""
         T, G = actor_wg_world_size, rollout_world_size
         trainer_meta, rollout_meta = list(metadata[:T]), list(metadata[T : T + G])
-        attempt = max((m.attempt for m in metadata), default=1)
         actor_wg_kwargs = {
             "role": ["trainer"] * T,
             "rank": list(range(T)),
             "world_size": [T] * T,
             "peers": [rollout_meta] * T,
             "num_trainers": [T] * T,
-            "attempt": [attempt] * T,
         }
         rollout_kwargs = {
             "role": ["rollout"] * G,
@@ -548,7 +614,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             "world_size": [G] * G,
             "peers": [trainer_meta] * G,
             "num_trainers": [T] * G,
-            "attempt": [attempt] * G,
         }
         return actor_wg_kwargs, rollout_kwargs
 
@@ -559,36 +624,26 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         world_size: int,
         peers: list[ShardedP2PWorkerMeta],
         num_trainers: int,
-        attempt: int = 0,
     ) -> None:
         """Adds new peers and drops vanished ones; existing connections are kept."""
         assert self.p2p is not None and self.channel is not None
         self.role, self.rank, self.world_size, self.num_trainers = role, rank, world_size, num_trainers
-        if attempt:
-            if role == "rollout" and int(attempt) > self._attempt:
-                # this generator missed a sync, in which the trainers dropped its cached rollout layout
-                for p in self.peers.values():
-                    p.layout_digest = None
-            self._attempt = max(self._attempt, int(attempt))
         new_order = []
         seen = set()
         for i, meta in enumerate(peers):
             name = meta.peer_id
             seen.add(name)
             new_order.append(name)
-            if name in self.peers:
-                prev_meta = self.peers[name].meta
-                if prev_meta.p2p_info != meta.p2p_info:
-                    self.p2p.invalidate_peer(name)
-                    added = self.p2p.add_peer(meta.p2p_info)
-                    assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
-                self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
-                self.peers[name].meta = meta
-                self.peers[name].rank = i
+            prev = self.peers.get(name)
+            if prev is not None and prev.meta.p2p_info != meta.p2p_info:
+                self.p2p.invalidate_peer(name)
+            added = self.p2p.add_peer(meta.p2p_info)
+            assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
+            self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
+            if prev is not None:
+                prev.meta = meta
+                prev.rank = i
             else:
-                added = self.p2p.add_peer(meta.p2p_info)
-                assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
-                self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
                 self.peers[name] = _Peer(meta=meta, name=name, rank=i)
             if meta.num_buffers != self.num_buffers or meta.bucket_size != self.bucket_size:
                 raise ValueError(
@@ -603,16 +658,32 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self.peer_order = new_order
         logger.info(
             f"sharded_p2p init_process_group role={role} rank={rank}/{world_size} peers={len(self.peers)}, "
-            f"num_trainers={num_trainers}, attempt={self._attempt}, new_order={new_order}"
+            f"num_trainers={num_trainers}, new_order={new_order}"
         )
 
     def finalize(self) -> None:
-        """Quiesce in-flight P2P WRITEs and clear parked notifications."""
+        """Quiesce local transfers and release ephemeral staging buffers when supported by the transport."""
         self._quiesce_inflight()
         self._notifs = {}
+        if self.ephemeral_buffers:
+            if self.bufs:
+                if self.p2p is not None and not self.p2p.supports_reregister:
+                    if not self._warned_ephemeral_unsupported:
+                        self._warned_ephemeral_unsupported = True
+                        logger.warning(
+                            "sharded_p2p: ephemeral_buffers=True is ignored because transport %s does not support "
+                            "buffer re-registration across persistent connections; keeping staging buffers allocated.",
+                            type(self.p2p).__name__,
+                        )
+                else:
+                    self._free_buffers()
+            platform = get_platform()
+            if platform.is_available():
+                platform.synchronize()
+                platform.empty_cache()
 
     def _quiesce_inflight(self) -> None:
-        """Cancel unfinished WRITE tasks and wait for transport-level DMA to stop before reusing buffers."""
+        """Cancel unfinished WRITE tasks and wait for transport-level DMA to stop before freeing buffers."""
         for tasks in self._inflight.values():
             for t in tasks:
                 if hasattr(t, "done") and not t.done():
@@ -623,8 +694,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
 
     def close(self) -> None:
         """Release registered memory, P2P transport, and ZMQ sockets."""
-        if self.p2p is not None or self.channel is not None:
-            self._drop_stale_traffic()
+        self._quiesce_inflight()
+        self._notifs = {}
         self._free_buffers()
         if self.p2p is not None:
             self.p2p.close()
@@ -634,12 +705,13 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             self.channel = None
         self.peers.clear()
         self.peer_order.clear()
+        self._layouts_by_digest.clear()
 
     def _next_sync_id(self, global_steps: int | None) -> int:
-        """64-bit sync ID ``(attempt << 32) | step`` so retries of ``global_steps`` get a fresh ID."""
+        """Return the sync ID for this step."""
         step = (global_steps if global_steps is not None else self._sync_counter) + self._debug_sync_offset
         self._sync_counter += 1
-        return ((self._attempt & 0xFFFFFFFF) << 32) | (step & 0xFFFFFFFF)
+        return step
 
     # ------------------------------------------------------------------ ownership
     def set_rollout_layout(self, layout) -> None:
@@ -715,26 +787,20 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
 
     # ------------------------------------------------------------------ side channel helpers
     async def _read(self, peer: str, typ: str, timeout: float) -> dict:
-        """The next ZMQ message from ``peer`` for the current attempt, which must be of type ``typ``."""
+        """The next ZMQ message from ``peer``, which must be of type ``typ``."""
         assert self.channel is not None
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                msg = await asyncio.wait_for(self.channel.read_message(peer), timeout=remaining)
-            except asyncio.TimeoutError as e:
-                raise TimeoutError(f"sharded_p2p: timed out waiting for {typ!r} from {peer}") from e
-            if "sync" in msg and (int(msg["sync"]) >> 32) < self._attempt:
-                continue
-            if msg.get("type") != typ:
-                raise RuntimeError(f"sharded_p2p: expected {typ!r} from {peer}, got {msg.get('type')!r}")
-            return msg
+        try:
+            msg = await asyncio.wait_for(self.channel.read_message(peer), timeout=timeout)
+        except asyncio.TimeoutError as e:
+            raise TimeoutError(f"sharded_p2p: timed out waiting for {typ!r} from {peer}") from e
+        if msg.get("type") != typ:
+            raise RuntimeError(f"sharded_p2p: expected {typ!r} from {peer}, got {msg.get('type')!r}")
+        return msg
 
     async def _wait_notif(self, peer: str, kind: bytes, sync: int, k: int, timeout: float) -> bytes:
         """Wait for side-channel notification ``(peer, kind, sync, k)``, parking others."""
         assert self.channel is not None
         key = (peer, kind, sync, k)
-        attempt = sync >> 32
         t0 = time.monotonic()
         has_async_wait = hasattr(self.channel, "wait_for_notif")
         while key not in self._notifs:
@@ -757,8 +823,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     else:
                         logger.warning(f"sharded_p2p: ignoring unknown notification {m[:16]!r} from {remote}")
                         continue
-                    if (sync_k[0] >> 32) < attempt:
-                        continue
                     self._notifs[(remote, m[:3], *sync_k)] = m
             if key in self._notifs:
                 break
@@ -769,17 +833,29 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         return self._notifs.pop(key)
 
     async def _wait_xfers_done(self, k: int, timeout: float) -> None:
-        """Wait for bucket ``k``'s WRITE + SNX tasks to complete."""
-        tasks = self._inflight.pop(k, None)
+        """Wait for bucket ``k``'s WRITE + SNX tasks to complete.
+
+        Keep task references tracked in ``_inflight`` until all tasks settle, and cancel/drain
+        remaining sibling tasks on timeout, transport error, or caller cancellation so no
+        orphaned DMA task outlives the wait.
+        """
+        tasks = self._inflight.get(k)
         if not tasks:
+            self._inflight.pop(k, None)
             return
         try:
             await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
-        except asyncio.TimeoutError as e:
+        except BaseException as e:
             for t in tasks:
                 if not t.done():
                     t.cancel()
-            raise TimeoutError("sharded_p2p: timed out waiting for P2P WRITE completion") from e
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if isinstance(e, asyncio.TimeoutError):
+                raise TimeoutError("sharded_p2p: timed out waiting for P2P WRITE completion") from e
+            raise
+        finally:
+            if self._inflight.get(k) is tasks:
+                self._inflight.pop(k, None)
 
     # ------------------------------------------------------------------ trainer side
     def _iter_export(self, engine):
@@ -938,7 +1014,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         """Send this rank's shards; metrics are returned on rank 0 only."""
         assert self.role == "trainer", f"send_weights called on role={self.role}"
         assert self.p2p is not None and self.channel is not None
-        self._sync_task = asyncio.current_task()
         t_start = time.time()
         S = self._next_sync_id(global_steps)
         gens = [self.peers[n] for n in self.peer_order]
@@ -957,10 +1032,15 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 g.shapes_key = (
                     local_shapes_key(rl.slices) if rl is not None and RANK_LOCAL in (rl.wire_formats or []) else None
                 )
+                self._layouts_by_digest[g.layout_digest] = (g.layout, g.owns, g.shapes_key)
             elif g.layout_digest != msg["layout_digest"]:
-                raise RuntimeError(
-                    f"sharded_p2p: generator {g.name} assumed a cached rollout layout this trainer does not have"
-                )
+                cached = self._layouts_by_digest.get(msg["layout_digest"])
+                if cached is None:
+                    raise RuntimeError(
+                        f"sharded_p2p: generator {g.name} assumed a cached rollout layout this trainer does not have"
+                    )
+                g.layout, g.owns, g.shapes_key = cached
+                g.layout_digest = msg["layout_digest"]
             g.known_digests = set(msg.get("known_digests", []))
             g.known_plan_key = msg.get("known_plan_key")
             hello_bytes += len(json.dumps(msg, default=str))
@@ -1030,8 +1110,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 self._named_need = self._named_staging_bytes()
             self._ensure_send_capacity(self._named_need)
 
-        attempt = self._attempt
-
         async def _write_and_notify(
             g_peer: _Peer,
             local_mem: Any,
@@ -1041,7 +1119,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         ) -> None:
             assert self.p2p is not None
             await self.p2p.write_ranges(local_mem, remote_region, ranges)
-            if self._attempt == attempt and self.channel is not None:
+            if self.channel is not None:
                 self.channel.send_notif(g_peer.name, snx)
 
         async def _flush(k: int, items: list[tuple[WriteSlice | BoxWriteSlice, torch.Tensor]]):
@@ -1232,14 +1310,92 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         async for name, weight in merge_weight_chunks(self._receive_chunks(global_steps), self.bucket_size):
             yield name, weight
 
-    async def _receive_chunks(self, global_steps: int | None):
-        assert self.role == "rollout", f"receive_weights called on role={self.role}"
+    @torch.no_grad()
+    async def receive_buckets(
+        self,
+        global_steps: int | None,
+        on_bucket: Callable[[list[tuple[str, torch.Tensor]]], None],
+    ) -> None:
+        """Receive weights bucket-by-bucket and invoke ``on_bucket`` synchronously before ACKing each slot.
+
+        Used by in-worker direct receivers (vLLM / SGLang WorkerProcs) so each ring slot
+        stays protected until ``on_bucket`` finishes copying into model parameters and device ops sync.
+        Multi-bucket tensors are merged into an independent staging buffer until complete.
+        """
+        assert self.role == "rollout", f"receive_buckets called on role={self.role}"
         assert self.channel is not None
-        self._sync_task = asyncio.current_task()
+        S, trainers, layout, num_buckets, owns, t_start = await self._receive_handshake(global_steps)
+        nb = self.num_buffers
+        total_bytes = total_params = 0
+        merge_bufs: dict[str, tuple[torch.Tensor, int]] = {}
+
+        for k in range(num_buckets):
+            slot = k % nb
+            buf = self.bufs[slot]
+            for t in trainers:
+                await self._wait_notif(t.name, b"SNX", S, k, self.notif_timeout_s)
+
+            batch: list[tuple[str, torch.Tensor]] = []
+            for cs in layout.slots_by_bucket[k]:
+                if not owns(cs.name):
+                    continue
+                entry = layout.entry_by_name[cs.name]
+                total_bytes += cs.chunk_size
+                total_params += 1
+                chunk = buf[cs.offset : cs.offset + cs.chunk_size]
+                full_bytes = entry.nbytes
+                if cs.chunk_offset == 0 and cs.chunk_size == full_bytes:
+                    tensor = chunk.view(entry.dtype).view(entry.shape)
+                    batch.append((cs.name, tensor))
+                else:
+                    if cs.name not in merge_bufs:
+                        merge_bufs[cs.name] = (
+                            torch.empty(full_bytes, dtype=torch.uint8, device=chunk.device),
+                            0,
+                        )
+                    dst, written = merge_bufs[cs.name]
+                    dst[cs.chunk_offset : cs.chunk_offset + cs.chunk_size].copy_(chunk)
+                    written += cs.chunk_size
+                    if written == full_bytes:
+                        merge_bufs.pop(cs.name)
+                        batch.append((cs.name, dst.view(entry.dtype).view(entry.shape)))
+                    else:
+                        merge_bufs[cs.name] = (dst, written)
+                    del dst
+
+            if batch:
+                on_bucket(batch)
+
+            platform = get_platform()
+            if platform.is_available():
+                platform.synchronize()
+            ack = b"ACK" + _ACK_HDR.pack(S, k)
+            for t in trainers:
+                self.channel.send_notif(t.name, ack)
+
+        if merge_bufs:
+            raise RuntimeError(f"sharded_p2p: incomplete multi-bucket tensors at end of sync {S}: {sorted(merge_bufs)}")
+
+        for t in trainers:
+            t.layout_digest = self._rollout_layout_digest
+        dt = time.time() - t_start
+        logger.info(
+            "sharded_p2p recv_buckets v=%s done in %.2fs (buckets=%d, params=%d, bytes=%.1fMB)",
+            S,
+            dt,
+            num_buckets,
+            total_params,
+            total_bytes / (1 << 20),
+        )
+
+    async def _receive_handshake(
+        self, global_steps: int | None
+    ) -> tuple[int, list[_Peer], BucketLayout, int, Callable[[str], bool], float]:
+        """Run the hello / sync / plan control handshake shared by ``_receive_chunks`` and ``receive_buckets``."""
+        assert self.channel is not None
         S = self._next_sync_id(global_steps)
         trainers = [self.peers[n] for n in self.peer_order]
         master = trainers[0].name
-        nb = self.num_buffers
         t_start = time.time()
 
         # 0. hello to every trainer, with the rollout layout unless this trainer is known to hold it
@@ -1292,7 +1448,15 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     raise RuntimeError(f"sharded_p2p: plan key mismatch from {t.name}")
                 t.plan_key = plan_key
 
-        # 3. buckets: wait for every trainer's SNX, yield, ACK
+        return S, trainers, layout, num_buckets, owns, t_start
+
+    async def _receive_chunks(self, global_steps: int | None) -> AsyncGenerator[tuple[TensorMeta, torch.Tensor], None]:
+        assert self.role == "rollout", f"receive_weights called on role={self.role}"
+        assert self.channel is not None
+        S, trainers, layout, num_buckets, owns, t_start = await self._receive_handshake(global_steps)
+        nb = self.num_buffers
+
+        # 3. buckets: wait for every trainer's SNX, yield views, synchronize, ACK
         total_bytes = total_params = 0
         for k in range(num_buckets):
             slot = k % nb
@@ -1314,9 +1478,9 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     offset=cs.offset,
                 )
                 yield meta, buf[cs.offset : cs.offset + cs.chunk_size]
-            # the consumer has copied bucket k out (BucketedWeightSender copies into its IPC buffer
-            # before asking for the next tensor); make those copies complete before handing the slot back.
-            # With cpu staging they are async H2D copies out of the pinned slot, so they need it too.
+            # the consumer has finished enqueuing copies out of bucket k (e.g. into an IPC buffer
+            # or model weights); make those copies complete before handing the slot back.
+            # With cpu staging they are async H2D copies out of the pinned slot, so they need synchronize() too.
             platform = get_platform()
             if platform.is_available():
                 platform.synchronize()

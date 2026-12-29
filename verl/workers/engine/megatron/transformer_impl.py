@@ -1127,19 +1127,26 @@ class MegatronEngine(BaseEngine):
         self._rollout_weight_quantizer = quantizer
 
     def _mcore_export_index(self):
-        """Build (once) the per-parameter delta export index: geometry specs and
-        form-B probes derived from the bridge's conversion tasks. See
-        :mod:`verl.workers.engine.megatron.utils.delta_export`."""
+        """Build the HF row index and retain each raw source for snapshots."""
         index = getattr(self, "_delta_export_index", None)
         if index is None:
             from .utils.delta_export import build_export_index
 
             assert self.peft_cls is None, "megatron delta_sharded does not support LoRA"
             self._delta_slot_cache: dict = {}
-            index = build_export_index(self.bridge, self.module, self._delta_slot_cache)
+            raw_index = []
+            index = build_export_index(self.bridge, self.module, self._delta_slot_cache, raw_index=raw_index)
+            self._raw_export_index = raw_index
             self._delta_export_index = index
             self._delta_export_by_name = {rec.megatron_name: rec for rec in index}
         return index
+
+    def _mcore_local_shards(self, *, raw: bool = False):
+        from .utils.delta_export import mcore_local_shards
+
+        load_megatron_model_to_gpu(self.module, load_grad=False)
+        index = self._mcore_export_index()
+        return mcore_local_shards(self._raw_export_index if raw else index, get_device_id())
 
     def get_per_tensor_param_shard(self, **kwargs):
         """Yield each rank's *local* mcore shard ``(name, local_flat_bf16,
@@ -1147,53 +1154,31 @@ class MegatronEngine(BaseEngine):
         comm-stubbed probe owns all shard geometry). Pure export, no side
         effects. Params owned by another pipeline stage yield an empty shard
         (zero-count lockstep rows; see the index builder)."""
-        load_megatron_model_to_gpu(self.module, load_grad=False)
-        index = self._mcore_export_index()
-
-        def _gen():
-            empty = torch.empty(0, dtype=torch.bfloat16, device=get_device_id())
-            for rec in index:
-                if rec.param is None:
-                    yield rec.megatron_name, empty, rec.spec
-                    continue
-                local = rec.param.data
-                if local.is_floating_point() and local.dtype != torch.bfloat16:
-                    local = local.to(torch.bfloat16)
-                yield rec.megatron_name, local.reshape(-1), rec.spec
-
-        return _gen(), None
-
-    def _hf_delta_entry(self, name, spec, place, lidx, lval):
-        """mcore's per-param entry builder: probe the bridge's own converter
-        (comm-stubbed copy -- real group sizes, gathers synthesized locally)
-        with NaN sentinels -- see
-        :func:`verl.workers.engine.megatron.utils.delta_export.mcore_hf_delta_entry`."""
-        from .utils.delta_export import mcore_hf_delta_entry
-
-        rec = self._delta_export_by_name[name]
-        return mcore_hf_delta_entry(rec, place, lidx, lval, self._delta_slot_cache)
+        return self._mcore_local_shards(raw=True), None
 
     def get_per_tensor_param_hf_shard(self, with_indices: bool = True):
         """Yield complete local shards converted into final HF coordinates.
-        ``with_indices=False`` yields ``hf_idx=None`` and skips the NaN probe
-        (cached source runs); values keep the ``with_indices=True`` order."""
+        ``with_indices=False`` reuses cached source runs where available;
+        values keep the ``with_indices=True`` order."""
         from .utils.delta_export import mcore_hf_shard_export
 
-        gen, _ = self.get_per_tensor_param_shard()
+        gen = self._mcore_local_shards()
         return mcore_hf_shard_export(
             gen, self._delta_export_by_name, self._delta_slot_cache, with_indices=with_indices
         ), None
 
     def get_per_tensor_param_delta_shard(self, **kwargs):
-        """Yield the delta engine's steady payloads -- FINAL HF-coordinate entries
-        per mcore parameter (see the FSDP engine's method of the same name for the
-        contract; MegatronEngine extends BaseEngine directly, so the thin wrapper
-        is repeated here). Requires a prior :meth:`prime_delta_snapshots` call."""
-        from ..utils import hf_delta_export
+        """Yield FINAL HF-coordinate deltas per parameter or declared fusion group.
+
+        Requires a prior :meth:`prime_delta_snapshots` call.
+        """
+        from .utils.delta_export import mcore_hf_delta_export
 
         self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
-        gen, _ = self.get_per_tensor_param_shard()
-        return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
+        gen = self._mcore_local_shards()
+        return mcore_hf_delta_export(
+            gen, self._delta_export_by_name, self._delta_slot_cache, self._delta_shard_snap
+        ), None
 
     def disable_adapter(self) -> ContextManager:
         return self.peft_cls.disable_adapter(self.module)

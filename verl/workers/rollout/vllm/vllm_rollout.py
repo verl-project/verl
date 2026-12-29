@@ -259,7 +259,6 @@ class ServerAdapter(BaseRollout):
             zmq_handle=self.zmq_handle,
             bucket_size_mb=bucket_size_mb,
             use_shm=self.use_shm,
-            expert_fragments=kwargs.get("expert_fragments", False),
         )
         await sender.async_send_weights(weights)
 
