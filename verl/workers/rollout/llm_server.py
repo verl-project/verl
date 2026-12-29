@@ -145,6 +145,10 @@ class LLMServerClient:
         # Balancer field declarations, queried lazily once.
         self._lb_require_acquire_fields: list[str] | None = None
         self._lb_require_release_fields: list[str] | None = None
+        # Server handles by ID. Fetched once from a standalone balancer, which
+        # returns (server_id, None) so that it does not leave one Ray borrow
+        # record per acquire (verl-project/verl#9652).
+        self._server_handles: dict[str, ray.actor.ActorHandle] = {}
 
     async def _acquire_server(self, request_id: str, **extra) -> tuple[str, ray.actor.ActorHandle]:
         # Atomic acquire: returns (server_id, handle) in one Ray RPC.
@@ -157,7 +161,14 @@ class LLMServerClient:
             self._lb_require_acquire_fields = list(acquire_fields)
             self._lb_require_release_fields = list(release_fields)
         fields = {name: extra[name] for name in self._lb_require_acquire_fields if name in extra}
-        return await self._load_balancer.acquire_server.remote(request_id=request_id, **fields)
+        server_id, server = await self._load_balancer.acquire_server.remote(request_id=request_id, **fields)
+        if server is None:
+            # Standalone balancer: borrow each handle once and keep it locally.
+            server = self._server_handles.get(server_id)
+            if server is None:
+                server = await self._load_balancer.get_server_handle.remote(server_id)
+                self._server_handles[server_id] = server
+        return server_id, server
 
     def _release_server(self, server_id: str, request_id: str | None = None) -> None:
         # Fire-and-forget: release is just a counter decrement, no need to await.
@@ -1092,8 +1103,24 @@ class LLMServerManager:
     # this actor's RPC methods ─────────────────────────────────────────────
 
     async def acquire_server(self, request_id: str, **extra) -> tuple[str, "ray.actor.ActorHandle"]:
-        """Sticky-session + least-inflight acquire: returns ``(server_id, handle)``."""
-        return self.global_load_balancer.acquire_server(request_id, **extra)
+        """Sticky-session + least-inflight acquire: returns ``(server_id, handle)``.
+
+        The embedded manager owns its servers, so returning the handle here is
+        safe. A standalone strategy returns ``(server_id, None)``; resolve the
+        handle locally for callers that still expect the tuple contract.
+        """
+        server_id, handle = self.global_load_balancer.acquire_server(request_id, **extra)
+        if handle is None:
+            handle = self.global_load_balancer.get_server_handle(server_id)
+        return server_id, handle
+
+    async def get_server_handle(self, server_id: str) -> "ray.actor.ActorHandle":
+        """Return the handle of a registered server.
+
+        Standalone clients fetch it once per server and cache it instead of
+        receiving a borrowed handle on every acquire.
+        """
+        return self.global_load_balancer.get_server_handle(server_id)
 
     async def release_server(self, server_id: str, request_id: str | None = None) -> None:
         """Release a server after a request completes."""

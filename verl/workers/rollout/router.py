@@ -45,7 +45,10 @@ class RequestLoadBalancer(Protocol):
                 declared fields are serialized into this RPC.
 
         Returns:
-            A ``(server_id, actor_handle)`` tuple.
+            A ``(server_id, actor_handle)`` tuple. A balancer that runs as a
+            standalone actor returns ``None`` for the handle; the caller then
+            fetches it once with ``get_server_handle(server_id)`` and caches
+            it, instead of leaving a Ray borrow record per acquire.
 
         Raises:
             RuntimeError: If no servers are available in the pool.
@@ -142,7 +145,11 @@ class GlobalRequestLoadBalancer:
     Subclasses may override :meth:`acquire_server` to take full control of routing.
 
     Key features:
-    - **Atomic acquire**: ``acquire_server()`` returns ``(server_id, handle)``
+    - **Atomic acquire**: ``acquire_server()`` returns ``(server_id, None)``.
+      The caller fetches the handle once with :meth:`get_server_handle` and
+      caches it. A standalone balancer that returned the handle on every
+      acquire left one Ray borrow record per call and grew without bound
+      (verl-project/verl#9652).
     - **Sticky Session**: Uses LRUCache to map request_id → server_id, ensuring
       multi-turn conversations route to the same server.
     - **Least-loaded Selection**: When no sticky session exists, selects the
@@ -168,14 +175,18 @@ class GlobalRequestLoadBalancer:
         self._request_id_to_server: LRUCache = LRUCache(maxsize=max_cache_size)
         self._full_determinism = full_determinism
 
-    def acquire_server(self, request_id: str) -> tuple[str, ray.actor.ActorHandle]:
+    def acquire_server(self, request_id: str) -> tuple[str, None]:
         """Acquire a server for the given request (sticky + least-loaded).
 
         Args:
             request_id: Request identifier for sticky session routing.
 
         Returns:
-            A tuple of ``(server_id, actor_handle)`` in a single atomic call.
+            A tuple of ``(server_id, None)`` in a single atomic call. The handle
+            is deliberately not returned: when the balancer is a standalone
+            actor, returning a handle it did not create leaves one Ray borrow
+            record per call. Callers fetch it once with
+            :meth:`get_server_handle` and cache it.
         """
         # Try sticky session first
         if request_id in self._request_id_to_server:
@@ -183,7 +194,7 @@ class GlobalRequestLoadBalancer:
             # Check if server is still in the active pool
             if server_id in self._inflight_requests:
                 self._inflight_requests[server_id] += 1
-                return server_id, self._servers[server_id]
+                return server_id, None
             # Server was removed, clear stale cache entry and re-select
             del self._request_id_to_server[request_id]
 
@@ -202,7 +213,15 @@ class GlobalRequestLoadBalancer:
             server_id = random.choice(candidates)
         self._request_id_to_server[request_id] = server_id
         self._inflight_requests[server_id] += 1
-        return server_id, self._servers[server_id]
+        return server_id, None
+
+    def get_server_handle(self, server_id: str) -> ray.actor.ActorHandle:
+        """Return the handle registered for ``server_id``.
+
+        Clients call this once per server and cache the result, so a standalone
+        balancer does not return a borrowed handle on every acquire.
+        """
+        return self._servers[server_id]
 
     def release_server(self, server_id: str, request_id: str | None = None) -> None:
         """Release a server after a request completes.
