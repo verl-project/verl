@@ -975,14 +975,14 @@ class DataProto:
 
     def unfold_column_chunks(self, n_split: int, split_keys: Optional[list[str]] = None):
         """Split along the second dim into `n_split`, unfold it to the first dim (batch dim)
-        Useful in passing grouped tensors that doesn't want to be shuffled in dataset.
-        keys not in split_keys are repeated to match the shape
-        Note that if the `split_keys` is not provided, it will repeat all the keys in the second dim.
+        Useful in passing grouped tensors that don't want to be shuffled in dataset.
+        Keys not in split_keys are repeated to match the shape.
+        If `split_keys` is not provided, all keys are repeated along the batch dimension without splitting.
         """
         if self.batch is not None:
             unfolded_batch = {}
             for key in self.batch.keys():
-                if key in split_keys if split_keys is not None else False:
+                if split_keys is not None and key in split_keys:
                     shape = list(self.batch[key].shape)
                     shape[0] = self.batch[key].shape[0] * n_split
                     shape[1] = self.batch[key].shape[1] // n_split
@@ -998,7 +998,7 @@ class DataProto:
 
         repeated_non_tensor_batch = {}
         for key, val in self.non_tensor_batch.items():
-            if key in split_keys:
+            if split_keys is not None and key in split_keys:
                 shape = list(val.shape)
                 shape[0] = val.shape[0] * n_split
                 shape[1] = val.shape[1] // n_split

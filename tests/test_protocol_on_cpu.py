@@ -724,6 +724,107 @@ def test_dataproto_unfold_column_chunks():
     assert ret.meta_info == {"name": "abc"}
 
 
+def test_dataproto_unfold_column_chunks_without_split_keys():
+    obs = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+    labels = ["a", "b"]
+    pairs = [["x", "y"], ["z", "w"]]
+    data = DataProto.from_dict(
+        tensors={"obs": obs},
+        non_tensors={"labels": labels, "pairs": pairs},
+        meta_info={"name": "abc"},
+    )
+
+    expect_obs = torch.tensor([[1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4], [5, 6, 7, 8], [5, 6, 7, 8], [5, 6, 7, 8]])
+    for split_keys in (None, [], ["missing"]):
+        ret = data.unfold_column_chunks(3, split_keys=split_keys)
+
+        assert torch.equal(ret.batch["obs"], expect_obs)
+        assert ret.batch.batch_size[0] == 6
+        assert ret.non_tensor_batch["labels"].tolist() == ["a", "a", "a", "b", "b", "b"]
+        assert ret.non_tensor_batch["pairs"].tolist() == [["x", "y"]] * 3 + [["z", "w"]] * 3
+        assert ret.non_tensor_batch["pairs"].shape == (6, 2)
+        assert ret.meta_info == {"name": "abc"}
+
+    # The source DataProto is not modified.
+    assert torch.equal(data.batch["obs"], obs)
+    assert data.non_tensor_batch["labels"].tolist() == labels
+    assert data.non_tensor_batch["pairs"].tolist() == pairs
+
+    batch_only = DataProto.from_dict(tensors={"obs": obs})
+    ret = batch_only.unfold_column_chunks(2)
+    assert torch.equal(ret.batch["obs"], torch.tensor([[1, 2, 3, 4], [1, 2, 3, 4], [5, 6, 7, 8], [5, 6, 7, 8]]))
+    assert ret.non_tensor_batch == {}
+
+
+def test_dataproto_unfold_column_chunks_non_tensor_only():
+    labels = ["a", "b"]
+    pairs = [["x", "y"], ["z", "w"]]
+    data = DataProto.from_dict(non_tensors={"labels": labels, "pairs": pairs}, meta_info={"name": "abc"})
+    assert data.batch is None
+
+    ret = data.unfold_column_chunks(2)
+    assert ret.batch is None
+    assert ret.non_tensor_batch["labels"].tolist() == ["a", "a", "b", "b"]
+    assert ret.non_tensor_batch["pairs"].tolist() == [["x", "y"], ["x", "y"], ["z", "w"], ["z", "w"]]
+    assert ret.non_tensor_batch["pairs"].shape == (4, 2)
+    assert ret.meta_info == {"name": "abc"}
+
+    ret = data.unfold_column_chunks(2, split_keys=["pairs"])
+    assert ret.batch is None
+    assert ret.non_tensor_batch["labels"].tolist() == ["a", "a", "b", "b"]
+    assert ret.non_tensor_batch["pairs"].tolist() == [["x"], ["y"], ["z"], ["w"]]
+    assert ret.non_tensor_batch["pairs"].shape == (4, 1)
+    assert ret.meta_info == {"name": "abc"}
+
+
+def test_dataproto_unfold_column_chunks_split_only_non_tensor():
+    obs = torch.tensor([[1, 2], [3, 4]])
+    labels = [["a1", "a2"], ["b1", "b2"]]
+    data = DataProto.from_dict(tensors={"obs": obs}, non_tensors={"labels": labels})
+
+    ret = data.unfold_column_chunks(2, split_keys=["labels"])
+
+    assert torch.equal(ret.batch["obs"], torch.tensor([[1, 2], [1, 2], [3, 4], [3, 4]]))
+    assert ret.non_tensor_batch["labels"].tolist() == [["a1"], ["a2"], ["b1"], ["b2"]]
+    assert ret.batch.batch_size[0] == 4
+
+
+def test_dataproto_unfold_column_chunks_multiple_non_tensor_split_keys():
+    ids = np.arange(6).reshape(2, 3)
+    scores = np.arange(6, dtype=np.float32).reshape(2, 3)
+    flags = np.array([[True, False, True], [False, True, False]])
+    labels = ["a", "b"]
+    data = DataProto.from_dict(non_tensors={"ids": ids, "scores": scores, "flags": flags, "labels": labels})
+    assert data.batch is None
+
+    ret = data.unfold_column_chunks(3, split_keys=["ids", "scores", "flags"])
+
+    assert ret.batch is None
+    assert ret.non_tensor_batch["ids"].tolist() == [[0], [1], [2], [3], [4], [5]]
+    assert ret.non_tensor_batch["ids"].dtype == ids.dtype
+    assert ret.non_tensor_batch["scores"].tolist() == [[0.0], [1.0], [2.0], [3.0], [4.0], [5.0]]
+    assert ret.non_tensor_batch["scores"].dtype == np.float32
+    assert ret.non_tensor_batch["flags"].tolist() == [[True], [False], [True], [False], [True], [False]]
+    assert ret.non_tensor_batch["flags"].dtype == bool
+    assert ret.non_tensor_batch["labels"].tolist() == ["a", "a", "a", "b", "b", "b"]
+
+
+def test_dataproto_unfold_column_chunks_single_split_identity():
+    obs = torch.tensor([[1, 2], [3, 4]])
+    pairs = [["x", "y"], ["z", "w"]]
+    data = DataProto.from_dict(tensors={"obs": obs}, non_tensors={"labels": ["a", "b"], "pairs": pairs})
+
+    ret = data.unfold_column_chunks(1)
+    assert torch.equal(ret.batch["obs"], obs)
+    assert ret.non_tensor_batch["labels"].tolist() == ["a", "b"]
+    assert ret.non_tensor_batch["pairs"].tolist() == pairs
+
+    ret = data.unfold_column_chunks(1, split_keys=["pairs"])
+    assert torch.equal(ret.batch["obs"], obs)
+    assert ret.non_tensor_batch["labels"].tolist() == ["a", "b"]
+    assert ret.non_tensor_batch["pairs"].tolist() == pairs
+
+
 def test_dataproto_chunk_after_index():
     data_len = 4
     obs = torch.randn(data_len, 4)
