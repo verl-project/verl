@@ -20,6 +20,7 @@ This trainer supports model-agonistic model initialization with huggingface
 
 import json
 import os
+import tempfile
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -902,6 +903,21 @@ class RayPPOTrainer:
         # we should create rollout at the end so that vllm can have a better estimation of kv cache memory
         self.actor_rollout_wg = all_wg[str(actor_role)]
         self.actor_rollout_wg.init_model()
+        rollout = self.config.actor_rollout_ref.rollout
+        check = rollout.get("checkpoint_engine", {})
+        self._fp8_reference = None
+        if check.get("fp8_reference_dir"):
+            if not (check.check_weight_update_equal and rollout.name == "vllm" and check.backend == "naive"):
+                raise ValueError("fp8_reference_dir requires vllm, naive backend and check_weight_update_equal")
+            if self.config.actor_rollout_ref.actor.strategy != "megatron":
+                raise ValueError("fp8_reference_dir requires Megatron")
+            self._fp8_reference = tempfile.TemporaryDirectory(dir=check.fp8_reference_dir, prefix="verl-fp8-")
+            try:
+                self.actor_rollout_wg.export_fp8_reference(self._fp8_reference.name)
+            except Exception:
+                self._fp8_reference.cleanup()
+                raise
+            check.fp8_reference_dir = self._fp8_reference.name
 
         if self.ref_in_actor:
             self.ref_policy_wg = self.actor_rollout_wg
@@ -1433,7 +1449,10 @@ class RayPPOTrainer:
         check_weight_update_equal = self.config.actor_rollout_ref.rollout.checkpoint_engine.get(
             "check_weight_update_equal", False
         )
-        if check_weight_update_equal and (getattr(self, "_restored_training_checkpoint", False) or self.global_steps > 0):
+        resumed = getattr(self, "_restored_training_checkpoint", False) or self.global_steps > 0
+        if check_weight_update_equal and resumed:
+            if getattr(self, "_fp8_reference", None) is not None:
+                self.actor_rollout_wg.discard_fp8_reference()
             # Preserve the startup policy: resumed runs sync without the diagnostic.
             print(
                 f"Skipping weight update check on a resumed run (global_steps={self.global_steps}): "
@@ -1449,6 +1468,13 @@ class RayPPOTrainer:
             )
         else:
             self.checkpoint_manager.update_weights(self.global_steps)
+
+        if getattr(self, "_fp8_reference", None) is not None:
+            self.config.actor_rollout_ref.rollout.checkpoint_engine.fp8_reference_dir = os.path.dirname(
+                self._fp8_reference.name
+            )
+            self._fp8_reference.cleanup()
+            self._fp8_reference = None
 
         current_epoch = self.global_steps // len(self.train_dataloader)
 
