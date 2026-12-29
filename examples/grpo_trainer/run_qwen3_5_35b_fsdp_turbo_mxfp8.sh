@@ -21,19 +21,26 @@ ref_micro_batch=2
 
 # With two 8-device nodes, ROLLOUT_TP=1 and ROLLOUT_DP=8 give two EP8
 # replicas. Set ROLLOUT_DP=16 to span both nodes with a single EP16 replica.
+# Training uses independent expert meshes. For EP4/eFSDP2 on 8 devices set
+# TRAIN_EP=4 TRAIN_EFSDP=2. Any remaining factor is expert data parallelism.
 nodes=${NNODES:-1}
 devices=${NPUS_PER_NODE:-8}
 rollout_tp=${ROLLOUT_TP:-1}
 rollout_dp=${ROLLOUT_DP:-$devices}
 train_ep=${TRAIN_EP:-$devices}
-for size in "$nodes" "$devices" "$rollout_tp" "$rollout_dp" "$train_ep"; do
+train_efsdp=${TRAIN_EFSDP:-1}
+for size in "$nodes" "$devices" "$rollout_tp" "$rollout_dp" "$train_ep" "$train_efsdp"; do
     [[ "$size" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid parallel size: $size" >&2; exit 2; }
 done
 world_size=$((nodes * devices))
 rollout_ep=$((rollout_tp * rollout_dp))
-if ((world_size % rollout_ep || world_size % train_ep || devices % rollout_tp ||
+if ((world_size % rollout_ep || world_size % (train_ep * train_efsdp) || devices % rollout_tp ||
     (devices % rollout_ep && rollout_ep % devices))); then
-    echo "Check training EP, rollout replica size, TP and per-node device alignment" >&2
+    echo "Check training EP x eFSDP, rollout replica size, TP and per-node device alignment" >&2
+    exit 2
+fi
+if ((train_ep == 1 && train_efsdp > 1)); then
+    echo "FSDPTurbo requires TRAIN_EP > 1 for a separate expert FSDP mesh" >&2
     exit 2
 fi
 
@@ -60,6 +67,10 @@ done
 for flag in "$opt" "$weight_cache" "$linear_cache" "$expert_cache"; do
     [[ "$flag" =~ ^[01]$ ]] || { echo "Expected 0 or 1, got $flag" >&2; exit 2; }
 done
+if (( (linear_cache || expert_cache) && (!opt || !weight_cache) )); then
+    echo "Pre-H2D lookup requires --mxfp8-opt 1 and --weight-cache 1" >&2
+    exit 2
+fi
 [[ "$TOTAL_STEPS" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive step count" >&2; exit 2; }
 [[ "$cache_bytes" =~ ^(null|[1-9][0-9]*)$ ]] || { echo "Expected null or a positive byte budget" >&2; exit 2; }
 export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-512}"
@@ -197,6 +208,7 @@ for role in actor ref; do
     TURBO_CONFIG+=(
         "++$turbo.distributed.fully_shard_parallel_size=$world_size"
         "++$turbo.distributed.expert_parallel_size=${train_ep}"
+        "++$turbo.distributed.expert_fully_shard_parallel_size=${train_efsdp}"
         "++$turbo.distributed.split_com_groups=True"
         "++$turbo.distributed.ulysses_parallel_size=1"
         "++$turbo.distributed.fsdp_plan.apply_modules={model.visual.blocks.\{*\}:{},model.visual.patch_embed:{},model.visual.pos_embed:{},model.language_model.embed_tokens:{},model.language_model.layers.\{*\}:{},lm_head:{}}"
