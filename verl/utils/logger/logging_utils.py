@@ -15,7 +15,10 @@
 import asyncio
 import logging
 import os
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 import torch
 
@@ -48,25 +51,50 @@ def log_to_file(string):
             f.write(string + "\n")
 
 
+def _read_prometheus_config(config_file: str) -> tuple[dict, list[str]]:
+    """Read the node's config and its distinct rollout targets in discovery order."""
+    import yaml
+
+    def read_list(section: dict, key: str, item_type: type) -> list:
+        items = section.get(key)
+        if items is None:
+            return []
+        if not isinstance(items, list) or not all(isinstance(item, item_type) for item in items):
+            raise ValueError(f"Expected {key} to be a list of {item_type.__name__} values")
+        return items
+
+    try:
+        with open(config_file, encoding="utf-8") as f:
+            config = yaml.safe_load(f)
+    except FileNotFoundError:
+        config = None
+
+    if config is not None and not isinstance(config, dict):
+        raise ValueError("Expected a mapping in the Prometheus configuration")
+    if not config:
+        config = {
+            "global": {"scrape_interval": "10s", "evaluation_interval": "10s"},
+            "scrape_configs": [
+                {"job_name": "ray", "file_sd_configs": [{"files": ["/tmp/ray/prom_metrics_service_discovery.json"]}]}
+            ],
+        }
+    existing_targets: list[str] = []
+    for scrape_config in read_list(config, "scrape_configs", dict):
+        if scrape_config.get("job_name") != "rollout":
+            continue
+        for group in read_list(scrape_config, "static_configs", dict):
+            existing_targets.extend(read_list(group, "targets", str))
+    return config, list(dict.fromkeys(existing_targets))
+
+
 def _get_rollout_targets(config_file: str, server_addresses: list[str]) -> list[str]:
-    """Merge new rollout server addresses into the existing Prometheus rollout targets."""
+    """Collect caller targets on a best-effort basis without overwriting unreadable files."""
     import yaml
 
     try:
-        with open(config_file) as f:
-            existing_config = yaml.safe_load(f) or {}
-    except (OSError, yaml.YAMLError):
-        existing_config = {}
-
-    existing_targets: list[str] = []
-    if isinstance(existing_config, dict):
-        for scrape_config in existing_config.get("scrape_configs", []):
-            if not isinstance(scrape_config, dict) or scrape_config.get("job_name") != "rollout":
-                continue
-            for static_config in scrape_config.get("static_configs", []):
-                if isinstance(static_config, dict):
-                    existing_targets.extend(static_config.get("targets", []))
-
+        _, existing_targets = _read_prometheus_config(config_file)
+    except (OSError, ValueError, yaml.YAMLError):
+        existing_targets = []
     return list(dict.fromkeys([*existing_targets, *server_addresses]))
 
 
@@ -79,25 +107,42 @@ def _write_rollout_prometheus_config(
     here, not on the caller's node: the caller can run on any node, and its own
     copy of the file knows nothing about the targets this node already scrapes.
     ``caller_targets`` are the rollout targets of the caller's copy, so nothing
-    known there is lost either.
+    known there is lost either. Keep the node's discovery paths, other scrape
+    jobs and labeled target groups intact. Serialize registrations across processes
+    and replace the file atomically so readers only see complete configurations.
     """
     import yaml
+    from filelock import FileLock
 
-    rollout_targets = _get_rollout_targets(config_path, [*server_addresses, *caller_targets])
-    prometheus_config_json = {
-        "global": {"scrape_interval": "10s", "evaluation_interval": "10s"},
-        "scrape_configs": [
-            {
-                "job_name": "ray",
-                "file_sd_configs": [{"files": ["/tmp/ray/prom_metrics_service_discovery.json"]}],
-            },
-            {"job_name": "rollout", "static_configs": [{"targets": rollout_targets}]},
-        ],
-    }
-    os.makedirs(os.path.dirname(config_path), exist_ok=True)
-    with open(config_path, "w") as f:
-        yaml.dump(prometheus_config_json, f, default_flow_style=False, indent=2)
-    return rollout_targets
+    # Resolve once so a symlink and its target use the same lock and the link survives replacement.
+    path = Path(config_path).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(f"{path}.lock"):
+        config, existing = _read_prometheus_config(str(path))
+        rollout_targets = list(dict.fromkeys([*existing, *server_addresses, *caller_targets]))
+        new_targets = rollout_targets[len(existing) :]
+        if not new_targets:
+            return rollout_targets
+
+        jobs = config.get("scrape_configs") or []
+        rollout = next((job for job in jobs if isinstance(job, dict) and job.get("job_name") == "rollout"), None)
+        if rollout is None:
+            rollout = {"job_name": "rollout"}
+            config["scrape_configs"] = [*jobs, rollout]
+        # Keep labels on their existing groups and avoid mutating YAML aliases shared with other jobs.
+        groups = rollout.get("static_configs") or []
+        rollout["static_configs"] = [*groups, {"targets": new_targets}]
+
+        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+        try:
+            with tmp:
+                yaml.safe_dump(config, tmp, sort_keys=False, allow_unicode=True)
+            if path.exists():
+                shutil.copymode(path, tmp.name)
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        return rollout_targets
 
 
 def _submit_prometheus_config_writes(config, server_addresses: list[str], caller_targets: list[str]) -> list:
