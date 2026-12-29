@@ -556,12 +556,14 @@ def test_critic_padding_lives_until_async_update_finishes(monkeypatch):
     assert not pending and len(batch) == 6
 
 
-def test_critic_warmup_reports_seqlen_when_old_log_probs_are_bypassed(monkeypatch):
+@pytest.mark.parametrize("step", [1, 2])
+def test_critic_warmup_reports_seqlen_when_old_log_probs_are_bypassed(monkeypatch, step):
     config = _minibatching_config()
     config.trainer.critic_warmup = 2
     config.algorithm = {"rollout_correction": {"bypass_mode": True}}
     config.actor_rollout_ref.rollout.temperature = 1.0
     trainer = _trainer(config)
+    trainer.global_steps = step
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
     batch = _batch([f"p{i}_0_0" for i in range(4)])
     batch.tags = [{"seq_len": length} for length in (10, 10, 20, 20)]
@@ -643,9 +645,8 @@ def test_window_helpers_preserve_boundaries_and_order_ends():
     assert [workloads[i] for i in single_rank[0][0]] == [10, 30, 40, 20]
 
 
-
-@pytest.mark.parametrize("warmup,expected_actor_steps", [(0, 8), (1, 7), (2, 6), (3, 5)])
-def test_critic_warmup_skips_exactly_n_actor_updates(monkeypatch, warmup, expected_actor_steps):
+@pytest.mark.parametrize("warmup", [0, 1, 2, 3, 8])
+def test_critic_warmup_skips_exactly_n_actor_updates(monkeypatch, warmup):
     config = _minibatching_config()
     config.trainer.critic_warmup = warmup
     config.algorithm = {"rollout_correction": {"bypass_mode": True}}
@@ -681,4 +682,3 @@ def test_critic_warmup_skips_exactly_n_actor_updates(monkeypatch, warmup, expect
         trainer._step_once(metrics={}, timing_raw={}, sample_batch_size=4)
 
     assert actor_steps == list(range(warmup + 1, total_steps + 1))
-    assert len(actor_steps) == expected_actor_steps
