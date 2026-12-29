@@ -246,7 +246,6 @@ case "${DEVICE}" in
     npu)
         ACTOR+=(
             actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4
-            actor_rollout_ref.actor.megatron.grad_offload=${ALL_OFFLOAD}
             actor_rollout_ref.actor.checkpoint.strict=False
             ++actor_rollout_ref.actor.megatron.override_transformer_config.attention_backend=auto
             +actor_rollout_ref.actor.megatron.override_transformer_config.moe_aux_loss_coeff=0.01

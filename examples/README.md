@@ -81,7 +81,7 @@ All run scripts follow the same shape:
 
 4. No deprecated Hydra knobs:
 
-   - `ppo_megatron_trainer.yaml` → use `actor_rollout_ref.actor.model_engine=megatron`.
+   - `ppo_megatron_trainer.yaml` → use `model_engine=megatron`.
    - `actor_rollout_ref.rollout.mode=async` → removed; async rollout is no
      longer selected this way in example scripts.
    - `actor_rollout_ref.hybrid_engine=True` → removed; the trainer now

@@ -63,7 +63,7 @@ MODEL=(
 
 ACTOR=(
     actor_rollout_ref.actor.strategy=megatron
-    actor_rollout_ref.actor.model_engine=megatron
+    model_engine=megatron
     actor_rollout_ref.actor.optim.lr=${actor_lr}
     actor_rollout_ref.actor.ppo_mini_batch_size=${ppo_mini_batch_size}
     actor_rollout_ref.actor.use_dynamic_bsz=True
