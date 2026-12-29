@@ -1,6 +1,6 @@
 # Dump and Audit Validation and Rollout Generations
 
-Last updated: 12/28/2026.
+Last updated: 12/29/2026.
 
 verl can write per-step validation and training rollout generations to local JSONL
 files through `trainer.validation_data_dir` and `trainer.rollout_data_dir`.
@@ -14,24 +14,31 @@ when launching `verl.trainer.main_ppo`:
 
 ```bash
 python3 -m verl.trainer.main_ppo \
+    trainer.resume_mode=disable \
     trainer.val_before_train=True \
     trainer.test_freq=10 \
     trainer.validation_data_dir=./val_dumps \
     trainer.rollout_data_dir=./rollout_dumps \
-    actor_rollout_ref.rollout.val_kwargs.n=8 \
+    actor_rollout_ref.rollout.val_kwargs.n=32 \
     actor_rollout_ref.rollout.val_kwargs.temperature=0.6 \
     ...
 ```
 
-- `trainer.val_before_train=True` dumps step `0.jsonl` before the first policy
-  update, giving a clean baseline from the initial checkpoint.
-- Setting `actor_rollout_ref.rollout.val_kwargs.n > 1` with non-zero
-  `temperature` samples multiple rollouts per validation prompt so you can
-  compute both single-sample accuracy and multi-sample metrics (`Maj@k` and
-  `pass@k`).
+- `trainer.val_before_train=True` with `trainer.resume_mode=disable` dumps step
+  `0.jsonl` before the first policy update, giving a clean baseline from the
+  initial checkpoint. When `trainer.resume_mode=auto` (the default) resumes
+  from an existing checkpoint, the initial validation dump is named
+  `<resumed_step>.jsonl` instead of `0.jsonl`.
+- Setting `actor_rollout_ref.rollout.val_kwargs.n=32` (or higher) with non-zero
+  `temperature` collects enough rollouts per validation prompt to estimate
+  `pass@1`, `Maj@k`, and an unclamped `pass@32` (`rlcheck` clamps `pass@32` to
+  `pass@n` when fewer than 32 samples are present, so smaller `n` such as `8`
+  limits both the reported `pass@32` and its regime diagnosis to `n` samples).
 
-At each step, verl writes `<step>.jsonl` where each line is a single generation
-record:
+At each step, verl writes `<step>.jsonl` asynchronously from a background
+thread; wait for the `Dumped generations to <path>` log message (or for the run
+to finish) before reading or converting a dump during training. Each line is a
+single generation record:
 
 ```json
 {
@@ -81,29 +88,55 @@ pip install "git+https://github.com/mynotwo/rlcheck.git"
 
 ### Convert verl JSONL Dumps to Grouped Prompt Records
 
-verl writes one JSON object per generation, whereas `rlcheck` reads one JSON
+verl writes one JSON object per trajectory, whereas `rlcheck` reads one JSON
 object per prompt with a `rollouts` list. Save the following snippet as
-`group_verl_dumps.py` to group a `<step>.jsonl` dump by `input` (skipping
-rows without `gts`):
+`group_verl_dumps.py` to keep only the final trajectory per session (matching
+verl's validation metrics for multi-output agent loops), drop `uid` (which is a
+per-run/per-trajectory key rather than a stable cross-checkpoint prompt ID),
+and group rows by `(input, str(gts))` while skipping rows without `gts`:
 
 ```python
 import json
 import sys
 from pathlib import Path
 
+
+def parse_trajectory_key(uid):
+    if not isinstance(uid, str):
+        return None
+    parts = uid.rsplit("_", 2)
+    if len(parts) != 3:
+        return None
+    try:
+        return parts[0], int(parts[1]), int(parts[2])
+    except ValueError:
+        return None
+
+
 src, dst = Path(sys.argv[1]), Path(sys.argv[2])
-grouped = {}
+sessions = {}
 with src.open(encoding="utf-8") as f:
-    for line in f:
+    for line_no, line in enumerate(f):
         if not line.strip():
             continue
         row = json.loads(line)
         if row.get("gts") is None:
             continue
-        key = row["input"]
-        if key not in grouped:
-            grouped[key] = {"prompt": key, "gold": str(row["gts"]), "rollouts": []}
-        grouped[key]["rollouts"].append(row["output"])
+        parsed = parse_trajectory_key(row.get("uid"))
+        if parsed is not None:
+            session_id = (parsed[0], parsed[1])
+            traj_idx = parsed[2]
+            if session_id not in sessions or traj_idx > sessions[session_id][0]:
+                sessions[session_id] = (traj_idx, row)
+        else:
+            sessions[("__row__", line_no)] = (0, row)
+
+grouped = {}
+for _, row in sessions.values():
+    key = (row["input"], str(row["gts"]))
+    if key not in grouped:
+        grouped[key] = {"prompt": key[0], "gold": key[1], "rollouts": []}
+    grouped[key]["rollouts"].append(row["output"])
 
 dst.write_text(
     "\n".join(json.dumps(v, ensure_ascii=False) for v in grouped.values()) + "\n",
@@ -121,10 +154,10 @@ python3 group_verl_dumps.py ./val_dumps/100.jsonl rl_step100.jsonl
 
 ### Run Single-Checkpoint and Paired Audits
 
-Verify the installation with the bundled 1-second sample audit:
+Verify the CLI installation:
 
 ```bash
-rlcheck demo
+rlcheck --help
 ```
 
 Inspect a base checkpoint before launching a long RL run:
@@ -140,10 +173,11 @@ random-reward control, or `--json report.json` to save structured metrics):
 rlcheck audit --base base_step0.jsonl --rl rl_step100.jsonl
 ```
 
-Example output on a synthetic 2-problem, 8-rollout-per-problem dump formatted with
-verl's `_write_generations` schema (where the base checkpoint hits correct
+Example output on a synthetic 2-problem, 8-rollout-per-problem dump formatted
+with verl's `_write_generations` schema (where the base checkpoint hits correct
 answers before runaway continuations and the RL checkpoint learns `####`
-stopping):
+stopping; because this toy dump has 8 rollouts per problem, `rlcheck` clamps the
+`p@32` row and regime diagnosis to `pass@8`):
 
 ```text
 rlcheck · Verifiable RL Audit
