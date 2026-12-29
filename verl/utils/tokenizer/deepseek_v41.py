@@ -503,6 +503,8 @@ def _extract_image_payload(block: dict[str, Any]) -> Any:
     Returns ``None`` when the block is a bare placeholder (``{"type": "image"}``)
     whose payload is supplied externally via ``images=[...]``.
     """
+    if block.get("image") is not None:
+        return block["image"]
     if block.get("type") == "image_url":
         image_url = block.get("image_url")
         if isinstance(image_url, str):
@@ -510,8 +512,6 @@ def _extract_image_payload(block: dict[str, Any]) -> Any:
         if isinstance(image_url, dict) and image_url.get("url"):
             return {"type": "image", "url": image_url["url"]}
         return None
-    if block.get("image") is not None:
-        return block["image"]
     for key in ("source", "url", "data", "bytes", "path"):
         if block.get(key) is not None:
             return {key: block[key]}

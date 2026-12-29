@@ -1784,6 +1784,108 @@ def test_deepseek_v41_does_not_duplicate_existing_assistant_eos():
     assert result.inserted_token_ids == []
 
 
+def test_deepseek_v41_vl_merge_context_preserves_bound_image_url_payloads():
+    """Bound PIL images on ``type='image_url'`` blocks must not be dropped or re-fetched
+    during incremental ``merge_context_tokens``."""
+    from PIL import Image
+
+    from verl.utils.tokenizer.deepseek_v41 import (
+        DEFAULT_IMAGE_TOKEN_ID,
+        EOS_TOKEN,
+        IMAGE_PLACEHOLDER,
+        DeepseekV41ImageProcessor,
+        DeepseekV41Processor,
+        _extract_image_payload,
+    )
+
+    class _MockV41VLTokenizer:
+        eos_token = EOS_TOKEN
+
+        def __init__(self):
+            self._vocab = {
+                EOS_TOKEN: 1,
+                IMAGE_PLACEHOLDER: DEFAULT_IMAGE_TOKEN_ID,
+            }
+
+        def convert_tokens_to_ids(self, token):
+            return self._vocab.get(token, -1)
+
+        def convert_ids_to_tokens(self, token_id):
+            for tok_str, tid in self._vocab.items():
+                if tid == token_id:
+                    return tok_str
+            return None
+
+        def encode(self, text, add_special_tokens=False):
+            tokens = []
+            i = 0
+            while i < len(text):
+                matched = False
+                for special, tid in self._vocab.items():
+                    if text.startswith(special, i):
+                        tokens.append(tid)
+                        i += len(special)
+                        matched = True
+                        break
+                if not matched:
+                    tokens.append(100 + ord(text[i]))
+                    i += 1
+            return tokens
+
+        def __call__(self, text, add_special_tokens=False, return_tensors=None, **kwargs):
+            return {"input_ids": self.encode(text, add_special_tokens=add_special_tokens)}
+
+    tok = _MockV41VLTokenizer()
+    proc = DeepseekV41Processor(image_processor=DeepseekV41ImageProcessor(), tokenizer=tok)
+    builder = DeepSeekV41VLContinuousTokenBuilder(tok, proc)
+
+    img1 = Image.new("RGB", (224, 224), color=(10, 20, 30))
+    img2 = Image.new("RGB", (224, 224), color=(40, 50, 60))
+    img3 = Image.new("RGB", (224, 224), color=(70, 80, 90))
+
+    # Plain image_url without bound "image" still extracts url payload.
+    assert _extract_image_payload({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}) == {
+        "type": "image",
+        "url": "https://example.com/a.png",
+    }
+    # Bound "image" takes precedence over image_url (both bare and URL-bearing blocks).
+    assert _extract_image_payload({"type": "image_url", "image": img1}) is img1
+    assert (
+        _extract_image_payload(
+            {"type": "image_url", "image_url": {"url": "https://nonexistent.invalid/a.png"}, "image": img2}
+        )
+        is img2
+    )
+
+    # Multi-turn merge_context_tokens with bare image_url and mixed image + URL-bearing image_url.
+    prev = [{"role": "user", "content": [{"type": "image_url"}, {"type": "text", "text": "describe"}]}]
+    init_ids = builder.build_initial_tokens(prev, images=[img1])
+    expected_per_image = init_ids.count(DEFAULT_IMAGE_TOKEN_ID)
+    assert expected_per_image > 1
+
+    prev_with_assistant = prev + [{"role": "assistant", "content": "a square"}]
+    runtime_ids = init_ids + tok.encode("a square" + EOS_TOKEN)
+
+    updated_bare = prev_with_assistant + [
+        {"role": "user", "content": [{"type": "image_url"}, {"type": "text", "text": "next"}]}
+    ]
+    res_bare = builder.merge_context_tokens(prev_with_assistant, updated_bare, runtime_ids, images=[img1, img2])
+    assert res_bare.token_ids[len(runtime_ids) :].count(DEFAULT_IMAGE_TOKEN_ID) == expected_per_image
+
+    updated_mixed = prev_with_assistant + [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image"},
+                {"type": "image_url", "image_url": {"url": "https://nonexistent.invalid/b.png"}},
+                {"type": "text", "text": "compare"},
+            ],
+        }
+    ]
+    res_mixed = builder.merge_context_tokens(prev_with_assistant, updated_mixed, runtime_ids, images=[img1, img2, img3])
+    assert res_mixed.token_ids[len(runtime_ids) :].count(DEFAULT_IMAGE_TOKEN_ID) == 2 * expected_per_image
+
+
 def test_unknown_family_fails_during_resolution():
     with pytest.raises(ValueError, match="Unknown Continuous Token model_family"):
         create_continuous_token_builder(_DummyTokenizer(), model_family="missing_custom_family")
