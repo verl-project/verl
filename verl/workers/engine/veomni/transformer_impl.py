@@ -158,6 +158,18 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
 class VeOmniEngine(FSDPEngine):
     _veomni_handles_position_ids = True
 
+    def _skip_external_input_ids_slice(self, is_vlm_model: bool) -> bool:
+        """Keep ``input_ids`` globally padded when VeOmni handles slicing later.
+
+        Context Parallel models receive globally padded ``input_ids`` &
+        ``position_ids`` and shard them internally; ``VL_TYPE2INDEX`` models
+        compute ``image_mask``/``video_mask`` on the global sequence before
+        ``OmniSequenceShardCollator`` slices ``input_ids`` under Ulysses SP.
+        """
+        ps = parallel_state.get_parallel_state()
+        config = getattr(getattr(self.module, "module", self.module), "config", None)
+        return is_vlm_model or ps.cp_enabled or (getattr(config, "model_type", None) in VL_TYPE2INDEX)
+
     def _apply_veomni_input_transforms(self, model_inputs: dict, micro_batch: TensorDict):
         """Apply VeOmni-specific input transforms shared by LM and value heads.
 
