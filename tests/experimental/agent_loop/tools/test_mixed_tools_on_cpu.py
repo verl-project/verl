@@ -245,6 +245,19 @@ def test_loader_is_safe_to_call_repeatedly(native_yaml_path, function_tool_py_pa
     assert runs[0]["search"] is not runs[1]["search"]
 
 
+@pytest.mark.parametrize("with_function_tools", [False, True])
+def test_duplicate_native_tool_names_raise(tmp_path, function_tool_py_path, with_function_tools):
+    """Both schemas would reach the prompt, but only the crawler would receive search calls."""
+    config = tmp_path / "tools.yaml"
+    config.write_text(_NATIVE_TOOL_YAML.replace("name: crawler", "name: search"))
+
+    with pytest.raises(ValueError, match=r"Duplicate native tool name 'search'.*tools\.yaml") as exc:
+        load_all_tools(str(config), function_tool_py_path if with_function_tools else None)
+
+    assert "tools[0]" in str(exc.value) and "tools[1]" in str(exc.value)
+    assert FUNCTION_TOOL_REGISTRY == {}
+
+
 def test_function_tool_name_collision_with_native_tool_raises(native_yaml_path, tmp_path):
     """A function tool sharing a name with a native tool must fail loudly."""
     colliding_path = tmp_path / "colliding.py"
