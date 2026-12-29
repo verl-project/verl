@@ -235,6 +235,37 @@ trainer:
   # the node is unavailable. Only meaningful with enable_placement.
   placement_pin_node_affinity: False
 
+  # Analytical auto-parallel: pick Megatron parallelism degrees from closed-form memory and
+  # divisibility constraints instead of hand-tuning them. No model is loaded and no probe run is
+  # launched, so this costs milliseconds. See verl/utils/auto_parallelization.py.
+  auto_parallel:
+
+    # Enable degree search. When false nothing in this section has any effect.
+    enabled: False
+
+    # Fraction of device memory the chosen configuration may use.
+    target_utilization: 0.9
+
+    # Extra headroom multiplier applied on top of the analytical estimate, covering fragmentation
+    # and the terms the formulas do not model.
+    safety_margin: 1.10
+
+    # "analytical" is the only mode that never loads weights; kept as a key so that a
+    # subprocess-probing mode can be added without a config break.
+    memory_check_mode: analytical
+
+    # "max_mp" prefers the largest TPxPPxCP that fits, which suits Megatron with a colocated
+    # vLLM rollout and is the safer choice when the estimate is imperfect. "max_dp" maximises
+    # data parallelism for throughput instead.
+    objective: max_mp
+
+    # Keep the parallelism degrees already in the config and only fill in what is unset.
+    respect_config_parallelism: False
+
+    # Megatron Core's DotProductAttention asserts CP==1; only enable this on stacks using
+    # TEDotProductAttention, or ref/actor init will fail.
+    allow_context_parallel: False
+
   # Save frequency (by iteration) for model checkpoints
   save_freq: -1
 
