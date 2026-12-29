@@ -11,15 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests of verl.utils.metric.deferred (deferred host scalars)."""
+"""Unit tests of verl.utils.logger.deferred (deferred host scalars)."""
 
 import math
 
 import pytest
 import torch
 
-from verl.utils.metric import utils as metric_utils
-from verl.utils.metric.deferred import (
+from verl.utils.logger import metric as metric_utils
+from verl.utils.logger.deferred import (
     DeferredScalar,
     active_scope,
     check,

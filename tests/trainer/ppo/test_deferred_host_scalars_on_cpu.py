@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The policy loss under verl.utils.metric.deferred.defer_host_scalars, on CPU.
+"""The policy loss under verl.utils.logger.deferred.defer_host_scalars, on CPU.
 
 verl's ppo_loss in bypass mode (token- and sequence-level rollout IS) is run eagerly and inside a deferral scope.
 The loss, the log-prob gradient, every metric value (Python type and bits) and any exception must be identical, and
@@ -33,8 +33,8 @@ from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_flatten
 
 from verl.trainer.config.algorithm import RolloutCorrectionConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.metric.deferred import defer_host_scalars
+from verl.utils.logger.deferred import defer_host_scalars
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import ActorConfig
 from verl.workers.config.actor import PolicyLossConfig
 from verl.workers.utils.losses import ppo_loss

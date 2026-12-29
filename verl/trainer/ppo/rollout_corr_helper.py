@@ -69,7 +69,7 @@ import torch
 import verl.utils.tensor.torch_functional as verl_F
 from verl.protocol import DataProto
 from verl.trainer.config.algorithm import RolloutCorrectionConfig
-from verl.utils.metric.deferred import active_scope, check, host_scalar
+from verl.utils.logger.deferred import active_scope, check, host_scalar
 
 # Safety bound to prevent numerical overflow/underflow when exponentiating
 # exp(20) ≈ 485 million (upper limit for stable weights), exp(-20) ≈ 2e-9 (lower limit)
