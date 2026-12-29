@@ -32,6 +32,7 @@ from verl.experimental.agent_loop.agent_loop import (
     _InternalAgentLoopOutput,
 )
 from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
+from verl.experimental.agent_loop.tool_agent_loop import AgentData
 from verl.utils.dataset.rl_dataset import RLHFDataset
 from verl.workers.rollout.replica import TokenOutput
 
@@ -574,3 +575,34 @@ async def test_agent_loop_pad_token_ids_empty_with_non_zero_pad_id():
     # attention_mask should be all zeros
     expected_attention_mask = torch.zeros((1, 8), dtype=torch.long)
     torch.testing.assert_close(result["attention_mask"], expected_attention_mask)
+
+
+@pytest.mark.parametrize(
+    ("turns", "expected"),
+    [
+        ([(12, 7, 4), (6, 0, 2)], (18, 7, 6)),
+        ([(0, 0, 0)], (0, 0, 0)),
+        ([(12, 7, 4), ()], None),
+        ([(), (12, 7, 4)], None),
+        ([(12, 7, 4), (), (6, 3, 2)], None),
+        ([(12, 7), (6, 3, 2)], None),
+        ([(12, 7, 4), (6, None, 2)], None),
+    ],
+)
+def test_tool_agent_requires_complete_spec_decode_counters_on_every_turn(turns, expected):
+    agent = AgentData([], [], [], None, None, {}, "request", {})
+    keys = ("spec_num_draft_tokens", "spec_num_accepted_tokens", "spec_num_verify_steps")
+    for turn in turns:
+        agent.update_rollout_fields(dict(zip(keys, turn, strict=False)))
+        agent.assistant_turns += 1
+    assert agent.extra_fields == (dict(zip(keys, expected, strict=True)) if expected else {})
+
+
+def test_missing_spec_decode_counters_preserve_other_rollout_fields():
+    agent = AgentData([], [], [], None, None, {}, "request", {})
+    agent.update_rollout_fields({})
+    agent.assistant_turns += 1
+    agent.update_rollout_fields({"max_global_steps": 1, "session": "first", "spec_num_draft_tokens": 12})
+    agent.assistant_turns += 1
+    agent.update_rollout_fields({"max_global_steps": 2, "session": "second"})
+    assert agent.extra_fields == {"max_global_steps": 2, "session": "first"}
