@@ -74,7 +74,6 @@ from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_sampled_logprobs,
     validate_topk_logprob_request,
 )
-from verl.workers.rollout.vllm.utils.spec_decode import extract_spec_decode_counters
 from verl.workers.rollout.vllm.utils.vllm_utils import (
     VLLM_LORA_INT_ID,
     VLLM_LORA_NAME,
@@ -100,8 +99,6 @@ _VERL_MANAGED_VLLM_ARGS = {
     "enable_tower_connector_lora": "actor_rollout_ref.model.lora",
     "enable_return_routed_experts": "rollout.enable_rollout_routing_replay",
 }
-
-_HAS_REQUEST_SPEC_METRICS = "per_request_spec_decode_metrics" in inspect.signature(AsyncEngineArgs).parameters
 
 # Max wait for admissions already past the submission gate to reach the engine.
 _GATE_BARRIER_TIMEOUT_S = 60.0
@@ -489,10 +486,10 @@ class vLLMHttpServer:
                 args["served_model_name"] = served_model_name
 
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            if not _HAS_REQUEST_SPEC_METRICS:
-                # Older vLLM needs engine logging for the Prometheus fallback.
-                args["disable_log_stats"] = False
-            elif "per-request-spec-decode-metrics" not in args:
+            if (
+                "per_request_spec_decode_metrics" in inspect.signature(AsyncEngineArgs).parameters
+                and "per-request-spec-decode-metrics" not in args
+            ):
                 args.setdefault("per_request_spec_decode_metrics", "summary")
             args["speculative_config"] = build_mtp_speculative_config(
                 self.config.mtp.method,
@@ -929,9 +926,13 @@ class vLLMHttpServer:
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            counters = extract_spec_decode_counters(final_res)
-            extra_fields.update(counters)
-            if not counters and stop_reason != "aborted" and not self._warned_missing_spec_decode_stats:
+            stats = getattr(final_res.outputs[0], "spec_decode_metrics", None)
+            if stats is not None:
+                summary = stats.to_dict()
+                extra_fields["spec_num_draft_tokens"] = summary["num_draft_tokens"]
+                extra_fields["spec_num_accepted_tokens"] = summary["num_accepted_draft_tokens"]
+                extra_fields["spec_num_verify_steps"] = summary["num_spec_steps"]
+            elif stop_reason != "aborted" and not self._warned_missing_spec_decode_stats:
                 logger.warning("vLLM returned no per-request speculative decoding statistics.")
                 self._warned_missing_spec_decode_stats = True
         output = TokenOutput(
@@ -1142,24 +1143,6 @@ class vLLMHttpServer:
             return
         await self.engine.wake_up(tags=["kv_cache"])
         await self._reset_prefix_cache()
-
-    async def get_spec_decode_counters(self) -> tuple[int, int, int] | None:
-        """Read cumulative drafts, accepts and verify steps on older vLLM engines."""
-        if _HAS_REQUEST_SPEC_METRICS or self._disaggregation_role != "null":
-            return None
-        try:
-            prom = self._prometheus_logger.spec_decoding_prom
-            totals = []
-            for name in ("num_draft_tokens", "num_accepted_tokens", "num_drafts"):
-                counters = getattr(prom, f"counter_spec_decode_{name}")
-                values = self._prometheus_values(counters, f"vllm:spec_decode_{name}_total")
-                if not values:
-                    return None
-                totals.append(int(sum(values)))
-            return tuple(totals)
-        except (AttributeError, RuntimeError):
-            logger.warning("vLLM speculative decoding counters unavailable", exc_info=True)
-            return None
 
     async def snapshot(self) -> dict[str, Any]:
         """Return live KV-cache and scheduler queue observations.

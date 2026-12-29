@@ -117,8 +117,6 @@ class PPOTrainer(ABC):
         config: DictConfig from yaml config file.
     """
 
-    _spec_decode_servers: tuple = ()
-
     def __init__(self, config: DictConfig):
         self.config = config
         self.checkpoint_callback = build_checkpoint_callback(config)
@@ -396,10 +394,6 @@ class PPOTrainer(ABC):
         self._load_checkpoint()
         ray.get(pending_pools)
 
-        if self._rollout_mtp_enabled() and self.config.actor_rollout_ref.rollout.name == "vllm":
-            registry = ray.get(self.llm_server_manager.get_server_registry.remote())
-            self._spec_decode_servers = tuple(registry.values())
-
         logger.info("all initialize finished, ready to fit")
 
     def _start_pools_before_trainer_init(self) -> list:
@@ -556,7 +550,6 @@ class PPOTrainer(ABC):
 
             # 1. perform rollout and actor/critic training
             with marked_timer("step", self.timing_raw):
-                spec_start = self._snapshot_spec_decode_counters()
                 self.on_step_begin()
 
                 self._start_profiling()
@@ -572,8 +565,6 @@ class PPOTrainer(ABC):
                     # Read everything later stages need, then release the trained batch so checkpoints of the
                     # TransferQueue only hold untrained data.
                     metric_data = self._fetch_metric_data(batch)
-                    if spec_start is not None and metric_data["spec_decode"][0] is None:
-                        metrics.update(self._spec_decode_window_metrics(spec_start))
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
                     if rollout_data_dir:
                         self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
@@ -1921,37 +1912,6 @@ class PPOTrainer(ABC):
 
         return batch
 
-    def _rollout_mtp_enabled(self) -> bool:
-        mtp = self.config.actor_rollout_ref.rollout.get("mtp")
-        return mtp is not None and mtp.enable and mtp.enable_rollout
-
-    def _snapshot_spec_decode_counters(self) -> np.ndarray | None:
-        """Keep one row per server so counter resets cannot cancel across replicas."""
-        if not self._spec_decode_servers:
-            return None
-        try:
-            counters = ray.get(
-                [server.get_spec_decode_counters.remote() for server in self._spec_decode_servers], timeout=5
-            )
-        except ray.exceptions.RayError:
-            logger.warning("Failed to read vLLM speculative decoding counters", exc_info=True)
-            return None
-        if any(row is None for row in counters):
-            # Native request metrics or unsupported counters. Stop polling these servers.
-            self._spec_decode_servers = ()
-            return None
-        return np.asarray(counters)
-
-    def _spec_decode_window_metrics(self, start: np.ndarray) -> dict:
-        """Use engine totals only when the batch lacks per-request statistics."""
-        end = self._snapshot_spec_decode_counters()
-        if end is None or (end < start).any():
-            return {}
-        drafts, accepts, verifies = (end - start).sum(axis=0)
-        if not drafts or not verifies or accepts > drafts:
-            return {}
-        return compute_spec_decode_metrics([drafts], [accepts], [verifies])
-
     def _fetch_metric_data(self, batch: KVBatchMeta) -> dict:
         """Collect the TransferQueue fields ``_compute_metrics`` needs, before the batch is cleared."""
         fields = [
@@ -1980,7 +1940,8 @@ class PPOTrainer(ABC):
 
         # Only fetch speculative decoding stats when rollout writes them.
         spec_drafts = spec_accepts = spec_verifies = None
-        if self._rollout_mtp_enabled():
+        mtp_config = getattr(self.config.actor_rollout_ref.model, "mtp", None)
+        if mtp_config is not None and mtp_config.enable and mtp_config.enable_rollout:
             spec_data = tq.kv_batch_get(
                 keys=batch.keys,
                 partition_id=batch.partition_id,

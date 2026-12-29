@@ -2,7 +2,7 @@
 
 **Author**: `https://github.com/meituan-search`
 
-Last updated: 12/28/2026
+Last updated: 08/11/2026
 
 ## 1. Scope of Support
 
@@ -33,11 +33,7 @@ The MTP training process can be flexibly controlled through the following config
 | MTP Parameter-Only Training | `enable=True`<br>`enable_train=True`<br>`detach_encoder=True`                                                                                                                                                                                                                                      | Freeze the Encoder layer, update only MTP module parameters, MTP Loss applies only to MTP parameters |
 | MTP Accelerated Rollout | 1. vLLM configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`method="mtp"`<br>`num_speculative_tokens=1`<br>2. SGLang configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`speculative_algorithm="EAGLE"`<br>`speculative_num_steps=2`<br>`speculative_eagle_topk=2`<br>`speculative_num_draft_tokens=4` | Achieve inference acceleration during the Rollout phase based on MTP                      |
 
-### Rollout acceptance metrics
-
-When `actor_rollout_ref.rollout.mtp.enable` and `enable_rollout` are true, Trainer V1 logs `rollout/spec_accept_rate` (accepted drafts / proposed drafts) and `rollout/spec_accept_length` (1 + accepted drafts / verification steps). Training MTP can stay disabled.
-
-verl requests `summary` automatically on supported vLLM versions. It averages per-request ratios, counting only reported segments after a resume. On older vLLM, verl enables engine logging and falls back to ratios of Prometheus counter deltas over the training step. In async training, this window can include requests from other batches.
+With MTP accelerated rollout enabled, verl requests `summary` by default on vLLM engines that support `per_request_spec_decode_metrics`. Trainer V1 logs the mean per-response acceptance rate (`rollout/spec_accept_rate`) and acceptance length (`rollout/spec_accept_length`) when the batch has request statistics.
 
 ## 3. Experimental Results
 
