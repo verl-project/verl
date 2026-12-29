@@ -27,7 +27,6 @@ Environment overrides:
 
 import asyncio
 import os
-import sys
 
 import pytest
 import ray
@@ -60,29 +59,15 @@ def _make_config(mode):
     return config
 
 
-def _record_cached_tokens(server):
-    # verl's SGLang server does not surface cached_tokens, so record it from the engine output.
-    tokenizer_manager = server.tokenizer_manager
-    original = tokenizer_manager.generate_request
-    server.recorded_cached_tokens = []
-
-    async def generate_request(obj, request=None):
-        async for output in original(obj, request):
-            server.recorded_cached_tokens.append(output["meta_info"].get("cached_tokens", 0))
-            yield output
-
-    tokenizer_manager.generate_request = generate_request
-
-
 def _cached_tokens(handle, request_id):
-    ray.get(
+    output = ray.get(
         handle.generate.remote(
             prompt_ids=PROMPT_IDS,
             sampling_params={"temperature": 0.0, "max_tokens": 4},
             request_id=request_id,
         )
     )
-    return ray.get(handle.__ray_call__.remote(lambda server: server.recorded_cached_tokens[-1]))
+    return output.extra_fields["num_cached_tokens"]
 
 
 @pytest.mark.parametrize("mode", ["reset", "salt"])
@@ -98,9 +83,6 @@ def test_salt_isolates_sglang_prefix_cache(mode):
         )
         asyncio.run(replica.init_standalone())
         handle = replica._server_handle
-        # Ship the recorder by value: the server's worker cannot import this test module.
-        ray.cloudpickle.register_pickle_by_value(sys.modules[__name__])
-        ray.get(handle.__ray_call__.remote(_record_cached_tokens))
 
         ray.get(handle.set_global_steps.remote(1))
         assert _cached_tokens(handle, "v1-first") == 0
