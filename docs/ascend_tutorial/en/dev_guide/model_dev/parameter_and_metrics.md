@@ -440,13 +440,13 @@ The following parameters exist only in the FSDP solution (`_generated_ppo_traine
 | `actor_rollout_ref.actor.fsdp_config.reshard_after_forward` | `true` | Whether to reshard after the forward pass |
 | `actor_rollout_ref.actor.fsdp_config.fsdp_size` | `-1` | FSDP group size; -1 indicates global |
 | `actor_rollout_ref.actor.fsdp_config.forward_prefetch` | `false` | Whether to prefetch forward parameters |
-| `actor_rollout_ref.actor.fsdp_config.model_dtype` | `fp32` | Model computation data type |
+| `actor_rollout_ref.actor.fsdp_config.model_dtype` | `fp32` | Model storage data type, which the optimizer updates; keep `fp32` for training |
 | `actor_rollout_ref.actor.fsdp_config.use_orig_params` | `false` | Whether to use original parameters |
 | `actor_rollout_ref.actor.fsdp_config.seed` | `42` | Random seed |
 | `actor_rollout_ref.actor.fsdp_config.full_determinism` | `false` | Whether to enable full determinism |
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | `false` | Whether to perform forward computation only (false for Actor) |
 | `actor_rollout_ref.actor.fsdp_config.strategy` | `fsdp` | Strategy type |
-| `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | Model storage data type |
+| `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | Model computation data type (mixed precision) |
 | `actor_rollout_ref.rollout.layered_summon` | `false` | Whether to enable layered summon (FSDP strategy only) |
 
 #### 1.2.3 Reference FSDP Engine Configuration

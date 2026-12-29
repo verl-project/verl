@@ -515,6 +515,21 @@ class FSDPEngine(BaseEngine):
 
         optimizer = build_optimizer(module.parameters(), self.optimizer_config)
 
+        # torch.optim keeps no fp32 copy of the weights. At the learning rates of RL (1e-6 to 1e-5) a step is less
+        # than half the bf16 spacing of most weights, so it rounds back to the old value, at every step.
+        if (
+            self.rank == 0
+            and self.optimizer_config.optimizer_impl == "torch.optim"
+            and any(p.requires_grad and p.dtype == torch.bfloat16 for p in module.parameters())
+        ):
+            lr = self.optimizer_config.lr
+            logger.warning(
+                "The trained parameters are stored in bf16 and torch.optim keeps no fp32 copy: a step of about "
+                f"lr={lr} is rounded away on every weight above {4 * lr / torch.finfo(torch.bfloat16).eps:.0e}. "
+                "Prefer model_dtype=fp32, the forward still runs in mixed precision. If memory does not allow it, "
+                "see bf16_stochastic_round in verl/trainer/config/optim/fsdp.yaml."
+            )
+
         return optimizer
 
     def _build_lr_scheduler(self, optimizer):

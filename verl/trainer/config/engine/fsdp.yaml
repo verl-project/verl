@@ -29,7 +29,8 @@ fsdp_size: -1
 # before the current forward computation.
 forward_prefetch: False
 
-# model dtype of fsdp
+# dtype the parameters are stored in; the forward runs in mixed_precision.param_dtype (bf16) either way.
+# Keep fp32 for training: the optimizer updates these parameters, and bf16 rounds small updates away.
 model_dtype: fp32
 
 # Whether to use original parameters in fsdp. Only avaiable in fsdp1

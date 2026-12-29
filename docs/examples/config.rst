@@ -804,7 +804,9 @@ Most parameters for Model are similar to Reward Model.
 - ``fsdp_config``
 
   - ``model_dtype``: Model parameters type, default to ``fp32``.
-    Support: ``bf16``, ``fp16``, ``fp32``.
+    Support: ``bf16``, ``fp16``, ``fp32``. Keep ``fp32`` for training: the
+    optimizer updates the parameters in this type, and ``bf16`` rounds small
+    updates away. The forward runs in mixed precision either way.
   - ``cpu_offload``: Whether to enable CPU offloading for FSDP. If True,
     the offload_params will be used as argument.
   - ``offload_params``: Whether to offload parameters to CPU

@@ -440,13 +440,13 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 | `actor_rollout_ref.actor.fsdp_config.reshard_after_forward` | `true` | 前向计算后是否重新分片 |
 | `actor_rollout_ref.actor.fsdp_config.fsdp_size` | `-1` | FSDP组大小，-1表示全局 |
 | `actor_rollout_ref.actor.fsdp_config.forward_prefetch` | `false` | 是否预取前向参数 |
-| `actor_rollout_ref.actor.fsdp_config.model_dtype` | `fp32` | 模型计算数据类型 |
+| `actor_rollout_ref.actor.fsdp_config.model_dtype` | `fp32` | 模型存储数据类型，优化器在此类型上更新参数；训练时请保持 `fp32` |
 | `actor_rollout_ref.actor.fsdp_config.use_orig_params` | `false` | 是否使用原始参数 |
 | `actor_rollout_ref.actor.fsdp_config.seed` | `42` | 随机种子 |
 | `actor_rollout_ref.actor.fsdp_config.full_determinism` | `false` | 是否启用完全确定性 |
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | `false` | 是否仅前向计算（Actor为false） |
 | `actor_rollout_ref.actor.fsdp_config.strategy` | `fsdp` | 策略类型 |
-| `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | 模型存储数据类型 |
+| `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | 模型计算数据类型（混合精度） |
 | `actor_rollout_ref.rollout.layered_summon` | `false` | 是否启用分层召唤（仅 FSDP 方案） |
 
 #### 1.2.3 Reference FSDP引擎配置
