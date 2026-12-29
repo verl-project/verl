@@ -379,11 +379,14 @@ class vLLMPDReplica(vLLMReplica):
         if not endpoint_specs:
             return {}
 
+        async def _collect(server: ActorHandle) -> tuple[Any, float]:
+            raw = await server.get_telemetry_snapshot.remote()
+            return raw, time.monotonic()
+
         results = await asyncio.gather(
-            *[server.get_telemetry_snapshot.remote() for _, _, server in endpoint_specs],
+            *[_collect(server) for _, _, server in endpoint_specs],
             return_exceptions=True,
         )
-        observed_at = time.monotonic()
         snapshots: dict[str, EndpointTelemetry] = {}
         for (server_id, role, _), result in zip(endpoint_specs, results, strict=True):
             if isinstance(result, BaseException):
@@ -391,12 +394,13 @@ class vLLMPDReplica(vLLMReplica):
                     raise result
                 logger.debug("Skipping telemetry snapshot for %s (%s): %s", server_id, role, result)
                 continue
-            if result is None:
+            raw_snapshot, observed_at = result
+            if raw_snapshot is None:
                 continue
             snapshots[server_id] = EndpointTelemetry.from_raw_snapshot(
                 server_id=server_id,
                 role=role,
-                raw=result,
+                raw=raw_snapshot,
                 observed_at_monotonic=observed_at,
             )
         return snapshots

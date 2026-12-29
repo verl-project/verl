@@ -78,6 +78,30 @@ class _FakePrometheusMetric:
         return [SimpleNamespace(samples=samples)]
 
 
+def _import_under_stubs(
+    monkeypatch: pytest.MonkeyPatch,
+    stubs: dict[str, ModuleType],
+    target_modules: tuple[str, ...],
+) -> tuple[ModuleType, ...]:
+    """Import ``target_modules`` under temporary ``sys.modules`` stubs.
+
+    Ensures teardown restores pre-existing cached modules and removes every
+    module newly imported while stubs are active (including transitive imports
+    bound to stubbed symbols).
+    """
+    preexisting = set(sys.modules)
+    for name, mod in stubs.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    for name in target_modules:
+        if name in preexisting:
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    loaded = tuple(importlib.import_module(name) for name in target_modules)
+    for name in set(sys.modules) - preexisting - set(stubs):
+        mod = sys.modules.pop(name)
+        monkeypatch.setitem(sys.modules, name, mod)
+    return loaded
+
+
 def _import_vllm_classes(monkeypatch):
     """Import vLLMHttpServer and vLLMPDReplica with real vllm if installed, else minimal stubs."""
     try:
@@ -156,12 +180,14 @@ def _import_vllm_classes(monkeypatch):
     stubs["vllm.v1.engine.exceptions"].EngineDeadError = _EngineDeadError
     stubs["vllm.v1.metrics.loggers"].PrometheusStatLogger = _PrometheusStatLogger
 
-    for name, mod in stubs.items():
-        monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.delitem(sys.modules, "verl.workers.rollout.vllm.vllm_async_server", raising=False)
-    monkeypatch.delitem(sys.modules, "verl.workers.rollout.vllm.vllm_pd_replica", raising=False)
-    vllm_server_mod = importlib.import_module("verl.workers.rollout.vllm.vllm_async_server")
-    vllm_pd_mod = importlib.import_module("verl.workers.rollout.vllm.vllm_pd_replica")
+    vllm_server_mod, vllm_pd_mod = _import_under_stubs(
+        monkeypatch,
+        stubs,
+        (
+            "verl.workers.rollout.vllm.vllm_async_server",
+            "verl.workers.rollout.vllm.vllm_pd_replica",
+        ),
+    )
     return vllm_server_mod.vLLMHttpServer, vllm_pd_mod.vLLMPDReplica
 
 
@@ -431,12 +457,14 @@ def _import_sglang_classes(monkeypatch):
     stubs["sglang.srt.managers.tokenizer_manager"].ServerStatus = SimpleNamespace(Up="Up")
     stubs["sglang.srt.server_args"].ServerArgs = object
 
-    for name, mod in stubs.items():
-        monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.delitem(sys.modules, "verl.workers.rollout.sglang.async_sglang_server", raising=False)
-    monkeypatch.delitem(sys.modules, "verl.workers.rollout.sglang.sglang_pd_replica", raising=False)
-    sglang_server_mod = importlib.import_module("verl.workers.rollout.sglang.async_sglang_server")
-    sglang_pd_mod = importlib.import_module("verl.workers.rollout.sglang.sglang_pd_replica")
+    sglang_server_mod, sglang_pd_mod = _import_under_stubs(
+        monkeypatch,
+        stubs,
+        (
+            "verl.workers.rollout.sglang.async_sglang_server",
+            "verl.workers.rollout.sglang.sglang_pd_replica",
+        ),
+    )
     return sglang_server_mod.SGLangHttpServer, sglang_pd_mod.SGLangPDReplica
 
 
@@ -570,3 +598,73 @@ def test_sglang_pd_replica_get_endpoint_snapshots_per_role_and_partial_failure(m
             await rep.get_endpoint_snapshots()
 
     asyncio.run(_run())
+
+
+def test_pd_replica_timestamps_each_endpoint_on_arrival(monkeypatch):
+    _, vLLMPDReplica = _import_vllm_classes(monkeypatch)
+    _, SGLangPDReplica = _import_sglang_classes(monkeypatch)
+
+    class _DelayedServerActor:
+        def __init__(self, payload: dict[str, float | int], delay_s: float):
+            self._payload = payload
+            self._delay_s = delay_s
+            self.get_telemetry_snapshot = SimpleNamespace(remote=self._remote)
+
+        async def _remote(self):
+            if self._delay_s > 0:
+                await asyncio.sleep(self._delay_s)
+            return self._payload
+
+    async def _assert_per_endpoint_timestamps(rep, prefill_addr: str, decode_addr: str):
+        snaps = await rep.get_endpoint_snapshots()
+        prefill_snap = snaps[prefill_addr]
+        decode_snap = snaps[decode_addr]
+        assert decode_snap.observed_at_monotonic - prefill_snap.observed_at_monotonic >= 0.02
+        # At decode arrival time with a 15ms TTL, the earlier prefill result must already be stale.
+        assert prefill_snap.is_stale(now_monotonic=decode_snap.observed_at_monotonic, ttl_s=0.015) is True
+        assert decode_snap.is_stale(now_monotonic=decode_snap.observed_at_monotonic, ttl_s=0.015) is False
+
+    async def _run():
+        vllm_rep = object.__new__(vLLMPDReplica)
+        vllm_rep._prefill_server_addresses = ["10.0.0.1:8001"]
+        vllm_rep._prefill_servers = [
+            _DelayedServerActor({"kv_cache_usage": 0.1, "num_waiting_requests": 0, "num_running_requests": 1}, 0.0)
+        ]
+        vllm_rep._decode_server_addresses = ["10.0.0.1:8002"]
+        vllm_rep._decode_servers = [
+            _DelayedServerActor({"kv_cache_usage": 0.5, "num_waiting_requests": 1, "num_running_requests": 2}, 0.035)
+        ]
+        await _assert_per_endpoint_timestamps(vllm_rep, "10.0.0.1:8001", "10.0.0.1:8002")
+
+        sglang_rep = object.__new__(SGLangPDReplica)
+        sglang_rep._prefill_server_address = "10.0.0.2:30001"
+        sglang_rep._prefill_servers = [
+            _DelayedServerActor({"kv_cache_usage": 0.2, "num_waiting_requests": 0, "num_running_requests": 1}, 0.0)
+        ]
+        sglang_rep._decode_server_addresses = ["10.0.0.2:30002"]
+        sglang_rep._decode_servers = [
+            _DelayedServerActor({"kv_cache_usage": 0.6, "num_waiting_requests": 2, "num_running_requests": 3}, 0.035)
+        ]
+        await _assert_per_endpoint_timestamps(sglang_rep, "10.0.0.2:30001", "10.0.0.2:30002")
+
+    asyncio.run(_run())
+
+
+def test_stubbed_import_helpers_clean_newly_imported_modules_on_teardown():
+    target_names = (
+        "verl.workers.rollout.vllm.vllm_async_server",
+        "verl.workers.rollout.vllm.vllm_pd_replica",
+        "verl.workers.rollout.sglang.async_sglang_server",
+        "verl.workers.rollout.sglang.sglang_pd_replica",
+    )
+    saved = {name: sys.modules.pop(name) for name in target_names if name in sys.modules}
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            _import_vllm_classes(mp)
+            _import_sglang_classes(mp)
+            for name in target_names:
+                assert name in sys.modules
+        for name in target_names:
+            assert name not in sys.modules
+    finally:
+        sys.modules.update(saved)
