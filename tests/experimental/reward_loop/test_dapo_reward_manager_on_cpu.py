@@ -72,9 +72,6 @@ def test_overlong_buffer_returns_native_python_scalars():
             }
         }
     )
-    reward_manager = DAPORewardManager(
-        config=config, tokenizer=_DummyTokenizer(), compute_score=_constant_compute_score
-    )
 
     def _make_data(valid_len: int, seq_len: int = 128):
         attention_mask = torch.cat(
@@ -89,24 +86,32 @@ def test_overlong_buffer_returns_native_python_scalars():
         )
         return _FakeDataProto(item)
 
-    # Overlong sample (exceed_len = 32 -> penalty = -0.5)
-    overlong_res = asyncio.run(reward_manager.run_single(_make_data(96)))
-    assert type(overlong_res["reward_score"]) is float
-    assert overlong_res["reward_score"] == 0.0
-    assert type(overlong_res["reward_extra_info"]["overlong_reward"]) is float
-    assert overlong_res["reward_extra_info"]["overlong_reward"] == -0.5
-    assert type(overlong_res["reward_extra_info"]["overlong"]) is bool
-    assert overlong_res["reward_extra_info"]["overlong"] is True
-    json.dumps(overlong_res)
+    async def _run():
+        # Construct inside the active event loop so RewardManagerBase.loop matches run_single's loop.
+        reward_manager = DAPORewardManager(
+            config=config, tokenizer=_DummyTokenizer(), compute_score=_constant_compute_score
+        )
 
-    # Boundary (exceed_len = 0) and short samples
-    for vlen in (64, 32):
-        res = asyncio.run(reward_manager.run_single(_make_data(vlen)))
-        assert type(res["reward_score"]) is float
-        assert res["reward_score"] == 0.5
-        assert type(res["reward_extra_info"]["overlong_reward"]) is float
-        assert res["reward_extra_info"]["overlong_reward"] == 0.0
-        assert math.copysign(1.0, res["reward_extra_info"]["overlong_reward"]) > 0
-        assert type(res["reward_extra_info"]["overlong"]) is bool
-        assert res["reward_extra_info"]["overlong"] is False
-        json.dumps(res)
+        # Overlong sample (exceed_len = 32 -> penalty = -0.5)
+        overlong_res = await reward_manager.run_single(_make_data(96))
+        assert type(overlong_res["reward_score"]) is float
+        assert overlong_res["reward_score"] == 0.0
+        assert type(overlong_res["reward_extra_info"]["overlong_reward"]) is float
+        assert overlong_res["reward_extra_info"]["overlong_reward"] == -0.5
+        assert type(overlong_res["reward_extra_info"]["overlong"]) is bool
+        assert overlong_res["reward_extra_info"]["overlong"] is True
+        json.dumps(overlong_res)
+
+        # Boundary (exceed_len = 0) and short samples
+        for vlen in (64, 32):
+            res = await reward_manager.run_single(_make_data(vlen))
+            assert type(res["reward_score"]) is float
+            assert res["reward_score"] == 0.5
+            assert type(res["reward_extra_info"]["overlong_reward"]) is float
+            assert res["reward_extra_info"]["overlong_reward"] == 0.0
+            assert math.copysign(1.0, res["reward_extra_info"]["overlong_reward"]) > 0
+            assert type(res["reward_extra_info"]["overlong"]) is bool
+            assert res["reward_extra_info"]["overlong"] is False
+            json.dumps(res)
+
+    asyncio.run(_run())
