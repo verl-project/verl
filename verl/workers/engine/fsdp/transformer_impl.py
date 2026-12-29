@@ -522,7 +522,7 @@ class FSDPEngine(BaseEngine):
             and self.optimizer_config.optimizer_impl == "torch.optim"
             and any(p.requires_grad and p.dtype == torch.bfloat16 for p in module.parameters())
         ):
-            lr = self.optimizer_config.lr
+            lr = optimizer.param_groups[0]["lr"]  # override_optimizer_config may set another one
             logger.warning(
                 "The trained parameters are stored in bf16 and torch.optim keeps no fp32 copy: a step of about "
                 f"lr={lr} is rounded away on every weight above {4 * lr / torch.finfo(torch.bfloat16).eps:.0e}. "

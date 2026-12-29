@@ -42,6 +42,11 @@ def test_adamw_on_bf16_parameters_loses_the_step_and_warns(caplog):
     assert "stored in bf16" in caplog.text and "model_dtype=fp32" in caplog.text
 
 
+def test_warning_names_the_learning_rate_of_the_optimizer(caplog):
+    _build_optimizer(torch.nn.Linear(4, 4).to(torch.bfloat16), override_optimizer_config={"lr": 1e-3})
+    assert "lr=0.001 is rounded away on every weight above 5e-01" in caplog.text
+
+
 def test_only_rank_zero_warns(caplog):
     _build_optimizer(torch.nn.Linear(4, 4).to(torch.bfloat16), rank=1)
     assert not caplog.records

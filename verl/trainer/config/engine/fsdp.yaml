@@ -82,7 +82,7 @@ forward_only: false
 # fsdp or fsdp2 or fsdp_turbo
 strategy: fsdp
 
-# Mixed precision training param dtype
+# Not read by the FSDP engine: the forward runs in mixed_precision.param_dtype, bf16 if unset.
 dtype: bfloat16 # ["bfloat16", "float16"]
 
 turbo_config:
