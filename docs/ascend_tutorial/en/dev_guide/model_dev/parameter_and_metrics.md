@@ -446,7 +446,7 @@ The following parameters exist only in the FSDP solution (`_generated_ppo_traine
 | `actor_rollout_ref.actor.fsdp_config.full_determinism` | `false` | Whether to enable full determinism |
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | `false` | Whether to perform forward computation only (false for Actor) |
 | `actor_rollout_ref.actor.fsdp_config.strategy` | `fsdp` | Strategy type |
-| `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | Not read by the FSDP engine; the computation data type is `+actor_rollout_ref.actor.fsdp_config.mixed_precision.param_dtype`, `bf16` if unset |
+| `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | Not read by the FSDP engine; with strategy `fsdp` or `fsdp2`, the computation data type is `+actor_rollout_ref.actor.fsdp_config.mixed_precision.param_dtype`, `bf16` if unset |
 | `actor_rollout_ref.rollout.layered_summon` | `false` | Whether to enable layered summon (FSDP strategy only) |
 
 #### 1.2.3 Reference FSDP Engine Configuration

@@ -525,7 +525,7 @@ class FSDPEngine(BaseEngine):
             lr = optimizer.param_groups[0]["lr"]  # override_optimizer_config may set another one
             logger.warning(
                 "The trained parameters are stored in bf16 and torch.optim keeps no fp32 copy: a step of about "
-                f"lr={lr} is rounded away on every weight above {4 * lr / torch.finfo(torch.bfloat16).eps:.0e}. "
+                f"lr={lr} is rounded away on every weight above {4 * lr / torch.finfo(torch.bfloat16).eps:g}. "
                 "Prefer model_dtype=fp32, the forward still runs in mixed precision. If memory does not allow it, "
                 "see bf16_stochastic_round in verl/trainer/config/optim/fsdp.yaml."
             )

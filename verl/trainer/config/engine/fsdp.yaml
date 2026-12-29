@@ -29,7 +29,7 @@ fsdp_size: -1
 # before the current forward computation.
 forward_prefetch: False
 
-# dtype the parameters are stored in; the forward runs in mixed_precision.param_dtype (bf16) either way.
+# dtype the parameters are stored in; the forward runs in mixed precision (bf16 by default) either way.
 # Keep fp32 for training: the optimizer updates these parameters, and bf16 rounds small updates away.
 model_dtype: fp32
 
@@ -82,7 +82,7 @@ forward_only: false
 # fsdp or fsdp2 or fsdp_turbo
 strategy: fsdp
 
-# Not read by the FSDP engine: the forward runs in mixed_precision.param_dtype, bf16 if unset.
+# Not read by the FSDP engine: fsdp and fsdp2 compute in mixed_precision.param_dtype, bf16 if unset.
 dtype: bfloat16 # ["bfloat16", "float16"]
 
 turbo_config:

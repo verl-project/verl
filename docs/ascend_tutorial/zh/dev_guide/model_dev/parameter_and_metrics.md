@@ -446,7 +446,7 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 | `actor_rollout_ref.actor.fsdp_config.full_determinism` | `false` | 是否启用完全确定性 |
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | `false` | 是否仅前向计算（Actor为false） |
 | `actor_rollout_ref.actor.fsdp_config.strategy` | `fsdp` | 策略类型 |
-| `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | FSDP 引擎不读取此参数；计算数据类型由 `+actor_rollout_ref.actor.fsdp_config.mixed_precision.param_dtype` 设置，未设置时为 `bf16` |
+| `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | FSDP 引擎不读取此参数；策略为 `fsdp` 或 `fsdp2` 时，计算数据类型由 `+actor_rollout_ref.actor.fsdp_config.mixed_precision.param_dtype` 设置，未设置时为 `bf16` |
 | `actor_rollout_ref.rollout.layered_summon` | `false` | 是否启用分层召唤（仅 FSDP 方案） |
 
 #### 1.2.3 Reference FSDP引擎配置

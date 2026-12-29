@@ -43,8 +43,8 @@ def test_adamw_on_bf16_parameters_loses_the_step_and_warns(caplog):
 
 
 def test_warning_names_the_learning_rate_of_the_optimizer(caplog):
-    _build_optimizer(torch.nn.Linear(4, 4).to(torch.bfloat16), override_optimizer_config={"lr": 1e-3})
-    assert "lr=0.001 is rounded away on every weight above 5e-01" in caplog.text
+    _build_optimizer(torch.nn.Linear(4, 4).to(torch.bfloat16), override_optimizer_config={"lr": 2.5e-4})
+    assert "lr=0.00025 is rounded away on every weight above 0.128." in caplog.text
 
 
 def test_only_rank_zero_warns(caplog):
