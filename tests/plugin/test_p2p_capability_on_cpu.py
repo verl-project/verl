@@ -2021,3 +2021,287 @@ def test_hixl_default_host_uses_ray_and_env_ip(hixl_env, monkeypatch):
 
     monkeypatch.setenv("VERL_P2P_HOST", "[fdbd:dc61:23:1::99]")
     assert hixl_mod._default_host() == "fdbd:dc61:23:1::99"
+
+
+def test_hixl_cancel_after_quiesce_does_not_resurrect_orphan(hixl_env):
+    """Cancelling a task then synchronously quiescing must not resurrect the drained handle as an orphan."""
+    fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    try:
+        region = target.register(torch.full((64,), 3, dtype=torch.uint8)).remote_region
+        dst = initiator.register(torch.zeros(64, dtype=torch.uint8))
+        initiator.add_peer(target.connect_info())
+        fake.hang_reads = True
+
+        async def _run():
+            task = asyncio.create_task(initiator.read_ranges(dst, region, [(0, 0, 64)]))
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 5.0
+            while not initiator._active_handles:
+                if task.done():
+                    await task
+                    if initiator._active_handles:
+                        break
+                    raise AssertionError("task exited before registering a handle")
+                if loop.time() >= deadline:
+                    raise TimeoutError("Timed out waiting for task to register a handle")
+                await asyncio.sleep(0.001)
+            # Mirrors ShardedP2PCheckpointEngine._quiesce_inflight(): cancel task, then synchronously quiesce
+            # before the cancelled coroutine resumes to run its finally block.
+            task.cancel()
+            initiator.quiesce(timeout=0.5)
+            assert not initiator._active_handles
+            assert not initiator._orphan_handles
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_run())
+        assert not initiator._orphan_handles
+        assert not initiator._active_handles
+        assert not initiator._handle_peers
+    finally:
+        fake.hang_reads = False
+        initiator.close()
+        target.close()
+
+
+def test_hixl_reused_handle_id_after_quiesce_not_clobbered_by_stale_cancel(hixl_env, monkeypatch):
+    """If HIXL reuses a drained handle ID before a stale coroutine finishes, the live transfer stays intact."""
+    fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    try:
+        region = target.register(torch.full((64,), 9, dtype=torch.uint8)).remote_region
+        dst = initiator.register(torch.zeros(64, dtype=torch.uint8))
+        fake.hang_reads = True
+
+        async def _run():
+            stale_in_sleep = asyncio.Event()
+            never = asyncio.Event()
+            orig_sleep = hixl_mod.asyncio.sleep
+            blocked_once = False
+            stale_task = None
+
+            async def _gated_sleep(delay):
+                nonlocal blocked_once
+                if not blocked_once and stale_task is not None and asyncio.current_task() is stale_task:
+                    blocked_once = True
+                    stale_in_sleep.set()
+                    await never.wait()
+                    return
+                await orig_sleep(delay)
+
+            monkeypatch.setattr(hixl_mod.asyncio, "sleep", _gated_sleep)
+            initiator.add_peer(target.connect_info())
+            stale_task = asyncio.create_task(initiator.read_ranges(dst, region, [(0, 0, 64)]))
+            await asyncio.wait_for(stale_in_sleep.wait(), timeout=2.0)
+            reused_id = next(iter(initiator._active_handles))
+
+            # Synchronously quiesce stale_task while it is suspended at asyncio.sleep().
+            initiator.quiesce(timeout=0.5)
+            assert not initiator._active_handles and not initiator._orphan_handles
+
+            # Start a new transfer whose native HIXL request handle reuses the same integer ID.
+            initiator.add_peer(target.connect_info())
+            fake.Hixl._next_id = reused_id
+            live_task = asyncio.create_task(initiator.read_ranges(dst, region, [(0, 0, 64)]))
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 5.0
+            while reused_id not in initiator._active_handles:
+                if live_task.done():
+                    await live_task
+                    if reused_id in initiator._active_handles:
+                        break
+                    raise AssertionError(f"live_task exited before registering handle {reused_id}")
+                if loop.time() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for handle {reused_id} to be registered")
+                await orig_sleep(0.001)
+
+            # Cancel stale_task *after* live_task has registered reused_id so stale_task's finally
+            # block runs while reused_id belongs to live_task.
+            stale_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stale_task
+
+            assert reused_id in initiator._active_handles
+            assert reused_id not in initiator._orphan_handles
+            assert reused_id in initiator._handle_peers
+
+            initiator.engine._requests[reused_id] = [fake.TransferStatus.COMPLETED]
+            fake.hang_reads = False
+            await live_task
+
+        asyncio.run(_run())
+        assert not initiator._active_handles
+        assert not initiator._orphan_handles
+        assert not initiator._handle_peers
+    finally:
+        fake.hang_reads = False
+        initiator.close()
+        target.close()
+
+
+def test_hixl_reused_handle_id_after_quiesce_not_stolen_by_resumed_stale_task(hixl_env, monkeypatch):
+    """A resumed stale coroutine whose handle was reaped by quiesce() must not poll a reused live handle ID."""
+    fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    try:
+        region = target.register(torch.full((64,), 11, dtype=torch.uint8)).remote_region
+        dst = initiator.register(torch.zeros(64, dtype=torch.uint8))
+        fake.hang_reads = True
+
+        async def _run():
+            stale_in_sleep = asyncio.Event()
+            release_stale = asyncio.Event()
+            orig_sleep = hixl_mod.asyncio.sleep
+            blocked_once = False
+            stale_task = None
+
+            async def _gated_sleep(delay):
+                nonlocal blocked_once
+                if not blocked_once and stale_task is not None and asyncio.current_task() is stale_task:
+                    blocked_once = True
+                    stale_in_sleep.set()
+                    await release_stale.wait()
+                    return
+                await orig_sleep(delay)
+
+            monkeypatch.setattr(hixl_mod.asyncio, "sleep", _gated_sleep)
+            initiator.add_peer(target.connect_info())
+            stale_task = asyncio.create_task(initiator.read_ranges(dst, region, [(0, 0, 64)]))
+            await asyncio.wait_for(stale_in_sleep.wait(), timeout=2.0)
+            reused_id = next(iter(initiator._active_handles))
+
+            # Synchronously quiesce drains stale_task's handle (disconnect aborts HANG -> FAILED).
+            initiator.quiesce(timeout=0.5)
+            assert not initiator._active_handles and not initiator._orphan_handles
+
+            # Track any post-quiesce get_transfer_status() calls attributed to stale_task so we verify
+            # stale_task checks ownership before polling and never touches the reused live handle ID.
+            orig_get_status = initiator.engine.get_transfer_status
+            stale_polls_after_quiesce: list[int] = []
+
+            def _tracking_get_status(handle):
+                if asyncio.current_task() is stale_task:
+                    stale_polls_after_quiesce.append(handle)
+                return orig_get_status(handle)
+
+            monkeypatch.setattr(initiator.engine, "get_transfer_status", _tracking_get_status)
+
+            # Launch a new transfer reusing the exact same handle ID before stale_task resumes.
+            initiator.add_peer(target.connect_info())
+            fake.Hixl._next_id = reused_id
+            live_task = asyncio.create_task(initiator.read_ranges(dst, region, [(0, 0, 64)]))
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 5.0
+            while reused_id not in initiator._active_handles:
+                if live_task.done():
+                    await live_task
+                    if reused_id in initiator._active_handles:
+                        break
+                    raise AssertionError(f"live_task exited before registering handle {reused_id}")
+                if loop.time() >= deadline:
+                    raise TimeoutError(f"Timed out waiting for handle {reused_id} to be registered")
+                await orig_sleep(0.001)
+
+            # Resume stale_task: it must report its own reaped FAILED status without polling or touching live_task.
+            release_stale.set()
+            with pytest.raises(RuntimeError, match="status=FAILED"):
+                await asyncio.wait_for(stale_task, timeout=1.0)
+
+            assert stale_polls_after_quiesce == []
+            assert reused_id in initiator._active_handles
+            assert reused_id not in initiator._orphan_handles
+            assert reused_id in initiator._handle_peers
+
+            initiator.engine._requests[reused_id] = [fake.TransferStatus.COMPLETED]
+            fake.hang_reads = False
+            await live_task
+
+        asyncio.run(_run())
+        assert not initiator._active_handles
+        assert not initiator._orphan_handles
+        assert not initiator._handle_peers
+    finally:
+        fake.hang_reads = False
+        initiator.close()
+        target.close()
+
+
+def test_hixl_timeout_cancel_preserves_handle_peer_for_quiesce_disconnect(hixl_env, monkeypatch):
+    """Cancellation during timeout teardown must retain _handle_peers so quiesce() can still disconnect the peer."""
+    fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1", xfer_timeout=0.02, orphan_drain_timeout=0.05)
+    try:
+        region = target.register(torch.ones(64, dtype=torch.uint8)).remote_region
+        dst = initiator.register(torch.zeros(64, dtype=torch.uint8))
+        initiator.add_peer(target.connect_info())
+        fake.hang_reads = True
+
+        async def _run():
+            entered_invalidate = asyncio.Event()
+            never = asyncio.Event()
+
+            async def _blocked_invalidate(_peer, _registration):
+                entered_invalidate.set()
+                await never.wait()
+
+            monkeypatch.setattr(initiator, "_invalidate_registration_async", _blocked_invalidate)
+            task = asyncio.create_task(initiator.read_ranges(dst, region, [(0, 0, 64)]))
+            await asyncio.wait_for(entered_invalidate.wait(), timeout=2.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_run())
+        assert len(initiator._orphan_handles) == 1
+        assert region.peer not in initiator.engine.disconnect_calls
+        # quiesce() must still find the peer registration and disconnect to abort the hanging handle.
+        initiator.quiesce(timeout=0.5)
+        assert region.peer in initiator.engine.disconnect_calls
+        assert not initiator._orphan_handles
+        assert not initiator._handle_peers
+    finally:
+        fake.hang_reads = False
+        if initiator._orphan_handles:
+            initiator._orphan_handles.clear()
+        initiator.close()
+        target.close()
+
+
+def test_hixl_timeout_undrained_orphan_retains_peer_until_quiesce(hixl_env, monkeypatch):
+    """When timeout draining leaves a handle WAITING in _orphan_handles, _handle_peers must stay until reaped."""
+    fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1", xfer_timeout=0.02, orphan_drain_timeout=0.01)
+    try:
+        region = target.register(torch.ones(64, dtype=torch.uint8)).remote_region
+        dst = initiator.register(torch.zeros(64, dtype=torch.uint8))
+        initiator.add_peer(target.connect_info())
+        fake.hang_reads = True
+
+        # First disconnect does not immediately clear the WAITING handle during _drain_orphan.
+        orig_disconnect = initiator.engine.disconnect
+        monkeypatch.setattr(initiator.engine, "disconnect", lambda peer, timeout_in_millis=1000: fake.SUCCESS)
+        with pytest.raises(TimeoutError, match="longer than"):
+            _read(initiator, dst, region, [(0, 0, 64)])
+
+        assert len(initiator._orphan_handles) == 1
+        req = next(iter(initiator._orphan_handles))
+        assert req in initiator._handle_peers
+
+        monkeypatch.setattr(initiator.engine, "disconnect", orig_disconnect)
+        initiator.engine._requests[req] = [fake.TransferStatus.FAILED]
+        initiator.quiesce(timeout=0.5)
+        assert not initiator._orphan_handles
+        assert not initiator._handle_peers
+    finally:
+        fake.hang_reads = False
+        initiator._orphan_handles.clear()
+        initiator.close()
+        target.close()

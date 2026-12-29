@@ -72,6 +72,7 @@ logger = logging.getLogger(__name__)
 __all__ = ["HixlEngine"]
 
 _TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
+_UNSET = object()
 _CANN_HIXL_PARAM_INVALID = 103900
 # CANN HIXL returns 503900 (FAILED) both for transient ephemeral-port bind races and for
 # missing UB fullmesh topology (ResolveMeshDieIdFromTopo on CANN 9.2.1 Ascend 950DT).
@@ -737,7 +738,8 @@ class HixlEngine(P2PEngine):
         self._active_handles: set[int] = set()
         self._orphan_handles: set[int] = set()
         self._handle_peers: dict[int, tuple[str, _PeerRegistration]] = {}
-        self._reaped_results: dict[int, tuple[str, Any]] = {}
+        self._handle_tokens: dict[int, object] = {}
+        self._active_outcomes: dict[int, list[tuple[str, Any]]] = {}
         self._pending_ipc: set[_PendingIpc] = set()
         self._ipc_server: Optional[_NpuIpcServer] = None
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
@@ -1094,64 +1096,83 @@ class HixlEngine(P2PEngine):
 
     # -- orphan drain & transfer -------------------------------------------------------------
 
-    def _reap_orphans(self, include_active: bool = False) -> None:
-        candidates = set(self._orphan_handles)
-        if include_active:
-            candidates |= self._active_handles
-        if not candidates or self._closed:
+    def _release_handle_locked(
+        self,
+        handle: int,
+        token: Optional[object],
+        outcome: Optional[tuple[str, Any]] = None,
+    ) -> None:
+        """Remove a drained handle only if ``token`` still owns it (caller holds ``_state_lock``)."""
+        if self._handle_tokens.get(handle) is not token:
             return
+        sink = self._active_outcomes.pop(handle, None)
+        if outcome is not None and sink is not None:
+            sink.append(outcome)
+        self._orphan_handles.discard(handle)
+        self._active_handles.discard(handle)
+        self._handle_peers.pop(handle, None)
+        self._handle_tokens.pop(handle, None)
+
+    def _reap_orphans(self, include_active: bool = False) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            candidates = set(self._orphan_handles)
+            if include_active:
+                candidates |= self._active_handles
+            if not candidates:
+                return
+            snapshot = [(handle, self._handle_tokens.get(handle)) for handle in candidates]
         param_invalid = getattr(hixl, "PARAM_INVALID", None)
-        for handle in list(candidates):
-            was_active = handle in self._active_handles
+        for handle, token in snapshot:
+            with self._state_lock:
+                if self._closed or self._handle_tokens.get(handle) is not token:
+                    continue
+                if handle not in self._orphan_handles and not (include_active and handle in self._active_handles):
+                    continue
             try:
                 ret, st = self.engine.get_transfer_status(handle)
             except Exception as exc:
-                if was_active:
-                    self._reaped_results[handle] = ("EXCEPTION", str(exc))
-                self._orphan_handles.discard(handle)
-                self._active_handles.discard(handle)
-                self._handle_peers.pop(handle, None)
+                with self._state_lock:
+                    self._release_handle_locked(handle, token, ("EXCEPTION", str(exc)))
                 continue
             if param_invalid is not None and ret == param_invalid:
-                if was_active:
-                    self._reaped_results[handle] = ("PARAM_INVALID", ret)
-                self._orphan_handles.discard(handle)
-                self._active_handles.discard(handle)
-                self._handle_peers.pop(handle, None)
+                with self._state_lock:
+                    self._release_handle_locked(handle, token, ("PARAM_INVALID", ret))
             elif ret != hixl.SUCCESS:
-                if was_active:
-                    self._reaped_results[handle] = ("RET_ERROR", ret)
-                self._orphan_handles.discard(handle)
-                self._active_handles.discard(handle)
-                self._handle_peers.pop(handle, None)
+                with self._state_lock:
+                    self._release_handle_locked(handle, token, ("RET_ERROR", ret))
             else:
                 name = _status_name(st)
                 if name != "WAITING":
-                    if was_active:
-                        self._reaped_results[handle] = ("STATUS", name)
-                    self._orphan_handles.discard(handle)
-                    self._active_handles.discard(handle)
-                    self._handle_peers.pop(handle, None)
+                    with self._state_lock:
+                        self._release_handle_locked(handle, token, ("STATUS", name))
 
-    async def _drain_orphan(self, handle: int) -> None:
+    async def _drain_orphan(self, handle: int, token: Any = _UNSET) -> None:
         if self.orphan_drain_timeout <= 0:
             return
+        if token is _UNSET:
+            with self._state_lock:
+                token = self._handle_tokens.get(handle)
         param_invalid = getattr(hixl, "PARAM_INVALID", None)
         end = time.monotonic() + self.orphan_drain_timeout
         while time.monotonic() < end:
+            with self._state_lock:
+                if handle not in self._orphan_handles or self._handle_tokens.get(handle) is not token:
+                    return
             try:
                 ret, st = self.engine.get_transfer_status(handle)
             except Exception:
-                self._orphan_handles.discard(handle)
-                self._handle_peers.pop(handle, None)
+                with self._state_lock:
+                    self._release_handle_locked(handle, token)
                 return
             if (param_invalid is not None and ret == param_invalid) or ret != hixl.SUCCESS:
-                self._orphan_handles.discard(handle)
-                self._handle_peers.pop(handle, None)
+                with self._state_lock:
+                    self._release_handle_locked(handle, token)
                 return
             if _status_name(st) != "WAITING":
-                self._orphan_handles.discard(handle)
-                self._handle_peers.pop(handle, None)
+                with self._state_lock:
+                    self._release_handle_locked(handle, token)
                 return
             await asyncio.sleep(0.001)
 
@@ -1176,24 +1197,35 @@ class HixlEngine(P2PEngine):
         """Wait for cancelled/abandoned HIXL or IPC transfers to complete before reusing buffers."""
         self._reap_orphans(include_active=True)
         self._reap_pending_ipc()
-        if not self._orphan_handles and not self._active_handles and not self._pending_ipc:
-            return
+        with self._state_lock:
+            inflight = self._orphan_handles | self._active_handles
+            has_ipc = bool(self._pending_ipc)
+            if not inflight and not has_ipc:
+                return
+            peers_to_invalidate: list[tuple[str, _PeerRegistration]] = []
+            seen_registrations: set[tuple[str, int]] = set()
+            for handle in inflight:
+                info = self._handle_peers.get(handle)
+                if info is not None:
+                    key = (info[0], id(info[1]))
+                    if key not in seen_registrations:
+                        seen_registrations.add(key)
+                        peers_to_invalidate.append(info)
         # Cancelled siblings bypass the per-transfer timeout path that disconnects the peer;
         # tear down the stalled registration so HIXL aborts WAITING handles instead of hanging.
-        for handle in list(self._orphan_handles | self._active_handles):
-            info = self._handle_peers.get(handle)
-            if info is not None:
-                self._invalidate_registration(*info)
+        for peer, registration in peers_to_invalidate:
+            self._invalidate_registration(peer, registration)
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             self._reap_orphans(include_active=True)
             self._reap_pending_ipc()
-            if not self._orphan_handles and not self._active_handles and not self._pending_ipc:
+            with self._state_lock:
+                n_hixl = len(self._orphan_handles | self._active_handles)
+                n_ipc = len(self._pending_ipc)
+            if n_hixl == 0 and n_ipc == 0:
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                n_hixl = len(self._orphan_handles | self._active_handles)
-                n_ipc = len(self._pending_ipc)
                 raise RuntimeError(
                     f"HIXL transfers still running after {timeout}s ({n_hixl} handle(s), {n_ipc} IPC event(s))"
                 )
@@ -1377,6 +1409,35 @@ class HixlEngine(P2PEngine):
                 )
             await asyncio.sleep(0.0 if (now - start) < _FAST_POLL_WINDOW_S else 0.0005)
 
+    async def _raise_reaped_outcome(
+        self,
+        op: Literal["READ", "WRITE"],
+        peer: str,
+        region: RemoteRegion,
+        mem: _HixlMem,
+        registration: _PeerRegistration,
+        outcome: Optional[tuple[str, Any]],
+    ) -> None:
+        if outcome == ("STATUS", "COMPLETED"):
+            return
+        await self._invalidate_registration_async(peer, registration)
+        if outcome is None:
+            raise RuntimeError(f"HIXL {op} against {peer} was aborted before COMPLETED")
+        kind, detail = outcome
+        if kind == "STATUS":
+            if detail == "TIMEOUT":
+                raise TimeoutError(f"HIXL {op} against {peer} reported status=TIMEOUT")
+            if detail in _TERMINAL_FAIL:
+                raise RuntimeError(
+                    f"HIXL {op} against {peer} failed: status={detail}{self._transfer_hint(region, mem)}"
+                )
+            raise RuntimeError(f"HIXL {op} against {peer} returned unexpected status={detail!r}")
+        if kind == "PARAM_INVALID":
+            raise RuntimeError(f"HIXL transfer record for {peer} disappeared before COMPLETED")
+        if kind == "RET_ERROR":
+            raise RuntimeError(f"HIXL get_transfer_status({peer}) failed: code={detail}")
+        raise RuntimeError(f"HIXL get_transfer_status({peer}) raised: {detail}")
+
     async def _xfer_ranges(
         self,
         op: Literal["READ", "WRITE"],
@@ -1412,37 +1473,27 @@ class HixlEngine(P2PEngine):
                 f"HIXL transfer_async {op} against {peer} failed: code={ret}{self._transfer_hint(region, mem)}"
             )
 
-        self._active_handles.add(req)
-        self._handle_peers[req] = (peer, registration)
+        reaped: list[tuple[str, Any]] = []
+        with self._state_lock:
+            self._orphan_handles.discard(req)
+            self._active_handles.add(req)
+            self._handle_peers[req] = (peer, registration)
+            self._handle_tokens[req] = reaped
+            self._active_outcomes[req] = reaped
         terminal = False
         start = time.monotonic()
         deadline = start + self.xfer_timeout if self.xfer_timeout > 0 else None
         param_invalid = getattr(hixl, "PARAM_INVALID", None)
         try:
             while True:
-                if req not in self._active_handles:
+                with self._state_lock:
+                    still_owned = req in self._active_handles and self._handle_tokens.get(req) is reaped
+                if not still_owned:
                     # Already drained by a synchronous quiesce() / close().
                     terminal = True
-                    outcome = self._reaped_results.pop(req, None)
-                    if outcome == ("STATUS", "COMPLETED"):
-                        return
-                    await self._invalidate_registration_async(peer, registration)
-                    if outcome is None:
-                        raise RuntimeError(f"HIXL {op} against {peer} was aborted before COMPLETED")
-                    kind, detail = outcome
-                    if kind == "STATUS":
-                        if detail == "TIMEOUT":
-                            raise TimeoutError(f"HIXL {op} against {peer} reported status=TIMEOUT")
-                        if detail in _TERMINAL_FAIL:
-                            raise RuntimeError(
-                                f"HIXL {op} against {peer} failed: status={detail}{self._transfer_hint(region, mem)}"
-                            )
-                        raise RuntimeError(f"HIXL {op} against {peer} returned unexpected status={detail!r}")
-                    if kind == "PARAM_INVALID":
-                        raise RuntimeError(f"HIXL transfer record for {peer} disappeared before COMPLETED")
-                    if kind == "RET_ERROR":
-                        raise RuntimeError(f"HIXL get_transfer_status({peer}) failed: code={detail}")
-                    raise RuntimeError(f"HIXL get_transfer_status({peer}) raised: {detail}")
+                    outcome = reaped[0] if reaped else None
+                    await self._raise_reaped_outcome(op, peer, region, mem, registration, outcome)
+                    return
                 ret, st = self.engine.get_transfer_status(req)
                 if param_invalid is not None and ret == param_invalid:
                     terminal = True
@@ -1472,20 +1523,27 @@ class HixlEngine(P2PEngine):
 
                 now = time.monotonic()
                 if deadline is not None and now > deadline:
-                    self._active_handles.discard(req)
-                    self._orphan_handles.add(req)
+                    with self._state_lock:
+                        if self._handle_tokens.get(req) is reaped:
+                            self._active_handles.discard(req)
+                            self._active_outcomes.pop(req, None)
+                            self._orphan_handles.add(req)
                     terminal = True
                     await self._invalidate_registration_async(peer, registration)
-                    await self._drain_orphan(req)
+                    await self._drain_orphan(req, reaped)
                     raise TimeoutError(f"HIXL {op} against {peer} took longer than {self.xfer_timeout}s")
                 await asyncio.sleep(0.0 if (now - start) < _FAST_POLL_WINDOW_S else 0.0005)
         finally:
-            self._active_handles.discard(req)
-            self._reaped_results.pop(req, None)
-            if not terminal:
-                self._orphan_handles.add(req)
-            else:
-                self._handle_peers.pop(req, None)
+            with self._state_lock:
+                if self._handle_tokens.get(req) is reaped:
+                    was_active = req in self._active_handles
+                    self._active_handles.discard(req)
+                    self._active_outcomes.pop(req, None)
+                    if not terminal and was_active:
+                        self._orphan_handles.add(req)
+                    elif req not in self._orphan_handles:
+                        self._handle_peers.pop(req, None)
+                        self._handle_tokens.pop(req, None)
 
     async def read_ranges(self, mem: _HixlMem, region: RemoteRegion, ranges: Sequence[ReadRange]) -> None:
         await self._xfer_ranges("READ", mem, region, ranges)
@@ -1510,7 +1568,9 @@ class HixlEngine(P2PEngine):
         if self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None
-        if self._orphan_handles or self._active_handles or self._pending_ipc:
+        with self._state_lock:
+            has_inflight = bool(self._orphan_handles or self._active_handles or self._pending_ipc)
+        if has_inflight:
             self.quiesce(timeout=self.orphan_drain_timeout)
         with self._state_lock:
             connected_peers = list(self._connected)
