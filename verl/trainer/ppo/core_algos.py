@@ -793,9 +793,10 @@ def compute_remax_outcome_advantage(
     """
 
     with torch.no_grad():
-        returns = (token_level_rewards * response_mask).flip(dims=[-1]).cumsum(dim=-1).flip(dims=[-1])
-        returns = returns * response_mask
-        advantages = (returns - reward_baselines.unsqueeze(-1)) * response_mask
+        mask = response_mask.bool()
+        returns = torch.where(mask, token_level_rewards, 0.0).flip(dims=[-1]).cumsum(dim=-1).flip(dims=[-1])
+        returns = torch.where(mask, returns, 0.0)
+        advantages = torch.where(mask, returns - reward_baselines.unsqueeze(-1), 0.0)
 
     return advantages, returns
 

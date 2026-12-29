@@ -87,3 +87,26 @@ class TestReMaxMasking:
                 ]
             ),
         )
+
+    def test_nonfinite_values_do_not_leak_to_masked_positions(self):
+        # Case A: non-finite rewards on masked tokens are ignored completely
+        mask = torch.tensor([[1.0, 1.0, 0.0, 0.0, 1.0]])
+        rewards = torch.tensor([[0.0, 0.0, float("nan"), float("inf"), 1.0]])
+        baseline = torch.tensor([0.6])
+
+        advantages, returns = compute_remax_outcome_advantage(rewards, baseline, mask)
+
+        torch.testing.assert_close(returns, torch.tensor([[1.0, 1.0, 0.0, 0.0, 1.0]]))
+        torch.testing.assert_close(advantages, torch.tensor([[0.4, 0.4, 0.0, 0.0, 0.4]]))
+
+        # Case B: non-finite reward/baseline on valid tokens do not leak NaN/inf into masked positions
+        mask2 = torch.tensor([[1.0, 0.0, 1.0]])
+        rewards2 = torch.tensor([[0.0, 0.0, float("nan")]])
+        baseline2 = torch.tensor([float("inf")])
+
+        advantages2, returns2 = compute_remax_outcome_advantage(rewards2, baseline2, mask2)
+
+        assert returns2[0, 1].item() == 0.0
+        assert advantages2[0, 1].item() == 0.0
+        assert torch.isnan(returns2[0, 0]) and torch.isnan(returns2[0, 2])
+        assert torch.isnan(advantages2[0, 0]) and torch.isnan(advantages2[0, 2])
