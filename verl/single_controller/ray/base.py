@@ -163,6 +163,11 @@ class RayResourcePool(ResourcePool):
         ]
 
     def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+        """Return the placement groups of this pool, sorted by node IP.
+
+        The sorted list is cached in ``self.pgs`` and returned on every call,
+        including the first one that creates the groups.
+        """
         if self.pgs is not None:
             return self.pgs
 
@@ -171,7 +176,7 @@ class RayResourcePool(ResourcePool):
         ray.get([pg.ready() for pg in pgs])
 
         self.pgs = sort_placement_group_by_node_ip(pgs)
-        return pgs
+        return self.pgs
 
 
 class SubRayResourcePool(RayResourcePool):
@@ -344,8 +349,9 @@ def merge_resource_pool(rp1: RayResourcePool, rp2: RayResourcePool) -> RayResour
     merged = type(rp1)(
         new_store, rp1.use_gpu, f"{rp1.name_prefix}_{rp2.name_prefix}", rp1.max_colocate_count, rp1.detached
     )
-    merged.pgs = rp1.get_placement_groups(device_name=get_device_name()) + rp2.get_placement_groups(
-        device_name=get_device_name()
+    merged.pgs = sort_placement_group_by_node_ip(
+        rp1.get_placement_groups(device_name=get_device_name())
+        + rp2.get_placement_groups(device_name=get_device_name())
     )
 
     return merged
@@ -584,7 +590,7 @@ class RayWorkerGroup(WorkerGroup):
 
         rank = -1
         local_world_size = resource_pool.store[0]
-        for pg_idx, pg in enumerate(sort_placement_group_by_node_ip(pgs)):
+        for pg_idx, pg in enumerate(pgs):
             assert local_world_size <= pg.bundle_count, f"when generating for {self.name_prefix}, for the "
             if pg_idx == 0:
                 self._get_master_addr_port(pg, bundle_index=0, master_port_range=self._ray_master_port_range)
