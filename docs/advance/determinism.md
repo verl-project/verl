@@ -2,7 +2,7 @@
 
 **Authors**: Haichuan Hu, Yongxiang Huang, Jiawei Zhang, Nguyen Long
 
-Last updated: 12/21/2026.
+Last updated: 12/29/2026.
 
 The end-to-end reproducibility workflow requires the legacy V0 trainer, which has
 been removed from mainline. For its configuration and validation commands, use
@@ -24,3 +24,11 @@ It works in two places:
 - The FSDP engine calls `init_batch_invariance()` in the worker to install the aten overrides (softmax, log_softmax, mean, bmm, and on SM80 matmul) and the TF32/cuBLASLt settings, fails if vLLM skipped the install, then reverts the environment vLLM wrote and writes the entrypoint's values back: the training communicators are created after this point, and vLLM's NCCL profile would throttle every FSDP collective and the weight sync. vLLM 0.29-0.31 also replace `torch.bmm` itself with a kernel launch that drops autograd; the engine restores it, and bmm stays batch-invariant through the aten override. The install is process-global: actor and ref share a worker, so the ref forward, the backward and the optimizer step all run on the overrides. On SM80 that routes every GEMM through Triton, which costs step time; on SM90/SM100 the overrides cover softmax, log_softmax, mean and bmm only.
 
 `batch_invariant` does not touch the NCCL settings; `full_determinism` keeps owning them. `CUBLAS_WORKSPACE_CONFIG=:16:8` is the same under both.
+
+## SGLang rollout
+
+With `actor_rollout_ref.rollout.name=sglang`, `rollout.full_determinism=true` turns on SGLang's native deterministic inference (`enable_deterministic_inference`), which makes generation batch-invariant and seeds every sampling row. Setting `engine_kwargs.sglang.enable_deterministic_inference=false` together with `full_determinism=true` is rejected. Setting `engine_kwargs.sglang.enable_deterministic_inference=true` or `engine_kwargs.sglang.rl_on_policy_target` directly also enables it, without the other `full_determinism` settings.
+
+In deterministic mode SGLang falls back to one default seed for every request that does not carry its own `sampling_seed`. The `n` samples of a prompt are separate requests with the same input, so they can decode identical tokens, resulting in zero within-group GRPO advantages when rewards are deterministic. Whenever the server runs seeded sampling, verl therefore sets `sampling_seed` per request from `rollout.seed` and the request id (a seed passed in `sampling_params` is kept). Under `full_determinism` the V1 sync trainer gives every session a `det-{partition}-{step}-{dispatch_index}-{session}` request id, so the samples of a group get distinct seeds. With the same base seed and request ids, reruns reproduce the sampling seeds. Replaying a request under the same model and inference configuration reproduces its generated tokens and log probabilities. Other paths fall back to `det-{priority}` request ids, so requests that share a priority (for example in V1 async training, which assigns none) also share a seed. When SGLang deterministic inference is enabled through `engine_kwargs` without `full_determinism`, request ids are random, so requests receive independently derived seeds but are not reproducible across runs by default.
+
+SGLang keeps the radix cache in deterministic mode only for some attention backends (for example `fa3`, `fa4`, `triton`); with the default `flashinfer` it disables the cache. On Hopper, `engine_kwargs.sglang.attention_backend=fa3` keeps prefix sharing across the samples of a group.
