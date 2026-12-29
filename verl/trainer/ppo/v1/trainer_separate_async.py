@@ -313,17 +313,19 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         metrics.update(self._wait_for_sampleable_and_switch())
         return metrics
 
+    def _is_cached_replay_step(self, step: int) -> bool:
+        skip_instance = SkipManager.skip_instances.get("rollout_tq")
+        if skip_instance is None or not skip_instance.is_enabled() or step not in skip_instance.steps:
+            return False
+        if getattr(skip_instance, "_async_run_mode", None) is not None:
+            return skip_instance.is_async_replay_step(step)
+        return skip_instance.has_v1_cache(step)
+
     def _wait_for_sampleable_and_switch(self) -> dict:
         if self.current_mode != HybridEngineMode.ROLLOUT:
             return {}
 
-        skip_instance = SkipManager.skip_instances.get("rollout_tq")
-        if (
-            skip_instance is not None
-            and skip_instance.is_enabled()
-            and self.global_steps in skip_instance.steps
-            and skip_instance.has_v1_cache(self.global_steps)
-        ):
+        if self._is_cached_replay_step(self.global_steps):
             self._timed_switch_to_trainer()
             return {}
 
@@ -374,6 +376,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             self._stop_rollout_profiling()
 
         config = self.hybrid_rollout_config
+        has_next_step = self.global_steps < self.total_training_steps
+        is_replay_step = self._is_cached_replay_step(self.global_steps)
+        needs_live_next_step = has_next_step and not self._is_cached_replay_step(self.global_steps + 1)
         should_switch = False
         prepare_seconds = 0.0
         decision_metrics: dict[str, float] = {}
@@ -387,9 +392,13 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 self._adapt_switch_threshold(had_idle)
 
             decision_threshold = self._switch_threshold()
-            has_next_step = self.global_steps < self.total_training_steps
-            sampleable_count = self._get_sampleable_count(self.global_steps + 1) if has_next_step else 0
-            remaining = max(0, decision_threshold - sampleable_count) if has_next_step else 0
+            # Avoid next-step count_sampleable() lookahead on cached replay steps: advancing the actor's
+            # step before weight sync would trigger live refill against pre-update rollout weights.
+            if needs_live_next_step and not is_replay_step:
+                sampleable_count = self._get_sampleable_count(self.global_steps + 1)
+            else:
+                sampleable_count = 0
+            remaining = max(0, decision_threshold - sampleable_count) if needs_live_next_step else 0
             per_sample_time = self._wait_seconds / self._wait_samples if self._wait_samples > 0 else None
             effective_switch_cost = self._effective_switch_cost()
             benefit = (
@@ -398,7 +407,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 else None
             )
             should_switch = (
-                has_next_step
+                needs_live_next_step
                 and remaining > 0
                 and (benefit is None or effective_switch_cost is None or benefit > effective_switch_cost)
             )
@@ -428,6 +437,10 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             self._pending_sync_metrics = dict(
                 self.standalone_checkpoint_manager.update_weights(self.global_steps) or {}
             )
+            if is_replay_step and needs_live_next_step:
+                # Decoupled backends (support_publish_weights=True) return after publish; wait for
+                # rollout commit before step+1 live refill starts against the standalone pool.
+                self.standalone_checkpoint_manager.wait_for_weight_update()
 
         if config.enable_switch:
             self._pending_sync_metrics.update(decision_metrics)

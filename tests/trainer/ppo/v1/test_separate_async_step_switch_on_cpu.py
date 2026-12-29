@@ -20,16 +20,20 @@ the engine is lent to generation at the weight sync and reclaimed once the repla
 enough, with the remaining mini-batches served by the standalone pool alone.
 """
 
+import asyncio
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
+from transfer_queue import KVBatchMeta
 
+import verl.trainer.ppo.v1.streaming_dataloader as streaming_module
 import verl.trainer.ppo.v1.trainer_base as base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
+from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloaderAsync
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
@@ -49,6 +53,7 @@ class _RecordingCheckpointManager:
         self.name = name
         self.events = events
         self.update_calls: list[int] = []
+        self.wait_calls = 0
         self.resume_calls = 0
         self.abort_calls = 0
         self.abort_reject_requests: list[bool] = []
@@ -58,6 +63,10 @@ class _RecordingCheckpointManager:
         self.events.append(f"{self.name}_update")
         self.update_calls.append(global_steps)
         return {}
+
+    def wait_for_weight_update(self):
+        self.events.append(f"{self.name}_wait")
+        self.wait_calls += 1
 
     def resume_generation_replicas(self):
         self.events.append(f"{self.name}_resume")
@@ -1191,3 +1200,693 @@ def test_cached_replay_reclaims_engine_without_waiting(monkeypatch):
     trainer._wait_for_sampleable = lambda *args: pytest.fail("cached replay must not wait for live groups")
     assert trainer._wait_for_sampleable_and_switch() == {}
     assert trainer.current_mode == HybridEngineMode.TRAINER
+
+
+class _FiniteReplayCustomLoader:
+    """Minimal valid ``data.custom_dataloader`` class yielding fixed-size prompt batches."""
+
+    def __init__(self, *, num_prompts: int, _data_config, _split, _batch_size, _tokenizer, _processor, _collate_fn):
+        self.context = _data_config
+        self.split = _split
+        self.batch_size = _batch_size
+        self.num_prompts = num_prompts
+
+    def __iter__(self):
+        for start in range(0, self.num_prompts, self.batch_size):
+            end = min(start + self.batch_size, self.num_prompts)
+            if end - start < self.batch_size:
+                break
+            yield {"raw_prompt": [[{"role": "user", "content": f"p{i}"}] for i in range(start, end)]}
+
+
+class _IsolatedAsyncActorProxy:
+    """Run ``StreamingDataloaderAsync`` RPCs on a private loop with isolated ``SkipManager`` state."""
+
+    def __init__(self, actor: StreamingDataloaderAsync, actor_skip_state: tuple):
+        self._actor = actor
+        self._actor_skip_state = actor_skip_state
+        self._loop = asyncio.new_event_loop()
+
+    @contextmanager
+    def _swap_to_actor_skip(self):
+        skip_mgr = base_module.SkipManager
+        driver_state = (skip_mgr.config, skip_mgr.step, skip_mgr.skip_instances)
+        skip_mgr.config, skip_mgr.step, skip_mgr.skip_instances = self._actor_skip_state
+        try:
+            yield
+        finally:
+            self._actor_skip_state = (skip_mgr.config, skip_mgr.step, skip_mgr.skip_instances)
+            skip_mgr.config, skip_mgr.step, skip_mgr.skip_instances = driver_state
+
+    def _call(self, name: str, *args, **kwargs):
+        method = getattr(self._actor, name)
+
+        async def _invoke():
+            result = method(*args, **kwargs)
+            if asyncio.iscoroutine(result):
+                result = await asyncio.wait_for(result, timeout=1.0)
+            return result
+
+        with self._swap_to_actor_skip():
+            return self._loop.run_until_complete(_invoke())
+
+    def __getattr__(self, name: str):
+        return SimpleNamespace(remote=lambda *args, **kwargs: self._call(name, *args, **kwargs))
+
+    def close(self) -> None:
+        async def _shutdown():
+            self._actor.shutdown()
+            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        try:
+            with self._swap_to_actor_skip():
+                self._loop.run_until_complete(_shutdown())
+        finally:
+            self._loop.close()
+
+
+def _write_v1_step_cache(skip_instance, step: int) -> None:
+    for inner_idx in range(skip_instance.parameter_sync_step):
+        inner_dir = skip_instance._get_v1_inner_dir(step, inner_idx)
+        inner_dir.mkdir(parents=True, exist_ok=True)
+        (inner_dir / skip_instance.tq_batch_name).write_bytes(b"cached")
+        (inner_dir / skip_instance.meta_name).write_text("{}")
+
+
+def _skip_replay_config(
+    tmp_path,
+    *,
+    configured_gen_batch_size: int | None,
+    trainer_mode: str = "separate_async",
+    steps: list[int] | None = None,
+    action: str = "cache",
+    total_training_steps: int = 1,
+    custom_num_prompts: int | None = None,
+):
+    custom_cfg = None
+    if custom_num_prompts is not None:
+        custom_cfg = {
+            "_target_": f"{_FiniteReplayCustomLoader.__module__}.{_FiniteReplayCustomLoader.__qualname__}",
+            "num_prompts": custom_num_prompts,
+        }
+    return OmegaConf.create(
+        {
+            "data": {
+                "train_batch_size": 64,
+                "gen_batch_size": configured_gen_batch_size,
+                "max_prompt_length": 4,
+                "max_response_length": 8,
+                "train_files": ["train.parquet"],
+                "val_files": ["val.parquet"],
+                "val_batch_size": 4,
+                "dataloader_num_workers": 0,
+                "custom_dataloader": custom_cfg,
+            },
+            "actor_rollout_ref": {
+                "actor": {"optim": {"total_training_steps": -1}},
+                "rollout": {
+                    "n": 2,
+                    "val_kwargs": {"n": 1},
+                },
+            },
+            "critic": {"optim": {"total_training_steps": -1}},
+            "algorithm": {"filter_groups": {"enable": False}},
+            "trainer": {
+                "project_name": "verl_test",
+                "experiment_name": "skip_replay",
+                "logger": [],
+                "val_before_train": False,
+                "val_only": False,
+                "test_freq": -1,
+                "save_freq": -1,
+                "total_epochs": 1,
+                "total_training_steps": total_training_steps,
+                "rollout_data_dir": None,
+                "v1": {
+                    "trainer_mode": trainer_mode,
+                    "sampler": {
+                        "sync_refill_failed_groups": False,
+                        "max_off_policy_threshold": None,
+                        "max_off_policy_strategy": "drop",
+                        "sampler_kwargs": {},
+                        "poll_interval": 0.005,
+                    },
+                    "colocate_async": {"watermark_batches": 1},
+                    "separate_async": {
+                        "watermark_batches": 1,
+                        "max_outstanding_batches": 4,
+                        "parameter_sync_step": 2,
+                    },
+                },
+            },
+            "global_profiler": {"steps": None},
+            "skip": {
+                "rollout_tq": {
+                    "enable": True,
+                    "dump_dir": str(tmp_path),
+                    "steps": steps or [1],
+                    "action": action,
+                }
+            },
+        }
+    )
+
+
+@pytest.fixture
+def isolated_skip_manager(monkeypatch):
+    """Isolate process-global ``SkipManager`` state for tests running real skip initialization."""
+    skip_mgr = base_module.SkipManager
+    monkeypatch.setattr(skip_mgr, "config", skip_mgr.config)
+    monkeypatch.setattr(skip_mgr, "step", skip_mgr.step)
+    monkeypatch.setattr(skip_mgr, "skip_instances", dict(skip_mgr.skip_instances))
+    return skip_mgr
+
+
+def _stub_fit_side_effects(monkeypatch):
+    monkeypatch.setattr(base_module, "create_rl_dataset", lambda *_a, **_k: [0, 1, 2, 3])
+    monkeypatch.setattr(base_module, "StatefulDataLoader", lambda *_a, **_k: SimpleNamespace())
+    monkeypatch.setattr(base_module, "Tracking", lambda **_k: SimpleNamespace(log=lambda **_kw: None))
+    monkeypatch.setattr(base_module, "ValidationGenerationsLogger", lambda **_k: SimpleNamespace())
+    monkeypatch.setattr(
+        base_module, "DapoFilteredRewardTableLogger", lambda **_k: SimpleNamespace(log=lambda *_a: None)
+    )
+    monkeypatch.setattr(base_module.tq, "kv_clear", lambda **_k: None)
+    monkeypatch.setattr(base_module, "pprint", lambda *_a, **_k: None)
+
+
+@pytest.mark.parametrize("configured_gen_batch_size", [None, 8, 1])
+def test_cached_replay_uses_actor_cache_dir_across_init_dataloader_and_fit(
+    tmp_path, monkeypatch, isolated_skip_manager, configured_gen_batch_size
+):
+    """Driver SkipManager must match StreamingDataloader's cache dir through real step/prepare_step."""
+    driver_config = _skip_replay_config(tmp_path, configured_gen_batch_size=configured_gen_batch_size)
+    actor_config = OmegaConf.create(OmegaConf.to_container(driver_config))
+
+    # 1. Actor initializes SkipManager before dataloader resolution and populates step-1 cache.
+    isolated_skip_manager.init(actor_config)
+    actor_skip = isolated_skip_manager.skip_instances["rollout_tq"]
+    _write_v1_step_cache(actor_skip, 1)
+    assert actor_skip.configure_async_run(1) == "replay"
+
+    # 2. Simulate separate driver process with clean SkipManager state.
+    isolated_skip_manager.config = None
+    isolated_skip_manager.step = -1
+    isolated_skip_manager.skip_instances = {}
+    _stub_fit_side_effects(monkeypatch)
+
+    trainer = _trainer(train_batch_size=64, parameter_sync_step=2, global_steps=0, total_training_steps=1)
+    trainer.trainer_mode = "separate_async"
+    trainer.config = driver_config
+    trainer.tokenizer = None
+    trainer.processor = None
+    trainer._resume_checkpoint_dir = None
+
+    trainer._init_dataloader()
+    assert trainer.config.data.gen_batch_size == 1
+
+    # Retain real on_step_begin(), step(), prepare_step(), and _wait_for_sampleable_and_switch()
+    # so the real non-zero switch threshold (32) would trigger a wait on any cache mismatch.
+    trainer._wait_for_sampleable = lambda *args: pytest.fail(
+        f"cached replay must not wait for live groups when actor cache exists (args={args})"
+    )
+    trainer.on_train_begin = lambda: None
+    trainer.on_train_end = lambda: None
+    trainer.on_step_end = lambda: None
+    trainer._start_profiling = lambda: None
+    trainer._stop_profiling = lambda: None
+    trainer._fetch_metric_data = lambda _batch: {}
+    trainer._consume_sync_metrics = lambda: {}
+    trainer._compute_metrics = lambda *_a, **_k: None
+    trainer._shutdown_dump_executor = lambda: None
+
+    step_once_sizes: list[int] = []
+
+    def _step_once(_metrics, _timing, sample_batch_size):
+        step_once_sizes.append(sample_batch_size)
+        return KVBatchMeta(
+            partition_id="train",
+            keys=[f"p{trainer.global_steps}_{trainer.local_trigger_step}_0"],
+            tags=[{}],
+        )
+
+    trainer._step_once = _step_once
+    streaming_dl = SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *_a, **_k: {}))
+    trainer._fit(streaming_dl)
+
+    driver_skip = trainer_module.SkipManager.skip_instances["rollout_tq"]
+    assert driver_skip._get_project_dump_dir() == actor_skip._get_project_dump_dir()
+    assert driver_skip.is_async_replay_step(1) is True
+    assert trainer._step_threshold == 32
+    assert step_once_sizes == [32, 32]
+    assert trainer.current_mode == HybridEngineMode.TRAINER
+
+
+@pytest.mark.parametrize("configured_gen_batch_size", [None, 8])
+def test_cold_repeat_capture_keeps_waiting_after_first_step_caches(
+    tmp_path, monkeypatch, isolated_skip_manager, configured_gen_batch_size
+):
+    """Cold ``action="repeat"`` capture must stay in capture mode on step 2 after step 1 writes cache."""
+    driver_config = _skip_replay_config(
+        tmp_path,
+        configured_gen_batch_size=configured_gen_batch_size,
+        steps=[1, 2],
+        action="repeat",
+        total_training_steps=2,
+    )
+    actor_config = OmegaConf.create(OmegaConf.to_container(driver_config))
+
+    isolated_skip_manager.init(actor_config)
+    actor_skip = isolated_skip_manager.skip_instances["rollout_tq"]
+    assert actor_skip.configure_async_run(1) == "capture"
+
+    isolated_skip_manager.config = None
+    isolated_skip_manager.step = -1
+    isolated_skip_manager.skip_instances = {}
+    _stub_fit_side_effects(monkeypatch)
+
+    trainer = _trainer(train_batch_size=64, parameter_sync_step=2, global_steps=0, total_training_steps=2)
+    trainer.trainer_mode = "separate_async"
+    trainer.config = driver_config
+    trainer.tokenizer = None
+    trainer.processor = None
+    trainer._resume_checkpoint_dir = None
+
+    trainer._init_dataloader()
+    assert trainer.config.data.gen_batch_size == 1
+
+    wait_calls: list[tuple[int, int]] = []
+
+    def _record_wait(global_steps, target_count):
+        wait_calls.append((global_steps, target_count))
+        return {}
+
+    trainer._wait_for_sampleable = _record_wait
+    trainer.on_train_begin = lambda: None
+    trainer.on_train_end = lambda: None
+    trainer._start_profiling = lambda: None
+    trainer._stop_profiling = lambda: None
+    trainer._fetch_metric_data = lambda _batch: {}
+    trainer._consume_sync_metrics = lambda: {}
+    trainer._compute_metrics = lambda *_a, **_k: None
+    trainer._shutdown_dump_executor = lambda: None
+
+    def _step_once(_metrics, _timing, _sample_batch_size):
+        # Simulate step 1 capturing its full cache on disk before step 2 begins.
+        if trainer.global_steps == 1 and trainer.local_trigger_step == 1:
+            _write_v1_step_cache(actor_skip, 1)
+        return KVBatchMeta(
+            partition_id="train",
+            keys=[f"p{trainer.global_steps}_{trainer.local_trigger_step}_0"],
+            tags=[{}],
+        )
+
+    def _on_step_end():
+        # Post-step weight sync lends the hybrid engine back to rollout before step 2.
+        trainer.current_mode = HybridEngineMode.ROLLOUT
+
+    trainer._step_once = _step_once
+    trainer.on_step_end = _on_step_end
+    streaming_dl = SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *_a, **_k: {}))
+    trainer._fit(streaming_dl)
+
+    driver_skip = trainer_module.SkipManager.skip_instances["rollout_tq"]
+    assert driver_skip._get_project_dump_dir() == actor_skip._get_project_dump_dir()
+    assert driver_skip.has_v1_cache(2) is True
+    assert driver_skip.is_async_replay_step(2) is False
+    assert actor_skip.should_load_v1_sample(2, "separate_async") is False
+    assert wait_calls == [(1, 32), (2, 32)]
+
+
+@pytest.mark.parametrize("trainer_mode", ["separate_async", "colocate_async"])
+@pytest.mark.parametrize("configured_gen_batch_size", [None, 8])
+@pytest.mark.parametrize("num_prompts", [64, 40])
+def test_custom_async_replay_prefetches_full_step_and_enforces_eof(
+    tmp_path, monkeypatch, isolated_skip_manager, trainer_mode, configured_gen_batch_size, num_prompts
+):
+    """Custom async replay must align cache dirs, avoid live waits, and reject incomplete steps before updates."""
+    driver_config = _skip_replay_config(
+        tmp_path,
+        configured_gen_batch_size=configured_gen_batch_size,
+        trainer_mode=trainer_mode,
+        steps=[1],
+        action="cache",
+        total_training_steps=1,
+        custom_num_prompts=num_prompts,
+    )
+    actor_config = OmegaConf.create(OmegaConf.to_container(driver_config))
+
+    monkeypatch.setattr(streaming_module.tq, "init", lambda *_a, **_k: None)
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda **_k: {"train": {}})
+    _stub_fit_side_effects(monkeypatch)
+
+    # 1. Construct real StreamingDataloaderAsync with a valid _target_ custom loader.
+    actor = StreamingDataloaderAsync(config=actor_config, tokenizer=None, processor=None)
+    assert actor.gen_batch_size == 1
+    actor_skip = isolated_skip_manager.skip_instances["rollout_tq"]
+    expected_sync_step = int(
+        OmegaConf.select(driver_config, f"trainer.v1.{trainer_mode}.parameter_sync_step", default=1)
+    )
+    assert actor_skip.parameter_sync_step == expected_sync_step
+    _write_v1_step_cache(actor_skip, 1)
+
+    replayed_uid_batches: list[list[str]] = []
+    replayed_inner_indices: list[list[int] | None] = []
+
+    def _fake_load_dump_data(
+        *, step, new_prompt_uids, n, global_steps, partition_id, inner_indices=None, mark_prompts_finished=True
+    ):
+        del step, n, global_steps, mark_prompts_finished
+        replayed_uid_batches.append(list(new_prompt_uids))
+        replayed_inner_indices.append(inner_indices)
+        return KVBatchMeta(
+            partition_id=partition_id,
+            keys=[f"{uid}_0_0" for uid in new_prompt_uids],
+            tags=[{} for _ in new_prompt_uids],
+        )
+
+    # Mock load_dump_data so RolloutTqSkip.load_v1_sample()'s real inner-index guard stays active.
+    monkeypatch.setattr(actor_skip, "load_dump_data", _fake_load_dump_data)
+    monkeypatch.setattr(actor, "_refill_exact", lambda *_a, **_k: pytest.fail("cached replay must not refill live"))
+    monkeypatch.setattr(actor, "_reissue_inflight_prompts", lambda: 0)
+    monkeypatch.setattr(actor, "poll_once", lambda *_a, **_k: (set(), {}, False))
+
+    actor_skip_state = (
+        isolated_skip_manager.config,
+        isolated_skip_manager.step,
+        isolated_skip_manager.skip_instances,
+    )
+    proxy = _IsolatedAsyncActorProxy(actor, actor_skip_state)
+
+    try:
+        # 2. Simulate separate driver process with clean SkipManager state.
+        isolated_skip_manager.config = None
+        isolated_skip_manager.step = -1
+        isolated_skip_manager.skip_instances = {}
+
+        if trainer_mode == "separate_async":
+            trainer = _trainer(
+                train_batch_size=64, parameter_sync_step=expected_sync_step, global_steps=0, total_training_steps=1
+            )
+        else:
+            trainer = object.__new__(PPOTrainerColocateAsync)
+            trainer.parameter_sync_step = expected_sync_step
+            trainer.global_steps = 0
+            trainer.total_training_steps = 1
+            trainer.prev_step_profile = False
+            trainer.curr_step_profile = False
+            trainer.next_step_profile = False
+            trainer.timing_raw = {}
+        trainer.trainer_mode = trainer_mode
+        trainer.config = driver_config
+        trainer.tokenizer = None
+        trainer.processor = None
+        trainer._resume_checkpoint_dir = None
+
+        trainer._init_dataloader()
+        assert trainer.config.data.gen_batch_size == 1
+
+        driver_skip = base_module.SkipManager.skip_instances["rollout_tq"]
+        assert driver_skip._get_project_dump_dir() == actor_skip._get_project_dump_dir()
+
+        if trainer_mode == "separate_async":
+            trainer._wait_for_sampleable = lambda *args: pytest.fail(
+                f"cached replay must not wait for live groups (args={args})"
+            )
+        trainer.on_train_begin = lambda: None
+        trainer.on_train_end = lambda: None
+        if trainer_mode != "separate_async":
+            trainer.on_step_begin = lambda: None
+        trainer.on_step_end = lambda: None
+        trainer._start_profiling = lambda: None
+        trainer._stop_profiling = lambda: None
+        trainer._fetch_metric_data = lambda _batch: {}
+        trainer._consume_sync_metrics = lambda: {}
+        trainer._compute_metrics = lambda *_a, **_k: None
+        trainer._shutdown_dump_executor = lambda: None
+
+        def _step_once(_metrics, _timing, sample_batch_size):
+            batch, _, _ = base_module.ray.get(
+                trainer.streaming_dataloader.sample.remote(
+                    global_steps=trainer.global_steps,
+                    batch_size=sample_batch_size,
+                    partition_id="train",
+                    prompts=None,
+                )
+            )
+            return batch
+
+        trainer._step_once = _step_once
+        trainer._fit(proxy)
+
+        assert driver_skip.is_async_replay_step(1) is True
+        assert getattr(actor, "_coordinator_error", None) is None
+        assert len(actor._replay_prefetched_chunks) == 0
+        if num_prompts == 64:
+            expected_sizes = [64 // expected_sync_step] * expected_sync_step
+            assert [len(uids) for uids in replayed_uid_batches] == expected_sizes
+            assert replayed_inner_indices == [[idx] for idx in range(expected_sync_step)]
+            assert len({uid for uids in replayed_uid_batches for uid in uids}) == 64
+            if trainer_mode == "separate_async":
+                assert trainer.current_mode == HybridEngineMode.TRAINER
+        else:
+            # 40 < 64: prepare_step() must detect EOF before any mini-batch update runs.
+            assert replayed_uid_batches == []
+    finally:
+        proxy.close()
+
+
+@pytest.mark.parametrize("enable_switch", [True, False])
+def test_replay_to_live_transition_waits_for_weight_sync_before_refill(
+    tmp_path, monkeypatch, isolated_skip_manager, enable_switch
+):
+    """Step-1 cached replay must finish standalone weight commit before step-2 live refill begins."""
+    driver_config = _skip_replay_config(
+        tmp_path,
+        configured_gen_batch_size=None,
+        trainer_mode="separate_async",
+        steps=[1],
+        action="cache",
+        total_training_steps=2,
+        custom_num_prompts=128,
+    )
+    actor_config = OmegaConf.create(OmegaConf.to_container(driver_config))
+
+    monkeypatch.setattr(streaming_module.tq, "init", lambda *_a, **_k: None)
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda **_k: {"train": {}})
+    _stub_fit_side_effects(monkeypatch)
+
+    actor = StreamingDataloaderAsync(config=actor_config, tokenizer=None, processor=None)
+    actor_skip = isolated_skip_manager.skip_instances["rollout_tq"]
+    _write_v1_step_cache(actor_skip, 1)
+
+    events: list[tuple[str, int]] = []
+    live_sampleable: list[str] = []
+    rollout_weight_version = {"published": 0, "committed": 0}
+
+    def _fake_load_dump_data(
+        *, step, new_prompt_uids, n, global_steps, partition_id, inner_indices=None, mark_prompts_finished=True
+    ):
+        del n, global_steps, mark_prompts_finished
+        events.append((f"replay_{step}_{inner_indices[0]}", rollout_weight_version["committed"]))
+        return KVBatchMeta(
+            partition_id=partition_id,
+            keys=[f"{uid}_0_0" for uid in new_prompt_uids],
+            tags=[{} for _ in new_prompt_uids],
+        )
+
+    def _fake_refill_exact(num_prompts: int) -> int:
+        batch = actor._next_train_batch(num_prompts)
+        uids = list(batch["uid"])
+        events.append(("live_refill", rollout_weight_version["committed"]))
+        live_sampleable.extend(uids)
+        return len(uids)
+
+    def _fake_poll_once(_global_steps: int, _partition_id: str, target_count: int):
+        sampleable = set(live_sampleable)
+        return sampleable, {}, len(sampleable) >= target_count
+
+    def _fake_materialize(_global_steps: int, partition_id: str, _sampleable: set[str], batch_size: int):
+        selected = live_sampleable[:batch_size]
+        del live_sampleable[:batch_size]
+        return KVBatchMeta(
+            partition_id=partition_id,
+            keys=[f"{uid}_0_0" for uid in selected],
+            tags=[{} for _ in selected],
+        )
+
+    monkeypatch.setattr(actor_skip, "load_dump_data", _fake_load_dump_data)
+    monkeypatch.setattr(actor, "_refill_exact", _fake_refill_exact)
+    monkeypatch.setattr(actor, "_reissue_inflight_prompts", lambda: 0)
+    monkeypatch.setattr(actor, "poll_once", _fake_poll_once)
+    monkeypatch.setattr(actor, "materialize_sampleable", _fake_materialize)
+    monkeypatch.setattr(actor, "unfinished_session_count", lambda *_a, **_k: 0)
+    monkeypatch.setattr(actor, "outstanding_group_count", lambda *_a, **_k: len(live_sampleable))
+
+    actor_skip_state = (
+        isolated_skip_manager.config,
+        isolated_skip_manager.step,
+        isolated_skip_manager.skip_instances,
+    )
+    proxy = _IsolatedAsyncActorProxy(actor, actor_skip_state)
+
+    try:
+        isolated_skip_manager.config = None
+        isolated_skip_manager.step = -1
+        isolated_skip_manager.skip_instances = {}
+
+        trainer = _trainer(
+            enable_switch=enable_switch,
+            train_batch_size=64,
+            parameter_sync_step=2,
+            global_steps=0,
+            total_training_steps=2,
+        )
+        trainer.trainer_mode = "separate_async"
+        trainer.config = driver_config
+        trainer.tokenizer = None
+        trainer.processor = None
+        trainer._resume_checkpoint_dir = None
+
+        trainer._init_dataloader()
+
+        # Wire real streaming_dataloader RPCs and real on_step_end() decoupled publish/commit ordering.
+        trainer._get_sampleable_count = lambda step: base_module.ray.get(
+            trainer.streaming_dataloader.count_sampleable.remote(step)
+        )
+        trainer._wait_for_sampleable = lambda step, target: base_module.ray.get(
+            trainer.streaming_dataloader.wait_sampleable.remote(step, target)
+        )
+
+        orig_standalone_update = trainer.standalone_checkpoint_manager.update_weights
+        orig_standalone_wait = trainer.standalone_checkpoint_manager.wait_for_weight_update
+
+        def _standalone_update(step: int):
+            rollout_weight_version["published"] = step
+            events.append((f"standalone_publish_{step}", step))
+            return orig_standalone_update(step)
+
+        def _standalone_wait():
+            rollout_weight_version["committed"] = rollout_weight_version["published"]
+            committed = rollout_weight_version["committed"]
+            events.append((f"standalone_commit_{committed}", committed))
+            return orig_standalone_wait()
+
+        trainer.standalone_checkpoint_manager.update_weights = _standalone_update
+        trainer.standalone_checkpoint_manager.wait_for_weight_update = _standalone_wait
+        trainer.on_train_begin = lambda: None
+        trainer.on_train_end = lambda: None
+        trainer._start_profiling = lambda: None
+        trainer._stop_profiling = lambda: None
+        trainer._fetch_metric_data = lambda _batch: {}
+        trainer._consume_sync_metrics = lambda: {}
+        trainer._compute_metrics = lambda *_a, **_k: None
+        trainer._shutdown_dump_executor = lambda: None
+
+        def _step_once(_metrics, _timing, sample_batch_size):
+            batch, _, _ = base_module.ray.get(
+                trainer.streaming_dataloader.sample.remote(
+                    global_steps=trainer.global_steps,
+                    batch_size=sample_batch_size,
+                    partition_id="train",
+                    prompts=None,
+                )
+            )
+            return batch
+
+        trainer._step_once = _step_once
+        trainer._fit(proxy)
+
+        assert getattr(actor, "_coordinator_error", None) is None
+        refill_events = [item for item in events if item[0] == "live_refill"]
+        assert refill_events, "step 2 must trigger live refill"
+        assert all(version >= 1 for _, version in refill_events)
+        assert events.index(("standalone_publish_1", 1)) < events.index(("standalone_commit_1", 1))
+        assert events.index(("standalone_commit_1", 1)) < events.index(refill_events[0])
+    finally:
+        proxy.close()
+
+
+def test_driver_adopts_actor_async_skip_mode_when_cache_visibility_diverges(
+    tmp_path, monkeypatch, isolated_skip_manager
+):
+    """Driver must adopt actor's authoritative async skip state even if cache visibility changes."""
+    driver_config = _skip_replay_config(
+        tmp_path,
+        configured_gen_batch_size=None,
+        trainer_mode="separate_async",
+        steps=[1],
+        action="cache",
+        total_training_steps=1,
+    )
+    actor_config = OmegaConf.create(OmegaConf.to_container(driver_config))
+
+    monkeypatch.setattr(streaming_module.tq, "init", lambda *_a, **_k: None)
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda **_k: {"train": {}})
+    monkeypatch.setattr(streaming_module, "create_rl_dataset", lambda *_a, **_k: list(range(64)))
+    monkeypatch.setattr(streaming_module, "create_rl_sampler", lambda *_a, **_k: None)
+    monkeypatch.setattr(streaming_module, "StatefulDataLoader", lambda *_a, **_k: SimpleNamespace())
+    _stub_fit_side_effects(monkeypatch)
+
+    actor = StreamingDataloaderAsync(config=actor_config, tokenizer=None, processor=None)
+    actor_skip = isolated_skip_manager.skip_instances["rollout_tq"]
+    _write_v1_step_cache(actor_skip, 1)
+    monkeypatch.setattr(actor, "_reissue_inflight_prompts", lambda: 0)
+    monkeypatch.setattr(actor, "_refill_exact", lambda *_a, **_k: pytest.fail("cached replay must not refill live"))
+
+    actor_skip_state = (
+        isolated_skip_manager.config,
+        isolated_skip_manager.step,
+        isolated_skip_manager.skip_instances,
+    )
+    proxy = _IsolatedAsyncActorProxy(actor, actor_skip_state)
+
+    try:
+        isolated_skip_manager.config = None
+        isolated_skip_manager.step = -1
+        isolated_skip_manager.skip_instances = {}
+
+        trainer = _trainer(train_batch_size=64, parameter_sync_step=2, global_steps=0, total_training_steps=1)
+        trainer.trainer_mode = "separate_async"
+        trainer.config = driver_config
+        trainer.tokenizer = None
+        trainer.processor = None
+        trainer._resume_checkpoint_dir = None
+
+        trainer._init_dataloader()
+        driver_skip = base_module.SkipManager.skip_instances["rollout_tq"]
+        # Simulate transient cache invisibility on the driver after actor load_checkpoint resolves "replay".
+        monkeypatch.setattr(driver_skip, "has_v1_cache", lambda _step: False)
+
+        trainer._wait_for_sampleable = lambda *args: pytest.fail(
+            f"driver must adopt actor replay mode instead of waiting (args={args})"
+        )
+        trainer.on_train_begin = lambda: None
+        trainer.on_train_end = lambda: None
+        trainer.on_step_end = lambda: None
+        trainer._start_profiling = lambda: None
+        trainer._stop_profiling = lambda: None
+        trainer._fetch_metric_data = lambda _batch: {}
+        trainer._consume_sync_metrics = lambda: {}
+        trainer._compute_metrics = lambda *_a, **_k: None
+        trainer._shutdown_dump_executor = lambda: None
+
+        def _step_once(_metrics, _timing, _sample_batch_size):
+            return KVBatchMeta(
+                partition_id="train",
+                keys=[f"p{trainer.global_steps}_{trainer.local_trigger_step}_0"],
+                tags=[{}],
+            )
+
+        trainer._step_once = _step_once
+        trainer._fit(proxy)
+
+        assert getattr(actor, "_coordinator_error", None) is None
+        assert driver_skip._async_run_mode == "replay"
+        assert driver_skip.is_async_replay_step(1) is True
+        assert trainer.current_mode == HybridEngineMode.TRAINER
+    finally:
+        proxy.close()

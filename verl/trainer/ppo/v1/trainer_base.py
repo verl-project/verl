@@ -517,9 +517,6 @@ class PPOTrainer(ABC):
         """Run the training loop; fit owns custom reader cleanup."""
         self.streaming_dataloader = streaming_dataloader
 
-        # initialize SkipManager for V1 rollout skip support
-        SkipManager.init(self.config)
-
         self.logger = Tracking(
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
@@ -559,6 +556,17 @@ class PPOTrainer(ABC):
                 self.global_steps,
             )
         )
+        if self.trainer_mode != "sync":
+            skip_instance = SkipManager.skip_instances.get("rollout_tq")
+            if skip_instance is not None and skip_instance.is_enabled():
+                actor_state = None
+                get_skip_state = getattr(self.streaming_dataloader, "get_async_skip_state", None)
+                if get_skip_state is not None:
+                    actor_state = ray.get(get_skip_state.remote())
+                if isinstance(actor_state, tuple) and len(actor_state) == 2:
+                    skip_instance._async_run_mode, skip_instance._async_replay_end = actor_state
+                else:
+                    skip_instance.configure_async_run(self.global_steps)
         pending_resume_metrics = dict(resume_metrics) if isinstance(resume_metrics, dict) else {}
         if pending_resume_metrics:
             logger.info("Resumed streaming dataloader state: %s", pending_resume_metrics)
@@ -880,6 +888,9 @@ class PPOTrainer(ABC):
 
     def _init_dataloader(self):
         """Validate data config, initialize validation loader, and set step budget if configured."""
+        # Initialize SkipManager before dataloader setup mutates data.gen_batch_size,
+        # matching StreamingDataloader.__init__ so driver and actor resolve the same cache directory.
+        SkipManager.init(self.config)
         self._train_dataloader_info_logged = False
         if self.config.data.get("custom_dataloader") is not None:
             self._init_custom_dataloaders()

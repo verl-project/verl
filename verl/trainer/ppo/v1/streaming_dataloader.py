@@ -32,7 +32,7 @@ import math
 import os
 import time
 import uuid
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -138,6 +138,7 @@ class StreamingDataloader:
             self._dispatch_order = defaultdict(dict)
         self.train_dataset_size: int | None = None
         self.steps_per_epoch: int | None = None
+        self._replay_prefetched_chunks: deque[TensorDict] = deque()
 
         self._build_train_dataloader(tokenizer, processor)
 
@@ -454,6 +455,8 @@ class StreamingDataloader:
             self._load_dataloader_state(local_global_step_folder, require_file=False)
         self.train_dataloader_it = None
         self.input_exhausted = False
+        if hasattr(self, "_replay_prefetched_chunks"):
+            self._replay_prefetched_chunks.clear()
         if hasattr(self, "_dapo_classification_cache"):
             self._dapo_classification_cache.clear()
         return {}
@@ -482,13 +485,46 @@ class StreamingDataloader:
         batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
         return tu.get_tensordict(batch_dict)
 
+    def _prefetch_replay_batches(self, num_prompts: int) -> None:
+        """Prefetch one full step of custom-dataloader prompts before cached replay begins.
+
+        Ensures the custom source has enough remaining prompts for every mini-batch in the
+        step before any optimizer update runs, preserving the full-update EOF guarantee.
+        """
+        if num_prompts <= 0 or num_prompts % self.gen_batch_size != 0:
+            raise ValueError(
+                f"num_prompts ({num_prompts}) must be a positive multiple of gen_batch_size ({self.gen_batch_size})"
+            )
+        if not hasattr(self, "_replay_prefetched_chunks"):
+            self._replay_prefetched_chunks = deque()
+        prefetched = self._replay_prefetched_chunks
+        chunks_needed = num_prompts // self.gen_batch_size
+        while len(prefetched) < chunks_needed:
+            try:
+                prefetched.append(self._fetch_one_gen_batch())
+            except DataLoaderExhausted:
+                discarded = sum(len(chunk) for chunk in prefetched)
+                prefetched.clear()
+                if discarded:
+                    logger.info(
+                        "Custom training source drained during cached replay; "
+                        "discarding %s remaining prompts (%s required).",
+                        discarded,
+                        num_prompts,
+                    )
+                raise
+
     def _next_train_batch(self, num_prompts: int) -> TensorDict:
         if num_prompts <= 0 or num_prompts % self.gen_batch_size != 0:
             raise ValueError(
                 f"num_prompts ({num_prompts}) must be a positive multiple of gen_batch_size ({self.gen_batch_size})"
             )
+        prefetched = getattr(self, "_replay_prefetched_chunks", None)
         chunks = []
         for _ in range(num_prompts // self.gen_batch_size):
+            if prefetched:
+                chunks.append(prefetched.popleft())
+                continue
             try:
                 chunks.append(self._fetch_one_gen_batch())
             except DataLoaderExhausted:
@@ -887,8 +923,26 @@ class StreamingDataloaderAsync(StreamingDataloader):
         _, _, count = await self._submit_request(_RequestKind.COUNT, global_steps, "train")
         return count
 
+    def get_async_skip_state(self) -> tuple[str | None, int | None]:
+        """Return the actor's resolved async ``rollout_tq`` mode and replay end step."""
+        skip = SkipManager.skip_instances.get("rollout_tq")
+        if skip is None or not skip.is_enabled():
+            return None, None
+        return skip._async_run_mode, skip._async_replay_end
+
     async def wait_sampleable(self, global_steps: int, target_count: int) -> dict:
         """Block until ``target_count`` train groups are sampleable, consuming none."""
+        skip = SkipManager.skip_instances.get("rollout_tq")
+        if skip is not None and skip.is_enabled() and skip.is_async_replay_step(global_steps):
+            self._ensure_coordinator()
+            if self._pending_sample is not None:
+                raise RuntimeError("Concurrent sample requests are not supported")
+            self.global_steps = global_steps
+            SkipManager.set_step(global_steps)
+            self._validation_active = False
+            if self._is_custom_dataloader():
+                self._prefetch_replay_batches(target_count)
+            return {}
         _, metrics, _ = await self._submit_request(_RequestKind.WAIT, global_steps, "train", target_count=target_count)
         return metrics
 
@@ -932,6 +986,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 )
         self.train_dataloader_it = None
         self.input_exhausted = False
+        if hasattr(self, "_replay_prefetched_chunks"):
+            self._replay_prefetched_chunks.clear()
         if hasattr(self, "_dapo_classification_cache"):
             self._dapo_classification_cache.clear()
         if hasattr(self, "_pending_metrics"):
