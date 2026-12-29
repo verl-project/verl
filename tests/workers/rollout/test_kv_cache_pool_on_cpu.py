@@ -751,7 +751,10 @@ def test_materialize_requires_master_address_before_launch():
         materialize_mooncake_config(config, {})
 
 
-def test_materialize_mooncake_config_user_file_missing_master(tmp_path):
+@pytest.mark.parametrize("device", ["npu", "cuda"])
+def test_materialize_mooncake_config_user_file_missing_master(tmp_path, device):
+    if device == "cuda":
+        pytest.importorskip("vllm.distributed.mooncake_store")
     path = tmp_path / "user.json"
     path.write_text("{}")
     config = SimpleNamespace(
@@ -761,7 +764,10 @@ def test_materialize_mooncake_config_user_file_missing_master(tmp_path):
             mooncake_store={"config_path": str(path)},
         ),
     )
-    with pytest.raises(ValueError, match="master_server_address"):
+    with (
+        patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value=device),
+        pytest.raises(ValueError, match="master_server_address"),
+    ):
         materialize_mooncake_config(config, {})
 
 
