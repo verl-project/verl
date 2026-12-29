@@ -32,6 +32,10 @@
 name: nightly_ci_ascend
 
 on:
+  # Temporary PR trigger for validating the new runner labels.
+  pull_request:
+    paths:
+      - .github/workflows/nightly_ascend.yml
   schedule:
     - cron: "0 17 * * *"
     - cron: "0 18 * * *"
@@ -351,8 +355,8 @@ jobs:
   
     # Test grpo qwen3_5_2b fsdp2 vllm
   nightlyCI_grpo_qwen3_5_2b_fsdp2_vllm_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
-    runs-on: linux-aarch64-a3-800i-16
+    if: ${{ github.repository_owner == 'verl-project' && (github.event.schedule == '0 18 * * *' || github.event_name == 'pull_request') }}
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
@@ -399,8 +403,8 @@ jobs:
 
   # Test grpo qwen3_5_2b fsdp_turbo vllm
   nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 19 * * *' }}
-    runs-on: linux-aarch64-a3-800i-16
+    if: ${{ github.repository_owner == 'verl-project' && (github.event.schedule == '0 19 * * *' || github.event_name == 'pull_request') }}
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
@@ -449,8 +453,8 @@ jobs:
 
 # Test quick start vllm fsdp2
   quick_start_qwen3_0_6b_fsdp2_vllm_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
-    runs-on: linux-aarch64-a3-800i-16
+    if: ${{ github.repository_owner == 'verl-project' && (github.event.schedule == '0 18 * * *' || github.event_name == 'pull_request') }}
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
@@ -497,8 +501,8 @@ jobs:
 
   # Test quick start vllm megatron
   quick_start_qwen3_0_6b_megatron_vllm_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
-    runs-on: linux-aarch64-a3-800i-8
+    if: ${{ github.repository_owner == 'verl-project' && (github.event.schedule == '0 18 * * *' || github.event_name == 'pull_request') }}
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-8
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
@@ -539,8 +543,8 @@ jobs:
 
   # Test quick start sglang megatron
   quick_start_qwen3_0_6b_megatron_sglang_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
-    runs-on: linux-aarch64-a3-800i-8
+    if: ${{ github.repository_owner == 'verl-project' && (github.event.schedule == '0 18 * * *' || github.event_name == 'pull_request') }}
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-8
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-sglang-a3-ubuntu
@@ -587,8 +591,8 @@ jobs:
 
   # Test quick start sglang fsdp2
   quick_start_qwen3_0_6b_fsdp2_sglang_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 18 * * *' }}
-    runs-on: linux-aarch64-a3-800i-8
+    if: ${{ github.repository_owner == 'verl-project' && (github.event.schedule == '0 18 * * *' || github.event_name == 'pull_request') }}
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-8
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-sglang-a3-ubuntu
@@ -629,8 +633,8 @@ jobs:
   
   # Test grpo qwen3-30b veomni fsdp
   nightlyCI_grpo-qwen3-30b-veomni-fsdp_ascend:
-    if: ${{ github.repository_owner == 'verl-project' && github.event.schedule == '0 19 * * *' }}
-    runs-on: linux-aarch64-a3-800i-16
+    if: ${{ github.repository_owner == 'verl-project' && (github.event.schedule == '0 19 * * *' || github.event_name == 'pull_request') }}
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-16
     timeout-minutes: 180 # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
@@ -736,8 +740,10 @@ jobs:
   doctest-check:
     name: Check Ascend installation docs
     if: >-
-      github.repository == 'verl-project/verl' && github.ref == 'refs/heads/main' &&
-      (github.event.schedule == '30 20 * * 6' || github.event_name == 'workflow_dispatch')
+      github.repository == 'verl-project/verl' &&
+      (github.event_name == 'pull_request' ||
+       (github.ref == 'refs/heads/main' &&
+        (github.event.schedule == '30 20 * * 6' || github.event_name == 'workflow_dispatch')))
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -765,7 +771,9 @@ jobs:
   doctest-docker-build:
     name: Dockerfile build (A3 vLLM, arm64)
     needs: doctest-check
-    if: inputs.doctest_case == 'built_vllm_image' || contains(needs.doctest-check.outputs.prebuilt, 'vllm')
+    if: >-
+      github.event_name != 'pull_request' &&
+      (inputs.doctest_case == 'built_vllm_image' || contains(needs.doctest-check.outputs.prebuilt, 'vllm'))
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 360
     outputs:
@@ -822,7 +830,7 @@ jobs:
     name: Published image (${{ matrix.case }})
     needs: doctest-check
     if: contains(needs.doctest-check.outputs.prebuilt, 'vllm')
-    runs-on: linux-aarch64-a3-800i-8
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-8
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -874,7 +882,7 @@ jobs:
     name: Built image (${{ matrix.case }})
     needs: doctest-docker-build
     if: github.event_name == 'workflow_dispatch' && needs.doctest-docker-build.outputs.image != ''
-    runs-on: linux-aarch64-a3-800i-8
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-8
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -914,7 +922,7 @@ jobs:
     # Run one NPU doctest at a time, even if a published-image case fails.
     needs: [doctest-check, doctest-quickstart-image]
     if: ${{ !cancelled() && needs.doctest-check.result == 'success' && needs.doctest-check.outputs.matrix != '' }}
-    runs-on: linux-aarch64-a3-800i-16
+    runs-on: linux-aarch64-a3-800i-verl-karc-feds-16
     strategy:
       fail-fast: false
       max-parallel: 1
