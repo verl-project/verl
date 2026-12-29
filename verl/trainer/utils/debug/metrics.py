@@ -51,7 +51,7 @@ def pearson_correlation_coefficient(tensor1: torch.Tensor, tensor2: torch.Tensor
         return 0
     mt1 = torch.masked_select(tensor1, mask)
     mt2 = torch.masked_select(tensor2, mask)
-    result = torch.corrcoef(torch.stack([mt1, mt2], dim=0))
+    result = torch.corrcoef(torch.stack([mt1, mt2], dim=0).double())
     return result[0][1].detach().item()
 
 
@@ -123,10 +123,6 @@ def calculate_debug_metrics(data: DataProto) -> dict:
         actor_old_log_probs.float(), rollout_old_log_probs.float(), response_mask_bool
     )
     logprobs_mismatch = rollout_logprobs_diff != 0
-    # For the zero training-inference mismatch use case.
-    if not logprobs_mismatch.any():
-        low, high = torch.aminmax(actor_old_log_probs[response_mask_bool])
-        pearson_corrcoef = 1.0 if low != high else float("nan")
     return {
         "training/rollout_probs_diff_valid": 1,
         "training/rollout_probs_diff_max": torch.max(rollout_probs_diff).detach().item(),
