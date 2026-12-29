@@ -14,10 +14,14 @@
 
 import asyncio
 import multiprocessing
+import os
+import shutil
+import stat
+import subprocess
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import pytest
 import ray
@@ -96,6 +100,90 @@ def test_write_on_a_node_without_a_file_distributes_the_callers_targets(tmp_path
         "job_name": "ray",
         "file_sd_configs": [{"files": ["/tmp/ray/prom_metrics_service_discovery.json"]}],
     }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+@pytest.mark.parametrize(("mask", "mode"), [(0o022, 0o644), (0o027, 0o640), (0o002, 0o664)])
+def test_new_config_and_lock_respect_umask(tmp_path: Path, mask: int, mode: int) -> None:
+    config_file = tmp_path / "prometheus.yml"
+    lock_file = tmp_path / "prometheus.yml.lock"
+    # Keep the process-wide umask change out of the test runner.
+    with multiprocessing.Pool(1, initializer=os.umask, initargs=(mask,)) as writer:
+        writer.apply(_write_rollout_prometheus_config, (str(config_file), ["first:8000"], []))
+
+    assert stat.S_IMODE(config_file.stat().st_mode) == mode
+    assert stat.S_IMODE(lock_file.stat().st_mode) == mode
+    _write_rollout_prometheus_config(str(config_file), ["second:8000"], [])
+    assert _get_rollout_targets(str(config_file), []) == ["first:8000", "second:8000"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_shared_config_keeps_its_mode_and_allows_group_writers(tmp_path: Path) -> None:
+    config_file = tmp_path / "prometheus.yml"
+    config_file.touch()
+    config_file.chmod(0o664)
+    group = config_file.stat().st_gid
+
+    with patch("os.chown", side_effect=PermissionError) as chown:
+        _write_rollout_prometheus_config(str(config_file), ["first:8000"], [])
+
+    chown.assert_called_once_with(ANY, -1, group)
+    assert stat.S_IMODE(config_file.stat().st_mode) == 0o664
+    assert stat.S_IMODE((tmp_path / "prometheus.yml.lock").stat().st_mode) == 0o664
+
+
+@pytest.mark.skipif(not hasattr(os, "getxattr") or not shutil.which("setfacl"), reason="POSIX ACLs unavailable")
+@pytest.mark.parametrize("named_reader", [True, False])
+def test_write_preserves_config_acl(tmp_path: Path, named_reader: bool) -> None:
+    config_file = tmp_path / "prometheus.yml"
+    config_file.touch()
+    config_file.chmod(0o640)
+    # A new directory default must not grant a reader access to an older config.
+    reader = "u:65534:r--,g::---,m::r--,o::---"
+    args = ["-m", reader, str(config_file)] if named_reader else ["-dm", reader, str(tmp_path)]
+    result = subprocess.run(["setfacl", *args], capture_output=True, text=True)
+    if result.returncode:
+        pytest.skip(result.stderr)
+    attr = "system.posix_acl_access"
+    acl = os.getxattr(config_file, attr) if named_reader else None
+    before = config_file.stat()
+
+    _write_rollout_prometheus_config(str(config_file), ["actor:8000"], [])
+
+    assert config_file.stat().st_ino != before.st_ino
+    assert config_file.stat().st_gid == before.st_gid
+    assert stat.S_IMODE(config_file.stat().st_mode) == 0o640
+    if named_reader:
+        assert os.getxattr(config_file, attr) == acl
+    else:
+        assert attr not in os.listxattr(config_file)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix file locks")
+def test_second_writer_can_lock_a_read_only_legacy_lock(tmp_path: Path) -> None:
+    import fcntl
+
+    config_file = tmp_path / "prometheus.yml"
+    lock_file = tmp_path / "prometheus.yml.lock"
+    _write_prometheus_config(config_file, ["first:8000"])
+    config_file.chmod(0o664)
+    lock_file.touch()
+    lock_file.chmod(0o644)
+    original = lock_file.stat()
+
+    replace = os.replace
+
+    def replace_while_locked(src: Path, dst: Path) -> None:
+        with lock_file.open("rb") as peer, pytest.raises(BlockingIOError):
+            fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        replace(src, dst)
+
+    # Model a second UID that can read the lock but cannot open it read-write.
+    with patch("filelock.FileLock.acquire", side_effect=PermissionError), patch("os.replace", replace_while_locked):
+        targets = _write_rollout_prometheus_config(str(config_file), ["second:8000"], [])
+
+    assert targets == ["first:8000", "second:8000"]
+    assert lock_file.stat().st_ino == original.st_ino
 
 
 def _custom_prometheus_config() -> dict:

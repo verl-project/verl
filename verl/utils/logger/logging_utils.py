@@ -16,8 +16,11 @@ import asyncio
 import logging
 import os
 import shutil
+import stat
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 import torch
@@ -98,6 +101,52 @@ def _get_rollout_targets(config_file: str, server_addresses: list[str]) -> list[
     return list(dict.fromkeys([*existing_targets, *server_addresses]))
 
 
+@contextmanager
+def _lock_prometheus_config(path: Path) -> Iterator[None]:
+    """Serialize writers, including peers sharing an existing configuration."""
+    from filelock import FileLock
+
+    lock_path = f"{path}.lock"
+    # FileLock applies an explicit mode even when masked by umask. Keep its OS defaults
+    # unless the config already grants write access to other accounts.
+    mode = 0
+    with suppress(FileNotFoundError):
+        mode = path.stat().st_mode
+    lock = FileLock(lock_path, mode=0o600 | (mode & 0o066)) if mode & 0o022 else FileLock(lock_path)
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(lock)
+        except PermissionError:
+            # An older writer may have left a readable 0644 lock. Take the same Unix
+            # flock on its inode without replacing it or bypassing sticky-directory checks.
+            if os.name != "posix" or path.parent.stat().st_mode & stat.S_ISVTX:
+                raise
+            import fcntl
+
+            fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
+def _copy_prometheus_access(path: Path, tmp: Path) -> None:
+    """Keep the original mode even where changing group or copying ACLs is unsupported."""
+    if hasattr(os, "chown"):
+        with suppress(OSError):
+            os.chown(tmp, -1, path.stat().st_gid)
+    shutil.copymode(path, tmp)
+    # chmod changes the POSIX ACL mask, so restore the ACL last.
+    if hasattr(os, "getxattr"):
+        with suppress(OSError):
+            acl = "system.posix_acl_access"
+            if acl in os.listxattr(path):
+                os.setxattr(tmp, acl, os.getxattr(path, acl))
+            elif acl in os.listxattr(tmp):
+                os.removexattr(tmp, acl)
+
+
 def _write_rollout_prometheus_config(
     config_path: str, server_addresses: list[str], caller_targets: list[str]
 ) -> list[str]:
@@ -112,12 +161,11 @@ def _write_rollout_prometheus_config(
     and replace the file atomically so readers only see complete configurations.
     """
     import yaml
-    from filelock import FileLock
 
     # Resolve once so a symlink and its target use the same lock and the link survives replacement.
     path = Path(config_path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(f"{path}.lock"):
+    with _lock_prometheus_config(path):
         config, existing = _read_prometheus_config(str(path))
         rollout_targets = list(dict.fromkeys([*existing, *server_addresses, *caller_targets]))
         new_targets = rollout_targets[len(existing) :]
@@ -133,15 +181,15 @@ def _write_rollout_prometheus_config(
         groups = rollout.get("static_configs") or []
         rollout["static_configs"] = [*groups, {"targets": new_targets}]
 
-        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
-        try:
-            with tmp:
-                yaml.safe_dump(config, tmp, sort_keys=False, allow_unicode=True)
+        # A private directory keeps the draft hidden while normal file creation
+        # honors the process umask and the directory's default ACL on the same filesystem.
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            tmp = Path(directory) / path.name
+            with tmp.open("x", encoding="utf-8") as f:
+                yaml.safe_dump(config, f, sort_keys=False, allow_unicode=True)
             if path.exists():
-                shutil.copymode(path, tmp.name)
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+                _copy_prometheus_access(path, tmp)
+            os.replace(tmp, path)
         return rollout_targets
 
 
