@@ -73,6 +73,7 @@ BACKEND_ENCAPSULATION_WHITELIST: list[tuple[str, str]] = [
     ("verl/trainer/distillation/megatron/losses.py", "verl.workers.engine.megatron.models.util"),
     ("verl/trainer/ppo/score_centering.py", "verl.workers.engine.fsdp.utils.ulysses"),
     ("verl/trainer/ppo/score_centering.py", "verl.workers.engine.megatron.models.util"),
+    ("verl/trainer/ppo/npo.py", "verl.workers.engine.fsdp.utils.ulysses"),
 ]
 
 # 4. Upward cross-layer imports (utils -> experimental, engine/worker -> trainer)
@@ -84,6 +85,7 @@ LAYER_HIERARCHY_WHITELIST: list[tuple[str, str]] = [
     # ActorRolloutRefWorker wires forward-fused distillation and score-centering loss functions
     ("verl/workers/engine_workers.py", "verl.trainer.distillation"),
     ("verl/workers/engine_workers.py", "verl.trainer.ppo.score_centering"),
+    ("verl/workers/engine_workers.py", "verl.trainer.ppo.npo"),
     # Worker loss wrapper delegates pure policy/value/KL math to core_algos
     ("verl/workers/utils/losses.py", "verl.trainer.ppo.core_algos"),
 ]

@@ -75,6 +75,8 @@ actor_rollout_ref:
       kl_cov_ratio: 0.0002
       ppo_kl_coef: 0.1
       dro_beta: null
+      npo_beta: 0.99
+      npo_alpha: 0.9
       triage:
         _target_: verl.workers.config.TriageConfig
         gate_segment_size: 64

@@ -1300,6 +1300,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
         distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
         distillation_only = tu.get_non_tensor_data(data=micro_batch, key="distillation_only", default=False)
         score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+        npo = tu.get_non_tensor_data(data=micro_batch, key="npo", default=False)
+        if npo and (use_fused_kernels or self.pad_to_length):
+            raise NotImplementedError("NPO needs the logits: no fused kernels and no pad_to_length.")
         use_fused_topk = use_fused_kernels and (distillation_use_topk or score_centering)
         logits_processor_kwargs = {"data": micro_batch}
         if score_centering and self.pad_to_length:
@@ -1376,16 +1379,21 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     entropy_rmpad = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
 
             # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
-            if distillation_use_topk or score_centering:
+            if distillation_use_topk or score_centering or npo:
                 outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs)
                 cu_seqlens = input_ids.offsets()
                 for k, v in outputs.items():
                     v = v.squeeze(0)
-                    assert v.shape == (logits_rmpad.shape[0],), (
+                    # per row, or per row and head token (the NPO anchor's head log-probabilities)
+                    assert v.shape[0] == logits_rmpad.shape[0] and v.ndim <= 1 + int(npo), (
                         f"logits_rmpad len: {logits_rmpad.shape[0]}, {k} shape: {v.shape}"
                     )
                     v = self._gather_and_unpad_packed(v, output_args["pad_size"])
                     model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+
+            if npo:
+                # the NPO processor returns the sampled-token log-probabilities, computed with its other terms
+                return model_output
 
             if not distillation_only:
                 # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)

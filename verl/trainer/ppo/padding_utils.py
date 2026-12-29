@@ -128,6 +128,11 @@ def construct_minimal_padding_template(
     if teacher_logprobs is not None:
         template_sample["teacher_logprobs"] = teacher_logprobs.new_zeros((sequence_length, *teacher_logprobs.shape[1:]))
 
+    for key in ("npo_ref_kl", "npo_ref_tail_log_prob", "npo_ref_head_log_probs"):  # NPO anchor outputs, per row
+        if key in template_sample:
+            value = template_sample[key]
+            template_sample[key] = value.new_zeros((sequence_length, *value.shape[1:]))
+
     rollout_topk_ids = template_sample.get("rollout_topk_ids")
     if rollout_topk_ids is not None:
         ids, log_probs = dummy_rollout_topk(sequence_length, rollout_topk_ids.shape[-1])

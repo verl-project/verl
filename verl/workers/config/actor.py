@@ -125,13 +125,15 @@ class PolicyLossConfig(BaseConfig):
 
     Args:
         loss_mode (str): Registered policy loss name. Options: 'vanilla', 'dppo_tv', 'dppo_kl', 'gspo', 'sapo',
-            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', 'triage', and 'bypass_mode'.
+            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', 'triage', 'npo', and 'bypass_mode'.
         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
         clip_cov_lb (float): Lower bound for clip-cov loss.
         clip_cov_ub (float): Upper bound for clip-cov loss.
         kl_cov_ratio (float): Ratio of tokens to be applied KL penalty for kl-cov loss.
         ppo_kl_coef (float): KL divergence penalty coefficient.
         dro_beta (Optional[float]): Quadratic log-ratio penalty for DRO. Required when loss_mode is 'dro'.
+        npo_beta (float): Decay of the slow average of NPO's anchor, m <- beta * m + (1 - beta) * theta.
+        npo_alpha (float): Weight of the policy in NPO's anchor, phi <- alpha * theta + (1 - alpha) * m.
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
         triage (TriageConfig): Gate and Repair settings, used when loss_mode is 'triage'.
     """
@@ -143,8 +145,15 @@ class PolicyLossConfig(BaseConfig):
     kl_cov_ratio: float = 0.0002
     ppo_kl_coef: float = 0.1
     dro_beta: Optional[float] = None
+    npo_beta: float = 0.99
+    npo_alpha: float = 0.9
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
     triage: TriageConfig = field(default_factory=TriageConfig)
+
+    def __post_init__(self):
+        for name in ("npo_beta", "npo_alpha"):
+            if not 0 < getattr(self, name) < 1:
+                raise ValueError(f"policy_loss.{name} must be in (0, 1), got {getattr(self, name)}.")
 
 
 @dataclass

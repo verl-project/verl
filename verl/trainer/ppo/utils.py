@@ -80,7 +80,10 @@ def need_reference_policy(
     config: DictConfig,
 ) -> bool:
     """Given the config, do we need ref policy."""
-    return config.algorithm.get("use_kl_in_reward", False) or config.actor_rollout_ref.actor.use_kl_loss
+    actor = config.actor_rollout_ref.actor
+    # NPO evaluates its anchor through the reference-policy hook inside the actor worker
+    npo = (actor.get("policy_loss") or {}).get("loss_mode") == "npo"
+    return config.algorithm.get("use_kl_in_reward", False) or actor.use_kl_loss or npo
 
 
 def need_teacher_policy(
