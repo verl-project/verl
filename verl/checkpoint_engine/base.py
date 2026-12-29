@@ -797,7 +797,11 @@ class CheckpointEngineManager:
         pool_targets = await self._sync_entry_targets()
         self._gate_on_fatal()
         pool_targets = await self._wait_for_syncable_replicas(pool_targets)
-        return await self._update_weights_pipeline(global_steps, pool_targets)
+        metrics = await self._update_weights_pipeline(global_steps, pool_targets)
+        # The pool checks a replica rebuilt without weights against this version and
+        # returns it to service. Issued here, so that every transport reaches it.
+        self._rollout_pool.notify_weight_sync_succeeded(global_steps)
+        return metrics
 
     async def _pool_runs_fault_tolerance(self) -> bool:
         """Whether the pool runs rollout fault tolerance.
@@ -831,10 +835,11 @@ class CheckpointEngineManager:
 
     async def _wait_for_syncable_replicas(self, pool_targets: RolloutPoolTargets) -> RolloutPoolTargets:
         """Hold while no replica can receive the update (every replica is
-        mid-rebuild): there is nobody to transfer to. Ends with the first offer
-        that has a replica; the fatal flag (every replica DEAD) and the overall
-        bound end the job."""
-        if pool_targets.worker_handles:
+        mid-rebuild): there is nobody to transfer to. A replica offers its
+        checkpoint-engine workers or, for the direct sharded_p2p sync, its
+        server. Ends with the first offer that has either; the fatal flag (every
+        replica DEAD) and the overall bound end the job."""
+        if pool_targets.worker_handles or pool_targets.server_handles:
             return pool_targets
         logger.warning("no rollout replica can receive the weight update — waiting for recovery")
         deadline = time.monotonic() + _RECOVERY_WAIT_TIMEOUT_S
@@ -847,7 +852,7 @@ class CheckpointEngineManager:
                 )
             await asyncio.sleep(_EMPTY_MEMBERSHIP_POLL_S)
             pool_targets = await self._sync_entry_targets()
-            if pool_targets.worker_handles:
+            if pool_targets.worker_handles or pool_targets.server_handles:
                 return pool_targets
 
     async def _update_weights_pipeline(self, global_steps: int = None, pool_targets: RolloutPoolTargets | None = None):
@@ -871,7 +876,8 @@ class CheckpointEngineManager:
             await self._update_ticket.wait_committed()
 
         if self.backend == "sharded_p2p":
-            pool_targets = await self._pool_targets()
+            if pool_targets is None:
+                pool_targets = await self._pool_targets()
             if pool_targets is None:
                 pool_targets = collect_rollout_pool_targets(self.replicas)
             if pool_targets.supports_direct_sharded_p2p:
@@ -1183,10 +1189,6 @@ class CheckpointEngineManager:
 
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()
-        if self._fault_tolerant:
-            # The pool checks a replica rebuilt without weights against this version and
-            # returns it to service.
-            self._rollout_pool.notify_weight_sync_succeeded(global_steps)
         return self._merge_sync_metrics(results[: self.actor_wg.world_size])
 
 

@@ -99,7 +99,8 @@ The restart runs where the replica lives and replaces all of it:
 
 1. Shut the server actor down and verify that its engine processes exit, then kill the actor.
 2. Confirm, from the replica's node, that the old server process is gone.
-3. Kill the weight-sync workers and recreate them on the same GPUs and ranks.
+3. Kill the weight-sync workers and recreate them on the same GPUs and ranks. A replica that receives weights
+   inside its engine workers (`sharded_p2p` with vLLM) has none to replace.
 4. Remove stale weight-transfer sockets and relaunch the server actors.
 
 The teardown is verified, not assumed. If the old processes cannot be confirmed gone, the replica goes `DEAD` instead of relaunching on devices that may still be in use. Any other restart failure leaves it `ISOLATED`, and the next polling round retries.

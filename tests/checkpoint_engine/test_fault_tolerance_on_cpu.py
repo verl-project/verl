@@ -33,13 +33,16 @@ from verl.workers.config import CheckpointEngineConfig
 from verl.workers.rollout.replica import RolloutPoolTargets
 
 
-def _targets(*, replicas=1, group_generation=0, fatal_error=None):
+def _targets(*, replicas=1, group_generation=0, fatal_error=None, direct=False):
+    """The pool's offer of one pool. ``direct`` is a pool of vLLM replicas that receive
+    sharded_p2p weights inside their servers: they have no checkpoint-engine workers."""
     return RolloutPoolTargets(
-        worker_handles=[SimpleNamespace(replica=rank) for rank in range(replicas)],
+        worker_handles=[] if direct else [SimpleNamespace(replica=rank) for rank in range(replicas)],
         server_handles=[SimpleNamespace(server=rank) for rank in range(replicas)],
         replica_world_sizes=[1] * replicas,
         wake_server_handles=[],
         requires_global_steps=False,
+        supports_direct_sharded_p2p=direct,
         group_generation=group_generation,
         fatal_error=fatal_error,
     )
@@ -213,6 +216,30 @@ class TestManagerEntry:
             manager.update_weights(1)
         assert calls == []
 
+    def test_a_direct_sharded_p2p_update_reaches_the_offered_replicas(self, monkeypatch):
+        """A vLLM replica that receives sharded_p2p weights inside its server has no
+        checkpoint-engine worker, so the pool's offer carries its server alone. Such an
+        offer is not mistaken for an empty one, the direct sync runs on the offer the entry
+        took (it does not ask the pool a second time), and the pool hears the version as
+        it does for any other transport."""
+        monkeypatch.setattr(base_mod, "_RECOVERY_WAIT_TIMEOUT_S", 0.0)  # a wait would fail at once
+        offered = _targets(direct=True)
+        pool = _FakePool(offered)
+        manager = _manager_half_object(pool)
+        manager.backend, manager._update_ticket = "sharded_p2p", None
+        reached = []
+
+        async def _direct(global_steps=None, pool_targets=None):
+            reached.append(pool_targets)
+            return {}
+
+        manager._update_weights_direct_sharded_p2p = _direct
+
+        assert manager.update_weights(1) == {}
+        assert reached == [offered]
+        assert pool.answered == 1
+        assert pool.notified == [1]
+
 
 class _FakeBackend:
     support_publish_weights = False
@@ -276,11 +303,9 @@ def make_manager(monkeypatch):
         manager.close()
 
 
-@pytest.mark.parametrize("fault_tolerant", [True, False])
-def test_commit_installs_and_resumes(make_manager, fault_tolerant):
+def test_commit_installs_and_resumes(make_manager):
     """The commit path of every job: the transfer is awaited, both sides finalize, the rollout is
-    resumed and the trainer's sync metrics are returned. Under fault tolerance the pool is then
-    told which version was installed, for the replicas rebuilt without weights; nobody else is."""
+    resumed and the trainer's sync metrics are returned."""
 
     async def _transfer(global_steps):
         transferred.append(global_steps)
@@ -290,7 +315,7 @@ def test_commit_installs_and_resumes(make_manager, fault_tolerant):
         finalized.append((args[0][0], list(transferred)))
         return []
 
-    manager = make_manager(fault_tolerant=fault_tolerant)
+    manager = make_manager()
     transferred = []
     finalized = []
     manager.actor_wg.execute_checkpoint_engine = _execute
@@ -306,7 +331,6 @@ def test_commit_installs_and_resumes(make_manager, fault_tolerant):
     assert transferred == [7]  # the rollout side installed the version before anything resumed
     assert finalized == [("finalize", [7]), ("finalize", [7])]
     assert manager.pool.resumed == ["resume_kv_cache", "resume_generation"]
-    assert manager.pool.notified == ([7] if fault_tolerant else [])
 
 
 def test_group_build_passes_the_fence_to_every_worker(make_manager):
