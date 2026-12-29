@@ -115,10 +115,17 @@ DENSE_LAYERS = ["self_attn", "shared_experts", "mlp.gate_proj", "mlp.up_proj", "
         (MOE_TARGET, ["model.layers.0.attention.dense"], False),
         ("Linear", ["lm_head", "mlp.gate"], False),
         ("re:.*", ["lm_head", "mlp.gate"], False),
+        # A config_file can spell its targets in any way: what counts is whether they cover attention.
+        (r"re:.*\.expert[s]\..*", ["lm_head", "mlp.gate"], True),
+        (r"re:.*\.expert\..*", ["lm_head", "mlp.gate"], True),  # matches no layer at all
+        ("re:.*|.*experts.*", ["lm_head", "mlp.gate"], False),
+        (r"re:.*(self_attn|experts)\..*", ["lm_head", "mlp.gate"], False),
+        (r"re:model\.language_model\..*", ["lm_head", "mlp.gate"], False),
+        (r"re:language_model\.model\..*", ["lm_head", "mlp.gate"], False),
     ],
 )
-def test_sglang_expert_only_mxfp8_needs_attention_ignored(target, ignored_layers, rejected):
-    # The trainer sends attention in BF16 when only experts are targeted, but SGLang builds it as MXFP8
+def test_sglang_mxfp8_needs_attention_targeted_or_ignored(target, ignored_layers, rejected):
+    # The trainer sends attention in BF16 when no target covers it, but SGLang builds it as MXFP8
     # unless it is ignored. Every model has attention, so an ignore list without it is incomplete.
     from verl.workers.rollout.sglang.utils.quant_utils import _check_dense_layers_ignored
 
