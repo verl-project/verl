@@ -65,12 +65,7 @@ Load CANN in the training containers on **all nodes** and check whether the NPU 
 
 .. note::
 
-   Without ``/.dockerenv``, some Ascend drivers may fork a subprocess to detect the container
-   and deadlock when a Ray worker imports ``torch_npu``, leaving the actor in ``PENDING_CREATION``.
-   If the file is missing, run ``touch /.dockerenv`` inside the training container on the head node
-   and every worker node before starting Ray. If the root directory is read-only, add
-   ``RUN touch /.dockerenv`` to the Dockerfile when building the image.
-   You can skip this workaround once your driver includes the fix for `CANN driver issue #296 <https://gitcode.com/cann/driver/issues/296>`_.
+   When the ``/.dockerenv`` file is not detected in the container, some Ascend drivers may start a subprocess and deadlock when a Ray worker imports ``torch_npu``. This causes the Actor to get stuck in ``PENDING_CREATION``. If the image you are using lacks this file, run ``touch /.dockerenv`` in the training containers on the primary node and all worker nodes before starting Ray. If the container root directory is not writable, add ``RUN touch /.dockerenv`` when building the image. After upgrading to a driver version that fixes `CANN driver issue #296 <https://gitcode.com/cann/driver/issues/296>`_, you can skip this step.
 
 .. code-block:: bash
 
