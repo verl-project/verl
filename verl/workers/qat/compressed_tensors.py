@@ -608,6 +608,8 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         if not name.endswith(".weight") or len(full_shape) != 2 or dtype not in _HIGH_PRECISION_DTYPES:
             return None
         if self.is_deepseek_v4:
+            if name.startswith(("vision.", "model.vision.", "visual.", "model.visual.")):
+                return None
             if ".experts." in name:
                 return self._dsv4_expert_recipe
             if name.endswith(_DEEPSEEK_V4_FP8_DENSE_SUFFIXES):

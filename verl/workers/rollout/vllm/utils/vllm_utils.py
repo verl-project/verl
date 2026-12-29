@@ -595,8 +595,11 @@ class vLLMColocateWorkerExtension:
 
                 param_updates = rank_local_bake.apply(self.model_runner.model, plan, param_updates)
             if param_updates:
+                from verl.workers.rollout.vllm.patch.npu_patch import normalize_npu_mxfp4_weight_names
+
                 for model in self._iter_all_models():
                     model_updates = drop_tied_alias_updates(model, param_updates)
+                    model_updates = normalize_npu_mxfp4_weight_names(model, model_updates)
                     if peft_config is None:
                         model.load_weights(model_updates)
                     else:

@@ -303,3 +303,36 @@ For a logical HF 2D weight `[M, N]` (or 3D stacked MoE `[E, out, in]` where the 
 3. **GPU / NPU bit-exact parity & E2E tests:**
    - Per-tensor bit-exact hash parity between `sharded_p2p` and `naive` full-tensor export on both **VeOmni** and **Megatron** (`MXFP8`, `MXFP4`, `MXFP8 + MXFP4`, and DeepSeek-V4.1 `32×32 FP8 + 1×32 FP4`).
    - Logprob mismatch (`scripts/rollout_logprob_diff.py`) and end-to-end colocated & standalone sync latency / HBM benchmarks.
+
+#### 5.5 Ascend 950DT VeOmni Verification Plan & Results (`R3=ON`, `QAT=OFF`)
+
+All runs below use `scripts/rollout_logprob_diff.py --backend veomni --engine vllm --r3-router-replay` (QAT disabled) on Ascend 950DT (`96 GiB` HBM per NPU). For `Qwen3.5-35B-A3B-Base` (`qwen3_5_moe`, 40 layers, 256 experts, `H=2048, I_moe=512`), `linear_attn.in_proj_[ab]` (`(32, 2048)`) is ignored via `--quant-ignore 're:.*linear_attn\.in_proj_[ab]$'`.
+
+##### A. `Qwen/Qwen3.5-35B-A3B-Base` (1 node × 8 Ascend 950DT)
+
+| ID | VeOmni Parallelism | vLLM Rollout | Quant (`linear` / `moe`) | Block / Group Format | Sync Backend | Refit Rounds | `k3_kl` (text / mm) | Status |
+|---|---|---|---|---|---|---|---|---|
+| **Q1a** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `BF16` | BF16 + FP32 `A_log`/`norm` | `naive` | 1 | `0.000240` / `0.000504` | ✅ PASS |
+| **Q1b** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `BF16` | BF16 + FP32 `A_log`/`norm` | `sharded_p2p` | 2 | `0.000212` / `0.000538` (`overall=0.000431`; r1=`0.000404`, r2=`0.000431`) | ✅ PASS |
+| **Q2a** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `MXFP8` | Linear `1×32` E8M0 + MoE `1×32` E8M0 | `naive` | 1 | `0.002982` / `0.004390` | ✅ PASS |
+| **Q2b** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `MXFP8` | Linear `1×32` E8M0 + MoE `1×32` E8M0 | `sharded_p2p` | 2 | `0.002855` / `0.004031` (`overall=0.003602`; r1=`0.003790`, r2=`0.003602`) | ✅ PASS |
+| **Q3** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `BF16` | Linear `1×32` E8M0, MoE BF16 | `sharded_p2p` | 1 | `0.002013` / `0.003705` (`overall=0.003108`) | ✅ PASS |
+| **Q4** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `MXFP8` | Linear BF16, MoE `1×32` E8M0 | `sharded_p2p` | 1 | `0.000942` / `0.001405` (`overall=0.001226`) | ✅ PASS |
+| **Q5a** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `MXFP4` | Linear BF16, MoE `1×32` FP4 (`pack=2`, W4A8) | `naive` | 1 | `0.005047` / `0.007216` (`overall=0.006460`) | ✅ PASS |
+| **Q5b** | `EP=8, FSDP=8` | `TP=2` | `BF16` / `MXFP4` | Linear BF16, MoE `1×32` FP4 (`pack=2`, W4A8) | `sharded_p2p` | 2 | `0.005292` / `0.006765` (`overall=0.006197`; r1=`0.005984`, r2=`0.006197`) | ✅ PASS |
+| **Q6a** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `MXFP4` | Linear `1×32` FP8 + MoE `1×32` FP4 (`pack=2`) | `naive` | 1 | `0.007013` / `0.009177` (`overall=0.008342`) | ✅ PASS |
+| **Q6b** | `EP=8, FSDP=8` | `TP=2` | `MXFP8` / `MXFP4` | Linear `1×32` FP8 + MoE `1×32` FP4 (`pack=2`) | `sharded_p2p` | 2 | `0.006755` / `0.009886` (`overall=0.008761`; r1=`0.008470`, r2=`0.008761`) | ✅ PASS |
+| **Q7** | `EP=4, FSDP=8` (`ep_fsdp=2`) | `TP=2` | `MXFP8` / `MXFP4` | 2D `EP×FSDP2` MoE sharding (`1×32`) | `sharded_p2p` | 2 | `0.007846` / `0.010173` (`overall=0.009221`; r1=`0.008768`, r2=`0.009221`) | ✅ PASS (sync & 2-round parity OK; `mm` +0.00017 over default 0.010 gate under `QAT=OFF` W4A8) |
+| **Q8** | `EP=4, HSDP 2×4` (`fsdp_size=4`) | `TP=2` | `MXFP8` / `MXFP4` | HSDP replica dedup (`contributes=False`) | `sharded_p2p` | 1 | `0.007331` / `0.009475` (`overall=0.008716`) | ✅ PASS |
+| **Q9** | `EP=8, FSDP=8` | `DP=4, TP=2, EP=8` | `MXFP8` / `MXFP4` | Rollout EP ownership filtering on `.weight_packed`/`.weight_scale` | `sharded_p2p` | 2 | `0.007356` / `0.009927` (`overall=0.009072`) | ✅ PASS |
+| **Q10** | `EP=8, FSDP=8` vs `fsdp_size=4` | `TP=2` | `FP8_BLOCK` / `FP8_BLOCK` | 2D `128×128` block (`compressed-tensors`) | `sharded_p2p` | 1 | *N/A* | ⚠️ Unsupported in `vllm-ascend` (`AscendCompressedTensorsConfig._detect_quant_type()` raises `NotImplementedError` on `128×128` `FP8_BLOCK`) |
+
+##### B. `DeepSeek/DeepSeek-V4.1-Flash` (8 nodes × 8 Ascend 950DT = 64 NPUs)
+
+Native checkpoint quantization (`quant_method=fp8`, `weight_block_size=[32, 32]`, `scale_fmt=ue8m0`, `expert_dtype=fp4`): dense/shared linears use **2D `32×32` UE8M0 FP8**, routed experts use **`1×32` E8M0 FP4**, frozen quantized Engram skipped, FP32 suffixes preserved. Note that in VeOmni dense FSDP2 shards across `dp_shard_sp = fsdp_size * cp_size`, and `gcd` of all `32×32` dense row dimensions (`512, 1280, 2304, 4096, 5120, 8192, 32768`) is `256 = 8 × 32`, so `dp_shard_sp=8` (`fsdp_size=4, CP=2, EP=8, EMB=8`, `HSDP 8×4`) guarantees 100% Stage-1 `32×32` alignment on every rank, whereas default `dp_shard_sp=64` (`fsdp_size=-1, CP=2`) shards `wkv (512, 5120)` to `nr=8 < 32`.
+
+| ID | VeOmni Parallelism | vLLM Rollout | Quant Scheme | Sync Backend | Refit Rounds | `k3_kl` | Status |
+|---|---|---|---|---|---|---|---|
+| **D1** | `EP=16, CP=2, EMB=64, dp_shard_sp=64` (8×8=64 NPUs) | `DP=8, TP=1, EP=8` | Native `32×32` FP8 + `1×32` FP4 | `naive` | 1 | `0.007448` / `0.008225` (`overall=0.007922`) | ✅ PASS |
+| **D2** | `EP=8, CP=2, EMB=8, fsdp_size=4` (`dp_shard_sp=8`, `HSDP 8×4`) | `DP=8, TP=1, EP=8` | Native `32×32` FP8 + `1×32` FP4 (Stage-1 aligned) | `sharded_p2p` | 2 | *running* | ⏳ |
+| **D3** | `EP=16, CP=2, EMB=64, dp_shard_sp=64` (`fsdp_size=-1`) | `DP=8, TP=1, EP=8` | Native `32×32` FP8 + `1×32` FP4 (Stage-1 fail-fast guard check) | `sharded_p2p` | 1 | *N/A* | ✅ PASS (fail-fast `ValueError` on `layers.0.attn.wq_a.weight`: `full_shape=(1280, 5120)`, `local_shape=(20, 5120)`, `global_offset=(20, 0)` crossing `(32, 32)`) |

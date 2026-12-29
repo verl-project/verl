@@ -109,6 +109,42 @@ def _resolve_zmq_bind_ip() -> str:
     p2p_host = os.getenv("VERL_P2P_HOST")
     if p2p_host:
         return p2p_host.strip("[]")
+    # Spawned rollout worker subprocesses (e.g. vLLM multiproc_executor) do not have Ray
+    # initialized; probe a reachable node IP (IPv4 or IPv6) so cross-node ZMQ notifications work.
+    try:
+        import socket
+
+        prefer_ipv6 = os.getenv("HCCL_SOCKET_FAMILY", "").upper() == "AF_INET6"
+
+        def _try_ipv4() -> Optional[str]:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.connect(("10.255.255.255", 1))
+                    ip = sock.getsockname()[0]
+                    if ip and ip != "127.0.0.1":
+                        return ip
+            except OSError:
+                return None
+            return None
+
+        def _try_ipv6() -> Optional[str]:
+            for target in (("2001:4860:4860::8888", 80), ("fd00::1", 1)):
+                try:
+                    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+                        sock.connect(target)
+                        ip = sock.getsockname()[0].split("%")[0]
+                        if ip and ip != "::1" and not ip.startswith("fe80:"):
+                            return ip
+                except OSError:
+                    continue
+            return None
+
+        for probe in (_try_ipv6, _try_ipv4) if prefer_ipv6 else (_try_ipv4, _try_ipv6):
+            ip = probe()
+            if ip:
+                return ip
+    except Exception:  # noqa: BLE001
+        pass
     return "127.0.0.1"
 
 

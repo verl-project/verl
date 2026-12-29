@@ -1998,3 +1998,37 @@ def test_hixl_same_npu_ipc_restart_open_error_and_validation(hixl_env, monkeypat
         if target2 is not None:
             target2.close()
     assert refcounts[open_calls[0][1]]["count"] == 0 and refcounts[open_calls[1][1]]["count"] == 0
+
+
+def test_hixl_default_host_probes_ipv6_under_hccl_af_inet6(hixl_env, monkeypatch):
+    """Non-Ray workers without VERL_P2P_HOST probe non-loopback IPv6 when HCCL_SOCKET_FAMILY=AF_INET6."""
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    monkeypatch.delenv("VERL_P2P_HOST", raising=False)
+    monkeypatch.setenv("HCCL_SOCKET_FAMILY", "AF_INET6")
+
+    probed_families: list[int] = []
+
+    class _FakeSock:
+        def __init__(self, family, _socktype):
+            self._family = family
+            probed_families.append(family)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def connect(self, _target):
+            if self._family != hixl_mod.socket.AF_INET6:
+                raise OSError("no ipv4")
+
+        def getsockname(self):
+            return ("fdbd:dc61:23:1::42", 0)
+
+    monkeypatch.setattr(hixl_mod.socket, "socket", _FakeSock)
+    assert hixl_mod._default_host() == "fdbd:dc61:23:1::42"
+    assert probed_families == [hixl_mod.socket.AF_INET6]
+
+    monkeypatch.setenv("VERL_P2P_HOST", "[fdbd:dc61:23:1::99]")
+    assert hixl_mod._default_host() == "fdbd:dc61:23:1::99"

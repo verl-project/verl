@@ -82,6 +82,21 @@ def normalize_deepseek_v4_weight_names(
     return normalized_weights()
 
 
+def normalize_npu_mxfp4_weight_names(
+    model: torch.nn.Module, weights: Iterable[tuple[str, torch.Tensor]]
+) -> Iterable[tuple[str, torch.Tensor]]:
+    """Map compressed-tensors ``.weight_packed`` to ``.weight`` when vllm-ascend W4A8_MXFP uses unpacked param names."""
+    if not is_torch_npu_available(check_device=False):
+        return weights
+    has_packed_param = any(
+        n.endswith((".weight_packed", "w13_weight_packed", "w2_weight_packed"))
+        for n, _ in model.named_parameters(remove_duplicate=False)
+    )
+    if has_packed_param:
+        return weights
+    return ((n[:-7] if n.endswith(".weight_packed") else n, t) for n, t in weights)
+
+
 def _filter_deepseek_v4_layer_weights(
     model: torch.nn.Module, weights: Iterable[tuple[str, torch.Tensor]]
 ) -> Iterable[tuple[str, torch.Tensor]]:

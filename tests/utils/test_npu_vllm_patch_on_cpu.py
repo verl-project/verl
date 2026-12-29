@@ -202,3 +202,39 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
 
     for installed_patch in patches.values():
         installed_patch.assert_called_once_with()
+
+
+def test_normalize_npu_mxfp4_weight_names_rewrites_when_model_expects_unpacked():
+    patch_module = _load_npu_vllm_patch_module()
+    w_packed = torch.ones((4, 8), dtype=torch.uint8)
+    w_scale = torch.ones((4, 1), dtype=torch.uint8)
+    other = torch.ones(2)
+
+    class UnpackedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w13_weight = torch.nn.Parameter(torch.empty(2))
+            self.w13_weight_scale = torch.nn.Parameter(torch.empty(2))
+
+    class PackedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w13_weight_packed = torch.nn.Parameter(torch.empty(2))
+
+    weights = [
+        ("model.layers.0.mlp.experts.0.gate_proj.weight_packed", w_packed),
+        ("model.layers.0.mlp.experts.0.gate_proj.weight_scale", w_scale),
+        ("model.layers.0.self_attn.q_proj.weight", other),
+    ]
+    unpacked_out = list(patch_module.normalize_npu_mxfp4_weight_names(UnpackedModel(), weights))
+    assert [n for n, _ in unpacked_out] == [
+        "model.layers.0.mlp.experts.0.gate_proj.weight",
+        "model.layers.0.mlp.experts.0.gate_proj.weight_scale",
+        "model.layers.0.self_attn.q_proj.weight",
+    ]
+    assert unpacked_out[0][1] is w_packed
+    assert unpacked_out[1][1] is w_scale
+    assert unpacked_out[2][1] is other
+
+    # Models that actually declare *_weight_packed parameters are untouched.
+    assert patch_module.normalize_npu_mxfp4_weight_names(PackedModel(), weights) is weights

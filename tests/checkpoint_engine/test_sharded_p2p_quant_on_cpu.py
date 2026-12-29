@@ -829,6 +829,10 @@ def test_veomni_export_name_mappers_and_shard_export():
     assert v41_q_map["layers.0.ffn.experts.0.w1.scale"][0].dtype == torch.uint8
     assert v41_q_map["layers.0.attn.attn_sink"][0].dtype == torch.float32
     assert v41_q_map["embed.weight"][0].dtype == torch.bfloat16
+    # Vision tower weights stay unquantized BF16 even when their suffix matches
+    # language dense linears (e.g. .attn.wo.weight).
+    assert q_v41.recipe_for_shard("vision.blocks.0.attn.wo.weight", (1152, 1152), torch.bfloat16) is None
+    assert q_v41.recipe_for_shard("model.vision.blocks.0.attn.wo.weight", (1152, 1152), torch.bfloat16) is None
 
     # --- C) DeepSeek-V4 ExportNameMapper ---
     dsv4_conv = DeepseekV4CheckpointTensorConverter(num_experts=4)
