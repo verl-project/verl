@@ -606,6 +606,9 @@ class AgentLoopWorker:
         self._shared_ve_storage_mode = "inline"
         self._shared_ve_vllm_ec_transfer = False
         self._shared_ve_ec_storage_path = "/dev/shm/verl_sve_ec"
+        self._shared_ve_strip_train_vision_tower = False
+        self._shared_ve_dtype = "bfloat16"
+        self._shared_ve_ckpt_fp = ""
         self._shared_ve_decode_calls = 0
         self._shared_ve_encode_calls = 0
         self._shared_ve_reused_sessions = 0
@@ -614,6 +617,7 @@ class AgentLoopWorker:
                 DEFAULT_EMBED_STORE_PARTITION,
                 TransferQueueEmbeddingStore,
                 VisionEncoderClient,
+                compute_checkpoint_fingerprint,
             )
 
             self.vision_encoder_client = VisionEncoderClient(self.vision_encoder_handles)
@@ -622,6 +626,11 @@ class AgentLoopWorker:
             self._shared_ve_vllm_ec_transfer = bool(sve_cfg.get("vllm_ec_transfer", False))
             self._shared_ve_ec_storage_path = str(
                 sve_cfg.get("ec_shared_storage_path", "/dev/shm/verl_sve_ec")
+            )
+            self._shared_ve_strip_train_vision_tower = bool(sve_cfg.get("strip_train_vision_tower", True))
+            self._shared_ve_dtype = str(sve_cfg.get("dtype", "bfloat16"))
+            self._shared_ve_ckpt_fp = compute_checkpoint_fingerprint(
+                str(model_config.get("path", "")), self._shared_ve_dtype
             )
             if self._shared_ve_storage_mode == "transfer_queue":
                 partition = str(sve_cfg.get("store_partition", DEFAULT_EMBED_STORE_PARTITION))
@@ -1023,14 +1032,16 @@ class AgentLoopWorker:
             extra_fields=output.extra_fields,
         )
 
-    async def _precompute_shared_vision(self, prompt: dict[str, Any]):
+    async def _precompute_shared_vision(self, prompt: dict[str, Any], *, for_validation: bool = False):
         """Decode, preprocess, and encode prompt images once before rollout.n fan-out."""
         if self.vision_encoder_client is None or self.processor is None or self._shared_ct_builder is None:
             return None
 
         agent_name = prompt.get("agent_name", self.rollout_config.agent.default_agent_loop)
         if agent_name != "single_turn_agent":
-            return None
+            raise NotImplementedError(
+                f"shared_vision_encoder currently supports 'single_turn_agent' only, got agent_name={agent_name!r}."
+            )
 
         raw_prompt = prompt.get("raw_prompt")
         if raw_prompt is None:
@@ -1048,8 +1059,12 @@ class AgentLoopWorker:
             )
             audios = None
 
-        # Only short-circuit image-only prompts in Phase 1; fall back for pure-text/video/audio.
-        if not images or videos or audios:
+        if videos or audios:
+            raise NotImplementedError(
+                "shared_vision_encoder currently supports image-only or text-only prompts; "
+                "video/audio inputs are not supported."
+            )
+        if not images:
             return None
 
         mm_inputs: dict[str, Any] = {}
@@ -1087,14 +1102,18 @@ class AgentLoopWorker:
         )
 
         mm_hash = compute_mm_hash(pixel_values, image_grid_thw)
-        canonical_key = f"sve:{self.hf_model_type or 'vlm'}:{mm_hash}"
-        mm_embed_key = canonical_key if self._shared_ve_store is not None else None
+        canonical_key = (
+            f"sve:{self.hf_model_type or 'vlm'}:{self._shared_ve_dtype}:{self._shared_ve_ckpt_fp}:{mm_hash}"
+        )
+        # Validation does not run FSDP training, so never pollute the training embedding store.
+        active_store = None if for_validation else self._shared_ve_store
+        mm_embed_key = canonical_key if active_store is not None else None
         ec_cache_key = canonical_key if self._shared_ve_vllm_ec_transfer else None
         image_embeds, encode_time_s = await self.vision_encoder_client.encode_images_singleflight(
             canonical_key,
             pixel_values,
             image_grid_thw,
-            store=self._shared_ve_store,
+            store=active_store,
             store_key=mm_embed_key,
         )
 
@@ -1188,8 +1207,8 @@ class AgentLoopWorker:
     ) -> torch.Tensor:
         """Compute position ids for multi-modal inputs."""
         # text-only OR non-M-RoPE multimodal (e.g. Gemma4) -> standard 1D positions
+        has_sve_mm_tti = bool(multi_modal_inputs.pop("_sve_has_mm_token_type_ids", False))
         if self.processor is None or not hasattr(self.processor, "get_rope_index"):
-            multi_modal_inputs.pop("mm_token_type_ids", None)
             return compute_position_id_with_mask(attention_mask)  # (1, seq_len)
 
         multi_modal_kwargs = {
@@ -1197,7 +1216,7 @@ class AgentLoopWorker:
             "video_grid_thw": multi_modal_inputs.get("video_grid_thw"),
         }
         # For transformers>=5.3.0, mm_token_type_ids is only used to calculate position ids.
-        if multi_modal_inputs.pop("mm_token_type_ids", None) is not None:
+        if multi_modal_inputs.pop("mm_token_type_ids", None) is not None or has_sve_mm_tti:
             mm_token_type_ids = torch.zeros_like(input_ids)
             image_token_id = get_processor_token_id(self.processor, "image")
             video_token_id = get_processor_token_id(self.processor, "video")
@@ -1274,7 +1293,7 @@ class AgentLoopWorker:
                     batch_size=n,
                 )
                 non_tensor_batch = {
-                    **{k: np.array([v] * n) for k, v in kwargs.items()},
+                    **{k: np.array([v] * n) for k, v in kwargs.items() if k != "__precomputed_mm__"},
                     "__num_turns__": np.array([o.num_turns for o in outputs]),
                     "tool_extra_fields": np.array([o.extra_fields for o in outputs], dtype=object),
                     "prompt_len": np.array([len(o.prompt_ids) for o in outputs]),
@@ -1529,6 +1548,15 @@ class AgentLoopManager:
 
         output.meta_info = {"timing": timing, **outputs[0].meta_info}
         return output
+
+    def shutdown(self) -> None:
+        """Terminate auxiliary Ray actors owned by this manager (e.g. VisionEncoderService)."""
+        handles = getattr(self, "vision_encoder_handles", None)
+        if handles:
+            from verl.experimental.shared_vision_encoder import shutdown_vision_encoder_workers
+
+            shutdown_vision_encoder_workers(handles)
+            self.vision_encoder_handles = None
 
     def _performance_metrics(self, metrics: list[list[dict[str, str]]], output: DataProto) -> dict[str, float]:
         timing = {}

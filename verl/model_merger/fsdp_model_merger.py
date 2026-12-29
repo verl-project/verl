@@ -238,6 +238,18 @@ class FSDPModelMerger(BaseModelMerger):
         print(f"Processing model shards with {total_shards} {mesh_shape} in total")
 
         merged_state_dict = self._load_and_merge_state_dicts(world_size, total_shards, mesh_shape, mesh_dim_names)
+        from verl.experimental.shared_vision_encoder import (
+            iter_reattached_frozen_vision_weights,
+            load_stripped_vision_meta,
+        )
+
+        stripped_info = load_stripped_vision_meta(self.config.local_dir)
+        if stripped_info is not None:
+            base_model_path, model_type = stripped_info
+            for vis_name, vis_tensor in iter_reattached_frozen_vision_weights(
+                base_model_path, model_type, already_written_keys=set(merged_state_dict.keys())
+            ):
+                merged_state_dict[vis_name] = vis_tensor
 
         if self.config.operation == "test":
             if not self.config.test_hf_dir:

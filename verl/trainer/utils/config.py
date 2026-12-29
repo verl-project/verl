@@ -192,6 +192,71 @@ def validate_config(
     if config.algorithm.get("use_kl_in_reward", False) and config.actor_rollout_ref.actor.use_kl_loss:
         print("NOTICE: You have both enabled in-reward kl and kl loss.")
 
+    # check shared_vision_encoder config
+    shared_ve = config.actor_rollout_ref.model.get("shared_vision_encoder", None)
+    if shared_ve is not None and shared_ve.get("enable", False):
+        storage_mode = str(shared_ve.get("storage_mode", "transfer_queue"))
+        if storage_mode not in ("transfer_queue", "inline"):
+            raise ValueError(
+                "actor_rollout_ref.model.shared_vision_encoder.storage_mode must be "
+                f"'transfer_queue' or 'inline', got {storage_mode!r}"
+            )
+        rollout_name = config.actor_rollout_ref.rollout.name
+        if rollout_name != "vllm":
+            raise NotImplementedError(
+                "actor_rollout_ref.model.shared_vision_encoder.enable=True currently requires "
+                f"actor_rollout_ref.rollout.name='vllm', got {rollout_name!r}"
+            )
+        if shared_ve.get("strip_train_vision_tower", True):
+            actor_strategy = config.actor_rollout_ref.actor.strategy
+            if actor_strategy not in ("fsdp", "fsdp2"):
+                raise NotImplementedError(
+                    "actor_rollout_ref.model.shared_vision_encoder.strip_train_vision_tower=True "
+                    f"currently supports FSDP/FSDP2 only, got actor.strategy={actor_strategy!r}"
+                )
+        if use_critic:
+            raise NotImplementedError(
+                "actor_rollout_ref.model.shared_vision_encoder.enable=True does not yet support critic models "
+                "(use_critic=True)."
+            )
+        distillation_cfg = config.get("distillation", None)
+        if distillation_cfg is not None and distillation_cfg.get("enabled", False):
+            raise NotImplementedError(
+                "actor_rollout_ref.model.shared_vision_encoder.enable=True does not yet support online "
+                "distillation (distillation.enabled=True)."
+            )
+        sve_lora_cfg = config.actor_rollout_ref.model.get("lora", {})
+        sve_lora_rank = sve_lora_cfg.get("rank", 0) or config.actor_rollout_ref.model.get("lora_rank", 0)
+        if sve_lora_rank > 0 and sve_lora_cfg.get("enable_tower_connector_lora", True):
+            raise ValueError(
+                "actor_rollout_ref.model.shared_vision_encoder.enable=True requires a frozen vision tower; "
+                "set actor_rollout_ref.model.lora.enable_tower_connector_lora=False when using LoRA."
+            )
+        default_agent_loop = config.actor_rollout_ref.rollout.get("agent", {}).get(
+            "default_agent_loop", "single_turn_agent"
+        )
+        if default_agent_loop != "single_turn_agent":
+            raise NotImplementedError(
+                "actor_rollout_ref.model.shared_vision_encoder.enable=True currently requires "
+                f"rollout.agent.default_agent_loop='single_turn_agent', got {default_agent_loop!r}"
+            )
+        v1_cfg = config.trainer.get("v1", None)
+        if v1_cfg is not None and str(v1_cfg.get("trainer_mode", "sync")) != "sync":
+            raise NotImplementedError(
+                "actor_rollout_ref.model.shared_vision_encoder.enable=True currently supports "
+                f"trainer.v1.trainer_mode='sync' only, got {v1_cfg.get('trainer_mode')!r}"
+            )
+        if shared_ve.get("vllm_ec_transfer", False):
+            ec_path = str(shared_ve.get("ec_shared_storage_path", "/dev/shm/verl_sve_ec"))
+            nnodes = int(config.trainer.get("nnodes", 1))
+            if nnodes > 1 and ec_path.startswith("/dev/shm"):
+                raise ValueError(
+                    "actor_rollout_ref.model.shared_vision_encoder.vllm_ec_transfer=True with local "
+                    f"ec_shared_storage_path={ec_path!r} only supports single-node (trainer.nnodes=1). "
+                    "For multi-node runs, point ec_shared_storage_path to a shared filesystem or set "
+                    "vllm_ec_transfer=False."
+                )
+
     # critic
     if use_critic:
         critic_config = omega_conf_to_dataclass(config.critic)
@@ -225,38 +290,5 @@ def validate_config(
         lora_rank = 0
     if lora_rank > 0 and config.actor_rollout_ref.rollout.name == "vllm":
         _validate_vllm_lora_rank(lora_rank)
-
-    # check shared_vision_encoder config
-    shared_ve = config.actor_rollout_ref.model.get("shared_vision_encoder", None)
-    if shared_ve is not None and shared_ve.get("enable", False):
-        storage_mode = str(shared_ve.get("storage_mode", "transfer_queue"))
-        if storage_mode not in ("transfer_queue", "inline"):
-            raise ValueError(
-                "actor_rollout_ref.model.shared_vision_encoder.storage_mode must be "
-                f"'transfer_queue' or 'inline', got {storage_mode!r}"
-            )
-        rollout_name = config.actor_rollout_ref.rollout.name
-        if rollout_name != "vllm":
-            raise NotImplementedError(
-                "actor_rollout_ref.model.shared_vision_encoder.enable=True currently requires "
-                f"actor_rollout_ref.rollout.name='vllm', got {rollout_name!r}"
-            )
-        if shared_ve.get("strip_train_vision_tower", True):
-            actor_strategy = config.actor_rollout_ref.actor.strategy
-            if actor_strategy not in ("fsdp", "fsdp2"):
-                raise NotImplementedError(
-                    "actor_rollout_ref.model.shared_vision_encoder.strip_train_vision_tower=True "
-                    f"currently supports FSDP/FSDP2 only, got actor.strategy={actor_strategy!r}"
-                )
-        if shared_ve.get("vllm_ec_transfer", False):
-            ec_path = str(shared_ve.get("ec_shared_storage_path", "/dev/shm/verl_sve_ec"))
-            nnodes = int(config.trainer.get("nnodes", 1))
-            if nnodes > 1 and ec_path.startswith("/dev/shm"):
-                raise ValueError(
-                    "actor_rollout_ref.model.shared_vision_encoder.vllm_ec_transfer=True with local "
-                    f"ec_shared_storage_path={ec_path!r} only supports single-node (trainer.nnodes=1). "
-                    "For multi-node runs, point ec_shared_storage_path to a shared filesystem or set "
-                    "vllm_ec_transfer=False."
-                )
 
     print("[validate_config] All configuration checks passed successfully!")

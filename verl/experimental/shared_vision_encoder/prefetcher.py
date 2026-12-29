@@ -95,6 +95,12 @@ class _DeviceStreamHelper:
             return
         self._device_mod.current_stream(self.device).wait_event(event)
 
+    def record_stream_on_current(self, tensor: torch.Tensor) -> None:
+        if self.copy_stream is None or self._device_mod is None or tensor.device.type == "cpu":
+            return
+        if hasattr(tensor, "record_stream"):
+            tensor.record_stream(self._device_mod.current_stream(self.device))
+
 
 class SharedEmbeddingPrefetcher:
     """Double-buffered micro-batch prefetcher resolving ``mm_embed_key`` from EmbeddingStore."""
@@ -206,6 +212,8 @@ class SharedEmbeddingPrefetcher:
 
             prefetched_embeds: torch.Tensor | None = None
             if ordered_keys and on_device is not None:
+                for tensor in on_device.values():
+                    self._stream.record_stream_on_current(tensor)
                 if len(ordered_keys) == 1:
                     prefetched_embeds = on_device[ordered_keys[0]]
                 else:

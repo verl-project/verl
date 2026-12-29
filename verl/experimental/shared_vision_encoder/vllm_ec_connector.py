@@ -196,6 +196,8 @@ class VerlSharedECConnector(ECConnectorBase):
             transfer_config.get_from_extra_config("shared_storage_path", DEFAULT_EC_SHARED_STORAGE_PATH)
         )
         os.makedirs(self._storage_path, exist_ok=True)
+        model_dtype = getattr(getattr(vllm_config, "model_config", None), "dtype", None)
+        self._expected_dtype: torch.dtype | None = model_dtype if isinstance(model_dtype, torch.dtype) else None
         self._loaded_items = 0
         self._cache_hits = 0
         self._loaded_bytes = 0
@@ -253,6 +255,16 @@ class VerlSharedECConnector(ECConnectorBase):
                 except Exception:
                     cpu_tensor = safetensors.torch.load_file(filepath, device="cpu")["ec_cache"]
                     ec_tensor = cpu_tensor.to(device=device, non_blocking=True)
+            if ec_tensor.ndim < 2 or int(ec_tensor.shape[0]) != int(mm_data.num_token):
+                raise ValueError(
+                    f"VerlSharedECConnector shape mismatch for key={mm_data.mm_hash!r}: "
+                    f"loaded shape={tuple(ec_tensor.shape)}, expected num_token={mm_data.num_token}"
+                )
+            if self._expected_dtype is not None and ec_tensor.dtype != self._expected_dtype:
+                raise ValueError(
+                    f"VerlSharedECConnector dtype mismatch for key={mm_data.mm_hash!r}: "
+                    f"loaded dtype={ec_tensor.dtype}, expected {self._expected_dtype}"
+                )
             encoder_cache[mm_data.mm_hash] = ec_tensor
             nbytes = int(ec_tensor.numel() * ec_tensor.element_size())
             step_loaded += 1

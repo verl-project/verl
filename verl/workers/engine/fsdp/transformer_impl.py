@@ -306,26 +306,30 @@ class FSDPEngine(BaseEngine):
                         logger.info(f"Stripped unused sub-module '{attr}' to reduce memory")
 
                 shared_ve = getattr(self.model_config, "shared_vision_encoder", None)
-                if (
-                    shared_ve is not None
-                    and getattr(shared_ve, "enable", False)
-                    and getattr(shared_ve, "strip_train_vision_tower", True)
-                ):
-                    from verl.experimental.shared_vision_encoder import get_vision_encoder_adapter
+                if shared_ve is not None and getattr(shared_ve, "enable", False):
+                    if getattr(shared_ve, "strip_train_vision_tower", True):
+                        from verl.experimental.shared_vision_encoder import get_vision_encoder_adapter
 
-                    adapter = get_vision_encoder_adapter(self.model_config.hf_config.model_type)
-                    stripped = adapter.strip_vision_tower(module)
-                    if stripped:
-                        if getattr(shared_ve, "reattach_vision_on_save", True):
-                            module._stripped_vision_tower_info = (
-                                self.model_config.local_path,
-                                self.model_config.hf_config.model_type,
+                        adapter = get_vision_encoder_adapter(self.model_config.hf_config.model_type)
+                        stripped = adapter.strip_vision_tower(module)
+                        if stripped:
+                            if getattr(shared_ve, "reattach_vision_on_save", True):
+                                module._stripped_vision_tower_info = (
+                                    self.model_config.local_path,
+                                    self.model_config.hf_config.model_type,
+                                )
+                            logger.info(
+                                "[SharedVisionEncoder] Stripped frozen vision tower %s from FSDP %s model",
+                                stripped,
+                                "ref/forward_only" if self.engine_config.forward_only else "actor",
                             )
-                        logger.info(
-                            "[SharedVisionEncoder] Stripped frozen vision tower %s from FSDP %s model",
-                            stripped,
-                            "ref/forward_only" if self.engine_config.forward_only else "actor",
-                        )
+                    else:
+                        # Prevent FSDP all-gather deadlock when one rank uses precomputed mm_encoder_outputs
+                        # (skipping self.visual) while another rank processes text-only or synthetic padding.
+                        module._verl_skip_dummy_visual_forward = True
+                        inner_model = getattr(module, "model", None)
+                        if inner_model is not None:
+                            inner_model._verl_skip_dummy_visual_forward = True
             else:
                 from verl.utils.tensor.model import load_valuehead_model
 
@@ -1263,7 +1267,26 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         multi_modal_inputs = extract_multi_modal_inputs(micro_batch.get("multi_modal_inputs", []))
         input_ids = micro_batch["input_ids"]
-        if "mm_embed_key" in multi_modal_inputs and "pixel_values" not in multi_modal_inputs:
+        has_precomputed_key = "mm_embed_key" in multi_modal_inputs or "image_embeds" in multi_modal_inputs
+        has_raw_media = "pixel_values" in multi_modal_inputs or "pixel_values_videos" in multi_modal_inputs
+        if has_precomputed_key and has_raw_media:
+            raise ValueError(
+                "Cannot mix precomputed shared vision embeddings (mm_embed_key/image_embeds) "
+                "with raw pixel_values/pixel_values_videos in the same micro-batch."
+            )
+        shared_ve = getattr(self.model_config, "shared_vision_encoder", None)
+        if has_raw_media and shared_ve is not None and getattr(shared_ve, "enable", False):
+            if getattr(shared_ve, "strip_train_vision_tower", True):
+                raise RuntimeError(
+                    "Received raw pixel_values/pixel_values_videos while the training vision tower was stripped "
+                    "by shared_vision_encoder. Ensure all prompts use supported single-turn image inputs or "
+                    "disable strip_train_vision_tower."
+                )
+            raise RuntimeError(
+                "Received raw pixel_values/pixel_values_videos while shared_vision_encoder.enable=True. "
+                "Mixing raw vision forwards with precomputed mm_encoder_outputs across DP ranks can deadlock FSDP."
+            )
+        if "mm_embed_key" in multi_modal_inputs:
             from verl.experimental.shared_vision_encoder import get_vision_encoder_adapter
 
             embed_keys = multi_modal_inputs.pop("mm_embed_key")
@@ -1297,7 +1320,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
             multi_modal_inputs["mm_encoder_outputs"] = adapter.build_hf_mm_encoder_outputs(
                 image_embeds, hf_config=self.model_config.hf_config
             )
-        elif "image_embeds" in multi_modal_inputs and "pixel_values" not in multi_modal_inputs:
+        elif "image_embeds" in multi_modal_inputs:
             from verl.experimental.shared_vision_encoder import get_vision_encoder_adapter
 
             adapter = get_vision_encoder_adapter(self.model_config.hf_config.model_type)

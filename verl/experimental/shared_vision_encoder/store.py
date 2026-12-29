@@ -201,8 +201,17 @@ class TransferQueueEmbeddingStore(EmbeddingStore):
 
         cpu_t = embeds.detach().cpu().contiguous()
         fields = TensorDict({EMBED_FIELD_NAME: cpu_t.unsqueeze(0)}, batch_size=[1])
-        await tq.async_kv_put(key=key, partition_id=self.partition_id, fields=fields)
-        return True
+        try:
+            await tq.async_kv_put(key=key, partition_id=self.partition_id, fields=fields)
+            return True
+        except Exception:
+            try:
+                existing = await tq.async_kv_exists(keys=key, partition_id=self.partition_id)
+                if existing and EMBED_FIELD_NAME in (existing.get(key) or []):
+                    return False
+            except Exception:
+                pass
+            raise
 
     def put_if_absent(self, key: str, embeds: torch.Tensor) -> bool:
         import transfer_queue as tq
@@ -217,8 +226,17 @@ class TransferQueueEmbeddingStore(EmbeddingStore):
 
         cpu_t = embeds.detach().cpu().contiguous()
         fields = TensorDict({EMBED_FIELD_NAME: cpu_t.unsqueeze(0)}, batch_size=[1])
-        tq.kv_put(key=key, partition_id=self.partition_id, fields=fields)
-        return True
+        try:
+            tq.kv_put(key=key, partition_id=self.partition_id, fields=fields)
+            return True
+        except Exception:
+            try:
+                existing = tq.kv_exists(keys=key, partition_id=self.partition_id)
+                if existing and EMBED_FIELD_NAME in (existing.get(key) or []):
+                    return False
+            except Exception:
+                pass
+            raise
 
     def batch_get(self, keys: list[str]) -> dict[str, torch.Tensor]:
         import transfer_queue as tq

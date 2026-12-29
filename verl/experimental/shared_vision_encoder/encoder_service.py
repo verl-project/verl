@@ -210,10 +210,17 @@ class VisionEncoderClient:
             embeds, encode_time_s = await self.encode_images(pixel_values, image_grid_thw)
             if store is not None and store_key:
                 await store.async_put_if_absent(store_key, embeds)
-            fut.set_result((embeds, encode_time_s))
+            if not fut.done():
+                fut.set_result((embeds, encode_time_s))
             return embeds, encode_time_s
-        except Exception as exc:
-            fut.set_exception(exc)
+        except BaseException as exc:
+            if not fut.done():
+                if isinstance(exc, asyncio.CancelledError):
+                    fut.cancel()
+                else:
+                    fut.set_exception(exc)
+                    # Retrieve exception so asyncio does not warn when there are no followers.
+                    fut.exception()
             raise
         finally:
             self._inflight.pop(dedup_key, None)
@@ -268,3 +275,14 @@ def create_vision_encoder_workers(config: DictConfig) -> list[ray.actor.ActorHan
     stats = ray.get([w.ready.remote() for w in workers])
     logger.info("Initialized %d shared VisionEncoderService worker(s): %s", len(workers), stats)
     return workers
+
+
+def shutdown_vision_encoder_workers(worker_handles: list[ray.actor.ActorHandle] | None) -> None:
+    """Explicitly terminate Ray VisionEncoderService actors."""
+    if not worker_handles:
+        return
+    for handle in worker_handles:
+        try:
+            ray.kill(handle, no_restart=True)
+        except Exception as exc:
+            logger.debug("Ignored error shutting down VisionEncoderService actor: %s", exc)

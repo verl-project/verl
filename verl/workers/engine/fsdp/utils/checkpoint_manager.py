@@ -544,6 +544,11 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             with open(fsdp_config_path, "w") as f:
                 json.dump(asdict(fsdp_config), f, indent=4)
             self._save_lora_train_meta(local_path, unwrap_model)
+            stripped_info = getattr(unwrap_model, "_stripped_vision_tower_info", None)
+            if stripped_info is not None:
+                from verl.experimental.shared_vision_encoder import save_stripped_vision_meta
+
+                save_stripped_vision_meta(local_path, stripped_info[0], stripped_info[1])
 
         # wait for everyone to dump to local
         torch.distributed.barrier()

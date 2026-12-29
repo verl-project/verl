@@ -59,7 +59,7 @@ def _load_prefixed_safetensors(
     *,
     strip_prefix: bool = True,
 ) -> dict[str, torch.Tensor]:
-    from safetensors.torch import load_file
+    from safetensors import safe_open
 
     index_path = os.path.join(model_path, "model.safetensors.index.json")
     single_path = os.path.join(model_path, "model.safetensors")
@@ -80,17 +80,17 @@ def _load_prefixed_safetensors(
             raise FileNotFoundError(f"No keys matching prefixes {prefixes} found in {index_path}")
         for shard_name, key_pairs in shard_to_keys.items():
             shard_path = os.path.join(model_path, shard_name)
-            shard_tensors = load_file(shard_path, device="cpu")
-            for full_key, out_key in key_pairs:
-                state_dict[out_key] = shard_tensors[full_key]
+            with safe_open(shard_path, framework="pt", device="cpu") as f:
+                for full_key, out_key in key_pairs:
+                    state_dict[out_key] = f.get_tensor(full_key)
     elif os.path.isfile(single_path):
-        all_tensors = load_file(single_path, device="cpu")
-        for full_key, tensor in all_tensors.items():
-            for prefix in prefixes:
-                if full_key.startswith(prefix):
-                    out_key = full_key[len(prefix) :] if strip_prefix else full_key
-                    state_dict[out_key] = tensor
-                    break
+        with safe_open(single_path, framework="pt", device="cpu") as f:
+            for full_key in f.keys():
+                for prefix in prefixes:
+                    if full_key.startswith(prefix):
+                        out_key = full_key[len(prefix) :] if strip_prefix else full_key
+                        state_dict[out_key] = f.get_tensor(full_key)
+                        break
         if not state_dict:
             raise FileNotFoundError(f"No keys matching prefixes {prefixes} found in {single_path}")
     else:

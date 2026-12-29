@@ -289,7 +289,10 @@ class StreamingDataloader:
         return self.get_train_dataloader_info()
 
     def shutdown(self) -> None:
-        """Stop StatefulDataLoader worker processes or close a custom dataloader."""
+        """Stop StatefulDataLoader worker processes, auxiliary actors, or close a custom dataloader."""
+        agent_loop_mgr = getattr(self, "agent_loop_manager", None)
+        if agent_loop_mgr is not None and hasattr(agent_loop_mgr, "shutdown"):
+            agent_loop_mgr.shutdown()
         iterator, self.train_dataloader_it = getattr(self, "train_dataloader_it", None), None
         shutdown_workers = getattr(iterator, "_shutdown_workers", None)
         if shutdown_workers is not None:
@@ -589,6 +592,7 @@ class StreamingDataloader:
             for k in status_keys[partition_id]
             if tq_schema.uid_of(k) in uids
         }
+        self._maybe_clear_group_shared_vision_embeds(partition_id, trajectory_keys)
         tq.kv_clear(partition_id=partition_id, keys=[*uids, *trajectory_keys, *session_keys])
 
         for key in trajectory_keys:
@@ -600,6 +604,53 @@ class StreamingDataloader:
         for uid in uids:
             self.prompt_global_steps[partition_id].pop(uid, None)
             self._dapo_classification_cache[partition_id].pop(uid, None)
+
+    def _maybe_clear_group_shared_vision_embeds(self, partition_id: str, removed_trajectory_keys: set[str]) -> None:
+        """Clear unreferenced shared vision embeddings when prompt groups are evicted (DAPO/stale/failed)."""
+        if not removed_trajectory_keys:
+            return
+        shared_ve = self.config.actor_rollout_ref.model.get("shared_vision_encoder", None)
+        if not shared_ve or not shared_ve.get("enable", False):
+            return
+        use_tq = str(shared_ve.get("storage_mode", "transfer_queue")) == "transfer_queue"
+        use_ec = bool(shared_ve.get("vllm_ec_transfer", False))
+        if not use_tq and not use_ec:
+            return
+        partition = self.partitions.get(partition_id, {})
+        removed_tags = [partition.get(k) for k in removed_trajectory_keys if isinstance(partition.get(k), dict)]
+        cand_tq = {t.get("mm_embed_key") for t in removed_tags if t.get("mm_embed_key")} if use_tq else set()
+        cand_ec = (
+            {
+                t.get("ec_cache_key") or t.get("mm_embed_key")
+                for t in removed_tags
+                if t.get("ec_cache_key") or t.get("mm_embed_key")
+            }
+            if use_ec
+            else set()
+        )
+        if not cand_tq and not cand_ec:
+            return
+        remaining_tags = [
+            tag for k, tag in partition.items() if k not in removed_trajectory_keys and isinstance(tag, dict)
+        ]
+        if cand_tq:
+            still_tq = {t.get("mm_embed_key") for t in remaining_tags if t.get("mm_embed_key")}
+            to_clear_tq = sorted(cand_tq - still_tq)
+            if to_clear_tq:
+                store_partition = str(shared_ve.get("store_partition", "shared_vision_embeds"))
+                tq.kv_clear(keys=to_clear_tq, partition_id=store_partition)
+        if cand_ec:
+            still_ec = {
+                t.get("ec_cache_key") or t.get("mm_embed_key")
+                for t in remaining_tags
+                if t.get("ec_cache_key") or t.get("mm_embed_key")
+            }
+            to_clear_ec = sorted(cand_ec - still_ec)
+            if to_clear_ec:
+                from verl.experimental.shared_vision_encoder import remove_prompt_embeds_from_ec_cache
+
+                ec_path = str(shared_ve.get("ec_shared_storage_path", "/dev/shm/verl_sve_ec"))
+                remove_prompt_embeds_from_ec_cache(ec_path, to_clear_ec)
 
     def _dapo_candidate_uids(self, partition_id: str) -> set[str]:
         """Return terminal prompt groups eligible for DAPO filtering."""

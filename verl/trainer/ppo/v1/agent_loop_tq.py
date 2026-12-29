@@ -167,7 +167,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             if not trajectory["validate"] and not do_sample:
                 apply_greedy_sampling_params(run_sampling_params)
 
-            precomputed_mm = await self._precompute_shared_vision(prompt)
+            is_validate = bool(trajectory.get("validate", False))
+            precomputed_mm = await self._precompute_shared_vision(prompt, for_validation=is_validate)
             if precomputed_mm is not None:
                 prompt = dict(prompt)
                 prompt["__precomputed_mm__"] = precomputed_mm
@@ -206,7 +207,15 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
             # Publish a terminal status only after every session settles, so no sibling can write after
             # the dataloader clears a failed group.
-            session_errors = await _settle_session_tasks(tasks)
+            try:
+                session_errors = await _settle_session_tasks(tasks)
+            finally:
+                if is_validate and precomputed_mm is not None and precomputed_mm.ec_cache_key:
+                    from verl.experimental.shared_vision_encoder import remove_prompt_embeds_from_ec_cache
+
+                    remove_prompt_embeds_from_ec_cache(
+                        self._shared_ve_ec_storage_path, [precomputed_mm.ec_cache_key]
+                    )
             if session_errors:
                 for error in session_errors:
                     logger.error(
@@ -235,6 +244,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             logger.warning(f"Empty output for prompt {uid}_{session_id}")
             return
 
+        # Strip internal precomputed embedding handle before _compute_score packs kwargs for RewardLoopWorker.
+        precomputed_mm = kwargs.pop("__precomputed_mm__", None)
         await self._compute_score(outputs, kwargs=kwargs)
 
         final_output = outputs[-1]
@@ -293,7 +304,6 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             }
             if isinstance(multi_modal_inputs, dict) and multi_modal_inputs.get("mm_embed_key"):
                 tag_entry["mm_embed_key"] = multi_modal_inputs["mm_embed_key"]
-            precomputed_mm = kwargs.get("__precomputed_mm__")
             if precomputed_mm is not None and getattr(precomputed_mm, "ec_cache_key", None):
                 tag_entry["ec_cache_key"] = precomputed_mm.ec_cache_key
             tags.append(tag_entry)

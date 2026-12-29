@@ -228,6 +228,17 @@ class PPOTrainer(ABC):
                 self.close_dataloaders()
 
     def _setup(self):
+        shared_ve = self.config.actor_rollout_ref.model.get("shared_vision_encoder", None)
+        self._shared_ve_run_ec_dir = None
+        if shared_ve is not None and shared_ve.get("enable", False) and shared_ve.get("vllm_ec_transfer", False):
+            base_ec_dir = str(shared_ve.get("ec_shared_storage_path", "/dev/shm/verl_sve_ec"))
+            run_ec_dir = os.path.join(base_ec_dir, f"job_{os.getpid()}_{uuid.uuid4().hex[:8]}")
+            os.makedirs(run_ec_dir, exist_ok=True)
+            with open_dict(self.config):
+                self.config.actor_rollout_ref.model.shared_vision_encoder.ec_shared_storage_path = run_ec_dir
+            self._shared_ve_run_ec_dir = run_ec_dir
+            logger.info("[SharedVisionEncoder] Using isolated per-job EC storage directory: %s", run_ec_dir)
+
         self.init_tokenizer()
         self._init_dataloader()
         self._init_dump_executor()
@@ -934,6 +945,12 @@ class PPOTrainer(ABC):
             val = getattr(self, "val_dataloader", None)
             self.val_dataloader = None
             close_dataloaders(val)
+        run_ec_dir = getattr(self, "_shared_ve_run_ec_dir", None)
+        if run_ec_dir and os.path.isdir(run_ec_dir):
+            import shutil
+
+            shutil.rmtree(run_ec_dir, ignore_errors=True)
+            self._shared_ve_run_ec_dir = None
 
     def _init_builtin_dataloaders(self):
         """Resolve train fetch size and initialize the trainer-side validation dataloader.
@@ -2120,17 +2137,19 @@ class PPOTrainer(ABC):
             return
         store_partition = str(shared_ve.get("store_partition", "shared_vision_embeds"))
         try:
-            described = tq.kv_describe(keys=batch.keys, partition_id=batch.partition_id) or {}
-            candidate_tq = {
-                meta.get("mm_embed_key")
-                for meta in described.values()
-                if isinstance(meta, dict) and meta.get("mm_embed_key")
-            } if use_tq else set()
-            candidate_ec = {
-                meta.get("ec_cache_key") or meta.get("mm_embed_key")
-                for meta in described.values()
-                if isinstance(meta, dict) and (meta.get("ec_cache_key") or meta.get("mm_embed_key"))
-            } if use_ec else set()
+            batch_tags = [tag for tag in (getattr(batch, "tags", None) or []) if isinstance(tag, dict)]
+            candidate_tq = (
+                {tag.get("mm_embed_key") for tag in batch_tags if tag.get("mm_embed_key")} if use_tq else set()
+            )
+            candidate_ec = (
+                {
+                    tag.get("ec_cache_key") or tag.get("mm_embed_key")
+                    for tag in batch_tags
+                    if tag.get("ec_cache_key") or tag.get("mm_embed_key")
+                }
+                if use_ec
+                else set()
+            )
             if not candidate_tq and not candidate_ec:
                 return
             batch_key_set = set(batch.keys)

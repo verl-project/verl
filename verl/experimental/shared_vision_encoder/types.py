@@ -15,17 +15,37 @@
 
 from dataclasses import dataclass, field
 import hashlib
+import os
 from typing import Any
 
 import torch
 
+MM_TOKEN_TYPE_IDS_SENTINEL_KEY = "_sve_has_mm_token_type_ids"
+
+
+def compute_checkpoint_fingerprint(model_path: str, dtype: str) -> str:
+    """Compute a short fingerprint isolating keys across checkpoints and encoder dtypes."""
+    hasher = hashlib.sha256()
+    real_path = os.path.realpath(model_path) if model_path else ""
+    hasher.update(real_path.encode("utf-8"))
+    hasher.update(b"|")
+    hasher.update(str(dtype).encode("utf-8"))
+    if real_path and os.path.isdir(real_path):
+        for fname in ("config.json", "model.safetensors.index.json", "model.safetensors"):
+            fpath = os.path.join(real_path, fname)
+            if os.path.isfile(fpath):
+                st = os.stat(fpath)
+                hasher.update(f"|{fname}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+    return hasher.hexdigest()[:12]
+
 
 def compute_mm_hash(pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> str:
-    """Compute a deterministic content hash for a prompt's image tensors."""
+    """Compute a deterministic content hash for a prompt's image tensors and dtype."""
     hasher = hashlib.sha256()
     grid_bytes = image_grid_thw.detach().cpu().contiguous().numpy().tobytes()
     hasher.update(grid_bytes)
     pv = pixel_values.detach().cpu().contiguous()
+    hasher.update(str(pv.dtype).encode("utf-8"))
     hasher.update(str(tuple(pv.shape)).encode("utf-8"))
     hasher.update(pv.view(torch.uint8).numpy().tobytes())
     return hasher.hexdigest()
@@ -83,5 +103,5 @@ class PrecomputedMMResult:
                 "image_grid_thw": self.image_grid_thw,
             }
         if self.has_mm_token_type_ids:
-            mmi["mm_token_type_ids"] = True
+            mmi[MM_TOKEN_TYPE_IDS_SENTINEL_KEY] = True
         return mmi

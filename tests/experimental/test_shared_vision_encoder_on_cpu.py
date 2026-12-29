@@ -90,8 +90,12 @@ def test_hydra_config_loads_shared_vision_encoder():
     assert "shared_vision_encoder" in HFModelConfig._mutable_fields
 
 
-def test_vllm_cli_accepts_enable_mm_embeds():
+def test_vllm_cli_accepts_enable_mm_embeds(monkeypatch):
     pytest.importorskip("vllm")
+    from vllm.platforms import current_platform
+
+    if not getattr(current_platform, "device_type", ""):
+        monkeypatch.setattr(current_platform, "device_type", "cpu")
     from vllm.entrypoints.cli.serve import ServeSubcommand
     from vllm.utils.argparse_utils import FlexibleArgumentParser
     from verl.workers.rollout.vllm.utils.vllm_utils import build_cli_args_from_config
@@ -227,8 +231,8 @@ def test_precomputed_result_payloads_and_microbatch_concat():
 
     mmi1 = r1.to_training_multi_modal_inputs()
     mmi2 = r2.to_training_multi_modal_inputs()
-    assert mmi1.pop("mm_token_type_ids") is True
-    assert mmi2.pop("mm_token_type_ids") is True
+    assert mmi1.pop("_sve_has_mm_token_type_ids") is True
+    assert mmi2.pop("_sve_has_mm_token_type_ids") is True
 
     merged = extract_multi_modal_inputs([mmi1, mmi2])
     assert merged["image_embeds"].shape == (10, 128)
@@ -595,9 +599,13 @@ def test_path_b3_shm_ec_cache_publish_load_and_cleanup(tmp_path):
     assert not os.path.exists(ec_item_filepath(storage, uuids2[1]))
 
 
-def test_path_b3_vllm_ec_connector_lifecycle_and_cli(tmp_path):
+def test_path_b3_vllm_ec_connector_lifecycle_and_cli(tmp_path, monkeypatch):
     """Path B-3: verify stock vLLM CLI parses VerlSharedECConnector and runs scheduler+worker load."""
     pytest.importorskip("vllm.config.ec_transfer")
+    from vllm.platforms import current_platform
+
+    if not getattr(current_platform, "device_type", ""):
+        monkeypatch.setattr(current_platform, "device_type", "cpu")
     import json
     from types import SimpleNamespace
 
@@ -753,3 +761,391 @@ def test_validate_config_shared_vision_encoder_guardrails():
         )
         with pytest.raises(ValueError, match="storage_mode"):
             validate_config(cfg_bad_mode, use_reference_policy=False, use_critic=False)
+
+
+def test_review_fixes_default_path_mm_token_type_ids_and_singleflight_cancel():
+    """Verify non-M-RoPE mm_token_type_ids preservation, singleflight cancellation, and RewardLoop IPC stripping."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
+    from verl.experimental.shared_vision_encoder import (
+        MM_TOKEN_TYPE_IDS_SENTINEL_KEY,
+        PrecomputedMMResult,
+        VisionEncoderClient,
+    )
+
+    # 1. Default path (non-M-RoPE model without get_rope_index, e.g. Gemma4): real mm_token_type_ids MUST be preserved
+    fake_worker = SimpleNamespace(processor=None)
+    input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    attn_mask = torch.ones_like(input_ids)
+    real_tti = torch.tensor([[0, 1, 1, 0]], dtype=torch.long)
+    mmi_gemma = {"mm_token_type_ids": real_tti}
+    pos_ids = AgentLoopWorker._compute_position_ids(fake_worker, input_ids, attn_mask, mmi_gemma)
+    assert pos_ids.shape == (1, 4)
+    assert "mm_token_type_ids" in mmi_gemma and torch.equal(mmi_gemma["mm_token_type_ids"], real_tti)
+
+    # Private SVE sentinel is popped cleanly without touching mm_token_type_ids
+    mmi_sve = {MM_TOKEN_TYPE_IDS_SENTINEL_KEY: True}
+    AgentLoopWorker._compute_position_ids(fake_worker, input_ids, attn_mask, mmi_sve)
+    assert MM_TOKEN_TYPE_IDS_SENTINEL_KEY not in mmi_sve
+
+    # 2. Singleflight cancellation must unblock coalesced followers cleanly (no hang)
+    async def _run_cancel_test():
+        started = asyncio.Event()
+        gate = asyncio.Event()
+
+        class _SlowHandle:
+            class encode_images:
+                @staticmethod
+                async def remote(pv, grid):
+                    started.set()
+                    await gate.wait()
+                    return torch.zeros(2, 4), 0.01
+
+        client = VisionEncoderClient([_SlowHandle()])
+        pv = torch.zeros(4, 4)
+        grid = torch.tensor([[1, 2, 2]], dtype=torch.long)
+
+        leader = asyncio.create_task(client.encode_images_singleflight("k_cancel", pv, grid))
+        await started.wait()
+        follower = asyncio.create_task(client.encode_images_singleflight("k_cancel", pv, grid))
+        await asyncio.sleep(0)
+        assert client.singleflight_coalesced == 1
+
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(follower, timeout=2.0)
+        assert "k_cancel" not in client._inflight
+
+    asyncio.run(_run_cancel_test())
+
+    # 3. _compute_score must NOT pack __precomputed_mm__ into non_tensor_batch sent to RewardLoopWorker
+    async def _run_reward_ipc_test():
+        captured = {}
+
+        class _FakeRewardHandle:
+            class compute_score:
+                @staticmethod
+                async def remote(data):
+                    captured["keys"] = set(data.non_tensor_batch.keys())
+                    return {"reward_score": 1.0, "reward_extra_info": {}}
+
+        fake_out = SimpleNamespace(
+            reward_score=None,
+            prompt_ids=[1, 2],
+            response_ids=[3, 4],
+            num_turns=1,
+            extra_fields={},
+            mm_processor_kwargs={},
+            multi_modal_data=None,
+            metrics=SimpleNamespace(compute_score=0.0),
+        )
+        fake_w = SimpleNamespace(
+            reward_loop_worker_handles=[_FakeRewardHandle()],
+            _compute_multi_modal_inputs=lambda out, ids: {},
+            _compute_position_ids=lambda ids, mask, mmi, kw=None: torch.arange(ids.shape[1]).unsqueeze(0),
+        )
+        dummy_pre = PrecomputedMMResult(
+            prompt_ids=[1, 2],
+            image_embeds=torch.zeros(4, 8),
+            image_grid_thw=torch.tensor([[1, 2, 2]], dtype=torch.long),
+        )
+        await AgentLoopWorker._compute_score(
+            fake_w,
+            [fake_out],
+            kwargs={"uid": "u1", "__precomputed_mm__": dummy_pre},
+        )
+        assert "__precomputed_mm__" not in captured["keys"]
+        assert "uid" in captured["keys"]
+
+    asyncio.run(_run_reward_ipc_test())
+
+
+def test_review_fixes_hash_isolation_record_stream_and_ec_validation(tmp_path):
+    """Verify dtype/checkpoint key isolation, prefetcher record_stream, and ECConnector shape/dtype checks."""
+    from types import SimpleNamespace
+
+    from verl.experimental.shared_vision_encoder import (
+        InMemoryEmbeddingStore,
+        LocalEmbeddingCache,
+        SharedEmbeddingPrefetcher,
+        compute_checkpoint_fingerprint,
+        compute_mm_hash,
+        publish_prompt_embeds_to_ec_cache,
+    )
+
+    # 1. compute_mm_hash distinguishes dtype; compute_checkpoint_fingerprint distinguishes path & dtype
+    grid = torch.tensor([[1, 2, 2]], dtype=torch.long)
+    pv_bf16 = torch.zeros(4, 4, dtype=torch.bfloat16)
+    pv_fp16 = torch.zeros(4, 4, dtype=torch.float16)
+    assert compute_mm_hash(pv_bf16, grid) != compute_mm_hash(pv_fp16, grid)
+
+    d1 = tmp_path / "ckpt_a"
+    d2 = tmp_path / "ckpt_b"
+    d1.mkdir()
+    d2.mkdir()
+    assert compute_checkpoint_fingerprint(str(d1), "bfloat16") != compute_checkpoint_fingerprint(str(d2), "bfloat16")
+    assert compute_checkpoint_fingerprint(str(d1), "bfloat16") != compute_checkpoint_fingerprint(str(d1), "float16")
+
+    # 2. SharedEmbeddingPrefetcher invokes record_stream_on_current on staged tensors
+    store = InMemoryEmbeddingStore()
+    store.put_if_absent("k1", torch.randn(3, 8))
+    mbs = [{"multi_modal_inputs": [{"mm_embed_key": "k1"}]}]
+    pref = SharedEmbeddingPrefetcher(mbs, store=store, local_cache=LocalEmbeddingCache(), device="cpu", prefetch_depth=1)
+    recorded = []
+    pref._stream.record_stream_on_current = lambda t: recorded.append(tuple(t.shape))
+    yielded = list(pref)
+    assert len(yielded) == 1
+    assert recorded == [(3, 8)]
+
+    # 3. VerlSharedECConnector validates shape[0] == num_token and model_config.dtype
+    pytest.importorskip("vllm.config.ec_transfer")
+    from vllm.config.ec_transfer import ECTransferConfig
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+
+    from verl.experimental.shared_vision_encoder.vllm_ec_connector import (
+        VerlECConnectorMetadata,
+        VerlSharedECConnector,
+    )
+
+    storage = str(tmp_path / "ec_val")
+    emb = torch.randn(16, 32, dtype=torch.bfloat16)
+    publish_prompt_embeds_to_ec_cache(storage, "k_check", emb, torch.tensor([[1, 8, 8]], dtype=torch.long))
+    ec_cfg = ECTransferConfig(
+        ec_connector="VerlSharedECConnector",
+        ec_role="ec_consumer",
+        ec_connector_module_path="verl.experimental.shared_vision_encoder.vllm_ec_connector",
+        ec_connector_extra_config={"shared_storage_path": storage},
+    )
+    fake_vllm_cfg = SimpleNamespace(ec_transfer_config=ec_cfg, model_config=SimpleNamespace(dtype=torch.bfloat16))
+    conn = VerlSharedECConnector(fake_vllm_cfg, ECConnectorRole.WORKER)
+    conn._resolve_worker_device = staticmethod(lambda: "cpu")
+
+    bad_meta = VerlECConnectorMetadata()
+    bad_meta.add_mm_data("k_check", num_token=99)
+    conn.bind_connector_metadata(bad_meta)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        conn.start_load_caches({})
+    conn.clear_connector_metadata()
+
+    fake_vllm_fp16 = SimpleNamespace(ec_transfer_config=ec_cfg, model_config=SimpleNamespace(dtype=torch.float16))
+    conn_fp16 = VerlSharedECConnector(fake_vllm_fp16, ECConnectorRole.WORKER)
+    conn_fp16._resolve_worker_device = staticmethod(lambda: "cpu")
+    ok_meta = VerlECConnectorMetadata()
+    ok_meta.add_mm_data("k_check", num_token=16)
+    conn_fp16.bind_connector_metadata(ok_meta)
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        conn_fp16.start_load_caches({})
+    conn_fp16.clear_connector_metadata()
+
+
+def test_review_fixes_offline_merger_meta_vlm_skip_dummy_and_extended_guardrails(tmp_path):
+    """Verify stripped_vision_tower_meta round-trip, VLM dummy-skip flag, batch.tags cleanup, and extended guardrails."""
+    from types import SimpleNamespace
+    import safetensors.torch
+    from hydra import compose, initialize_config_dir
+
+    from verl.experimental.shared_vision_encoder import (
+        iter_reattached_frozen_vision_weights,
+        load_stripped_vision_meta,
+        save_stripped_vision_meta,
+    )
+    from verl.trainer.utils.config import validate_config
+    from verl.workers.engine.fsdp.models.vlm import patch_vlm_mixed_batch_forward
+
+    # 1. Offline FSDPModelMerger metadata + selective safe_open re-attachment
+    base_dir = tmp_path / "base_hf"
+    ckpt_dir = tmp_path / "fsdp_ckpt"
+    base_dir.mkdir()
+    ckpt_dir.mkdir()
+    safetensors.torch.save_file(
+        {
+            "model.visual.patch_embed.weight": torch.ones(4, 4),
+            "model.language_model.embed_tokens.weight": torch.zeros(4, 4),
+        },
+        str(base_dir / "model.safetensors"),
+    )
+    save_stripped_vision_meta(str(ckpt_dir), str(base_dir), "qwen3_vl_moe")
+    loaded_meta = load_stripped_vision_meta(str(ckpt_dir))
+    assert loaded_meta == (str(base_dir), "qwen3_vl_moe")
+
+    merged = {"model.language_model.embed_tokens.weight": torch.full((4, 4), 2.0)}
+    for k, v in iter_reattached_frozen_vision_weights(loaded_meta[0], loaded_meta[1], already_written_keys=set(merged)):
+        merged[k] = v
+    assert "model.visual.patch_embed.weight" in merged
+    assert torch.equal(merged["model.visual.patch_embed.weight"], torch.ones(4, 4))
+    assert torch.equal(merged["model.language_model.embed_tokens.weight"], torch.full((4, 4), 2.0))
+
+    # 2. _verl_skip_dummy_visual_forward skips dummy_visual_fn even when self.visual exists
+    dummy_called = []
+
+    class _DummyVLM:
+        def __init__(self):
+            self.visual = object()
+            self._verl_skip_dummy_visual_forward = True
+
+        def get_input_embeddings(self):
+            return lambda ids: torch.zeros(ids.shape[0], ids.shape[1], 4)
+
+        def forward(self, input_ids=None, inputs_embeds=None, **kwargs):
+            return input_ids
+
+    patch_vlm_mixed_batch_forward(_DummyVLM, lambda self, x: (dummy_called.append(True), x)[1])
+    vlm = _DummyVLM()
+    out = vlm.forward(input_ids=torch.tensor([[1, 2]]))
+    assert dummy_called == []
+    assert out is not None
+
+    # 3. Extended validate_config guardrails (critic, distillation, visual LoRA, non-single_turn_agent, non-sync v1)
+    cfg_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../verl/trainer/config"))
+    base_overrides = [
+        "actor_rollout_ref.model.path=dummy-model",
+        "actor_rollout_ref.model.shared_vision_encoder.enable=True",
+        "actor_rollout_ref.actor.strategy=fsdp2",
+        "actor_rollout_ref.rollout.name=vllm",
+        "data.train_batch_size=8",
+        "actor_rollout_ref.actor.ppo_mini_batch_size=8",
+        "trainer.n_gpus_per_node=8",
+        "trainer.nnodes=1",
+    ]
+    with initialize_config_dir(config_dir=cfg_dir, version_base=None):
+        cfg_ok = compose(config_name="ppo_trainer", overrides=base_overrides)
+        with pytest.raises(NotImplementedError, match="use_critic=True"):
+            validate_config(cfg_ok, use_reference_policy=False, use_critic=True)
+
+        cfg_lora = compose(
+            config_name="ppo_trainer",
+            overrides=[*base_overrides, "actor_rollout_ref.model.lora.rank=8"],
+        )
+        with pytest.raises(ValueError, match="enable_tower_connector_lora=False"):
+            validate_config(cfg_lora, use_reference_policy=False, use_critic=False)
+
+        cfg_agent = compose(
+            config_name="ppo_trainer",
+            overrides=[*base_overrides, "actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent"],
+        )
+        with pytest.raises(NotImplementedError, match="single_turn_agent"):
+            validate_config(cfg_agent, use_reference_policy=False, use_critic=False)
+
+
+def test_review_fixes_batch_tags_cleanup_and_pd_dispatch_uuids(tmp_path, monkeypatch):
+    """Verify batch.tags cleanup (no kv_describe), StreamingDataloader group eviction cleanup, and _pd_dispatch UUIDs."""
+    import asyncio
+    from types import SimpleNamespace
+    import transfer_queue as tq
+    from omegaconf import OmegaConf
+
+    from verl.experimental.shared_vision_encoder import (
+        ec_item_filepath,
+        publish_prompt_embeds_to_ec_cache,
+    )
+    from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader
+    from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+
+    ec_dir = str(tmp_path / "ec_cleanup")
+    emb = torch.randn(4, 8, dtype=torch.bfloat16)
+    grid = torch.tensor([[1, 2, 2]], dtype=torch.long)
+    publish_prompt_embeds_to_ec_cache(ec_dir, "k_done", emb, grid)
+    publish_prompt_embeds_to_ec_cache(ec_dir, "k_keep", emb, grid)
+
+    cleared_calls = []
+
+    def _forbid_describe(*args, **kwargs):
+        raise AssertionError("kv_describe must not be called to read trajectory tags")
+
+    monkeypatch.setattr(tq, "kv_describe", _forbid_describe)
+    monkeypatch.setattr(
+        tq,
+        "kv_list",
+        lambda partition_id=None: {
+            "train": {
+                "t1": {"mm_embed_key": "k_done", "ec_cache_key": "k_done"},
+                "t2": {"mm_embed_key": "k_keep", "ec_cache_key": "k_keep"},
+                "t3": {"mm_embed_key": "k_keep", "ec_cache_key": "k_keep"},
+            }
+        },
+    )
+    monkeypatch.setattr(tq, "kv_clear", lambda keys=None, partition_id=None: cleared_calls.append((partition_id, list(keys))))
+
+    cfg = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "model": {
+                    "shared_vision_encoder": {
+                        "enable": True,
+                        "storage_mode": "transfer_queue",
+                        "store_partition": "shared_vision_embeds",
+                        "vllm_ec_transfer": True,
+                        "ec_shared_storage_path": ec_dir,
+                    }
+                }
+            }
+        }
+    )
+    fake_trainer = SimpleNamespace(config=cfg)
+    fake_batch = SimpleNamespace(
+        partition_id="train",
+        keys=["t1", "t2"],
+        tags=[
+            {"mm_embed_key": "k_done", "ec_cache_key": "k_done"},
+            {"mm_embed_key": "k_keep", "ec_cache_key": "k_keep"},
+        ],
+    )
+    PPOTrainer._maybe_clear_shared_vision_embeds(fake_trainer, fake_batch)
+    assert cleared_calls == [("shared_vision_embeds", ["k_done"])]
+    assert not os.path.exists(ec_item_filepath(ec_dir, "k_done"))
+    assert os.path.exists(ec_item_filepath(ec_dir, "k_keep"))
+
+    # StreamingDataloader._maybe_clear_group_shared_vision_embeds (DAPO/stale/failed group eviction)
+    cleared_calls.clear()
+    fake_dl = SimpleNamespace(
+        config=cfg,
+        partitions={
+            "train": {
+                "g1_s0_0": {"mm_embed_key": "k_keep", "ec_cache_key": "k_keep"},
+                "g2_s0_0": {"mm_embed_key": "k_other", "ec_cache_key": "k_other"},
+            }
+        },
+    )
+    StreamingDataloader._maybe_clear_group_shared_vision_embeds(fake_dl, "train", {"g1_s0_0"})
+    assert cleared_calls == [("shared_vision_embeds", ["k_keep"])]
+    assert not os.path.exists(ec_item_filepath(ec_dir, "k_keep"))
+
+    # vLLMHttpServer._pd_dispatch forwards multi_modal_uuids to both prefill and decode
+    pytest.importorskip("vllm.config.ec_transfer")
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+    prefill_seen, decode_seen = {}, {}
+
+    class _FakeDecodePeer:
+        class generate:
+            @staticmethod
+            async def remote(*args, **kwargs):
+                decode_seen.update(kwargs)
+                return SimpleNamespace(stop_reason="stop")
+
+    async def _fake_prefill(*args, **kwargs):
+        prefill_seen.update(kwargs)
+        return SimpleNamespace(stop_reason="stop")
+
+    fake_srv = SimpleNamespace(
+        _select_decode_peer=lambda: _FakeDecodePeer(),
+        _disaggregation_kv_transfer_config={"kv_connector": "FakeKV"},
+        generate=_fake_prefill,
+        _build_pd_decode_kv_params=lambda *args, **kwargs: {"do_remote_prefill": True},
+    )
+    asyncio.run(
+        vLLMHttpServer._pd_dispatch(
+            fake_srv,
+            [1, 2, 3],
+            {"max_tokens": 8},
+            "req1",
+            image_data={"image_grid_thw": grid},
+            multi_modal_uuids={"image": ["uuid_1"]},
+        )
+    )
+    assert prefill_seen.get("multi_modal_uuids") == {"image": ["uuid_1"]}
+    assert decode_seen.get("multi_modal_uuids") == {"image": ["uuid_1"]}

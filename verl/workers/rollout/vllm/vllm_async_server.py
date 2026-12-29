@@ -743,6 +743,7 @@ class vLLMHttpServer:
                 video_data=video_data,
                 audio_data=audio_data,
                 mm_processor_kwargs=mm_processor_kwargs,
+                multi_modal_uuids=multi_modal_uuids,
                 priority=priority,
                 session_id=session_id,
             )
@@ -1026,6 +1027,7 @@ class vLLMHttpServer:
         video_data: Optional[list[Any]] = None,
         audio_data: Optional[list[Any]] = None,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        multi_modal_uuids: Optional[dict[str, Any]] = None,
         priority: int = 0,
         session_id: Optional[str] = None,
     ) -> TokenOutput:
@@ -1060,6 +1062,7 @@ class vLLMHttpServer:
             video_data=video_data,
             audio_data=audio_data,
             mm_processor_kwargs=mm_processor_kwargs,
+            multi_modal_uuids=multi_modal_uuids,
             priority=priority,
             kv_transfer_params=prefill_kv_params,
             session_id=session_id,
@@ -1083,6 +1086,7 @@ class vLLMHttpServer:
             video_data=video_data,
             audio_data=audio_data,
             mm_processor_kwargs=mm_processor_kwargs,
+            multi_modal_uuids=multi_modal_uuids,
             priority=priority,
             kv_transfer_params=decode_kv_params,
             session_id=session_id,
