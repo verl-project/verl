@@ -2,7 +2,7 @@
 
 **Author**: `https://github.com/meituan-search`
 
-Last updated: 08/11/2026
+Last updated: 12/29/2026
 
 ## 1. Scope of Support
 
@@ -24,7 +24,7 @@ Currently, RL training can be performed on mimo-7B-RL, Qwen-next, and Deepseek s
 
 ## 2. MTP Training Configuration (Core Parameters)
 
-The MTP training process can be flexibly controlled through the following configurations. All configurations are based on the `actor_rollout_ref.model.mtp` prefix:
+The settings in this table use the `actor_rollout_ref.model.mtp` prefix.
 
 | Configuration Scenario | Core Parameters                                                                                                                                                                                                                                                                                               | Description                                             |
 |------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------|
@@ -33,7 +33,22 @@ The MTP training process can be flexibly controlled through the following config
 | MTP Parameter-Only Training | `enable=True`<br>`enable_train=True`<br>`detach_encoder=True`                                                                                                                                                                                                                                      | Freeze the Encoder layer, update only MTP module parameters, MTP Loss applies only to MTP parameters |
 | MTP Accelerated Rollout | 1. vLLM configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`method="mtp"`<br>`num_speculative_tokens=1`<br>2. SGLang configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`speculative_algorithm="EAGLE"`<br>`speculative_num_steps=2`<br>`speculative_eagle_topk=2`<br>`speculative_num_draft_tokens=4` | Achieve inference acceleration during the Rollout phase based on MTP                      |
 
-With MTP accelerated rollout enabled, verl requests `summary` by default on vLLM engines that support `per_request_spec_decode_metrics`. Trainer V1 logs the mean per-response acceptance rate (`rollout/spec_accept_rate`) and acceptance length (`rollout/spec_accept_length`) when the batch has request statistics.
+### Rollout-only speculative decoding
+
+By default, `actor_rollout_ref.rollout.mtp` inherits `actor_rollout_ref.model.mtp`. To use DSpark for faster RL rollouts without training the drafter alongside the policy, set `DRAFT_MODEL_PATH` to the draft checkpoint and add these overrides to your training command.
+
+```bash
+actor_rollout_ref.model.mtp.enable=False \
+actor_rollout_ref.rollout.name=vllm \
+++actor_rollout_ref.rollout.mtp._target_=verl.workers.config.MtpConfig \
+++actor_rollout_ref.rollout.mtp.enable=True \
+++actor_rollout_ref.rollout.mtp.enable_rollout=True \
+++actor_rollout_ref.rollout.mtp.method=dspark \
+++actor_rollout_ref.rollout.mtp.num_speculative_tokens=5 \
+"++actor_rollout_ref.rollout.engine_kwargs.vllm.speculative_config.model=${DRAFT_MODEL_PATH}"
+```
+
+When `rollout.mtp.enable` and `rollout.mtp.enable_rollout` are both true, verl requests `summary` by default on vLLM engines that support `per_request_spec_decode_metrics`. Trainer V1 logs `rollout/spec_accept_rate` and `rollout/spec_accept_length` when the batch contains per-request statistics.
 
 ## 3. Experimental Results
 
