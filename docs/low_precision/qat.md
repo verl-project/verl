@@ -116,7 +116,8 @@ actor_rollout_ref:
 - `MXFP4` and `NVFP4` are valid only for `moe`. Use `linear: null` for BF16 dense layers. `NVFP4` always quantizes expert activations per token (`moe_activation: nvfp4_per_token`, the default). vLLM also supports `linear: MXFP8, moe: MXFP4`; that mixed override is not supported by SGLang.
 - The following layers are always kept in BF16: `lm_head`, embeddings, MoE routers (`mlp.gate`, `shared_expert_gate`), vision towers and MTP layers.
 - `ignore` adds more layers on top of these, using HuggingFace layer names. Layers incompatible with the selected scheme are not detected automatically: list them explicitly. For example, MXFP8 on Qwen3.5 requires `["re:.*linear_attn\\.in_proj_[ab]$"]` because these projections are too small for the vLLM kernel.
-- For an all-MXFP8 SGLang rollout, regex ignores must have a known SGLang module-name translation; unsupported ones are rejected before launch. Every other entry is a module name and covers everything under it: `self_attn` keeps all attention layers in BF16, `model.layers.0.mlp.experts` keeps all experts of layer 0 in BF16. SGLang builds the experts of a layer as one module, so naming one expert keeps all experts of that layer in BF16.
+- For an all-MXFP8 SGLang rollout, regex ignores must have a known SGLang module-name translation; unsupported ones are rejected before launch. Every other entry is a module name and covers everything under it: `self_attn` keeps all `self_attn` modules in BF16 (for Qwen3.5, add `linear_attn` to cover all attention layers), `model.layers.0.mlp.experts` keeps all experts of layer 0 in BF16. SGLang builds the experts of a layer as one module, so naming one expert keeps all experts of that layer in BF16.
+- An all-MXFP8 SGLang rollout also keeps the modules named in `SGLANG_FP8_IGNORED_LAYERS` in BF16. The trainer reads this variable too, so set it for the whole job, not only for the rollout server.
 
 From the command line:
 
