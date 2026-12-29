@@ -794,7 +794,8 @@ def compute_remax_outcome_advantage(
 
     with torch.no_grad():
         returns = (token_level_rewards * response_mask).flip(dims=[-1]).cumsum(dim=-1).flip(dims=[-1])
-        advantages = returns - reward_baselines.unsqueeze(-1) * response_mask
+        returns = returns * response_mask
+        advantages = (returns - reward_baselines.unsqueeze(-1)) * response_mask
 
     return advantages, returns
 
