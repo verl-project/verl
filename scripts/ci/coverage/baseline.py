@@ -47,6 +47,8 @@ def assess(directory, index, expected):
     if not (directory / "covstub/verl/__init__.py").is_file():
         raise ValueError("Missing source snapshot")
     coverage = json.loads((directory / "test_case_map.json").read_bytes())
+    # v1.1.7 stores build metadata alongside the workflow entries.
+    coverage.pop("__meta__", None)
     covered = set()
     for name, entry in coverage.items():
         files = entry["files"]

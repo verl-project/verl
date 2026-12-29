@@ -22,6 +22,90 @@ import torch
 import torch.distributed as dist
 
 
+def _call_rocm_gluon_with_ignore_index(
+    rocm_gluon_lce: typing.Callable[..., tuple[torch.Tensor, torch.Tensor]],
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    labels: torch.Tensor,
+    temperature: float,
+    dist_process_group: typing.Optional[dist.ProcessGroup],
+    bias: typing.Optional[torch.Tensor],
+    softcap: typing.Optional[float],
+    ignore_index: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compact ``labels != ignore_index`` rows around the ROCm gfx950 Gluon ``reduction='none'`` kernel."""
+    if hidden.ndim < 2 or hidden.shape[-1] == 0 or labels.dtype not in (torch.int32, torch.int64):
+        return rocm_gluon_lce(hidden, weight, labels, temperature, dist_process_group, bias, softcap)
+
+    original_hidden_shape = hidden.shape
+    original_labels_shape = labels.shape
+    num_tokens = hidden.numel() // hidden.shape[-1]
+    is_single_label = original_labels_shape == original_hidden_shape[:-1] or (
+        labels.ndim == 1 and labels.numel() == num_tokens
+    )
+    is_multi_label = labels.ndim == hidden.ndim and original_labels_shape[:-1] == original_hidden_shape[:-1]
+    if num_tokens == 0 or not (is_single_label or is_multi_label) or labels.numel() == 0:
+        return rocm_gluon_lce(hidden, weight, labels, temperature, dist_process_group, bias, softcap)
+
+    labels_2d = labels.reshape(num_tokens, -1)
+    active_idx = torch.nonzero(labels_2d[:, 0] != ignore_index, as_tuple=False).squeeze(-1)
+    num_active = active_idx.numel()
+    if num_active == num_tokens:
+        return rocm_gluon_lce(hidden, weight, labels, temperature, dist_process_group, bias, softcap)
+
+    if num_active == 0:
+        logprobs = torch.zeros(original_labels_shape, dtype=torch.float32, device=hidden.device)
+        entropy = torch.zeros(original_hidden_shape[:-1], dtype=torch.float32, device=hidden.device)
+        if torch.is_grad_enabled():
+            zero_terms: list[torch.Tensor] = []
+            if hidden.requires_grad:
+                zero_terms.append(hidden.reshape(-1)[0].float() * 0.0)
+            if weight.requires_grad and weight.numel() > 0:
+                zero_terms.append(weight.reshape(-1)[0].float() * 0.0)
+            if bias is not None and isinstance(bias, torch.Tensor) and bias.requires_grad and bias.numel() > 0:
+                zero_terms.append(bias.reshape(-1)[0].float() * 0.0)
+            if zero_terms:
+                anchor = sum(zero_terms[1:], zero_terms[0])
+                logprobs = logprobs + anchor
+                entropy = entropy + anchor
+        return logprobs, entropy
+
+    hidden_active = hidden.reshape(num_tokens, hidden.shape[-1]).index_select(0, active_idx)
+    if is_single_label:
+        labels_active = labels.reshape(num_tokens).index_select(0, active_idx)
+    else:
+        labels_active = labels_2d.index_select(0, active_idx)
+
+    lp_active, ent_active = rocm_gluon_lce(
+        hidden_active,
+        weight,
+        labels_active,
+        temperature,
+        dist_process_group,
+        bias,
+        softcap,
+    )
+    ent_full = (
+        ent_active.new_zeros((num_tokens,))
+        .index_copy(0, active_idx, ent_active.reshape(num_active))
+        .reshape(original_hidden_shape[:-1])
+    )
+    if is_single_label:
+        lp_full = (
+            lp_active.new_zeros((num_tokens,))
+            .index_copy(0, active_idx, lp_active.reshape(num_active))
+            .reshape(original_labels_shape)
+        )
+    else:
+        topk = labels_2d.shape[1]
+        lp_full = (
+            lp_active.new_zeros((num_tokens, topk))
+            .index_copy(0, active_idx, lp_active.reshape(num_active, topk))
+            .reshape(original_labels_shape)
+        )
+    return lp_full, ent_full
+
+
 def configure_liger_flsce(
     *,
     max_tokens: int,
@@ -113,7 +197,11 @@ def linear_cross_entropy(
             entropy, and backward gradient computation (e.g., prompt, tool-observation, and
             sequence-padding tokens). Defaults to ``-100``.
         impl_backend (str, optional): Kernel implementation backend to dispatch to:
-            - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs.
+            - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs. On AMD gfx950 GPUs
+              (MI350X / MI355X) with bfloat16 inputs and ``reduction="none"`` it dispatches to the
+              Triton Gluon implementation (``triton/lce_rocm_kernel_gfx950.py``; set
+              ``VERL_LCE_TRITON_ROCM_GLUON=0`` to opt out); other ROCm GPUs (e.g. gfx942) and inputs use
+              the Triton kernels.
             - ``"tilelang"``: TileLang fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"liger"``: Liger FLSCE / TP-FLSCE kernel (multi-label only without TP).
             Defaults to ``"triton"``.
@@ -141,6 +229,27 @@ def linear_cross_entropy(
         reduction = "none"
 
     if impl_backend == "triton":
+        if hidden.device.type == "cuda" and torch.version.hip is not None:
+            # AMD gfx950: Triton Gluon implementation tuned for the CDNA4 memory hierarchy (160 KiB LDS,
+            # direct-to-LDS async copies), which gfx942 cannot satisfy. Unsupported devices / inputs keep
+            # the Triton kernels below. Imported lazily: the Gluon kernels load only when selected.
+            from .triton.lce_rocm_kernel_gfx950 import use_rocm_gluon
+
+            if use_rocm_gluon(hidden, weight, reduction):
+                from .triton.lce_rocm_kernel_gfx950 import linear_cross_entropy as rocm_gluon_lce
+
+                return _call_rocm_gluon_with_ignore_index(
+                    rocm_gluon_lce,
+                    hidden,
+                    weight,
+                    labels,
+                    float(temperature),
+                    dist_process_group,
+                    bias,
+                    softcap,
+                    ignore_index,
+                )
+
         from .triton import linear_cross_entropy as triton_lce
 
         return triton_lce(

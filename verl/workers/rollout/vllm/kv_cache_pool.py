@@ -17,6 +17,7 @@ import atexit
 import ctypes
 import hashlib
 import json
+import logging
 import math
 import os
 import platform
@@ -33,7 +34,7 @@ import ray
 from omegaconf import OmegaConf
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-from verl.utils.distributed.device import get_device_name
+from verl.utils.distributed.device import CUDA_DEVICE_TYPE, get_device_name
 from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 from verl.workers.config.kv_cache_pool import (
     KVCachePoolConfig,
@@ -203,6 +204,16 @@ def build_pd_store_connector_config(
     }
 
 
+def _gpu_pd_reuse(extra: dict, applicable: bool) -> bool:
+    # The Store can borrow only the MooncakeConnector engine in this process.
+    reuse = extra.get("reuse_pd_transfer_engine", applicable)
+    if not isinstance(reuse, bool):
+        raise ValueError("reuse_pd_transfer_engine must be a boolean")
+    if reuse and not applicable:
+        raise ValueError("reuse_pd_transfer_engine=true requires a Mooncake P2P connector in the same GPU worker")
+    return reuse
+
+
 def build_pd_kv_transfer_config(
     role: str,
     engine_id: str,
@@ -236,6 +247,15 @@ def build_pd_kv_transfer_config(
         prefill_tp=prefill_tp,
         decode_tp=decode_tp,
     )
+    if not use_ascend_mooncake and kv_buffer_device == CUDA_DEVICE_TYPE:
+        extra = store["kv_connector_extra_config"]
+        if _gpu_pd_reuse(extra, transfer_backend == "mooncake"):
+            extra["reuse_pd_transfer_engine"] = True
+        elif transfer_backend == "mooncake":
+            logging.getLogger(__name__).warning(
+                "reuse_pd_transfer_engine=false: the Store will create a separate TransferEngine "
+                "and register GPU KV memory again."
+            )
     cfg = {
         "engine_id": engine_id,
         "kv_buffer_device": kv_buffer_device,
@@ -266,12 +286,16 @@ def build_kv_transfer_config(
     extra.update(kv_cache_pool.extra_config)
     _apply_save_decode_cache(extra, connector.save_decode_cache)
     extra["lookup_rpc_port"] = uuid.uuid4().hex
-    return {
+    cfg = {
         "kv_connector": kv_connector,
         "kv_role": "kv_both",
         "kv_buffer_device": kv_buffer_device,
         "kv_connector_extra_config": extra,
     }
+    if not is_npu and kv_buffer_device == CUDA_DEVICE_TYPE:
+        _gpu_pd_reuse(extra, False)
+        cfg["kv_load_failure_policy"] = "recompute"
+    return cfg
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -286,37 +310,58 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _effective_enable_sleep_mode(config) -> bool:
-    """Return the sleep flag vLLM actually receives."""
-    enabled = getattr(config, "enable_sleep_mode", True)
-    engine_kwargs = getattr(config, "engine_kwargs", None) or {}
-    vllm_kwargs = engine_kwargs.get("vllm") if hasattr(engine_kwargs, "get") else None
-    if not vllm_kwargs:
-        return bool(enabled)
-    for key, value in vllm_kwargs.items():
-        if isinstance(value, bool) and str(key).replace("-", "_") == "enable_sleep_mode":
-            enabled = value
-    return bool(enabled)
+def _validate_gpu_store(config, path: Path, environ) -> None:
+    # Read the actual node-local file using the engine's defaults and size parser.
+    try:
+        from vllm.distributed.mooncake_store import MooncakeStoreConfig as VllmStoreConfig
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("vllm", "vllm.distributed", "vllm.distributed.mooncake_store"):
+            raise
+        raise RuntimeError(
+            "GPU kv_cache_pool requires vLLM >= 0.35.0 (missing vllm.distributed.mooncake_store)"
+        ) from exc
 
+    store = VllmStoreConfig.from_file(str(path))
+    if not store.master_server_address:
+        raise ValueError(f"master_server_address is required in {path}")
+    if store.global_segment_size < 0:
+        raise ValueError("global_segment_size must not be negative")
+    extra = config.kv_cache_pool.extra_config
+    disagg = getattr(config, "disaggregation", None)
+    reuse = _gpu_pd_reuse(extra, bool(disagg and disagg.enabled and disagg.transfer_backend == "mooncake"))
+    if not reuse and not store.metadata_server:
+        raise ValueError(f"metadata_server is required for a separate Store TransferEngine in {path}")
+    if not reuse and store.device_name_per_gpu is not None:
+        from vllm.platforms import current_platform
 
-def _reject_incompatible_gpu_sleep(config, pool, mooncake_json: dict) -> None:
-    """Match ``MooncakeStoreConnector.supports_sleep_mode`` before the engine starts."""
-    if get_device_name() == "npu" or not _effective_enable_sleep_mode(config):
-        return
-    extra = getattr(pool, "extra_config", None) or {}
-    if extra.get("reuse_pd_transfer_engine") is True:
-        return
-    protocol = mooncake_json.get("protocol") or "rdma"
-    device = mooncake_json.get("device_name") or mooncake_json.get("device_name_per_gpu")
-    if protocol == "rdma" and device:
+        required = getattr(config, "n_gpus_per_node", 0)
+        for device in environ.get("CUDA_VISIBLE_DEVICES", "").split(","):
+            if device := device.strip():
+                physical_id = current_platform.device_control_id_to_physical_device_id(device)
+                required = max(required, physical_id + 1)
+        if len(store.device_name_per_gpu) < required:
+            raise ValueError(f"device_name_per_gpu must cover physical GPU IDs through {required - 1}")
+    if store.enable_offload:
+        logging.getLogger(__name__).warning("Verify --enable_offload=true on the Mooncake master and storage clients")
+
+    overrides = (getattr(config, "engine_kwargs", None) or {}).get("vllm") or {}
+    # Match launch_server: non-None engine kwargs override the rollout's base arguments.
+    vllm_kwargs = {"enable_sleep_mode": getattr(config, "enable_sleep_mode", True)}
+    vllm_kwargs.update({key: value for key, value in overrides.items() if value is not None})
+    sleep = any(vllm_kwargs.get(key) is True for key in ("enable_sleep_mode", "enable-sleep-mode"))
+    if extra.get("custom_mem_pool"):
+        if sleep or getattr(config, "free_cache_engine", False):
+            raise ValueError("Mooncake custom_mem_pool is incompatible with sleep mode or free_cache_engine")
+        if any(vllm_kwargs.get(key) is True for key in ("enable_cumem_allocator", "enable-cumem-allocator")):
+            raise ValueError("Mooncake custom_mem_pool is incompatible with enable_cumem_allocator")
+    if not sleep or reuse or (store.protocol == "rdma" and (store.device_name or store.device_name_per_gpu)):
         return
     raise ValueError(
         "GPU kv_cache_pool with sleep mode enabled requires mooncake protocol 'rdma' and "
         "a non-empty device_name or device_name_per_gpu. MooncakeStoreConnector rejects "
         "an empty device name and any other protocol. Set kv_cache_pool.mooncake_store.device_name, "
         "or disable sleep with rollout.enable_sleep_mode=false or "
-        "engine_kwargs.vllm.enable_sleep_mode=false. "
-        "extra_config.reuse_pd_transfer_engine=true skips this check."
+        "engine_kwargs.vllm.enable_sleep_mode=false."
     )
 
 
@@ -325,23 +370,24 @@ def materialize_mooncake_config(config, environ) -> None:
     pool = getattr(config, "kv_cache_pool", None)
     if pool is None or not pool.enabled:
         return
-    is_npu = get_device_name() == "npu"
+    device = get_device_name()
     if pool.mooncake_store.config_path:
         path = Path(pool.mooncake_store.config_path)
         if not path.is_file():
             raise FileNotFoundError(f"kv_cache_pool.mooncake_store.config_path not found: {path}")
-        data = json.loads(path.read_text())
-        if not data.get("master_server_address"):
+        if device != CUDA_DEVICE_TYPE and not json.loads(path.read_text()).get("master_server_address"):
             raise ValueError(f"master_server_address missing in {path}")
-        _reject_incompatible_gpu_sleep(config, pool, data)
-        return
-    address = pool.mooncake_master.address
-    if not address:
-        raise ValueError("kv_cache_pool.mooncake_master.address must be set before launching vLLM")
-    payload = build_mooncake_json(mooncake_store=pool.mooncake_store, master_address=address, is_npu=is_npu)
-    _reject_incompatible_gpu_sleep(config, pool, payload)
-    out = Path(environ.get("MOONCAKE_CONFIG_PATH") or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0"), payload))
-    _atomic_write_text(out, json.dumps(payload, indent=2))
+    else:
+        address = pool.mooncake_master.address
+        if not address:
+            raise ValueError("kv_cache_pool.mooncake_master.address must be set before launching vLLM")
+        payload = build_mooncake_json(pool.mooncake_store, address, is_npu=device == "npu")
+        path = Path(
+            environ.get("MOONCAKE_CONFIG_PATH") or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0"), payload)
+        )
+        _atomic_write_text(path, json.dumps(payload, indent=2))
+    if device == CUDA_DEVICE_TYPE:
+        _validate_gpu_store(config, path, environ)
 
 
 def build_mooncake_master_cmd(

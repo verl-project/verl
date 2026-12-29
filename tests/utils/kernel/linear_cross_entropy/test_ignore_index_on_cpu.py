@@ -722,6 +722,8 @@ def test_megatron_thd_preprocess_and_forward_step_mask_observation_and_padding_t
 
     monkeypatch.setattr(thd_util.mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
     monkeypatch.setattr(thd_util.mpu, "get_context_parallel_world_size", lambda: 2, raising=False)
+    if not getattr(thd_util, "_PACKED_SEQ_PARAMS_HAS_CP_PARTITION_MODE", False):
+        monkeypatch.setattr(thd_util, "PackedSeqParams", lambda **kw: SimpleNamespace(**kw))
     monkeypatch.setattr(thd_util, "_PACKED_SEQ_PARAMS_HAS_CP_PARTITION_MODE", True, raising=False)
     for layout in ("zigzag", "contiguous"):
         active_across_ranks = []
@@ -737,3 +739,85 @@ def test_megatron_thd_preprocess_and_forward_step_mask_observation_and_padding_t
             active_across_ranks.extend(shard[shard != FUSED_LCE_IGNORE_INDEX].tolist())
         # Across both CP shards, ONLY the 3 real next-token targets (12, 13, 22) may be active!
         assert sorted(active_across_ranks) == [12, 13, 22]
+
+
+@pytest.mark.parametrize("topk", [1, 4])
+def test_rocm_gluon_wrapper_compacts_ignore_index_and_handles_all_ignored(topk: int):
+    from verl.workers.kernel.linear_cross_entropy import _call_rocm_gluon_with_ignore_index
+
+    seen_rows: list[int] = []
+
+    def fake_rocm_gluon_lce(hidden, weight, labels, temperature, dist_process_group, bias, softcap):
+        del dist_process_group
+        seen_rows.append(hidden.shape[0])
+        raw = hidden.float() @ weight.float().T
+        if bias is not None:
+            raw = raw + bias.float().unsqueeze(0)
+        scaled = (torch.tanh(raw / softcap) * softcap if softcap is not None else raw) / temperature
+        lse = torch.logsumexp(scaled, dim=-1)
+        probs = torch.softmax(scaled, dim=-1)
+        ent = lse - (probs * scaled).sum(dim=-1)
+        if labels.ndim == 1:
+            lp = scaled.gather(-1, labels.long().unsqueeze(-1)).squeeze(-1) - lse
+        else:
+            lp = scaled.gather(-1, labels.long()) - lse.unsqueeze(-1)
+        return lp, ent
+
+    torch.manual_seed(31 + topk)
+    hidden = torch.randn(2, 5, 12, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(23, 12, dtype=torch.bfloat16, requires_grad=True)
+    bias = torch.randn(23, dtype=torch.bfloat16, requires_grad=True)
+    raw_labels = torch.randint(0, 23, (2, 5) if topk == 1 else (2, 5, topk), dtype=torch.long)
+    active_mask = torch.tensor([[False, True, False, False, True], [True, False, False, True, False]])
+    labels = raw_labels.clone()
+    if topk == 1:
+        labels[~active_mask] = -100
+    else:
+        labels[~active_mask, 0] = -100
+
+    lp, ent = _call_rocm_gluon_with_ignore_index(
+        fake_rocm_gluon_lce, hidden, weight, labels, 0.9, None, bias, 15.0, -100
+    )
+    assert seen_rows == [4]
+    assert torch.all(lp[~active_mask] == 0)
+    assert torch.all(ent[~active_mask] == 0)
+
+    dlp = torch.randn_like(lp) * 0.2
+    dent = torch.randn_like(ent) * 0.2
+    dh, dw, db = torch.autograd.grad((lp, ent), (hidden, weight, bias), (dlp, dent))
+
+    h_ref = hidden.detach().clone().requires_grad_(True)
+    w_ref = weight.detach().clone().requires_grad_(True)
+    b_ref = bias.detach().clone().requires_grad_(True)
+    lp_ref, ent_ref = fake_rocm_gluon_lce(
+        h_ref.reshape(10, 12),
+        w_ref,
+        raw_labels.reshape(10) if topk == 1 else raw_labels.reshape(10, topk),
+        0.9,
+        None,
+        b_ref,
+        15.0,
+    )
+    mask_lp = active_mask if topk == 1 else active_mask.unsqueeze(-1)
+    lp_ref = lp_ref.reshape_as(lp) * mask_lp
+    ent_ref = ent_ref.reshape_as(ent) * active_mask
+    dh_ref, dw_ref, db_ref = torch.autograd.grad((lp_ref, ent_ref), (h_ref, w_ref, b_ref), (dlp, dent))
+
+    torch.testing.assert_close(lp, lp_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(ent, ent_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dh, dh_ref, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(dw, dw_ref, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(db, db_ref, atol=1e-3, rtol=1e-3)
+
+    # All-ignored shard produces zero outputs and zero gradients without invoking kernel.
+    seen_rows.clear()
+    all_ignored = torch.full_like(labels, -100)
+    lp_z, ent_z = _call_rocm_gluon_with_ignore_index(
+        fake_rocm_gluon_lce, hidden, weight, all_ignored, 0.9, None, bias, 15.0, -100
+    )
+    assert seen_rows == []
+    assert torch.all(lp_z == 0) and torch.all(ent_z == 0)
+    dh_z, dw_z, db_z = torch.autograd.grad(
+        (lp_z, ent_z), (hidden, weight, bias), (torch.ones_like(lp_z), torch.ones_like(ent_z))
+    )
+    assert torch.all(dh_z == 0) and torch.all(dw_z == 0) and torch.all(db_z == 0)

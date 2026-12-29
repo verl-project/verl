@@ -1,5 +1,5 @@
 # Pull base image
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261222201300-950-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261224174000-950-ubuntu22.04-py3.12
 
 ARG SOC_VERSION="ascend950dt_9582"
 

@@ -70,7 +70,16 @@ def get_ppo_batch_prepare_fn(config: ActorConfig):
 
 def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
     """Computes ppo loss from model output (log_prob, entropy, values, etc. ) and old_log_probs from data."""
-    log_prob = no_padding_2_padding(model_output["log_probs"], data)
+    full_log_probs = model_output["log_probs"]
+    if "sc_log_support_mass" in model_output:
+        # Match the sampler's support for policy gradients and rollout comparisons, but keep
+        # full-vocabulary normalization for reference KL. Subtract flat values since offsets may differ.
+        policy_log_probs = full_log_probs.values() - model_output["sc_log_support_mass"].values()
+        log_prob = no_padding_2_padding(policy_log_probs, data)
+        kl_log_prob = no_padding_2_padding(full_log_probs, data) if config.use_kl_loss else None
+    else:
+        log_prob = kl_log_prob = no_padding_2_padding(full_log_probs, data)
+
     entropy = model_output.get("entropy", None)
     if entropy is not None:
         entropy = no_padding_2_padding(entropy, data)
@@ -193,7 +202,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     if config.use_kl_loss:
         ref_log_prob = data["ref_log_prob"]
         # compute kl loss
-        kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=config.kl_loss_type)
+        kld = kl_penalty(logprob=kl_log_prob, ref_logprob=ref_log_prob, kl_penalty=config.kl_loss_type)
         kl_loss = agg_loss(
             loss_mat=kld, loss_mask=response_mask, loss_agg_mode=config.loss_agg_mode, **config.global_batch_info
         )

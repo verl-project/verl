@@ -479,6 +479,7 @@ class VeOmniEngineConfig(EngineConfig):
     ckpt_manager: Literal["dcp"] = "dcp"
     load_checkpoint_path: Optional[str] = None
     enable_fsdp_offload: bool = False
+    fsdp_offload_pin_memory: bool = True
     enable_reentrant: bool = False
     broadcast_model_weights_from_rank0: bool = False
     ep_sharded_stream_load: bool = True
@@ -503,6 +504,7 @@ class VeOmniEngineConfig(EngineConfig):
     qsa_attention_implementation: str = "eager"
     dsa_indexer_implementation: str = "eager"
     dsa_attention_implementation: str = "eager"
+    minimax_sparse_attention_implementation: str = "eager"
     mhc_implementation: str = "eager"
     engram_implementation: str = "eager"
     moe_router_implementation: str = "eager"

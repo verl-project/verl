@@ -23,7 +23,7 @@ Provides a unified abstraction across FSDP (HF), VeOmni, and Megatron so that:
 import math
 from dataclasses import dataclass
 from types import MethodType
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -344,7 +344,7 @@ def resolve_effective_lce_params(
 def build_masked_unrolled_targets(
     input_ids: torch.Tensor,
     loss_mask: Optional[torch.Tensor],
-    data=None,
+    data: Optional[Any] = None,
     *,
     ignore_index: int = FUSED_LCE_IGNORE_INDEX,
 ) -> tuple[Optional[torch.Tensor], bool]:
@@ -417,7 +417,7 @@ def build_masked_unrolled_targets(
 def build_masked_target_nested_ids(
     input_ids: torch.Tensor,
     loss_mask: Optional[torch.Tensor],
-    data=None,
+    data: Optional[Any] = None,
     *,
     ignore_index: int = FUSED_LCE_IGNORE_INDEX,
 ) -> torch.Tensor:
