@@ -30,6 +30,7 @@ with exactly the same targets and ignore list, using the compressed-tensors
 compressors, so every refit ships tensors in the layout the engine loads.
 """
 
+import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Optional
@@ -442,13 +443,38 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         yield from super().__call__(weights)
 
 
+def _sglang_ignores(module: str, ignored_layers: Iterable[str]) -> bool:
+    """SGLang's ``is_layer_skipped`` for a HuggingFace module: a name covers everything under it."""
+    experts = re.match(r"(.*\.experts)\.\d+\.", module)
+    if experts:
+        module = experts[1]  # SGLang builds all experts of a layer as one module.
+    for name in ignored_layers:
+        name = name.removeprefix("model.").rstrip(".")
+        if f".{name}." in f".{module}." or (experts and module.removeprefix("model.") in name):
+            return True
+    return False
+
+
+class _SGLangIgnoreQuantizer(CompressedTensorsWeightQuantizer):
+    """Keep in BF16 every module that SGLang's native config ignores."""
+
+    def __init__(self, ct_config: Mapping[str, Any]):
+        super().__init__(ct_config)
+        # SGLang also ignores the names in this variable.
+        environment = os.environ.get("SGLANG_FP8_IGNORED_LAYERS", "").split(",")
+        self.sglang_ignored_layers = [name.strip() for name in [*self.ignore, *environment]]
+
+    def _module_scheme(self, module: str) -> Optional["QuantizationScheme"]:
+        return None if _sglang_ignores(module, self.sglang_ignored_layers) else super()._module_scheme(module)
+
+
 class SGLangMxfp8WeightQuantizer:
     """Preserve CT MXFP8 numerics while emitting SGLang's native scale name."""
 
     def __init__(self, ct_config: Mapping[str, Any]):
         if not is_all_mxfp8_config(ct_config):
             raise ValueError("SGLang native MXFP8 weight export requires every config group to use MXFP8")
-        self.compressed_tensors = CompressedTensorsWeightQuantizer(ct_config)
+        self.compressed_tensors = _SGLangIgnoreQuantizer(ct_config)
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in self.compressed_tensors(weights):

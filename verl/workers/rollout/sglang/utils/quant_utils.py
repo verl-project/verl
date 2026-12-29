@@ -153,6 +153,8 @@ def _prepare_refit_config(
             if ignored not in existing:
                 existing.append(ignored)
         os.environ["SGLANG_FP8_IGNORED_LAYERS"] = ",".join(existing)
+        # SGLang tries a name with and without ``model.`` only when it comes from the config.
+        native_config["ignored_layers"] = existing
         return native_config
 
     # Compressed-tensors raises when ordinary Linear modules match no group.
