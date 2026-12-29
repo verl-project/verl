@@ -809,15 +809,20 @@ def test_rocm_gluon_wrapper_compacts_ignore_index_and_handles_all_ignored(topk: 
     torch.testing.assert_close(dw, dw_ref, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(db, db_ref, atol=1e-3, rtol=1e-3)
 
-    # All-ignored shard produces zero outputs and zero gradients without invoking kernel.
+    # All-ignored shard produces finite zero outputs and zero gradients without invoking kernel,
+    # even when uninitialized padding hidden states contain NaN/Inf.
     seen_rows.clear()
+    hidden_nan = hidden.detach().clone()
+    hidden_nan[0, 0, 0] = float("nan")
+    hidden_nan[0, 0, 1] = float("inf")
+    hidden_nan.requires_grad_(True)
     all_ignored = torch.full_like(labels, -100)
     lp_z, ent_z = _call_rocm_gluon_with_ignore_index(
-        fake_rocm_gluon_lce, hidden, weight, all_ignored, 0.9, None, bias, 15.0, -100
+        fake_rocm_gluon_lce, hidden_nan, weight, all_ignored, 0.9, None, bias, 15.0, -100
     )
     assert seen_rows == []
     assert torch.all(lp_z == 0) and torch.all(ent_z == 0)
     dh_z, dw_z, db_z = torch.autograd.grad(
-        (lp_z, ent_z), (hidden, weight, bias), (torch.ones_like(lp_z), torch.ones_like(ent_z))
+        (lp_z, ent_z), (hidden_nan, weight, bias), (torch.ones_like(lp_z), torch.ones_like(ent_z))
     )
     assert torch.all(dh_z == 0) and torch.all(dw_z == 0) and torch.all(db_z == 0)

@@ -22,6 +22,59 @@ import torch
 import torch.distributed as dist
 
 
+class _AllIgnoredZeroLCE(torch.autograd.Function):
+    """Return value-independent differentiable zero ``(logprobs, entropy)`` when all rows are ignored."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        bias: typing.Optional[torch.Tensor],
+        labels_shape: torch.Size,
+        entropy_shape: torch.Size,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        ctx.hidden_shape, ctx.hidden_dtype = hidden.shape, hidden.dtype
+        ctx.weight_shape, ctx.weight_dtype = weight.shape, weight.dtype
+        ctx.bias_meta = (bias.shape, bias.dtype) if isinstance(bias, torch.Tensor) else None
+        ctx.device = hidden.device
+        logprobs = torch.zeros(labels_shape, dtype=torch.float32, device=hidden.device)
+        entropy = torch.zeros(entropy_shape, dtype=torch.float32, device=hidden.device)
+        return logprobs, entropy
+
+    @staticmethod
+    def backward(
+        ctx,
+        dlogprobs: typing.Optional[torch.Tensor],
+        dentropy: typing.Optional[torch.Tensor],
+    ) -> tuple[
+        typing.Optional[torch.Tensor],
+        typing.Optional[torch.Tensor],
+        typing.Optional[torch.Tensor],
+        None,
+        None,
+    ]:
+        if dlogprobs is None and dentropy is None:
+            return None, None, None, None, None
+        d_hidden = (
+            torch.zeros(ctx.hidden_shape, dtype=ctx.hidden_dtype, device=ctx.device)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        d_weight = (
+            torch.zeros(ctx.weight_shape, dtype=ctx.weight_dtype, device=ctx.device)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        d_bias = (
+            torch.zeros(ctx.bias_meta[0], dtype=ctx.bias_meta[1], device=ctx.device)
+            if (ctx.bias_meta is not None and ctx.needs_input_grad[2])
+            else None
+        )
+        return d_hidden, d_weight, d_bias, None, None
+
+
 def _call_rocm_gluon_with_ignore_index(
     rocm_gluon_lce: typing.Callable[..., tuple[torch.Tensor, torch.Tensor]],
     hidden: torch.Tensor,
@@ -54,21 +107,7 @@ def _call_rocm_gluon_with_ignore_index(
         return rocm_gluon_lce(hidden, weight, labels, temperature, dist_process_group, bias, softcap)
 
     if num_active == 0:
-        logprobs = torch.zeros(original_labels_shape, dtype=torch.float32, device=hidden.device)
-        entropy = torch.zeros(original_hidden_shape[:-1], dtype=torch.float32, device=hidden.device)
-        if torch.is_grad_enabled():
-            zero_terms: list[torch.Tensor] = []
-            if hidden.requires_grad:
-                zero_terms.append(hidden.reshape(-1)[0].float() * 0.0)
-            if weight.requires_grad and weight.numel() > 0:
-                zero_terms.append(weight.reshape(-1)[0].float() * 0.0)
-            if bias is not None and isinstance(bias, torch.Tensor) and bias.requires_grad and bias.numel() > 0:
-                zero_terms.append(bias.reshape(-1)[0].float() * 0.0)
-            if zero_terms:
-                anchor = sum(zero_terms[1:], zero_terms[0])
-                logprobs = logprobs + anchor
-                entropy = entropy + anchor
-        return logprobs, entropy
+        return _AllIgnoredZeroLCE.apply(hidden, weight, bias, original_labels_shape, original_hidden_shape[:-1])
 
     hidden_active = hidden.reshape(num_tokens, hidden.shape[-1]).index_select(0, active_idx)
     if is_single_label:
