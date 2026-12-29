@@ -1,0 +1,137 @@
+name: docker-build-ascend-uv-image
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      file:
+        type: string
+        required: true
+      snapshot:
+        type: string
+        required: true
+      publish:
+        type: boolean
+        required: true
+    secrets:
+      QUAY_USERNAME_TMP:
+        required: false
+      QUAY_PASSWORD_TMP:
+        required: false
+      QUAY_USERNAME:
+        required: false
+      QUAY_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  TEMP_REPO: quay.io/yezib/verltest
+  TEMP_IMAGE: quay.io/yezib/verltest:uv-test-${{ inputs.snapshot }}-${{ inputs.tag }}
+  IMAGE: quay.io/ascend/verl:uv-test-${{ inputs.tag }}-${{ inputs.snapshot }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-latest' || 'ubuntu-22.04-arm' }}
+    steps:
+      - uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        if: inputs.publish
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME_TMP }}
+          password: ${{ secrets.QUAY_PASSWORD_TMP }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ascend-uv-lock-${{ inputs.snapshot }}
+          path: environments/ascend
+      - uses: docker/setup-buildx-action@v3
+      - name: Pin the CANN base for the build receipt
+        id: base
+        env:
+          FILE: ${{ inputs.file }}
+        run: |
+          base=$(sed -n 's/^ARG CANN_IMAGE=//p' "docker/ascend/uv/Dockerfile.$FILE")
+          digest=$(docker buildx imagetools inspect "$base" | awk '/^Digest:/ {print $2}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image=$base@$digest" >> "$GITHUB_OUTPUT"
+      # The cache-only exporter still runs every Dockerfile step, including validate.py.
+      - name: Build and validate
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/ascend/uv/Dockerfile.${{ inputs.file }}
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            CANN_IMAGE=${{ steps.base.outputs.image }}
+            VERL_REVISION=${{ github.sha }}
+            ASCEND_SNAPSHOT=${{ env.IMAGE }}
+          provenance: false
+          outputs: >-
+            ${{ inputs.publish && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true', env.TEMP_REPO)
+                || 'type=cacheonly' }}
+          cache-from: type=gha,scope=ascend-uv-${{ inputs.tag }}-${{ matrix.arch }}
+          cache-to: ${{ inputs.publish && format('type=gha,mode=max,scope=ascend-uv-{0}-{1}', inputs.tag, matrix.arch) || '' }}
+      # Keep the 1-day expiry on a temporary index, separate from the shared image manifest.
+      - name: Stage the architecture with automatic expiry
+        if: inputs.publish
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker buildx imagetools create --annotation "index:quay.expires-after=1d" \
+            -t "$TEMP_IMAGE-$ARCH" "$TEMP_REPO@$DIGEST"
+          docker buildx imagetools inspect --raw "$TEMP_IMAGE-$ARCH" | jq -e '
+            .annotations["quay.expires-after"] == "1d"'
+
+  publish:
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME }}
+          password: ${{ secrets.QUAY_PASSWORD }}
+      - name: Publish the multi-arch test image to Quay
+        run: |
+          docker buildx imagetools create --annotation "index:quay.expires-after=7d" \
+            -t "$IMAGE" "$TEMP_IMAGE-amd64" "$TEMP_IMAGE-arm64"
+          docker buildx imagetools inspect --raw "$IMAGE" | jq -e '
+            .annotations["quay.expires-after"] == "7d" and
+            ([.manifests[].platform | select(.os == "linux") | .architecture]
+             | sort == ["amd64", "arm64"])'
+          echo "docker pull $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+      # Cleanup is best effort. Quay also expires the tags if this job never runs.
+      - uses: docker/login-action@v3
+        id: cleanup-login
+        continue-on-error: true
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_USERNAME_TMP }}
+          password: ${{ secrets.QUAY_PASSWORD_TMP }}
+      - name: Remove temporary architecture tags
+        if: steps.cleanup-login.outcome == 'success'
+        continue-on-error: true
+        run: |
+          curl -fsSL -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz
+          echo "c14340087103ba9dadf61d45acd20675490fd0ccbd56ac7901fc1b502137f44b  crane.tar.gz" | sha256sum -c -
+          tar -xzf crane.tar.gz crane
+          for arch in amd64 arm64; do
+            ./crane delete "$TEMP_IMAGE-$arch" || echo "::warning::Temporary $arch tag will expire in one day"
+          done

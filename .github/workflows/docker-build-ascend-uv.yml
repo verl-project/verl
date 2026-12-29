@@ -1,0 +1,104 @@
+name: docker-build-ascend-uv
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/docker-build-ascend-uv.yml"
+      - ".github/workflows/docker-build-ascend-uv-image.yml"
+      - "environments/ascend/pyproject.toml"
+      - "environments/ascend/prepare.sh"
+      - "docker/ascend/uv/**"
+      - "docker/ascend/patches/megatron_bridge_qwen3_asr.patch"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/docker-build-ascend-uv.yml"
+      - ".github/workflows/docker-build-ascend-uv-image.yml"
+      - "environments/ascend/pyproject.toml"
+      - "environments/ascend/prepare.sh"
+      - "docker/ascend/uv/**"
+      - "docker/ascend/patches/megatron_bridge_qwen3_asr.patch"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ascend-uv-test-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SNAPSHOT: ${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  resolve:
+    if: github.repository == 'verl-project/verl'
+    runs-on: ubuntu-latest
+    outputs:
+      snapshot: ${{ env.SNAPSHOT }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - name: Resolve all images once
+        working-directory: environments/ascend
+        env:
+          # Metadata only. Avoid device discovery on the ordinary GitHub runner.
+          SOC_VERSION: ascend950dt_9582
+          UV_LOCK_TIMEOUT: "1800"
+          # Metadata resolution needs no nested source trees. The native builds
+          # fetch the submodules they need at the locked commits.
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: submodule.active
+          GIT_CONFIG_VALUE_0: ":!**"
+        run: |
+          bash prepare.sh
+          uv venv --python 3.12
+          # vLLM imports torch and setuptools-rust from setup.py. Fetch only
+          # the CPU wheel from PyTorch, then resolve its dependencies on PyPI.
+          uv pip install --no-deps 'torch==2.13.0+cpu' --index https://download.pytorch.org/whl/cpu
+          uv pip install torch setuptools==80.10.2 setuptools-scm setuptools-rust wheel
+          uv lock
+          uv lock --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ascend-uv-lock-${{ env.SNAPSHOT }}
+          path: |
+            environments/ascend/pyproject.toml
+            environments/ascend/prepare.sh
+            environments/ascend/sources.lock
+            environments/ascend/uv.lock
+          if-no-files-found: error
+          retention-days: 1
+
+  # Each variant publishes as soon as its own two native builds pass.
+  image:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tag: vllm-910b, file: ascend_9.3.0_a2 }
+          - { tag: vllm-a3, file: ascend_9.3.0_a3 }
+          - { tag: vllm-950, file: ascend_9.3.0_a5 }
+          - { tag: sglang-a3, file: ascend.sglang_9.1.0_a3 }
+          - { tag: sglang-950, file: ascend.sglang_9.1.0_a5 }
+    uses: ./.github/workflows/docker-build-ascend-uv-image.yml
+    with:
+      tag: ${{ matrix.tag }}
+      file: ${{ matrix.file }}
+      snapshot: ${{ needs.resolve.outputs.snapshot }}
+      # Fork and Dependabot PRs build both architectures without registry credentials.
+      publish: >-
+        ${{ github.event_name != 'pull_request' ||
+            (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+    secrets:
+      QUAY_USERNAME_TMP: ${{ secrets.QUAY_USERNAME_TMP }}
+      QUAY_PASSWORD_TMP: ${{ secrets.QUAY_PASSWORD_TMP }}
+      QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+      QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}

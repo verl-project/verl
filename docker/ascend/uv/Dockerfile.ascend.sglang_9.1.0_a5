@@ -1,0 +1,45 @@
+# Pull base image
+ARG CANN_IMAGE=swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-950-ubuntu22.04-py3.12
+FROM ${CANN_IMAGE}
+
+ARG CANN_IMAGE
+ARG SOC_VERSION="ascend950dt_9582"
+ARG MAX_JOBS="8"
+ARG SGLANG_KERNEL_NPU_TAG="2026.11.0.post8"
+
+WORKDIR /
+ENV VIRTUAL_ENV=/opt/verl/ascend/.venv \
+    PATH="/opt/verl/ascend/.venv/bin:$PATH" \
+    TRAINING_EXTRA=megatron-0180 ROLLOUT_EXTRA=sglang-a5
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc g++ cmake libnuma-dev wget git curl jq vim build-essential unzip libsndfile1 libgl1 ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && pip install --no-cache-dir uv==0.13.6
+
+COPY environments/ascend/pyproject.toml environments/ascend/uv.lock environments/ascend/prepare.sh environments/ascend/sources.lock \
+     docker/ascend/uv/install.sh docker/ascend/uv/checkout.py docker/ascend/patches/megatron_bridge_qwen3_asr.patch /opt/verl/ascend/
+RUN UV_NO_CACHE=1 bash /opt/verl/ascend/install.sh
+
+ARG VERL_REPOSITORY=https://github.com/verl-project/verl.git
+ARG VERL_REVISION=main
+RUN git init /verl && git -C /verl remote add origin "$VERL_REPOSITORY" && \
+    git -C /verl fetch --depth=1 origin "$VERL_REVISION" && git -C /verl checkout --detach FETCH_HEAD && \
+    git -C /verl submodule update --init --recursive && uv pip install --no-cache --no-deps -e /verl
+COPY docker/ascend/uv/validate.py /opt/verl/ascend/
+RUN python /opt/verl/ascend/validate.py
+
+ARG ASCEND_SNAPSHOT=local
+ENV ASCEND_SNAPSHOT=$ASCEND_SNAPSHOT
+
+ENV SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+    SGLANG_ZBAL_LOCAL_MEM_SIZE=0 \
+    RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+
+# Let Ascend DCMI detect containers without forking during torch_npu import in Ray workers.
+# TODO: Remove this workaround once the Ascend driver includes the upstream fix.
+# https://gitcode.com/cann/driver/issues/296
+RUN touch /.dockerenv
+
+# Setting Default Commands
+ENTRYPOINT ["/bin/bash", "-c", "source /usr/local/Ascend/ascend-toolkit/set_env.sh && source /usr/local/Ascend/cann-9.1.0/share/info/ascendnpu-ir/bin/set_env.sh && source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1 && exec \"$@\"", "--"]
+CMD ["/bin/bash"]

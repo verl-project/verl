@@ -1,0 +1,189 @@
+# Run prepare.sh from this directory before uv lock or uv sync.
+[project]
+name = "verl-ascend"
+version = "0.1.0"
+requires-python = "==3.12.*"
+# Install the matching verl checkout separately with --no-deps.
+dependencies = [
+    "accelerate", "av>=10,<19", "bytecode", "codetiming", "datasets", "dill",
+    "hydra-core", "numpy<2", "pandas", "peft>=0.15.2", "pyarrow>=15,<=24",
+    "pybind11", "pylatexenc", "tensordict>=0.8,<=0.14.3,!=0.9.0",
+    "ray[default]>=2.43", "wandb", "mathruler", "torchdata", "einops",
+    "qwen-vl-utils", "hf-transfer", "TransferQueue==0.1.12", "tilelang==0.1.15",
+    "torch>=2.10,<=2.13.0", "torch-npu>=2.10,<=2.13.0.post2",
+    # Match the verl runtime constraint in setup.py.
+    "transformers>=5.5.3,!=5.6.0,<5.25",
+    "pip", "setuptools==80.10.2", "wheel", "packaging", "ninja", "setuptools-scm>=8",
+]
+
+[project.optional-dependencies]
+# TransformerEngineNPU needs Triton even without a rollout backend.
+# Both training stacks inherit the Transformers floor from Megatron-Bridge below.
+megatron-0182 = [
+    "triton-ascend==3.6.0.*",
+    "megatron-core==0.18.2", "mindspeed", "megatron-adaptor", "transformer-engine-npu",
+    "mindspeed-ops", "mindspeed-bridge", "megatron-bridge", "tensorboard",
+    "nvidia-modelopt", "diffusers", "megatron-energon==7.3.2", "kernels", "coverage",
+    "flash-linear-attention", "tiktoken",
+]
+megatron-0180 = [
+    "triton-ascend==3.6.0.*",
+    "megatron-core==0.18.0", "mindspeed", "megatron-adaptor", "transformer-engine-npu",
+    "mindspeed-ops", "mindspeed-bridge", "megatron-bridge", "tensorboard",
+    "nvidia-modelopt==0.44.0", "diffusers==0.42.1", "megatron-energon==6.0.1",
+    "multi-storage-client==0.27.0",
+]
+# vLLM-Ascend supplies the exact runtime pins. Direct names select the
+# CPU and nightly indexes below, including for transitive dependencies.
+vllm-a2 = [
+    "setuptools-rust>=1.9.0", "jinja2",
+    "vllm", "vllm-ascend", "torchvision", "torchaudio",
+    "mindie-motor-coord", "memfabric-hybrid", "memcache-hybrid",
+    "flash-linear-attention-npu-a2==26.11.0.dev20261126",
+]
+vllm-a3 = [
+    "setuptools-rust>=1.9.0", "jinja2",
+    "vllm", "vllm-ascend", "torchvision", "torchaudio",
+    "mindie-motor-coord", "memfabric-hybrid", "memcache-hybrid",
+    "flash-linear-attention-npu-a3==26.11.0.dev20261126",
+]
+vllm-a5 = [
+    "setuptools-rust>=1.9.0", "jinja2",
+    "vllm", "vllm-ascend", "torchvision", "torchaudio",
+    "mindie-motor-coord", "memfabric-hybrid", "memcache-hybrid",
+    "flash-linear-attention-npu-a5==26.11.0.dev20261126",
+    "cannbotdsl==0.8.2", "cannbot-arena-net-ops==0.3.0",
+]
+sglang-a3 = [
+    "sglang", "torch==2.10.0", "torchvision==0.25.0", "torchaudio==2.10.0",
+    "torch-npu==2.10.0.post7", "triton-ascend==3.6.0.post2",
+    "memfabric-hybrid==1.3.0", "memcache-hybrid==1.3.0", "memfabric-zbal==1.1.3",
+    "fla-core==0.5.2", "flash-linear-attention==0.5.2", "flash-linear-attention-npu-a3==26.9.1",
+    "cachetools",
+]
+sglang-a5 = [
+    "sglang", "torch==2.10.0", "torchvision==0.25.0",
+    "torch-npu==2.10.0.post7", "triton-ascend==3.6.0.post2",
+    "memfabric-hybrid==1.3.0", "memcache-hybrid==1.3.0", "memfabric-zbal==1.2.21004.post1",
+    "fla-core==0.5.2", "flash-linear-attention==0.5.2", "flash-linear-attention-npu-a5==26.9.1",
+    "cachetools",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
+conflicts = [
+    # multi-storage-client 0.27 requires filelock<4, vLLM requires >=4.2.4.
+    [{ extra = "megatron-0180" }, { extra = "vllm-a2" }],
+    [{ extra = "megatron-0180" }, { extra = "vllm-a3" }],
+    [{ extra = "megatron-0180" }, { extra = "vllm-a5" }],
+    # Energon 7 requires psutil>=7 via multi-storage-client, SGLang Triton pins 6.
+    [{ extra = "megatron-0182" }, { extra = "sglang-a3" }],
+    [{ extra = "megatron-0182" }, { extra = "sglang-a5" }],
+    [{ extra = "megatron-0182" }, { extra = "megatron-0180" }],
+    [
+        { extra = "vllm-a2" }, { extra = "vllm-a3" }, { extra = "vllm-a5" },
+        { extra = "sglang-a3" }, { extra = "sglang-a5" },
+    ],
+]
+# CANN builds use the selected torch and triton-ascend.
+# Megatron reads nvrx.__version__, missing in 0.4.1. Newer wheels require
+# glibc 2.39, so leave this optional checkpointing extension uninstalled.
+exclude-dependencies = ["triton", "nvidia-resiliency-ext"]
+no-build-isolation-package = ["vllm", "transformer-engine-npu", "mindspeed-ops", "vllm-ascend", "megatron-bridge"]
+
+# Shallow source checkouts may lack the history needed by setuptools-scm.
+[tool.uv.extra-build-variables]
+vllm = { VLLM_TARGET_DEVICE = "empty", VLLM_VERSION_OVERRIDE = "0.34.0" }
+vllm-ascend = { COMPILE_CUSTOM_KERNELS = "1", SETUPTOOLS_SCM_PRETEND_VERSION = "0.34.0rc1" }
+sglang = { SGLANG_BUILD_RUST_EXTS = "none", SETUPTOOLS_SCM_PRETEND_VERSION = "1.0.0" }
+
+[tool.uv.sources]
+megatron-core = [
+    { git = "https://github.com/NVIDIA/Megatron-LM.git", tag = "core_v0.18.2", extra = "megatron-0182" },
+    { git = "https://github.com/NVIDIA/Megatron-LM.git", tag = "core_v0.18.0", extra = "megatron-0180" },
+]
+mindspeed = [
+    { git = "https://gitcode.com/Ascend/MindSpeed.git", branch = "26.3.0_core_r0.18.0", extra = "megatron-0182" },
+    { path = "sources/mindspeed-0180", extra = "megatron-0180" },
+]
+megatron-adaptor = [
+    { git = "https://gitcode.com/Ascend/MegatronAdaptor.git", branch = "26.3.0_core_r0.18.0", extra = "megatron-0182" },
+    { git = "https://gitcode.com/Ascend/MegatronAdaptor.git", branch = "core_r0.18.0", extra = "megatron-0180" },
+]
+transformer-engine-npu = [
+    { git = "https://gitcode.com/Ascend/TransformerEngineNPU.git", branch = "26.3.0_release_v2.17", extra = "megatron-0182" },
+    { git = "https://gitcode.com/Ascend/TransformerEngineNPU.git", branch = "main", extra = "megatron-0180" },
+]
+mindspeed-ops = [
+    { git = "https://gitcode.com/Ascend/MindSpeed-Ops.git", branch = "26.3.0", extra = "megatron-0182" },
+    { git = "https://gitcode.com/Ascend/MindSpeed-Ops.git", branch = "master", extra = "megatron-0180" },
+]
+mindspeed-bridge = [
+    { git = "https://gitcode.com/Ascend/MindSpeed-Bridge.git", branch = "26.3.0_v0.5.0", extra = "megatron-0182" },
+    { git = "https://gitcode.com/Ascend/MindSpeed-Bridge.git", branch = "master", extra = "megatron-0180" },
+]
+megatron-bridge = { git = "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git", tag = "v0.5.0" }
+vllm = { git = "https://github.com/vllm-project/vllm.git", tag = "v0.34.0" }
+vllm-ascend = { git = "https://github.com/vllm-project/vllm-ascend.git", branch = "releases/v0.34.0" }
+sglang = { path = "sources/sglang/python", editable = true }
+torch = { index = "cpu" }
+torchvision = { index = "cpu" }
+torchaudio = { index = "cpu" }
+cannbotdsl = { index = "nightly" }
+cannbot-arena-net-ops = { index = "nightly" }
+mindie-motor-coord = { index = "nightly" }
+memfabric-hybrid = [
+    { index = "nightly", extra = "vllm-a2" },
+    { index = "nightly", extra = "vllm-a3" },
+    { index = "nightly", extra = "vllm-a5" },
+]
+memcache-hybrid = [
+    { index = "nightly", extra = "vllm-a2" },
+    { index = "nightly", extra = "vllm-a3" },
+    { index = "nightly", extra = "vllm-a5" },
+]
+flash-linear-attention-npu-a2 = { index = "nightly" }
+flash-linear-attention-npu-a3 = [
+    { index = "nightly", extra = "vllm-a3" },
+    { index = "stable", extra = "sglang-a3" },
+]
+flash-linear-attention-npu-a5 = [
+    { index = "nightly", extra = "vllm-a5" },
+    { index = "stable", extra = "sglang-a5" },
+]
+
+[[tool.uv.index]]
+name = "cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "nightly"
+url = "https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+explicit = true
+
+[[tool.uv.index]]
+name = "stable"
+url = "https://mirrors.huaweicloud.com/ascend/repos/pypi"
+explicit = true
+
+# The bridges pull in CUDA dependencies and an embedded Megatron-LM.
+# The training extras select their Ascend-compatible dependencies instead.
+[[tool.uv.dependency-metadata]]
+name = "mindspeed-bridge"
+version = "0.5.0"
+requires-dist = []
+
+# Keep Bridge's minimum. Its upstream <5.9 cap and MindSpeed-Bridge's
+# 5.3.0 pin both conflict with the Transformers versions in the Ascend images.
+[[tool.uv.dependency-metadata]]
+name = "megatron-bridge"
+version = "0.5.0"
+requires-dist = ["transformers>=5.8.1"]
+
+# vLLM requires OpenCV >=4.13, which declares NumPy >=2. Keep the
+# requirements-npu.txt NumPy range and exercise this combination in runtime CI.
+[[tool.uv.dependency-metadata]]
+name = "opencv-python-headless"
+requires-dist = ["numpy"]
