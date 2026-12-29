@@ -21,7 +21,7 @@ metrics of batches without empty rows must stay what they were.
 import pytest
 import torch
 
-import verl.utils.torch_functional as verl_F
+import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.ppo.rollout_corr_helper import (
     compute_is_metrics,
     compute_offpolicy_metrics,

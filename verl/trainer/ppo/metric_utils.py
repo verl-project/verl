@@ -25,18 +25,18 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from transformers import AutoConfig
 
-import verl.utils.torch_functional as verl_F
+import verl.utils.tensor.torch_functional as verl_F
 from verl import DataProto
-from verl.utils.fs import copy_to_local
-from verl.utils.import_utils import deprecated
-from verl.utils.model import update_model_config
+from verl.utils.misc.fs import copy_to_local
+from verl.utils.misc.import_utils import deprecated
+from verl.utils.tensor.model import update_model_config
 
 logger = logging.getLogger(__name__)
 
 _NUM_LOCAL_EXPERTS_MODEL_TYPES = {"gpt_oss", "mixtral"}
 
 
-@deprecated("verl.utils.metric.reduce_metrics")
+@deprecated("verl.utils.logger.metric.reduce_metrics")
 def reduce_metrics(metrics: dict[str, list[Any]]) -> dict[str, Any]:
     """
     Reduces a dictionary of metric lists by computing the mean of each list.
@@ -52,7 +52,7 @@ def reduce_metrics(metrics: dict[str, list[Any]]) -> dict[str, Any]:
         >>> reduce_metrics(metrics)
         {"loss": 2.0, "accuracy": 0.8}
     """
-    from verl.utils.metric import reduce_metrics
+    from verl.utils.logger.metric import reduce_metrics
 
     return reduce_metrics(metrics)
 

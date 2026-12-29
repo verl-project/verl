@@ -23,7 +23,7 @@ import torch.distributed
 
 from verl.single_controller.base.worker import Worker
 from verl.single_controller.ray.base import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 
 @ray.remote

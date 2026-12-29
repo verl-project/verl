@@ -1,3 +1,13 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/_static/verl-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/_static/verl-logo-light.svg">
+    <img alt="verl" src="docs/_static/verl-logo-light.svg" width="320">
+  </picture>
+</p>
+
+<h1 align="center">verl: Volcano Engine Reinforcement Learning for LLMs</h1>
+
 <div align="center">
  👋 Hi, everyone!
     verl is a RL training library initiated by <b>ByteDance Seed team</b> and maintained by the verl community.
@@ -16,10 +26,6 @@
 <a href="https://raw.githubusercontent.com/eric-haibin-lin/verl-community/refs/heads/main/WeChat.JPG"><img src="https://img.shields.io/badge/微信-green?logo=wechat&amp"></a>
 
 </div>
-
-![seed logo](https://github.com/user-attachments/assets/c42e675e-497c-4508-8bb9-093ad4d1f216)
-
-<h1 style="text-align: center;">verl: Volcano Engine Reinforcement Learning for LLMs</h1>
 
 verl is a flexible, efficient and production-ready RL training library for large language models (LLMs).
 
@@ -292,12 +298,15 @@ Welcome to register your awesome project build with `verl` for other developers'
 - [MetaphorStar](https://metaphorstar.github.io/): **Image Metaphor** Understanding and Reasoning with End-to-End **Visual Reinforcement Learning** ![GitHub Repo stars](https://img.shields.io/github/stars/MING-ZCH/MetaphorStar)
 - [DART-GUI](https://github.com/Computer-use-agents/dart-gui): a decoupled agentic RL framework for Computer Use Agents, achieving ~2× training speedup and ~5× environment utilization! ![GitHub Repo stars](https://img.shields.io/github/stars/Computer-use-agents/dart-gui)
 - [Rethinking OPD](https://github.com/thunlp/OPD): Rethinking On-Policy Distillation of Large Language Models: Phenomenology, Mechanism, and Recipe ![GitHub Repo stars](https://img.shields.io/github/stars/thunlp/OPD)
+- [Oumi](https://github.com/oumi-ai/oumi): Apache-2.0 open-source platform for training and evaluating open models for AI agents, wrapping `verl` (`verl_grpo_trainer` and `verl_agentic`) with verifiable rewards and reinforcement learning environment configs like `grpo_verl_nl2sql`.
 
 ## Contribution Guide
 
 See [contributions guide](CONTRIBUTING.md)
 
 ## About [ByteDance Seed Team](https://team.doubao.com/)
+
+![seed logo](https://github.com/user-attachments/assets/c42e675e-497c-4508-8bb9-093ad4d1f216)
 
 Founded in 2023, ByteDance Seed Team is dedicated to crafting the industry's most advanced AI foundation models. The team aspires to become a world-class research team and make significant contributions to the advancement of science and society. You can get to know Bytedance Seed better through the following channels👇
 

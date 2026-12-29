@@ -19,8 +19,8 @@ import torch
 
 pytest.importorskip("megatron.core")
 
-from verl.utils.megatron import router_replay_utils as rr_utils  # noqa: E402
-from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction  # noqa: E402
+from verl.workers.engine.megatron.patch.router_replay_patch import RouterReplay, RouterReplayAction  # noqa: E402
+from verl.workers.engine.megatron.utils import router_replay_utils as rr_utils  # noqa: E402
 
 
 class _FakeRouter:

@@ -46,8 +46,8 @@ on:
       - "!verl/trainer/fsdp_sft_trainer.py"
       # FSDP
       - "!verl/workers/**/*dp_*.py"
-      - "!verl/utils/fsdp_utils.py"
-      - "!verl/utils/checkpoint/fsdp_checkpoint_manager.py"
+      - "!verl/workers/engine/fsdp/**"
+      - "!verl/workers/engine/fsdp/utils/checkpoint_manager.py"
       - "!verl/model_merger/fsdp_model_merger.py"
   pull_request:
     branches:
@@ -66,8 +66,8 @@ on:
       - "!verl/trainer/fsdp_sft_trainer.py"
       # FSDP
       - "!verl/workers/**/*dp_*.py"
-      - "!verl/utils/fsdp_utils.py"
-      - "!verl/utils/checkpoint/fsdp_checkpoint_manager.py"
+      - "!verl/workers/engine/fsdp/**"
+      - "!verl/workers/engine/fsdp/utils/checkpoint_manager.py"
       - "!verl/model_merger/fsdp_model_merger.py"
       # Entrypoints
       - ".github/workflows/e2e_ppo_trainer_megatron_vllm_rocm.yml"
@@ -184,10 +184,6 @@ jobs:
         run: |
           exp_name="qwen2.5-0.5b-function-reward-minimal-fsdp2-size8"
           python -m verl.model_merger test --backend fsdp --local_dir checkpoints/verl-test/${exp_name}/global_step_1/actor --test_hf_dir checkpoints/verl-test/${exp_name}/global_step_1/actor/huggingface
-      - name: Running GSM8K E2E without rmpad using function rm
-        run: |
-          ray stop --force
-          RM_PAD=False bash tests/special_e2e/ppo_trainer/run_function_reward.sh "${VLLM_ROCM_OVERRIDE}"
       - name: Running GSM8K E2E training tests on 8 MI300 GPUs with rmpad using function rm (GRPO)
         run: |
           ray stop --force

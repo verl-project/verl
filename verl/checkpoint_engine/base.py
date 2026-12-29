@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import concurrent.futures
+import logging
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -24,12 +25,15 @@ import torch
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
-from verl.utils.distributed import initialize_global_process_group_ray
-from verl.utils.import_utils import import_external_libs
-from verl.utils.ray_utils import auto_await
+from verl.utils.distributed.distributed import initialize_global_process_group_ray
+from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.misc.import_utils import import_external_libs
+from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
-from verl.workers.rollout.utils import ensure_async_iterator
+from verl.workers.rollout.replica import RolloutMode, RolloutPoolTargets, collect_rollout_pool_targets
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -140,6 +144,17 @@ class CheckpointEngine(ABC):
     #   "delta_flush"   -- (named_tensors, is_last) flushes; the seed may be dense,
     #                       while steady updates carry sparse patches.
     wire_format = "named_tensors"
+
+    # True: ``send_weights`` takes the training engine instead of a ``(name, tensor)`` iterator,
+    # so the backend picks its own export path (local shards, deltas).
+    send_weights_takes_engine: bool = False
+
+    # True: ``CheckpointEngineWorker.fetch_rollout_layout`` passes the rollout worker's
+    # ``RolloutLayout`` to ``set_rollout_layout`` once, before its first receive.
+    needs_rollout_layout: bool = False
+
+    def set_rollout_layout(self, layout) -> None:  # noqa: B027
+        """Receive this worker's :class:`~verl.workers.rollout.base.RolloutLayout` (or ``None``)."""
 
     @abstractmethod
     def prepare(self) -> dict[str, Any]:
@@ -332,10 +347,15 @@ class CheckpointEngineWorker(Worker):
 
         self.server_adapter: BaseRollout = server_adapter
         backend = self.rollout_config.checkpoint_engine.backend
-        if backend == "delta_sharded" and self.rollout_config.name not in {"sglang", "vllm"}:
+        if backend == "delta_sharded" and self.rollout_config.name != "sglang":
+            hint = (
+                "use checkpoint_engine.backend='vllm_sparse_nccl' for vLLM"
+                if self.rollout_config.name == "vllm"
+                else "use sglang"
+            )
             raise NotImplementedError(
                 f"checkpoint_engine.backend={backend!r} has no delta weight consumer for "
-                f"rollout.name={self.rollout_config.name!r}; use sglang or vllm"
+                f"rollout.name={self.rollout_config.name!r}; {hint}"
             )
         bucket_size = self.rollout_config.checkpoint_engine.update_weights_bucket_megabytes << 20
         engine_kwargs = self.rollout_config.checkpoint_engine.engine_kwargs.get(backend, {})
@@ -345,6 +365,7 @@ class CheckpointEngineWorker(Worker):
         self.checkpoint_engine: CheckpointEngine = CheckpointEngineRegistry.new(
             backend, bucket_size=bucket_size, **engine_kwargs
         )
+        self._rollout_layout_sent = False
         self.extra_rollout_args = args
         self.extra_rollout_kwargs = kwargs
         if self.server_adapter is None:
@@ -357,6 +378,16 @@ class CheckpointEngineWorker(Worker):
             )
         # sglang and trt-llm need device_mesh for internal communication
         initialize_global_process_group_ray(timeout_second=None, backend="cpu:gloo")
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    async def fetch_rollout_layout(self):
+        # Must finish on every worker before any update_weights starts: the leader's
+        # update_weights_from_ipc holds all vLLM workers, so a later get_weight_ownership
+        # RPC would queue behind it and the sync would deadlock.
+        if getattr(self.checkpoint_engine, "needs_rollout_layout", False) and not self._rollout_layout_sent:
+            layout = await self.server_adapter.get_weight_ownership()
+            self.checkpoint_engine.set_rollout_layout(layout)
+            self._rollout_layout_sent = True
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
@@ -398,6 +429,40 @@ class WeightUpdateTicket:
     async def wait_committed(self):
         """Wait until rollout workers have installed this weight version."""
         return await asyncio.wrap_future(self.rollout_committed)
+
+
+class RolloutPoolHandle:
+    """Trainer-side handle to one replica pool of the ``LLMServerManager`` actor.
+
+    The trainer holds no replica objects of its own. Every method is one remote
+    call on the pool, so the actor always acts on the replicas it holds at that
+    moment, including any it replaced since the last call.
+    """
+
+    def __init__(self, manager: "ray.actor.ActorHandle", name: str):
+        self._manager = manager
+        self.name = name
+
+    async def sleep(self):
+        await self._manager.sleep_pool.remote(self.name)
+
+    async def wake_up(self):
+        await self._manager.wake_up_pool.remote(self.name)
+
+    async def abort_all_requests(self, reject_request: bool = False):
+        await self._manager.abort_pool.remote(self.name, reject_request=reject_request)
+
+    async def resume_generation(self):
+        await self._manager.resume_generation_pool.remote(self.name)
+
+    async def release_kv_cache(self):
+        await self._manager.release_kv_cache_pool.remote(self.name)
+
+    async def resume_kv_cache(self):
+        await self._manager.resume_kv_cache_pool.remote(self.name)
+
+    async def weight_transfer_targets(self) -> RolloutPoolTargets:
+        return await self._manager.get_pool_weight_transfer_targets.remote(self.name)
 
 
 class CheckpointEngineManager:
@@ -443,21 +508,31 @@ class CheckpointEngineManager:
     Args:
         config: The checkpoint engine config.
         actor_wg: The actor worker group (the training side that produces weights).
-        replicas: The list of rollout replicas.
+        replicas: The list of rollout replicas, kept by this manager. Mutually
+            exclusive with ``rollout``.
+        rollout: Handle to the rollout pool of an ``LLMServerManager`` actor. The
+            replicas stay in that actor and are looked up before every use, so
+            weight updates reach the replicas the pool holds at that moment.
+            Mutually exclusive with ``replicas``.
     """
 
     def __init__(
         self,
         config: CheckpointEngineConfig,
         actor_wg: RayWorkerGroup,
-        replicas: list[RolloutReplica],
+        replicas: list[RolloutReplica] | None = None,
+        rollout: RolloutPoolHandle | None = None,
     ) -> None:
+        if (replicas is None) == (rollout is None):
+            raise ValueError("Pass either replicas or rollout.")
         self.config = config
         self.backend = config.backend
         import_external_libs(self.config.custom_backend_module or None)
         self.backend_cls = CheckpointEngineRegistry.get(config.backend)
         self.actor_wg = actor_wg
         self.replicas = replicas
+        self._rollout = rollout
+        self._direct_sync_step = 0
 
         self._update_ticket = None
         self._background_loop = asyncio.new_event_loop()
@@ -517,31 +592,72 @@ class CheckpointEngineManager:
             actor_wg.execute_checkpoint_engine(**actor_wg_kwargs) + rollout.execute_checkpoint_engine(**rollout_kwargs)
         )
 
+    @property
+    def _rollout_pool(self) -> RolloutPoolHandle | None:
+        """The pool handle, or ``None`` when this manager keeps its own replica list.
+
+        Read on every use: a manager built without ``__init__`` may receive its
+        ``replicas`` list later.
+        """
+        return getattr(self, "_rollout", None)
+
+    async def _pool_targets(self) -> RolloutPoolTargets | None:
+        """The rollout-side actors to reach, or ``None`` when ``self.replicas`` is the source."""
+        if self._rollout_pool is None:
+            return None
+        return await self._rollout_pool.weight_transfer_targets()
+
+    def _requires_global_steps(self, pool_targets: RolloutPoolTargets | None) -> bool:
+        """Whether the rollout side tells weight versions apart by ``global_steps`` in a shared KV cache."""
+        if pool_targets is not None:
+            return pool_targets.requires_global_steps
+        return any(r.config.external_kv_cache_invalidation == "salt" for r in self.replicas)
+
     def add_replicas(self, replicas: list[RolloutReplica]):
         """Add rollout replicas to the manager for elastic scale up, will rebuild process group.
+
+        Only for a manager that keeps its own replicas.
 
         Args:
             replicas: The list of rollout replicas to add.
         """
+        if self._rollout_pool is not None:
+            raise RuntimeError(
+                "Cannot add replicas to a manager that works on a rollout pool: "
+                "its replicas are owned by the LLMServerManager actor."
+            )
         self.replicas.extend(replicas)
 
     def remove_replicas(self, replicas: list[RolloutReplica]):
         """Remove rollout replicas from the manager for elastic scale down, will rebuild process group.
 
+        Only for a manager that keeps its own replicas.
+
         Args:
             replicas: The list of rollout replicas to remove.
         """
+        if self._rollout_pool is not None:
+            raise RuntimeError(
+                "Cannot remove replicas from a manager that works on a rollout pool: "
+                "its replicas are owned by the LLMServerManager actor."
+            )
         replicas_set = set(replicas)
         self.replicas = [r for r in self.replicas if r not in replicas_set]
 
     @auto_await
     async def sleep_replicas(self):
         """Sleep all rollout replicas: free weight and kv_cache device memory."""
+        if self._rollout_pool is not None:
+            await self._rollout_pool.sleep()
+            return
         await asyncio.gather(*[r.sleep() for r in self.replicas])
 
     @auto_await
     async def wake_up_replicas(self):
         """Resume all rollout replicas: recover kv_cache and weights device memory."""
+        if self._rollout_pool is not None:
+            await self._rollout_pool.wake_up()
+            return
         await asyncio.gather(*[r.wake_up() for r in self.replicas])
 
     @auto_await
@@ -552,11 +668,17 @@ class CheckpointEngineManager:
             reject_request: Fail requests arriving behind the closed gate instead of
                 parking them, for replicas that will not resume generation soon.
         """
+        if self._rollout_pool is not None:
+            await self._rollout_pool.abort_all_requests(reject_request=reject_request)
+            return
         await asyncio.gather(*[r.abort_all_requests(reject_request=reject_request) for r in self.replicas])
 
     @auto_await
     async def resume_generation_replicas(self):
         """Resume generation on all replicas after abort_all_requests."""
+        if self._rollout_pool is not None:
+            await self._rollout_pool.resume_generation()
+            return
         await asyncio.gather(*[r.resume_generation() for r in self.replicas])
 
     @auto_await
@@ -567,6 +689,9 @@ class CheckpointEngineManager:
         weights untouched, so the NCCL transfer can write directly into the
         existing weight buffers.  Call resume_kv_cache_replicas() after sync.
         """
+        if self._rollout_pool is not None:
+            await self._rollout_pool.release_kv_cache()
+            return
         await asyncio.gather(*[r.release_kv_cache() for r in self.replicas])
 
     @auto_await
@@ -575,6 +700,9 @@ class CheckpointEngineManager:
 
         Counterpart to release_kv_cache_replicas().
         """
+        if self._rollout_pool is not None:
+            await self._rollout_pool.resume_kv_cache()
+            return
         await asyncio.gather(*[r.resume_kv_cache() for r in self.replicas])
 
     @staticmethod
@@ -605,15 +733,26 @@ class CheckpointEngineManager:
             global_steps: The global steps of the actor worker group.
         """
         # 0. update weights for sync training with colocated actor and rollout
-        # No global_steps check here: the only caller without one wakes replicas back up on unchanged
-        # weights, so the current salt still matches what the external KV store holds.
         if self.backend == "naive":
             await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
             return {}
 
+        if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
+            return await self._update_weights_vllm_native(global_steps=global_steps)
+
         # Wait previous update to be committed
         if self._update_ticket is not None:
             await self._update_ticket.wait_committed()
+
+        if self.backend == "sharded_p2p":
+            pool_targets = await self._pool_targets()
+            if pool_targets is None:
+                pool_targets = collect_rollout_pool_targets(self.replicas)
+            if pool_targets.supports_direct_sharded_p2p:
+                return await self._update_weights_direct_sharded_p2p(
+                    global_steps=global_steps,
+                    pool_targets=pool_targets,
+                )
 
         self._update_ticket = await self.submit_update(global_steps=global_steps)
         if self.backend_cls.support_publish_weights:
@@ -622,16 +761,232 @@ class CheckpointEngineManager:
         else:
             return await self._update_ticket.wait_committed()
 
+    async def _update_weights_vllm_native(self, global_steps: int | None = None) -> dict[str, Any]:
+        """Drive vLLM's native WeightTransferEngine directly from trainer to vLLM servers."""
+        pool_targets = await self._pool_targets()
+        if global_steps is None and self._requires_global_steps(pool_targets):
+            raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
+        if pool_targets is None:
+            pool_targets = collect_rollout_pool_targets(self.replicas)
+        if not pool_targets.server_handles:
+            return {}
+
+        is_colocated = bool(getattr(self.backend_cls, "is_colocated", False))
+        if is_colocated:
+            await pool_targets.wake_up(tags=["weights"])
+        else:
+            await self.abort_replicas()
+            await self.release_kv_cache_replicas()
+
+        n = self.actor_wg.world_size
+        await asyncio.gather(
+            *self.actor_wg.execute_checkpoint_engine(
+                ["configure_targets"] * n,
+                server_handles=[pool_targets.server_handles] * n,
+                replica_world_sizes=[pool_targets.replica_world_sizes] * n,
+            )
+        )
+        results = await asyncio.gather(*self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
+        await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n))
+
+        await pool_targets.clear_kv_cache()
+        if global_steps is not None:
+            await pool_targets.set_global_steps(global_steps)
+
+        if is_colocated:
+            await pool_targets.wake_up(tags=["kv_cache"])
+        else:
+            await self.resume_kv_cache_replicas()
+            await self.resume_generation_replicas()
+        return self._merge_sync_metrics(results)
+
+    def _is_colocated_rollout(self) -> bool:
+        """Whether this manager targets colocated/hybrid replicas sharing GPUs with the trainer."""
+        if self._rollout_pool is not None:
+            return self._rollout_pool.name == "hybrid"
+        return bool(self.replicas) and all(
+            getattr(r, "rollout_mode", None) in (RolloutMode.HYBRID, RolloutMode.COLOCATED) for r in self.replicas
+        )
+
+    async def _update_weights_direct_sharded_p2p(
+        self,
+        global_steps: int | None = None,
+        pool_targets: RolloutPoolTargets | None = None,
+    ) -> dict[str, Any]:
+        """Direct server-driven ShardedP2P sync (shared by colocated and standalone, zero CEWorkers)."""
+        from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PWorkerMeta
+
+        if pool_targets is None:
+            pool_targets = await self._pool_targets()
+            if pool_targets is None:
+                pool_targets = collect_rollout_pool_targets(self.replicas)
+
+        if global_steps is None and self._requires_global_steps(pool_targets):
+            raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
+
+        if not pool_targets.server_handles:
+            return {}
+
+        is_colocated = self._is_colocated_rollout()
+        n_trainers = self.actor_wg.world_size
+        bucket_size = int(self.config.update_weights_bucket_megabytes) << 20
+        wire_engine_kwargs = dict((self.config.engine_kwargs or {}).get("sharded_p2p", {}) or {})
+        wire_engine_kwargs.setdefault("ephemeral_buffers", is_colocated)
+
+        # Step 0: Quiesce generation (standalone) and prepare weight / KV memory state.
+        if is_colocated:
+            if pool_targets.wake_server_handles:
+                await pool_targets.resume_weights()
+        else:
+            await self.abort_replicas()
+            await self.release_kv_cache_replicas()
+
+        prepare_started = False
+        finalized = False
+        try:
+            prepare_started = True
+            # Step 1: Prepare trainers and all model-owning rollout workers concurrently.
+            trainer_metas_coro = asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["prepare"] * n_trainers))
+            rollout_wire_coro = pool_targets.sharded_p2p_rpc(
+                "prepare",
+                {"bucket_size": bucket_size, "engine_kwargs": wire_engine_kwargs},
+            )
+            trainer_metas, per_server_wire = await asyncio.gather(trainer_metas_coro, rollout_wire_coro)
+
+            rollout_metas: list[ShardedP2PWorkerMeta] = []
+            for idx, (server_items, expected_ws) in enumerate(
+                zip(per_server_wire, pool_targets.replica_world_sizes, strict=True)
+            ):
+                if not isinstance(server_items, list) or len(server_items) != expected_ws:
+                    got = len(server_items) if isinstance(server_items, list) else type(server_items).__name__
+                    raise RuntimeError(
+                        f"sharded_p2p direct: server {idx} sharded_p2p_rpc('prepare') returned {got} "
+                        f"workers, expected replica_world_size={expected_ws}"
+                    )
+                for item in server_items:
+                    rollout_metas.append(ShardedP2PWorkerMeta.from_wire_dict(item))
+
+            all_metas = list(trainer_metas) + rollout_metas
+            seen_peer_ids: set[str] = set()
+            for meta in all_metas:
+                if meta.peer_id in seen_peer_ids:
+                    raise RuntimeError(
+                        f"sharded_p2p direct: duplicate peer_id {meta.peer_id!r} detected across "
+                        f"{len(all_metas)} prepared workers"
+                    )
+                seen_peer_ids.add(meta.peer_id)
+
+            # Step 2: Build trainer <-> rollout P2P topology and self-addressed peer_id -> rank map.
+            actor_kwargs, rollout_kwargs = self.backend_cls.build_topology(n_trainers, len(rollout_metas), all_metas)
+            peer_rank_map = {
+                meta.peer_id: int(rank) for meta, rank in zip(rollout_metas, rollout_kwargs["rank"], strict=True)
+            }
+            init_payload = {
+                "world_size": int(rollout_kwargs["world_size"][0]),
+                "num_trainers": int(rollout_kwargs["num_trainers"][0]),
+                "peer_metas": [m.to_wire_dict() for m in rollout_kwargs["peers"][0]],
+                "peer_rank_map": peer_rank_map,
+            }
+
+            # Step 3: Connect peers on trainers and rollout workers concurrently.
+            actor_init_kwargs = dict(actor_kwargs)
+            actor_init_kwargs["method"] = ["init_process_group"] * n_trainers
+            await asyncio.gather(
+                *self.actor_wg.execute_checkpoint_engine(**actor_init_kwargs),
+                pool_targets.sharded_p2p_rpc("init", init_payload),
+            )
+
+            # Step 4: Stream weights directly into rollout workers.
+            # When global_steps is omitted, assign a shared monotonic sync ID so trainers and newly
+            # joined rollout pools agree on the hello sync ID instead of diverging on per-process counters.
+            if global_steps is not None:
+                sync_step = int(global_steps)
+                self._direct_sync_step = max(getattr(self, "_direct_sync_step", 0), sync_step)
+            else:
+                self._direct_sync_step = getattr(self, "_direct_sync_step", 0) + 1
+                sync_step = self._direct_sync_step
+
+            trainer_refs = self.actor_wg.update_weights(global_steps=sync_step, mode=self.backend)
+
+            async def _run_trainers() -> list[Any]:
+                return list(await asyncio.gather(*trainer_refs))
+
+            trainer_task = asyncio.create_task(_run_trainers())
+            rollout_task = asyncio.create_task(pool_targets.sharded_p2p_rpc("apply", {"global_steps": sync_step}))
+            pending: set[asyncio.Task[Any]] = {trainer_task, rollout_task}
+            try:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+                first_exc: BaseException | None = None
+                for task in done:
+                    exc = asyncio.CancelledError() if task.cancelled() else task.exception()
+                    if exc is not None and first_exc is None:
+                        first_exc = exc
+                if first_exc is not None:
+                    raise first_exc
+                trainer_results = trainer_task.result()
+            except BaseException:
+                for task in pending:
+                    task.cancel()
+                if trainer_task in pending:
+                    for ref in trainer_refs:
+                        if isinstance(ref, ray.ObjectRef):
+                            try:
+                                ray.cancel(ref, force=False)
+                            except Exception:  # noqa: BLE001
+                                pass
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                raise
+
+            # Step 5: Finalize trainers before receivers (so ephemeral receiver buffers are only freed
+            # after senders finish), restore KV cache, invalidate prefix caches, and record global_steps.
+            await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n_trainers))
+            await pool_targets.sharded_p2p_rpc("finalize", {})
+            finalized = True
+        finally:
+            if prepare_started and not finalized:
+                # Best-effort cleanup of ephemeral staging buffers on partial failure; bounded timeout
+                # avoids blocking error propagation if a peer worker is stuck mid-transfer.
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n_trainers)),
+                        timeout=15.0,
+                    )
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    logger.warning("sharded_p2p direct: trainer finalize cleanup after failure failed: %s", cleanup_exc)
+                try:
+                    await asyncio.wait_for(pool_targets.sharded_p2p_rpc("finalize", {}), timeout=15.0)
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    logger.warning("sharded_p2p direct: rollout finalize cleanup after failure failed: %s", cleanup_exc)
+
+        if is_colocated:
+            await pool_targets.resume_kv_cache()
+        else:
+            await self.resume_kv_cache_replicas()
+
+        await pool_targets.clear_kv_cache()
+        if global_steps is not None:
+            await pool_targets.set_global_steps(global_steps)
+
+        if not is_colocated:
+            await self.resume_generation_replicas()
+
+        return self._merge_sync_metrics(list(trainer_results))
+
     async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
         # Salted external KV caches tell weights apart only by global_steps, and the shared KV store
         # is no longer wiped, so a weight change without a new version would serve stale KV.
-        if global_steps is None and any(r.config.external_kv_cache_invalidation == "salt" for r in self.replicas):
+        pool_targets = await self._pool_targets()
+        if global_steps is None and self._requires_global_steps(pool_targets):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
 
         # 1. create a temporay worker group for all replicas
-        workers = []
-        for replica in self.replicas:
-            workers.extend(replica.workers)
+        if pool_targets is not None:
+            workers = list(pool_targets.worker_handles)
+        else:
+            workers = []
+            for replica in self.replicas:
+                workers.extend(replica.workers)
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
         if not self.backend_cls.support_publish_weights:
@@ -643,6 +998,8 @@ class CheckpointEngineManager:
 
         # 2. build process group
         self.build_process_group(rollout)
+
+        rollout.fetch_rollout_layout()
 
         # 3. trainer publish weights
         trainer_published = self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)

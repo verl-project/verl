@@ -22,7 +22,7 @@ import gc
 import torch
 from transformers import LlamaConfig, LlamaModel
 
-from verl.utils.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device
 
 
 def test_memory_buffers():

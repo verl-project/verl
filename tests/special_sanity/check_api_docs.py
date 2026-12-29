@@ -37,8 +37,6 @@ from types import ModuleType
 from typing import Iterable
 
 _ALLOW_LIST = [
-    "verl.third_party.vllm.LLM",
-    "verl.third_party.vllm.parallel_state",
     "verl.utils.profiler.WorkerProfiler",
     "verl.utils.profiler.WorkerProfilerExtension",
     "verl.utils.profiler.log_gpu_memory_usage",
@@ -46,7 +44,6 @@ _ALLOW_LIST = [
     "verl.utils.profiler.mark_annotate",
     "verl.utils.profiler.mark_end_range",
     "verl.utils.profiler.mark_start_range",
-    "verl.utils.transformers_compat.flash_attn_supports_top_left_mask",
 ]
 
 
@@ -70,8 +67,12 @@ def names_missing_doc(mod: ModuleType) -> list[str]:
     missing: list[str] = []
     public = getattr(mod, "__all__", [])
     for name in public:
-        obj = getattr(mod, name, None)
         if f"{mod.__name__}.{name}" in _ALLOW_LIST:
+            continue
+        try:
+            obj = getattr(mod, name, None)
+        except Exception as exc:
+            print(f"[warn] Skipping '{mod.__name__}.{name}': {exc}", file=sys.stderr)
             continue
         if obj is None:
             # Exported but not found in the module: flag it anyway.

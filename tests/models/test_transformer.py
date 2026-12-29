@@ -23,10 +23,10 @@ from transformers import (
     Qwen2Config,
 )
 
-from verl.utils.attention_utils import index_first_axis, pad_input, rearrange, unpad_input
-from verl.utils.device import get_device_name
-from verl.utils.model import compute_position_id_with_mask, create_random_mask
-from verl.utils.torch_functional import log_probs_from_logits_all_rmpad, masked_mean
+from verl.utils.distributed.device import get_device_name
+from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask
+from verl.utils.tensor.padding import index_first_axis, pad_input, rearrange, unpad_input
+from verl.utils.tensor.torch_functional import log_probs_from_logits_all_rmpad, masked_mean
 
 # TODO(sgm): add more models for test
 # we only need one scale for each model

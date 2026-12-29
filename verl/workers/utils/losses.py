@@ -13,16 +13,24 @@
 # limitations under the License.
 
 
+from functools import partial
+
 import torch
 from tensordict import TensorDict
 
-from verl.trainer.ppo.core_algos import agg_loss, compute_value_loss, get_policy_loss_fn, kl_penalty
-from verl.utils import tensordict_utils as tu
+from verl.trainer.ppo.core_algos import (
+    agg_loss,
+    compute_value_loss,
+    get_policy_loss_fn,
+    get_policy_loss_spec,
+    kl_penalty,
+)
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.metric import AggregationType, Metric
-from verl.utils.torch_functional import masked_mean, masked_sum
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import no_padding_2_padding
+from verl.utils.tensor.torch_functional import masked_mean, masked_sum
 from verl.workers.config import ActorConfig, CriticConfig
-from verl.workers.utils.padding import no_padding_2_padding
 
 
 def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
@@ -54,9 +62,24 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     return loss, {}
 
 
+def get_ppo_batch_prepare_fn(config: ActorConfig):
+    """Bind the optional policy loss hook to the same actor config used by ppo_loss."""
+    spec = get_policy_loss_spec(config.policy_loss.get("loss_mode", "vanilla"))
+    return partial(spec.prepare_mini_batch, config=config) if spec.prepare_mini_batch is not None else None
+
+
 def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
     """Computes ppo loss from model output (log_prob, entropy, values, etc. ) and old_log_probs from data."""
-    log_prob = no_padding_2_padding(model_output["log_probs"], data)
+    full_log_probs = model_output["log_probs"]
+    if "sc_log_support_mass" in model_output:
+        # Match the sampler's support for policy gradients and rollout comparisons, but keep
+        # full-vocabulary normalization for reference KL. Subtract flat values since offsets may differ.
+        policy_log_probs = full_log_probs.values() - model_output["sc_log_support_mass"].values()
+        log_prob = no_padding_2_padding(policy_log_probs, data)
+        kl_log_prob = no_padding_2_padding(full_log_probs, data) if config.use_kl_loss else None
+    else:
+        log_prob = kl_log_prob = no_padding_2_padding(full_log_probs, data)
+
     entropy = model_output.get("entropy", None)
     if entropy is not None:
         entropy = no_padding_2_padding(entropy, data)
@@ -92,12 +115,18 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     else:
         metric_aggregation = AggregationType.MEAN
 
-    metrics = {}
+    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
+    policy_loss_fn = get_policy_loss_fn(loss_mode)
+    spec = get_policy_loss_spec(loss_mode)
+    policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
+    if spec.prepare_mini_batch is not None:
+        policy_loss_kwargs.update(tu.get_non_tensor_data(data, "loss_batch_info", {}))
 
     # select fields and convert to padded tensor
     fields = ["response_mask", "old_log_probs", "advantages"]
     if "rollout_is_weights" in data:
         fields.append("rollout_is_weights")
+    fields.extend(key for key in spec.extra_tensor_fields if key in data)
     if "ref_log_prob" in data:
         fields.append("ref_log_prob")
     data = data.select(*fields).to_padded_tensor()
@@ -107,13 +136,11 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
     rollout_is_weights = data.get("rollout_is_weights", None)
+    for key in spec.extra_tensor_fields:
+        policy_loss_kwargs[key] = data.get(key, None)
 
     loss_agg_mode = config.loss_agg_mode
 
-    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
-
-    policy_loss_fn = get_policy_loss_fn(loss_mode)
-    policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
     pg_loss, pg_metrics = policy_loss_fn(
         old_log_prob=old_log_prob,
         log_prob=log_prob,
@@ -125,11 +152,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         **policy_loss_kwargs,
     )
 
-    # AggregationType.MEAN for pg metrics: assumes policy_loss_fn normalizes by local_bsz/local_tokens
-    # Ex: in compute_policy_loss_vanilla, pg_metrics are pg_clipfrac, ppo_kl, pg_clipfrac_lower
-    pg_metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
-
-    metrics.update(pg_metrics)
+    # Plain policy metrics are local means. A loss can provide its own aggregation via Metric.
+    metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
@@ -178,7 +202,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     if config.use_kl_loss:
         ref_log_prob = data["ref_log_prob"]
         # compute kl loss
-        kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=config.kl_loss_type)
+        kld = kl_penalty(logprob=kl_log_prob, ref_logprob=ref_log_prob, kl_penalty=config.kl_loss_type)
         kl_loss = agg_loss(
             loss_mat=kld, loss_mask=response_mask, loss_agg_mode=config.loss_agg_mode, **config.global_batch_info
         )

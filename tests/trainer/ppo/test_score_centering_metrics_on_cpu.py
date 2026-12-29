@@ -19,11 +19,11 @@ import torch
 from tensordict import TensorDict
 
 from verl.trainer.config.algorithm import RolloutCorrectionConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.metric import AggregationType, Metric
+from verl.utils.logger.metric import AggregationType, Metric
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import left_right_2_no_padding
 from verl.workers.config import ActorConfig, PolicyLossConfig
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import left_right_2_no_padding
 
 
 def _microbatch_metrics(response_length, aligned, dp_size, global_tokens, global_batch_size):

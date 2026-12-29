@@ -17,8 +17,8 @@ from typing import Any
 from uuid import uuid4
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, register
+from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
-from verl.utils.rollout_trace import rollout_trace_op
 from verl.workers.rollout.replica import TokenOutput
 
 logger = logging.getLogger(__file__)
@@ -66,7 +66,10 @@ class SingleTurnAgentLoop(AgentLoopBase):
         # 3. generate sequences
         metrics = {}
         with simple_timer("generate_sequences", metrics):
-            request_id = f"det-{priority}" if getattr(self.rollout_config, "full_determinism", False) else uuid4().hex
+            if getattr(self.rollout_config, "full_determinism", False):
+                request_id = kwargs.get("__request_id__", f"det-{priority}")
+            else:
+                request_id = uuid4().hex
             output: TokenOutput = await self.server_manager.generate(
                 request_id=request_id,
                 prompt_ids=prompt_ids,

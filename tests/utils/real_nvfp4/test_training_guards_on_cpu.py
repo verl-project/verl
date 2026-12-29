@@ -19,12 +19,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.utils.megatron.low_precision import bf16_layers_at_start_end
-from verl.utils.real_nvfp4.config import (
+from verl.workers.engine.megatron.utils.real_nvfp4.config import (
     real_nvfp4_enabled,
     real_nvfp4_quant_recipe_config,
     validate_real_nvfp4_te_recipe,
 )
+from verl.workers.qat.low_precision import bf16_layers_at_start_end
 
 
 def _model_config(**kwargs):
@@ -45,13 +45,13 @@ def _fp4_overrides(**kwargs):
 
 
 def _apply_overrides(overrides):
-    from verl.utils.real_nvfp4.megatron import apply_real_nvfp4_overrides
+    from verl.workers.engine.megatron.utils.real_nvfp4.megatron import apply_real_nvfp4_overrides
 
     apply_real_nvfp4_overrides(overrides, _model_config(), pipeline_size=1, virtual_pipeline_size=None)
 
 
 def _attest(root, tf_config=None):
-    from verl.utils.real_nvfp4.megatron import attest_real_nvfp4_runtime
+    from verl.workers.engine.megatron.utils.real_nvfp4.megatron import attest_real_nvfp4_runtime
 
     attest_real_nvfp4_runtime(
         [root],
@@ -299,7 +299,7 @@ def test_module_init_reapplies_the_recipe_to_a_rebuilt_decoder(monkeypatch):
     vision = FakeTELinear()
     add(root, "vision_model.decoder.layers.0.linear_proj", vision)
 
-    from verl.utils.real_nvfp4.megatron import finish_real_nvfp4_module_init
+    from verl.workers.engine.megatron.utils.real_nvfp4.megatron import finish_real_nvfp4_module_init
 
     finish_real_nvfp4_module_init([root])
 

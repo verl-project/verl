@@ -5,8 +5,7 @@ _target_: verl.workers.config.RewardConfig
 num_workers: 8
 
 # Fallback built-in preset reward function when `data_source` is not matched in
-# `default_compute_score`. Options: math_dapo, math_reward, math_verify, gsm8k,
-# prime_math, prime_code, geo3k, search_r1_like_qa_em, search_r1_like_qa_subem.
+# `default_compute_score`. Options: math_dapo, math_reward, math_verify, gsm8k, geo3k.
 preset: null
 
 # custom reward function definition

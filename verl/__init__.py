@@ -30,9 +30,9 @@ from packaging.version import parse as parse_version
 os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
 
 from .protocol import DataProto  # noqa: E402
-from .utils.device import is_npu_available  # noqa: E402
-from .utils.import_utils import import_external_libs  # noqa: E402
-from .utils.logging_utils import set_basic_config  # noqa: E402
+from .utils.distributed.device import is_npu_available  # noqa: E402
+from .utils.logger import set_basic_config  # noqa: E402
+from .utils.misc.import_utils import import_external_libs  # noqa: E402
 
 version_folder = os.path.dirname(os.path.join(os.path.abspath(__file__)))
 

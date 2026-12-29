@@ -20,7 +20,7 @@ from hydra import compose, initialize_config_dir
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.protocol import DataProto
 from verl.utils import hf_tokenizer
-from verl.utils.model import compute_position_id_with_mask
+from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import normalize_token_ids
 
 

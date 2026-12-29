@@ -24,7 +24,7 @@ import pytest
 import torch
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 
 def test_union_tensor_dict():
@@ -362,7 +362,7 @@ def test_chunk_concat():
     data2 = tu.get_tensordict(tensor_dict={"obs": obs, "labels": labels}, non_tensor_dict={"name": "def"})
     data3 = tu.get_tensordict(tensor_dict={"obs": obs, "labels": labels}, non_tensor_dict={"name": "cfg"})
 
-    output = torch.cat([data1, data2, data3], dim=0)
+    output = tu.concat_tensordict([data1, data2, data3])
 
     # concat NonTensorData will keep the first one.
     assert output["name"] == "abcde"
@@ -1158,15 +1158,18 @@ def test_contiguous():
         non_tensor_dict={"ntd": a.clone()},
     )
 
-    with pytest.raises(RuntimeError):
-        # b is not contiguous
-        data.consolidate()
+    assert not data["b"].is_contiguous()
 
     data1 = copy.deepcopy(data)
-    data_cont = tu.contiguous(data1)
+    data_cont = data1.contiguous()
 
+    assert data_cont["a"].is_contiguous()
+    assert data_cont["b"].is_contiguous()
     tu.assert_tensordict_eq(data_cont, data)
 
-    data_cont.consolidate()
+    data_cons = data_cont.consolidate()
+    tu.assert_tensordict_eq(data_cons, data)
 
-    tu.assert_tensordict_eq(data_cont, data)
+    # consolidate() also handles non-contiguous tensors directly in tensordict >= 0.14
+    data_direct_cons = copy.deepcopy(data).consolidate()
+    tu.assert_tensordict_eq(data_direct_cons, data)

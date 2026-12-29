@@ -51,9 +51,14 @@ import torch
 from accelerate import init_empty_weights
 from safetensors.torch import load_file
 from torch.distributed._tensor import Placement, Shard
-from transformers import (AutoConfig, AutoModelForCausalLM,
-                          AutoModelForTokenClassification, GenerationConfig,
-                          PretrainedConfig)
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoModelForTokenClassification,
+    GenerationConfig,
+    PretrainedConfig,
+)
 
 try:
     # for torch 2.5+
@@ -64,9 +69,6 @@ except ImportError:
 from tqdm import tqdm
 
 from verl.utils import hf_processor, hf_tokenizer
-from verl.utils.transformers_compat import get_auto_model_for_vision2seq
-
-AutoModelForVision2Seq = get_auto_model_for_vision2seq()
 
 
 @dataclass
@@ -121,7 +123,7 @@ class BaseModelMerger(ABC):
             # Try to infer from model_type if architectures is missing
             model_type = getattr(self.model_config, 'model_type', '').lower()
             if 'vision' in model_type or 'vl' in model_type:
-                return AutoModelForVision2Seq
+                return AutoModelForImageTextToText
             elif 'causal' in model_type or 'gpt' in model_type or 'llama' in model_type or 'qwen' in model_type:
                 return AutoModelForCausalLM
             else:
@@ -135,7 +137,7 @@ class BaseModelMerger(ABC):
         elif "ForCausalLM" in architecture:
             return AutoModelForCausalLM
         elif "ForConditionalGeneration" in architecture:
-            return AutoModelForVision2Seq
+            return AutoModelForImageTextToText
 
         raise NotImplementedError(f"Unknown architecture {self.model_config.architectures}")
 
@@ -440,10 +442,8 @@ class FSDPModelMerger(BaseModelMerger):
 
 class MegatronModelMerger(BaseModelMerger):
     def __init__(self, config: ModelMergerConfig):
-        from verl.utils.megatron_utils import \
-            get_hf_config_and_tokenizer_checkpoint_path
-
-        config.hf_model_config_path = get_hf_config_and_tokenizer_checkpoint_path(config.local_dir)
+        if not config.hf_model_config_path:
+            config.hf_model_config_path = config.local_dir
         super().__init__(config)
 
         self.params_mapping = {
@@ -663,7 +663,7 @@ class MegatronModelMerger(BaseModelMerger):
         return state_dict
 
     def merge_and_save(self):
-        from verl.utils.megatron_utils import get_model_checkpoint_path
+        from verl.workers.engine.megatron.utils.megatron_utils import get_model_checkpoint_path
 
         model_ckpt_path = get_model_checkpoint_path(self.config.local_dir)
         sharded_dirs, tp_size, pp_size = self._check_megatron_checkpoint_path(model_ckpt_path)

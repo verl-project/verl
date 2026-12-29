@@ -22,7 +22,7 @@ import os
 
 import datasets
 
-from verl.utils.hdfs_io import copy, makedirs
+from verl.utils.misc.hdfs_io import copy, makedirs
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

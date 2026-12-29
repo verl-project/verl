@@ -22,15 +22,15 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from verl.models.mcore.bridge import AutoBridge
-from verl.models.mcore.bridge_checkpoint import (
+from verl.utils.distributed.device import get_device_name, get_torch_device
+from verl.workers.engine.megatron.models.bridge import AutoBridge
+from verl.workers.engine.megatron.models.bridge_checkpoint import (
     build_conversion_model,
     initialize_conversion,
     load_conversion_checkpoint,
 )
-from verl.utils.device import get_device_name, get_torch_device
-from verl.utils.megatron.dist_checkpointing import save_dist_checkpointing
-from verl.utils.megatron_utils import unwrap_model
+from verl.workers.engine.megatron.utils.dist_checkpointing import save_dist_checkpointing
+from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 
 
 def _init_args():

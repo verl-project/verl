@@ -73,7 +73,7 @@ DATA=(
 )
 
 REWARD=(
-    reward.custom_reward_function.path=verl/utils/reward_score/openr1mm.py
+    reward.custom_reward_function.path=verl/experimental/reward_loop/reward_score/openr1mm.py
     reward.custom_reward_function.name=compute_score
 )
 

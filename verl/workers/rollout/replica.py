@@ -15,6 +15,7 @@ import asyncio
 import logging
 import uuid
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -22,11 +23,20 @@ import ray
 from omegaconf import DictConfig
 from pydantic import BaseModel
 from ray.actor import ActorHandle
+from ray.util.placement_group import remove_placement_group
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
-from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup, ResourcePoolManager
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.device import get_device_name
+from verl.single_controller.ray import (
+    RayClassWithInitArgs,
+    RayResourcePool,
+    RayWorkerGroup,
+    ResourcePoolManager,
+    SubRayResourcePool,
+)
+from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
+from verl.utils.distributed.device import get_device_name, get_resource_name
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
 
 logger = logging.getLogger(__file__)
@@ -48,6 +58,21 @@ def prefix_cache_salt(config: RolloutConfig, global_steps: Optional[int]) -> Opt
     # Set by RolloutReplica; without it, salts from different runs would collide in a shared store.
     assert config.prefix_cache_namespace, "prefix_cache_namespace is unset; servers must be launched by RolloutReplica"
     return f"{config.prefix_cache_namespace}:{global_steps}"
+
+
+async def finish_replicas_after_drain(replicas, finish_method: str) -> None:
+    """Drain every replica, disconnect KV peers on replicas that support it, then run ``finish_method``."""
+    if not replicas:
+        return
+    await asyncio.gather(*[replica.drain_requests() for replica in replicas])
+    disconnects = [
+        replica.disconnect_kv_transfer_peers()
+        for replica in replicas
+        if hasattr(replica, "disconnect_kv_transfer_peers")
+    ]
+    if disconnects:
+        await asyncio.gather(*disconnects)
+    await asyncio.gather(*[getattr(replica, finish_method)() for replica in replicas])
 
 
 class TokenOutput(BaseModel):
@@ -79,6 +104,68 @@ class RolloutMode(Enum):
     # Standalone rollout server with separate GPU resource, disaggregated architecture.
     # Usage scenarios: off-policy training.
     STANDALONE = "standalone"
+
+
+# Mirrors verl.checkpoint_engine.vllm_weight_transfer.VLLM_NATIVE_BACKENDS without a circular import.
+VLLM_NATIVE_BACKEND_NAMES = frozenset(
+    {"vllm_ipc", "vllm_nccl", "vllm_sparse_nccl", "vllm_sharded_rdt", "vllm_nccl_m2n"}
+)
+
+
+def _cfg_get(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict | DictConfig):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def supports_direct_sharded_p2p_config(rollout_config: Any, model_config: Any = None) -> bool:
+    """Single source of truth for whether a rollout config uses direct server-driven sharded_p2p."""
+    ce_backend = _cfg_get(_cfg_get(rollout_config, "checkpoint_engine"), "backend")
+    if ce_backend != "sharded_p2p":
+        return False
+    name = _cfg_get(rollout_config, "name")
+    if name != "vllm":
+        return False
+    disagg_enabled = bool(_cfg_get(_cfg_get(rollout_config, "disaggregation"), "enabled", False))
+    return not disagg_enabled
+
+
+def resolve_hybrid_weight_sync_backend(rollout_config: Any, model_config: Any = None) -> str:
+    """Resolve the effective checkpoint-engine backend for a hybrid (actor+rollout) pool.
+
+    Shared by trainer setup and ``ActorRolloutRefWorker.init_model()`` so the worker skips
+    ``ServerAdapter`` creation if and only if the hybrid pool runs a non-naive backend
+    (preserving the hybrid ``naive`` adapter when ``separate_async`` runs standalone native
+    rollout alongside a switchable hybrid pool).
+    """
+    ce_backend = _cfg_get(_cfg_get(rollout_config, "checkpoint_engine"), "backend")
+    name = _cfg_get(rollout_config, "name")
+    disagg_enabled = bool(_cfg_get(_cfg_get(rollout_config, "disaggregation"), "enabled", False))
+    if ce_backend == "vllm_ipc" and name == "vllm" and not disagg_enabled:
+        return "vllm_ipc"
+    if supports_direct_sharded_p2p_config(rollout_config, model_config):
+        return "sharded_p2p"
+    return "naive"
+
+
+@dataclass(frozen=True)
+class RolloutPlacement:
+    """Placement metadata for one rollout GPU slot without spawning a CheckpointEngineWorker."""
+
+    node_id: str
+    accelerator_ids: list[str]
+
+
+@ray.remote(num_cpus=0.01)
+def _probe_bundle_placement(resource_name: str) -> RolloutPlacement:
+    """Short-lived no-CUDA probe returning the node and accelerator IDs of a PG bundle."""
+    ctx = ray.get_runtime_context()
+    return RolloutPlacement(
+        node_id=ctx.get_node_id(),
+        accelerator_ids=list(ctx.get_accelerator_ids().get(resource_name, [])),
+    )
 
 
 class RolloutReplica(ABC):
@@ -137,39 +224,87 @@ class RolloutReplica(ABC):
 
         self.rollout_mode: RolloutMode = None
         self.workers: list[ActorHandle] = []
+        self.placements: list[RolloutPlacement] = []
         self.resource_pool: RayResourcePool = None
+        self._owns_standalone_resource_pool = False
         self.bundle_indices: list[int] = []
 
         self.servers: list[ActorHandle] = []
         self._server_address: str = None
         self._server_handle: ActorHandle = None
 
-    async def init_hybrid(self, worker_group: RayWorkerGroup):
+    def supports_server_driven_weight_sync(self) -> bool:
+        """Whether this replica's configured transfer runs directly on server actors without CEWorkers."""
+        return False
+
+    def supports_direct_sharded_p2p(self) -> bool:
+        """Whether this replica runs sharded_p2p directly inside model-owning engine workers."""
+        return False
+
+    def uses_server_driven_weight_sync(self) -> bool:
+        """Whether standalone launch skips CheckpointEngineWorker creation and uses placement probes."""
+        if self.is_reward_model or self.is_teacher_model:
+            return False
+        return bool(self.supports_server_driven_weight_sync())
+
+    async def resolve_placements(self) -> tuple[list[str], list[list[str]]]:
+        """Return ``(node_ids, accelerator_ids)`` per rollout rank from workers or probed placements."""
+        workers = getattr(self, "workers", None) or []
+        if workers:
+            assert len(workers) == self.world_size, (
+                f"worker number {len(workers)} not equal to world size {self.world_size}"
+            )
+            worker_infos = await asyncio.gather(
+                *[
+                    worker.__ray_call__.remote(
+                        lambda self: (
+                            ray.get_runtime_context().get_node_id(),
+                            ray.get_runtime_context().get_accelerator_ids().get(get_resource_name(), []),
+                        )
+                    )
+                    for worker in workers
+                ]
+            )
+            return [info[0] for info in worker_infos], [info[1] for info in worker_infos]
+        placements = getattr(self, "placements", None) or []
+        assert len(placements) == self.world_size, (
+            f"placement number {len(placements)} not equal to world size {self.world_size}"
+        )
+        return [p.node_id for p in placements], [p.accelerator_ids for p in placements]
+
+    async def init_hybrid(self, worker_handles: list[ActorHandle]):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
 
         Args:
-            worker_group: RayWorkerGroup, fused workers where training engine(fsdp/megatron) have been initialized.
+            worker_handles: The training workers this replica runs on. The caller
+                assigns a disjoint slice of the training workers to each replica.
         """
         self.rollout_mode = RolloutMode.HYBRID
-        self.workers = worker_group.workers[
-            self.world_size * self.replica_rank : self.world_size * (self.replica_rank + 1)
-        ]
+        self.workers = worker_handles
         await self.launch_servers()
 
-    async def init_hybrid_colocated(self, worker_group: RayWorkerGroup, resource_pool: RayResourcePool):
+    async def init_hybrid_colocated(
+        self,
+        worker_handles: list[ActorHandle],
+        resource_pool: RayResourcePool,
+        bundle_offset: int | None = None,
+    ):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
 
         Args:
-            worker_group: RayWorkerGroup, fused workers where training engine(fsdp/megatron) have been initialized.
+            worker_handles: The training workers this replica runs on. The caller
+                assigns a disjoint slice of the training workers to each replica.
             resource_pool: RayResourcePool, ray placement group where hybrid engine processes have been launched.
-            bundle_indices: list[int], bundle indices for this rollout replica.
+            bundle_offset: Index of this replica's first bundle in ``resource_pool``.
+                Defaults to ``replica_rank * world_size``, which is right when the
+                replica ranks number the replicas of the pool from 0.
         """
         self.rollout_mode = RolloutMode.HYBRID
-        self.workers = worker_group.workers[
-            self.world_size * self.replica_rank : self.world_size * (self.replica_rank + 1)
-        ]
+        self.workers = worker_handles
         self.resource_pool = resource_pool
-        self.bundle_indices = [self.replica_rank * self.world_size + idx for idx in range(self.world_size)]
+        if bundle_offset is None:
+            bundle_offset = self.replica_rank * self.world_size
+        self.bundle_indices = [bundle_offset + idx for idx in range(self.world_size)]
         await self.launch_servers()
 
     # TODO(sgm): this should be the default solution, but need to make the RolloutMode more clear.
@@ -202,16 +337,30 @@ class RolloutReplica(ABC):
         self.workers = worker_group.workers
         await self.launch_servers()
 
-    async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
-        """Init standalone rollout server.
+    async def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+        """Create the resource pool and the worker group of a standalone replica.
+
+        The placement group of a pool it creates is awaited, not waited for, so
+        the event loop of the caller stays free. Finish the launch with
+        ``await replica.launch_servers()``.
 
         Args:
             resource_pool: Existing pool to attach. If omitted, create a new
                 per-replica pool as before. Callers that already sliced a parent
                 pool (e.g. async-RL) pass the slice here so replica placement
                 stays under their ResourcePoolManager.
+
+        TPU, with more than one slice per pool: the platform object records
+        slice claims per process, and standalone replicas are created in the
+        ``LLMServerManager`` actor, whose record is empty. A second slice claims
+        the trainer's again and its placement group never becomes ready, without
+        an error. Until verl-hardware-plugin#224 lands (it reads the claims from
+        Ray), run such jobs on one slice per pool.
         """
         self.rollout_mode = RolloutMode.STANDALONE
+        # Ownership must be decided before the branch below replaces a None
+        # pool with a self-created one; a failed launch only releases owned pools.
+        owns_resource_pool = resource_pool is None
         if resource_pool is None:
             if self.is_reward_model:
                 resource_pool_name = f"rollout_pool_reward_{self.replica_rank}{self.name_suffix}"
@@ -229,6 +378,7 @@ class RolloutReplica(ABC):
             )
             resource_pool_manager.create_resource_pool()
             resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]
+        self._owns_standalone_resource_pool = owns_resource_pool
         self.resource_pool = resource_pool
 
         # create worker group for this rollout
@@ -238,6 +388,45 @@ class RolloutReplica(ABC):
             name_prefix = f"rollout_teacher_standalone_{self.replica_rank}{self.name_suffix}"
         else:
             name_prefix = f"rollout_standalone_{self.replica_rank}{self.name_suffix}"
+        pool = self.resource_pool
+        if pool.pgs is None:
+            pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
+            await asyncio.gather(*(pg.ready() for pg in pool.pgs))
+            pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
+
+        if self.uses_server_driven_weight_sync():
+            # Server-driven weight transfer runs directly on the inference server's workers, so skip
+            # CheckpointEngineWorker creation and probe only (node_id, accelerator_ids) per bundle.
+            local_world_size = pool.store[0]
+            start_bundle = getattr(pool, "start_bundle_index", 0)
+            resource_name = get_resource_name()
+            probe_opts = (
+                get_platform().ray_resource_options(0.01) if get_platform().supports_colocated_worker_groups() else {}
+            )
+            refs = [
+                _probe_bundle_placement.options(
+                    scheduling_strategy=PlacementGroupSchedulingStrategy(
+                        placement_group=pool.pgs[curr_rank // local_world_size],
+                        placement_group_bundle_index=curr_rank % local_world_size,
+                    ),
+                    **probe_opts,
+                ).remote(resource_name)
+                for curr_rank in range(start_bundle, start_bundle + self.world_size)
+            ]
+            self.placements = list(await asyncio.gather(*refs))
+            self.workers = []
+            return
+
+        if isinstance(pool, SubRayResourcePool):
+            first = pool.start_bundle_index
+            pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
+        else:
+            pg, bundle_index = pool.pgs[0], 0
+        master_addr, master_port = await get_master_addr_port.options(
+            scheduling_strategy=PlacementGroupSchedulingStrategy(
+                placement_group=pg, placement_group_bundle_index=bundle_index
+            )
+        ).remote()
         # These workers share each bundle's device with the rollout engine's own workers. Where a
         # device cannot be shared between processes (TPU), they must not claim it.
         worker_group = RayWorkerGroup(
@@ -247,8 +436,39 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=get_platform().supports_colocated_worker_groups(),
             device_name=get_device_name(),
+            master_addr=master_addr,
+            master_port=master_port,
         )
         self.workers = worker_group.workers
+
+    def release_standalone_resources(self) -> None:
+        """Release the placement groups that :meth:`prepare_standalone` created for this replica.
+
+        Called after the launch of a standalone replica failed and its actors
+        were destroyed. The placement groups outlive those actors: they belong
+        to the process that created them, the rollout manager, and keep their
+        GPU bundles reserved. A resource pool the caller passed in is not
+        touched; it stays under the caller's control.
+        """
+        if not self._owns_standalone_resource_pool or self.resource_pool is None:
+            return
+        for pg in self.resource_pool.pgs or []:
+            remove_placement_group(pg)
+        self.resource_pool.pgs = None
+
+    async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+        """Init standalone rollout server.
+
+        Equivalent to :meth:`prepare_standalone` followed by
+        ``await self.launch_servers()``.
+
+        Args:
+            resource_pool: Existing pool to attach. If omitted, create a new
+                per-replica pool as before. Callers that already sliced a parent
+                pool (e.g. async-RL) pass the slice here so replica placement
+                stays under their ResourcePoolManager.
+        """
+        await self.prepare_standalone(resource_pool)
         await self.launch_servers()
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
@@ -279,6 +499,19 @@ class RolloutReplica(ABC):
         """Get rollout server handle for Token-in-token-out generation."""
         return self._server_handle
 
+    def get_request_server_endpoints(self) -> list[tuple[str, ActorHandle]]:
+        """Return the entries that can accept complete generation requests."""
+        return [(self._server_address, self._server_handle)]
+
+    def get_metrics_server_endpoints(self) -> list[tuple[str, dict[str, Any]]]:
+        """Return scrape addresses and RL-Insight labels after servers launch.
+
+        Ordinary replicas keep their existing single metrics entry. Backends
+        with independent engines can expose additional scrape targets without
+        adding those engines to the generation router.
+        """
+        return [(self._server_address, {"replica": self.replica_rank})]
+
     def rollout_worker_use_gpu(self) -> bool:
         return True
 
@@ -286,9 +519,18 @@ class RolloutReplica(ABC):
         """Wake up each rollout server."""
         await asyncio.gather(*[server.wake_up.remote() for server in self.servers])
 
+    async def drain_requests(self):
+        """Wait until this replica has no in-flight requests. Backends that need it override this."""
+        return
+
+    async def sleep_engines(self):
+        """Sleep each rollout server after drain."""
+        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+
     async def sleep(self):
         """Sleep each rollout server."""
-        await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+        await self.drain_requests()
+        await self.sleep_engines()
 
     async def abort_all_requests(self, reject_request: bool = False):
         """Partial rollout: abort and save all unfinished requests in each rollout server.
@@ -312,9 +554,14 @@ class RolloutReplica(ABC):
         """reset kv cache in each rollout server."""
         await asyncio.gather(*[server.clear_kv_cache.remote() for server in self.servers])
 
+    async def release_kv_cache_engines(self):
+        """Release KV cache on each server after drain."""
+        await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
+
     async def release_kv_cache(self):
         """Release only the kv_cache GPU memory, keeping model weights in place."""
-        await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
+        await self.drain_requests()
+        await self.release_kv_cache_engines()
 
     async def resume_kv_cache(self):
         """Restore the kv_cache GPU memory after a weight sync."""
@@ -327,6 +574,108 @@ class RolloutReplica(ABC):
     async def stop_profile(self):
         """Stop profiling on the replica."""
         await asyncio.gather(*[server.stop_profile.remote() for server in self.servers])
+
+
+@dataclass
+class RolloutPoolTargets:
+    """The rollout-side actors a weight update has to reach, as they are when the call is made.
+
+    Weight synchronization asks the pool's owner for this before every update instead of
+    keeping its own copy of the replicas, so a replica replaced in between is picked up
+    without any further bookkeeping.
+    """
+
+    worker_handles: list[ActorHandle]
+    """Worker actors of every replica in the pool, one replica after the other."""
+
+    server_handles: list[ActorHandle]
+    """Server actors that receive weights through the inference engine's own transfer."""
+
+    replica_world_sizes: list[int]
+    """World size of the replica behind each entry of ``server_handles``."""
+
+    wake_server_handles: list[ActorHandle]
+    """Entries of ``server_handles`` whose engine frees its KV cache between updates."""
+
+    requires_global_steps: bool
+    """Whether any replica tells weight versions apart by ``global_steps`` in a shared KV
+    cache. Every weight update must then carry ``global_steps``."""
+
+    supports_direct_sharded_p2p: bool = False
+    """Whether every replica in the pool supports direct server-driven sharded_p2p weight sync."""
+
+    async def wake_up(self, *, tags: list[str] | None = None) -> None:
+        """Wake engines that release memory between updates (e.g. vLLM native IPC tags)."""
+        if self.wake_server_handles:
+            await asyncio.gather(*[h.wake_up.remote(tags=tags) for h in self.wake_server_handles])
+
+    async def clear_kv_cache(self) -> None:
+        """Invalidate prefix/KV caches on every target server."""
+        if self.server_handles:
+            await asyncio.gather(*[h.clear_kv_cache.remote() for h in self.server_handles])
+
+    async def set_global_steps(self, global_steps: int) -> None:
+        """Record the active training step on every target server."""
+        if self.server_handles:
+            await asyncio.gather(*[h.set_global_steps.remote(global_steps) for h in self.server_handles])
+
+    async def resume_weights(self) -> None:
+        """Colocate Phase-1 wake-up: restore model weight buffers while keeping KV cache asleep."""
+        if self.wake_server_handles:
+            await asyncio.gather(*[h.resume_weights.remote() for h in self.wake_server_handles])
+
+    async def resume_kv_cache(self) -> None:
+        """Colocate Phase-2 wake-up: restore KV cache memory after weights are installed."""
+        if self.wake_server_handles:
+            await asyncio.gather(*[h.resume_kv_cache.remote() for h in self.wake_server_handles])
+
+    async def sharded_p2p_rpc(
+        self,
+        op: str,
+        payload: dict[str, Any] | None = None,
+    ) -> list[Any]:
+        """Broadcast one direct sharded_p2p RPC op across all target servers, preserving order."""
+        if not self.server_handles:
+            return []
+        wire = {} if payload is None else payload
+        return list(await asyncio.gather(*[h.sharded_p2p_rpc.remote(op, wire) for h in self.server_handles]))
+
+
+def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolTargets:
+    """Sum up :class:`RolloutPoolTargets` over the replicas of one pool."""
+    worker_handles: list[ActorHandle] = []
+    server_handles: list[ActorHandle] = []
+    replica_world_sizes: list[int] = []
+    wake_server_handles: list[ActorHandle] = []
+    requires_global_steps = False
+    supports_direct_sharded_p2p = bool(replicas)
+    for replica in replicas:
+        worker_handles.extend(replica.workers)
+        # Ordinary replicas expose one transfer target (their first server); backends with
+        # several independent engines per replica list them explicitly.
+        targets = (
+            replica.get_weight_transfer_targets()
+            if hasattr(replica, "get_weight_transfer_targets")
+            else ([(replica.servers[0], replica.world_size)] if replica.servers else [])
+        )
+        free_cache_engine = bool(getattr(getattr(replica, "config", None), "free_cache_engine", False))
+        for handle, world_size in targets:
+            server_handles.append(handle)
+            replica_world_sizes.append(world_size)
+            if free_cache_engine:
+                wake_server_handles.append(handle)
+        requires_global_steps |= replica.config.external_kv_cache_invalidation == "salt"
+        supports_direct_sharded_p2p &= bool(
+            replica.supports_direct_sharded_p2p() if hasattr(replica, "supports_direct_sharded_p2p") else False
+        )
+    return RolloutPoolTargets(
+        worker_handles=worker_handles,
+        server_handles=server_handles,
+        replica_world_sizes=replica_world_sizes,
+        wake_server_handles=wake_server_handles,
+        requires_global_steps=requires_global_steps,
+        supports_direct_sharded_p2p=supports_direct_sharded_p2p,
+    )
 
 
 class RolloutReplicaRegistry:
@@ -349,7 +698,7 @@ class RolloutReplicaRegistry:
 
 # Loader functions for built-in types
 def _load_vllm():
-    from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMReplica
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
     return vLLMReplica
 
@@ -390,13 +739,13 @@ def _load_sglang():
         sys.modules["vllm.model_executor.layers"] = mock_layers
         sys.modules["vllm.model_executor.layers.activation"] = mock_activation
 
-    from verl.workers.rollout.sglang_rollout.async_sglang_server import SGLangReplica
+    from verl.workers.rollout.sglang.async_sglang_server import SGLangReplica
 
     return SGLangReplica
 
 
 def _load_trtllm():
-    from verl.workers.rollout.trtllm_rollout.trtllm_async_server import TRTLLMReplica
+    from verl.workers.rollout.trtllm.trtllm_async_server import TRTLLMReplica
 
     return TRTLLMReplica
 
@@ -422,11 +771,11 @@ def get_rollout_replica_class(rollout: str, disaggregation_enabled: bool = False
             # _load_sglang side-effect: installs vllm mocks needed by SGLangPDReplica's
             # transitive imports. Cheap if already installed.
             RolloutReplicaRegistry.get("sglang")
-            from verl.workers.rollout.sglang_rollout.sglang_pd_replica import SGLangPDReplica
+            from verl.workers.rollout.sglang.sglang_pd_replica import SGLangPDReplica
 
             return SGLangPDReplica
         if rollout == "vllm":
-            from verl.workers.rollout.vllm_rollout.vllm_pd_replica import vLLMPDReplica
+            from verl.workers.rollout.vllm.vllm_pd_replica import vLLMPDReplica
 
             return vLLMPDReplica
         raise NotImplementedError(

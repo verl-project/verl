@@ -33,6 +33,8 @@ The MTP training process can be flexibly controlled through the following config
 | MTP Parameter-Only Training | `enable=True`<br>`enable_train=True`<br>`detach_encoder=True`                                                                                                                                                                                                                                      | Freeze the Encoder layer, update only MTP module parameters, MTP Loss applies only to MTP parameters |
 | MTP Accelerated Rollout | 1. vLLM configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`method="mtp"`<br>`num_speculative_tokens=1`<br>2. SGLang configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`speculative_algorithm="EAGLE"`<br>`speculative_num_steps=2`<br>`speculative_eagle_topk=2`<br>`speculative_num_draft_tokens=4` | Achieve inference acceleration during the Rollout phase based on MTP                      |
 
+With MTP accelerated rollout enabled, verl requests `summary` by default on vLLM engines that support `per_request_spec_decode_metrics`. Trainer V1 logs the mean per-response acceptance rate (`rollout/spec_accept_rate`) and acceptance length (`rollout/spec_accept_length`) when the batch has request statistics.
+
 ## 3. Experimental Results
 
 The experiment was conducted as follows:

@@ -27,8 +27,8 @@ from verl.protocol import DataProto, pad_dataproto_to_divisor
 from verl.single_controller.ray.base import RayResourcePool
 from verl.trainer.ppo.reward import load_reward_manager, resolve_reward_manager_cls
 from verl.utils import hf_tokenizer
-from verl.utils.fs import copy_to_local
-from verl.utils.ray_utils import get_event_loop
+from verl.utils.distributed.ray_utils import get_event_loop
+from verl.utils.misc.fs import copy_to_local
 
 from .reward_model import RewardModelManager
 

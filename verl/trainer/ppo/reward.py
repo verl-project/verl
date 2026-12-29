@@ -18,7 +18,7 @@ import multiprocessing
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional, cast
 
-from verl.utils.reward_score import get_default_compute_score, validate_reward_preset
+from verl.experimental.reward_loop.reward_score import get_default_compute_score, validate_reward_preset
 
 if TYPE_CHECKING:
     from omegaconf import DictConfig
@@ -74,7 +74,7 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
     fn_name = reward_fn_config.get("name")
     assert fn_name is not None
 
-    from verl.utils.import_utils import load_extern_object
+    from verl.utils.misc.import_utils import load_extern_object
 
     raw_fn = load_extern_object(module_path=module_path, object_name=fn_name)
 
@@ -93,7 +93,7 @@ def resolve_reward_manager_cls(config: DictConfig) -> type[RewardManagerBase]:
 
         return get_reward_manager_cls(reward_manager_cfg.name)
     elif reward_manager_cfg.source == "importlib":
-        from verl.utils.import_utils import load_extern_object
+        from verl.utils.misc.import_utils import load_extern_object
 
         module_cfg: ModuleConfig | None = reward_manager_cfg.module
         assert module_cfg is not None and module_cfg.path is not None, (

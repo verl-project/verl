@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 312" width="100%" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, 'DejaVu Sans', sans-serif" role="img" aria-label="AIME 2024-2026 Score Centering Trajectories">
+<rect x="0.5" y="0.5" width="959" height="311" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="62" y1="24" x2="84" y2="24" stroke="#2563eb" stroke-width="2.15" stroke-linecap="round"/>
+<text x="90" y="28" font-size="11.2" font-weight="500" fill="#1e293b">SC (FP8_BLOCK W8A8 + BF16 KV)</text>
+<line x1="348" y1="24" x2="370" y2="24" stroke="#0d9488" stroke-width="1.8" stroke-linecap="round"/>
+<text x="376" y="28" font-size="11.2" font-weight="500" fill="#1e293b">SC + TIS (MXFP4A16 W4A16 + FP8 KV)</text>
+<line x1="668" y1="24" x2="690" y2="24" stroke="#d97706" stroke-width="1.7" stroke-linecap="round" stroke-dasharray="4.5,3"/>
+<text x="696" y="28" font-size="11.2" font-weight="500" fill="#1e293b">SC (MXFP4A16 W4A16 + FP8 KV)</text>
+<text x="176.0" y="53" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">Mean@32 (%)</text>
+<text x="41" y="261.8" text-anchor="end" font-size="10.5" fill="#64748b">0</text>
+<line x1="48" y1="226.3" x2="304" y2="226.3" stroke="#f1f5f9" stroke-width="1"/>
+<text x="41" y="230.1" text-anchor="end" font-size="10.5" fill="#64748b">10</text>
+<line x1="48" y1="194.7" x2="304" y2="194.7" stroke="#f1f5f9" stroke-width="1"/>
+<text x="41" y="198.5" text-anchor="end" font-size="10.5" fill="#64748b">20</text>
+<line x1="48" y1="163.0" x2="304" y2="163.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="41" y="166.8" text-anchor="end" font-size="10.5" fill="#64748b">30</text>
+<line x1="48" y1="131.3" x2="304" y2="131.3" stroke="#f1f5f9" stroke-width="1"/>
+<text x="41" y="135.1" text-anchor="end" font-size="10.5" fill="#64748b">40</text>
+<line x1="48" y1="99.7" x2="304" y2="99.7" stroke="#f1f5f9" stroke-width="1"/>
+<text x="41" y="103.5" text-anchor="end" font-size="10.5" fill="#64748b">50</text>
+<line x1="48" y1="68.0" x2="304" y2="68.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="41" y="71.8" text-anchor="end" font-size="10.5" fill="#64748b">60</text>
+<line x1="48" y1="68" x2="48" y2="258" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="48" y1="258" x2="304" y2="258" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="48.0" y1="258" x2="48.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="48.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">0</text>
+<line x1="112.0" y1="258" x2="112.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="112.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">440</text>
+<line x1="176.0" y1="258" x2="176.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="176.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">880</text>
+<line x1="240.0" y1="258" x2="240.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="240.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">1320</text>
+<line x1="304.0" y1="258" x2="304.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="304.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">1760</text>
+<text x="176.0" y="293" text-anchor="middle" font-size="11" fill="#475569">Training Step</text>
+<polyline fill="none" stroke="#d97706" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4.5,3" points="48.0,233.3 59.6,205.8 71.3,198.8 82.9,178.3 94.5,155.6 106.2,150.1 117.8,124.1 129.5,116.7 141.1,119.5 152.7,115.6 164.4,110.8 176.0,112.9 187.6,107.6 199.3,109.2 210.9,114.1 222.5,114.7 234.2,108.7 245.8,117.7 257.5,107.1 269.1,117.4 280.7,124.8 292.4,119.9 304.0,117.9"/>
+<polyline fill="none" stroke="#0d9488" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="48.0,233.3 59.6,203.9 71.3,200.9 82.9,160.0 94.5,137.9 106.2,132.4 117.8,129.1 129.5,119.4 141.1,124.7 152.7,120.4 164.4,116.4 176.0,113.4 187.6,117.6 199.3,113.3 210.9,117.6 222.5,116.5 234.2,113.5 245.8,118.5 257.5,121.9 269.1,115.6 280.7,111.3 292.4,110.4 304.0,110.0"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" points="48.0,228.6 59.6,214.7 71.3,210.1 82.9,202.8 94.5,200.8 106.2,194.4 117.8,191.7 129.5,184.0 141.1,180.7 152.7,176.7 164.4,138.0 176.0,124.3 187.6,123.4 199.3,131.4 210.9,123.3 222.5,115.2 234.2,132.5 245.8,122.8 257.5,101.2 269.1,97.8 280.7,97.5 292.4,95.7 304.0,103.2"/>
+<circle cx="292.4" cy="95.7" r="3.5" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+<text x="292.4" y="87.7" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">51.25%</text>
+<text x="490.0" y="53" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">Maj@32 (%)</text>
+<text x="355" y="261.8" text-anchor="end" font-size="10.5" fill="#64748b">0</text>
+<line x1="362" y1="230.9" x2="618" y2="230.9" stroke="#f1f5f9" stroke-width="1"/>
+<text x="355" y="234.7" text-anchor="end" font-size="10.5" fill="#64748b">10</text>
+<line x1="362" y1="203.7" x2="618" y2="203.7" stroke="#f1f5f9" stroke-width="1"/>
+<text x="355" y="207.5" text-anchor="end" font-size="10.5" fill="#64748b">20</text>
+<line x1="362" y1="176.6" x2="618" y2="176.6" stroke="#f1f5f9" stroke-width="1"/>
+<text x="355" y="180.4" text-anchor="end" font-size="10.5" fill="#64748b">30</text>
+<line x1="362" y1="149.4" x2="618" y2="149.4" stroke="#f1f5f9" stroke-width="1"/>
+<text x="355" y="153.2" text-anchor="end" font-size="10.5" fill="#64748b">40</text>
+<line x1="362" y1="122.3" x2="618" y2="122.3" stroke="#f1f5f9" stroke-width="1"/>
+<text x="355" y="126.1" text-anchor="end" font-size="10.5" fill="#64748b">50</text>
+<line x1="362" y1="95.1" x2="618" y2="95.1" stroke="#f1f5f9" stroke-width="1"/>
+<text x="355" y="98.9" text-anchor="end" font-size="10.5" fill="#64748b">60</text>
+<line x1="362" y1="68.0" x2="618" y2="68.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="355" y="71.8" text-anchor="end" font-size="10.5" fill="#64748b">70</text>
+<line x1="362" y1="68" x2="362" y2="258" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="362" y1="258" x2="618" y2="258" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="362.0" y1="258" x2="362.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="362.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">0</text>
+<line x1="426.0" y1="258" x2="426.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="426.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">440</text>
+<line x1="490.0" y1="258" x2="490.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="490.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">880</text>
+<line x1="554.0" y1="258" x2="554.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="554.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">1320</text>
+<line x1="618.0" y1="258" x2="618.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="618.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">1760</text>
+<text x="490.0" y="293" text-anchor="middle" font-size="11" fill="#475569">Training Step</text>
+<polyline fill="none" stroke="#d97706" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4.5,3" points="362.0,223.8 373.6,203.7 385.3,194.7 396.9,158.5 408.5,154.0 420.2,131.3 431.8,107.7 443.5,110.2 455.1,111.7 466.7,107.2 478.4,108.7 490.0,107.7 501.6,101.2 513.3,104.2 524.9,115.3 536.5,122.3 548.2,119.3 559.8,107.7 571.5,110.2 583.1,115.7 594.7,120.8 606.4,125.3 618.0,116.3"/>
+<polyline fill="none" stroke="#0d9488" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="362.0,223.8 373.6,197.7 385.3,190.1 396.9,146.4 408.5,128.3 420.2,120.8 431.8,122.3 443.5,114.7 455.1,128.3 466.7,117.8 478.4,107.2 490.0,110.2 501.6,107.2 513.3,102.7 524.9,122.3 536.5,104.2 548.2,111.7 559.8,108.7 571.5,111.7 583.1,107.7 594.7,110.2 606.4,107.2 618.0,99.7"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" points="362.0,208.2 373.6,211.7 385.3,212.8 396.9,184.1 408.5,184.1 420.2,187.1 431.8,185.6 443.5,177.8 455.1,178.8 466.7,166.0 478.4,134.3 490.0,122.3 501.6,122.3 513.3,125.3 524.9,125.3 536.5,119.3 548.2,138.9 559.8,129.8 571.5,104.2 583.1,96.7 594.7,92.1 606.4,107.2 618.0,101.2"/>
+<circle cx="594.7" cy="92.1" r="3.5" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+<text x="594.7" y="84.1" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">61.11%</text>
+<text x="804.0" y="53" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">Pass@32 (%)</text>
+<text x="669" y="261.8" text-anchor="end" font-size="10.5" fill="#64748b">0</text>
+<line x1="676" y1="220.0" x2="932" y2="220.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="669" y="223.8" text-anchor="end" font-size="10.5" fill="#64748b">20</text>
+<line x1="676" y1="182.0" x2="932" y2="182.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="669" y="185.8" text-anchor="end" font-size="10.5" fill="#64748b">40</text>
+<line x1="676" y1="144.0" x2="932" y2="144.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="669" y="147.8" text-anchor="end" font-size="10.5" fill="#64748b">60</text>
+<line x1="676" y1="106.0" x2="932" y2="106.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="669" y="109.8" text-anchor="end" font-size="10.5" fill="#64748b">80</text>
+<line x1="676" y1="68.0" x2="932" y2="68.0" stroke="#f1f5f9" stroke-width="1"/>
+<text x="669" y="71.8" text-anchor="end" font-size="10.5" fill="#64748b">100</text>
+<line x1="676" y1="68" x2="676" y2="258" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="676" y1="258" x2="932" y2="258" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="676.0" y1="258" x2="676.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="676.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">0</text>
+<line x1="740.0" y1="258" x2="740.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="740.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">440</text>
+<line x1="804.0" y1="258" x2="804.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="804.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">880</text>
+<line x1="868.0" y1="258" x2="868.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="868.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">1320</text>
+<line x1="932.0" y1="258" x2="932.0" y2="262" stroke="#cbd5e1" stroke-width="1"/>
+<text x="932.0" y="274" text-anchor="middle" font-size="10.5" fill="#64748b">1760</text>
+<text x="804.0" y="293" text-anchor="middle" font-size="11" fill="#475569">Training Step</text>
+<polyline fill="none" stroke="#d97706" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4.5,3" points="676.0,186.2 687.6,169.3 699.3,163.0 710.9,133.4 722.5,122.9 734.2,118.7 745.8,110.2 757.5,114.4 769.1,116.6 780.7,110.2 792.4,112.3 804.0,101.8 815.6,118.7 827.3,110.2 838.9,116.6 850.5,112.3 862.2,110.2 873.8,116.6 885.5,116.6 897.1,108.1 908.7,108.1 920.4,114.4 932.0,106.0"/>
+<polyline fill="none" stroke="#0d9488" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="676.0,186.2 687.6,171.4 699.3,167.2 710.9,120.8 722.5,122.9 734.2,125.0 745.8,120.8 757.5,118.7 769.1,120.8 780.7,131.3 792.4,118.7 804.0,114.4 815.6,120.8 827.3,114.4 838.9,116.6 850.5,116.6 862.2,112.3 873.8,114.4 885.5,110.2 897.1,114.4 908.7,120.8 920.4,116.6 932.0,108.1"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" points="676.0,186.2 687.6,173.6 699.3,169.3 710.9,167.2 722.5,169.3 734.2,163.0 745.8,152.4 757.5,148.2 769.1,150.3 780.7,141.9 792.4,108.1 804.0,127.1 815.6,108.1 827.3,112.3 838.9,120.8 850.5,116.6 862.2,116.6 873.8,122.9 885.5,110.2 897.1,103.9 908.7,110.2 920.4,114.4 932.0,108.1"/>
+<circle cx="897.1" cy="103.9" r="3.5" fill="#ffffff" stroke="#2563eb" stroke-width="1.8"/>
+<text x="897.1" y="95.9" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">81.11%</text>
+</svg>

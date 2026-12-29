@@ -29,7 +29,7 @@ def _run_check(check, enabled):
 
     from verl.workers.config import RolloutConfig
     from verl.workers.rollout.replica import RolloutMode
-    from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
     config = RolloutConfig(name="vllm", full_determinism=enabled, tensor_model_parallel_size=1, max_model_len=128)
     # Supply model metadata and Ray identity only. No model, Ray cluster or engine is started.

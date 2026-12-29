@@ -21,7 +21,7 @@ import torch
 from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 
 from verl.single_controller.ray.base import TRAINING_WORKER_OMP_NUM_THREADS_ENV
-from verl.utils.device import get_device_capability
+from verl.utils.distributed.device import BATCH_INVARIANT_ENV, get_device_capability
 
 logger = logging.getLogger(__name__)
 
@@ -109,20 +109,6 @@ def _default_omp_num_threads(config) -> int:
     n_gpus_per_node = OmegaConf.select(config, "trainer.n_gpus_per_node", default=1) if config is not None else 1
     n_gpus_per_node = max(int(n_gpus_per_node or 1), 1)
     return max(available_physical_cores() // n_gpus_per_node, 1)
-
-
-# The process-level part of vLLM's batch invariance that the actor forward needs: the cuBLAS workspace
-# pair enable_batch_invariant_mode() sets on SM90/SM100, where cuBLAS is the only matmul path, plus the
-# vLLM switches. cuBLAS reads its workspace config when it initializes, so this is exported before the
-# workers start. vLLM's NCCL profile is not forwarded: the rollout process writes it itself from
-# VLLM_BATCH_INVARIANT, and it would throttle the training collectives.
-BATCH_INVARIANT_ENV = {
-    "VLLM_BATCH_INVARIANT": "1",
-    "VLLM_ALLREDUCE_USE_SYMM_MEM": "0",
-    "VLLM_USE_AOT_COMPILE": "0",
-    "CUBLAS_WORKSPACE_CONFIG": ":16:8",
-    "CUBLASLT_WORKSPACE_SIZE": "1",
-}
 
 
 def export_batch_invariant_env():

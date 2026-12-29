@@ -13,21 +13,150 @@
 # limitations under the License.
 
 import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 from hydra import compose, initialize_config_dir
+from omegaconf import open_dict
 
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import ProfilerConfig
 from verl.workers.config import (
+    ActorConfig,
     CriticConfig,
+    FSDPActorConfig,
     FSDPCriticConfig,
+    FSDPCriticModelCfg,
     FSDPOptimizerConfig,
+    HFModelConfig,
+    McoreActorConfig,
     McoreCriticConfig,
     McoreOptimizerConfig,
     OptimizerConfig,
+    RolloutConfig,
+    TorchTitanActorConfig,
+    TorchTitanCriticConfig,
+    VeOmniActorConfig,
+    VeOmniCriticConfig,
 )
+
+
+@pytest.mark.parametrize("model_engine", ["dp", "megatron", "veomni", "torchtitan"])
+def test_ppo_critic_disables_fused_kernels(model_engine):
+    config_dir = Path(__file__).parents[3] / "verl" / "trainer" / "config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        config = compose(config_name="ppo_trainer", overrides=[f"model_engine={model_engine}"])
+
+    assert config.actor_rollout_ref.model.use_fused_kernels is True
+    assert config.critic.model.use_fused_kernels is False
+
+
+@pytest.mark.parametrize("model_engine", ["dp", "megatron", "veomni", "torchtitan"])
+def test_ppo_trainer_enables_remove_padding_and_dynamic_bsz_by_default(model_engine):
+    config_dir = Path(__file__).parents[3] / "verl" / "trainer" / "config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        config = compose(
+            config_name="ppo_trainer",
+            overrides=[f"model_engine={model_engine}", "actor_rollout_ref.rollout.name=vllm"],
+        )
+
+    assert config.actor_rollout_ref.actor.use_dynamic_bsz is True
+    assert config.actor_rollout_ref.ref.log_prob_use_dynamic_bsz is True
+    assert config.actor_rollout_ref.rollout.log_prob_use_dynamic_bsz is True
+    assert config.critic.use_dynamic_bsz is True
+
+    assert config.actor_rollout_ref.model.use_remove_padding is True
+    assert config.critic.model.use_remove_padding is True
+
+    if model_engine == "megatron":
+        assert config.actor_rollout_ref.actor.megatron.use_remove_padding is True
+        assert config.actor_rollout_ref.ref.megatron.use_remove_padding is True
+        assert config.critic.megatron.use_remove_padding is True
+    else:
+        assert config.actor_rollout_ref.actor.use_remove_padding is True
+        assert config.actor_rollout_ref.ref.use_remove_padding is True
+
+    # Ensure dataclass instantiation succeeds across all engines for actor, ref, rollout, and critic
+    actor_dc = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
+    assert actor_dc.use_dynamic_bsz is True
+
+    ref_cfg = deepcopy(config.actor_rollout_ref.ref)
+    with open_dict(ref_cfg):
+        ref_cfg.ppo_micro_batch_size_per_gpu = ref_cfg.pop("log_prob_micro_batch_size_per_gpu", None)
+        ref_cfg.use_dynamic_bsz = ref_cfg.pop("log_prob_use_dynamic_bsz", True)
+        ref_cfg.ppo_max_token_len_per_gpu = ref_cfg.pop("log_prob_max_token_len_per_gpu", None)
+        ref_cfg.ppo_micro_batch_size = ref_cfg.pop("log_prob_micro_batch_size", None)
+    ref_dc = omega_conf_to_dataclass(ref_cfg)
+    assert ref_dc.use_dynamic_bsz is True
+
+    rollout_dc = omega_conf_to_dataclass(config.actor_rollout_ref.rollout)
+    assert rollout_dc.log_prob_use_dynamic_bsz is True
+
+    critic_cfg = deepcopy(config.critic)
+    with open_dict(critic_cfg):
+        critic_cfg.model = None
+    critic_dc = omega_conf_to_dataclass(critic_cfg)
+    assert critic_dc.use_dynamic_bsz is True
+    assert critic_dc.engine.use_remove_padding is True
+
+    # Verify CLI override on actor.use_dynamic_bsz still cascades to ref, rollout, and critic
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        override_cfg = compose(
+            config_name="ppo_trainer",
+            overrides=[
+                f"model_engine={model_engine}",
+                "actor_rollout_ref.actor.use_dynamic_bsz=False",
+                "actor_rollout_ref.model.use_remove_padding=False",
+            ],
+        )
+    assert override_cfg.actor_rollout_ref.actor.use_dynamic_bsz is False
+    assert override_cfg.actor_rollout_ref.ref.log_prob_use_dynamic_bsz is False
+    assert override_cfg.actor_rollout_ref.rollout.log_prob_use_dynamic_bsz is False
+    assert override_cfg.critic.use_dynamic_bsz is False
+    assert override_cfg.actor_rollout_ref.model.use_remove_padding is False
+    if model_engine != "megatron":
+        assert override_cfg.actor_rollout_ref.actor.use_remove_padding is False
+        assert override_cfg.actor_rollout_ref.ref.use_remove_padding is False
+
+
+def test_worker_config_dataclass_defaults_enable_remove_padding_and_dynamic_bsz():
+    assert ActorConfig(strategy="fsdp", rollout_n=1).use_dynamic_bsz is True
+
+    fsdp_actor = FSDPActorConfig(rollout_n=1)
+    assert fsdp_actor.use_dynamic_bsz is True
+    assert fsdp_actor.use_remove_padding is True
+    assert fsdp_actor.engine.use_dynamic_bsz is True
+    assert fsdp_actor.engine.use_remove_padding is True
+
+    mcore_actor = McoreActorConfig(rollout_n=1)
+    assert mcore_actor.use_dynamic_bsz is True
+    assert mcore_actor.megatron.use_dynamic_bsz is True
+    assert mcore_actor.megatron.use_remove_padding is True
+
+    veomni_actor = VeOmniActorConfig(rollout_n=1)
+    assert veomni_actor.use_dynamic_bsz is True
+    assert veomni_actor.use_remove_padding is True
+    assert veomni_actor.veomni.use_dynamic_bsz is True
+    assert veomni_actor.veomni.use_remove_padding is True
+
+    torchtitan_actor = TorchTitanActorConfig(rollout_n=1)
+    assert torchtitan_actor.use_dynamic_bsz is True
+    assert torchtitan_actor.use_remove_padding is True
+    assert torchtitan_actor.torchtitan.use_dynamic_bsz is True
+    assert torchtitan_actor.torchtitan.use_remove_padding is True
+
+    assert CriticConfig(strategy="fsdp").use_dynamic_bsz is True
+    assert FSDPCriticModelCfg().use_remove_padding is True
+
+    for critic_cls in (FSDPCriticConfig, McoreCriticConfig, VeOmniCriticConfig, TorchTitanCriticConfig):
+        critic_cfg = critic_cls()
+        assert critic_cfg.use_dynamic_bsz is True
+        assert critic_cfg.engine.use_dynamic_bsz is True
+        assert critic_cfg.engine.use_remove_padding is True
+
+    assert RolloutConfig().log_prob_use_dynamic_bsz is True
+    assert HFModelConfig.__dataclass_fields__["use_remove_padding"].default is True
 
 
 @pytest.mark.skip(reason="This test is flaky when we actively load model config")

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import MagicMock
 
-from verl.tools.schemas import ToolResponse
+from verl.experimental.agent_loop.tools.schemas import ToolResponse
 
 
 @dataclass

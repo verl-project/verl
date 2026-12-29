@@ -17,8 +17,8 @@ from types import FunctionType
 from typing import Callable
 
 from verl.protocol import DataProtoFuture
-from verl.utils.py_functional import DynamicEnum
-from verl.utils.transferqueue_utils import _find_meta, tqbridge
+from verl.utils.misc.py_functional import DynamicEnum
+from verl.utils.misc.transferqueue_utils import _find_meta, tqbridge
 
 # here we add a magic number of avoid user-defined function already have this attribute
 MAGIC_ATTR = "attrs_3141562937"
@@ -181,7 +181,7 @@ def dispatch_nd_compute(
     import os
 
     from verl.single_controller.base.worker_group import WorkerGroup
-    from verl.utils.ray_utils import parallel_put
+    from verl.utils.distributed.ray_utils import parallel_put
 
     assert isinstance(worker_group, WorkerGroup)
 
