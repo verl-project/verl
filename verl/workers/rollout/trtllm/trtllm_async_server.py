@@ -394,14 +394,50 @@ class TRTLLMHttpServer:
                 holding them. Pass True when this server is leaving the load balancer with no
                 resume coming soon, so the client re-routes them to an active replica.
         """
+        prev_generation_allowed = self._generation_allowed.is_set()
+        prev_rejecting = self._rejecting
+        pause_completed = False
         self._generation_allowed.clear()
         self._rejecting = reject_request
-        await self.llm.pause_generation()
-        # TODO: remove once TRT-LLM is upgraded to a version where pause_generation()
-        # drains internally (https://github.com/NVIDIA/TensorRT-LLM/pull/13784).
-        await self.llm.collective_rpc("wait_for_engine_idle")
-        if self.config.enable_prefix_caching:
-            await self.llm.collective_rpc("reset_prefix_cache")
+        try:
+            await self.llm.pause_generation()
+            pause_completed = True
+            # TODO: remove once TRT-LLM is upgraded to a version where pause_generation()
+            # drains internally (https://github.com/NVIDIA/TensorRT-LLM/pull/13784).
+            await self.llm.collective_rpc("wait_for_engine_idle")
+            if self.config.enable_prefix_caching:
+                await self.llm.collective_rpc("reset_prefix_cache")
+        except BaseException:
+            if not pause_completed:
+                # pause_generation() raised or was cancelled before confirming the pause.
+                # The engine may already be paused, so confirm with a shielded resume
+                # before reopening the gate; otherwise leave it closed rather than admit
+                # requests into a paused engine.
+                if await self._resume_after_failed_pause():
+                    if prev_generation_allowed:
+                        self._generation_allowed.set()
+                    else:
+                        self._generation_allowed.clear()
+                self._rejecting = prev_rejecting
+            raise
+
+    async def _resume_after_failed_pause(self) -> bool:
+        """Best-effort resume after pause_generation() failed or was cancelled.
+
+        Returns True only when the engine confirmed it is running again. Cancellation is
+        not swallowed; the shielded resume keeps running so the engine is not left paused,
+        but the gate stays closed because the outcome was not observed.
+        """
+        task = asyncio.ensure_future(self.llm.resume_generation())
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        try:
+            await asyncio.shield(task)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Failed to resume the engine after an incomplete pause")
+            return False
 
     async def resume_generation(self):
         """Unblock new generation requests after abort_all_requests()."""

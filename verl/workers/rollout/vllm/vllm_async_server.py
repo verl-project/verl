@@ -1357,6 +1357,11 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             await self.engine.abort([*request_ids, *parent_ids], internal=True)
             return {"aborted_count": len(request_ids), "request_ids": request_ids}
 
+        prev_submission_paused = self._submission_paused
+        prev_rejecting = self._rejecting
+        prev_resume_set = self._resume_event.is_set()
+        pause_attempted = False
+        pause_completed = False
         try:
             # Close the gate first, then let admissions already past it land, so the pause
             # below actually covers them. Closing the gate and declaring how late arrivals
@@ -1397,18 +1402,63 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             #    clears only the local caches via clear_kv_cache().
             reset_connector = self.config.external_kv_cache_invalidation == "reset"
             clear_cache = reset_prefix_cache and reset_connector
+            pause_attempted = True
             await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
+            pause_completed = True
             if reset_prefix_cache and not reset_connector:
                 await self.clear_kv_cache()
 
             logger.info(f"Aborted {len(request_ids)} requests: {request_ids}")
             return {"aborted_count": len(request_ids), "request_ids": request_ids}
 
-        except Exception:
+        except BaseException:
             # Weight updates must not proceed unless every in-flight request was
             # actually aborted and the old-weight caches were cleared.
             logger.exception("Error aborting requests")
+            if not pause_completed:
+                # The gate was closed but the engine was not confirmed paused. If the
+                # failure happened before pause_generation() was entered, no engine
+                # state changed and the snapshot can be restored directly. If it
+                # happened inside pause_generation(), the engine may already be paused:
+                # confirm with a shielded resume before reopening the gate.
+                restored = True
+                if pause_attempted:
+                    restored = await self._resume_after_failed_pause()
+                # Restore the declared policy even when the resume could not be
+                # confirmed: parked waiters are safe (they never reach the engine),
+                # while a stale rejecting flag would abort every late arrival.
+                self._rejecting = prev_rejecting
+                if restored:
+                    self._submission_paused = prev_submission_paused
+                    if prev_resume_set:
+                        self._resume_event.set()
+                    else:
+                        self._resume_event.clear()
+                else:
+                    # The engine may still be paused. Keep the gate closed until a
+                    # later resume_generation() confirms it is running again.
+                    self._submission_paused = True
+                    self._resume_event.clear()
             raise
+
+    async def _resume_after_failed_pause(self) -> bool:
+        """Best-effort resume after pause_generation() failed or was cancelled.
+
+        Returns True only when the engine confirmed it is running again, so the caller
+        can safely reopen the submission gate. Cancellation is not swallowed; the
+        shielded resume keeps running so the engine is not left paused, but the gate
+        stays closed because the outcome was not observed.
+        """
+        task = asyncio.ensure_future(self.engine.resume_generation())
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        try:
+            await asyncio.shield(task)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Failed to resume the engine after an incomplete pause")
+            return False
 
     async def resume_engine_generation(self):
         """Resume the DP engines while request admission remains closed."""
