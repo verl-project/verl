@@ -191,7 +191,7 @@ Trainer code uses these actor methods:
 - Separate Async only: `count_sampleable` and `wait_sampleable` report or wait for sampleable train groups without consuming them. `separate_async` uses them to decide when lent Hybrid GPUs return to training. Each is served by a regular coordinator pass, so it also applies that pass's evictions; `count_sampleable` leaves accrued eviction metrics for the next `sample` or `wait_sampleable`.
 
 Model and optimizer checkpointing remain in the trainer. The latest-checkpoint marker is updated only after both the model save and the actor's dataloader/TransferQueue save succeed.
-Sync checkpoints contain only `data.pt`. Async checkpoints additionally contain the TransferQueue snapshot and reissue only unfinished sessions of pending/running prompts. Async restore requires `data.pt` to keep the dataloader cursor consistent with restored TransferQueue state.
+Sync checkpoints contain only `data.pt`. Async checkpoints additionally contain the TransferQueue snapshot (and `refill_buffer.pt` with `refill_order: slack`) and reissue only unfinished sessions of pending/running prompts. Async restore requires `data.pt` to keep the dataloader cursor consistent with restored TransferQueue state.
 The actor is hard-affined to the TaskRunner node so local datasets, `data.pt`, and the latest-checkpoint marker share the same filesystem view.
 `skip.rollout_tq` replays cached train batches directly from the actor's `sample` boundary. Sync mode permits arbitrary cache steps; async modes require a fully cached or fully uncached contiguous prefix from the current fresh-training start, because streaming prefetch does not preserve a step-to-prompt correspondence.
 
@@ -221,6 +221,29 @@ In `separate_async` the two limits govern different regimes. Prompt staleness (s
 Keep `max_outstanding_batches` at least `max(1, watermark_batches)` (enforced), so sampling and hybrid switching can wait for a full training batch without exhausting capacity and preferably one batch above it, so groups waiting for a full batch do not reduce rollout concurrency. Keep it at most `max_off_policy_threshold - 1` so steady-state staleness stays within the off-policy threshold (a warning is logged otherwise). Set it to `null` to disable the cap.
 
 Each coordinator pass synchronizes TransferQueue metadata once and reuses that snapshot for request handling and refill.
+
+#### Slack-ordered refill
+
+Under `drop`, a group dispatched in step `d` can be trained until the batch of step `d + max_off_policy_threshold - 1` is taken. How much time that leaves depends on when inside step `d` the group started, and with the default `refill_order: fifo` that moment is arbitrary: a slot frees up and the next prompt from the dataloader takes it. When tasks of different length are mixed, short groups fill the batches and set the pace of steps, and the groups that are evicted are mostly the long ones that happened to start late in a step.
+
+`separate_async` can instead order refill by slack:
+
+```yaml
+trainer:
+  v1:
+    separate_async:
+      refill_order: slack
+      refill_lookahead_batches: 2
+```
+
+The sampler fetches `refill_lookahead_batches` train batches of prompts ahead of dispatch and estimates, for each of them:
+
+- its budget: the time left until the last batch it can be trained in is taken, from the median length of recent steps;
+- its need: a high quantile of how long recent groups with the same `data_source` took from dispatch to completion (prompts without a `data_source` count as one task).
+
+Whenever slots are free, groups whose budget covers their need are dispatched, the tightest first. A group that no longer fits keeps one slot free and is dispatched right after a later step starts, when its budget is largest; after waiting for one step start it goes whether it fits or not, so every prompt is dispatched at most one step later than under `fifo`. Each task also carries a margin that grows when a group dispatched as fitting is evicted and shrinks when one is trained.
+
+The age of a group and the eviction rule are unchanged. What changes is which prompt occupies a slot at which moment, and that slots held for waiting groups lower the number of sessions in flight below the watermark. The option requires `max_off_policy_strategy: drop` and a `max_off_policy_threshold`. Prompts fetched but not yet dispatched are saved with the checkpoint as `refill_buffer.pt` and restored on resume.
 
 `watermark_batches` replaces the old warmup-batch setting: it defines the steady-state in-flight session target rather than a one-time startup submission.
 At comparable average concurrency (`watermark_batches` is roughly the old `num_warmup_batches + 0.5` under uniform completion timing), continuous refill keeps `trajectory_staleness` similar while mean `trajectory_spans` and `trajectory_staleness_worst` can be about `0.5` model versions higher.

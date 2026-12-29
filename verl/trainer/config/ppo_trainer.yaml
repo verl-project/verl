@@ -304,6 +304,15 @@ trainer:
       # Bounds steady-state staleness to about this many steps when rollout outpaces training; null disables it
       max_outstanding_batches: 4
 
+      # Which prompt group refill dispatches into a free rollout slot.
+      # fifo: the next one from the dataloader
+      # slack: groups that still have time to finish within max_off_policy_threshold go first, tightest first;
+      #        the others start right after the next step begins. Requires max_off_policy_strategy=drop
+      refill_order: fifo
+
+      # Prompts fetched ahead of dispatch for refill_order=slack to choose from, in train batches
+      refill_lookahead_batches: 2
+
       # Frequency of parameter synchronization between trainer and rollout
       parameter_sync_step: 4
 
