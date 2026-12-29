@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/24/2026.
+Last updated: 12/29/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -688,8 +688,10 @@ Trainer
     or, if unavailable, ``actor/entropy_loss``. A negative slope means declining entropy.
   - ``reward_monitor/advantage_w1`` estimates the 1-Wasserstein distance between
     the current step's valid response-token advantages and the preceding window
-    of steps. Each step contributes 256 equally weighted midpoint quantiles.
-    This approximation can miss rare tails.
+    of equally weighted steps. The monitor uses 256 midpoint quantiles per
+    step. It raises the estimate if the mean advantage or the mean absolute
+    advantage changes by more than the estimate. This approximation can still
+    overestimate drift or miss changes that preserve both means.
 
   Fits include the current step and require a full window of finite values
   from one source. Missing values restart that source's window. A step with

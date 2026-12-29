@@ -346,6 +346,27 @@ class TestRewardMonitor(unittest.TestCase):
         result = monitor.update({}, self.batch([1, -1]))
         self.assertEqual(result["reward_monitor/advantage_w1"], 0.0)
 
+    def test_wasserstein_detects_rare_symmetric_tails(self):
+        monitor = RewardMonitor(3)
+        zero = self.batch([0])
+        for _ in range(3):
+            monitor.update({}, zero)
+
+        # Both tails fall between the outermost quantiles and the endpoints.
+        # The mean stays zero, but the mean absolute advantage changes.
+        rare = self.batch([-8, 8] + [0] * 1022 + [1000], mask=[1] * 1024 + [0])
+        self.assertAlmostEqual(monitor.update({}, rare)["reward_monitor/advantage_w1"], 16 / 1024)
+        # A long historical step still has just one third of the weight.
+        self.assertAlmostEqual(monitor.update({}, zero)["reward_monitor/advantage_w1"], 16 / 1024 / 3)
+
+    def test_wasserstein_detects_a_rare_sign_change(self):
+        monitor = RewardMonitor(3)
+        for _ in range(3):
+            monitor.update({}, self.batch([8] + [0] * 1023))
+        # The absolute moments match, but the signed mean changes.
+        result = monitor.update({}, self.batch([-8] + [0] * 1023))
+        self.assertAlmostEqual(result["reward_monitor/advantage_w1"], 16 / 1024)
+
     def test_large_finite_advantages_do_not_overflow_the_distance(self):
         monitor = RewardMonitor(3)
         large = torch.finfo(torch.float32).max

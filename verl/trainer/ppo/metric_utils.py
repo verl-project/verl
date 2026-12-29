@@ -440,7 +440,7 @@ class RewardMonitor:
             raise ValueError("trainer.v1.reward_monitor_window must be 0 (disabled) or an integer >= 3")
         self.window = window
         self._series = {key: deque(maxlen=window) for key in self._KL_KEYS + self._ENTROPY_KEYS}
-        self._advantages: deque[np.ndarray] = deque(maxlen=window)
+        self._advantages: deque[tuple[np.ndarray, np.ndarray]] = deque(maxlen=window)
 
     def _trend(self, keys: tuple[str, ...], degree: int) -> float | None:
         # Use one consistent source for the full fit. In particular actor/ppo_kl
@@ -479,14 +479,19 @@ class RewardMonitor:
         # previous step has equal weight, even when response lengths vary.
         levels = (np.arange(self._NUM_QUANTILES) + 0.5) / self._NUM_QUANTILES
         current = np.quantile(values, levels, method="inverted_cdf")
+        moments = np.array([values.mean(dtype=np.float64), np.abs(values).mean(dtype=np.float64)])
         if len(self._advantages) == self.window:
             # In 1D W1 pairs sorted samples. Each current quantile matches
             # 'window' consecutive quantiles from the pooled historical sample.
-            baseline = np.sort(np.concatenate(self._advantages)).reshape(self._NUM_QUANTILES, self.window)
+            quantiles, past_moments = zip(*self._advantages, strict=True)
+            baseline = np.sort(np.concatenate(quantiles)).reshape(self._NUM_QUANTILES, self.window)
             # Subtract in float64 so opposite finite FP32 extremes cannot overflow.
             differences = np.subtract(current[:, None], baseline, dtype=np.float64)
-            result["reward_monitor/advantage_w1"] = float(np.abs(differences).mean())
-        self._advantages.append(current)
+            # Both x and |x| are 1-Lipschitz, so their expectation gaps lower-bound
+            # W1 even when a rare tail falls outside all sampled quantiles.
+            gaps = np.mean(moments - np.asarray(past_moments), axis=0)
+            result["reward_monitor/advantage_w1"] = float(max(np.abs(differences).mean(), np.abs(gaps).max()))
+        self._advantages.append((current, moments))
         return result
 
 
