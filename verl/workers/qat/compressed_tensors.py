@@ -30,9 +30,10 @@ with exactly the same targets and ignore list, using the compressed-tensors
 compressors, so every refit ships tensors in the layout the engine loads.
 """
 
+import functools
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -58,6 +59,7 @@ from verl.workers.qat.quant_config import (
     is_nvfp4_per_token_scheme,
     nvfp4_per_token_module_matcher,
     qat_modes_for_config,
+    sglang_module_name,
 )
 
 __all__ = [
@@ -443,16 +445,19 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         yield from super().__call__(weights)
 
 
-def _sglang_ignores(module: str, ignored_layers: Iterable[str]) -> bool:
-    """SGLang's ``is_layer_skipped`` for a HuggingFace module: a name covers everything under it."""
-    experts = re.match(r"(.*\.experts)\.\d+\.", module)
-    if experts:
-        module = experts[1]  # SGLang builds all experts of a layer as one module.
-    for name in ignored_layers:
-        name = name.removeprefix("model.").rstrip(".")
-        if f".{name}." in f".{module}." or (experts and module.removeprefix("model.") in name):
-            return True
-    return False
+def _sglang_ignore_matcher(ignored_layers: Iterable[str]) -> Callable[[str], bool]:
+    """SGLang's ``is_layer_skipped`` for HuggingFace module names: a name covers everything under it."""
+    names = {sglang_module_name(name).removeprefix("model.") for name in ignored_layers}
+
+    @functools.cache
+    def matches(module: str) -> bool:
+        return any(
+            # For experts, SGLang also accepts a longer name that contains the module's name.
+            f".{name}." in f".{module}." or (module.endswith(".experts") and module in f"model.{name}")
+            for name in names
+        )
+
+    return lambda module: matches(sglang_module_name(module))
 
 
 class _SGLangIgnoreQuantizer(CompressedTensorsWeightQuantizer):
@@ -462,10 +467,10 @@ class _SGLangIgnoreQuantizer(CompressedTensorsWeightQuantizer):
         super().__init__(ct_config)
         # SGLang also ignores the names in this variable.
         environment = os.environ.get("SGLANG_FP8_IGNORED_LAYERS", "").split(",")
-        self.sglang_ignored_layers = [name.strip() for name in [*self.ignore, *environment]]
+        self._sglang_ignores = _sglang_ignore_matcher(name.strip() for name in [*self.ignore, *environment])
 
     def _module_scheme(self, module: str) -> Optional["QuantizationScheme"]:
-        return None if _sglang_ignores(module, self.sglang_ignored_layers) else super()._module_scheme(module)
+        return None if self._sglang_ignores(module) else super()._module_scheme(module)
 
 
 class SGLangMxfp8WeightQuantizer:

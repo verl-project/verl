@@ -109,13 +109,19 @@ def test_mxfp8_export_leaves_the_block_sparse_moe_router_in_bf16():
         ("mlp.experts", "model.layers.0.mlp.experts.3.gate_proj", True),
         ("model.layers.0.mlp.experts.3.gate_proj", "model.layers.0.mlp.experts.5.down_proj", True),
         ("model.layers.0.mlp.experts.3.gate_proj", "model.layers.1.mlp.experts.3.gate_proj", False),
+        ("mlp.experts.3", "model.layers.0.mlp.experts.5.down_proj", True),
+        ("model.layers.0.mlp.experts.gate_up_proj", "model.layers.0.mlp.experts.3.gate_proj", True),
         ("down_proj", "model.layers.0.mlp.experts.3.down_proj", False),
+        ("mlp.shared_experts.down_proj", "model.layers.0.mlp.shared_experts.gate_proj", False),
+        # On a text-only model, SGLang applies a name copied from a multimodal one to the experts, but to nothing else.
+        ("model.language_model.layers.0.mlp.experts", "model.layers.0.mlp.experts.3.gate_proj", True),
+        ("model.language_model.layers.0.self_attn.o_proj", "model.layers.0.self_attn.o_proj", False),
     ],
 )
 def test_sglang_export_reads_an_ignore_name_like_sglang(name, module, ignored):
-    from verl.workers.qat.compressed_tensors import _sglang_ignores
+    from verl.workers.qat.compressed_tensors import _sglang_ignore_matcher
 
-    assert _sglang_ignores(module, [name]) == ignored
+    assert _sglang_ignore_matcher([name])(module) == ignored
 
 
 @requires_ct
@@ -134,16 +140,31 @@ def test_sglang_export_leaves_an_ignored_module_in_bf16(monkeypatch, ignore, env
     assert [out[name].dtype for name in names] == [torch.bfloat16, torch.float8_e4m3fn]
 
 
+@pytest.mark.parametrize(
+    ("name", "translated"),
+    [
+        ("model.language_model.layers.0.mlp.experts.3.gate_proj", "model.language_model.layers.0.mlp.experts"),
+        ("model.language_model.layers.0.mlp.experts.gate_up_proj", "model.language_model.layers.0.mlp.experts"),
+        ("mlp.shared_experts.down_proj", "mlp.shared_experts.down_proj"),
+    ],
+)
+def test_sglang_config_names_the_experts_of_a_layer_as_one_module(name, translated):
+    # For Qwen3-VL-MoE, SGLang finds no module for a name below ``experts``.
+    from verl.workers.rollout.sglang.utils.quant_utils import _translate_ignored_layers
+
+    assert _translate_ignored_layers([name]) == [translated]
+
+
 @requires_ct
 def test_sglang_config_lists_the_names_from_the_environment(monkeypatch):
     # SGLang tries a name with and without ``model.`` only when it comes from the config, not from the variable.
     from verl.workers.qat.compressed_tensors import build_compressed_tensors_config
     from verl.workers.rollout.sglang.utils.quant_utils import prepare_sglang_quantization
 
-    monkeypatch.setenv("SGLANG_FP8_IGNORED_LAYERS", "model.layers.0.self_attn")
-    config = build_compressed_tensors_config(linear="MXFP8", moe="MXFP8", ignore=["mlp.experts"], config_file=None)
+    monkeypatch.setenv("SGLANG_FP8_IGNORED_LAYERS", "model.layers.0.self_attn, model.layers.0.mlp.experts.3")
+    config = build_compressed_tensors_config(linear="MXFP8", moe="MXFP8", ignore=["o_proj"], config_file=None)
     ignored_layers = prepare_sglang_quantization(config, [], {})["ignored_layers"]
-    assert {"model.layers.0.self_attn", "mlp.experts", "lm_head"} <= set(ignored_layers)
+    assert {"model.layers.0.self_attn", "model.layers.0.mlp.experts", "o_proj", "lm_head"} <= set(ignored_layers)
 
 
 @requires_ct
