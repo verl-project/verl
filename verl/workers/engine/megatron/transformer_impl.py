@@ -93,6 +93,29 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _is_scalar_unit_temperature(temperature: Any) -> bool:
+    """Return whether a host scalar temperature makes scaling a no-op."""
+    return not isinstance(temperature, (torch.Tensor, bool)) and float(temperature) == 1.0
+
+
+def _scale_logits_by_temperature_inplace(
+    logits: torch.Tensor,
+    temperature: torch.Tensor | None,
+    *,
+    is_unit_temperature: bool = False,
+) -> torch.Tensor:
+    """Scale logits in place without recording an identity DivBackward0 node for scalar temperature 1."""
+    if is_unit_temperature:
+        return logits
+    if temperature is None:
+        raise ValueError("temperature tensor is required when is_unit_temperature=False")
+    # avoid non-positive temperature such as padding
+    temperature[temperature <= 0] = 1e-8
+    assert torch.all(temperature > 0).item(), f"temperature tensor must be positive. Got {temperature}"
+    logits.div_(temperature.unsqueeze(dim=-1).to(logits.dtype))
+    return logits
+
+
 def _resolve_fused_temperature(temperature: float | torch.Tensor) -> float:
     """Return the scalar temperature required by fused linear cross entropy."""
     values = torch.as_tensor(temperature).detach().flatten()
@@ -1246,9 +1269,9 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
     def _lm_head_logits_processor(
         self,
-        logits,
-        label,
-        temperature,
+        logits: torch.Tensor,
+        label: torch.Tensor,
+        temperature: torch.Tensor | None = None,
         *,
         calculate_sum_pi_squared: bool,
         calculate_entropy: bool,
@@ -1261,18 +1284,23 @@ class MegatronEngineWithLMHead(MegatronEngine):
         pad_to_length_bucket: int | None = None,
         cp_layout: str = "zigzag",
         local_cp_size: int | None = None,
-    ):
+        is_unit_temperature: bool = False,
+    ) -> dict[str, torch.Tensor]:
         assert logits.shape[:2] == label.shape[:2]
-        # avoid non-positive temperature such as padding
-        temperature[temperature <= 0] = 1e-8
-        assert torch.all(temperature > 0).item(), f"temperature tensor must be positive. Got {temperature}"
-        logits.div_(temperature.unsqueeze(dim=-1).to(logits.dtype))
-        ret = {}
+        _scale_logits_by_temperature_inplace(
+            logits,
+            temperature,
+            is_unit_temperature=is_unit_temperature,
+        )
+        ret: dict[str, torch.Tensor] = {}
         # sum_pi_squared is non-destructive — must run before vocab_parallel_entropy.
         if calculate_sum_pi_squared:
             ret["sum_pi_squared"] = vocab_parallel_sum_pi_squared(logits)
         if calculate_entropy:
-            logits_bak = logits.clone()
+            # _VocabParallelEntropy.forward does not mutate `logits`; a separate copy is only
+            # required when autograd saves `logits` for backward before cross-entropy mutates it.
+            needs_grad = torch.is_grad_enabled() and logits.requires_grad
+            logits_bak = logits.clone() if needs_grad else logits
             # # disable the hint until the fused_kernel is optimized for triton>=3.3
             # if torch.distributed.get_rank() == 0:
             #     logger.warning_once(
@@ -1446,12 +1474,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 distillation_only=distillation_only,
             )
         else:
-            if not isinstance(temperature, torch.Tensor):
-                temperature = torch.tensor([temperature] * input_ids.shape[0], device=input_ids.device)
+            is_unit_temperature = _is_scalar_unit_temperature(temperature)
+            if not is_unit_temperature:
+                if not isinstance(temperature, torch.Tensor):
+                    temperature = torch.tensor([temperature] * input_ids.shape[0], device=input_ids.device)
 
-            temperature = temperature.to(torch.float32)
-            assert temperature.shape[0] == input_ids.shape[0]
-            temperature = verl_F.expand_as_nested(temperature, input_ids)  # (bsz, j1)
+                temperature = temperature.to(torch.float32)
+                assert temperature.shape[0] == input_ids.shape[0]
+                temperature = verl_F.expand_as_nested(temperature, input_ids)  # (bsz, j1)
             from verl.workers.engine.megatron.models import get_mcore_engine_forward_fn
 
             forward_fn = get_mcore_engine_forward_fn(self.model_config.hf_config)
@@ -1470,6 +1500,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 pad_to_length_bucket=pad_to_length_bucket,
                 cp_layout=cp_layout,
                 local_cp_size=local_cp_size,
+                is_unit_temperature=is_unit_temperature,
             )
 
             response_attention_mask = None
@@ -1477,10 +1508,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 response_attention_mask = attention_mask[:, -loss_mask.shape[-1] :]
             logits_processor_args = {
                 "label": label,
-                "temperature": temperature,
                 "loss_mask": loss_mask,
                 "response_attention_mask": response_attention_mask,
             }
+            if not is_unit_temperature:
+                logits_processor_args["temperature"] = temperature
 
             mtp_loss_normalization_factor = None
             if (
