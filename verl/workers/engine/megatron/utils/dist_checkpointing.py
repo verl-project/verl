@@ -73,3 +73,9 @@ def load_dist_checkpointing(sharded_state_dict, ckpt_dir):
     state_dict = dist_checkpointing.load(sharded_state_dict, ckpt_dir, sharded_strategy=load_strategy)
 
     return state_dict
+
+
+def has_value_head(ckpt_dir, prefix="") -> bool:
+    """Whether the output layer in ``ckpt_dir`` is a value head (one output) and not a language model's."""
+    head = dist_checkpointing.load_tensors_metadata(str(ckpt_dir)).get(f"{prefix}output_layer.weight")
+    return head is not None and head.global_shape[0] == 1

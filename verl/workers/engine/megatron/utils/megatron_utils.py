@@ -37,6 +37,7 @@ from transformers import PretrainedConfig
 from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device, is_device_available
 from verl.utils.misc.fs import local_mkdir_safe
 from verl.workers.config import HFModelConfig, McoreEngineConfig
+from verl.workers.engine.megatron.utils.dist_checkpointing import has_value_head
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -265,7 +266,7 @@ def make_megatron_module(
     hidden_size = get_hf_config_attr(hf_config, "hidden_size")
     value_model_hook = make_value_model(hidden_size, provider.sequence_parallel)
     post_model_creation_callbacks = []
-    if wrap_config.is_value_model:
+    if wrap_config.is_value_model and peft_cls is None:
         post_model_creation_callbacks.append(value_model_hook)
     if override_model_config.get("moe_config", {}).get("freeze_moe_router", False):
         post_model_creation_callbacks.append(freeze_moe_router)
@@ -286,17 +287,32 @@ def make_megatron_module(
 
         provider.register_pre_wrap_hook(create_peft_hook(peft_cls, training=True))
 
+        if wrap_config.is_value_model:
+
+            def value_head_hook(model):
+                # The head is trained in full, not through an adapter: create it after PEFT froze the model and
+                # add it to the parameters that the adapter checkpoint saves and loads.
+                value_model_hook(model)
+                peft_cls.set_params_to_save(model)
+                return model
+
+            provider.register_pre_wrap_hook(value_head_hook)
+
         adapter_path = peft_config.get("adapter_path", None)
         if adapter_path:
 
             def adapter_checkpoint_hook(model):
                 print(f"Loading adapter weights from: {adapter_path}")
+                if wrap_config.is_value_model and not has_value_head(adapter_path):
+                    # Adapters of a language model: there is no head to load, the new one stays.
+                    peft_cls.params_to_save.discard("output_layer.weight")
                 load_peft_adapter_checkpoint(
                     model,
                     adapter_path,
                     peft=peft_cls,
                     strict=False,
                 )
+                peft_cls.set_params_to_save(model)
                 return model
 
             provider.register_pre_wrap_hook(adapter_checkpoint_hook)
@@ -308,7 +324,7 @@ def make_megatron_module(
 
         provider.register_pre_wrap_hook(peft_info_hook)
 
-    # Register post-creation callbacks (make_value_model, freeze_moe_router) as pre-wrap hooks
+    # Register the other post-creation callbacks (make_value_model without PEFT, freeze_moe_router) as pre-wrap hooks
     for callback in post_model_creation_callbacks:
         provider.register_pre_wrap_hook(callback)
 
@@ -1412,7 +1428,7 @@ def load_mcore_dist_weights(parallel_model, dist_weight_path, is_value_model=Fal
     strict = StrictHandling.ASSUME_OK_UNEXPECTED
     for model in parallel_model:
         ssd = unwrap_model(model).sharded_state_dict(prefix=prefix)
-        if is_value_model:
+        if is_value_model and not has_value_head(dist_weight_path, prefix):
             for k in list(ssd.keys()):
                 if "output_layer" in k:
                     ssd.pop(k)

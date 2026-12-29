@@ -32,7 +32,11 @@ from verl.utils.logger import log_with_rank
 from verl.utils.misc.fs import is_non_local, local_mkdir_safe
 from verl.utils.tensor.model import copy_generation_config
 from verl.workers.engine.checkpoint_manager import BaseCheckpointManager
-from verl.workers.engine.megatron.utils.dist_checkpointing import load_dist_checkpointing, save_dist_checkpointing
+from verl.workers.engine.megatron.utils.dist_checkpointing import (
+    has_value_head,
+    load_dist_checkpointing,
+    save_dist_checkpointing,
+)
 from verl.workers.engine.megatron.utils.megatron_utils import (
     get_checkpoint_contents_manifest_path,
     get_extra_dist_checkpoint_path,
@@ -633,6 +637,29 @@ class MegatronCheckpointManager(BaseCheckpointManager):
     def _load_model_as_hf_via_bridge(self, hf_model_path: str):
         """Load model weights through megatron-bridge."""
         self.bridge.load_hf_weights(self.model, hf_model_path)
+        if self.is_value_model and not self._hf_files_have_output_layer(hf_model_path):
+            self._warn_value_head_not_loaded(hf_model_path)
+
+    def _hf_files_have_output_layer(self, hf_model_path: str) -> bool:
+        """Whether the files of an HF model list an output layer; with tied embeddings they may not."""
+        from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+
+        from verl.workers.engine.megatron.models.bridge import AutoBridge
+
+        mapping = AutoBridge.from_hf_config(self.hf_config)._model_bridge.mapping_registry()
+        name = mapping.megatron_to_hf_lookup("output_layer.weight").hf_param
+        return name in SafeTensorsStateSource(hf_model_path).get_all_keys()
+
+    def _warn_value_head_not_loaded(self, path: str):
+        # Earlier versions left the head out of some checkpoints, which should still resume.
+        log_with_rank(
+            f"The checkpoint in {path} has no value head, so the critic keeps the head it was initialized with. "
+            "If the optimizer state is loaded as well, the trained head returns with the first optimizer step.",
+            rank=self.rank,
+            logger=logger,
+            level=logging.WARNING,
+            log_only_rank_0=True,
+        )
 
     @staticmethod
     def _has_checkpoint_files(path: str) -> bool:
@@ -906,6 +933,10 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         # ── Load model weights ──────────────────────────────────────────────
         if self.should_load_dist_ckpt_model or (self.should_load_hf_model and self.peft_cls is not None):
             model_sd = self._maybe_filter_peft_state_dict(dict(model_sharded_state_dict))
+            if self.is_value_model and self.peft_cls is not None and not has_value_head(model_dist_path):
+                for section in model_sd.values():
+                    section.pop("output_layer.weight", None)
+                self._warn_value_head_not_loaded(model_dist_path)
             loaded_model = load_dist_checkpointing(
                 sharded_state_dict=model_sd,
                 ckpt_dir=model_dist_path,
@@ -997,7 +1028,14 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 log_only_rank_0=True,
             )
         else:
-            self.bridge.save_hf_weights(self.model, hf_ckpt_path, strict=self.checkpoint_config.strict)
+            bridge = self.bridge
+            if self.is_value_model and not self._hf_files_have_output_layer(self.model_path):
+                # Bridge exports only what the files of the base model list, which would leave out the head.
+                # Built from the config alone, it exports every parameter, as in the model merger.
+                from verl.workers.engine.megatron.models.bridge import AutoBridge
+
+                bridge = AutoBridge.from_hf_config(self.hf_config)
+            bridge.save_hf_weights(self.model, hf_ckpt_path, strict=self.checkpoint_config.strict)
 
     def _save_hf_config_and_tokenizer(self, local_path: str):
         """Rank-0 saves HF config, tokenizer, and generation config."""
