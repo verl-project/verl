@@ -85,7 +85,7 @@ def main():
     assert mcore_cfg.optimizer == "muon"
     print("[ok] verl init_megatron_optim_config -> OptimizerConfig(optimizer=muon)")
 
-    optimizer = get_megatron_optimizer(ddp_model, mcore_cfg)
+    optimizer = get_megatron_optimizer([ddp_model], mcore_cfg)
     assert optimizer is not None
     inner_types = [
         type(getattr(ch, "optimizer", ch)).__name__ for ch in getattr(optimizer, "chained_optimizers", [optimizer])
