@@ -132,6 +132,64 @@ def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | N
     )
 
 
+def _build_placement_overrides(
+    config, global_pool_id: str
+) -> tuple[Optional[list[int]], Optional[dict[str, list[str]]], Optional[dict[str, list[str]]]]:
+    """Run the rack-aware placement search, if ``trainer.enable_placement`` asks for it.
+
+    Returns ``(process_on_nodes, pool_rack_labels, pool_target_node_ids)``, each ``None`` when the
+    corresponding feature is off, so the caller keeps its existing flat behaviour untouched.
+
+    Placement is an optimisation, never a precondition: any failure here degrades to flat
+    placement rather than aborting a training run.
+    """
+    if not OmegaConf.select(config, "trainer.enable_placement", default=False):
+        return None, None, None
+
+    try:
+        from verl.utils.placement import (
+            apply_rack_bundle_resource_map,
+            init_pool_degrees_and_spec,
+            validate_placement_targets_distinct_ray_nodes,
+            validate_rack_bundle_resource_labels,
+            validate_ray_node_ids_exist,
+        )
+
+        _pool_degrees, resource_pool_spec, selected_nodes = init_pool_degrees_and_spec(config, global_pool_id)
+    except Exception as e:
+        logger.warning("Rack-aware placement search failed (%s); using flat placement.", e)
+        return None, None, None
+
+    if not selected_nodes:
+        return None, None, None
+
+    process_on_nodes = resource_pool_spec[global_pool_id]
+    rack_labels: Optional[dict[str, list[str]]] = None
+    target_node_ids: Optional[dict[str, list[str]]] = None
+
+    if OmegaConf.select(config, "trainer.placement_pin_rack_resources", default=False):
+        resource_map = OmegaConf.select(config, "trainer.placement_rack_bundle_resource_map", default=None)
+        if resource_map is not None:
+            resource_map = OmegaConf.to_container(resource_map, resolve=True)
+        labels = apply_rack_bundle_resource_map([rack for rack, _ in selected_nodes], resource_map)
+        # Raises with the exact RACK_* names the cluster declares, rather than hanging in pg.ready().
+        validate_rack_bundle_resource_labels(labels)
+        rack_labels = {global_pool_id: labels}
+
+    if OmegaConf.select(config, "trainer.placement_pin_node_affinity", default=False):
+        node_ids = [node_id for _, node_id in selected_nodes]
+        validate_ray_node_ids_exist(node_ids)
+        validate_placement_targets_distinct_ray_nodes(node_ids)
+        target_node_ids = {global_pool_id: node_ids}
+
+    logger.info(
+        "Rack-aware placement: process_on_nodes=%s racks=%s",
+        process_on_nodes,
+        [rack for rack, _ in selected_nodes],
+    )
+    return process_on_nodes, rack_labels, target_node_ids
+
+
 class PPOTrainer(ABC):
     """Base class for PPO trainer.
 
@@ -997,8 +1055,11 @@ class PPOTrainer(ABC):
 
         # Global resource pool is used for actor, rollout, critic, ref
         global_pool_id = "global_pool"
+        # Optional rack-aware placement. With trainer.enable_placement unset (the default) this
+        # returns all-None and the flat spec below is used unchanged.
+        placement_counts, pool_rack_labels, pool_target_node_ids = _build_placement_overrides(config, global_pool_id)
         resource_pool_spec = {
-            global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+            global_pool_id: placement_counts or [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
         }
 
         # Add separate resource pool for reward model if enabled
@@ -1027,7 +1088,12 @@ class PPOTrainer(ABC):
             resource_pool_spec["teacher_pool"] = teacher_pool
             self.mapping[Role.TeacherModel] = "teacher_pool"
 
-        self.resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
+        self.resource_pool_manager = ResourcePoolManager(
+            resource_pool_spec=resource_pool_spec,
+            mapping=self.mapping,
+            pool_rack_labels=pool_rack_labels,
+            pool_placement_group_target_node_ids=pool_target_node_ids,
+        )
 
     def _load_checkpoint(self):
         self.global_steps = 0
