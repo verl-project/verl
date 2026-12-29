@@ -514,6 +514,11 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                 args["served_model_name"] = served_model_name
 
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
+            if (
+                "per_request_spec_decode_metrics" in inspect.signature(AsyncEngineArgs).parameters
+                and "per-request-spec-decode-metrics" not in args
+            ):
+                args.setdefault("per_request_spec_decode_metrics", "summary")
             args["speculative_config"] = build_mtp_speculative_config(
                 self.config.mtp.method,
                 self.config.mtp.num_speculative_tokens,
@@ -946,18 +951,15 @@ class vLLMHttpServer(BaseRolloutHttpServer):
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            spec_decode_stats = getattr(final_res.metrics, "request_spec_decode_stats", None)
-            if spec_decode_stats is None:
-                if not self._warned_missing_spec_decode_stats:
-                    logger.warning(
-                        "vLLM MTP rollout metrics do not include request_spec_decode_stats; "
-                        "speculative decoding acceptance metrics will be skipped."
-                    )
-                    self._warned_missing_spec_decode_stats = True
-            else:
-                extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
-                extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
-                extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
+            stats = getattr(final_res.outputs[0], "spec_decode_metrics", None)
+            if stats is not None:
+                summary = stats.to_dict()
+                extra_fields["spec_num_draft_tokens"] = summary["num_draft_tokens"]
+                extra_fields["spec_num_accepted_tokens"] = summary["num_accepted_draft_tokens"]
+                extra_fields["spec_num_verify_steps"] = summary["num_spec_steps"]
+            elif stop_reason != "aborted" and not self._warned_missing_spec_decode_stats:
+                logger.warning("vLLM returned no per-request speculative decoding statistics.")
+                self._warned_missing_spec_decode_stats = True
         output = TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
