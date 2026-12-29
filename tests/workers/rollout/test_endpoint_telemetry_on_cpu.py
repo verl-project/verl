@@ -102,16 +102,17 @@ def _import_under_stubs(
     return loaded
 
 
-def _import_vllm_classes(monkeypatch):
+def _import_vllm_classes(monkeypatch, *, force_stubs: bool = False):
     """Import vLLMHttpServer and vLLMPDReplica with real vllm if installed, else minimal stubs."""
-    try:
-        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
-        from verl.workers.rollout.vllm.vllm_pd_replica import vLLMPDReplica
+    if not force_stubs:
+        try:
+            from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+            from verl.workers.rollout.vllm.vllm_pd_replica import vLLMPDReplica
 
-        return vLLMHttpServer, vLLMPDReplica
-    except ModuleNotFoundError as exc:
-        if exc.name and not exc.name.startswith("vllm"):
-            raise
+            return vLLMHttpServer, vLLMPDReplica
+        except ModuleNotFoundError as exc:
+            if exc.name and not exc.name.startswith("vllm"):
+                raise
 
     import msgspec
 
@@ -660,7 +661,7 @@ def test_stubbed_import_helpers_clean_newly_imported_modules_on_teardown():
     saved = {name: sys.modules.pop(name) for name in target_names if name in sys.modules}
     try:
         with pytest.MonkeyPatch.context() as mp:
-            _import_vllm_classes(mp)
+            _import_vllm_classes(mp, force_stubs=True)
             _import_sglang_classes(mp)
             for name in target_names:
                 assert name in sys.modules
