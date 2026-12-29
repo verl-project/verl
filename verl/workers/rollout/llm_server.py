@@ -31,6 +31,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
+from verl.utils.aux_output import stitch_aux_spans
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.logger.logging_utils import update_prometheus_config_async
 from verl.utils.logger.rollout_trace import rollout_trace_op
@@ -392,6 +393,8 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                     final_output.routed_experts = np.concatenate(
                         [final_output.routed_experts, output.routed_experts[-len(output.token_ids) :]]
                     )
+            if output.aux_objects and len(output.token_ids) > 0:
+                final_output.aux_objects = stitch_aux_spans(final_output.aux_objects, output.aux_objects)
             if output.num_preempted is not None:
                 final_output.num_preempted += output.num_preempted
             # sampler top-k heads for score centering, one row per newly generated token

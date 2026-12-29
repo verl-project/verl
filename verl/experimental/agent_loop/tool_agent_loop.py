@@ -36,6 +36,7 @@ from verl.experimental.agent_loop.tools.schemas import (
     OpenAIFunctionParsedSchema,
     ToolResponse,
 )
+from verl.utils.aux_output import AuxSpan, clip_aux_spans, stitch_aux_spans
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
 from verl.workers.rollout.replica import TokenOutput
@@ -98,6 +99,7 @@ class AgentData:
         self.tool_calls: list[FunctionCall] = []
 
         self.routed_experts = None
+        self.aux_objects: Optional[list[AuxSpan]] = None
 
         # Extra fields for dynamic addition, e.g., tool session data
         self.extra_fields: dict[str, Any] = {}
@@ -214,6 +216,7 @@ class ToolAgentLoop(AgentLoopBase):
                 if agent_data.routed_experts is not None
                 else None
             ),
+            aux_objects=agent_data.aux_objects,
             extra_fields=agent_data.extra_fields,
         )
         output.extra_fields.update({"turn_scores": agent_data.turn_scores, "tool_rewards": agent_data.tool_rewards})
@@ -300,6 +303,8 @@ class ToolAgentLoop(AgentLoopBase):
                 agent_data.routed_experts = np.concatenate(
                     (agent_data.routed_experts, output.routed_experts[prefix_length:]), axis=0
                 )
+        if output.aux_objects:
+            agent_data.aux_objects = stitch_aux_spans(agent_data.aux_objects, output.aux_objects)
 
         # Check termination conditions
         if not ignore_termination and len(agent_data.response_mask) >= self.response_length:
@@ -408,11 +413,14 @@ class ToolAgentLoop(AgentLoopBase):
         )
         if len(response_mask) >= self.response_length:
             return AgentState.TERMINATED
-        if agent_data.routed_experts is not None and merge_result.removed_prefix_token_count:
+        if merge_result.removed_prefix_token_count:
             # CT can remove a trailing boundary token. Drop only routes for removed
             # positions; the last sampled token may not have a routing row yet.
             prefix_length = len(agent_data.prompt_ids) - merge_result.removed_prefix_token_count
-            agent_data.routed_experts = agent_data.routed_experts[:prefix_length]
+            if agent_data.routed_experts is not None:
+                agent_data.routed_experts = agent_data.routed_experts[:prefix_length]
+            if agent_data.aux_objects is not None:
+                agent_data.aux_objects = clip_aux_spans(agent_data.aux_objects, prefix_length)
         agent_data.prompt_ids = merge_result.token_ids
         agent_data.response_mask = response_mask
         if agent_data.response_logprobs:

@@ -101,6 +101,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
                 if output.routed_experts is not None
                 else None
             ),
+            aux_objects=output.aux_objects,
             multi_modal_data=multi_modal_data,
             mm_processor_kwargs=mm_processor_kwargs,
             mm_processor_output=mm_processor_output,

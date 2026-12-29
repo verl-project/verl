@@ -1000,6 +1000,14 @@ distillation:
   teacher_key: data_source
 transfer_queue:
   enable: false
+  aux_output:
+    enable_routed_experts_aux_refs: false
+    enable_teacher_topk_aux_refs: false
+    object_store: mooncake
+    extra_config: {}
+    aux_ref_namespace: null
+    aux_ref_object_key_prefixes: []
+    aux_ref_restore_key_prefix: null
   backend:
     storage_backend: SimpleStorage
     SimpleStorage:

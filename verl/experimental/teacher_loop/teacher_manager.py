@@ -20,6 +20,7 @@ import torch
 from omegaconf import DictConfig
 from torch.nn import functional as F
 
+from verl.utils.aux_output import AuxSpan
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import (
     DistillationConfig,
@@ -121,22 +122,38 @@ class AsyncTeacherLLMServerManager:
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
         mm_processor_output: Optional[list[dict[str, Any]]] = None,
         routing_key: Optional[str] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute teacher log probabilities for a single unpadded sequence."""
+        *,
+        cache_salt: Optional[str] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | list[AuxSpan]:
+        """Return teacher tensors, or object spans for an external top-k request."""
         multi_modal_data = multi_modal_data or {}
         teacher_key = self._resolve_teacher_key(routing_key)
         teacher_model_config = self.teacher_model_configs[teacher_key]
         client = self.teacher_client[teacher_key]
+        sampling_params = _get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config)
+        if cache_salt is not None:
+            sampling_params["prompt_logprobs"] = None
+            sampling_params["cache_salt"] = cache_salt
         teacher_output = await client.generate(
             request_id=uuid4().hex,
             prompt_ids=sequence_ids,
-            sampling_params=_get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config),
+            sampling_params=sampling_params,
             image_data=multi_modal_data.get("images"),
             video_data=multi_modal_data.get("videos"),
             audio_data=multi_modal_data.get("audios"),
             mm_processor_output=mm_processor_output,
             mm_processor_kwargs=mm_processor_kwargs,
         )
+        if cache_salt is not None:
+            # With one generated token, the raw spans cover the entire teacher input.
+            spans = teacher_output.aux_objects
+            assert spans, f"Teacher {teacher_key!r} returned no AuxOutput spans"
+            _, start, _ = spans[0]
+            _, _, end = spans[-1]
+            assert start == 0 and end == len(sequence_ids), (
+                f"Teacher {teacher_key!r} AuxOutput covers [{start}, {end}), expected [0, {len(sequence_ids)})"
+            )
+            return spans
         # Shapes: # S, (1 or K), where S is the response length, K is either 1 or topk depending on
         # the distillation loss settings.
         teacher_ids = torch.tensor(teacher_output.extra_fields["prompt_ids"], dtype=torch.int32)

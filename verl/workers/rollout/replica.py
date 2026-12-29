@@ -35,6 +35,7 @@ from verl.single_controller.ray import (
     SubRayResourcePool,
 )
 from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
+from verl.utils.aux_output import AuxSpan
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -82,6 +83,8 @@ class TokenOutput(BaseModel):
     """logprobs of response token ids"""
     routed_experts: Optional[Any] = None
     """routed experts of response token ids"""
+    aux_objects: Optional[list[AuxSpan]] = None
+    """auxiliary object-store spans for routed experts"""
     stop_reason: Optional[str] = None
     """stop reason: 'completed', 'length', 'aborted', or None for unknown"""
     num_preempted: Optional[int] = None

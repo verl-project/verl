@@ -789,6 +789,10 @@ class vLLMHttpServer:
         # change which completion verl reads from final_res.outputs[0].
         if (sampling_params.get("n") or 1) == 1:
             sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
+        # Only external teacher outputs use a dispatch-step salt. Rollout uses the
+        # installed weight version after admission, including requests parked during a sync.
+        aux_role = self.config.aux_output_role
+        teacher_cache_salt = sampling_params.pop("cache_salt") if aux_role == "teacher" else None
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
@@ -832,7 +836,7 @@ class vLLMHttpServer:
         if rejected is not None:
             return rejected
 
-        cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        cache_salt = teacher_cache_salt or prefix_cache_salt(self.config, self.global_steps)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
 
@@ -906,6 +910,7 @@ class vLLMHttpServer:
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
+        aux_objects = final_res.outputs[0].aux_objects if aux_role else None
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
@@ -943,6 +948,7 @@ class vLLMHttpServer:
             token_ids=token_ids,
             log_probs=log_probs,
             routed_experts=routed_experts,
+            aux_objects=aux_objects,
             stop_reason=stop_reason,
             num_preempted=num_preempted,
             extra_fields=extra_fields,
@@ -1266,6 +1272,13 @@ class vLLMHttpServer:
 
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
+
+    async def flush_aux_output(self) -> None:
+        """Drain pending auxiliary-output writes across DP shards without clearing caches."""
+        try:
+            await self.engine.pause_generation(mode="wait", clear_cache=False)
+        finally:
+            await self.engine.resume_generation()
 
     async def abort_all_requests(
         self,

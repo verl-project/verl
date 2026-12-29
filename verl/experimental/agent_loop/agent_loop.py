@@ -48,6 +48,7 @@ from transformers import AutoProcessor, AutoTokenizer
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.protocol import DataProto
 from verl.trainer.distillation import is_distillation_enabled
+from verl.utils.aux_output import AuxSpan
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.distributed.ray_utils import auto_await, get_event_loop
 from verl.utils.logger.rollout_trace import (
@@ -99,6 +100,8 @@ class AgentLoopOutput(BaseModel):
     """Log probabilities for the response tokens."""
     routed_experts: Optional[Any] = None
     """Routed experts for the total tokens."""
+    aux_objects: Optional[list[AuxSpan]] = None
+    """Auxiliary object-store spans for routed experts."""
     multi_modal_data: Optional[dict[str, Any]] = None
     """Multi-modal data for multi-modal tools."""
     reward_score: Optional[float] = None
@@ -117,7 +120,7 @@ class AgentLoopOutput(BaseModel):
 
     def as_dict(self) -> dict[str, Any]:
         """Convert agent loop output to a dictionary."""
-        output = self.model_dump(exclude_unset=True)
+        output = self.model_dump(exclude_unset=True, exclude={"aux_objects"})
 
         output["prompts"] = torch.tensor(output.pop("prompt_ids"), dtype=torch.int64)
         output["responses"] = torch.tensor(output.pop("response_ids"), dtype=torch.int64)

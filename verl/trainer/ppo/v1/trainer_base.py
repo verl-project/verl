@@ -79,6 +79,7 @@ from verl.trainer.ppo.v1.streaming_dataloader import (
     DAPO_FILTERED_REWARD_COUNTS_KEY,
     resolve_gen_batch_size,
 )
+from verl.trainer.ppo.v1.tq_aux_output import AuxTrainerState
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
 from verl.trainer.utils.debug.metrics import calculate_debug_metrics
 from verl.trainer.utils.skip import SkipManager
@@ -139,8 +140,17 @@ class PPOTrainer(ABC):
         config: DictConfig from yaml config file.
     """
 
+    aux_state: AuxTrainerState | None = None
+
     def __init__(self, config: DictConfig):
         self.config = config
+        aux_output = config.transfer_queue.aux_output
+        if aux_output.enable_routed_experts_aux_refs or aux_output.enable_teacher_topk_aux_refs:
+            self.aux_state = AuxTrainerState(aux_output)
+        # Cleanup may run before _setup finishes creating these resources.
+        self.actor_rollout_wg: RayWorkerGroup | None = None
+        self.checkpoint_manager: CheckpointEngineManager | None = None
+        self.teacher_model_manager: MultiTeacherModelManager | None = None
         self.checkpoint_callback = build_checkpoint_callback(config)
         self.use_critic = need_critic(self.config)
         self.use_reference_policy = need_reference_policy(self.config)
@@ -406,7 +416,7 @@ class PPOTrainer(ABC):
             # are waited for once it is loaded.
             if pending_pools:
                 ray.get(ray.wait(pending_pools, num_returns=len(pending_pools), timeout=0)[0])
-            self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
+            self.checkpoint_manager = CheckpointEngineManager(
                 config=checkpoint_engine_config,
                 actor_wg=self.actor_rollout_wg,
                 rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
@@ -610,6 +620,8 @@ class PPOTrainer(ABC):
                     # and rank/step selection active until the update has completed.
                     self.on_step_end()
                     metrics.update(self._consume_sync_metrics())
+                    if self.aux_state is not None:
+                        self.aux_state.maybe_reclaim(self, batch.partition_id)
                 finally:
                     self._stop_profiling()
 
@@ -1062,6 +1074,8 @@ class PPOTrainer(ABC):
 
         # set global step
         self.global_steps = int(global_step_folder.split("global_step_")[-1])
+        if self.aux_state is not None:
+            self.aux_state.on_load_checkpoint(self.global_steps)
         logger.info(f"Resuming from {global_step_folder}, setting global step to {self.global_steps}")
 
         # 2. load actor checkpoint
@@ -1816,7 +1830,11 @@ class PPOTrainer(ABC):
                 )
 
             order = list(chain.from_iterable(partitions))
-            padded = append_padding_samples(batch, pad_count, self.tokenizer.eos_token_id) if pad_count else batch
+            padded = batch
+            if pad_count:
+                padded = append_padding_samples(
+                    batch, pad_count, self.tokenizer.eos_token_id, use_aux_refs=self.aux_state is not None
+                )
             try:
                 yield KVBatchMeta(
                     keys=[padded.keys[i] for i in order],
