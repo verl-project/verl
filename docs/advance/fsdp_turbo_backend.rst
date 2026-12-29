@@ -366,7 +366,7 @@ FSDP, add these Hydra overrides to the training command:
    ++actor_rollout_ref.actor.fsdp_config.weight_quant_cache_enabled=True \
    ++actor_rollout_ref.actor.fsdp_config.weight_quant_cache_max_bytes=536870912 \
    ++actor_rollout_ref.actor.fsdp_config.linear_pre_h2d_cache=True \
-   ++actor_rollout_ref.actor.fsdp_config.turbo_config.quantization.quantization_plan.extra_args.expert_pre_h2d_cache=True
+   ++actor_rollout_ref.actor.fsdp_config.expert_pre_h2d_cache=True
 
 For the reference engine, use the same options under
 ``actor_rollout_ref.ref.fsdp_config``. QKV reuse lasts for one attention

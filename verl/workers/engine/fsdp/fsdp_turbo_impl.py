@@ -92,11 +92,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         turbo_config = self.engine_config.turbo_config
         quantization = turbo_config.get("quantization") or {}
         plan = quantization.get("quantization_plan") or {}
-        extra_args = plan.get("extra_args") or {}
-        if extra_args.get("expert_pre_h2d_cache"):
-            raise ValueError("Move extra_args.expert_pre_h2d_cache to fsdp_config.expert_pre_h2d_cache")
         if self.engine_config.weight_quant_cache_enabled and plan:
             # Keep singleton experts cacheable even when both staging shortcuts are disabled.
+            extra_args = plan.get("extra_args") or {}
             plan = {**plan, "extra_args": {**extra_args, "enable_local_expert_cache": True}}
             turbo_config = {**turbo_config, "quantization": {**quantization, "quantization_plan": plan}}
         self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, turbo_config)
