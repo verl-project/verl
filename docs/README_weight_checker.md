@@ -17,6 +17,28 @@ This helps investigate ineffective synchronization, missing updates, and incorre
 weight writes. Coverage depends on the vLLM worker's checksum/reset implementation
 and the rollout replicas participating in the check.
 
+## Megatron native block FP8
+
+For fresh colocated Megatron runs with a native FP8 checkpoint (dynamic
+activations, 128x128 blocks), enable the following options:
+
+```bash
+actor_rollout_ref.rollout.checkpoint_engine.check_weight_update_equal=true \
+actor_rollout_ref.rollout.checkpoint_engine.backend=naive \
+actor_rollout_ref.rollout.checkpoint_engine.fp8_reference_dir=/shared/scratch \
+actor_rollout_ref.rollout.free_cache_engine=true
+```
+
+Use an existing absolute directory shared by the driver, actors and vLLM,
+with space for a full exported model. Keep rollout.dtype=bfloat16 for
+activations. Megatron runs its normal export after loading the training
+model. Rank zero saves the re-quantized tensors and inverse scales. vLLM
+loads this snapshot via safetensors before reset. The first sync replays
+the same snapshot through the normal transport and loader. The driver
+removes it after startup. Resumed runs discard replay and sync live weights.
+The check covers what the installed vLLM checksum/reset APIs include.
+It does not independently verify the quantizer.
+
 ## Configuration
 
 Add these overrides to an existing vLLM training command:
@@ -47,8 +69,7 @@ until the reference has been recorded. Later training sleep/wake calls are uncha
 With `false`, verification still runs but does not exercise memory release.
 With checking disabled, dummy remains the default
 loader. With checking enabled, the effective loader becomes `safetensors`;
-explicit incompatible loaders are rejected. Full unquantized BF16 weights are
-required; LoRA (including merged adapters) and speculative decoding are excluded.
+explicit incompatible loaders are rejected. Use full BF16 weights or the Megatron FP8 reference described above; LoRA (including merged adapters) and speculative decoding are excluded.
 Teacher and reward-model replicas do not enable the actor weight diagnostic.
 
 On restored runs (including restored step-zero checkpoints), the trainer skips verification
@@ -125,7 +146,7 @@ grep -nE 'Weight update check|weight update check|Skipping weight update check' 
 | No dedicated KV release API | Supported: the diagnostic does not release KV memory. |
 | `free_cache_engine=true` | Exercise normal sleep/wake after reference capture; later training behavior is unchanged. |
 | `free_cache_engine=false` | Verify the transfer without exercising sleep/wake memory release. |
-| Precision and model | BF16, no quantization, no LoRA or speculative decoding. |
+| Precision and model | BF16 or native block FP8 with fp8_reference_dir, no LoRA or speculative decoding. |
 | `delta_sharded` backend | Reject the diagnostic: unchanged deltas cannot restore randomized weights. |
 | Adapter-only LoRA synchronization | Reject the diagnostic: adapter updates cannot restore randomized base weights. |
 
