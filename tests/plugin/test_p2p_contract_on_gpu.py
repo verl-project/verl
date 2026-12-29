@@ -470,3 +470,47 @@ def test_cross_process_two_device_read_and_write():
     assert results.get("initiator") is None, f"initiator failed:\n{results.get('initiator')}"
     assert results.get("target") is None, f"target failed:\n{results.get('target')}"
     assert i_proc.exitcode == 0 and t_proc.exitcode == 0
+
+
+def test_cross_process_same_device_read_and_write():
+    """Spawned target and initiator on the exact same physical device (colocate pattern) exercise
+    multi-round cross-process READ and WRITE (routing over cached torch_npu IPC on Ascend HIXL)."""
+    platform = get_platform()
+    if not platform.is_available():
+        pytest.skip(f"no {platform.device_name} device")
+    if P2PBackendRegistry.resolve("auto", vendor=platform.vendor_name, default=platform.default_p2p_backend()) is None:
+        pytest.skip(f"{platform.device_name} has no P2P backend")
+    if _is_host_roce_only_npu(platform):
+        pytest.skip("Ascend Host-RoCE-only node does not support Device HBM registration.")
+
+    ctx = mp.get_context("spawn")
+    info_q, done_q, err_q = ctx.Queue(), ctx.Queue(), ctx.Queue()
+    nboxes = 8
+    t_proc = ctx.Process(
+        target=_cross_process_target_worker,
+        args=(0, nboxes, False, True, _USER_UCX_ENV, info_q, done_q, err_q),
+    )
+    i_proc = ctx.Process(
+        target=_cross_process_initiator_worker,
+        args=(0, nboxes, True, _USER_UCX_ENV, info_q, done_q, err_q),
+    )
+    t_proc.start()
+    i_proc.start()
+    try:
+        i_proc.join(timeout=90)
+        t_proc.join(timeout=90)
+        assert not i_proc.is_alive(), "initiator worker timed out"
+        assert not t_proc.is_alive(), "target worker timed out"
+    finally:
+        for p in (i_proc, t_proc):
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+
+    results = {}
+    while not err_q.empty():
+        role, tb = err_q.get_nowait()
+        results[role] = tb
+    assert results.get("initiator") is None, f"initiator failed:\n{results.get('initiator')}"
+    assert results.get("target") is None, f"target failed:\n{results.get('target')}"
+    assert i_proc.exitcode == 0 and t_proc.exitcode == 0
