@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 08/24/2026.
+Last updated: 12/29/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -466,3 +466,22 @@ a distributed accelerator environment is still required for conversion collectiv
 
     This may increase CPU memory usage and lead to OOM issues for large models.
     We recommend using the default dp-reshardable format in most cases.
+
+Two-Stage Async Checkpoint Lifecycle & Atomic Commit (Opt-In)
+-------------------------------------------------------------
+
+When training with high checkpoint frequency or multi-role PPO (Actor + Critic + DataLoader),
+enabling ``checkpoint.coordinated_commit=True`` or ``checkpoint.async_save=True`` activates the
+Driver-coordinated two-stage lifecycle (``SOURCE_FROZEN -> PERSISTED -> COMMITTED / FAILED``):
+
+- All participants write strictly into a private sibling staging directory ``.staging/<attempt_id>/``
+  before the sole Driver publisher writes ``COMMIT.json`` and performs an atomic sibling
+  ``os.rename`` to ``global_step_<N>``.
+- ``find_latest_ckpt_path()`` treats valid ``COMMIT.json`` manifests as the authoritative frontier
+  (compared numerically so ``global_step_10 > global_step_9``), repairs stale or corrupted
+  ``latest_checkpointed_iteration.txt`` files best-effort, and falls back cleanly to legacy
+  checkpoints without ``COMMIT.json``.
+- Retention GC retires expired committed steps atomically via ``.trash/`` only after the new
+  epoch is committed and never removes the latest committed step or in-flight/remote-pinned steps.
+- Defaults remain ``async_save=False`` and ``coordinated_commit=False`` for 100% backward
+  compatibility.

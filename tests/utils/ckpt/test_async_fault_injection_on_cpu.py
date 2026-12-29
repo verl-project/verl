@@ -441,7 +441,6 @@ def test_fi_08_unshared_storage_failfast_and_real_enospc_eacces_propagation(tmp_
     ro_root.mkdir(mode=0o755)
     target = ro_root / "locked_dir"
     target.mkdir(mode=0o555)
-    nobody = pwd.getpwnam("nobody")
     env_code = (
         "import errno, os, sys, traceback\n"
         "try:\n"
@@ -451,14 +450,12 @@ def test_fi_08_unshared_storage_failfast_and_real_enospc_eacces_propagation(tmp_
         "    traceback.print_exc()\n"
         "    sys.exit(42)\n"
     )
-    res = subprocess.run(
-        ["python3", "-c", env_code],
-        user=nobody.pw_uid,
-        group=nobody.pw_gid,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    sub_kwargs = {"capture_output": True, "text": True, "check": False}
+    if os.geteuid() == 0:
+        nobody = pwd.getpwnam("nobody")
+        sub_kwargs["user"] = nobody.pw_uid
+        sub_kwargs["group"] = nobody.pw_gid
+    res = subprocess.run(["python3", "-c", env_code], **sub_kwargs)
     assert res.returncode == 42 and f"ERRNO={errno.EACCES}" in res.stdout, res.stderr + res.stdout
 
     # Propagate captured failure into CheckpointCoordinator and verify prior epoch stays healthy

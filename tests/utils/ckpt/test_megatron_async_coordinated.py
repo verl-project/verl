@@ -87,16 +87,13 @@ def _build_megatron_stack(rank: int, world_size: int, async_save: bool, seed: in
         tensor_model_parallel_size=world_size,
         pipeline_model_parallel_size=1,
     )
-    model = (
-        GPTModel(
-            config=tcfg,
-            transformer_layer_spec=get_gpt_layer_local_spec(),
-            vocab_size=256,
-            max_sequence_length=64,
-            position_embedding_type="rope",
-        )
-        .to(device=torch.device("cuda", rank), dtype=torch.bfloat16)
-    )
+    model = GPTModel(
+        config=tcfg,
+        transformer_layer_spec=get_gpt_layer_local_spec(),
+        vocab_size=256,
+        max_sequence_length=64,
+        position_embedding_type="rope",
+    ).to(device=torch.device("cuda", rank), dtype=torch.bfloat16)
     ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False, grad_reduce_in_fp32=True)
     ddp_model = DistributedDataParallel(tcfg, ddp_cfg, model)
     opt_cfg = OptimizerConfig(optimizer="adam", lr=1e-3, bf16=True, use_distributed_optimizer=False)

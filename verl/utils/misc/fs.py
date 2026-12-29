@@ -330,7 +330,7 @@ def find_latest_ckpt_path(
     if path is None:
         return None
 
-    from verl.workers.engine.checkpoint_lifecycle import discover_latest_checkpoint
+    from verl.utils.misc.checkpoint_discovery import discover_latest_checkpoint
 
     ckpt_path = discover_latest_checkpoint(
         path,
