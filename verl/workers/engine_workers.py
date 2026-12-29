@@ -743,6 +743,36 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # Free cached GPU memory so colocated vLLM processes can see it via cudaMemGetInfo
         aggressive_empty_cache(force_sync=True)
 
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def export_fp8_reference(self, directory: str):
+        from verl.utils.fp8_reference import write_reference
+        from verl.utils.qat.compressed_tensors import Fp8ConfigWeightQuantizer
+
+        engine = self.actor.engine
+        quantizer = getattr(engine, "_rollout_weight_quantizer", None)
+        if not isinstance(quantizer, Fp8ConfigWeightQuantizer) or quantizer.passthrough:
+            raise ValueError("FP8 reference requires native Megatron block FP8 export")
+        # Bridge conversion uses collectives. Every rank must drain the iterator.
+        try:
+            weights, _ = engine.get_per_tensor_param(layered_summon=self.layered_summon, base_sync_done=True)
+            stream = iter(weights)
+            try:
+                if self.rank == 0:
+                    write_reference(directory, self.rollout.model_config.local_path, stream)
+            finally:
+                # Keep peers moving through the remaining collectives even on a disk error.
+                for _ in stream:
+                    pass
+        finally:
+            if engine.is_param_offload_enabled:
+                engine.to("cpu", model=True, optimizer=False, grad=False)
+            aggressive_empty_cache(force_sync=True)
+        self._fp8_reference_path = directory
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def discard_fp8_reference(self):
+        self._fp8_reference_path = None
+
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="ref"))
     @DistProfiler.annotate(color="olive", role="ref_compute_log_prob")
     @_with_routing_replay_flag(enabled=False)
@@ -842,9 +872,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         # 2. determine if we need a base weight sync (adapter path only)
-        per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
-        )
+        reference = getattr(self, "_fp8_reference_path", None)
+        if reference:
+            from verl.utils.fp8_reference import replay_reference
+
+            per_tensor_param = replay_reference(reference, get_torch_device().current_device())
+            peft_config = None
+        else:
+            per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+                layered_summon=self.layered_summon, base_sync_done=True
+            )
 
         do_lora_base_sync = False
         if not self.peft_merge and peft_config is not None:
@@ -864,6 +901,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
         )
 
+        if reference:
+            self._fp8_reference_path = None
         log_gpu_memory_usage("After update_weights", logger=logger)
 
         # 3. offload model to cpu
