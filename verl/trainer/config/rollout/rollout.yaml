@@ -298,6 +298,7 @@ checkpoint_engine:
   # normal sleep/wake and sync run before compare. Resume generation on success.
   # Resumed runs (global_steps > 0) skip this optional startup diagnostic.
   check_weight_update_equal: false
+  fp8_reference_dir: null
 
   # Specifies the tensor bucket size (in megabytes) for batch weight updates during rollout operations.
   # This parameter controls the maximum payload size for a single weight update request.

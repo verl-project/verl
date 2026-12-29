@@ -141,10 +141,11 @@ class CheckpointEngineConfig(BaseConfig):
     # in CheckpointEngineRegistry.
     custom_backend_module: Optional[str] = None
     # Verify the first trainer sync against independently loaded HF safetensors.
-    # Requires full BF16 weights and no LoRA/quantization. Record the baseline
+    # Requires full weights without LoRA. Record the baseline
     # before normal sleep/wake and sync; defer generation resume until compare.
     # Off by default: a full pass hashes every weight on the host.
     check_weight_update_equal: bool = False
+    fp8_reference_dir: Optional[str] = None
 
 
 @dataclass

@@ -372,6 +372,7 @@ actor_rollout_ref:
       _target_: verl.workers.config.CheckpointEngineConfig
       backend: naive
       check_weight_update_equal: false
+      fp8_reference_dir: null
       update_weights_bucket_megabytes: 2048
       engine_kwargs: {}
       custom_backend_module: null
