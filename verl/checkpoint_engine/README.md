@@ -336,3 +336,42 @@ Native checkpoint quantization (`quant_method=fp8`, `weight_block_size=[32, 32]`
 | **D1** | `EP=16, CP=2, EMB=64, dp_shard_sp=64` (8×8=64 NPUs) | `DP=8, TP=1, EP=8` | Native `32×32` FP8 + `1×32` FP4 | `naive` | 1 | `0.007448` / `0.008225` (`overall=0.007922`) | ✅ PASS |
 | **D2** | `EP=8, CP=2, EMB=8, fsdp_size=4` (`dp_shard_sp=8`, `HSDP 8×4`) | `DP=8, TP=1, EP=8` | Native `32×32` FP8 + `1×32` FP4 (Stage-1 aligned) | `sharded_p2p` | 2 | *running* | ⏳ |
 | **D3** | `EP=16, CP=2, EMB=64, dp_shard_sp=64` (`fsdp_size=-1`) | `DP=8, TP=1, EP=8` | Native `32×32` FP8 + `1×32` FP4 (Stage-1 fail-fast guard check) | `sharded_p2p` | 1 | *N/A* | ✅ PASS (fail-fast `ValueError` on `layers.0.attn.wq_a.weight`: `full_shape=(1280, 5120)`, `local_shape=(20, 5120)`, `global_offset=(20, 0)` crossing `(32, 32)`) |
+
+#### 5.6 NVIDIA GPU Megatron Verification Plan & Results (`R3=ON`, `QAT=OFF`)
+
+All runs below use `scripts/rollout_logprob_diff.py --backend megatron --engine vllm --r3-router-replay` (QAT disabled) on NVIDIA GPUs (2 nodes × 8 GPUs, NIXL/UCX RDMA) with `Qwen/Qwen3.5-35B-A3B` (`qwen3_5_moe`, 40 layers, 256 experts, `H=2048, I_moe=512, I_shared=512`). `linear_attn.in_proj_[ab]` (`(32, 2048)`) is ignored via `--quant-ignore 're:.*linear_attn\.in_proj_[ab]$'`.
+
+##### A. 1-Node 8×GPU — Block Quantization Matrix & `naive` vs `sharded_p2p` Parity (`TP=2, PP=1, EP=8, ETP=1` → Rollout `TP=2`)
+
+| ID | Megatron Parallelism | vLLM Rollout | Quant (`linear` / `moe`) | Block / Group Format | Sync Backend | Refit Rounds | `k3_kl` (text / mm) | Status |
+|---|---|---|---|---|---|---|---|---|
+| **M1a** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `BF16` / `BF16` | BF16 + FP32 `A_log`/`norm` (baseline) | `naive` | 1 | `0.000462` (`0.000209` / `0.000723`) | ✅ |
+| **M1b** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `BF16` / `BF16` | BF16 + FP32 `A_log`/`norm` (unified shard export + Step-2 cached) | `sharded_p2p` | 2 | `0.000440→0.000414` (`0.000226` / `0.000633`) | ✅ |
+| **M2a** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `FP8_BLOCK` / `FP8_BLOCK` | Linear `128×128` FP32 + MoE `128×128` FP32 (DeepGEMM) | `naive` | 1 | `0.003193` (`0.002597` / `0.003768`) | ✅ |
+| **M2b** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `FP8_BLOCK` / `FP8_BLOCK` | Linear `128×128` FP32 + MoE `128×128` FP32 (Stage-1 aligned `TP=2`) | `sharded_p2p` | 2 | `0.003215→0.003166` (`0.002552` / `0.003762`) | ✅ |
+| **M3** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `FP8_BLOCK` / `BF16` | Linear `128×128` FP32, MoE BF16 | `sharded_p2p` | 1 | `0.002194` (`0.001552` / `0.002861`) | ✅ |
+| **M4** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `BF16` / `FP8_BLOCK` | Linear BF16, MoE `128×128` FP32 | `sharded_p2p` | 1 | `0.001411` (`0.001126` / `0.001676`) | ✅ |
+| **M5a** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `MXFP8` / `MXFP8` | Linear `1×32` E8M0 (CuteDSL) + MoE `1×32` E8M0 (DeepGEMM) | `naive` | 1 | `0.003300` (`0.002765` / `0.003863`) | ✅ |
+| **M5b** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `MXFP8` / `MXFP8` | Linear `1×32` E8M0 + MoE `1×32` E8M0 | `sharded_p2p` | 2 | `0.003432→0.003367` (`0.002731` / `0.003969`) | ✅ |
+| **M6** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `MXFP8` / `BF16` | Linear `1×32` E8M0, MoE BF16 | `sharded_p2p` | 1 | `0.002666` (`0.002142` / `0.003215`) | ✅ |
+| **M7** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `BF16` / `MXFP8` | Linear BF16, MoE `1×32` E8M0 | `sharded_p2p` | 1 | `0.001147` (`0.000878` / `0.001379`) | ✅ |
+| **M8a** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `BF16` / `MXFP4` | Linear BF16, MoE `1×32` FP4 (`pack=2`, W4A8 DeepGEMM) | `naive` | 1 | `0.006904` (`0.006093` / `0.007669`) | ✅ |
+| **M8b** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `BF16` / `MXFP4` | Linear BF16, MoE `1×32` FP4 (`pack=2`, W4A8 DeepGEMM) | `sharded_p2p` | 2 | `0.006944→0.007072` (`0.006553` / `0.007561`) | ✅ |
+| **M9a** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `MXFP8` / `MXFP4` | Linear `1×32` FP8 + MoE `1×32` FP4 (`pack=2`) | `naive` | 1 | `0.009208` (`0.009020` / `0.009372`) | ✅ |
+| **M9b** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `MXFP8` / `MXFP4` | Linear `1×32` FP8 + MoE `1×32` FP4 (`pack=2`) | `sharded_p2p` | 2 | `0.009496→0.009378` (`0.008504` / `0.010176`*) | ✅ (parity w/ M9a) |
+| **M10** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `FP8_BLOCK` / `MXFP4` | Mixed 2D+1D: Linear `128×128` FP8 + MoE `1×32` FP4 (`pack=2`) | `sharded_p2p` | 2 | `0.009018→0.009140` (`0.008306` / `0.009914`) | ✅ |
+| **M11** | `TP=2, PP=1, EP=8, ETP=1` | `TP=2` | `BF16` / `NVFP4` | Fail-fast guard check (`NotImplementedError` on `NVFP4PerTokenWeightQuantizer`) | `sharded_p2p` | 1 | `NotImplementedError` (`NVFP4PerTokenWeightQuantizer`) | ✅ (fail-fast) |
+
+##### B. Megatron 4D/5D Parallelism, Rollout EP Filtering, Stage-1 Guards & 2-Node 16×GPU Cross-Node NIXL
+
+| ID | Nodes × GPUs | Megatron Parallelism | vLLM Rollout | Quant (`linear` / `moe`) | Focus | Sync Backend | Refit Rounds | `k3_kl` (text / mm) | Status |
+|---|---|---|---|---|---|---|---|---|---|
+| **M12** | 1 × 8 | `TP=2, PP=2, EP=4, ETP=1` | `TP=2` | `MXFP8` / `MXFP4` | PP stage layer partitioning + `1×32` FP8/FP4 | `sharded_p2p` | 2 | `0.009167→0.009213` (`0.008240` / `0.010272`*) | ✅ (parity w/ M9a) |
+| **M13** | 1 × 8 | `TP=2, PP=1, EP=4, ETP=2` | `TP=2` | `MXFP8` / `MXFP4` | `ETP=2` (`fc1` `[256, 2048]` ColParallel + `fc2` `etp_coalesce`) | `sharded_p2p` | 2 | `0.009192→0.009223` (`0.008366` / `0.010104`*) | ✅ (parity w/ M9a; `gpu_mem=0.4`) |
+| **M14** | 1 × 8 | `TP=2, PP=1, EP=4, ETP=2` | `TP=2` | `FP8_BLOCK` / `FP8_BLOCK` | `ETP=2` with 2D `128×128` (`fc1` `256 % 128 == 0` + `fc2` coalesced) | `sharded_p2p` | 2 | `0.003274→0.003167` (`0.002630` / `0.003709`) | ✅ (`gpu_mem=0.4`) |
+| **M15** | 1 × 8 | `TP=2, PP=1, EP=8, ETP=1` | `DP=4, TP=2, EP=8` | `MXFP8` / `MXFP4` | Rollout EP ownership filtering on `.weight_packed`/`.weight_scale` | `sharded_p2p` | 2 | `0.009357→0.009427` (`0.008951` / `0.009828`) | ✅ |
+| **M16** | 1 × 8 | `TP=2, PP=1, EP=1, ETP=8` | `TP=2` | `FP8_BLOCK` / `FP8_BLOCK` | Stage-1 2D `(128×128)` boundary fail-fast guard on `fc1` (`nr=512/8=64 < 128`) | `sharded_p2p` | 1 | `ValueError` on `experts.0.gate_proj.weight` `(64, 2048)` | ✅ (fail-fast) |
+| **M17** | 2 × 8 (16) | `TP=2, PP=2, EP=8, ETP=1` (`DP=4`) | `DP=8, TP=2, EP=16` | `MXFP8` / `MXFP4` | Cross-node 16-GPU NIXL RDMA + Megatron DP replica dedup + Rollout `EP=16` | `sharded_p2p` | 2 | `0.009484→0.009342` (`0.008713` / `0.009934`) | ✅ |
+| **M18** | 2 × 8 (16) | `TP=2, PP=2, CP=2, EP=4, ETP=2` (`DP=2`) | `DP=8, TP=2, EP=16` | `FP8_BLOCK` / `FP8_BLOCK` | Full 5D Megatron (`TP×PP×CP×EP×ETP`) + Cross-node 16-GPU NIXL `128×128` | `sharded_p2p` | 2 | `0.003380→0.003174` (`0.002549` / `0.003768`) | ✅ |
+
+*\*Note: For un-QAT'd `MXFP8 / MXFP4` (`R3=ON, QAT=OFF`), overall `k3_kl` is consistently `~0.0092–0.0095` across `naive` (`M9a`) and `sharded_p2p` (`M9b, M12, M13, M15, M17`), while the multimodal split fluctuates near the default `0.01` threshold (`0.0094–0.0103`).*
