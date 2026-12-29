@@ -65,7 +65,7 @@ VLLM_LORA_INT_ID = 123
 VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
 
-_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?=\.)")
 
 ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {
@@ -488,9 +488,8 @@ class vLLMColocateWorkerExtension:
 
     def get_ep_local_export_layout(self):
         """Report this worker only. The server flattens results across DP engines."""
-        from vllm.distributed import get_ep_group
-
         try:
+            from vllm.distributed import get_ep_group
             from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
         except ImportError:
             # Older vLLM versions cannot report the layout of the packed expert weights.
@@ -501,11 +500,12 @@ class vLLMColocateWorkerExtension:
         node = os.environ.get("VERL_RAY_NODE_ID")
         if (
             not node
-            or not pc.enable_expert_parallel
-            or pc.enable_eplb
-            or pc.pipeline_parallel_size != 1
-            or config.speculative_config
-            or config.lora_config
+            or not getattr(pc, "enable_expert_parallel", False)
+            or getattr(pc, "enable_eplb", True)
+            or getattr(pc, "pipeline_parallel_size", None) != 1
+            or not getattr(pc, "tensor_parallel_size", None)
+            or getattr(config, "speculative_config", True)
+            or getattr(config, "lora_config", True)
         ):
             return None
 
@@ -516,20 +516,21 @@ class vLLMColocateWorkerExtension:
             if not isinstance(mod, RoutedExperts):
                 continue
             moe = getattr(mod, "moe_config", None)
-            match = _LAYER_RE.search(name + ".")
+            matches = _LAYER_RE.findall(name + ".")
+            count = getattr(moe, "num_logical_experts", None)
             if (
-                not match
-                or moe is None
+                len(matches) != 1
+                or count is None
                 or getattr(mod, "dynamic_eplb", False)
-                or moe.num_experts != moe.num_logical_experts
-                or moe.tp_size != 1
+                or getattr(moe, "num_experts", None) != count
+                or getattr(moe, "tp_size", None) != 1
             ):
                 return None
-            layer = int(match.group(1))
+            layer = int(matches[0])
             expert_map = _get_expert_map(mod)
-            if layer in counts or expert_map is None or expert_map.shape != (moe.num_logical_experts,):
+            if layer in counts or getattr(expert_map, "shape", None) != (count,):
                 return None
-            counts[layer] = int(moe.num_logical_experts)
+            counts[layer] = int(count)
             local[layer] = (expert_map >= 0).nonzero(as_tuple=True)[0].tolist()
         if not local:
             return None

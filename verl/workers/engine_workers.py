@@ -912,6 +912,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 2. determine if we need a base weight sync (adapter path only)
         export_kwargs = {}
+        plan = None
         if (
             getattr(self.config.rollout, "ep_local_expert_export", False)
             and getattr(self.actor.engine.engine_config, "strategy", None) == "fsdp_turbo"
@@ -946,9 +947,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 per_tensor_param_base, peft_config=_base_peft_config, base_sync_done=False, global_steps=global_steps
             )
 
+        if plan is not None:
+            per_tensor_param = plan.track_outputs(per_tensor_param)
         await self.rollout.update_weights(
             per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
         )
+        if plan is not None:
+            logger.info(
+                "EP_LOCAL_EXPORT_RESULT rank=%s step=%s candidates=%s selected=%s weights=%s scales=%s "
+                "other_expert_keys=%s fallback_tensors=%s",
+                torch.distributed.get_rank(),
+                global_steps,
+                plan.candidates,
+                plan.selected,
+                plan.emitted["weight"],
+                plan.emitted["weight_scale"],
+                plan.emitted["other"],
+                dict(plan.fallbacks),
+            )
+            if not plan.candidates:
+                logger.warning("EP-local layout resolved but no supported packed expert tensors were found")
 
         log_gpu_memory_usage("After update_weights", logger=logger)
 

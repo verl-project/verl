@@ -967,7 +967,15 @@ class FSDPEngine(BaseEngine):
                     "A quantized rollout needs full weights: set actor_rollout_ref.model.lora.merge=True "
                     "to sync merged LoRA weights"
                 )
-            per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
+            quantizer = self._rollout_weight_quantizer
+            plan = kwargs.get("expert_export_plan")
+            export_kwargs = {}
+            if plan is not None and self.model_config.hf_config.model_type != "gpt_oss":
+                from verl.workers.qat.compressed_tensors import CompressedTensorsWeightQuantizer
+
+                if isinstance(quantizer, CompressedTensorsWeightQuantizer):
+                    export_kwargs["expert_export_plan"] = plan
+            per_tensor_param = quantizer(per_tensor_param, **export_kwargs)
         return per_tensor_param, peft_config
 
     def set_rollout_weight_quantizer(self, quantizer) -> None:

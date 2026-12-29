@@ -14,11 +14,13 @@
 
 
 import re
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 
 from verl.workers.rollout.base import RolloutLayout
 
-_EXPERT_LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts\.")
+_EXPERT_LAYER = re.compile(r"(?:^|\.)layers\.(\d+)(?=\.)")
+_EXPERT_OUTPUT = re.compile(r"\.experts\.\d+\.(?:gate|up|down)_proj\.(weight|weight_scale)$")
 
 
 @dataclass
@@ -27,15 +29,41 @@ class ExpertExportPlan:
 
     layout: RolloutLayout
     num_experts: dict[int, int]
+    candidates: int = 0
+    selected: int = 0
+    fallbacks: Counter = field(default_factory=Counter)
+    emitted: Counter = field(default_factory=Counter)
 
     def ids_for(self, name: str, count: int) -> list[int] | range:
         """Only filter packed tensors with a known layer and matching expert dimension."""
-        match = _EXPERT_LAYER.search(name)
-        if match is not None:
-            layer = int(match.group(1))
-            if self.num_experts.get(layer) == count:
-                return self.layout.local_experts[layer]
+        # Both the FSDP unfuser and CT's packed path call this once per packed tensor.
+        # Count gate/up as two projections, not one packed parameter.
+        projection = name.removesuffix(".weight").rpartition(".experts.")[2]
+        if projection not in ("gate_up_proj", "down_proj"):
+            self.fallbacks["unsupported_name"] += 1
+            return range(count)
+        projections = 2 if projection == "gate_up_proj" else 1
+        self.candidates += count * projections
+        layers = _EXPERT_LAYER.findall(name)
+        layer = int(layers[0]) if len(layers) == 1 else None
+        if layer not in self.num_experts:
+            self.fallbacks["unknown_or_ambiguous_layer"] += 1
+        elif self.num_experts[layer] != count:
+            self.fallbacks["expert_count_mismatch"] += 1
+        else:
+            ids = self.layout.local_experts[layer]
+            self.selected += len(ids) * projections
+            return ids
+        self.selected += count * projections
         return range(count)
+
+    def track_outputs(self, weights):
+        """Count actual wire keys as they are consumed, without retaining any tensors."""
+        for name, tensor in weights:
+            if ".experts." in name:
+                match = _EXPERT_OUTPUT.search(name)
+                self.emitted[match[1] if match else "other"] += 1
+            yield name, tensor
 
 
 def validate_layout(records, endpoints) -> dict[tuple[str, str], ExpertExportPlan] | None:

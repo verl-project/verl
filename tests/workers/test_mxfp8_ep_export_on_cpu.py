@@ -119,3 +119,97 @@ def test_mxfp8_cast_is_opt_in_and_scoped_to_npu_fp32():
         assert quantizer._export_input(tensor, scheme) is tensor
         cpu = torch.ones(1)
         assert quantizer._export_input(cpu, scheme) is cpu
+
+
+@pytest.mark.parametrize("suffix", [".mlp.experts", ".sparse_moe.experts"])
+@pytest.mark.parametrize("weight_suffix", ["", ".weight"])
+def test_mxfp8_wire_keys_and_layout_are_preserved(suffix, weight_suffix):
+    """Use real CPU tensors and deterministic stand-ins for the accelerator kernels."""
+
+    class DeviceTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda")
+
+    def compress(value, scheme):
+        value = value.as_subclass(torch.Tensor)
+        return {"weight_scale": value[..., :1].clone(), "weight": value.clone()}
+
+    records, endpoints = _replica(2, {3: 7})
+    plans = validate_layout(records, endpoints)
+    quantizer = object.__new__(CompressedTensorsWeightQuantizer)
+    quantizer._module_scheme = Mock(return_value=object())
+    prefix = "model.layers.3" + suffix
+    gate = prefix + ".gate_up_proj" + weight_suffix
+    down = prefix + ".down_proj" + weight_suffix
+    x = torch.arange(7 * 8 * 4, dtype=torch.float32).view(7, 8, 4).as_subclass(DeviceTensor)
+    weights = [(gate, x), (down, x[:, :4]), ("model.norm.bias", torch.ones(4))]
+
+    def export(plan):
+        params = unfuse_moe_params(weights, "test", expert_export_plan=plan)
+        stream = quantizer(params, expert_export_plan=plan)
+        return plan.track_outputs(stream) if plan else stream
+
+    module = "verl.workers.qat.compressed_tensors"
+    with (
+        patch(module + "._preset_of", return_value=("MXFP8", None)),
+        patch(module + "._compress_weight", side_effect=compress) as kernel,
+    ):
+        # Create both lazy generators before consuming either of them.
+        streams = [export(plans[e]) for e in endpoints]
+        full = list(export(None))
+        assert len(full) == 7 * 3 * 2 + 1
+        kernel.reset_mock()
+        for endpoint, stream in zip(endpoints, streams, strict=True):
+            plan = plans[endpoint]
+            ids = plan.layout.local_experts[3]
+            expected = [
+                (k, v) for k, v in full if ".experts." not in k or int(k.split(".experts.")[1].split(".")[0]) in ids
+            ]
+            actual = list(stream)
+            assert [k for k, _ in actual] == [k for k, _ in expected]
+            for (_, got), (_, ref) in zip(actual, expected, strict=True):
+                assert torch.equal(got, ref)
+            assert plan.candidates == 21 and plan.selected == 3 * len(ids)
+            assert plan.emitted == {"weight": 3 * len(ids), "weight_scale": 3 * len(ids)}
+            assert not plan.fallbacks
+            if suffix != ".mlp.experts" or weight_suffix:
+                assert [call.args[0].size(0) for call in kernel.call_args_list] == [len(ids), len(ids)]
+            else:
+                assert kernel.call_count == 3 * len(ids)
+            kernel.reset_mock()
+
+
+def test_export_statistics_count_fallbacks_and_only_consumed_outputs():
+    records, endpoints = _replica(2, {1: 5})
+    plan = validate_layout(records, endpoints)[endpoints[0]]
+    for prefix in ("unmapped", "layers.1.layers.2", "layers.9"):
+        assert plan.ids_for(prefix + ".mlp.experts.gate_up_proj", 5) == range(5)
+    assert plan.ids_for("layers.1.mlp.experts.down_proj.weight", 7) == range(7)
+    assert plan.fallbacks == {"unknown_or_ambiguous_layer": 3, "expert_count_mismatch": 1}
+    assert plan.candidates == plan.selected == 37
+    assert plan.ids_for("layers.1.mlp.shared_experts.down_proj", 5) == range(5)
+    assert plan.fallbacks["unsupported_name"] == 1
+    stream = plan.track_outputs([("layers.1.mlp.experts.2.up_proj.weight", None)] * 2)
+    assert not plan.emitted
+    next(stream)
+    assert plan.emitted == {"weight": 1}
+
+
+def test_gpt_oss_stays_packed():
+    records, endpoints = _replica(2, {0: 4})
+    plan = validate_layout(records, endpoints)[endpoints[1]]
+    weight = ("model.layers.0.mlp.experts.gate_up_proj", torch.zeros(4, 8, 2))
+    assert list(unfuse_moe_params([weight], "gpt_oss", plan)) == [weight]
+    assert plan.candidates == 0
+
+
+def test_ignored_packed_weights_are_not_rewritten():
+    records, endpoints = _replica(2, {0: 4})
+    plan = validate_layout(records, endpoints)[endpoints[0]]
+    quantizer = object.__new__(CompressedTensorsWeightQuantizer)
+    quantizer._module_scheme = Mock(return_value=None)
+    item = ("model.layers.0.moe.experts.gate_up_proj.weight", torch.zeros(4, 8, 2))
+    assert list(quantizer([item], expert_export_plan=plan)) == [item]
+    assert plan.fallbacks == {"unquantized_packed": 1}
+    assert not plan.candidates
