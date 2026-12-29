@@ -97,8 +97,12 @@ def _client() -> FullyAsyncLLMServerClient:
 async def test_async_client_always_retries_aborted_even_with_legacy_partial_rollout_false(monkeypatch):
     segments = [
         TokenOutput(token_ids=[], stop_reason="aborted", extra_fields={"global_steps": 6}),
-        TokenOutput(token_ids=[101], stop_reason="abort", extra_fields={"global_steps": 7}),
-        TokenOutput(token_ids=[102], stop_reason="completed", extra_fields={"global_steps": 8}),
+        TokenOutput(
+            token_ids=[101], stop_reason="abort", extra_fields={"global_steps": 7}, aux_objects=[("v7/aa", 0, 1)]
+        ),
+        TokenOutput(
+            token_ids=[102], stop_reason="completed", extra_fields={"global_steps": 8}, aux_objects=[("v8/bb", 0, 2)]
+        ),
     ]
     prompts_seen = _install_segments(monkeypatch, segments)
     client = FullyAsyncLLMServerClient(
@@ -112,6 +116,7 @@ async def test_async_client_always_retries_aborted_even_with_legacy_partial_roll
     assert output.token_ids == [101, 102] and output.stop_reason == "completed"
     assert output.extra_fields["min_global_steps"] == 7
     assert output.extra_fields["max_global_steps"] == 8
+    assert output.aux_objects == [("v7/aa", 0, 1), ("v8/bb", 1, 2)]
 
 
 @pytest.mark.asyncio

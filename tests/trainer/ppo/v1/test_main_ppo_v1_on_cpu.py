@@ -73,7 +73,10 @@ def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_ti
     runner = _runner()
     config = OmegaConf.create(
         {
-            "transfer_queue": {"enable": False},
+            "transfer_queue": {
+                "enable": False,
+                "aux_output": {"enable_routed_experts_aux_refs": False, "enable_teacher_topk_aux_refs": False},
+            },
             "trainer": {"v1": {"trainer_mode": "sync"}},
         }
     )
@@ -95,6 +98,8 @@ def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_ti
     actor = _StreamingActor()
 
     class _Trainer:
+        aux_state = SimpleNamespace(cleanup=lambda trainer: events.append(("aux_cleanup", trainer)))
+
         def __init__(self, config):
             self.config = config
             self.logger = _Tracking()
@@ -141,5 +146,6 @@ def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_ti
         ("shutdown_remote",),
         ("ray_get", "shutdown-ref", main_ppo.STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S),
         ("ray_kill", actor),
+        ("aux_cleanup", runner.trainer),
         ("tq_close",),
     ]

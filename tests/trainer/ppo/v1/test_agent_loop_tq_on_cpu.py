@@ -13,10 +13,13 @@
 # limitations under the License.
 
 import asyncio
+import json
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
 import torch
+from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
@@ -28,6 +31,7 @@ from verl.trainer.ppo.v1.agent_loop_tq import (
     _settle_session_tasks,
     apply_greedy_sampling_params,
 )
+from verl.trainer.ppo.v1.tq_aux_output import configure_aux_object_store
 
 
 def _recording_worker(worker_id, dispatched):
@@ -169,6 +173,7 @@ class _DummyWorker:
     distillation_enabled = False
 
     def __init__(self, topk_log_probs: int):
+        self.aux_output = SimpleNamespace(enable_routed_experts_aux_refs=False, enable_teacher_topk_aux_refs=False)
         self.rollout_config = OmegaConf.create({"topk_log_probs": topk_log_probs})
         self.processor = None
         self.reward_loop_worker_handles = None
@@ -185,7 +190,9 @@ def _output(extra_fields: dict) -> AgentLoopOutput:
     )
 
 
-async def _postprocess(monkeypatch, worker: _DummyWorker, output: AgentLoopOutput, validate: bool):
+async def _postprocess(
+    monkeypatch, worker: _DummyWorker, output: AgentLoopOutput | list[AgentLoopOutput], validate: bool
+):
     captured = {}
 
     async def async_kv_batch_put(*, keys, fields, tags, partition_id):
@@ -203,6 +210,7 @@ async def test_agent_loop_tq_postprocess_stores_unpadded_rollout_topk(monkeypatc
     output = _output(
         {"response_topk_ids": [[11, 13], [12, 14]], "response_topk_log_probs": [[-0.1, -2.0], [-0.2, -1.5]]}
     )
+    output.aux_objects = None  # Explicit None survives model_dump(exclude_unset=True).
 
     fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), output, validate=False)
 
@@ -214,6 +222,139 @@ async def test_agent_loop_tq_postprocess_stores_unpadded_rollout_topk(monkeypatc
     assert ids[0].tolist() == [0, 1] and ids[4].tolist() == [0, 1]
     assert "response_topk_ids" not in fields["extra_fields"][0]
     assert fields["rollout_support_complete"][0].tolist() == [True, True, False, False, True]
+    assert "aux_objects" not in fields.keys()
+
+
+@pytest.fixture
+def aux_config(monkeypatch):
+    # The pinned CPU dependency predates AuxRef. Keep testing veRL's span boundaries there.
+    if find_spec("transfer_queue.aux_output") is None:
+
+        def from_spans(spans, seq_len):
+            return SimpleNamespace(seq_len=seq_len, to_spans=lambda: spans)
+
+        monkeypatch.setattr(agent_loop_tq.tq, "AUX_SLOT", "__aux__", raising=False)
+        monkeypatch.setattr(agent_loop_tq.tq, "AUX_TEACHER_SLOT", "__aux_teacher__", raising=False)
+        monkeypatch.setattr(agent_loop_tq.tq, "AuxRef", SimpleNamespace(from_spans=from_spans), raising=False)
+        monkeypatch.setattr(agent_loop_tq.tq, "get_aux_store", object(), raising=False)
+
+    with initialize_config_module(config_module="verl.trainer.config", version_base=None):
+        return compose(
+            config_name="ppo_trainer",
+            overrides=[
+                "actor_rollout_ref.rollout.name=vllm",
+                "actor_rollout_ref.rollout.enable_rollout_routing_replay=true",
+                "distillation.nnodes=1",
+                "distillation.n_gpus_per_node=4",
+                "distillation.distillation_loss.loss_mode=forward_kl_topk",
+                "distillation.teacher_models.teacher_model.model_path=m",
+                "transfer_queue.aux_output.enable_teacher_topk_aux_refs=true",
+                "+transfer_queue.aux_output.extra_config.hard_pin=${transfer_queue.backend.MooncakeStore.hard_pin}",
+            ],
+        )
+
+
+def test_aux_output_config_for_active_teachers(aux_config, monkeypatch):
+    aux_output = aux_config.transfer_queue.aux_output
+    tq_config = configure_aux_object_store(aux_config)
+    assert not aux_output.enable_teacher_topk_aux_refs and "aux_object_store" not in tq_config
+
+    aux_config.distillation.enabled = True
+    aux_output.enable_teacher_topk_aux_refs = True
+    with monkeypatch.context() as patch:
+        patch.delattr(agent_loop_tq.tq, "get_aux_store")
+        with pytest.raises(ImportError, match="get_aux_store"):
+            configure_aux_object_store(aux_config)
+
+    teachers = aux_config.distillation.teacher_models
+    for name, key in (("math", "math/model"), ("code", "math_model")):
+        teacher = {"key": key, "model_path": "m", "num_replicas": 1, "inference": {"name": "vllm"}}
+        OmegaConf.update(teachers, name, teacher, force_add=True)
+    with pytest.raises(ValueError, match="Duplicate AuxOutput"):
+        configure_aux_object_store(aux_config)
+
+    teachers.code.key = "code_model"
+    teachers.teacher_model.inference.name = "sglang"  # Inactive template.
+    aux_output.enable_routed_experts_aux_refs = True
+    rollout = aux_config.actor_rollout_ref.rollout
+    rollout.enable_prefix_caching = False
+    with pytest.raises(ValueError, match="enable_prefix_caching"):
+        configure_aux_object_store(aux_config)
+    rollout.enable_prefix_caching = True
+    with pytest.raises(ValueError, match="salt"):
+        configure_aux_object_store(aux_config)
+    rollout.external_kv_cache_invalidation = "salt"
+    tq_config = configure_aux_object_store(aux_config)
+    namespace = aux_output.aux_ref_namespace
+    assert rollout.prefix_cache_namespace == namespace
+    assert rollout.aux_output_role == "rollout"
+    assert teachers.math.inference.aux_output_role == teachers.code.inference.aux_output_role == "teacher"
+    assert "aux_output_config" not in teachers.teacher_model.inference.engine_kwargs.get("vllm", {})
+    student_prefix, math_prefix, code_prefix = aux_output.aux_ref_object_key_prefixes
+    student_aux = json.loads(rollout.engine_kwargs.vllm.aux_output_config)
+    teacher_aux = json.loads(teachers.math.inference.engine_kwargs.vllm.aux_output_config)
+    assert student_aux["object_key_prefix"] == student_prefix == f"verl-{namespace}"
+    assert teacher_aux["object_key_prefix"] == math_prefix == f"verl-opd-math_model-{namespace}"
+    assert code_prefix == f"verl-opd-code_model-{namespace}"
+    assert teacher_aux["return_topk_logprobs"] == aux_config.distillation.distillation_loss.topk
+    store = tq_config.aux_object_store
+    assert student_aux["object_store_extra_config"] == teacher_aux["object_store_extra_config"] == store.extra_config
+    assert store.extra_config == {"hard_pin": True}
+    assert store.restore_key_prefix == aux_output.aux_ref_restore_key_prefix
+    assert tq_config.backend == aux_config.transfer_queue.backend
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_tq_packs_aux_refs(monkeypatch, aux_config):
+    from verl.experimental.teacher_loop.teacher_manager import AsyncTeacherLLMServerManager
+
+    aux_config.distillation.enabled = True
+    aux_config.transfer_queue.aux_output.enable_routed_experts_aux_refs = True
+    aux_config.actor_rollout_ref.rollout.external_kv_cache_invalidation = "salt"
+    configure_aux_object_store(aux_config)
+
+    extra_image_tokens = 0
+
+    async def generate(*, prompt_ids, sampling_params, **kwargs):
+        assert sampling_params["prompt_logprobs"] is None
+        assert sampling_params["cache_salt"] == f"{worker.aux_output.aux_ref_namespace}:0"
+        end = len(prompt_ids) + extra_image_tokens
+        if end == 3:
+            return SimpleNamespace(aux_objects=[("teacher/bb", 0, 3)])
+        return SimpleNamespace(aux_objects=[("teacher/aa", 0, 3), ("teacher/tail-1", 3, end)])
+
+    worker = _DummyWorker(topk_log_probs=0)
+    worker.aux_output = aux_config.transfer_queue.aux_output
+    worker.distillation_enabled = True
+    worker.teacher_key = aux_config.distillation.teacher_key
+    worker.teacher_server_manager = AsyncTeacherLLMServerManager(
+        config=aux_config, teacher_client={"default": SimpleNamespace(generate=generate)}
+    )
+    first_output = _output({})
+    first_output.aux_objects = [("student/aa", 0, 3), ("student/tail-1", 3, 8)]
+    second_output = AgentLoopOutput(
+        prompt_ids=[101, 102],
+        response_ids=[11],
+        response_mask=[1],
+        num_turns=2,
+        metrics=AgentLoopMetrics(),
+        aux_objects=[("student/bb", 0, 2)],
+    )
+    fields = await _postprocess(monkeypatch, worker, [first_output, second_output], validate=False)
+    assert "aux_objects" not in fields.keys()
+    assert fields["__aux__"][0].to_spans() == [("student/aa", 0, 3), ("student/tail-1", 3, 5)]
+    assert fields["__aux__"][1].to_spans() == [("student/bb", 0, 2)]
+    teacher_refs = fields["__aux_teacher__"]
+    assert [ref.seq_len for ref in teacher_refs] == [5, 3]
+    assert teacher_refs[0].to_spans() == [("teacher/aa", 2, 3), ("teacher/tail-1", 3, 4)]
+    assert teacher_refs[1].to_spans() == [("teacher/bb", 1, 2)]
+
+    with pytest.raises(AssertionError, match="__aux__"):
+        await _postprocess(monkeypatch, worker, _output({}), validate=False)
+
+    extra_image_tokens = 2
+    with pytest.raises(AssertionError, match="AuxOutput covers"):
+        await _postprocess(monkeypatch, worker, first_output, validate=False)
 
 
 @pytest.mark.asyncio
@@ -252,10 +393,15 @@ def test_greedy_reward_baseline_does_not_request_score_centering_heads():
 
 @pytest.mark.asyncio
 async def test_agent_loop_tq_postprocess_skips_rollout_topk_on_validate(monkeypatch):
-    fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), _output({}), validate=True)
+    worker = _DummyWorker(topk_log_probs=2)
+    worker.aux_output.enable_routed_experts_aux_refs = True
+    worker.aux_output.enable_teacher_topk_aux_refs = True
+    worker.distillation_enabled = True
+    fields = await _postprocess(monkeypatch, worker, _output({}), validate=True)
 
     assert "rollout_topk_ids" not in fields.keys()
     assert "rollout_topk_log_probs" not in fields.keys()
+    assert "__aux__" not in fields.keys() and "__aux_teacher__" not in fields.keys()
 
 
 def test_successful_prompt_writes_terminal_status_after_all_sessions_and_applies_greedy_params(monkeypatch):

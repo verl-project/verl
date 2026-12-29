@@ -120,7 +120,7 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
         ):
             del previous_messages, response_logprobs, tools
             captured_messages.extend(updated_messages)
-            merge_result = SimpleNamespace(token_ids=list(runtime_token_ids) + [41, 42])
+            merge_result = SimpleNamespace(token_ids=list(runtime_token_ids) + [41, 42], removed_prefix_token_count=0)
             return merge_result, list(response_mask) + [0, 0], None
 
         loop = SimpleNamespace(

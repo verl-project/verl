@@ -53,11 +53,15 @@ class _RecordingCheckpointManager:
         self.abort_calls = 0
         self.abort_reject_requests: list[bool] = []
         self.sleep_calls = 0
+        self.backend_cls = SimpleNamespace(support_publish_weights=False)
 
     def update_weights(self, global_steps: int):
         self.events.append(f"{self.name}_update")
         self.update_calls.append(global_steps)
         return {}
+
+    def wait_for_weight_update(self):
+        self.events.append(f"{self.name}_wait")
 
     def resume_generation_replicas(self):
         self.events.append(f"{self.name}_resume")
@@ -1191,3 +1195,121 @@ def test_cached_replay_reclaims_engine_without_waiting(monkeypatch):
     trainer._wait_for_sampleable = lambda *args: pytest.fail("cached replay must not wait for live groups")
     assert trainer._wait_for_sampleable_and_switch() == {}
     assert trainer.current_mode == HybridEngineMode.TRAINER
+
+
+def test_aux_reclaim_lifecycle(monkeypatch):
+    import sys
+    from urllib.parse import quote
+
+    import transfer_queue as tq
+
+    from verl.trainer.ppo.v1.tq_aux_output import AuxTrainerState
+
+    object_store = SimpleNamespace(aux_salt_prefix=lambda root, salt: f"{root}/{quote(salt, safe='')}/")
+    monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", object_store)
+    trainer = _trainer(global_steps=4, total_training_steps=10)
+    events = trainer.events
+    monkeypatch.setattr(tq, "get_aux_store", lambda: SimpleNamespace(remove_prefix=events.append), raising=False)
+    rows = {
+        "old": {"is_prompt": True, "status": "finished", "global_steps": 1},
+        "old_0": {"is_session": True, "status": "finished"},
+        "p4": {"is_prompt": True, "status": "pending", "global_steps": 4},
+    }
+    monkeypatch.setattr(tq, "kv_list", lambda partition_id: {partition_id: rows})
+    aux_config = SimpleNamespace(
+        enable_routed_experts_aux_refs=True,
+        enable_teacher_topk_aux_refs=True,
+        aux_ref_namespace="ns",
+        aux_ref_object_key_prefixes=["student", "teacher"],
+        aux_ref_restore_key_prefix="restore/",
+    )
+
+    trainer.trainer_mode = "separate_async"
+    trainer.actor_rollout_wg = SimpleNamespace(execute_func_rank_zero=lambda fn, prefixes: fn(prefixes))
+    standalone = trainer.standalone_checkpoint_manager
+    state = AuxTrainerState(aux_config)
+    hybrid = trainer.hybrid_rollout_config
+    standalone_only = HybridRolloutSwitchConfig(enable_switch=False)
+    # Switching and asynchronous publication each keep one more version live for the pending prompt.
+    for config, publish_weights, version in ((hybrid, True, 0), (hybrid, False, 1), (standalone_only, False, 2)):
+        trainer.hybrid_rollout_config = config
+        standalone.backend_cls.support_publish_weights = publish_weights
+        state.maybe_reclaim(trainer)
+        assert events == [f"student/ns%3A{version}/", f"teacher/ns%3A{version}/"]
+        events.clear()
+
+    # Restored objects must survive until the last pre-resume row drains.
+    rows.clear()
+    trainer.global_steps = 6
+    trainer.hybrid_rollout_config = hybrid
+    standalone.backend_cls.support_publish_weights = True
+    trainer.aux_state = state
+    state.on_load_checkpoint(trainer.global_steps)
+    trainer.on_init_end()
+    assert standalone.update_calls == [6]
+    assert events == ["standalone_update", "hybrid_update", "standalone_wait"]
+
+    events.clear()
+    trainer.global_steps = 7
+    rows["old_0_0"] = {"status": "success", "global_steps": 6}
+    rows["p7"] = {"is_prompt": True, "status": "running", "global_steps": 7}
+    state.maybe_reclaim(trainer)
+    assert events == []
+    del rows["old_0_0"]
+    state.maybe_reclaim(trainer)
+    assert events == ["restore/"]
+
+    # Teacher requests can still use version 6 even with an empty queue and no pending weight update.
+    rows.clear()
+    standalone.backend_cls.support_publish_weights = False
+    state.maybe_reclaim(trainer)
+    assert events == ["restore/"]
+    trainer.global_steps = 8
+    state.maybe_reclaim(trainer)
+    assert events == ["restore/", "student/ns%3A6/", "teacher/ns%3A6/"]
+
+    events.clear()
+    trainer.llm_server_manager.get_all_servers = SimpleNamespace(remote=lambda: ["s0"])
+    trainer.llm_server_manager.remove_servers = SimpleNamespace(remote=lambda servers: events.append("remove"))
+    trainer.teacher_model_manager = SimpleNamespace(
+        abort_replicas=lambda reject_request, reset_prefix_cache: events.append(
+            ("teacher_abort", reject_request, reset_prefix_cache)
+        )
+    )
+    state.cleanup(trainer)
+    assert events == [
+        "standalone_wait",
+        "hybrid_wait",
+        "remove",
+        "standalone_abort",
+        "hybrid_abort",
+        ("teacher_abort", True, False),
+        "student/ns%3A",
+        "teacher/ns%3A",
+    ]
+
+    # Record the wait, since submitting a flush alone cannot protect the objects from deletion.
+    def ray_get(refs):
+        if isinstance(refs, list):
+            events.extend(refs)
+        return refs
+
+    monkeypatch.setattr(trainer_module.ray, "get", ray_get)
+    student_server = SimpleNamespace(flush_aux_output=SimpleNamespace(remote=lambda: "student"))
+    teacher_server = SimpleNamespace(flush_aux_output=SimpleNamespace(remote=lambda: "teacher"))
+    targets = SimpleNamespace(server_handles=[student_server])
+    sync_trainer = object.__new__(PPOTrainerSync)
+    sync_trainer.trainer_mode = "sync"
+    sync_trainer.global_steps = 1
+    sync_trainer.actor_rollout_wg = trainer.actor_rollout_wg
+    sync_trainer.llm_server_manager = SimpleNamespace(
+        get_pool_weight_transfer_targets=SimpleNamespace(remote=lambda pool: targets)
+    )
+    sync_trainer.teacher_model_manager = SimpleNamespace(server_handles={"default": [teacher_server]})
+    for free_cache_engine, expected_flushes in ((False, ["student", "teacher"]), (True, ["teacher"])):
+        events.clear()
+        sync_trainer.config = OmegaConf.create(
+            {"actor_rollout_ref": {"rollout": {"free_cache_engine": free_cache_engine}}}
+        )
+        AuxTrainerState(aux_config).maybe_reclaim(sync_trainer)
+        assert events == [*expected_flushes, "student/ns%3A0/", "teacher/ns%3A0/"]
