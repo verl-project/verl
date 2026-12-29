@@ -391,6 +391,97 @@ def test_vllm_sparse_nccl_seed_steady_and_empty_delta(monkeypatch):
     assert any(e[0] == "trainer_init" for e in events)
 
 
+@pytest.mark.parametrize("skip_seed", [False, True])
+def test_vllm_sparse_nccl_reseeds_on_replica_add_or_replace(monkeypatch, skip_seed):
+    _install_fake_vllm_weight_transfer(monkeypatch)
+    monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", lambda refs: list(refs))
+    monkeypatch.setattr(
+        "verl.checkpoint_engine.vllm_weight_transfer._broadcast_rendezvous_endpoint",
+        lambda rank: ("127.0.0.1", 29501),
+    )
+
+    class _FakeStatefulActorEngine:
+        def __init__(self):
+            self.w = torch.tensor([[10.0, 20.0], [30.0, 40.0]], dtype=torch.bfloat16)
+            self.primed = 0
+            self.delta_calls = 0
+
+        def get_per_tensor_param(self, **kwargs):
+            return iter([("w0", self.w.clone())]), None
+
+        def prime_delta_snapshots(self):
+            self.primed += 1
+
+        def get_per_tensor_param_delta_shard(self):
+            self.delta_calls += 1
+            return (
+                iter(
+                    [
+                        (
+                            [("w0", (2, 2))],
+                            "bfloat16",
+                            torch.tensor([1], dtype=torch.int64),
+                            torch.tensor([1], dtype=torch.int32),
+                            torch.tensor([99.0], dtype=torch.bfloat16),
+                            None,
+                        )
+                    ]
+                ),
+                None,
+            )
+
+    log: list = []
+    s0 = _FakeServerHandle("r0", log)
+    s1 = _FakeServerHandle("r1", log)
+    s0_new = _FakeServerHandle("r0_new", log)
+    actor = _FakeStatefulActorEngine()
+    ce = CheckpointEngineRegistry.new("vllm_sparse_nccl", bucket_size=64 << 20, is_master=True, skip_seed=skip_seed)
+
+    # Reconfiguring before step 0 runs must still respect skip_seed.
+    ce.configure_targets([s0], [2])
+    ce.configure_targets([s0_new], [2])
+    ce.configure_targets([s0], [2])
+    m0 = asyncio.run(ce.send_weights(actor, global_steps=0))
+    assert actor.primed == 1
+    assert actor.delta_calls == 0
+    if skip_seed:
+        assert m0 is None
+        assert log == []
+    else:
+        assert m0["checkpoint_engine/changed_elems"] == 4.0
+
+    # Scale up [s0] -> [s0, s1]: must force a full dense re-seed even when skip_seed=True.
+    actor.w[0, 1] = 99.0
+    ce.configure_targets([s0, s1], [2, 2])
+    m1 = asyncio.run(ce.send_weights(actor, global_steps=1))
+    assert actor.primed == 2
+    assert actor.delta_calls == 0
+    assert m1["checkpoint_engine/changed_elems"] == 4.0
+    assert m1["checkpoint_engine/changed_ratio"] == 1.0
+    assert torch.equal(ce._trainer_engine.chunks[-1][0].indices, torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+    assert torch.equal(ce._trainer_engine.chunks[-1][0].values, actor.w.view(-1))
+
+    # Scale down [s0, s1] -> [s0]: surviving replica already has latest weights, keep delta path.
+    ce.configure_targets([s0], [2])
+    m2 = asyncio.run(ce.send_weights(actor, global_steps=2))
+    assert actor.primed == 2
+    assert actor.delta_calls == 1
+    assert m2["checkpoint_engine/changed_elems"] == 1.0
+
+    # Re-joining s1 (which missed step 2) or replacing s0 -> s0_new must force a full re-seed.
+    ce.configure_targets([s0, s1], [2, 2])
+    m3 = asyncio.run(ce.send_weights(actor, global_steps=3))
+    assert actor.primed == 3
+    assert actor.delta_calls == 1
+    assert m3["checkpoint_engine/changed_elems"] == 4.0
+
+    ce.configure_targets([s0_new], [2])
+    m4 = asyncio.run(ce.send_weights(actor, global_steps=4))
+    assert actor.primed == 4
+    assert actor.delta_calls == 1
+    assert m4["checkpoint_engine/changed_elems"] == 4.0
+
+
 @pytest.mark.parametrize("transpose", [False, True])
 @pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
 def test_sparse_nccl_large_expert_seed_and_delta(monkeypatch, projection, transpose):

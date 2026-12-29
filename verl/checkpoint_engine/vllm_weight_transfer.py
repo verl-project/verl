@@ -373,6 +373,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         self._trainer_engine: Any = None
         self._weight_source: VerlEngineWeightSource | None = None
         self._shard_seeded = False
+        self._needs_full_seed = not self.skip_seed
 
     def prepare(self) -> dict[str, Any]:
         return {}
@@ -392,6 +393,9 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         )
         if sig == self._target_sig and self._client is not None:
             return
+        if self._shard_seeded and not set(sig).issubset(self._target_sig or ()):
+            self._shard_seeded = False
+            self._needs_full_seed = True
         self._shutdown_trainer_engine()
         self._client = VerlRayVLLMWeightSyncClient(server_handles, replica_world_sizes)
         self._target_sig = sig
@@ -484,7 +488,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                 _push(name, tuple(tensor.shape), torch.arange(s, e, dtype=torch.int32, device=flat.device), flat[s:e])
 
         if not self._shard_seeded:
-            if not self.skip_seed:
+            if self._needs_full_seed:
                 for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
                     tensor = tensor.detach()
                     if not tensor.is_floating_point():
@@ -507,6 +511,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                             _seed(part.name, canonical[expert, row : row + part.shape[0]])
             engine.prime_delta_snapshots()
             self._shard_seeded = True
+            self._needs_full_seed = False
         else:
             weights, _ = engine.get_per_tensor_param_delta_shard()
 
