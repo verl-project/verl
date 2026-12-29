@@ -48,6 +48,10 @@ from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_c
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
+# Bound each phase independently, leaving room for native shutdown (30s) in the runner's 60s wait.
+_KV_PREPARE_TIMEOUT_S = 17
+_KV_DISCONNECT_TIMEOUT_S = 8
+
 
 def _as_actor(cls: type["LLMServerManager"]) -> "ray.actor.ActorClass":
     """Wrap a manager class as a zero-CPU Ray actor.
@@ -117,6 +121,7 @@ class RolloutPool:
     (:attr:`disable_log_stats`, ``prometheus``) apply to this pool only."""
     server_addresses: list[str]
     server_handles: list["ray.actor.ActorHandle"]
+    shutdown_task: asyncio.Task | None = None
 
 
 class LLMServerClient:
@@ -677,9 +682,12 @@ class LLMServerManager:
 
     def _pool(self, name: str) -> RolloutPool:
         try:
-            return self._pools[name]
+            pool = self._pools[name]
         except KeyError:
             raise ValueError(f"Unknown rollout pool {name!r}. Created pools: {sorted(self._pools)}.") from None
+        if pool.shutdown_task is not None:
+            raise RuntimeError(f"Rollout pool {name!r} is shutting down")
+        return pool
 
     def _taken_ranks(self) -> set[int]:
         """Replica ranks that pools use: the recorded pools and the ones being created."""
@@ -1083,12 +1091,41 @@ class LLMServerManager:
             replicas = [replica for replica in pool.replicas if hasattr(replica, "shutdown_engines")]
             if not replicas:
                 return
+            if pool.shutdown_task is None:
+                try:
+                    self.global_load_balancer.remove_servers(pool.server_addresses)
+                except Exception:
+                    # A router plugin failure must not prevent the engines from releasing their queues.
+                    logger.warning("Failed to remove hybrid servers during shutdown", exc_info=True)
+                pool.shutdown_task = asyncio.create_task(self._shutdown_replicas(replicas))
+        # A cancelled caller must not cancel teardown or allow the pool back into rotation.
+        await asyncio.shield(pool.shutdown_task)
+
+    async def _shutdown_replicas(self, replicas: list[RolloutReplica]) -> None:
+        deadline = asyncio.get_running_loop().time() + 58  # Leave 2s for the final Ray reply.
+
+        async def attempt(replica, method, timeout, **kwargs):
             try:
-                self.global_load_balancer.remove_servers(pool.server_addresses)
-            except Exception:
-                # A router plugin failure must not prevent the engines from releasing their queues.
-                logger.warning("Failed to remove hybrid servers during shutdown", exc_info=True)
-            await self._wait_for_all([replica.shutdown_engines() for replica in replicas])
+                return await asyncio.wait_for(getattr(replica, method)(**kwargs), timeout)
+            except (Exception, asyncio.CancelledError):
+                logger.warning("%s failed for rollout replica %s", method, replica.replica_rank, exc_info=True)
+                raise
+
+        # Fence Store users before disconnecting. Each stage waits for all siblings, even on failure.
+        candidates = [r for r in replicas if hasattr(r, "prepare_kv_shutdown")]
+        try:
+            ready = await asyncio.gather(
+                *(attempt(r, "prepare_kv_shutdown", _KV_PREPARE_TIMEOUT_S) for r in candidates), return_exceptions=True
+            )
+            peers = [r for r, ok in zip(candidates, ready, strict=True) if ok is True]
+            timeout = _KV_DISCONNECT_TIMEOUT_S
+            await asyncio.gather(
+                *(attempt(r, "disconnect_kv_transfer_peers", timeout, rpc_timeout=timeout * 0.9) for r in peers),
+                return_exceptions=True,
+            )
+        finally:
+            remaining = max(1, deadline - asyncio.get_running_loop().time())
+            await self._wait_for_all([attempt(r, "shutdown_engines", remaining) for r in replicas])
 
     async def sleep_pool(self, name: str) -> None:
         """Sleep the engines of a pool: free weight and KV cache device memory."""

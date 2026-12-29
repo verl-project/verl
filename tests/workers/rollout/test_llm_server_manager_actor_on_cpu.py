@@ -496,6 +496,99 @@ def test_shutdown_rollout_engines_waits_for_siblings_and_leaves_training_workers
     assert not first.calls and not second.calls
 
 
+@pytest.mark.parametrize("failure", [None, "prepare", "prepare_timeout", "cancel", "disconnect", "timeout"])
+def test_shutdown_waits_for_kv_peers_before_closing_any_engine(in_process_manager, failure, caplog, monkeypatch):
+    manager = in_process_manager
+    _record_pool(manager, manager.HYBRID_POOL)
+    replicas = manager._pools[manager.HYBRID_POOL].replicas
+    events = []
+
+    monkeypatch.setattr(llm_server, "_KV_PREPARE_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(llm_server, "_KV_DISCONNECT_TIMEOUT_S", 0.1)
+
+    async def prepare(rank):
+        await asyncio.sleep(0)
+        events.append(("drain", rank))
+        if rank == 0 and failure == "prepare_timeout":
+            await asyncio.Event().wait()
+        if rank == 0 and failure == "cancel":
+            raise asyncio.CancelledError
+        if rank == 0 and failure == "prepare":
+            raise RuntimeError("drain failed")
+        return True
+
+    async def disconnect(rank, rpc_timeout):
+        assert 0 < rpc_timeout < llm_server._KV_DISCONNECT_TIMEOUT_S
+        if rank == 0 and failure == "timeout":
+            await asyncio.Event().wait()
+        if rank == 0 and failure == "disconnect":
+            raise RuntimeError("peer failed")
+        await asyncio.sleep(0)
+        events.append(("disconnect", rank))
+
+    async def close(rank):
+        events.append(("shutdown", rank))
+
+    for rank, replica in enumerate(replicas):
+        replica.prepare_kv_shutdown = lambda i=rank: prepare(i)
+        replica.disconnect_kv_transfer_peers = lambda rpc_timeout, i=rank: disconnect(i, rpc_timeout)
+        replica.shutdown_engines = lambda i=rank: close(i)
+
+    async def shutdown_twice():
+        await asyncio.wait_for(
+            asyncio.gather(manager.shutdown_rollout_engines(), manager.shutdown_rollout_engines()), 2
+        )
+
+    asyncio.run(shutdown_twice())
+    assert sorted(events[:2]) == [("drain", 0), ("drain", 1)]
+    assert sorted(events[2:-2]) == ([("disconnect", 1)] if failure else [("disconnect", 0), ("disconnect", 1)])
+    assert sorted(events[-2:]) == [("shutdown", 0), ("shutdown", 1)]
+    if failure:
+        method = "disconnect_kv_transfer_peers" if failure in ("disconnect", "timeout") else "prepare_kv_shutdown"
+        assert f"{method} failed for rollout replica 0" in caplog.text
+
+
+def test_cancelled_shutdown_waiter_cannot_reenable_hybrid_pool(in_process_manager):
+    manager = in_process_manager
+    _record_pool(manager, manager.HYBRID_POOL, size=1)
+    replica = manager._pools[manager.HYBRID_POOL].replicas[0]
+
+    async def main():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def close():
+            entered.set()
+            await release.wait()
+
+        replica.shutdown_engines = AsyncMock(side_effect=close)
+        waiter = asyncio.create_task(manager.shutdown_rollout_engines())
+        await asyncio.wait_for(entered.wait(), 2)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await manager.enable_pool(manager.HYBRID_POOL)
+        release.set()
+        await manager.shutdown_rollout_engines()
+        replica.shutdown_engines.assert_awaited_once()
+        assert manager.global_load_balancer.get_all_servers() == []
+
+    asyncio.run(main())
+
+
+def test_shutdown_reports_each_failed_replica(in_process_manager, caplog):
+    manager = in_process_manager
+    _record_pool(manager, manager.HYBRID_POOL)
+    first, second = manager._pools[manager.HYBRID_POOL].replicas
+    first.shutdown_engines = AsyncMock(side_effect=RuntimeError("first failure"))
+    second.shutdown_engines = AsyncMock(side_effect=RuntimeError("second failure"))
+    with pytest.raises(RuntimeError, match="first failure"):
+        asyncio.run(manager.shutdown_rollout_engines())
+    for rank in (0, 1):
+        assert f"shutdown_engines failed for rollout replica {rank}" in caplog.text
+
+
 def test_shutdown_still_closes_engines_when_router_fails(in_process_manager):
     manager = in_process_manager
     _record_pool(manager, manager.HYBRID_POOL, size=1)
