@@ -20,7 +20,6 @@ import logging
 import os
 from typing import Any
 
-import numpy as np
 import ray
 import torch
 import transfer_queue as tq
@@ -33,7 +32,7 @@ from verl.experimental.agent_loop import (
     get_trajectory_info,
 )
 from verl.trainer.ppo.v1 import tq_schema
-from verl.utils.aux_output import clip_aux_spans
+from verl.trainer.ppo.v1.tq_aux_output import pack_agent_aux_refs
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
@@ -218,36 +217,20 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
         await self._compute_score(outputs, kwargs=kwargs)
 
+        teacher_kwargs = {}
+        if self.aux_output.enable_teacher_topk_aux_refs and not validate:
+            teacher_kwargs["cache_salt"] = f"{self.aux_output.aux_ref_namespace}:{int(kwargs['global_steps']) - 1}"
+
         final_output = outputs[-1]
-        enable_rollout_aux_refs = self.aux_output.enable_routed_experts_aux_refs and not validate
-        enable_teacher_aux_refs = self.aux_output.enable_teacher_topk_aux_refs and not validate
-        teacher_aux_spans_per_output: list[list] = []
-        if enable_teacher_aux_refs:
-            teacher_routing_key = kwargs.get(self.teacher_key)
-            if isinstance(teacher_routing_key, (np.ndarray, np.generic, torch.Tensor)):
-                teacher_routing_key = teacher_routing_key.item()
-            teacher_cache_salt = f"{self.aux_output.aux_ref_namespace}:{int(kwargs['global_steps']) - 1}"
-            teacher_aux_spans_per_output = await asyncio.gather(
-                *[
-                    self.teacher_server_manager.compute_teacher_logprobs_single(
-                        sequence_ids=item.prompt_ids + item.response_ids,
-                        multi_modal_data=item.multi_modal_data,
-                        mm_processor_kwargs=item.mm_processor_kwargs,
-                        mm_processor_output=item.mm_processor_output,
-                        routing_key=teacher_routing_key,
-                        cache_salt=teacher_cache_salt,
-                    )
-                    for item in outputs
-                ]
-            )
-        else:
-            await self._compute_teacher_logprobs(
-                final_output,
-                prompt_ids=final_output.prompt_ids,
-                response_ids=final_output.response_ids,
-                validate=validate,
-                sample_kwargs=kwargs,
-            )
+        # TODO: Support output:list[AgentLoopOutput]
+        await self._compute_teacher_logprobs(
+            final_output,
+            prompt_ids=final_output.prompt_ids,
+            response_ids=final_output.response_ids,
+            validate=validate,
+            sample_kwargs=kwargs,
+            **teacher_kwargs,
+        )
 
         if final_output.reward_score is not None:
             for output in outputs[:-1]:
@@ -268,6 +251,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             field = output.as_dict()
+            pack_agent_aux_refs(field, output, self.aux_output, uid=uid, session_id=session_id, validate=validate)
             field.update(kwargs)
             # do not store raw image/video
             field.pop("multi_modal_data", None)
@@ -278,23 +262,12 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             field["multi_modal_inputs"] = multi_modal_inputs
             fields.append(field)
             prompt_len, response_len = field["prompts"].size(0), field["responses"].size(0)
-            seq_len = prompt_len + response_len
-            if enable_rollout_aux_refs:
-                assert output.aux_objects, f"Missing {tq.AUX_SLOT} in session {uid}_{session_id}"
-                rollout_aux_spans = clip_aux_spans(output.aux_objects, seq_len)
-                field[tq.AUX_SLOT] = tq.AuxRef.from_spans(rollout_aux_spans, seq_len=seq_len)
-            if enable_teacher_aux_refs:
-                # Each response token is predicted by the preceding input row.
-                teacher_aux_spans = clip_aux_spans(
-                    teacher_aux_spans_per_output[i], end=seq_len - 1, start=max(prompt_len - 1, 0)
-                )
-                field[tq.AUX_TEACHER_SLOT] = tq.AuxRef.from_spans(teacher_aux_spans, seq_len=seq_len)
             tags.append(
                 {
                     "status": "success",
                     "prompt_len": prompt_len,
                     "response_len": response_len,
-                    "seq_len": seq_len,
+                    "seq_len": prompt_len + response_len,
                     # These tags are used for off-policy staleness control, if a trajectory
                     # spans too many global steps, we need to filter it out.
                     # global_steps: which global steps this sample is from dataloader

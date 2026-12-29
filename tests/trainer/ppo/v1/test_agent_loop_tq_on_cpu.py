@@ -190,9 +190,7 @@ def _output(extra_fields: dict) -> AgentLoopOutput:
     )
 
 
-async def _postprocess(
-    monkeypatch, worker: _DummyWorker, output: AgentLoopOutput | list[AgentLoopOutput], validate: bool
-):
+async def _postprocess(monkeypatch, worker: _DummyWorker, output: AgentLoopOutput, validate: bool):
     captured = {}
 
     async def async_kv_batch_put(*, keys, fields, tags, partition_id):
@@ -210,7 +208,6 @@ async def test_agent_loop_tq_postprocess_stores_unpadded_rollout_topk(monkeypatc
     output = _output(
         {"response_topk_ids": [[11, 13], [12, 14]], "response_topk_log_probs": [[-0.1, -2.0], [-0.2, -1.5]]}
     )
-    output.aux_objects = None  # Explicit None survives model_dump(exclude_unset=True).
 
     fields = await _postprocess(monkeypatch, _DummyWorker(topk_log_probs=2), output, validate=False)
 
@@ -222,7 +219,6 @@ async def test_agent_loop_tq_postprocess_stores_unpadded_rollout_topk(monkeypatc
     assert ids[0].tolist() == [0, 1] and ids[4].tolist() == [0, 1]
     assert "response_topk_ids" not in fields["extra_fields"][0]
     assert fields["rollout_support_complete"][0].tolist() == [True, True, False, False, True]
-    assert "aux_objects" not in fields.keys()
 
 
 @pytest.fixture
@@ -319,8 +315,6 @@ async def test_agent_loop_tq_packs_aux_refs(monkeypatch, aux_config):
         assert sampling_params["prompt_logprobs"] is None
         assert sampling_params["cache_salt"] == f"{worker.aux_output.aux_ref_namespace}:0"
         end = len(prompt_ids) + extra_image_tokens
-        if end == 3:
-            return SimpleNamespace(aux_objects=[("teacher/bb", 0, 3)])
         return SimpleNamespace(aux_objects=[("teacher/aa", 0, 3), ("teacher/tail-1", 3, end)])
 
     worker = _DummyWorker(topk_log_probs=0)
@@ -330,31 +324,23 @@ async def test_agent_loop_tq_packs_aux_refs(monkeypatch, aux_config):
     worker.teacher_server_manager = AsyncTeacherLLMServerManager(
         config=aux_config, teacher_client={"default": SimpleNamespace(generate=generate)}
     )
-    first_output = _output({})
-    first_output.aux_objects = [("student/aa", 0, 3), ("student/tail-1", 3, 8)]
-    second_output = AgentLoopOutput(
-        prompt_ids=[101, 102],
-        response_ids=[11],
-        response_mask=[1],
-        num_turns=2,
-        metrics=AgentLoopMetrics(),
-        aux_objects=[("student/bb", 0, 2)],
-    )
-    fields = await _postprocess(monkeypatch, worker, [first_output, second_output], validate=False)
-    assert "aux_objects" not in fields.keys()
+    output = _output({"teacher_aux_objects": "custom field"})
+    output.aux_objects = [("student/aa", 0, 3), ("student/tail-1", 3, 8)]
+    fields = await _postprocess(monkeypatch, worker, output, validate=False)
+    assert "aux_objects" not in fields.keys() and "teacher_aux_objects" not in fields.keys()
+    assert fields["extra_fields"][0]["teacher_aux_objects"] == "custom field"
     assert fields["__aux__"][0].to_spans() == [("student/aa", 0, 3), ("student/tail-1", 3, 5)]
-    assert fields["__aux__"][1].to_spans() == [("student/bb", 0, 2)]
-    teacher_refs = fields["__aux_teacher__"]
-    assert [ref.seq_len for ref in teacher_refs] == [5, 3]
-    assert teacher_refs[0].to_spans() == [("teacher/aa", 2, 3), ("teacher/tail-1", 3, 4)]
-    assert teacher_refs[1].to_spans() == [("teacher/bb", 1, 2)]
+    assert "teacher_ids" not in fields.keys() and "teacher_logprobs" not in fields.keys()
+    teacher_ref = fields["__aux_teacher__"][0]
+    assert teacher_ref.seq_len == 5
+    assert teacher_ref.to_spans() == [("teacher/aa", 2, 3), ("teacher/tail-1", 3, 4)]
 
     with pytest.raises(AssertionError, match="__aux__"):
         await _postprocess(monkeypatch, worker, _output({}), validate=False)
 
     extra_image_tokens = 2
     with pytest.raises(AssertionError, match="AuxOutput covers"):
-        await _postprocess(monkeypatch, worker, first_output, validate=False)
+        await _postprocess(monkeypatch, worker, output, validate=False)
 
 
 @pytest.mark.asyncio

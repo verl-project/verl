@@ -147,10 +147,10 @@ class PPOTrainer(ABC):
         aux_output = config.transfer_queue.aux_output
         if aux_output.enable_routed_experts_aux_refs or aux_output.enable_teacher_topk_aux_refs:
             self.aux_state = AuxTrainerState(aux_output)
-        # Cleanup may run before _setup finishes creating these resources.
-        self.actor_rollout_wg: RayWorkerGroup | None = None
-        self.checkpoint_manager: CheckpointEngineManager | None = None
-        self.teacher_model_manager: MultiTeacherModelManager | None = None
+            # Cleanup may run before _setup finishes creating these resources.
+            self.actor_rollout_wg: RayWorkerGroup | None = None
+            self.checkpoint_manager: CheckpointEngineManager | None = None
+            self.teacher_model_manager: MultiTeacherModelManager | None = None
         self.checkpoint_callback = build_checkpoint_callback(config)
         self.use_critic = need_critic(self.config)
         self.use_reference_policy = need_reference_policy(self.config)

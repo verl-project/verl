@@ -78,7 +78,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             )
 
         super().__init__(config)
-        self.standalone_checkpoint_manager: CheckpointEngineManager | None = None
+        if self.aux_state is not None:
+            self.standalone_checkpoint_manager: CheckpointEngineManager | None = None
 
         # Hybrid replicas on the training GPUs exist only to be lent to generation
         # between steps: without enable_switch they would sleep through all

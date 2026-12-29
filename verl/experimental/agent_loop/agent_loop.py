@@ -41,7 +41,7 @@ import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
 from PIL import Image
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
@@ -100,8 +100,10 @@ class AgentLoopOutput(BaseModel):
     """Log probabilities for the response tokens."""
     routed_experts: Optional[Any] = None
     """Routed experts for the total tokens."""
-    aux_objects: Optional[list[AuxSpan]] = None
+    aux_objects: Optional[list[AuxSpan]] = Field(default=None, exclude=True)
     """Auxiliary object-store spans for routed experts."""
+    teacher_aux_objects: Optional[list[AuxSpan]] = Field(default=None, exclude=True)
+    """Auxiliary object-store spans for teacher top-k predictions."""
     multi_modal_data: Optional[dict[str, Any]] = None
     """Multi-modal data for multi-modal tools."""
     reward_score: Optional[float] = None
@@ -120,7 +122,7 @@ class AgentLoopOutput(BaseModel):
 
     def as_dict(self) -> dict[str, Any]:
         """Convert agent loop output to a dictionary."""
-        output = self.model_dump(exclude_unset=True, exclude={"aux_objects"})
+        output = self.model_dump(exclude_unset=True)
 
         output["prompts"] = torch.tensor(output.pop("prompt_ids"), dtype=torch.int64)
         output["responses"] = torch.tensor(output.pop("response_ids"), dtype=torch.int64)
@@ -1158,6 +1160,8 @@ class AgentLoopWorker:
         response_ids: list[int],
         validate: bool,
         sample_kwargs: Optional[dict[str, Any]] = None,
+        *,
+        cache_salt: Optional[str] = None,
     ) -> None:
         """Compute teacher logprobs for single sample."""
         if self.distillation_enabled and not validate:
@@ -1167,13 +1171,19 @@ class AgentLoopWorker:
                 if routing_value is not None:
                     # Non-tensor batch values arrive as 0-d numpy objects / arrays; normalize to Python.
                     routing_key = routing_value.item() if hasattr(routing_value, "item") else routing_value
-            teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+            teacher_kwargs = {"cache_salt": cache_salt} if cache_salt is not None else {}
+            teacher_output = await self.teacher_server_manager.compute_teacher_logprobs_single(
                 sequence_ids=prompt_ids + response_ids,
                 multi_modal_data=output.multi_modal_data,
                 mm_processor_kwargs=output.mm_processor_kwargs,
                 mm_processor_output=getattr(output, "mm_processor_output", None),
                 routing_key=routing_key,
+                **teacher_kwargs,
             )
+            if cache_salt is not None and isinstance(teacher_output, list):
+                output.teacher_aux_objects = teacher_output
+                return
+            teacher_ids, teacher_logprobs = teacher_output
             output.extra_fields["teacher_ids"] = teacher_ids
             output.extra_fields["teacher_logprobs"] = teacher_logprobs
 

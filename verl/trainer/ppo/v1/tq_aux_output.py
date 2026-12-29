@@ -19,17 +19,19 @@ import logging
 import os
 import re
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import ray
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 from verl.trainer.ppo.v1 import tq_schema
+from verl.utils.aux_output import clip_aux_spans
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.llm_server import LLMServerManager
 
 if TYPE_CHECKING:
+    from verl.experimental.agent_loop import AgentLoopOutput
     from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
 logger = logging.getLogger(__name__)
@@ -123,6 +125,27 @@ def configure_aux_object_store(config: DictConfig) -> DictConfig:
     aux_output.aux_ref_object_key_prefixes = object_key_prefixes
     aux_output.aux_ref_restore_key_prefix = restore_prefix
     return tq_config
+
+
+def pack_agent_aux_refs(
+    field: dict[str, Any], output: AgentLoopOutput, aux_output: DictConfig, *, uid: str, session_id: int, validate: bool
+) -> None:
+    """Pack the auxiliary spans belonging to this trajectory into TransferQueue references."""
+    if validate or not (aux_output.enable_routed_experts_aux_refs or aux_output.enable_teacher_topk_aux_refs):
+        return
+
+    import transfer_queue as tq
+
+    prompt_len = len(output.prompt_ids)
+    seq_len = prompt_len + len(output.response_ids)
+    if aux_output.enable_routed_experts_aux_refs:
+        assert output.aux_objects, f"Missing {tq.AUX_SLOT} in session {uid}_{session_id}"
+        spans = clip_aux_spans(output.aux_objects, seq_len)
+        field[tq.AUX_SLOT] = tq.AuxRef.from_spans(spans, seq_len=seq_len)
+    if aux_output.enable_teacher_topk_aux_refs and output.teacher_aux_objects is not None:
+        # Each response token is predicted by the preceding input row.
+        spans = clip_aux_spans(output.teacher_aux_objects, end=seq_len - 1, start=max(prompt_len - 1, 0))
+        field[tq.AUX_TEACHER_SLOT] = tq.AuxRef.from_spans(spans, seq_len=seq_len)
 
 
 def reclaim_aux_prefixes(prefixes: list[str]) -> None:

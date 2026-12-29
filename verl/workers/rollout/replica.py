@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 
 import ray
 from omegaconf import DictConfig
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from ray.actor import ActorHandle
 from ray.util.placement_group import remove_placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
@@ -83,7 +83,7 @@ class TokenOutput(BaseModel):
     """logprobs of response token ids"""
     routed_experts: Optional[Any] = None
     """routed experts of response token ids"""
-    aux_objects: Optional[list[AuxSpan]] = None
+    aux_objects: Optional[list[AuxSpan]] = Field(default=None, exclude=True)
     """auxiliary object-store spans for routed experts"""
     stop_reason: Optional[str] = None
     """stop reason: 'completed', 'length', 'aborted', or None for unknown"""
