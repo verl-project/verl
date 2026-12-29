@@ -255,6 +255,9 @@ class vLLMHttpServer(BaseRolloutHttpServer):
 
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
+        if self._server_address:
+            # Propagate the node IP to non-Ray MP WorkerProcs so direct sharded_p2p binds ZMQ on a reachable IP.
+            os.environ.setdefault("VERL_ZMQ_IP", self._server_address)
         self._server_port = None
 
         # used for controlling vllm server profiler
@@ -346,6 +349,21 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             args=args,
             kwargs=kwargs,
         )
+
+    async def _dispatch_sharded_p2p(
+        self,
+        op: str,
+        payload: dict[str, Any],
+    ) -> list[dict[str, Any] | None]:
+        raw_results = await self.collective_rpc("sharded_p2p_rpc", args=(op, payload))
+        results: list[dict[str, Any] | None] = []
+        for worker_idx, item in enumerate(raw_results):
+            if not item["ok"]:
+                raise RuntimeError(
+                    f"vLLM sharded_p2p_rpc(op={op!r}) failed on worker {worker_idx}: {item.get('error')}"
+                )
+            results.append(item.get("result"))
+        return results
 
     async def init_weight_transfer_engine(self, init_info: dict[str, Any]):
         """Initialize vLLM's native weight transfer engine across all workers."""
@@ -503,6 +521,11 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                 args["served_model_name"] = served_model_name
 
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
+            if (
+                "per_request_spec_decode_metrics" in inspect.signature(AsyncEngineArgs).parameters
+                and "per-request-spec-decode-metrics" not in args
+            ):
+                args.setdefault("per_request_spec_decode_metrics", "summary")
             args["speculative_config"] = build_mtp_speculative_config(
                 self.config.mtp.method,
                 self.config.mtp.num_speculative_tokens,
@@ -935,18 +958,15 @@ class vLLMHttpServer(BaseRolloutHttpServer):
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            spec_decode_stats = getattr(final_res.metrics, "request_spec_decode_stats", None)
-            if spec_decode_stats is None:
-                if not self._warned_missing_spec_decode_stats:
-                    logger.warning(
-                        "vLLM MTP rollout metrics do not include request_spec_decode_stats; "
-                        "speculative decoding acceptance metrics will be skipped."
-                    )
-                    self._warned_missing_spec_decode_stats = True
-            else:
-                extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
-                extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
-                extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
+            stats = getattr(final_res.outputs[0], "spec_decode_metrics", None)
+            if stats is not None:
+                summary = stats.to_dict()
+                extra_fields["spec_num_draft_tokens"] = summary["num_draft_tokens"]
+                extra_fields["spec_num_accepted_tokens"] = summary["num_accepted_draft_tokens"]
+                extra_fields["spec_num_verify_steps"] = summary["num_spec_steps"]
+            elif stop_reason != "aborted" and not self._warned_missing_spec_decode_stats:
+                logger.warning("vLLM returned no per-request speculative decoding statistics.")
+                self._warned_missing_spec_decode_stats = True
         output = TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
@@ -1819,13 +1839,18 @@ class vLLMReplica(RolloutReplica):
             **get_platform().rollout_env_vars(),
         }
 
+    def supports_direct_sharded_p2p(self) -> bool:
+        """Ordinary vLLM replicas handle sharded_p2p directly inside WorkerProc without CEWorker/ServerAdapter."""
+        config = getattr(self, "config", None)
+        return not bool(getattr(getattr(config, "disaggregation", None), "enabled", False))
+
     def supports_server_driven_weight_sync(self) -> bool:
-        """Ordinary vLLM replicas run native weight transfers directly on server actors without CEWorkers."""
+        """Ordinary vLLM replicas run native and direct sharded_p2p transfers on server actors without CEWorkers."""
         config = getattr(self, "config", None)
         if bool(getattr(getattr(config, "disaggregation", None), "enabled", False)):
             return False
         ce_backend = getattr(getattr(config, "checkpoint_engine", None), "backend", None)
-        return ce_backend in VLLM_NATIVE_BACKEND_NAMES
+        return ce_backend in VLLM_NATIVE_BACKEND_NAMES or ce_backend == "sharded_p2p"
 
     async def launch_servers(self):
         """Launch http server in each node."""

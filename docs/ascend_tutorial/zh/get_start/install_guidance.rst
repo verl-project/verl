@@ -108,7 +108,9 @@ vLLM 与 SGLang 的依赖组合应分别安装在独立环境中。
 1. Docker镜像获取、构建和使用
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-推荐优先使用 `quay.io/ascend/verl <https://quay.io/repository/ascend/verl?tab=tags&tag=latest>`_ 提供的已有镜像，以减少环境配置和依赖安装工作。
+建议根据硬件型号选择 Quay.io 上的 `最新每日构建镜像 <https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:latest->`_。
+如需指定日期或版本的镜像，可查看 `按日期归档的镜像 <https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:nightly->`_\ （保留 30 天）或 `全部标签 <https://quay.io/repository/ascend/verl?tab=tags>`_。
+
 如需自定义环境，也可以根据Dockerfile自行构建镜像。镜像获取、构建和使用方法请参照
 `昇腾镜像说明 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/dockerfile_build_guidance.html>`_\ 。
 

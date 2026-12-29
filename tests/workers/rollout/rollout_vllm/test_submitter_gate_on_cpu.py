@@ -39,7 +39,7 @@ pytest.importorskip("vllm")
 from vllm.logprobs import Logprob
 from vllm.sampling_params import RequestOutputKind
 
-from verl.workers.config import RolloutConfig
+from verl.workers.config import MtpConfig, RolloutConfig
 from verl.workers.rollout.vllm import vllm_async_server
 
 
@@ -370,6 +370,20 @@ def _request_output(token_ids, rows=None, *, finish_reason="stop"):
         token_ids=token_ids, logprobs=rows, finish_reason=finish_reason, routed_experts=None, num_preempted=0
     )
     return SimpleNamespace(outputs=[completion], num_cached_tokens=0, prompt_logprobs=None)
+
+
+def test_generate_forwards_spec_decode_metrics(monkeypatch):
+    result = _request_output([5, 9, 7])
+    result.outputs[0].spec_decode_metrics = SimpleNamespace(
+        to_dict=lambda: {"num_draft_tokens": 3, "num_accepted_draft_tokens": 1, "num_spec_steps": 2}
+    )
+    server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [result])
+    server.config = RolloutConfig(name="vllm", max_model_len=64, mtp=MtpConfig(enable=True, enable_rollout=True))
+
+    output = asyncio.run(server.generate([1, 2, 3], {"max_tokens": 3}, "r"))
+    assert output.extra_fields["spec_num_draft_tokens"] == 3
+    assert output.extra_fields["spec_num_accepted_tokens"] == 1
+    assert output.extra_fields["spec_num_verify_steps"] == 2
 
 
 @pytest.mark.parametrize(("finish_reason", "stop_reason"), [("stop", "completed"), ("length", "length")])

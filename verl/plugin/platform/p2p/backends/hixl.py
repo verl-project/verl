@@ -42,23 +42,28 @@ Key HIXL runtime contracts (verified on Ascend NPU):
 from __future__ import annotations
 
 import asyncio
+import base64
 import concurrent.futures
+import functools
 import json
 import logging
 import os
 import random
 import socket
+import sys
+import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
-from typing import Any, Literal, Optional, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal, Optional, Sequence
 
 import hixl
 import torch
 
 from ..base import MemHandle, P2PBackendRegistry, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
-from ..utils import _select_npu_roce_nic_and_ip
+from ..utils import _resolve_npu_device_ids, _select_npu_roce_nic_and_ip
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +76,304 @@ _CANN_HIXL_PARAM_INVALID = 103900
 _CANN_HIXL_FAILED = 503900
 _HIXL_AUTO_PORT_MAX_RETRIES = 5
 _DEFAULT_HOST_ROCE_NET_INSTANCE_ID = "cluster_0"
+_SAME_NPU_IPC_ENV = "VERL_P2P_HIXL_SAME_NPU_IPC"
+# Fast-poll window for short transfers before backing off to 0.5ms sleeps (avoids Linux epoll 1ms quantization).
+_FAST_POLL_WINDOW_S = 0.002
+_IPC_HANDSHAKE_MAX_TIMEOUT_S = 10.0
+_IPC_MSG_MAX_BYTES = 16384
+
+
+def _same_npu_ipc_enabled(override: Optional[bool] = None) -> bool:
+    if override is not None:
+        return bool(override)
+    raw = os.environ.get(_SAME_NPU_IPC_ENV, "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+@functools.lru_cache(maxsize=1)
+def _local_node_id() -> Optional[str]:
+    """Stable host + IPC/abstract-UDS namespace identity, or None if unavailable."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
+            boot_id = f.read().strip()
+    except OSError:
+        return None
+    if not boot_id:
+        return None
+    parts = [boot_id]
+    for ns in ("ipc", "net"):
+        with suppress(OSError):
+            parts.append(os.readlink(f"/proc/self/ns/{ns}"))
+    return ":".join(parts)
+
+
+def _decode_b64_field(entry: dict[str, Any], key: str) -> bytes:
+    raw = entry.get(key)
+    if not isinstance(raw, str):
+        raise ValueError(f"HIXL IPC descriptor missing str field {key!r}")
+    try:
+        return base64.b64decode(raw, validate=True)
+    except ValueError as exc:
+        raise ValueError(f"HIXL IPC descriptor field {key!r} is not valid base64") from exc
+
+
+@dataclass(frozen=True)
+class _IpcDescriptor:
+    """One-shot ``torch_npu`` IPC descriptor returned on demand for a single importer open."""
+
+    nbytes: int
+    tensor_offset: int
+    handle: bytes
+    storage_size_bytes: int
+    storage_offset_bytes: int
+    ref_counter_handle: bytes
+    ref_counter_offset: int
+    event_handle: bytes
+    event_sync_required: bool
+
+
+def _parse_ipc_phy_devs(raw: Any) -> dict[int, int]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("HIXL connect_info field 'ipc_phy_devs' must be a JSON object")
+    out: dict[int, int] = {}
+    for dev_str, phy_id in raw.items():
+        try:
+            dev_id = int(dev_str)
+        except ValueError as exc:
+            raise ValueError(f"HIXL connect_info 'ipc_phy_devs' key {dev_str!r} is not an integer") from exc
+        if dev_id < 0 or type(phy_id) is not int or phy_id < 0:
+            raise ValueError(f"HIXL connect_info 'ipc_phy_devs' invalid mapping {dev_str!r}: {phy_id!r}")
+        out[dev_id] = phy_id
+    return out
+
+
+def _parse_ipc_descriptor(entry: Any, expected_nbytes: int) -> _IpcDescriptor:
+    if not isinstance(entry, dict):
+        raise ValueError("HIXL IPC descriptor must be a JSON object")
+    for int_key in ("tensor_offset", "storage_size_bytes", "storage_offset_bytes", "ref_counter_offset"):
+        if type(entry.get(int_key)) is not int:
+            raise ValueError(f"HIXL IPC descriptor missing int field {int_key!r}")
+    if type(entry.get("event_sync_required")) is not bool:
+        raise ValueError("HIXL IPC descriptor missing bool field 'event_sync_required'")
+    tensor_offset = entry["tensor_offset"]
+    storage_size = entry["storage_size_bytes"]
+    storage_offset = entry["storage_offset_bytes"]
+    ref_offset = entry["ref_counter_offset"]
+    if (
+        expected_nbytes <= 0
+        or tensor_offset < 0
+        or storage_size <= 0
+        or storage_offset < 0
+        or ref_offset < 0
+        or tensor_offset + expected_nbytes > storage_size
+    ):
+        raise ValueError("HIXL IPC descriptor has invalid bounds")
+    handle = _decode_b64_field(entry, "handle_b64")
+    if not handle:
+        raise ValueError("HIXL IPC descriptor has empty handle")
+    return _IpcDescriptor(
+        nbytes=expected_nbytes,
+        tensor_offset=tensor_offset,
+        handle=handle,
+        storage_size_bytes=storage_size,
+        storage_offset_bytes=storage_offset,
+        ref_counter_handle=_decode_b64_field(entry, "ref_counter_handle_b64"),
+        ref_counter_offset=ref_offset,
+        event_handle=_decode_b64_field(entry, "event_handle_b64"),
+        event_sync_required=entry["event_sync_required"],
+    )
+
+
+def _uds_addr(spec: str) -> str:
+    return "\0" + spec[1:] if spec.startswith("@") else spec
+
+
+def _make_ipc_sock_spec(instance_id: str) -> str:
+    if sys.platform == "linux":
+        return f"@verl-hixl-ipc-{instance_id}"
+    return os.path.join(tempfile.gettempdir(), f"verl-hixl-ipc-{instance_id[:16]}.sock")
+
+
+def _recv_json_line(conn: socket.socket) -> dict[str, Any]:
+    buf = bytearray()
+    while len(buf) < _IPC_MSG_MAX_BYTES:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        nl = chunk.find(b"\n")
+        if nl >= 0:
+            buf.extend(chunk[:nl])
+            break
+        buf.extend(chunk)
+    if not buf:
+        raise RuntimeError("empty IPC handshake message")
+    msg = json.loads(buf.decode("utf-8"))
+    if not isinstance(msg, dict):
+        raise ValueError("IPC handshake message must be a JSON object")
+    return msg
+
+
+class _NpuIpcServer:
+    """Tiny local UDS responder that exports one fresh ``_share_npu_()`` token per importer open.
+
+    ``torch_npu``'s ``_share_npu_()`` initializes a per-export ref-counter to 1 which is decremented
+    once when the imported storage is destroyed. Exporting on demand per consumer avoids both
+    zero-consumer HBM limbo leaks (e.g. trainer staging buffers or disaggregated mode) and
+    multi-consumer / reconnect ref-counter underflow.
+    """
+
+    def __init__(
+        self,
+        instance_id: str,
+        export_fn: Callable[[int, int], dict[str, Any]],
+    ) -> None:
+        self._instance_id = instance_id
+        self._export_fn = export_fn
+        self.sock_spec = _make_ipc_sock_spec(instance_id)
+        self._addr = _uds_addr(self.sock_spec)
+        if not self.sock_spec.startswith("@"):
+            with suppress(OSError):
+                os.unlink(self.sock_spec)
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self._sock.bind(self._addr)
+            self._sock.listen(16)
+            self._sock.settimeout(1.0)
+        except Exception:
+            self._sock.close()
+            if not self.sock_spec.startswith("@"):
+                with suppress(OSError):
+                    os.unlink(self.sock_spec)
+            raise
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._serve,
+            name=f"verl-hixl-ipc-{instance_id[:8]}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                if self._stop.is_set():
+                    break
+                try:
+                    conn.settimeout(5.0)
+                    req = _recv_json_line(conn)
+                    if (
+                        req.get("instance_id") != self._instance_id
+                        or type(req.get("addr")) is not int
+                        or type(req.get("nbytes")) is not int
+                    ):
+                        resp: dict[str, Any] = {"status": "error", "reason": "invalid IPC export request"}
+                    else:
+                        resp = self._export_fn(req["addr"], req["nbytes"])
+                    conn.sendall(json.dumps(resp, separators=(",", ":")).encode("utf-8") + b"\n")
+                except Exception as exc:  # noqa: BLE001
+                    with suppress(OSError):
+                        err = {"status": "error", "reason": str(exc)}
+                        conn.sendall(json.dumps(err, separators=(",", ":")).encode("utf-8") + b"\n")
+
+    def close(self) -> None:
+        if self._stop.is_set():
+            return
+        self._stop.set()
+        # Connect once to unblock accept() immediately without waiting for socket timeout.
+        with suppress(OSError):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wake:
+                wake.settimeout(0.5)
+                wake.connect(self._addr)
+        with suppress(OSError):
+            self._sock.close()
+        self._thread.join(timeout=2.0)
+        if not self.sock_spec.startswith("@"):
+            with suppress(OSError):
+                os.unlink(self.sock_spec)
+
+
+def _request_ipc_descriptor(
+    sock_spec: str,
+    instance_id: str,
+    addr: int,
+    nbytes: int,
+    timeout: float,
+) -> Optional[_IpcDescriptor]:
+    req = {"instance_id": instance_id, "addr": int(addr), "nbytes": int(nbytes)}
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(_uds_addr(sock_spec))
+        sock.sendall(json.dumps(req, separators=(",", ":")).encode("utf-8") + b"\n")
+        resp = _recv_json_line(sock)
+    status = resp.get("status")
+    if status == "unsupported":
+        return None
+    if status != "ok":
+        raise RuntimeError(resp.get("reason") or f"unexpected IPC export response status={status!r}")
+    return _parse_ipc_descriptor(resp.get("meta"), expected_nbytes=nbytes)
+
+
+def _coalesce_ranges(ranges: Sequence[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
+    """Merge adjacent contiguous ``(local_offset, remote_offset, nbytes)`` spans.
+
+    Intentionally re-joins chunks split by ``max_read_bytes`` (an RDMA descriptor policy) so
+    intra-HBM ``copy_()`` executes in the fewest device launches.
+    """
+    merged: list[tuple[int, int, int]] = []
+    for lo, ro, n in ranges:
+        if merged:
+            prev_lo, prev_ro, prev_n = merged[-1]
+            if prev_lo + prev_n == lo and prev_ro + prev_n == ro:
+                merged[-1] = (prev_lo, prev_ro, prev_n + n)
+                continue
+        merged.append((lo, ro, n))
+    return merged
+
+
+def _open_npu_ipc_view(meta: _IpcDescriptor, local_dev_id: int) -> torch.Tensor:
+    """Open one remote NPU IPC handle as a flat ``uint8`` view on ``local_dev_id``."""
+    new_shared = getattr(torch.UntypedStorage, "_new_shared_npu", None)
+    if not callable(new_shared):
+        raise RuntimeError("torch.UntypedStorage._new_shared_npu is unavailable")
+    storage = new_shared(
+        int(local_dev_id),
+        meta.handle,
+        meta.storage_size_bytes,
+        meta.storage_offset_bytes,
+        meta.ref_counter_handle,
+        meta.ref_counter_offset,
+        meta.event_handle,
+        meta.event_sync_required,
+    )
+    return torch.empty(0, dtype=torch.uint8, device=storage.device).set_(
+        storage, meta.tensor_offset, (meta.nbytes,), (1,)
+    )
+
+
+def _record_ipc_event(tensor: torch.Tensor) -> Optional[Any]:
+    """Record a completion event on ``tensor``'s active NPU stream, or None for non-NPU tensors."""
+    if tensor.device.type != "npu":
+        return None
+    event = torch.npu.Event()
+    event.record(torch.npu.current_stream(tensor.device))
+    return event
+
+
+def _ipc_collect_npu() -> None:
+    collect = getattr(getattr(torch, "npu", None), "ipc_collect", None)
+    if callable(collect):
+        try:
+            collect()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("HIXL: torch.npu.ipc_collect() failed, continuing: %s", exc)
 
 
 def _default_host() -> str:
@@ -298,11 +601,25 @@ def _normalize_hixl_options(raw: Optional[dict[str, Any]], comm_mode: str = "aut
     return opts
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class _PeerRegistration:
     """Identity token per ``add_peer()`` registration, distinct even if a peer reuses its instance ID."""
 
     instance_id: str
+    node_id: Optional[str] = None
+    pid: Optional[int] = None
+    ipc_sock: Optional[str] = None
+    ipc_phy_devs: dict[int, int] = field(default_factory=dict)
+    ipc_views: dict[int, torch.Tensor] = field(default_factory=dict)
+
+
+@dataclass(eq=False)
+class _PendingIpc:
+    """One in-flight same-NPU IPC copy retaining local and remote tensor references until completion."""
+
+    event: Any
+    local: torch.Tensor
+    remote: torch.Tensor
 
 
 class _HixlMem(MemHandle):
@@ -341,6 +658,9 @@ class HixlEngine(P2PEngine):
         orphan_drain_timeout: Extra seconds after ``xfer_timeout`` to poll an abandoned handle so
             HIXL can release its internal request record once ``disconnect`` aborts the DMA
             (defaults to ``VERL_P2P_HIXL_ORPHAN_DRAIN`` or ``5.0``).
+        same_npu_ipc: Route cross-process device-to-device transfers on the exact same physical NPU
+            through a cached ``torch_npu`` IPC view instead of HIXL UB loopback (defaults to
+            ``VERL_P2P_HIXL_SAME_NPU_IPC`` or ``True``).
     """
 
     # HIXL exchanges its registered memory table at connect time, so buffers cannot be
@@ -358,6 +678,7 @@ class HixlEngine(P2PEngine):
         connect_timeout: float = float(os.getenv("VERL_P2P_CONNECT_TIMEOUT", 60.0)),
         xfer_timeout: float = float(os.getenv("VERL_P2P_XFER_TIMEOUT", 300.0)),
         orphan_drain_timeout: float = float(os.getenv("VERL_P2P_HIXL_ORPHAN_DRAIN", 5.0)),
+        same_npu_ipc: Optional[bool] = None,
         **options: Any,
     ):
         super().__init__(role=role, device=device, **options)
@@ -365,6 +686,11 @@ class HixlEngine(P2PEngine):
         explicit_port = int(port) if role == "target" and int(port) > 0 else 0
         auto_port = role == "target" and explicit_port == 0
         self._instance_id = uuid.uuid4().hex
+        self._node_id = _local_node_id()
+        self._pid = os.getpid()
+        self._same_npu_ipc = _same_npu_ipc_enabled(same_npu_ipc)
+        self._phy_dev_ids: dict[int, Optional[int]] = {}
+        self._ipc_exported_any = False
         self.connect_timeout_ms = max(1, int(connect_timeout * 1000))
         self.xfer_timeout = xfer_timeout
         self.orphan_drain_timeout = max(0.0, orphan_drain_timeout)
@@ -411,8 +737,9 @@ class HixlEngine(P2PEngine):
             raise RuntimeError(f"HIXL initialize({self.endpoint}, {init_opts}) failed: code={ret}")
 
         self.mems: list[_HixlMem] = []
-        # Lock order: always acquire a per-peer lock before ``_state_lock``.
+        # Lock order: ``_peer_lock(peer)`` / ``_ipc_export_lock`` before ``_state_lock``.
         self._state_lock = threading.Lock()
+        self._ipc_export_lock = threading.Lock()
         self._peer_locks: dict[str, threading.Lock] = {}
         self._known_peers: dict[str, _PeerRegistration] = {}
         self._connected: dict[str, _PeerRegistration] = {}
@@ -420,6 +747,8 @@ class HixlEngine(P2PEngine):
         self._orphan_handles: set[int] = set()
         self._handle_peers: dict[int, tuple[str, _PeerRegistration]] = {}
         self._reaped_results: dict[int, tuple[str, Any]] = {}
+        self._pending_ipc: set[_PendingIpc] = set()
+        self._ipc_server: Optional[_NpuIpcServer] = None
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._closed = False
 
@@ -475,10 +804,19 @@ class HixlEngine(P2PEngine):
             raise
         if self.port > 0:
             self._bind_region(mem, self.endpoint)
-        self.mems.append(mem)
+        with self._state_lock:
+            self.mems.append(mem)
         return mem
 
     def unregister(self, mem: _HixlMem) -> None:
+        with self._state_lock:
+            mem._unregistered = True
+            if mem in self.mems:
+                self.mems.remove(mem)
+        if self._ipc_server is not None:
+            # Wait for any in-flight on-demand _share_npu_() on this slab before deregistering.
+            with self._ipc_export_lock:
+                pass
         try:
             ret = self.engine.deregister_mem(mem.handle)
             if ret != hixl.SUCCESS:
@@ -486,8 +824,6 @@ class HixlEngine(P2PEngine):
         except Exception as e:
             logger.warning("HIXL deregister_mem failed, continuing: %s", e)
         mem._invalidate()
-        if mem in self.mems:
-            self.mems.remove(mem)
 
     # -- peers & link management -------------------------------------------------------------
 
@@ -519,10 +855,102 @@ class HixlEngine(P2PEngine):
         except Exception as e:
             logger.warning("HIXL disconnect(%s) failed, continuing: %s", peer, e)
 
+    def _resolve_phy_dev_id(self, dev_id: int) -> Optional[int]:
+        dev_idx = int(dev_id)
+        if dev_idx not in self._phy_dev_ids:
+            phy_id, _, _ = _resolve_npu_device_ids(dev_idx)
+            self._phy_dev_ids[dev_idx] = phy_id
+        return self._phy_dev_ids[dev_idx]
+
+    def _export_ipc_for_addr(self, addr: int, nbytes: int) -> dict[str, Any]:
+        """Export one fresh ``_share_npu_()`` descriptor on demand for a single importer open."""
+        with self._ipc_export_lock:
+            with self._state_lock:
+                if self._closed:
+                    return {"status": "error", "reason": "target engine is closed"}
+                mem = next(
+                    (
+                        m
+                        for m in self.mems
+                        if not m._unregistered and m.kind == "device" and m.addr == addr and m.nbytes == nbytes
+                    ),
+                    None,
+                )
+            if mem is None:
+                return {"status": "error", "reason": f"region addr={addr:#x} ({nbytes} bytes) is not registered"}
+            try:
+                if mem.tensor.device.type == "npu":
+                    torch.npu.set_device(int(mem.dev_id))
+                storage = mem.tensor.untyped_storage()
+                share_fn = getattr(storage, "_share_npu_", None)
+                if not callable(share_fn):
+                    return {"status": "unsupported", "reason": "torch.UntypedStorage._share_npu_ is unavailable"}
+                (
+                    _src_dev,
+                    handle,
+                    storage_size_bytes,
+                    storage_offset_bytes,
+                    ref_counter_handle,
+                    ref_counter_offset,
+                    event_handle,
+                    event_sync_required,
+                ) = share_fn()
+                if not handle or int(storage_size_bytes) <= 0:
+                    return {"status": "error", "reason": "empty NPU IPC handle"}
+                self._ipc_exported_any = True
+                return {
+                    "status": "ok",
+                    "meta": {
+                        "tensor_offset": int(mem.tensor.storage_offset() * mem.tensor.element_size()),
+                        "handle_b64": base64.b64encode(bytes(handle)).decode("ascii"),
+                        "storage_size_bytes": int(storage_size_bytes),
+                        "storage_offset_bytes": int(storage_offset_bytes),
+                        "ref_counter_handle_b64": base64.b64encode(bytes(ref_counter_handle)).decode("ascii"),
+                        "ref_counter_offset": int(ref_counter_offset),
+                        "event_handle_b64": base64.b64encode(bytes(event_handle)).decode("ascii"),
+                        "event_sync_required": bool(event_sync_required),
+                    },
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {"status": "error", "reason": str(exc)}
+
+    def _ensure_ipc_server(self) -> Optional[str]:
+        with self._state_lock:
+            if self._closed:
+                return None
+            if self._ipc_server is None:
+                self._ipc_server = _NpuIpcServer(self._instance_id, self._export_ipc_for_addr)
+            return self._ipc_server.sock_spec
+
+    def _release_peer_ipc(self, registration: Optional[_PeerRegistration]) -> None:
+        if registration is None:
+            return
+        with self._state_lock:
+            views = list(registration.ipc_views.values())
+            registration.ipc_views.clear()
+        views.clear()
+
     def connect_info(self) -> bytes:
         # Include a per-instance nonce so a restarted target reusing the same ip:port still
         # produces distinct connect_info bytes.
-        payload = {"endpoint": self.endpoint, "instance_id": self._instance_id}
+        payload: dict[str, Any] = {"endpoint": self.endpoint, "instance_id": self._instance_id}
+        if self.role == "target" and self._same_npu_ipc and not self._host_roce_only and self._node_id is not None:
+            with self._state_lock:
+                dev_ids = {m.dev_id for m in self.mems if not m._unregistered and m.kind == "device"}
+            if self._acl_device is not None:
+                dev_ids.add(self._acl_device)
+            phy_devs: dict[str, int] = {}
+            for dev_id in sorted(dev_ids):
+                phy_id = self._resolve_phy_dev_id(dev_id)
+                if phy_id is not None:
+                    phy_devs[str(int(dev_id))] = int(phy_id)
+            if phy_devs:
+                sock_spec = self._ensure_ipc_server()
+                if sock_spec is not None:
+                    payload["node_id"] = self._node_id
+                    payload["pid"] = self._pid
+                    payload["ipc_sock"] = sock_spec
+                    payload["ipc_phy_devs"] = phy_devs
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     def add_peer(self, info: bytes) -> str:
@@ -542,13 +970,35 @@ class HixlEngine(P2PEngine):
                 "HIXL connect_info must be a JSON object with non-empty str 'endpoint' and str 'instance_id'"
             )
         peer, instance_id = unpacked["endpoint"], unpacked["instance_id"]
+        raw_node_id = unpacked.get("node_id")
+        if raw_node_id is not None and (not isinstance(raw_node_id, str) or not raw_node_id):
+            raise ValueError("HIXL connect_info field 'node_id' must be a non-empty str when present")
+        raw_pid = unpacked.get("pid")
+        if raw_pid is not None and (type(raw_pid) is not int or raw_pid <= 0):
+            raise ValueError("HIXL connect_info field 'pid' must be a positive int when present")
+        raw_ipc_sock = unpacked.get("ipc_sock")
+        if raw_ipc_sock is not None and (not isinstance(raw_ipc_sock, str) or not raw_ipc_sock):
+            raise ValueError("HIXL connect_info field 'ipc_sock' must be a non-empty str when present")
+        ipc_phy_devs = _parse_ipc_phy_devs(unpacked.get("ipc_phy_devs"))
         with self._peer_lock(peer):
             with self._state_lock:
                 previous = self._known_peers.get(peer)
-                if previous is not None and previous.instance_id == instance_id:
+                if (
+                    previous is not None
+                    and previous.instance_id == instance_id
+                    and previous.ipc_sock == raw_ipc_sock
+                    and previous.ipc_phy_devs == ipc_phy_devs
+                ):
                     return peer
-                self._known_peers[peer] = _PeerRegistration(instance_id)
+                self._known_peers[peer] = _PeerRegistration(
+                    instance_id=instance_id,
+                    node_id=raw_node_id,
+                    pid=raw_pid,
+                    ipc_sock=raw_ipc_sock,
+                    ipc_phy_devs=ipc_phy_devs,
+                )
                 had_stale_link = previous is not None and self._connected.pop(peer, None) is not None
+            self._release_peer_ipc(previous)
             if had_stale_link and not self._closed:
                 self._disconnect_raw(peer)
         return peer
@@ -556,19 +1006,23 @@ class HixlEngine(P2PEngine):
     def invalidate_peer(self, peer: str) -> None:
         with self._peer_lock(peer):
             with self._state_lock:
-                self._known_peers.pop(peer, None)
+                previous = self._known_peers.pop(peer, None)
                 had_link = self._connected.pop(peer, None) is not None
+            self._release_peer_ipc(previous)
             if had_link and not self._closed:
                 self._disconnect_raw(peer)
 
     def _invalidate_registration(self, peer: str, registration: _PeerRegistration) -> None:
         with self._peer_lock(peer):
             with self._state_lock:
-                if self._known_peers.get(peer) is registration:
+                removed = self._known_peers.get(peer) is registration
+                if removed:
                     del self._known_peers[peer]
                 should_disconnect = self._connected.get(peer) is registration
                 if should_disconnect:
                     del self._connected[peer]
+            if removed:
+                self._release_peer_ipc(registration)
             if should_disconnect and not self._closed:
                 self._disconnect_raw(peer)
 
@@ -710,10 +1164,28 @@ class HixlEngine(P2PEngine):
                 return
             await asyncio.sleep(0.001)
 
+    def _reap_pending_ipc(self) -> None:
+        with self._state_lock:
+            pending = list(self._pending_ipc)
+        if not pending:
+            return
+        done: list[_PendingIpc] = []
+        for item in pending:
+            try:
+                if item.event.query():
+                    done.append(item)
+            except Exception:  # noqa: BLE001
+                done.append(item)
+        if done:
+            with self._state_lock:
+                for item in done:
+                    self._pending_ipc.discard(item)
+
     def quiesce(self, timeout: float = 60.0) -> None:
-        """Wait for cancelled/abandoned HIXL transfers to leave ``WAITING`` before reusing buffers."""
+        """Wait for cancelled/abandoned HIXL or IPC transfers to complete before reusing buffers."""
         self._reap_orphans(include_active=True)
-        if not self._orphan_handles and not self._active_handles:
+        self._reap_pending_ipc()
+        if not self._orphan_handles and not self._active_handles and not self._pending_ipc:
             return
         # Cancelled siblings bypass the per-transfer timeout path that disconnects the peer;
         # tear down the stalled registration so HIXL aborts WAITING handles instead of hanging.
@@ -724,13 +1196,195 @@ class HixlEngine(P2PEngine):
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             self._reap_orphans(include_active=True)
-            if not self._orphan_handles and not self._active_handles:
+            self._reap_pending_ipc()
+            if not self._orphan_handles and not self._active_handles and not self._pending_ipc:
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                n = len(self._orphan_handles | self._active_handles)
-                raise RuntimeError(f"HIXL transfers still running after {timeout}s ({n} handle(s))")
+                n_hixl = len(self._orphan_handles | self._active_handles)
+                n_ipc = len(self._pending_ipc)
+                raise RuntimeError(
+                    f"HIXL transfers still running after {timeout}s ({n_hixl} handle(s), {n_ipc} IPC event(s))"
+                )
             time.sleep(min(0.001, remaining))
+
+    def _open_ipc_view_locked(
+        self,
+        local_dev_id: int,
+        local_phy: int,
+        region: RemoteRegion,
+        registration: _PeerRegistration,
+    ) -> Optional[torch.Tensor]:
+        peer = region.peer
+        with self._peer_lock(peer):
+            with self._state_lock:
+                if self._known_peers.get(peer) is not registration or self._closed:
+                    raise RuntimeError(f"HIXL: registration for peer {peer} changed; obtain a fresh remote region")
+                cached = registration.ipc_views.get(region.addr)
+                if cached is not None:
+                    return cached
+            assert registration.ipc_sock is not None
+            timeout = min(self.connect_timeout_ms / 1000.0, _IPC_HANDSHAKE_MAX_TIMEOUT_S)
+            meta = _request_ipc_descriptor(
+                registration.ipc_sock,
+                registration.instance_id,
+                region.addr,
+                region.nbytes,
+                timeout=timeout,
+            )
+            if meta is None:
+                return None
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                torch.npu.set_device(int(local_dev_id))
+            view = _open_npu_ipc_view(meta, local_dev_id)
+            if meta.event_sync_required and view.device.type == "npu":
+                # Satisfy importer readiness once before publishing so any stream can reuse ``view``.
+                torch.npu.current_stream(view.device).synchronize()
+            with self._state_lock:
+                if self._known_peers.get(peer) is registration and not self._closed:
+                    registration.ipc_views[region.addr] = view
+                    logger.info(
+                        "HIXL: cached same-physical-NPU (phy=%d) IPC view for peer %s addr=%#x (%d bytes)",
+                        local_phy,
+                        peer,
+                        region.addr,
+                        meta.nbytes,
+                    )
+                    return view
+        # Registration changed concurrently; drop local reference so ref-counter decrements cleanly.
+        del view
+        raise RuntimeError(f"HIXL: registration for peer {peer} changed; obtain a fresh remote region")
+
+    def _open_ipc_view_sync(
+        self,
+        local_dev_id: int,
+        local_phy: int,
+        region: RemoteRegion,
+        registration: _PeerRegistration,
+    ) -> Optional[torch.Tensor]:
+        try:
+            return self._open_ipc_view_locked(local_dev_id, local_phy, region, registration)
+        except Exception as exc:
+            self._invalidate_registration(region.peer, registration)
+            raise RuntimeError(
+                f"HIXL same-NPU IPC open for {region.peer} (phy_dev={local_phy}, addr={region.addr:#x}) failed: {exc}"
+            ) from exc
+
+    async def _maybe_get_same_npu_ipc_view(
+        self,
+        mem: _HixlMem,
+        region: RemoteRegion,
+        registration: _PeerRegistration,
+    ) -> Optional[torch.Tensor]:
+        """Return a cached NPU IPC view when ``region`` lives on the same physical NPU in another process.
+
+        CANN HIXL ``UB_D2D`` (``ub_ctp``) does not special-case same-physical-NPU cross-process
+        transfers (colocated trainer rank ``i`` <-> rollout worker ``i``), routing them through
+        same-EID UB loopback which can fail/hang depending on CANN/driver/topology and caps
+        bandwidth at the external UB port. Requesting a fresh ``torch_npu`` IPC descriptor on
+        demand once per consumer and caching the imported view avoids UB loopback, repeated IPC
+        setup overhead, and zero/multi-consumer ref-counter leaks while keeping cross-NPU and
+        cross-node transfers on HIXL RDMA.
+        """
+        if not self._same_npu_ipc or mem.kind != "device" or region.kind != "device":
+            return None
+        if (
+            self._node_id is None
+            or registration.ipc_sock is None
+            or registration.node_id != self._node_id
+            or registration.pid is None
+            or registration.pid == self._pid
+        ):
+            return None
+        remote_phy = registration.ipc_phy_devs.get(region.dev_id)
+        if remote_phy is None:
+            return None
+        local_phy = self._resolve_phy_dev_id(mem.dev_id)
+        if local_phy is None or local_phy != remote_phy:
+            return None
+
+        with self._state_lock:
+            cached = registration.ipc_views.get(region.addr)
+            if cached is not None:
+                return cached
+
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._get_executor(), self._open_ipc_view_sync, mem.dev_id, local_phy, region, registration
+        )
+
+    async def _ipc_xfer_ranges(
+        self,
+        op: Literal["READ", "WRITE"],
+        mem: _HixlMem,
+        region: RemoteRegion,
+        registration: _PeerRegistration,
+        remote_u8: torch.Tensor,
+        ranges: Sequence[tuple[int, int, int]],
+    ) -> None:
+        merged = _coalesce_ranges(ranges)
+        if not merged:
+            return
+        local_u8 = mem.tensor.view(-1).view(torch.uint8)
+        submitted = False
+        try:
+            if op == "READ":
+                for lo, ro, n in merged:
+                    local_u8[lo : lo + n].copy_(remote_u8[ro : ro + n], non_blocking=True)
+                    submitted = True
+            else:
+                for lo, ro, n in merged:
+                    remote_u8[ro : ro + n].copy_(local_u8[lo : lo + n], non_blocking=True)
+                    submitted = True
+        except Exception as exc:
+            if submitted:
+                try:
+                    event = _record_ipc_event(local_u8)
+                    if event is not None:
+                        with self._state_lock:
+                            self._pending_ipc.add(_PendingIpc(event=event, local=local_u8, remote=remote_u8))
+                except Exception:  # noqa: BLE001
+                    if local_u8.device.type == "npu":
+                        torch.npu.current_stream(local_u8.device).synchronize()
+            await self._invalidate_registration_async(region.peer, registration)
+            raise RuntimeError(f"HIXL same-NPU IPC {op} against {region.peer} failed: {exc}") from exc
+
+        try:
+            event = _record_ipc_event(local_u8)
+        except Exception as exc:
+            if local_u8.device.type == "npu":
+                torch.npu.current_stream(local_u8.device).synchronize()
+            await self._invalidate_registration_async(region.peer, registration)
+            raise RuntimeError(f"HIXL same-NPU IPC {op} against {region.peer} failed: {exc}") from exc
+
+        if event is None:
+            return
+
+        pending = _PendingIpc(event=event, local=local_u8, remote=remote_u8)
+        with self._state_lock:
+            self._pending_ipc.add(pending)
+
+        start = time.monotonic()
+        deadline = start + self.xfer_timeout if self.xfer_timeout > 0 else None
+        while True:
+            try:
+                ready = pending.event.query()
+            except Exception as exc:
+                with self._state_lock:
+                    self._pending_ipc.discard(pending)
+                await self._invalidate_registration_async(region.peer, registration)
+                raise RuntimeError(f"HIXL same-NPU IPC {op} against {region.peer} failed: {exc}") from exc
+            if ready:
+                with self._state_lock:
+                    self._pending_ipc.discard(pending)
+                return
+            now = time.monotonic()
+            if deadline is not None and now > deadline:
+                # Retain ``pending`` so quiesce() / close() drains it before buffers are freed.
+                raise TimeoutError(
+                    f"HIXL same-NPU IPC {op} against {region.peer} took longer than {self.xfer_timeout}s"
+                )
+            await asyncio.sleep(0.0 if (now - start) < _FAST_POLL_WINDOW_S else 0.0005)
 
     async def _xfer_ranges(
         self,
@@ -747,6 +1401,11 @@ class HixlEngine(P2PEngine):
             registration = self._known_peers.get(peer)
         if registration is None:
             raise RuntimeError(f"HIXL: peer {peer} is unknown; add_peer() before transferring")
+
+        ipc_view = await self._maybe_get_same_npu_ipc_view(mem, region, registration)
+        if ipc_view is not None:
+            await self._ipc_xfer_ranges(op, mem, region, registration, ipc_view, ranges)
+            return
 
         self._reap_orphans()
         hixl_op = hixl.TransferOp.READ if op == "READ" else hixl.TransferOp.WRITE
@@ -765,7 +1424,8 @@ class HixlEngine(P2PEngine):
         self._active_handles.add(req)
         self._handle_peers[req] = (peer, registration)
         terminal = False
-        deadline = time.monotonic() + self.xfer_timeout if self.xfer_timeout > 0 else None
+        start = time.monotonic()
+        deadline = start + self.xfer_timeout if self.xfer_timeout > 0 else None
         param_invalid = getattr(hixl, "PARAM_INVALID", None)
         try:
             while True:
@@ -819,14 +1479,15 @@ class HixlEngine(P2PEngine):
                     await self._invalidate_registration_async(peer, registration)
                     raise RuntimeError(f"HIXL {op} against {peer} returned unexpected status={name!r}")
 
-                if deadline is not None and time.monotonic() > deadline:
+                now = time.monotonic()
+                if deadline is not None and now > deadline:
                     self._active_handles.discard(req)
                     self._orphan_handles.add(req)
                     terminal = True
                     await self._invalidate_registration_async(peer, registration)
                     await self._drain_orphan(req)
                     raise TimeoutError(f"HIXL {op} against {peer} took longer than {self.xfer_timeout}s")
-                await asyncio.sleep(0.0005)
+                await asyncio.sleep(0.0 if (now - start) < _FAST_POLL_WINDOW_S else 0.0005)
         finally:
             self._active_handles.discard(req)
             self._reaped_results.pop(req, None)
@@ -852,19 +1513,28 @@ class HixlEngine(P2PEngine):
         """
         if self._closed:
             return
+        if self._ipc_server is not None:
+            self._ipc_server.close()
+            self._ipc_server = None
         if self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None
+        if self._orphan_handles or self._active_handles or self._pending_ipc:
+            self.quiesce(timeout=self.orphan_drain_timeout)
         with self._state_lock:
             connected_peers = list(self._connected)
+            registrations = list(self._known_peers.values())
             self._connected.clear()
             self._known_peers.clear()
+        for reg in registrations:
+            self._release_peer_ipc(reg)
         for peer in connected_peers:
             self._disconnect_raw(peer)
-        if self._orphan_handles or self._active_handles:
-            self.quiesce(timeout=self.orphan_drain_timeout)
         for mem in list(self.mems):
             self.unregister(mem)
+        if self._ipc_exported_any:
+            _ipc_collect_npu()
+            self._ipc_exported_any = False
         self._closed = True
         try:
             self.engine.finalize()
