@@ -4,9 +4,14 @@
 
 - verl is maintained by the [verl community](https://github.com/verl-project/verl).
 
+- Ascend verl images
+
+    - [Latest daily builds](https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:latest-)
+    - [Nightly builds by date](https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:nightly-) (retained for 30 days)
+    - [All tags, including releases](https://quay.io/repository/ascend/verl?tab=tags)
+
 - Where to get help
 
-    - [Ascend verl Image Registry](https://quay.io/repository/ascend/verl?tab=tags&tag=latest)
     - [verl Documentation](https://verl.readthedocs.io/en/latest/)
     - [Ascend Tutorial](https://github.com/verl-project/verl/tree/main/docs/ascend_tutorial)
     - [Issue Tracker](https://github.com/verl-project/verl/issues)
@@ -17,7 +22,7 @@
 
 verl (Volcano Engine Reinforcement Learning for LLMs) is a flexible, efficient, and production-ready reinforcement learning training library for large language models. The Huawei Ascend container images provide evaluation environments for running verl on Huawei Ascend A2, A3, and A5 hardware.
 
-A2/A3/A5 images are hosted at [quay.io/ascend/verl](https://quay.io/repository/ascend/verl?tab=tags&tag=latest).
+A2/A3/A5 images are hosted at `quay.io/ascend/verl`.
 
 ---
 
@@ -50,11 +55,15 @@ Release image names follow this pattern:
 
 ### Latest Images
 
+The SGLang 1.0.0 images do not support A2 (910B). For SGLang on A2, use the
+verl v0.9.1 release image with SGLang 0.5.10 listed below.
+
 **Device / CANN Base Image / Inference Backend / Image Tag / Dockerfile**
 
 - A2 — 9.3.0 — vLLM — `latest-vllm-910b-ubuntu` — [Dockerfile.ascend_9.3.0_a2](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.3.0_a2)
 - A3 — 9.3.0 — vLLM — `latest-vllm-a3-ubuntu` — [Dockerfile.ascend_9.3.0_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.3.0_a3)
 - A5 — 9.3.0 — vLLM — `latest-vllm-950-ubuntu` — [Dockerfile.ascend_9.3.0_a5](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.3.0_a5)
+- A3 — 9.1.0 — SGLang — `latest-sglang-a3-ubuntu` — [Dockerfile.ascend.sglang_9.1.0_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a3)
 - A5 — 9.1.0 — SGLang — `latest-sglang-950-ubuntu` — [Dockerfile.ascend.sglang_9.1.0_a5](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a5)
 
 ### verl Latest  Release Images

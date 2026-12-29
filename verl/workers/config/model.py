@@ -297,15 +297,24 @@ class HFModelConfig(BaseConfig):
             )
         except ValueError as error:
             lookup_error = error.__cause__ or error.__context__
-            if not isinstance(lookup_error, KeyError) or lookup_error.args != ("deepseek_v4",):
-                raise
-            from vllm.transformers_utils.config import get_config
+            if isinstance(lookup_error, KeyError) and lookup_error.args == ("deepseek_v4",):
+                from vllm.transformers_utils.config import get_config
 
-            self.hf_config = get_config(
-                self.local_hf_config_path,
-                trust_remote_code=self.trust_remote_code,
-                attn_implementation=attn_implementation,
-            )
+                self.hf_config = get_config(
+                    self.local_hf_config_path,
+                    trust_remote_code=self.trust_remote_code,
+                    attn_implementation=attn_implementation,
+                )
+            elif isinstance(lookup_error, KeyError) and lookup_error.args == ("deepseek_v41",):
+                from veomni.models.auto import build_config
+
+                self.hf_config = build_config(
+                    self.local_hf_config_path,
+                    trust_remote_code=self.trust_remote_code,
+                    attn_implementation=attn_implementation,
+                )
+            else:
+                raise
 
         override_config_kwargs = {}
 

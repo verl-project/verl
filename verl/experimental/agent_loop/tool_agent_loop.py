@@ -147,6 +147,8 @@ class ToolAgentLoop(AgentLoopBase):
 
         metrics = {}
         request_id = self._make_request_id(priority, self.rollout_config.full_determinism)
+        if self.rollout_config.full_determinism:
+            request_id = kwargs.get("__request_id__", request_id)
         tools_kwargs = kwargs.get("tools_kwargs", {})
 
         agent_data = AgentData(

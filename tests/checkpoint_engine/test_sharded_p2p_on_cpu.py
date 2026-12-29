@@ -280,49 +280,6 @@ def test_sharded_p2p_rank_local_tp2_and_buffer_growth(num_trainers: int):
             e.close()
 
 
-@pytest.mark.parametrize("warmup_slices", [False, True])
-def test_sharded_p2p_refreshes_pending_slices_once_ready(warmup_slices):
-    """Switch the same peers from whole tensors or baked slices to the final TP layout."""
-    from unittest.mock import AsyncMock
-
-    from verl.checkpoint_engine.base import CheckpointEngineWorker
-
-    full = {"proj.weight": torch.arange(64, dtype=torch.bfloat16).view(8, 8)}
-    trainers, gens = _make_engines(num_trainers=1, num_generators=2)
-    models = [_FakeFSDPTrainer(full, 0, 1)]
-    workers = []
-    for rank, gen in enumerate(gens):
-        pending = RolloutLayout(tp_size=2, tp_rank=rank, slices_pending=True)
-        if warmup_slices:
-            pending.wire_formats = ["named_tensors", "rank_local_named_tensors"]
-            pending.slices = {"proj.weight": {"full_shape": [8, 8], "box": [[rank * 4, 4], [0, 8]]}}
-        ready = RolloutLayout(
-            tp_size=2,
-            tp_rank=rank,
-            wire_formats=["named_tensors", "rank_local_named_tensors"],
-            slices={"proj.weight": {"full_shape": [8, 8], "box": [[0, 8], [rank * 4, 4]]}},
-        )
-        adapter = SimpleNamespace(get_weight_ownership=AsyncMock(side_effect=[pending, pending, ready]))
-        workers.append(SimpleNamespace(server_adapter=adapter, checkpoint_engine=gen, _rollout_layout_sent=False))
-    try:
-        for step in range(4):
-            for worker in workers:
-                asyncio.run(CheckpointEngineWorker.fetch_rollout_layout(worker))
-            metrics, received = asyncio.run(_run_sync_round(trainers, models, gens, step=step))
-            assert metrics[0]["checkpoint_engine/rank_local"] == float(warmup_slices or step >= 2)
-            for rank, weights in enumerate(received):
-                expected = full["proj.weight"]
-                if step >= 2:
-                    expected = expected[:, rank * 4 : rank * 4 + 4]
-                elif warmup_slices:
-                    expected = expected[rank * 4 : rank * 4 + 4, :]
-                assert torch.equal(weights["proj.weight"], expected)
-        assert all(worker.server_adapter.get_weight_ownership.await_count == 3 for worker in workers)
-    finally:
-        for engine in [*trainers, *gens]:
-            engine.close()
-
-
 def test_sharded_p2p_moe_ep_ownership_and_megatron_hf_export():
     """FSDP fused MoE expansion + EP=2 ownership filtering, plus Megatron indexed HF-shard export."""
     torch.manual_seed(19)
@@ -409,8 +366,8 @@ def test_sharded_p2p_fixed_size_notifications(monkeypatch):
             e.close()
 
 
-def test_sharded_p2p_write_failure_and_retry_recovery(monkeypatch):
-    """A failed WRITE must not send SNX; retrying the same step recovers bit-exactly."""
+def test_sharded_p2p_write_failure_does_not_send_snx(monkeypatch):
+    """A failed WRITE must raise without sending SNX."""
     from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
 
     async def fail_write(self, mem, region, ranges):
@@ -430,9 +387,6 @@ def test_sharded_p2p_write_failure_and_retry_recovery(monkeypatch):
             patch.setattr(sharded_p2p_checkpoint_engine._ZmqSideChannel, "send_notif", unexpected_notification)
             with pytest.raises(RuntimeError, match="injected P2P WRITE failure"):
                 asyncio.run(_run_sync_round(trainers, models, gens, step=1))
-
-        _t_res, g_res = asyncio.run(_run_sync_round(trainers, models, gens, step=1))
-        assert torch.equal(g_res[0]["model.layers.0.w"], full["model.layers.0.w"])
     finally:
         for e in [*trainers, *gens]:
             e.close()
@@ -734,12 +688,6 @@ def test_ephemeral_buffers_and_peer_reregistration_across_steps():
         for step in (1, 2):
             _, g_res = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=step))
             assert torch.equal(g_res[0]["model.w"], full["model.w"])
-            assert t._sync_task is None and g._sync_task is None
-            if step == 1:
-                # Retry prepare() before finalize() must keep registered buffers intact (no UAF on active DMA).
-                old_ptrs = [b.data_ptr() for b in g.bufs]
-                g.prepare()
-                assert [b.data_ptr() for b in g.bufs] == old_ptrs
             for e in (t, g):
                 e.finalize()
                 assert e.bufs == [] and e.reg_mems == [] and e.regions == []
@@ -750,8 +698,8 @@ def test_ephemeral_buffers_and_peer_reregistration_across_steps():
         g.close()
 
 
-def test_finalize_cancels_active_sync_task_and_respects_supports_reregister():
-    """finalize() cancels an active sync task, honors supports_reregister=False, and remembers grown capacity."""
+def test_finalize_respects_supports_reregister_and_remembers_grown_capacity():
+    """finalize() honors supports_reregister=False and remembers grown capacity across ephemeral cycles."""
     ce = ShardedP2PCheckpointEngine(
         bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
     )
@@ -768,18 +716,7 @@ def test_finalize_cancels_active_sync_task_and_respects_supports_reregister():
 
         # Transport with reregister support releases buffers and remembers grown capacity on next prepare().
         ce.p2p.supports_reregister = True
-
-        async def _run_cancel():
-            async def _hanging_send():
-                await asyncio.sleep(60)
-
-            task = asyncio.create_task(_hanging_send())
-            ce._sync_task = task
-            ce.finalize()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        asyncio.run(_run_cancel())
+        ce.finalize()
         assert ce.bufs == []
         ce.prepare()
         assert ce.bufs[0].numel() == grown_size

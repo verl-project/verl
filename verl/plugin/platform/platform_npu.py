@@ -4,7 +4,6 @@
 import logging
 import os
 from contextlib import contextmanager
-from functools import cached_property
 from types import ModuleType
 from typing import Any, Optional
 
@@ -174,11 +173,6 @@ class PlatformNPU(PlatformBase):
     # ------------------------------------------------------------------
 
     def is_ipc_supported(self) -> bool:
-        return self._ipc_supported
-
-    @cached_property
-    def _ipc_supported(self) -> bool:
-        """Query the driver once per platform instance. Failed probes can be retried."""
         import subprocess
 
         from verl.utils.distributed.device import AscendHardwareVersion, check_ipc_version_support, get_npu_versions

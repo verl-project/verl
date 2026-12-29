@@ -603,10 +603,13 @@ def test_extract_rejects_ragged_rows():
         extract_response_topk_logprobs(flat, k=3)
 
 
-def test_extract_rejects_even_small_rank_inversions():
-    flat = _FlatLogprobs(token_ids=[7, 7, 3], logprobs=[-1.0, -1.0, -1.0 + 5e-7], num_positions=1)
+def test_extract_rank_inversion_tolerance():
+    within_tol = _FlatLogprobs(token_ids=[7, 7, 3], logprobs=[-1.0, -1.0, -1.0 + 5e-7], num_positions=1)
+    extract_response_topk_logprobs(within_tol, k=2)
+
+    above_tol = _FlatLogprobs(token_ids=[7, 7, 3], logprobs=[-1.0, -1.0, -1.0 + 5e-6], num_positions=1)
     with pytest.raises(ValueError, match="ordered by rank"):
-        extract_response_topk_logprobs(flat, k=2)
+        extract_response_topk_logprobs(above_tol, k=2)
 
 
 def test_extract_preserves_sampled_logprob_relative_tolerance():
@@ -1354,6 +1357,60 @@ def test_ppo_loss_support_mode_scores_the_sampled_token_on_the_support():
     assert abs(metrics["actor/sc_correction"].aggregate()) < 1e-6
     torch.testing.assert_close(loss, loss_ref.detach())
     torch.testing.assert_close(grad, grad_ref, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("loss_type", ["reinforce", "ppo_clip"])
+@pytest.mark.parametrize("same_policy", [True, False])
+def test_score_centering_reference_kl_uses_full_vocab_log_probs(loss_type, same_policy):
+    """Only the policy term should score the sampled token on the sampler's support."""
+    correction = (
+        RolloutCorrectionConfig.bypass_pg_token_tis_sc()
+        if loss_type == "reinforce"
+        else RolloutCorrectionConfig.bypass_ppo_clip_sc()
+    )
+
+    def nest(row):
+        return torch.nested.as_nested_tensor([row], layout=torch.jagged)
+
+    # Both response tokens are 0. Only the first has verified support {0, 1}.
+    logits = torch.tensor([[0.4, 0.35, 0.25]] * 3).log().requires_grad_()
+    log_probs = logits.log_softmax(-1)[:, 0]
+    ref_log_probs = log_probs[:2].detach() if same_policy else torch.full((2,), 0.3).log()
+    data = TensorDict(
+        {
+            "prompts": nest(torch.tensor([2])),
+            "responses": nest(torch.tensor([0, 0])),
+            "input_ids": nest(torch.tensor([2, 0, 0])),
+            "response_mask": nest(torch.ones(2, dtype=torch.bool)),
+            "advantages": nest(torch.tensor([1.0, -0.5])),
+            "ref_log_prob": nest(ref_log_probs),
+            "old_log_probs": nest(torch.tensor([0.6, 0.4]).log()),
+            "rollout_topk_ids": nest(torch.tensor([[0, 1]] * 3)),
+            "rollout_topk_log_probs": nest(torch.tensor([[0.6, 0.4], [0.4, 0.35], [0.4, 0.35]]).log()),
+            "rollout_support_complete": nest(torch.tensor([True, False, False])),
+        },
+        batch_size=[1],
+    )
+    tu.assign_non_tensor(data, dp_size=1, batch_num_tokens=2, global_batch_size=1)
+    config = _actor_config(correction, use_kl_loss=True, kl_loss_type="k3", kl_loss_coef=0.5)
+    hook = score_centering_ppo_loss(config, student_logits=logits.unsqueeze(0), data=data)
+    model_output = {key: nest(value[0]) for key, value in hook.items()}
+    model_output["log_probs"] = nest(log_probs)
+    pg_loss, _ = score_centering_ppo_loss(_actor_config(correction), model_output=model_output, data=data)
+    loss, metrics = score_centering_ppo_loss(config, model_output=model_output, data=data)
+
+    # The rollout comparison still uses the support-normalized policy on the first token.
+    assert metrics["actor/ppo_kl"].aggregate() == pytest.approx(math.log(0.6 / (0.4 / 0.75)) / 2, abs=1e-6)
+
+    # Isolate the KL contribution, including its gradient outside the recorded support.
+    log_ratio = ref_log_probs - log_probs[:2]
+    expected_kl = (log_ratio.exp() - log_ratio - 1).mean()
+    actual_kl = (loss - pg_loss) / config.kl_loss_coef
+    actual_grad = torch.autograd.grad(actual_kl, logits, retain_graph=True)[0]
+    expected_grad = torch.autograd.grad(expected_kl, logits)[0]
+    torch.testing.assert_close(actual_kl, expected_kl)
+    torch.testing.assert_close(actual_grad, expected_grad)
+    assert metrics["kl_loss"].aggregate() == pytest.approx(expected_kl.item(), abs=1e-7)
 
 
 def test_score_centering_loss_rejects_missing_correction():

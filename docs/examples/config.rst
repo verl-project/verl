@@ -467,6 +467,15 @@ Reference model will be enabled when ``actor.use_kl_loss`` or/and ``algorithm.us
 
 - ``actor_rollout_ref.rollout.engine_kwargs.vllm``: extra vllm engine args, please refer vllm official doc for detail
 
+  - ``+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.use_load_plan=true``
+    opts into vLLM 0.35 Direct Reload plans for verl's bucketed IPC on CUDA
+    (e.g. the default ``naive`` checkpoint engine). The first successful
+    update records checkpoint names, shapes and dtypes. Subsequent updates reuse a plan
+    to load full tensors, rebuilding it if the destination storage moves. This option
+    defaults to off. Transfer volume, ``sharded_p2p`` and ``vllm_ipc`` are unchanged.
+    Unsupported loaders use regular loading. Layerwise Reload, LoRA, speculative decoding
+    and Engram keep their existing paths.
+
 - ``actor_rollout_ref.rollout.engine_kwargs.sglang``: extra sglang engine args, please refer sglang official doc for detail
 
 - ``actor_rollout_ref.rollout.ignore_eos``: Whether to ignore the EOS
