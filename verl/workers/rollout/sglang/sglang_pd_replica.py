@@ -17,6 +17,7 @@ asymmetric TP supported. MVP: prefill_replicas=1, whole replica on one node."""
 import asyncio
 import logging
 import os
+import time
 import uuid
 from dataclasses import replace as _dc_replace
 from typing import Optional
@@ -33,6 +34,7 @@ from verl.workers.rollout.sglang.async_sglang_server import (
     SGLangReplica,
     visible_devices_keyword,
 )
+from verl.workers.rollout.telemetry import EndpointTelemetry
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -260,3 +262,47 @@ class SGLangPDReplica(SGLangReplica):
         self.servers.append(server)
         await server.launch_server.remote(master_address=None, master_port=None)
         return [server]
+
+    async def get_endpoint_snapshots(self) -> dict[str, EndpointTelemetry]:
+        """Return per-endpoint live telemetry for prefill and every decode server, keyed by ``server_id``.
+
+        Mirrors :meth:`vLLMPDReplica.get_endpoint_snapshots` so global PD routers can observe
+        SGLang and vLLM disaggregated pools through the same :class:`EndpointTelemetry` contract.
+        """
+        if self._prefill_servers and not self._prefill_server_address:
+            raise RuntimeError("PD prefill telemetry endpoints are not ready")
+        if len(self._decode_server_addresses) != len(self._decode_servers):
+            raise RuntimeError("PD decode telemetry endpoints are not ready")
+
+        endpoint_specs: list[tuple[str, str, ActorHandle]] = []
+        if self._prefill_servers:
+            assert self._prefill_server_address is not None
+            endpoint_specs.append((self._prefill_server_address, "prefill", self._prefill_servers[0]))
+        endpoint_specs.extend(
+            (address, "decode", server)
+            for address, server in zip(self._decode_server_addresses, self._decode_servers, strict=True)
+        )
+        if not endpoint_specs:
+            return {}
+
+        results = await asyncio.gather(
+            *[server.get_telemetry_snapshot.remote() for _, _, server in endpoint_specs],
+            return_exceptions=True,
+        )
+        observed_at = time.monotonic()
+        snapshots: dict[str, EndpointTelemetry] = {}
+        for (server_id, role, _), result in zip(endpoint_specs, results, strict=True):
+            if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result
+                logger.debug("Skipping telemetry snapshot for %s (%s): %s", server_id, role, result)
+                continue
+            if result is None:
+                continue
+            snapshots[server_id] = EndpointTelemetry.from_raw_snapshot(
+                server_id=server_id,
+                role=role,
+                raw=result,
+                observed_at_monotonic=observed_at,
+            )
+        return snapshots

@@ -393,3 +393,180 @@ def test_vllm_pd_replica_get_endpoint_snapshots_per_role_and_partial_failure(mon
             await rep.get_endpoint_snapshots()
 
     asyncio.run(_run())
+
+
+def _import_sglang_classes(monkeypatch):
+    """Import SGLangHttpServer and SGLangPDReplica on CPU with minimal sglang stubs."""
+    stub_names = [
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.entrypoints",
+        "sglang.srt.entrypoints.engine",
+        "sglang.srt.entrypoints.http_server",
+        "sglang.srt.managers",
+        "sglang.srt.managers.io_struct",
+        "sglang.srt.managers.tokenizer_manager",
+        "sglang.srt.server_args",
+    ]
+    stubs = {name: ModuleType(name) for name in stub_names}
+    for name, mod in stubs.items():
+        if "." in name:
+            parent, child = name.rsplit(".", 1)
+            setattr(stubs[parent], child, mod)
+
+    stubs["sglang.srt.entrypoints.http_server"].Engine = object
+    stubs["sglang.srt.entrypoints.http_server"].ServerArgs = object
+    stubs["sglang.srt.entrypoints.http_server"]._GlobalState = object
+    stubs["sglang.srt.entrypoints.http_server"].app = SimpleNamespace()
+    stubs["sglang.srt.entrypoints.http_server"].set_global_state = lambda state: None
+    for attr in (
+        "ContinueGenerationReqInput",
+        "GenerateReqInput",
+        "PauseGenerationReqInput",
+        "ProfileReq",
+        "ReleaseMemoryOccupationReqInput",
+        "ResumeMemoryOccupationReqInput",
+    ):
+        setattr(stubs["sglang.srt.managers.io_struct"], attr, object)
+    stubs["sglang.srt.managers.tokenizer_manager"].ServerStatus = SimpleNamespace(Up="Up")
+    stubs["sglang.srt.server_args"].ServerArgs = object
+
+    for name, mod in stubs.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(sys.modules, "verl.workers.rollout.sglang.async_sglang_server", raising=False)
+    monkeypatch.delitem(sys.modules, "verl.workers.rollout.sglang.sglang_pd_replica", raising=False)
+    sglang_server_mod = importlib.import_module("verl.workers.rollout.sglang.async_sglang_server")
+    sglang_pd_mod = importlib.import_module("verl.workers.rollout.sglang.sglang_pd_replica")
+    return sglang_server_mod.SGLangHttpServer, sglang_pd_mod.SGLangPDReplica
+
+
+def test_sglang_server_get_telemetry_snapshot_dp_aggregation_and_fallbacks(monkeypatch):
+    SGLangHttpServer, _ = _import_sglang_classes(monkeypatch)
+
+    class _FakeTokenizerManager:
+        def __init__(self, loads):
+            self._loads = loads
+
+        async def get_loads(self):
+            if isinstance(self._loads, BaseException):
+                raise self._loads
+            return self._loads
+
+    def _make_sglang_server(*, node_rank: int = 0, tokenizer_manager=None):
+        srv = object.__new__(SGLangHttpServer)
+        srv.node_rank = node_rank
+        if tokenizer_manager is not None:
+            srv.tokenizer_manager = tokenizer_manager
+        return srv
+
+    async def _run():
+        # Multi-DP LoadSnapshot aggregation: max token_usage, summed queues/running/tokens,
+        # averaged prefix hit rate (preferring recent_cache_hit_rate with cache_hit_rate fallback).
+        loads = [
+            SimpleNamespace(
+                token_usage=0.30,
+                num_waiting_reqs=2,
+                num_unreceived_reqs=1,
+                num_running_reqs=5,
+                num_waiting_uncached_tokens=1000,
+                num_unreceived_uncached_tokens=200,
+                recent_cache_hit_rate=0.80,
+                cache_hit_rate=0.50,
+            ),
+            {
+                "token_usage": 0.85,
+                "num_waiting_reqs": 3,
+                "num_unreceived_reqs": 0,
+                "num_running_reqs": 7,
+                "num_waiting_uncached_tokens": 500,
+                "cache_hit_rate": 0.60,
+            },
+        ]
+        srv = _make_sglang_server(tokenizer_manager=_FakeTokenizerManager(loads))
+        raw = await srv.get_telemetry_snapshot()
+        assert raw == {
+            "kv_cache_usage": 0.85,
+            "num_waiting_requests": 6,
+            "num_running_requests": 12,
+            "num_waiting_tokens": 1700,
+            "prefix_cache_hit_rate": pytest.approx(0.70),
+        }
+        # Round-trips cleanly into EndpointTelemetry contract.
+        snap = EndpointTelemetry.from_raw_snapshot(server_id="10.0.0.2:30000", role="unified", raw=raw)
+        assert snap.kv_cache_usage == 0.85
+        assert snap.num_waiting_requests == 6
+        assert snap.num_running_requests == 12
+        assert snap.num_waiting_tokens == 1700
+        assert snap.prefix_cache_hit_rate == pytest.approx(0.70)
+
+        # Headless, unlaunched, legacy tokenizer_manager (no get_loads), empty loads,
+        # non-finite token_usage, and transient errors all degrade cleanly to None.
+        assert (
+            await _make_sglang_server(
+                node_rank=1, tokenizer_manager=_FakeTokenizerManager(loads)
+            ).get_telemetry_snapshot()
+            is None
+        )
+        assert await _make_sglang_server(node_rank=0).get_telemetry_snapshot() is None
+        assert await _make_sglang_server(tokenizer_manager=SimpleNamespace()).get_telemetry_snapshot() is None
+        assert await _make_sglang_server(tokenizer_manager=_FakeTokenizerManager([])).get_telemetry_snapshot() is None
+        assert (
+            await _make_sglang_server(
+                tokenizer_manager=_FakeTokenizerManager([SimpleNamespace(token_usage=float("nan"))])
+            ).get_telemetry_snapshot()
+            is None
+        )
+        assert (
+            await _make_sglang_server(
+                tokenizer_manager=_FakeTokenizerManager(RuntimeError("shm unavailable"))
+            ).get_telemetry_snapshot()
+            is None
+        )
+
+    asyncio.run(_run())
+
+
+def test_sglang_pd_replica_get_endpoint_snapshots_per_role_and_partial_failure(monkeypatch):
+    _, SGLangPDReplica = _import_sglang_classes(monkeypatch)
+
+    async def _run():
+        rep = object.__new__(SGLangPDReplica)
+        rep._prefill_server_address = "10.0.0.2:30001"
+        rep._prefill_servers = [
+            _FakeServerActor(
+                {
+                    "kv_cache_usage": 0.15,
+                    "num_waiting_requests": 4,
+                    "num_running_requests": 2,
+                    "num_waiting_tokens": 2048,
+                    "prefix_cache_hit_rate": 0.45,
+                }
+            )
+        ]
+        rep._decode_server_addresses = ["10.0.0.2:30011", "10.0.0.2:30012", "10.0.0.2:30013"]
+        rep._decode_servers = [
+            _FakeServerActor({"kv_cache_usage": 0.78, "num_waiting_requests": 1, "num_running_requests": 16}),
+            _FakeServerActor(None),
+            _FakeServerActor(RuntimeError("transient sglang rpc error")),
+        ]
+
+        snaps = await rep.get_endpoint_snapshots()
+        assert set(snaps.keys()) == {"10.0.0.2:30001", "10.0.0.2:30011"}
+
+        prefill_snap = snaps["10.0.0.2:30001"]
+        assert prefill_snap.role == "prefill"
+        assert prefill_snap.kv_cache_usage == 0.15
+        assert prefill_snap.num_waiting_requests == 4
+        assert prefill_snap.num_waiting_tokens == 2048
+        assert prefill_snap.prefix_cache_hit_rate == 0.45
+
+        decode_snap = snaps["10.0.0.2:30011"]
+        assert decode_snap.role == "decode"
+        assert decode_snap.kv_cache_usage == 0.78
+        assert decode_snap.num_running_requests == 16
+
+        rep._prefill_server_address = None
+        with pytest.raises(RuntimeError, match="PD prefill telemetry endpoints are not ready"):
+            await rep.get_endpoint_snapshots()
+
+    asyncio.run(_run())
