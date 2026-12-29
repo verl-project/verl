@@ -423,7 +423,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
             "replica_world_size",
             "_register_pool",
             "_register_pool_metrics",
-            "_launch_all",
+            "_wait_for_all",
             "_check_pool_absent",
             "_taken_ranks",
             "_commit_pool",
@@ -486,7 +486,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
         model_config=None,
         rollout_replica_class=make_replica,
         replica_world_size=methods.replica_world_size,
-        _launch_all=methods._launch_all,
+        _wait_for_all=methods._wait_for_all,
         _register_pool=lambda name, replicas, rollout_config: methods._register_pool(
             manager, name, replicas, rollout_config
         ),
