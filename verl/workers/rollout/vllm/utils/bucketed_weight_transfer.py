@@ -19,6 +19,8 @@ Not recommended depending on vllm for this file.
 
 import logging
 import os
+import sys
+import traceback
 from multiprocessing import shared_memory
 from typing import Callable, TypedDict
 
@@ -179,10 +181,17 @@ class BucketedWeightSender:
     def _init_buffer(self):
         """build communication buffer"""
         if not self.use_shm:
-            buffer = torch.empty(self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}")
-            handle = reduce_tensor(buffer)
-            self.buffer = buffer
-            del buffer  # A failed handshake can keep this frame alive through its traceback.
+            self.buffer = torch.empty(
+                self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}"
+            )
+            try:
+                handle = reduce_tensor(self.buffer)
+            except BaseException as error:
+                # No IPC handle was exported. The reducer's traceback can also
+                # keep the entire bucket alive across empty_cache().
+                self.buffer = None
+                traceback.clear_frames(error.__traceback__)
+                raise
             self.socket.send_pyobj(handle)
         else:
             import uuid
@@ -338,10 +347,8 @@ class BucketedWeightReceiver:
             self.buffer, self.shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
         self.socket.send(b"")
 
-    def _cleanup(self):
-        """clean up"""
-        # Synchronize before releasing the buffer to ensure all async ops
-        # referencing it (e.g. clone, .to()) have completed.
+    def _release_buffer(self):
+        """Wait for outstanding device work before releasing the bucket."""
         get_torch_device().synchronize()
         # A fresh capability probe could prevent the final ACK.
         used_ipc = not self.use_shm and self.buffer is not None
@@ -353,13 +360,27 @@ class BucketedWeightReceiver:
         if used_ipc:
             get_torch_device().ipc_collect()
         get_torch_device().empty_cache()
-        # Ack last, after the buffer is released: the sender reclaims its bucket
-        # buffer the moment this ack returns, and CUDA IPC only frees the sender's
-        # block once our ref counter reaches zero. Acking earlier strands it in
-        # CudaIPCSentDataLimbo until some later round drains the limbo.
-        # The guard keeps the REP socket's strict recv/send alternation valid.
-        if self.socket is not None:
-            if self._ack_pending:
+
+    def _cleanup(self):
+        """Acknowledge only a completed transfer, then close the REP socket."""
+        ack_sent = False
+        try:
+            self._release_buffer()
+            # The sender reclaims its bucket immediately after the final ACK.
+            # Acking before the IPC ref count drops to zero strands the block
+            # in CudaIPCSentDataLimbo until a later round.
+            if self.socket is not None and self._ack_pending:
                 self.socket.send(b"")
-            self.socket.close()
-            self.socket = None
+                ack_sent = True
+        finally:
+            self._ack_pending = False
+            if self.socket is not None:
+                socket, self.socket = self.socket, None
+                # Preserve a pending transfer, cleanup or ACK error if close also fails.
+                failed = not ack_sent and sys.exc_info()[0] is not None
+                try:
+                    socket.close()
+                except Exception:
+                    if not failed:
+                        raise
+                    logger.exception("Failed to close the weight receiver socket while handling an earlier error")

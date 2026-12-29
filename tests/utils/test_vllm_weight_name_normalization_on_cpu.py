@@ -926,7 +926,6 @@ def test_bucket_views_follow_active_reload_mode(monkeypatch, mode):
 
     monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
     monkeypatch.setattr(transfer, "get_torch_device", Mock)
-    monkeypatch.setattr(transfer, "is_support_ipc", lambda: False)
     worker.update_weights_from_ipc(peft_config={"r": 4} if mode == "lora-base" else None, base_sync_done=False)
     if mode == "direct":
         assert [t.data_ptr() for t in pending] == [buffer.data_ptr()] * 2
