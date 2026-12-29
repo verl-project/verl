@@ -11,14 +11,14 @@
 # limitations under the License.
 # This file is a part of the verl project.
 set -Eeuo pipefail
-DOCTEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${DOCTEST_DIR}/scripts/common.sh"
-REPO_ROOT="${DOCTEST_REPO_ROOT:-$(cd "${DOCTEST_DIR}/../../.." && pwd)}"
+DOC_E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${DOC_E2E_DIR}/scripts/common.sh"
+REPO_ROOT="${DOC_E2E_REPO_ROOT:-$(cd "${DOC_E2E_DIR}/../../.." && pwd)}"
 function validate_case_selection() {
   local marker="quickstart-$1"
   local block
   local script
-  block="$(doctest_helper extract "${marker}")" || return $?
+  block="$(doc_commands extract "${marker}")" || return $?
   bash -n <<<"${block}"
   script="$(grep -Eo 'tests/special_npu/quick_start/[A-Za-z0-9_.-]+\.sh' <<<"${block}" | head -n 1)"
   [[ -n "${script}" ]] || die "No quick_start script referenced by marker ${marker}"
@@ -27,14 +27,14 @@ function validate_case_selection() {
 }
 function cleanup_quickstart() {
   local exit_code=$?
-  log_info "Quick Start doctest finished with exit code ${exit_code}."
+  log_info "Quick Start finished with exit code ${exit_code}."
   return "${exit_code}"
 }
 function run_quickstart() {
   local case_name="$1"
-  local training_log="${DOCTEST_QUICKSTART_LOG:-}"
+  local training_log="${DOC_E2E_QUICKSTART_LOG:-}"
   trap cleanup_quickstart EXIT
-  require_command "${DOCTEST_PYTHON}"
+  require_command "${DOC_E2E_PYTHON}"
   require_command bash
   validate_case_selection "${case_name}"
   check_shell_block quickstart-environment
@@ -63,7 +63,7 @@ function run_quickstart() {
     --test-file "${TEST_FILE:-$HOME/data/gsm8k/test.parquet}" \
     --min-devices "${NDEVICES_PER_NODE:-0}"
   if [[ -z "${training_log}" ]]; then
-    training_log="$(mktemp "${TMPDIR:-/tmp}/verl-doctest-quickstart.XXXXXX")"
+    training_log="$(mktemp "${TMPDIR:-/tmp}/verl-doc-e2e-quickstart.XXXXXX")"
   fi
   log_info "Quick Start training log: ${training_log}"
   run_shell_block "quickstart-${case_name}" 2>&1 | tee -- "${training_log}"

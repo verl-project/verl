@@ -11,7 +11,7 @@
 # limitations under the License.
 # This file is a part of the verl project.
 set -Eeuo pipefail
-DOCTEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DOC_E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 function usage() {
   echo "Usage:"
   echo "  $0 quickstart {fsdp2_vllm|megatron_vllm|fsdp2_sglang|megatron_sglang}"
@@ -30,4 +30,4 @@ case "$1:$2" in
     exit 1
     ;;
 esac
-exec bash "${DOCTEST_DIR}/${worker}" "$2"
+exec bash "${DOC_E2E_DIR}/${worker}" "$2"

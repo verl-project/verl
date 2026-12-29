@@ -7,20 +7,20 @@ die() {
 function require_command() {
   command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
 }
-DOCTEST_PYTHON="${DOCTEST_PYTHON:-python3}"
-VERIFY_RUNTIME_PATH="${DOCTEST_DIR}/scripts/verify_runtime.py"
-function doctest_helper() {
-  "${DOCTEST_PYTHON}" "${DOCTEST_DIR}/scripts/doctest_helper.py" "$@"
+DOC_E2E_PYTHON="${DOC_E2E_PYTHON:-python3}"
+VERIFY_RUNTIME_PATH="${DOC_E2E_DIR}/scripts/verify_runtime.py"
+function doc_commands() {
+  "${DOC_E2E_PYTHON}" "${DOC_E2E_DIR}/scripts/doc_commands.py" "$@"
 }
 function run_shell_block() {
   local block
-  block="$(doctest_helper extract --runtime "$1")" || return $?
+  block="$(doc_commands extract --runtime "$1")" || return $?
   set +u
   source /dev/stdin <<<"${block}"
   set -u
 }
 function check_shell_block() {
   local block
-  block="$(doctest_helper extract "$1")" || return $?
+  block="$(doc_commands extract "$1")" || return $?
   bash -n <<<"${block}"
 }
