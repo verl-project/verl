@@ -108,6 +108,10 @@ def construct_minimal_padding_template(
     # copy a real response's length or training targets into a one-token dummy row.
     for key in (
         "old_log_probs",
+        "old_truncated_log_probs",
+        "old_log_support_mass",
+        "old_in_support",
+        "rollout_response_mask",
         "ref_log_prob",
         "entropy",
         "values",
@@ -118,8 +122,9 @@ def construct_minimal_padding_template(
     ):
         if key in template_sample:
             template_sample[key] = template_sample[key].new_zeros(responses.shape)
-    if "log_probs" in template_sample:
-        template_sample["log_probs"] = template_sample["log_probs"].new_zeros(input_ids.shape)
+    for key in ("log_probs", "truncated_log_probs", "log_support_mass", "in_support"):
+        if key in template_sample:
+            template_sample[key] = template_sample[key].new_zeros(input_ids.shape)
     teacher_ids = template_sample.get("teacher_ids")
     if teacher_ids is not None:
         template_sample["teacher_ids"] = teacher_ids.new_full((sequence_length, *teacher_ids.shape[1:]), eos_token_id)

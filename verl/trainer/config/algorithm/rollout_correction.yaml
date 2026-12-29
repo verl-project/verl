@@ -31,3 +31,12 @@ rollout_is_batch_normalize: false
 # Needs actor_rollout_ref.rollout.topk_log_probs > 0.
 # Aligns complete recorded support automatically; otherwise uses a trainer-proportional tail approximation.
 score_centering: false
+
+# Actor scoring for rollout correction: full vocabulary or learner-recomputed sampling support.
+support_mode: full
+
+# Optimize the policy conditional on its retained tokens when recomputing support.
+support_target: truncated
+
+# Add an eligible sampled token removed by min-p, top-k or top-p. Provider exclusions still apply.
+recompute_include_sampled: false

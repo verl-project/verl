@@ -26,6 +26,7 @@ from typing import Any, Callable, Optional
 
 import ray
 import vllm.entrypoints.cli.serve
+from packaging.version import Version
 from ray.actor import ActorHandle
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -59,7 +60,7 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.config.rollout import validate_vllm_head_dtype
+from verl.workers.config.rollout import validate_support_sampling_params, validate_vllm_head_dtype
 from verl.workers.rollout.replica import (
     VLLM_NATIVE_BACKEND_NAMES,
     RolloutMode,
@@ -154,6 +155,17 @@ def _build_mooncake_decode_kv_params(
         params["do_remote_prefill"] = False
         params["do_remote_decode"] = False
     return params
+
+
+def _validate_speculative_min_p(config: RolloutConfig, speculative_config: Any) -> None:
+    """Pre-0.35 vLLM rejects min_p at admission for every speculative request."""
+    if speculative_config is None:
+        return
+    validation = config.get("val_kwargs") or {}
+    if max(config.get("min_p", 0.0), validation.get("min_p", 0.0)) > 1e-5 and Version(vllm.__version__) < Version(
+        "0.35.0"
+    ):
+        raise ValueError("vLLM speculative decoding with min_p > 1e-5 requires vLLM >= 0.35.0.")
 
 
 class vLLMHttpServer(BaseRolloutHttpServer):
@@ -620,6 +632,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                 cmds[cmd.name] = cmd
         server_args = parser.parse_args(args=server_args)
         server_args.model = server_args.model_tag
+        # Use the parsed arguments after CLI aliases, role overrides and MTP are resolved.
+        _validate_speculative_min_p(self.config, getattr(server_args, "speculative_config", None))
         if server_args.subparser in cmds:
             cmds[server_args.subparser].validate(server_args)
 
@@ -802,6 +816,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         if not sampling_params.get("stop") and not sampling_params.get("bad_words"):
             sampling_params.setdefault("detokenize", False)
 
+        support_rule = sampling_params.pop("_verl_support_rule", None)
         self._preprocess_sampling_params(sampling_params)
         # verl only uses the finished output, so it can skip intermediate updates.
         # With n > 1, FINAL_ONLY orders completions by sample index, which can
@@ -809,6 +824,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         if (sampling_params.get("n") or 1) == 1:
             sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
+        if support_rule is not None:
+            validate_support_sampling_params(sampling_params, support_rule)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
         warn_topk_logprob_budget(
