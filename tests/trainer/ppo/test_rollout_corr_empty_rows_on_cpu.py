@@ -27,6 +27,7 @@ from verl.trainer.ppo.rollout_corr_helper import (
     compute_offpolicy_metrics,
     compute_rollout_corr_metrics_from_logprobs,
     compute_rollout_correction_and_rejection_mask,
+    compute_rollout_correction_weights,
     compute_rollout_rejection_mask,
     compute_rs_metrics,
 )
@@ -275,6 +276,26 @@ def test_one_valid_row_among_empty_rows(config):
     for key, value in padded_metrics.items():
         if key.endswith("_seq_std"):
             assert value == 0.0, key
+
+
+@pytest.mark.parametrize(("rollout_is", "length"), [("token", 1), ("sequence", 2048)])
+def test_batch_normalize_small_positive_weights_with_padding(rollout_is, length):
+    """Small positive IS weights still normalize to mean one, excluding the empty row."""
+    log_weights = torch.tensor([-19.0, -20.0, 0.0])
+    response_mask = torch.ones(3, length, dtype=torch.bool)
+    response_mask[-1] = False
+    weights, metrics = compute_rollout_correction_weights(
+        log_ratio=(log_weights[:, None] / length).expand(-1, length),
+        response_mask=response_mask,
+        rollout_is=rollout_is,
+        rollout_is_batch_normalize=True,
+    )
+
+    raw = log_weights[:2].exp()
+    expected = (raw / raw.mean())[:, None].expand(-1, length)
+    torch.testing.assert_close(weights[:2], expected)
+    assert weights[-1].count_nonzero() == 0
+    assert metrics["rollout_is_batch_norm_factor"] == pytest.approx(raw.mean().item(), abs=0, rel=1e-6)
 
 
 def test_batch_without_valid_tokens_is_rejected():

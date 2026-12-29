@@ -660,8 +660,8 @@ def compute_rollout_correction_weights(
         else:
             raise ValueError(f"Unsupported rollout_is: {rollout_is}")
 
-        # Normalize to mean=1.0 (avoid division by zero)
-        if weights_mean > 1e-8:
+        # Even exp(-SAFETY_BOUND) is a valid weight below 1e-8. Only skip a zero mean.
+        if weights_mean > 0:
             rollout_is_weights = rollout_is_weights / weights_mean
             metrics["rollout_is_batch_norm_factor"] = weights_mean.item()
         else:
