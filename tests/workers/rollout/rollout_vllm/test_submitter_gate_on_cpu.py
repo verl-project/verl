@@ -29,7 +29,7 @@ _preprocess_sampling_params before admission, _postprocess_output after release.
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -117,6 +117,8 @@ def _make_server(node_rank: int = 0, cls=vllm_async_server.vLLMHttpServer):
     server.global_steps = 7
     server.engine = _FakeEngine()
     server.engine.server = server
+    server._launch_lock = asyncio.Lock()
+    server._launch_rolled_back = False
     server._submission_paused = False
     server._admitting = 0
     server._resume_event = asyncio.Event()
@@ -1105,3 +1107,116 @@ def test_local_prefix_cache_reset_drops_carried_session_pins():
         assert server._session_salt_version("ep-1", 7) == 7
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["success", "reset_mm_cache", "collective_rpc", "build_app", "init_app_state", "run_uvicorn", "in_flight", "early"],
+)
+def test_hybrid_launch_rollback(monkeypatch, stage):
+    server = _make_server()
+    engine = server.engine
+    del server.engine
+    server.rollout_mode = vllm_async_server.RolloutMode.HYBRID
+    server.nnodes = 1
+    server._placement_group = None
+    server._dp_master_port = 0
+    server.replica_rank = 0
+    server._server_address = "127.0.0.1"
+    server.model_config = SimpleNamespace(hf_config=None, tokenizer=[], processor=None)
+    engine.vllm_config = SimpleNamespace(
+        model_config=None, parallel_config=SimpleNamespace(distributed_executor_backend="mp")
+    )
+    engine.reset_mm_cache = AsyncMock()
+    engine.collective_rpc = AsyncMock()
+    engine.shutdown = Mock()
+    args = SimpleNamespace(create_engine_config=Mock(return_value=engine.vllm_config))
+    monkeypatch.setattr(vllm_async_server.AsyncEngineArgs, "from_cli_args", Mock(return_value=args))
+    monkeypatch.setattr(vllm_async_server.AsyncLLM, "from_vllm_config", Mock(return_value=engine))
+    monkeypatch.setattr(vllm_async_server, "validate_vllm_head_dtype", Mock())
+    monkeypatch.setattr(vllm_async_server, "build_app", Mock(return_value=SimpleNamespace(state={})))
+    monkeypatch.setattr(vllm_async_server, "init_app_state", AsyncMock())
+    monkeypatch.setattr(vllm_async_server, "run_uvicorn", AsyncMock(return_value=(8000, None)))
+
+    if stage == "early":
+        asyncio.run(server.rollback_launch())
+        with pytest.raises(RuntimeError, match="already rolled back"):
+            asyncio.run(server.run_server(None))
+        vllm_async_server.AsyncLLM.from_vllm_config.assert_not_called()
+        return
+
+    if stage == "in_flight":
+        # A cancelled manager can send rollback while its remote launch is still awaiting startup.
+        async def interrupt():
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def reset():
+                entered.set()
+                await release.wait()
+
+            engine.reset_mm_cache.side_effect = reset
+            launch = asyncio.create_task(server.run_server(None))
+            await asyncio.wait_for(entered.wait(), 2)
+            rollback = asyncio.create_task(server.rollback_launch())
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(launch, rollback), 2)
+
+        asyncio.run(interrupt())
+        engine.shutdown.assert_called_once_with(timeout=30)
+    elif stage == "success":
+        asyncio.run(server.run_server(None))
+        assert server.engine is engine and server._server_port == 8000
+        engine.shutdown.assert_not_called()
+    else:
+        # Inject at the same boundary before and after the fix, not in a rollback-specific helper.
+        owner = engine if stage in ("reset_mm_cache", "collective_rpc") else vllm_async_server
+        failure = asyncio.CancelledError(stage) if stage == "init_app_state" else RuntimeError(stage)
+        getattr(owner, stage).side_effect = failure
+        if stage == "collective_rpc":
+            engine.shutdown.side_effect = RuntimeError("secondary error")
+        if stage == "build_app":
+            engine.shutdown.side_effect = asyncio.CancelledError()
+        with pytest.raises(type(failure)) as exc:
+            asyncio.run(server.run_server(None))
+        assert exc.value is failure
+        engine.shutdown.assert_called_once_with(timeout=30)
+        assert not hasattr(server, "engine")
+
+    # The manager also rolls back all siblings, including the replica that failed locally.
+    asyncio.run(server.rollback_launch())
+    asyncio.run(server.rollback_launch())
+    engine.shutdown.assert_called_once_with(timeout=30)
+
+
+@pytest.mark.parametrize(
+    "nodes,role,backend,mode",
+    [
+        (2, "null", "mp", "HYBRID"),
+        (1, "decode", "mp", "HYBRID"),
+        (1, "null", "ray", "HYBRID"),
+        (1, "null", "mp", "STANDALONE"),
+        (1, "null", "mp", "COLOCATED"),
+    ],
+)
+def test_launch_rollback_skips_other_topologies(nodes, role, backend, mode):
+    server = _make_server()
+    server.nnodes = nodes
+    server.rollout_mode = vllm_async_server.RolloutMode[mode]
+    server._disaggregation_role = role
+    server.engine.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(distributed_executor_backend=backend))
+    server.engine.shutdown = Mock()
+    asyncio.run(server.rollback_launch())
+    server.engine.shutdown.assert_not_called()
+
+
+def test_rollback_before_address_discovery():
+    replica = object.__new__(vllm_async_server.vLLMReplica)
+    replica.nnodes = 1
+    replica.config = RolloutConfig(name="vllm")
+    replica._server_handle = None
+    rollback = AsyncMock()
+    replica.servers = [SimpleNamespace(rollback_launch=SimpleNamespace(remote=rollback))]
+    asyncio.run(replica.rollback_launch())
+    rollback.assert_awaited_once_with()

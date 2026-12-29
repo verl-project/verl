@@ -261,6 +261,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             # Propagate the node IP to non-Ray MP WorkerProcs so direct sharded_p2p binds ZMQ on a reachable IP.
             os.environ.setdefault("VERL_ZMQ_IP", self._server_address)
         self._server_port = None
+        self._launch_lock = asyncio.Lock()
+        self._launch_rolled_back = False
 
         # used for controlling vllm server profiler
         profiler_config = self.config.profiler
@@ -654,8 +656,40 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         if "disable_log_stats" in fn_args:
             kwargs["disable_log_stats"] = engine_args.disable_log_stats
 
-        engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
+        # A cancelled caller can race a still-running launch RPC on the same async actor.
+        async with self._launch_lock:
+            if self._launch_rolled_back:
+                raise RuntimeError("Rollout server launch already rolled back")
+            engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
+            try:
+                self._server_port, self._server_task = await self._start_http_server(engine_client, vllm_config, args)
+            except BaseException:
+                await self._shutdown_failed_launch(engine_client)
+                raise
+            self.engine = engine_client
 
+    async def _shutdown_failed_launch(self, engine: AsyncLLM) -> None:
+        if self.rollout_mode != RolloutMode.HYBRID or self.nnodes != 1 or self._disaggregation_role != "null":
+            return
+        if engine.vllm_config.parallel_config.distributed_executor_backend != "mp":
+            return
+        self._launch_rolled_back = True
+        try:
+            await asyncio.to_thread(engine.shutdown, timeout=30)
+        except (Exception, asyncio.CancelledError):
+            logger.warning("Failed to shut down vLLM during launch rollback", exc_info=True)
+
+    async def rollback_launch(self) -> None:
+        """Release the engine before the manager destroys an unregistered server."""
+        async with self._launch_lock:
+            if self._launch_rolled_back:
+                return
+            if (engine := getattr(self, "engine", None)) is None:
+                self._launch_rolled_back = True
+                return
+            await self._shutdown_failed_launch(engine)
+
+    async def _start_http_server(self, engine_client, vllm_config, args):
         # Don't keep the dummy data in memory
         await engine_client.reset_mm_cache()
         # A sampled <|image_pad|>/<|video_pad|> has no image behind it, and every consumer of the
@@ -692,8 +726,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         if self.replica_rank == 0 and self.node_rank == 0:
             logger.info(f"Initializing a V1 LLM engine with config: {vllm_config}")
 
-        self.engine = engine_client
-        self._server_port, self._server_task = await run_uvicorn(app, args, self._server_address)
+        return await run_uvicorn(app, args, self._server_address)
 
     async def run_headless(self, args: argparse.Namespace):
         """Run headless server in a separate thread."""
@@ -1917,6 +1950,11 @@ class vLLMReplica(RolloutReplica):
             return False
         ce_backend = getattr(getattr(config, "checkpoint_engine", None), "backend", None)
         return ce_backend in VLLM_NATIVE_BACKEND_NAMES or ce_backend == "sharded_p2p"
+
+    async def rollback_launch(self) -> None:
+        # The server can be running even if address discovery never set server_handle.
+        if self.servers and self.nnodes == 1 and not self.config.disaggregation.enabled:
+            await self.servers[0].rollback_launch.remote()
 
     async def launch_servers(self):
         """Launch http server in each node."""
