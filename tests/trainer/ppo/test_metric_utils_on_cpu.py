@@ -16,6 +16,7 @@ Tests for the metric utilities in verl.trainer.ppo.metric_utils.
 """
 
 import unittest
+from itertools import permutations
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -366,6 +367,29 @@ class TestRewardMonitor(unittest.TestCase):
         # The absolute moments match, but the signed mean changes.
         result = monitor.update({}, self.batch([-8] + [0] * 1023))
         self.assertAlmostEqual(result["reward_monitor/advantage_w1"], 16 / 1024)
+
+    def test_wasserstein_is_invariant_to_token_and_history_order(self):
+        large = 2.0**100
+        orders = sorted(set(permutations([-large, large, 1, 1])))
+        singletons = {x: self.batch([x]) for x in orders[0]}
+        for history in orders:
+            for current in orders:
+                monitor = RewardMonitor(4)
+                for x in history:
+                    monitor.update({}, singletons[x])
+                result = monitor.update({}, self.batch(current))
+                self.assertEqual(result["reward_monitor/advantage_w1"], 0.0, (history, current))
+
+    def test_wasserstein_retains_small_changes_across_steps_with_large_tails(self):
+        large = 2.0**100
+        # All sampled quantiles are zero. Each extreme has mass 1/2048 on both
+        # sides. Rounding each step's mean before pooling loses the small terms.
+        for old, new, expected in [(1, [1, 1], 0.0), (1, [2, 2], 1 / 1024), (0, [-1, 1], 1 / 1024)]:
+            monitor = RewardMonitor(4)
+            for x in [-large, large, -large, large]:
+                monitor.update({}, self.batch([x, old] + [0] * 1022))
+            current = self.batch([-large, large] + new + [0] * 2044)
+            self.assertEqual(monitor.update({}, current)["reward_monitor/advantage_w1"], expected, (old, new))
 
     def test_large_finite_advantages_do_not_overflow_the_distance(self):
         monitor = RewardMonitor(3)
