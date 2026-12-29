@@ -314,36 +314,34 @@ def _classify(
     # tail of the single-pass render even when the template re-renders earlier turns.
     anchor = max(kept - 1, 0)
     tail = merged_ids[anchor:]
-    offset = max(len(expected_ids) - len(tail), 0)
-
-    # The anchor can land on another copy of the stop token inside the separator.
-    # Locate the rendered turn ending and compare the tokens before the shared context,
-    # even when the context delta itself supplies part of the separator.
+    turn_end = []
     if trailing_ids and kept > 0 and not merge_result.removed_prefix_token_count:
         turn_end = [runtime_ids[-1], *trailing_ids]
-        for shift in range(min(offset, len(trailing_ids)) + 1):
-            start = offset - shift
-            end = start + len(turn_end)
-            if expected_ids[start:end] != turn_end:
-                continue
-            actual_end = len(merged_ids) - (len(expected_ids) - end)
-            if merged_ids[actual_end:] != expected_ids[end:]:
-                continue
-            actual = merged_ids[kept:actual_end]
-            if actual == trailing_ids:
-                break
-            whitespace_only = _squash(tokenizer.decode(trailing_ids)) == _squash(tokenizer.decode(actual))
-            detail = _describe(tokenizer, expected_ids, start, merged_ids, anchor)
-            return BoundaryResult(case, "boundary", detail, whitespace_only)
 
+    offset = _tail_offset(expected_ids, tail, turn_end)
     if expected_ids[offset:] == tail:
         index = _first_difference(expected_ids, merged_ids)
         return BoundaryResult(case, "history", _describe(tokenizer, expected_ids, index, merged_ids, index))
 
+    # Extra whitespace in the delta can move the apparent junction. Realign after
+    # stripping it so a repeated stop in the separator cannot hide a missing one.
+    expected_text = _squash(tokenizer.decode(expected_ids))
+    tail_text = _squash(tokenizer.decode(tail))
+    turn_end_text = _squash(tokenizer.decode(turn_end)) if turn_end else ""
+    text_offset = _tail_offset(expected_text, tail_text, turn_end_text)
+    whitespace_only = expected_text[text_offset:] == tail_text
     index = _first_difference(expected_ids[offset:], tail)
-    whitespace_only = _squash(tokenizer.decode(expected_ids)).endswith(_squash(tokenizer.decode(tail)))
     detail = _describe(tokenizer, expected_ids, offset + index, merged_ids, anchor + index)
     return BoundaryResult(case, "boundary", detail, whitespace_only)
+
+
+def _tail_offset(expected: list[int] | str, tail: list[int] | str, turn_end: list[int] | str) -> int:
+    """A matching suffix may start inside a repeated stop. Prefer the first complete turn ending spanning it."""
+    offset = max(len(expected) - len(tail), 0)
+    for start in range(max(0, offset - len(turn_end) + 1), offset):
+        if expected[start : start + len(turn_end)] == turn_end:
+            return start
+    return offset
 
 
 def _stop_token_ids(tokenizer: Any, generation_config: Any | None) -> set[int]:

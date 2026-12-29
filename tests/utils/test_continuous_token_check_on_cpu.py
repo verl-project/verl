@@ -184,16 +184,40 @@ def test_missing_stop_after_history_rewrite(separator, hf_model_type, drop_histo
         _verify(tokenizer, mode=mode, hf_model_type=hf_model_type)
 
 
-@pytest.mark.parametrize("separator", ["<|im_end|>", "<|im_end|>\n"])
-def test_missing_stop_with_newline_in_context_delta(separator):
-    class LeadingNewlineBuilder(ContinuousTokenBuilder):
+def _builder_with_context_prefix(separator, prefix):
+    class ContextPrefixBuilder(ContinuousTokenBuilder):
         def _tokenize_single_non_tool(self, *args, **kwargs):
-            # The newline belongs to the context delta, so it isn't recorded in inserted_token_ids.
-            return [ord("\n"), *super()._tokenize_single_non_tool(*args, **kwargs)]
+            # The prefix belongs to the context delta, so it isn't recorded in inserted_token_ids.
+            return self.tokenizer.encode(prefix) + super()._tokenize_single_non_tool(*args, **kwargs)
 
     tokenizer = _ChatMLTokenizer(separator=separator, thinking=True, drop_history_reasoning=True, fail_on_tools=True)
-    results = check_continuous_token_builder(LeadingNewlineBuilder(tokenizer), stop_token_ids={1001})
+    return ContextPrefixBuilder(tokenizer)
+
+
+@pytest.mark.parametrize(
+    ("separator", "prefix"),
+    [
+        ("<|im_end|>", "\n"),
+        ("<|im_end|>\n", "\n"),
+        ("<|im_end|>", "\n\n"),
+        ("<|im_end|>", " \t\n"),
+        ("<|im_end|><|im_end|>", "<|im_end|>\n\n"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["strict", "ignore_strippable"])
+def test_missing_stop_with_whitespace_in_context_delta(separator, prefix, mode):
+    builder = _builder_with_context_prefix(separator, prefix)
+    with pytest.raises(ValueError, match=r"chat\.merge_at3\.user"):
+        verify_continuous_token_builder(builder, mode=mode, hf_model_type="llama", generation_config=None)
+    results = check_continuous_token_builder(builder, stop_token_ids={1001})
     assert {(r.status, r.whitespace_only) for r in results if r.case.startswith("chat")} == {("boundary", False)}
+
+
+def test_ignore_strippable_tolerates_extra_whitespace_around_restored_stop():
+    builder = _builder_with_context_prefix("<|im_end|>", "\n\n<|im_end|>\t ")
+    with pytest.raises(ValueError, match=r"chat\.merge_at3\.user"):
+        verify_continuous_token_builder(builder, mode="strict", hf_model_type="llama", generation_config=None)
+    verify_continuous_token_builder(builder, mode="ignore_strippable", hf_model_type="llama", generation_config=None)
 
 
 @pytest.mark.parametrize("removed", [1, 4])
