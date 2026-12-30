@@ -765,7 +765,7 @@ class VeOmniEngine(FSDPEngine):
         if self._is_offload_optimizer:
             offload_veomni_optimizer(self.optimizer)
 
-    def get_per_tensor_param_shard(self, **kwargs):
+    def get_per_tensor_param_shard(self, meta_only: bool = False, **kwargs):
         """Yield each rank's *local* HF-mapped shard ``(hf_name, local_shard, ShardSpec)``.
 
         Pure ``weight -> HF safetensor`` mapping (unquantized): the DTensor + EP +
@@ -777,13 +777,19 @@ class VeOmniEngine(FSDPEngine):
         """
         from .utils.veomni_utils import veomni_shard_export
 
-        manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
+        manual_offload = (not meta_only) and (not getattr(self, "_uses_fsdp2_cpu_offload_policy", False))
         if manual_offload:
             load_veomni_model_to_gpu(self.module)
-        gen, meta = veomni_shard_export(
-            self.module,
-            keep_fp32_for_quant=self._rollout_weight_quantizer is not None,
-        )
+        try:
+            gen, meta = veomni_shard_export(
+                self.module,
+                keep_fp32_for_quant=self._rollout_weight_quantizer is not None,
+                meta_only=meta_only,
+            )
+        except BaseException:
+            if manual_offload and self._is_offload_param:
+                offload_veomni_model_to_cpu(self.module)
+            raise
 
         def _with_offload_back():
             try:

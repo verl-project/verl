@@ -1148,7 +1148,7 @@ class MegatronEngine(BaseEngine):
         index = self._mcore_export_index()
         return mcore_local_shards(self._raw_export_index if raw else index, get_device_id())
 
-    def get_per_tensor_param_shard(self, with_indices: bool = True, **kwargs):
+    def get_per_tensor_param_shard(self, with_indices: bool = True, meta_only: bool = False, **kwargs):
         """Yield each rank's *local* HF-mapped shard ``(hf_name, local_flat, ShardSpec)``.
 
         Pure ``weight -> HF safetensor`` mapping (unquantized), unified across
@@ -1170,6 +1170,7 @@ class MegatronEngine(BaseEngine):
             self._delta_slot_cache,
             self._mcore_shard_plan_cache,
             with_indices=with_indices,
+            meta_only=meta_only,
             model_type=model_type,
         )
         return out, None

@@ -640,7 +640,7 @@ class TorchTitanEngine(BaseEngine):
             )
         # TP, EP and HSDP replicate all stay blocks, so derive_dtensor_placement handles them.
 
-    def get_per_tensor_param_shard(self, **kwargs):
+    def get_per_tensor_param_shard(self, meta_only: bool = False, **kwargs):
         """Yield this rank's *local* shard ``(hf_name, local_flat_bf16, ShardSpec)`` instead of the full tensor."""
         self._assert_shard_export_supported()
         raw = {}
@@ -654,11 +654,15 @@ class TorchTitanEngine(BaseEngine):
             if slots is not None:
                 stacks[name] = slots
         params = self._to_hf_named_params({k: v for k, v in raw.items() if k not in stacks})
-        device = get_device_id()  # local shards live on CPU under an offload policy
+        device = None if meta_only else get_device_id()  # local shards live on CPU under an offload policy
 
         from ..spec import ShardSpec
 
         def _shard(param):
+            if meta_only:
+                dtype = torch.bfloat16 if param.is_floating_point() else param.dtype
+                local_numel = param.to_local().numel() if isinstance(param, DTensor) else param.numel()
+                return torch.empty((local_numel,), dtype=dtype, device="meta")
             p = param.to(device, non_blocking=True)
             # The wire speaks bf16, but mixed precision keeps fp32 masters: cast before the diff sees them.
             if p.is_floating_point():

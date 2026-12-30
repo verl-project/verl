@@ -895,34 +895,50 @@ class FSDPEngine(BaseEngine):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.optimizer)
 
-    def get_per_tensor_param_shard(self, **kwargs):
+    def get_per_tensor_param_shard(self, meta_only: bool = False, keep_fp32_for_quant: bool = False, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* FSDP shard
-        ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
+        ``(name, local_flat_shard, ShardSpec)`` instead of all-gathering the full
         tensor. Pure DTensor export, no side effects -- delta bookkeeping lives in
         :meth:`get_per_tensor_param_delta_shard`. Non-LoRA base path only."""
         if self._is_lora:
             raise NotImplementedError("FSDP shard export does not support LoRA")
 
         # FSDP1's (SHARDED_)STATE_DICT export runs through the unshard machinery and
-        # asserts flat params are GPU-resident; FSDP2 state_dict() only collects
-        # DTensor refs and the generator below stages each shard lazily.
-        _needs_staging = fsdp_version(self.module) == 1
-        if _needs_staging and not self._uses_fsdp2_cpu_offload_policy:
+        # asserts flat params are GPU-resident even for meta_only=True; FSDP2
+        # state_dict() only collects DTensor refs and the generator below stages lazily.
+        _needs_staging = fsdp_version(self.module) == 1 and not self._uses_fsdp2_cpu_offload_policy
+        if _needs_staging:
             load_fsdp_model_to_gpu(self.module)
-        params = self.module.state_dict()
-        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
-        if _needs_staging and self._is_offload_param:
-            offload_fsdp_model_to_cpu(self.module)
+        try:
+            params = self.module.state_dict()
+            params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+        finally:
+            if _needs_staging and self._is_offload_param:
+                offload_fsdp_model_to_cpu(self.module)
 
-        device = get_device_id()
+        device = None if meta_only else get_device_id()
 
         from ..spec import ShardSpec
 
         def _gen():
             for name, param in params.items():
                 spec = ShardSpec.from_param(param)
+                is_fp8 = param.is_floating_point() and param.element_size() == 1
+                if is_fp8:
+                    spec.preserve_dtype = True
+                should_cast = (
+                    param.is_floating_point()
+                    and param.dtype != torch.bfloat16
+                    and not is_fp8
+                    and not keep_fp32_for_quant
+                )
+                if meta_only:
+                    eff_dtype = torch.bfloat16 if should_cast else param.dtype
+                    local_numel = param.to_local().numel() if hasattr(param, "to_local") else param.numel()
+                    yield name, torch.empty((local_numel,), dtype=eff_dtype, device="meta"), spec
+                    continue
                 p = param.to(device, non_blocking=True)
-                if p.is_floating_point():
+                if should_cast:
                     p = p.to(torch.bfloat16, non_blocking=True)
                 local = p.to_local() if hasattr(p, "to_local") else p
                 yield name, local.reshape(-1), spec

@@ -182,6 +182,18 @@ class BaseEngine:
         """
         raise NotImplementedError
 
+    def get_hf_shard_source(self):
+        """Return a cached :class:`~verl.workers.engine.hf_shard.HFShardSource` for local HF shard export."""
+        if type(self).get_per_tensor_param_shard is BaseEngine.get_per_tensor_param_shard:
+            raise NotImplementedError(f"{type(self).__name__} does not support HFShardSource export")
+        from .hf_shard import ShardSpecHFShardSource
+
+        source = getattr(self, "_hf_shard_source", None)
+        if source is None:
+            source = ShardSpecHFShardSource(self)
+            self._hf_shard_source = source
+        return source
+
     # Host-memory policy for the delta diff base: pinned (cudaHostAlloc) gives a
     # faster H2D on the diff read-back but competes with every other pinned pool
     # on the node; backends whose memory profile makes that competition

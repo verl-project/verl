@@ -1145,22 +1145,13 @@ def mcore_hf_delta_export(gen, records_by_name: dict[str, McoreExportRow], slot_
             yield (*mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg)
 
 
-def mcore_hf_shard_export(
+def _iter_mcore_hf_shard_export(
     gen,
     records_by_name: dict[str, McoreExportRow],
     slot_cache: dict,
     with_indices: bool = True,
 ):
-    """Convert complete local mcore shards into final HF-coordinate entries for
-    the sharded checkpoint engines (``sharded_nixl`` / ``sharded_p2p``).
-
-    Identical to :func:`verl.workers.engine.utils.hf_shard_export`, except that
-    under ``ETP > 1`` any column-sharded (RowParallel) expert parameter is
-    coalesced over ``etp_group`` so each expert emits 1 contiguous run instead
-    of O(hidden_size) tiny scattered strips (preventing multi-million-slice
-    planning / staging-padding explosions). ``delta_checkpoint_engine`` uses
-    :func:`mcore_hf_delta_entry` directly and remains 100% collective-free.
-    """
+    """Internal helper yielding ``(name, slots, dtype, counts, indices, values, pg, is_etp_collective)``."""
     for name, local, spec in gen:
         local = local.detach().contiguous().view(-1)
         place, contributes, pg = _shard_placement(spec)
@@ -1176,12 +1167,12 @@ def mcore_hf_shard_export(
             else:
                 slots, dtype, counts, indices, values = _empty_fused_entry(rec, local)
             # Same HF order as the indexed pass; no group-specific replay cache.
-            yield name, slots, dtype, counts, indices if with_indices else None, values, pg
+            yield name, slots, dtype, counts, indices if with_indices else None, values, pg, False
             continue
 
         rec = rec.shard_view or rec
         if contributes and rec.etp_coalesce is not None:
-            yield name, *_mcore_etp_coalesced_entry(rec, local, slot_cache, with_indices), pg
+            yield name, *_mcore_etp_coalesced_entry(rec, local, slot_cache, with_indices), pg, True
             continue
 
         if contributes:
@@ -1190,7 +1181,28 @@ def mcore_hf_shard_export(
         else:
             lidx = torch.empty(0, dtype=torch.int64, device=local.device)
             lval = torch.empty(0, dtype=local.dtype, device=local.device)
-        yield name, *mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg
+        yield name, *mcore_hf_delta_entry(rec, place, lidx, lval, slot_cache), pg, False
+
+
+def mcore_hf_shard_export(
+    gen,
+    records_by_name: dict[str, McoreExportRow],
+    slot_cache: dict,
+    with_indices: bool = True,
+):
+    """Convert complete local mcore shards into final HF-coordinate entries for
+    the ``sharded_p2p`` checkpoint engine.
+
+    Under ``ETP > 1`` any column-sharded (RowParallel) expert parameter is
+    coalesced over ``etp_group`` so each expert emits 1 contiguous run instead
+    of O(hidden_size) tiny scattered strips (preventing multi-million-slice
+    planning / staging-padding explosions). ``delta_checkpoint_engine`` uses
+    :func:`mcore_hf_delta_entry` directly and remains 100% collective-free.
+    """
+    for name, slots, dtype, counts, indices, values, pg, _is_etp in _iter_mcore_hf_shard_export(
+        gen, records_by_name, slot_cache, with_indices=with_indices
+    ):
+        yield name, slots, dtype, counts, indices, values, pg
 
 
 def _expand_grouped_slot_for_expert(
@@ -1345,6 +1357,7 @@ def mcore_unified_hf_shard_export(
     plan_cache: dict,
     *,
     with_indices: bool = True,
+    meta_only: bool = False,
     model_type: Optional[str] = None,
 ):
     """Yield unified HF-mapped ``(hf_name, local_flat, ShardSpec)`` entries for Megatron.
@@ -1363,7 +1376,7 @@ def mcore_unified_hf_shard_export(
         grouped_expansion = _build_grouped_row_expansion(rows, model_type=model_type)
         plan_cache["__grouped_expansion__"] = grouped_expansion
 
-    for src_name, slots, _dtype_name, counts, indices, values, pg in mcore_hf_shard_export(
+    for src_name, slots, _dtype_name, counts, indices, values, pg, is_etp_collective in _iter_mcore_hf_shard_export(
         gen, records_by_name, slot_cache, with_indices=with_indices
     ):
         counts_list = [int(c) for c in counts.tolist()]
@@ -1434,14 +1447,27 @@ def mcore_unified_hf_shard_export(
         else:
             emit_plan = cached_row
 
-        for hf_name, hf_shape, s_i, val_slices, place in emit_plan:
+        if is_etp_collective and not emit_plan:
+            raise RuntimeError(f"{src_name}: ETP-coalesced export row produced no HF entries")
+        for idx, (hf_name, hf_shape, s_i, val_slices, place) in enumerate(emit_plan):
             v0 = val_offsets[s_i]
             c = counts_list[s_i]
             slot_vals = values[v0 : v0 + c]
-            sub_vals = _slice_values(slot_vals, val_slices)
-            contributes = sub_vals.numel() > 0
+            if meta_only:
+                sub_numel = sum(length for _s, length in val_slices)
+                sub_vals = torch.empty((sub_numel,), dtype=slot_vals.dtype, device="meta")
+                contributes = sub_numel > 0
+            else:
+                sub_vals = _slice_values(slot_vals, val_slices)
+                contributes = sub_vals.numel() > 0
             yield (
                 hf_name,
                 sub_vals,
-                ShardSpec(full_shape=hf_shape, place=place, gather_group=pg, contributes=contributes),
+                ShardSpec(
+                    full_shape=hf_shape,
+                    place=place,
+                    gather_group=pg,
+                    contributes=contributes,
+                    collective_before=bool(is_etp_collective and idx == 0),
+                ),
             )

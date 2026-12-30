@@ -1,0 +1,815 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unified trainer-side HuggingFace-coordinate local shard export contract.
+
+Every training backend (FSDP2, VeOmni, TorchTitan, Megatron) exposes
+``engine.get_per_tensor_param_shard(...)`` and is wrapped by
+:class:`ShardSpecHFShardSource` so ``sharded_p2p`` sees a single, framework-
+agnostic stream of ``(hf_name, local_view, HFShardMeta)`` dense boxes without
+touching backend-private internals or all-gathering aligned shards.
+"""
+
+from __future__ import annotations
+
+import inspect
+import logging
+import math
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+import torch.distributed as dist
+from torch.distributed.tensor import DTensor
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+from .spec import (
+    BlockPlacement,
+    IndexedPlacement,
+    ShardSpec,
+    _row_major_strides,
+    _shard_dim,
+    derive_dtensor_placement,
+    index_runs_1d,
+    runs_to_block_placement,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "Box",
+    "ExportGroup",
+    "HFShard",
+    "HFShardMeta",
+    "HFShardSource",
+    "ShardSpecHFShardSource",
+    "dense_box",
+]
+
+Box = tuple[tuple[int, ...], tuple[int, ...]]
+"""Hyper-rectangular region ``(offset, shape)`` in global HuggingFace coordinates."""
+
+
+@dataclass(frozen=True, slots=True)
+class HFShardMeta:
+    """Placement metadata for one dense local HuggingFace-coordinate tensor shard."""
+
+    name: str
+    global_shape: tuple[int, ...]
+    dtype: torch.dtype
+    offset: tuple[int, ...]
+    local_shape: tuple[int, ...]
+    preserve_fused: bool = False
+    """When True, keep 3-D stacked MoE tensors fused as-is (e.g. interleaved ``gpt_oss`` experts)."""
+
+    @property
+    def box(self) -> Box:
+        return self.offset, self.local_shape
+
+    @property
+    def numel(self) -> int:
+        return math.prod(int(d) for d in self.local_shape)
+
+    @property
+    def nbytes(self) -> int:
+        return self.numel * self.dtype.itemsize
+
+    @property
+    def is_full(self) -> bool:
+        return all(o == 0 for o in self.offset) and tuple(self.local_shape) == tuple(self.global_shape)
+
+
+HFShard = tuple[str, torch.Tensor, HFShardMeta]
+
+
+@dataclass(frozen=True, slots=True)
+class ExportGroup:
+    """One ordered trainer export unit discovered by :meth:`HFShardSource.plan`.
+
+    ``metas`` lists this rank's local HF shards produced by this unit (empty when
+    this rank does not contribute). ``collective`` is ``True`` when advancing
+    through this unit executes a distributed collective across trainer ranks,
+    telling the streaming window compiler to schedule all participants in lockstep.
+    """
+
+    src_name: str
+    metas: tuple[HFShardMeta, ...]
+    collective: bool = False
+
+
+class HFShardSource(ABC):
+    """Training-engine-agnostic local HF shard exporter."""
+
+    @abstractmethod
+    def plan(self, *, force_replan: bool = False) -> list[ExportGroup]:
+        """Discover ordered :class:`ExportGroup` metadata once without retaining tensors."""
+
+    @abstractmethod
+    def iter_shards(self) -> Iterator[HFShard]:
+        """Stream ``(hf_name, local_view, HFShardMeta)`` in exact :meth:`plan` order."""
+
+    def iter_groups(self) -> Iterator[tuple[str, tuple[HFShard, ...]]]:
+        """Stream ``(group.src_name, shards)`` in exact :meth:`plan` order, including empty groups."""
+        shard_iter = iter(self.iter_shards())
+        for group in self.plan():
+            shards: list[HFShard] = []
+            for _ in group.metas:
+                shards.append(next(shard_iter))
+            yield group.src_name, tuple(shards)
+
+    def has_local_shards(self) -> bool:
+        """Whether this rank exports at least one non-empty shard."""
+        return any(group.metas for group in self.plan())
+
+
+def _engine_model_type(engine) -> Optional[str]:
+    """Best-effort HF ``model_type`` lookup from a training engine."""
+    mc = getattr(engine, "model_config", None)
+    hf_cfg = getattr(mc, "hf_config", None)
+    mt = getattr(hf_cfg, "model_type", None)
+    if isinstance(mt, str) and mt:
+        return mt
+    mod = getattr(engine, "module", None)
+    cfg = getattr(mod, "config", None)
+    mt = getattr(cfg, "model_type", None)
+    return mt if isinstance(mt, str) and mt else None
+
+
+def _should_preserve_fused(name: str, shape: tuple[int, ...], model_type: Optional[str]) -> bool:
+    """True for 3-D interleaved MoE tensors (e.g. ``gpt_oss``) that must stay fused on the wire."""
+    return model_type == "gpt_oss" and ".mlp.experts." in name and len(shape) == 3
+
+
+def dense_box(indices: torch.Tensor, shape: tuple[int, ...]) -> Optional[Box]:
+    """Return ``(offset, local_shape)`` if flat row-major ``indices`` cover one dense box in ``shape``."""
+    n = int(indices.numel())
+    if n == 0:
+        return None
+    full_shape = tuple(int(d) for d in shape)
+    if len(full_shape) == 0:
+        if n == 1 and int(indices.reshape(-1)[0].item()) == 0:
+            return (), ()
+        return None
+
+    idx = indices.reshape(-1).to(torch.int64)
+    first = int(idx[0].item())
+    last = int(idx[-1].item())
+    if first < 0 or last >= math.prod(full_shape):
+        return None
+
+    strides = _row_major_strides(full_shape)
+    lo_coords: list[int] = []
+    hi_coords: list[int] = []
+    rem_lo, rem_hi = first, last
+    for s in strides:
+        lo_coords.append(rem_lo // s)
+        rem_lo %= s
+        hi_coords.append(rem_hi // s)
+        rem_hi %= s
+
+    box_shape = tuple(hi - lo + 1 for lo, hi in zip(lo_coords, hi_coords, strict=True))
+    if any(d <= 0 for d in box_shape) or math.prod(box_shape) != n:
+        return None
+
+    if last - first + 1 == n:
+        expected = torch.arange(first, last + 1, dtype=torch.int64, device=idx.device)
+        if torch.equal(idx, expected):
+            return tuple(lo_coords), box_shape
+        return None
+
+    expected = torch.zeros(1, dtype=torch.int64, device=idx.device)
+    for lo, d, stride in zip(lo_coords, box_shape, strides, strict=True):
+        axis = torch.arange(lo, lo + d, dtype=torch.int64, device=idx.device) * stride
+        expected = (expected.unsqueeze(-1) + axis).reshape(-1)
+    if torch.equal(idx, expected):
+        return tuple(lo_coords), box_shape
+    return None
+
+
+def _wire_dtype(
+    dtype: torch.dtype,
+    cast_fp32_to: Optional[torch.dtype],
+    *,
+    preserve_dtype: bool = False,
+) -> torch.dtype:
+    if preserve_dtype or not dtype.is_floating_point or dtype.itemsize == 1:
+        return dtype
+    if cast_fp32_to is not None and dtype == torch.float32:
+        return cast_fp32_to
+    return dtype
+
+
+def _cast_tensor(
+    tensor: torch.Tensor,
+    cast_fp32_to: Optional[torch.dtype],
+    *,
+    preserve_dtype: bool = False,
+) -> torch.Tensor:
+    target = _wire_dtype(tensor.dtype, cast_fp32_to, preserve_dtype=preserve_dtype)
+    return tensor.to(target) if tensor.dtype != target else tensor
+
+
+def _has_strided_shard(placements: Optional[tuple]) -> bool:
+    return bool(placements) and any(type(p).__name__ == "_StridedShard" for p in placements)
+
+
+def _derive_placement_no_pg(
+    spec: ShardSpec,
+) -> tuple[int | BlockPlacement | IndexedPlacement, bool, bool]:
+    """Pure geometric placement derivation without creating any new process groups.
+
+    Returns ``(place, contributes, is_dense_box)``.
+    Empty ``IndexedPlacement(runs=())`` (e.g. non-owner Megatron PP/EP ranks) is a valid
+    local no-op and returns ``is_dense_box=True`` so it never triggers a collective gather.
+    """
+    full_shape = tuple(int(x) for x in spec.full_shape)
+    if spec.place is not None:
+        place = spec.place
+        contributes = bool(spec.contributes)
+        if isinstance(place, IndexedPlacement):
+            runs = place.runs if place.runs is not None else index_runs_1d(place.indices)
+            if not runs:
+                return IndexedPlacement(full_shape=full_shape, runs=(), indices=None), False, True
+            promoted = runs_to_block_placement(runs, full_shape)
+            if promoted is not None:
+                return promoted, contributes, True
+            return IndexedPlacement(full_shape=full_shape, runs=runs, indices=None), contributes, False
+        return place, contributes, True
+
+    if spec.mesh is None:
+        contributes = (dist.get_rank() == 0) if (dist.is_available() and dist.is_initialized()) else True
+        return 0, contributes, True
+
+    placements = tuple(spec.placements or ())
+    shard_dims = [d for d, p in enumerate(placements) if _shard_dim(p) is not None]
+
+    coord = spec.mesh.get_coordinate()
+    contributes = True
+    if coord is not None:
+        for d, p in enumerate(placements):
+            if p.is_replicate() and int(coord[d]) != 0:
+                contributes = False
+                break
+
+    if not shard_dims:
+        return 0, contributes, True
+
+    if _has_strided_shard(placements):
+        cuts: dict[int, int] = {}
+        for mesh_dim, p in enumerate(placements):
+            tdim = _shard_dim(p)
+            if tdim is not None:
+                cuts[tdim] = cuts.get(tdim, 1) * int(spec.mesh.size(mesh_dim))
+        if any(int(full_shape[tdim]) % total != 0 for tdim, total in cuts.items()):
+            return 0, contributes, False
+
+    local_shape, global_offset = compute_local_shape_and_global_offset(full_shape, spec.mesh, list(placements))
+    place = BlockPlacement(
+        tuple(int(x) for x in local_shape),
+        tuple(int(x) for x in global_offset),
+        full_shape,
+    )
+    return place, contributes, True
+
+
+def _box_of(
+    place: int | BlockPlacement | IndexedPlacement,
+    full_shape: tuple[int, ...],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return ``(local_shape, global_offset)`` for a dense ``place``."""
+    full = tuple(int(x) for x in full_shape)
+    if isinstance(place, BlockPlacement):
+        return tuple(int(x) for x in place.local_shape), tuple(int(x) for x in place.global_offset)
+    if isinstance(place, IndexedPlacement):
+        assert not place.runs, "non-empty IndexedPlacement is not a dense box"
+        return (0, *full[1:]) if full else (), (0,) * len(full)
+    assert place == 0, f"non-zero int offset {place} requires BlockPlacement"
+    return full, (0,) * len(full)
+
+
+def _is_v5_stacked_moe(name: str, spec: ShardSpec) -> bool:
+    """True when a dim-0 converter spec can travel directly as a 3-D transformers-v5 stacked tensor."""
+    if len(spec.full_shape) != 3:
+        return False
+    if name.endswith(".mlp.experts.down_proj"):
+        return True
+    if name.endswith(".mlp.experts.gate_up_proj"):
+        if spec.full_shape[1] % 2 != 0:
+            return False
+        if spec.hf_slots and spec.hf_slots[0][0].endswith("gate_up_proj"):
+            return False
+        return True
+    return False
+
+
+def _can_emit_local_converter(name: str, spec: ShardSpec, lshape: tuple[int, ...], goff: tuple[int, ...]) -> bool:
+    """True when a converter shard can be exported locally without collective all-gather."""
+    if _is_v5_stacked_moe(name, spec):
+        return True
+    full = tuple(int(x) for x in spec.full_shape)
+    return tuple(lshape[1:]) == full[1:] and all(o == 0 for o in goff[1:])
+
+
+def _iter_v5_gate_up_subboxes(
+    name: str,
+    full_shape: tuple[int, ...],
+    goff: tuple[int, ...],
+    lshape: tuple[int, ...],
+):
+    """Yield ``(hf_name, global_2d, offset_2d, local_2d, local_expert_idx, dim1_slice)`` per sub-box."""
+    prefix = name[: -len(".mlp.experts.gate_up_proj")]
+    half = int(full_shape[1]) // 2
+    hidden = int(full_shape[2])
+    r0 = int(goff[1])
+    r1 = r0 + int(lshape[1])
+    h0 = int(goff[2])
+    hlen = int(lshape[2])
+    gshape = (half, hidden)
+
+    g0, g1 = max(r0, 0), min(r1, half)
+    if g0 < g1:
+        sl = slice(g0 - r0, g1 - r0)
+        for i in range(int(lshape[0])):
+            e = int(goff[0]) + i
+            yield f"{prefix}.mlp.experts.{e}.gate_proj.weight", gshape, (g0, h0), (g1 - g0, hlen), i, sl
+
+    u0, u1 = max(r0, half), min(r1, 2 * half)
+    if u0 < u1:
+        sl = slice(u0 - r0, u1 - r0)
+        for i in range(int(lshape[0])):
+            e = int(goff[0]) + i
+            yield f"{prefix}.mlp.experts.{e}.up_proj.weight", gshape, (u0 - half, h0), (u1 - u0, hlen), i, sl
+
+
+def _meta_for_converter(
+    name: str,
+    spec: ShardSpec,
+    dtype: torch.dtype,
+    goff: tuple[int, ...],
+    lshape: tuple[int, ...],
+    *,
+    model_type: Optional[str] = None,
+) -> tuple[HFShardMeta, ...]:
+    """Derive converter output metadata without materializing weights."""
+    full_shape = tuple(int(x) for x in spec.full_shape)
+    preserve_fused = _should_preserve_fused(name, full_shape, model_type)
+    if not preserve_fused and _is_v5_stacked_moe(name, spec):
+        if name.endswith(".mlp.experts.down_proj") or (
+            tuple(lshape[1:]) == full_shape[1:] and all(o == 0 for o in goff[1:])
+        ):
+            return (HFShardMeta(name, full_shape, dtype, goff, lshape),)
+        return tuple(
+            HFShardMeta(hf_name, gshape, dtype, off2d, lshape2d)
+            for hf_name, gshape, off2d, lshape2d, _, _ in _iter_v5_gate_up_subboxes(name, full_shape, goff, lshape)
+        )
+    if spec.hf_slots is None:
+        raise NotImplementedError(f"{name}: dim-0 converter ShardSpec requires hf_slots for metadata-only planning")
+    n_rows = int(full_shape[0])
+    if n_rows <= 0 or len(spec.hf_slots) % n_rows != 0:
+        raise ValueError(f"{name}: hf_slots length {len(spec.hf_slots)} is not divisible by dim 0 ({n_rows})")
+    slots_per_row = len(spec.hf_slots) // n_rows
+    start_row = int(goff[0])
+    end_row = start_row + int(lshape[0])
+    out: list[HFShardMeta] = []
+    for slot_idx in range(start_row * slots_per_row, end_row * slots_per_row):
+        hf_name, hf_shape = spec.hf_slots[slot_idx]
+        s = tuple(int(x) for x in hf_shape)
+        out.append(
+            HFShardMeta(
+                hf_name,
+                s,
+                dtype,
+                (0,) * len(s),
+                s,
+                preserve_fused=_should_preserve_fused(hf_name, s, model_type),
+            )
+        )
+    return tuple(out)
+
+
+def _metas_for_box(
+    name: str,
+    spec: ShardSpec,
+    dtype: torch.dtype,
+    goff: tuple[int, ...],
+    lshape: tuple[int, ...],
+    *,
+    model_type: Optional[str] = None,
+) -> tuple[HFShardMeta, ...]:
+    """Translate a local dense box into its :class:`HFShardMeta` tuple."""
+    if 0 in lshape:
+        return ()
+    full_shape = tuple(int(x) for x in spec.full_shape)
+    if spec.to_hf_chunk is not None:
+        return _meta_for_converter(name, spec, dtype, goff, lshape, model_type=model_type)
+    if spec.hf_slots is not None:
+        o0 = int(goff[0])
+        row_off = tuple(int(x) for x in goff[1:])
+        row_lshape = tuple(int(x) for x in lshape[1:])
+        out: list[HFShardMeta] = []
+        for r in range(int(lshape[0])):
+            hf_name, slot_shape = spec.hf_slots[o0 + r]
+            s = tuple(int(x) for x in slot_shape)
+            out.append(
+                HFShardMeta(
+                    hf_name,
+                    s,
+                    dtype,
+                    row_off,
+                    row_lshape,
+                    preserve_fused=_should_preserve_fused(hf_name, s, model_type),
+                )
+            )
+        return tuple(out)
+    return (
+        HFShardMeta(
+            name,
+            full_shape,
+            dtype,
+            goff,
+            lshape,
+            preserve_fused=_should_preserve_fused(name, full_shape, model_type),
+        ),
+    )
+
+
+def _emit_local(
+    name: str,
+    view: torch.Tensor,
+    spec: ShardSpec,
+    goff: tuple[int, ...],
+    lshape: tuple[int, ...],
+    cast_fp32_to: Optional[torch.dtype],
+    *,
+    model_type: Optional[str] = None,
+) -> Iterator[HFShard]:
+    """Emit local ``(hf_name, local_view, HFShardMeta)`` pieces from one dense box."""
+    full_shape = tuple(int(x) for x in spec.full_shape)
+    preserve_dt = bool(getattr(spec, "preserve_dtype", False))
+    view = _cast_tensor(view, cast_fp32_to, preserve_dtype=preserve_dt)
+    preserve_fused = _should_preserve_fused(name, full_shape, model_type)
+
+    if spec.to_hf_chunk is not None:
+        if not preserve_fused and _is_v5_stacked_moe(name, spec):
+            if name.endswith(".mlp.experts.down_proj") or (
+                tuple(lshape[1:]) == full_shape[1:] and all(o == 0 for o in goff[1:])
+            ):
+                yield name, view, HFShardMeta(name, full_shape, view.dtype, goff, lshape)
+                return
+            for hf_name, gshape, off2d, lshape2d, i, sl in _iter_v5_gate_up_subboxes(name, full_shape, goff, lshape):
+                sub = view[i, sl, :]
+                yield hf_name, sub, HFShardMeta(hf_name, gshape, sub.dtype, off2d, lshape2d)
+            return
+        for hf_name, hf_tensor in spec.to_hf_chunk(int(goff[0]), view):
+            hf_tensor = _cast_tensor(hf_tensor, cast_fp32_to, preserve_dtype=preserve_dt)
+            shape = tuple(int(x) for x in hf_tensor.shape)
+            yield (
+                hf_name,
+                hf_tensor,
+                HFShardMeta(
+                    hf_name,
+                    shape,
+                    hf_tensor.dtype,
+                    (0,) * len(shape),
+                    shape,
+                    preserve_fused=_should_preserve_fused(hf_name, shape, model_type),
+                ),
+            )
+        return
+
+    if spec.hf_slots is not None:
+        o0 = int(goff[0])
+        row_off = tuple(int(x) for x in goff[1:])
+        row_lshape = tuple(int(x) for x in lshape[1:])
+        for r in range(int(lshape[0])):
+            hf_name, slot_shape = spec.hf_slots[o0 + r]
+            row_view = view[r]
+            s = tuple(int(x) for x in slot_shape)
+            yield (
+                hf_name,
+                row_view,
+                HFShardMeta(
+                    hf_name,
+                    s,
+                    row_view.dtype,
+                    row_off,
+                    row_lshape,
+                    preserve_fused=_should_preserve_fused(hf_name, s, model_type),
+                ),
+            )
+        return
+
+    yield name, view, HFShardMeta(name, full_shape, view.dtype, goff, lshape, preserve_fused=preserve_fused)
+
+
+def _describe_local_piece(
+    place: int | BlockPlacement | IndexedPlacement,
+    full_shape: tuple[int, ...],
+    contributes: bool,
+    numel: int,
+) -> tuple:
+    if not contributes or numel == 0:
+        return ("empty",)
+    if isinstance(place, IndexedPlacement):
+        runs = place.runs if place.runs is not None else ()
+        return ("runs", runs)
+    lshape, goff = _box_of(place, full_shape)
+    if 0 in lshape:
+        return ("empty",)
+    return ("block", lshape, goff)
+
+
+def _apply_piece_to_full(full: torch.Tensor, tag: tuple, vals: torch.Tensor) -> None:
+    kind = tag[0]
+    if kind == "empty" or vals.numel() == 0:
+        return
+    if kind == "runs":
+        flat = full.view(-1)
+        for hf, val, n in tag[1]:
+            flat[hf : hf + n] = vals[val : val + n]
+        return
+    _kind, lshape, goff = tag
+    slices = tuple(slice(o, o + s) for o, s in zip(goff, lshape, strict=True))
+    full[slices] = vals.reshape(lshape)
+
+
+def _gather_full(
+    local_flat: torch.Tensor,
+    spec: ShardSpec,
+    place: int | BlockPlacement | IndexedPlacement,
+    contributes: bool,
+    cast_fp32_to: Optional[torch.dtype],
+) -> Optional[torch.Tensor]:
+    """Reconstruct a full tensor collectively when a shard cannot be exported as a local dense box."""
+    full_shape = tuple(int(x) for x in spec.full_shape)
+    preserve_dt = bool(getattr(spec, "preserve_dtype", False))
+
+    if spec.place is None and spec.mesh is not None and spec.placements is not None:
+        lshape, _ = compute_local_shape_and_global_offset(full_shape, spec.mesh, list(spec.placements))
+        dt = DTensor.from_local(
+            local_flat.reshape(tuple(int(x) for x in lshape)),
+            spec.mesh,
+            spec.placements,
+            run_check=False,
+            shape=torch.Size(full_shape),
+            stride=_row_major_strides(full_shape),
+        )
+        full = dt.full_tensor()
+        return _cast_tensor(full, cast_fp32_to, preserve_dtype=preserve_dt) if contributes else None
+
+    pg = spec.gather_group
+    if pg is None and spec.place is None and spec.mesh is not None:
+        _, _, pg = derive_dtensor_placement(spec)
+
+    flat = local_flat.detach().contiguous().view(-1)
+    tag = _describe_local_piece(place, full_shape, contributes, flat.numel())
+
+    if pg is None or not (dist.is_available() and dist.is_initialized()) or dist.get_world_size(pg) == 1:
+        if not contributes:
+            return None
+        if tag[0] == "runs":
+            full = torch.empty(full_shape, dtype=flat.dtype, device=flat.device)
+            _apply_piece_to_full(full, tag, flat)
+            return _cast_tensor(full, cast_fp32_to, preserve_dtype=preserve_dt)
+        return _cast_tensor(flat.reshape(full_shape), cast_fp32_to, preserve_dtype=preserve_dt)
+
+    world = dist.get_world_size(pg)
+    meta_all: list = [None] * world
+    dist.all_gather_object(meta_all, (tag, flat.numel()), group=pg)
+
+    itemsize = flat.element_size()
+    max_bytes = max((n * itemsize for t, n in meta_all if t[0] != "empty" and n > 0), default=0)
+    pad = torch.zeros(max_bytes, dtype=torch.uint8, device=flat.device)
+    if tag[0] != "empty" and flat.numel() > 0:
+        nbytes = flat.numel() * itemsize
+        pad[:nbytes] = flat.view(torch.uint8)
+    gathered = [torch.empty_like(pad) for _ in range(world)]
+    dist.all_gather(gathered, pad, group=pg)
+
+    if not contributes:
+        return None
+    full = torch.empty(full_shape, dtype=flat.dtype, device=flat.device)
+    for (peer_tag, peer_numel), buf in zip(meta_all, gathered, strict=True):
+        if peer_tag[0] == "empty" or peer_numel == 0:
+            continue
+        peer_vals = buf[: peer_numel * itemsize].view(flat.dtype)
+        _apply_piece_to_full(full, peer_tag, peer_vals)
+    return _cast_tensor(full, cast_fp32_to, preserve_dtype=preserve_dt)
+
+
+def _agree_bool_flags(flags: list[bool]) -> list[bool]:
+    """Agree per-entry boolean flags across WORLD with ``MIN`` so gather fallback stays in lockstep."""
+    if not flags or not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+        return flags
+    backend = dist.get_backend()
+    dev = "cuda" if backend == "nccl" else ("npu" if backend == "hccl" else "cpu")
+    t = torch.tensor([1 if f else 0 for f in flags], dtype=torch.int32, device=dev)
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    return [bool(x) for x in t.cpu().tolist()]
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedOutput:
+    name: str
+    can_local: bool
+    contributes: bool
+    place: int | BlockPlacement | IndexedPlacement
+    full_shape: tuple[int, ...]
+    wire_dtype: torch.dtype
+    metas: tuple[HFShardMeta, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedGroup:
+    src_name: str
+    outputs: tuple[_PlannedOutput, ...]
+    group: ExportGroup
+
+
+def _fn_accepts_kwarg(fn, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+class ShardSpecHFShardSource(HFShardSource):
+    """Unified :class:`HFShardSource` over ``engine.get_per_tensor_param_shard()``.
+
+    Covers FSDP2, VeOmni (FSDP2 + EP + HSDP), TorchTitan (FSDP2 + TP + EP + CP),
+    and Megatron (TP + PP + CP + EP + ETP + DP) in a single implementation.
+    """
+
+    def __init__(self, engine, cast_fp32_to: Optional[torch.dtype] = torch.bfloat16) -> None:
+        self.engine = engine
+        self.cast_fp32_to = cast_fp32_to
+        self.model_type = _engine_model_type(engine)
+        self._groups: Optional[list[_PlannedGroup]] = None
+
+    def invalidate_plan(self) -> None:
+        """Clear cached cold plan so the next :meth:`plan` runs fresh discovery."""
+        self._groups = None
+
+    def _iter_raw(self, *, with_indices: bool, meta_only: bool):
+        fn = self.engine.get_per_tensor_param_shard
+        kwargs = {}
+        if _fn_accepts_kwarg(fn, "with_indices"):
+            kwargs["with_indices"] = with_indices
+        if _fn_accepts_kwarg(fn, "meta_only"):
+            kwargs["meta_only"] = meta_only
+        gen, _meta = fn(**kwargs)
+        return gen
+
+    def plan(self, *, force_replan: bool = False) -> list[ExportGroup]:
+        if force_replan:
+            self._groups = None
+        if self._groups is not None:
+            return [g.group for g in self._groups]
+
+        raw_groups: list[
+            tuple[
+                str,
+                bool,
+                list[tuple[str, ShardSpec, int | BlockPlacement | IndexedPlacement, bool, bool, torch.dtype]],
+            ]
+        ] = []
+        seen_names: set[str] = set()
+        local_ok_flags: list[bool] = []
+
+        for name, local_flat, spec in self._iter_raw(with_indices=True, meta_only=True):
+            if name in seen_names:
+                raise ValueError(f"ShardSpecHFShardSource: duplicate export group name {name!r}")
+            seen_names.add(name)
+
+            base_collective = bool(getattr(spec, "collective_before", False))
+            place, contributes, dense = _derive_placement_no_pg(spec)
+            full_shape = tuple(int(x) for x in spec.full_shape)
+            wire_dt = _wire_dtype(
+                local_flat.dtype,
+                self.cast_fp32_to,
+                preserve_dtype=bool(getattr(spec, "preserve_dtype", False)),
+            )
+            if dense:
+                lshape, goff = _box_of(place, full_shape)
+                local_can = (spec.to_hf_chunk is None) or _can_emit_local_converter(name, spec, lshape, goff)
+            else:
+                local_can = False
+
+            raw_groups.append((name, base_collective, [(name, spec, place, contributes, local_can, wire_dt)]))
+            local_ok_flags.append(local_can)
+            del local_flat
+
+        agreed_ok = _agree_bool_flags(local_ok_flags)
+        planned: list[_PlannedGroup] = []
+        flag_idx = 0
+        for src_name, base_collective, items in raw_groups:
+            outputs: list[_PlannedOutput] = []
+            group_metas: list[HFShardMeta] = []
+            any_fallback = False
+            for out_name, spec, place, contributes, local_can, wire_dt in items:
+                can_local = agreed_ok[flag_idx]
+                flag_idx += 1
+                full_shape = tuple(int(x) for x in spec.full_shape)
+                if not can_local:
+                    any_fallback = True
+                    if not local_can:
+                        logger.warning("%s: non-rectangular shard, exporting via gather fallback", out_name)
+                    zero_off = (0,) * len(full_shape)
+                    metas = (
+                        _metas_for_box(out_name, spec, wire_dt, zero_off, full_shape, model_type=self.model_type)
+                        if contributes
+                        else ()
+                    )
+                else:
+                    lshape, goff = _box_of(place, full_shape)
+                    metas = (
+                        _metas_for_box(out_name, spec, wire_dt, goff, lshape, model_type=self.model_type)
+                        if contributes
+                        else ()
+                    )
+                group_metas.extend(metas)
+                outputs.append(_PlannedOutput(out_name, can_local, contributes, place, full_shape, wire_dt, metas))
+
+            group = ExportGroup(
+                src_name=src_name,
+                metas=tuple(group_metas),
+                collective=bool(base_collective or any_fallback),
+            )
+            planned.append(_PlannedGroup(src_name=src_name, outputs=tuple(outputs), group=group))
+
+        self._groups = planned
+        return [g.group for g in planned]
+
+    def iter_groups(self) -> Iterator[tuple[str, tuple[HFShard, ...]]]:
+        if self._groups is None:
+            self.plan()
+        assert self._groups is not None
+
+        for pgroup, (name, local_flat, spec) in zip(
+            self._groups,
+            self._iter_raw(with_indices=False, meta_only=False),
+            strict=True,
+        ):
+            if name != pgroup.src_name:
+                raise RuntimeError(f"ShardSpecHFShardSource: export order changed ({name!r} != {pgroup.src_name!r})")
+            out_row = pgroup.outputs[0]
+            if out_row.can_local:
+                if not out_row.contributes:
+                    yield pgroup.src_name, ()
+                    continue
+                lshape, goff = _box_of(out_row.place, spec.full_shape)
+                if 0 in lshape:
+                    yield pgroup.src_name, ()
+                    continue
+                yield (
+                    pgroup.src_name,
+                    tuple(
+                        _emit_local(
+                            name,
+                            local_flat.reshape(lshape),
+                            spec,
+                            goff,
+                            lshape,
+                            self.cast_fp32_to,
+                            model_type=self.model_type,
+                        )
+                    ),
+                )
+            else:
+                full = _gather_full(local_flat, spec, out_row.place, out_row.contributes, self.cast_fp32_to)
+                if full is None:
+                    yield pgroup.src_name, ()
+                    continue
+                full_shape = tuple(int(x) for x in spec.full_shape)
+                zero_off = (0,) * len(full_shape)
+                yield (
+                    pgroup.src_name,
+                    tuple(
+                        _emit_local(
+                            name,
+                            full.reshape(full_shape),
+                            spec,
+                            zero_off,
+                            full_shape,
+                            self.cast_fp32_to,
+                            model_type=self.model_type,
+                        )
+                    ),
+                )
+
+    def iter_shards(self) -> Iterator[HFShard]:
+        for _gid, shards in self.iter_groups():
+            yield from shards
