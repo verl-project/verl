@@ -1137,9 +1137,6 @@ def test_load_config_file_native_dynamic_fp8_blockwise(tmp_path):
     loaded = build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(valid))
     assert loaded["quant_method"] == "fp8"
     assert loaded["weight_block_size"] == [128, 128]
-    q = Fp8ConfigWeightQuantizer(loaded)
-    assert q.recipe_for_shard("model.layers.0.self_attn.k_proj.weight", (512, 2048), torch.bfloat16) is not None
-    assert q.recipe_for_shard("model.layers.0.linear_attn.in_proj_a.weight", (32, 2048), torch.bfloat16) is None
 
     invalid = tmp_path / "fp8_static.json"
     invalid.write_text(
@@ -1147,3 +1144,196 @@ def test_load_config_file_native_dynamic_fp8_blockwise(tmp_path):
     )
     with pytest.raises(ValueError, match="activation_scheme='dynamic'"):
         build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(invalid))
+
+    pytest.importorskip("compressed_tensors")
+    q = Fp8ConfigWeightQuantizer(loaded)
+    assert q.recipe_for_shard("model.layers.0.self_attn.k_proj.weight", (512, 2048), torch.bfloat16) is not None
+    assert q.recipe_for_shard("model.layers.0.linear_attn.in_proj_a.weight", (32, 2048), torch.bfloat16) is None
+
+
+def test_fp8_quantizer_rejects_mxfp8_checks_qat_and_matches_full_export():
+    """Native FP8 dispatch rejects ``quant_method='mxfp8'``, restricts QAT compatibility to
+    128x128 FP32 scales, and keeps full-tensor ``__call__`` bit-identical to ``quantize_shards``
+    for custom block sizes and UE8M0 scales."""
+    from types import SimpleNamespace
+
+    from verl.workers.qat import dispatch_rollout_weight_quantizer
+
+    def _rollout():
+        return SimpleNamespace(
+            name="vllm",
+            checkpoint_engine=SimpleNamespace(backend="naive"),
+            quantization=SimpleNamespace(linear=None, moe=None, ignore=[], config_file=None, moe_activation=None),
+        )
+
+    def _model(qcfg):
+        return SimpleNamespace(
+            local_path="/model",
+            hf_config=SimpleNamespace(model_type="qwen3", text_config=None, quantization_config=qcfg),
+        )
+
+    mxfp8_cfg = {"quant_method": "mxfp8", "activation_scheme": "dynamic", "weight_block_size": [1, 32]}
+    with pytest.raises(ValueError, match="mxfp8"):
+        Fp8ConfigWeightQuantizer(mxfp8_cfg)
+    with pytest.raises(NotImplementedError, match="mxfp8"):
+        dispatch_rollout_weight_quantizer(model_config=_model(mxfp8_cfg), rollout_config=_rollout())
+
+    pytest.importorskip("compressed_tensors")
+    fp8_32_ue8m0 = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+    }
+    fp8_128_fp32 = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+
+    qat_fp8 = SimpleNamespace(enable=True, mode="fp8")
+    # Non-128x128 or UE8M0 native FP8 must not falsely claim ModelOpt FP8 QAT compatibility.
+    with pytest.raises(ValueError, match="QAT mode"):
+        dispatch_rollout_weight_quantizer(
+            model_config=_model(fp8_32_ue8m0), rollout_config=_rollout(), qat_config=qat_fp8
+        )
+    q_128 = dispatch_rollout_weight_quantizer(
+        model_config=_model(fp8_128_fp32), rollout_config=_rollout(), qat_config=qat_fp8
+    )
+    assert isinstance(q_128, Fp8ConfigWeightQuantizer)
+
+    # Full-tensor __call__ and sharded quantize_shards must produce identical FP8/UE8M0 outputs.
+    q_32 = Fp8ConfigWeightQuantizer(fp8_32_ue8m0)
+    torch.manual_seed(7)
+    w_dense = torch.randn(64, 64, dtype=torch.bfloat16)
+    w_packed = torch.randn(2, 128, 64, dtype=torch.bfloat16)
+    full_out = dict(
+        q_32(
+            [
+                ("model.layers.0.self_attn.q_proj.weight", w_dense),
+                ("model.layers.0.mlp.experts.gate_up_proj", w_packed),
+            ]
+        )
+    )
+    assert full_out["model.layers.0.self_attn.q_proj.weight"].dtype == torch.float8_e4m3fn
+    assert full_out["model.layers.0.self_attn.q_proj.weight_scale_inv"].dtype == torch.float8_e8m0fnu
+    assert full_out["model.layers.0.self_attn.q_proj.weight_scale_inv"].shape == (2, 2)
+    assert "model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv" in full_out
+    assert "model.layers.0.mlp.experts.1.up_proj.weight_scale_inv" in full_out
+
+    shard_out = {
+        name: tensor
+        for name, tensor, _spec in q_32.quantize_shards(
+            [("model.layers.0.self_attn.q_proj.weight", w_dense, ShardSpec(full_shape=(64, 64)))]
+        )
+    }
+    _assert_bit_exact(
+        full_out["model.layers.0.self_attn.q_proj.weight"],
+        shard_out["model.layers.0.self_attn.q_proj.weight"].view(64, 64),
+    )
+    _assert_bit_exact(
+        full_out["model.layers.0.self_attn.q_proj.weight_scale_inv"],
+        shard_out["model.layers.0.self_attn.q_proj.weight_scale_inv"].view(2, 2),
+    )
+
+
+def test_veomni_shard_export_preserves_prequantized_fp8_params(monkeypatch):
+    """Pre-quantized 1-byte FP8 parameters must not be cast to BF16 before setting preserve_dtype."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    from verl.workers.engine.veomni.utils.veomni_utils import veomni_shard_export
+
+    class _IdentityMapper:
+        skip_names: set[str] = set()
+
+        def map_dense(self, name):
+            return name
+
+        def keep_fp32(self, name):
+            return False
+
+    fake_ps = SimpleNamespace(ep_enabled=False, ep_size=1, ep_rank=0, ep_fsdp_enabled=False)
+    fake_parallel_state = types.ModuleType("veomni.distributed.parallel_state")
+    fake_parallel_state.get_parallel_state = lambda: fake_ps
+    fake_distributed = types.ModuleType("veomni.distributed")
+    fake_distributed.parallel_state = fake_parallel_state
+    fake_checkpoint = types.ModuleType("veomni.models.checkpoint")
+    fake_checkpoint.get_checkpoint_tensor_converter = lambda _m: None
+    fake_checkpoint.get_export_name_mapper = lambda _m, **_kw: _IdentityMapper()
+    fake_models = types.ModuleType("veomni.models")
+    fake_models.checkpoint = fake_checkpoint
+    fake_veomni = types.ModuleType("veomni")
+    fake_veomni.distributed = fake_distributed
+    fake_veomni.models = fake_models
+
+    for mod_name, mod in (
+        ("veomni", fake_veomni),
+        ("veomni.distributed", fake_distributed),
+        ("veomni.distributed.parallel_state", fake_parallel_state),
+        ("veomni.models", fake_models),
+        ("veomni.models.checkpoint", fake_checkpoint),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    class _TinyFP8Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fp8_w = torch.nn.Parameter(torch.randn(4, 4).to(torch.float8_e4m3fn), requires_grad=False)
+            self.fp32_w = torch.nn.Parameter(torch.randn(4, 4, dtype=torch.float32))
+
+    shards_iter, _meta = veomni_shard_export(_TinyFP8Model())
+    exported = {name: (tensor, spec) for name, tensor, spec in shards_iter}
+    fp8_tensor, fp8_spec = exported["fp8_w"]
+    assert fp8_tensor.dtype == torch.float8_e4m3fn
+    assert fp8_spec.preserve_dtype is True
+
+    fp32_tensor, fp32_spec = exported["fp32_w"]
+    assert fp32_tensor.dtype == torch.bfloat16
+    assert fp32_spec.preserve_dtype is False
+
+
+def test_deepseek_v4_recipe_skips_aligner_and_non_divisible_shapes():
+    """DeepSeek-V4/V4.1 recipe skips vision/aligner prefixes and non-block-divisible weights."""
+    dsv41_cfg = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    }
+    q = Fp8ConfigWeightQuantizer(dsv41_cfg, model_types={"deepseek_v41"})
+    assert q.recipe_for_shard("aligner.fc1.attn.wo.weight", (128, 128), torch.bfloat16) is None
+    assert q.recipe_for_shard("model.aligner.main_proj.weight", (128, 128), torch.bfloat16) is None
+    assert q.recipe_for_shard("layers.0.attn.wq_a.weight", (20, 64), torch.bfloat16) is None
+    assert q.recipe_for_shard("layers.0.attn.wq_a.weight", (64, 64), torch.bfloat16) is not None
+
+
+def test_iter_export_propagates_internal_type_error():
+    """``_iter_export`` uses signature inspection rather than catching broad ``TypeError``."""
+    from types import SimpleNamespace
+
+    ce = ShardedP2PCheckpointEngine(bucket_size=1024, device="cpu", rollout_dtype=torch.bfloat16)
+    calls = 0
+
+    def _buggy_export(with_indices=True):
+        nonlocal calls
+        calls += 1
+        raise TypeError("internal bug")
+
+    engine = SimpleNamespace(get_per_tensor_param_shard=_buggy_export, _rollout_weight_quantizer=None)
+    with pytest.raises(TypeError, match="internal bug"):
+        ce._iter_export(engine, with_indices=True)
+    assert calls == 1
+
+    # Callables without ``with_indices`` / ``meta_only`` still work cleanly without raising.
+    q_calls = 0
+
+    def _legacy_quant(gen):
+        nonlocal q_calls
+        q_calls += 1
+        return gen
+
+    legacy_engine = SimpleNamespace(
+        get_per_tensor_param_shard=lambda: (iter([("a", torch.zeros(2), ShardSpec(full_shape=(2,)))]), None),
+        _rollout_weight_quantizer=SimpleNamespace(quantize_shards=_legacy_quant),
+    )
+    assert len(list(ce._iter_export(legacy_engine, with_indices=True, meta_only=True))) == 1
+    assert q_calls == 1

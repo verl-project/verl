@@ -99,6 +99,18 @@ _DEEPSEEK_V4_FP8_DENSE_SUFFIXES: tuple[str, ...] = (
     ".ffn.w2.weight",
     ".ffn.w3.weight",
 )
+# DeepSeek-V4 / V4.1 vision tower / aligner prefixes stay unquantized BF16
+# (matches VeOmni ``hf_layout.VISION_PREFIXES`` plus ``model.``/``visual.`` forms).
+_DEEPSEEK_V4_VISION_PREFIXES: tuple[str, ...] = (
+    "vision.",
+    "model.vision.",
+    "visual.",
+    "model.visual.",
+    "aligner.",
+    "model.aligner.",
+    "image_",
+    "model.image_",
+)
 
 
 def _recipe_for_ct_scheme(scheme: "QuantizationScheme", *, scale_key: str = "weight_scale"):
@@ -561,7 +573,7 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         block_size = fp8_config.get("weight_block_size")
         store_dtype = fp8_config.get("store_dtype")
         scale_fmt = fp8_config.get("scale_fmt")
-        if "fp8" not in quant_method:
+        if "fp8" not in quant_method or "mxfp8" in quant_method:
             raise ValueError(f"Expected an FP8 quantization config, got quant_method={quant_method!r}")
         if (
             activation_scheme != "dynamic"
@@ -601,6 +613,16 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         )
 
     @property
+    def compatible_qat_modes(self) -> set[str]:
+        if self.is_deepseek_v4:
+            return {"fp8"}
+        r = self._native_fp8_recipe
+        # ModelOpt FP8 QAT uses fixed 128x128 blocks with unrounded FP32 scales.
+        if (r.block_rows, r.block_cols) == (128, 128) and r.scale_fmt is None:
+            return {"fp8"}
+        return set()
+
+    @property
     def supports_sharded_quant(self) -> bool:
         return True
 
@@ -608,13 +630,17 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         if not name.endswith(".weight") or len(full_shape) != 2 or dtype not in _HIGH_PRECISION_DTYPES:
             return None
         if self.is_deepseek_v4:
-            if name.startswith(("vision.", "model.vision.", "visual.", "model.visual.")):
+            if name.startswith(_DEEPSEEK_V4_VISION_PREFIXES):
                 return None
             if ".experts." in name:
-                return self._dsv4_expert_recipe
-            if name.endswith(_DEEPSEEK_V4_FP8_DENSE_SUFFIXES):
-                return self._dsv4_dense_recipe
-            return None
+                recipe = self._dsv4_expert_recipe
+            elif name.endswith(_DEEPSEEK_V4_FP8_DENSE_SUFFIXES):
+                recipe = self._dsv4_dense_recipe
+            else:
+                return None
+            if full_shape[0] % recipe.block_rows != 0 or full_shape[1] % recipe.block_cols != 0:
+                return None
+            return recipe
         if self._is_ignored(name[: -len(".weight")]):
             return None
         return self._native_fp8_recipe
@@ -644,7 +670,33 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
                     tensor = tensor.view(torch.uint8)
                 yield name, tensor
             return
-        yield from super().__call__(weights)
+        recipe = self._native_fp8_recipe
+        if (recipe.block_rows, recipe.block_cols) == (128, 128) and recipe.scale_fmt is None:
+            yield from super().__call__(weights)
+            return
+        from verl.workers.qat.sharded_quant import quantize_2d_tensor
+
+        for name, tensor in weights:
+            packed = _PACKED_EXPERTS.match(name) if tensor.ndim == 3 else None
+            if packed and not self._is_ignored(f"{packed['prefix']}.0.gate_proj"):
+                for exp_name, exp_weight in _unpack_experts(name, tensor):
+                    q, s = quantize_2d_tensor(exp_weight.contiguous(), recipe)
+                    prefix = exp_name[: -len("weight")]
+                    yield prefix + recipe.weight_key, q
+                    yield prefix + recipe.scale_key, s
+                continue
+            if (
+                not name.endswith(".weight")
+                or tensor.ndim != 2
+                or tensor.dtype not in _HIGH_PRECISION_DTYPES
+                or self._is_ignored(name[: -len(".weight")])
+            ):
+                yield name, tensor
+                continue
+            q, s = quantize_2d_tensor(tensor.contiguous(), recipe)
+            prefix = name[: -len("weight")]
+            yield prefix + recipe.weight_key, q
+            yield prefix + recipe.scale_key, s
 
 
 class SGLangMxfp8WeightQuantizer:
@@ -784,9 +836,9 @@ def dispatch_rollout_weight_quantizer(
             quantizer = SGLangMxfp8WeightQuantizer(quantization_config)
         else:
             quantizer = CompressedTensorsWeightQuantizer(quantization_config)
-    elif "fp8" in quant_method:
-        qat_modes = {"fp8"}
+    elif "fp8" in quant_method and "mxfp8" not in quant_method:
         quantizer = Fp8ConfigWeightQuantizer(quantization_config, model_types=model_types)
+        qat_modes = quantizer.compatible_qat_modes
     else:
         raise NotImplementedError(
             f"Trainer-side rollout weight export does not support native quant_method={quant_method!r}"

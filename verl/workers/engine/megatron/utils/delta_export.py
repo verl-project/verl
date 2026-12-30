@@ -1220,6 +1220,18 @@ def _expand_grouped_slot_for_expert(
     return None
 
 
+def _is_expandable_grouped_slot(
+    slot_name: str,
+    slot_shape: tuple[int, ...],
+    model_type: Optional[str] = None,
+) -> bool:
+    return (
+        len(slot_shape) == 3
+        and model_type != "gpt_oss"
+        and (slot_name.endswith(".mlp.experts.gate_up_proj") or slot_name.endswith(".mlp.experts.down_proj"))
+    )
+
+
 def _build_grouped_row_expansion(
     rows: list[McoreExportRow],
     model_type: Optional[str] = None,
@@ -1238,13 +1250,18 @@ def _build_grouped_row_expansion(
         rec = row.shard_view or row
         ge = rec.grouped_export
         row_items: list[tuple[str, tuple[int, ...], str, int]] = []
-        if ge is not None and rec.slots:
+        if rec.slots:
             for sname, sshape in rec.slots:
-                parts = _expand_grouped_slot_for_expert(sname, sshape, ge.expert_id, model_type)
-                if parts is not None:
+                if _is_expandable_grouped_slot(sname, tuple(int(d) for d in sshape), model_type):
+                    # ``rec.slots`` is synchronized across all ranks by ``_exchange_slot_tables``,
+                    # so gating on slot metadata keeps collective participation identical even on
+                    # PP stages that own no grouped MoE layers (where ``grouped_export`` is None).
                     has_any = True
-                    for sub_name, sub_shape, sub_off in parts:
-                        row_items.append((sub_name, sub_shape, sname, sub_off))
+                if ge is not None:
+                    parts = _expand_grouped_slot_for_expert(sname, sshape, ge.expert_id, model_type)
+                    if parts is not None:
+                        for sub_name, sub_shape, sub_off in parts:
+                            row_items.append((sub_name, sub_shape, sname, sub_off))
         local_per_row.append(row_items)
 
     if not has_any:

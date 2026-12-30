@@ -836,6 +836,8 @@ def test_sharded_p2p_quantizer_dispatch_accepts_stage1_and_rejects_nvfp4():
     assert dispatch_rollout_weight_quantizer(model_config=_model(), rollout_config=_rollout()) is None
     q_dsv41 = dispatch_rollout_weight_quantizer(model_config=_model(dsv41_fp8), rollout_config=_rollout())
     assert isinstance(q_dsv41, Fp8ConfigWeightQuantizer) and q_dsv41.supports_sharded_quant
+
+    pytest.importorskip("compressed_tensors")
     q_fp8 = dispatch_rollout_weight_quantizer(
         model_config=_model(native_fp8, model_type="qwen3"), rollout_config=_rollout()
     )
@@ -1180,3 +1182,41 @@ def test_hf_grouped_moe_layout(monkeypatch):
                 assert owns(name) == (e in experts)
                 if owns(name):
                     assert torch.equal(_reassemble(layout, recv, name), ref)
+
+
+def test_build_grouped_row_expansion_participates_on_pp_stage_without_local_moe(monkeypatch):
+    """Under PP>1, a stage owning no grouped MoE layers has ``grouped_export=None`` on MoE rows
+    while ``rec.slots`` is globally synchronized; it must still enter ``all_gather_object``."""
+    from verl.workers.engine.megatron.utils import delta_export as de
+
+    prefix = "model.layers.1.mlp.experts."
+    pp0_rows = [
+        de.McoreParamExport(
+            "decoder.layers.1.mlp.experts.linear_fc1.weight",
+            None,
+            ShardSpec(full_shape=(8, 6)),
+            None,
+            None,
+            slots=[(prefix + "gate_up_proj", (2, 8, 6))],
+            grouped_export=None,
+        )
+    ]
+    remote_items = [
+        (f"{prefix}0.gate_proj.weight", (4, 6), prefix + "gate_up_proj", 0),
+        (f"{prefix}0.up_proj.weight", (4, 6), prefix + "gate_up_proj", 24),
+    ]
+    gather_called = False
+
+    def fake_all_gather(out, local):
+        nonlocal gather_called
+        gather_called = True
+        assert local == [[]]
+        out[:] = [local, [remote_items]]
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+
+    expanded = de._build_grouped_row_expansion(pp0_rows, model_type="qwen3_5_moe")
+    assert gather_called is True
+    assert expanded["decoder.layers.1.mlp.experts.linear_fc1.weight"] == remote_items

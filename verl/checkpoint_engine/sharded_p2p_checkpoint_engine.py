@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -860,20 +861,24 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 self._inflight.pop(k, None)
 
     # ------------------------------------------------------------------ trainer side
-    def _iter_export(self, engine, *, with_indices: bool = True, meta_only: bool = False):
+    @staticmethod
+    def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
         try:
-            gen, _ = engine.get_per_tensor_param_shard(with_indices=with_indices)
-        except TypeError:
-            gen, _ = engine.get_per_tensor_param_shard()
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    def _iter_export(self, engine, *, with_indices: bool = True, meta_only: bool = False):
+        fn = engine.get_per_tensor_param_shard
+        gen, _ = fn(with_indices=with_indices) if self._accepts_kwarg(fn, "with_indices") else fn()
         quantizer = getattr(engine, "_rollout_weight_quantizer", None)
         if quantizer is not None:
-            if meta_only:
-                try:
-                    gen = quantizer.quantize_shards(gen, meta_only=True)
-                except TypeError:
-                    gen = quantizer.quantize_shards(gen)
+            qfn = quantizer.quantize_shards
+            if meta_only and self._accepts_kwarg(qfn, "meta_only"):
+                gen = qfn(gen, meta_only=True)
             else:
-                gen = quantizer.quantize_shards(gen)
+                gen = qfn(gen)
         return gen
 
     def _model_type(self, engine) -> Optional[str]:

@@ -204,7 +204,7 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
         installed_patch.assert_called_once_with()
 
 
-def test_normalize_npu_mxfp4_weight_names_rewrites_when_model_expects_unpacked():
+def test_normalize_npu_mxfp4_weight_names_rewrites_when_model_expects_unpacked(monkeypatch):
     patch_module = _load_npu_vllm_patch_module()
     w_packed = torch.ones((4, 8), dtype=torch.uint8)
     w_scale = torch.ones((4, 1), dtype=torch.uint8)
@@ -226,6 +226,12 @@ def test_normalize_npu_mxfp4_weight_names_rewrites_when_model_expects_unpacked()
         ("model.layers.0.mlp.experts.0.gate_proj.weight_scale", w_scale),
         ("model.layers.0.self_attn.q_proj.weight", other),
     ]
+
+    # Non-NPU hosts leave weights untouched.
+    monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: False)
+    assert patch_module.normalize_npu_mxfp4_weight_names(UnpackedModel(), weights) is weights
+
+    monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: True)
     unpacked_out = list(patch_module.normalize_npu_mxfp4_weight_names(UnpackedModel(), weights))
     assert [n for n, _ in unpacked_out] == [
         "model.layers.0.mlp.experts.0.gate_proj.weight",

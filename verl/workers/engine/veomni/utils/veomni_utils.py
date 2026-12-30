@@ -377,13 +377,15 @@ def veomni_shard_export(module):
                 if hf_name is None:
                     continue
                 keep_fp32 = bool(mapper.keep_fp32(hf_name))
-                if param.is_floating_point() and param.dtype != torch.bfloat16 and not keep_fp32:
+                is_fp8 = param.is_floating_point() and param.element_size() == 1
+                if param.is_floating_point() and param.dtype != torch.bfloat16 and not keep_fp32 and not is_fp8:
                     # mixed-precision keeps fp32 master weights; the wire (and the
                     # rollout side) speak bf16, so cast before diffing unless the
-                    # checkpoint explicitly keeps this key in fp32.
+                    # checkpoint explicitly keeps this key in fp32 or already stores
+                    # it in 1-byte FP8.
                     param = param.to(torch.bfloat16)
                 spec = ShardSpec.from_param(param)
-                if keep_fp32 or (param.is_floating_point() and param.element_size() == 1):
+                if keep_fp32 or is_fp8:
                     spec.preserve_dtype = True
                 local = param.to_local() if isinstance(param, DTensor) else param
                 yield hf_name, local.reshape(-1), spec
