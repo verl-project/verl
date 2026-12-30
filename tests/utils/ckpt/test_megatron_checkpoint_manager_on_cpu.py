@@ -25,6 +25,8 @@ import os
 import shutil
 import tempfile
 from dataclasses import replace
+from queue import Empty, Queue
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -42,7 +44,12 @@ from verl.workers.engine.checkpoint_lifecycle import (
     SaveStage,
     WorkerSaveReceipt,
 )
+from verl.workers.engine.megatron.utils import dist_checkpointing as checkpoint_io
 from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
+from verl.workers.engine.megatron.utils.dist_checkpointing import (
+    TorchDistSaveShardedStrategy,
+    _IsolatedSaveStrategy,
+)
 
 # ---------------------------------------------------------------------------
 # Session-scoped: initialize torch.distributed + megatron parallel state once
@@ -779,7 +786,7 @@ def test_native_failure_preserves_fifo_and_reaches_error_policy(tmp_path, wait, 
         assert failure.failed_stage == "megatron_native_finalize"
         assert manager._coord_receipts["earlier"].stage == SaveStage.PERSISTED
         assert manager._coord_receipts["later"].stage == SaveStage.SOURCE_FROZEN
-        assert manager._coord_calls == {9: "later"}
+        assert manager._coord_calls == {9: ("later", ())}
         assert coord.record_receipt(failure) == SaveStage.FAILED
         if policy == "fail_fast":
             with pytest.raises(AsyncCheckpointError, match="megatron_native_finalize"):
@@ -800,7 +807,7 @@ def test_native_timeout_leaves_writer_eligible_for_later_completion(timeout):
         (receipt,) = manager.wait_async_saves(["live"], timeout_s=timeout)
         assert sum(call.args[0] for call in clock.sleep.call_args_list) == pytest.approx(timeout)
     assert receipt.stage == SaveStage.SOURCE_FROZEN
-    assert manager._coord_calls == {7: "live"}
+    assert manager._coord_calls == {7: ("live", ())}
     manager._coord_queue.ready = True
     assert manager.wait_async_saves(["live"], timeout_s=1)[0].stage == SaveStage.PERSISTED
     assert not manager._coord_calls
@@ -813,5 +820,114 @@ def test_native_queue_error_before_release_keeps_live_writer():
     with patch.object(manager._coord_queue, "maybe_finalize_async_calls", side_effect=RuntimeError("collective")):
         with pytest.raises(RuntimeError, match="collective"):
             manager.poll_async_saves(["live"])
-    assert manager._coord_calls == {7: "live"}
+    assert manager._coord_calls == {7: ("live", ())}
     assert manager.poll_async_saves(["live"])[0].stage == SaveStage.SOURCE_FROZEN
+
+
+def _submit_contents(manager, shared, aid, payloads, observed, fail_at=None):
+    """Simulate MCore capturing its IPC queue in both the writer and the finalizer."""
+    queues = []
+    strategy = _IsolatedSaveStrategy(queues)
+    requests = []
+    frozen = WorkerSaveReceipt(
+        run_id="run",
+        attempt_id=aid,
+        global_step=1,
+        role="actor",
+        rank=0,
+        world_size=1,
+        storage_domain="local",
+        stage=SaveStage.SOURCE_FROZEN,
+    )
+    manager._coord_receipts[aid] = frozen
+
+    def capture(writer, index):
+        def finalize():
+            observed.append(writer.results_queue.get_nowait())
+            if index == fail_at:
+                raise CheckpointException("write failed", {})
+
+        return AsyncRequest(async_fn=None, async_fn_args=(writer.results_queue,), finalize_fns=[finalize])
+
+    with patch.object(TorchDistSaveShardedStrategy, "_get_save_and_finalize_callbacks", side_effect=capture):
+        for index, payload in enumerate(payloads):
+            writer = SimpleNamespace(results_queue=shared)
+            req = strategy._get_save_and_finalize_callbacks(writer, index)
+            req.async_fn_args[0].put(payload)
+            requests.append(req)
+
+    def persist():
+        manager._coord_receipts[aid] = replace(frozen, stage=SaveStage.PERSISTED)
+
+    manager._dispatch_finalize(requests, persist, attempt_id=aid, result_queues=queues)
+    return queues
+
+
+def test_colocated_managers_finalize_out_of_order_without_swapping_results():
+    actor = _make_manager(async_save=True)
+    critic = _make_manager(async_save=True)
+    actor._coord_queue = _NativeQueue()
+    critic._coord_queue = _NativeQueue()
+    shared = Queue()
+    shared._manager = SimpleNamespace(Queue=Queue)
+    observed = []
+    # Actor has sent results but has not exited when Critic is ready.
+    _submit_contents(actor, shared, "one", ["actor-model", "actor-optim"], observed)
+    _submit_contents(critic, shared, "one", ["critic-model"], observed)
+    assert actor.poll_async_saves(["one"])[0].stage == SaveStage.SOURCE_FROZEN
+    critic._coord_queue.ready = True
+    assert critic.poll_async_saves(["one"])[0].stage == SaveStage.PERSISTED
+    assert observed == ["critic-model"]
+    actor._coord_queue.ready = True
+    assert actor.poll_async_saves(["one"])[0].stage == SaveStage.PERSISTED
+    assert observed == ["critic-model", "actor-model", "actor-optim"]
+    assert shared.empty()
+
+
+@pytest.mark.parametrize("fail_at", [0, 1])
+def test_failed_content_drains_only_its_attempt_before_retry(fail_at):
+    manager = _make_manager(async_save=True)
+    manager._coord_queue = _NativeQueue()
+    manager._coord_queue.ready = True
+    shared = Queue()
+    shared._manager = SimpleNamespace(Queue=Queue)
+    observed = []
+    old = ["old-model", "old-optim", "old-extra"]
+    queues = _submit_contents(manager, shared, "old", old, observed, fail_at=fail_at)
+    _submit_contents(manager, shared, "in-flight", ["other-model"], observed)
+    (failure,) = manager.poll_async_saves(["old"])
+    assert failure.stage == SaveStage.FAILED
+    assert failure.error_type == "CheckpointException"
+    assert observed == old[: fail_at + 1]
+    for results in queues:
+        with pytest.raises(Empty):
+            results.get_nowait()
+    _submit_contents(manager, shared, "retry", ["new-model", "new-optim"], observed)
+    receipts = manager.wait_async_saves(["old", "in-flight", "retry"], timeout_s=1)
+    assert [r.stage for r in receipts] == [SaveStage.FAILED, SaveStage.PERSISTED, SaveStage.PERSISTED]
+    assert observed == old[: fail_at + 1] + ["other-model", "new-model", "new-optim"]
+    assert not manager._coord_calls
+    assert shared.empty()
+
+
+def test_empty_rank_keeps_native_no_write_path():
+    queues = []
+    strategy = _IsolatedSaveStrategy(queues)
+    writer = SimpleNamespace(results_queue=None)
+    with patch.object(TorchDistSaveShardedStrategy, "_get_save_and_finalize_callbacks") as prepare:
+        strategy._get_save_and_finalize_callbacks(writer, (), "mcore")
+        prepare.assert_called_once_with(writer, (), "mcore")
+    assert not queues and writer.results_queue is None
+
+
+@pytest.mark.parametrize("coordinated", [True, False])
+def test_coordinated_save_selects_native_mcore_writer_when_available(monkeypatch, coordinated):
+    def save(state, path, *, async_strategy="nvrx", **kwargs):
+        return async_strategy, kwargs["sharded_strategy"].base_strategy
+
+    monkeypatch.setattr(checkpoint_io.dist_checkpointing, "save", save)
+    strategy, writer = checkpoint_io.save_dist_checkpointing(
+        {}, "unused", async_save=True, result_queues=[] if coordinated else None
+    )
+    assert strategy == ("mcore" if coordinated else "nvrx")
+    assert isinstance(writer, _IsolatedSaveStrategy) == coordinated

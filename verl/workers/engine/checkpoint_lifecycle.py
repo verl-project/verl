@@ -1123,17 +1123,31 @@ class TrainerCheckpointCoordinator:
                 return critic.get("checkpoint", {})
         return {}
 
-    @classmethod
-    def restore_requirements(cls, trainer: Any) -> dict[str, tuple[str, ...]]:
-        """Match each active role's load plan, including explicit weights-only restores."""
+    @staticmethod
+    def restore_requirements(trainer: Any) -> dict[str, tuple[str | frozenset[str], ...]]:
+        """Allow either HF label only when the loader uses plain Megatron-Bridge weights."""
 
-        def contents(cfg):
-            requested = cfg.get("load_contents")
-            return ("model", "optimizer", "extra") if requested is None else tuple(requested)
+        def contents(role, model):
+            requested = role.get("checkpoint", {}).get("load_contents")
+            requested = ("model", "optimizer", "extra") if requested is None else tuple(requested)
+            engine = role.get("megatron") or {}
+            if (
+                role.get("strategy") != "megatron"
+                or engine.get("use_dist_checkpointing", False)
+                or engine.get("use_megatron_fsdp", False)
+                or (model.get("lora") or {}).get("rank", 0) > 0
+                or model.get("lora_rank", 0) > 0
+                or model.get("lora_adapter_path")
+            ):
+                return requested
+            hf_labels = frozenset(("model", "hf_model"))
+            return tuple(hf_labels if name in hf_labels else name for name in requested)
 
-        requirements = {"actor": contents(cls._actor_ckpt_cfg(trainer)), "driver": ()}
+        actor = trainer.config.get("actor_rollout_ref", {})
+        requirements = {"actor": contents(actor.get("actor", {}), actor.get("model", {})), "driver": ()}
         if getattr(trainer, "use_critic", False):
-            requirements["critic"] = contents(cls._critic_ckpt_cfg(trainer))
+            critic = trainer.config.get("critic") or {}
+            requirements["critic"] = contents(critic, critic.get("model", {}))
         return requirements
 
     @classmethod

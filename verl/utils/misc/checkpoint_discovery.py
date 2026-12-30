@@ -115,7 +115,7 @@ def _manifest_matches_requirements(
     required_artifact_kinds: Optional[tuple[str, ...]] = None,
     required_roles: Optional[tuple[str, ...]] = None,
     required_contents: Optional[tuple[str, ...]] = None,
-    required_contents_by_role: Optional[dict[str, tuple[str, ...]]] = None,
+    required_contents_by_role: Optional[dict[str, tuple[str | frozenset[str], ...]]] = None,
 ) -> bool:
     if required_artifact_kinds is not None:
         if manifest.get("artifact_kind") not in required_artifact_kinds:
@@ -125,6 +125,7 @@ def _manifest_matches_requirements(
         return False
     requirements = required_contents_by_role or {}
     present_roles = set()
+    checked_hf_layout = set()
     for participant in participants:
         if not isinstance(participant, dict) or not isinstance(participant.get("role"), str):
             return False
@@ -135,8 +136,28 @@ def _manifest_matches_requirements(
             return False
         if role in ("actor", "critic") and required_contents and not set(required_contents).issubset(contents):
             return False
-        if role in requirements and not set(requirements[role]).issubset(contents):
-            return False
+        for required in requirements.get(role, ()):
+            if isinstance(required, str):
+                if required not in contents:
+                    return False
+            elif participant.get("backend") != "megatron_dist" or required.isdisjoint(contents):
+                return False
+            elif role not in checked_hf_layout:
+                # Older manifests use the same backend tag for HF and sharded
+                # model saves. A sharded-only tree cannot supply HF weights.
+                artifacts = manifest.get("artifacts", [])
+                if not isinstance(artifacts, list):
+                    return False
+                paths = [
+                    entry["relpath"]
+                    for entry in artifacts
+                    if isinstance(entry, dict) and isinstance(entry.get("relpath"), str)
+                ]
+                checked_hf_layout.add(role)
+                if any(path.startswith(f"{role}/model/dist_ckpt/") for path in paths) and not any(
+                    path.startswith(f"{role}/model/huggingface/") for path in paths
+                ):
+                    return False
     if not present_roles.issuperset(required_roles or ()) or not present_roles.issuperset(requirements):
         return False
     return True
@@ -162,7 +183,7 @@ def discover_latest_checkpoint(
     required_artifact_kinds: Optional[tuple[str, ...]] = None,
     required_roles: Optional[tuple[str, ...]] = None,
     required_contents: Optional[tuple[str, ...]] = None,
-    required_contents_by_role: Optional[dict[str, tuple[str, ...]]] = None,
+    required_contents_by_role: Optional[dict[str, tuple[str | frozenset[str], ...]]] = None,
     repair_tracker: bool = True,
 ) -> Optional[str]:
     """Discover the highest recoverable checkpoint in root_path.

@@ -21,6 +21,7 @@ import time
 import traceback
 from dataclasses import fields, is_dataclass, replace
 from enum import Enum
+from queue import Empty
 
 import megatron.core
 import numpy as np
@@ -206,7 +207,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         # Own the coordinated FIFO so polling the Actor cannot consume a
         # colocated Critic's failure (or a legacy save's callback).
         self._coord_queue = None
-        self._coord_calls: dict[int, str] = {}
+        self._coord_calls: dict[int, tuple[str, tuple]] = {}
 
         # ``use_dist_checkpointing`` selects Megatron shards for the ``model``
         # slot; HF weights always go through ``bridge`` when requested by
@@ -1034,7 +1035,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 default=lambda o: o.to_dict() if hasattr(o, "to_dict") else o,
             )
 
-    def _save_dist_checkpoint(self, dist_checkpoint_path: str, state_dict: dict):
+    def _save_dist_checkpoint(self, dist_checkpoint_path: str, state_dict: dict, result_queues: list | None = None):
         """Persist ``state_dict`` via Megatron dist_checkpointing.
 
         Writes one self-contained ``torch_dist`` directory under
@@ -1053,6 +1054,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             ckpt_path=dist_checkpoint_path,
             async_save=self.checkpoint_config.async_save,
             content_metadata=sharded_sd_metadata,
+            result_queues=result_queues,
         )
 
         if not self.checkpoint_config.async_save:
@@ -1061,7 +1063,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         return async_save_request
 
-    def _schedule_dist_checkpoint_saves(self, items: list[tuple[str, dict]]) -> list:
+    def _schedule_dist_checkpoint_saves(self, items: list[tuple[str, dict]], result_queues: list | None = None) -> list:
         """Schedule one dist_checkpointing save per non-empty state dict.
 
         ``items`` is an ordered list of ``(path, state_dict)`` pairs.  Empty
@@ -1074,7 +1076,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         for path, state_dict in items:
             if not state_dict:
                 continue
-            req = self._save_dist_checkpoint(path, state_dict)
+            req = self._save_dist_checkpoint(path, state_dict, result_queues)
             if req is not None:
                 async_requests.append(req)
         return async_requests
@@ -1194,14 +1196,18 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             if fn is not None:
                 fn(*args, **kwargs)
 
-    def _dispatch_finalize(self, async_requests: list, finalize_save_fn, *, attempt_id: str | None = None) -> None:
-        """Run ``finalize_save_fn`` now, or after all async writes complete.
+    def _dispatch_finalize(
+        self,
+        async_requests: list,
+        finalize_save_fn,
+        *,
+        attempt_id: str | None = None,
+        result_queues: list | None = None,
+    ) -> None:
+        """Run one finalizer after all contents of this save have completed.
 
-        When ``async_save`` is enabled and multiple per-content dist_checkpointing
-        requests (model / optimizer / extra) are produced, coalesce them into a
-        single sequential ``AsyncRequest`` so Megatron's module-global
-        ``FileSystemWriterAsync._results_queue`` is populated and consumed in
-        strict FIFO order without concurrent cross-request queue corruption.
+        Coordinated saves use private per-content queues even when roles or
+        epochs overlap. Coalescing keeps a single native writer per attempt.
         """
         if self.checkpoint_config.async_save and async_requests:
             from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue, AsyncRequest
@@ -1231,7 +1237,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 if self._coord_queue is None:
                     self._coord_queue = AsyncCallsQueue()
                 call_idx = self._coord_queue.schedule_async_request(request)
-                self._coord_calls[call_idx] = attempt_id
+                self._coord_calls[call_idx] = (attempt_id, tuple(result_queues or ()))
         else:
             finalize_save_fn()
 
@@ -1340,12 +1346,14 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         # Preserve a stable schedule order (model → optimizer → extra) so the
         # async finalize callback (attached to the last request by
         # ``_dispatch_finalize``) only fires after all three writes complete.
+        result_queues: list | None = [] if coordinated and self.checkpoint_config.async_save else None
         async_requests = self._schedule_dist_checkpoint_saves(
             [
                 (get_model_dist_checkpoint_path(local_path), model_state_dict),
                 (get_optimizer_dist_checkpoint_path(local_path), optimizer_state_dict),
                 (get_extra_dist_checkpoint_path(local_path), extra_state_dict),
-            ]
+            ],
+            result_queues=result_queues,
         )
 
         # ── 2. HF config / tokenizer (rank 0) ───────────────────────────────
@@ -1399,6 +1407,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 storage_domain=storage_domain,
             ),
             attempt_id=attempt_id if coordinated and run_id is not None else None,
+            result_queues=result_queues,
         )
         if coordinated and attempt_id is not None:
             with self._coord_lock:
@@ -1423,12 +1432,15 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             if consumed <= 0:
                 # The queue did not release a writer. Never report it stopped.
                 raise
-            for _ in range(consumed):
-                attempt_id = self._coord_calls.pop(next(iter(self._coord_calls)))
+            for _ in range(consumed - 1):
+                del self._coord_calls[next(iter(self._coord_calls))]
+            failed_idx = next(iter(self._coord_calls))
+            attempt_id, result_queues = self._coord_calls[failed_idx]
             with self._coord_lock:
                 receipt = self._coord_receipts[attempt_id]
                 if receipt.stage != SaveStage.SOURCE_FROZEN:
                     # A failure after our finalizer is a queue/collective error.
+                    del self._coord_calls[failed_idx]
                     raise
                 self._coord_receipts[attempt_id] = replace(
                     receipt,
@@ -1438,6 +1450,18 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                     error_message=str(exc),
                     remote_traceback=traceback.format_exc(),
                 )
+            # MCore has joined the writer on all ranks. Each nonempty content
+            # produced one result. The failed finalizer may have consumed its
+            # own result, but later finalizers never ran. Discard only this
+            # attempt's leftovers without running metadata or success hooks.
+            try:
+                for results in result_queues:
+                    try:
+                        results.get_nowait()
+                    except Empty:
+                        pass
+            finally:
+                del self._coord_calls[failed_idx]
         else:
             for call_idx in completed:
                 del self._coord_calls[call_idx]

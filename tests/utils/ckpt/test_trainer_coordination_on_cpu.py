@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -596,3 +597,59 @@ def test_worker_waits_share_one_deadline():
         coordinator._wait_for_workers(Mock(), ["attempt"], deadline=17)
     actor.wait_async_saves.assert_called_once_with(["attempt"], timeout_s=7)
     critic.wait_async_saves.assert_called_once_with(["attempt"], timeout_s=0)
+
+
+@pytest.mark.parametrize("role", ["actor", "critic"])
+@pytest.mark.parametrize("saved, requested", [("hf_model", "model"), ("model", "hf_model")])
+def test_auto_resume_megatron_hf_alias_is_role_specific(tmp_path, role, saved, requested):
+    trainer, actor, critic = _make_trainer_shell(
+        str(tmp_path), async_save=False, coordinated_commit=True, strategy="megatron"
+    )
+    trainer.config.trainer.resume_mode = "auto"
+    trainer.config.trainer.del_local_ckpt_after_load = False
+    trainer.config.data = {}
+    actor.load_checkpoint = Mock()
+    critic.load_checkpoint = Mock()
+    actor_cfg = trainer.config.actor_rollout_ref
+    actor_cfg.model = {}
+    trainer.config.critic.model = {}
+    cfg = actor_cfg.actor if role == "actor" else trainer.config.critic
+    model = actor_cfg.model if role == "actor" else cfg.model
+    cfg.megatron = {"use_dist_checkpointing": False}
+    cfg.checkpoint.save_contents = [saved]
+    cfg.checkpoint.load_contents = [requested]
+
+    def check(step):
+        actor.load_checkpoint.reset_mock()
+        critic.load_checkpoint.reset_mock()
+        trainer._load_checkpoint()
+        assert trainer.global_steps == step
+        assert actor.load_checkpoint.called == critic.load_checkpoint.called == bool(step)
+
+    try:
+        trainer._save_checkpoint()
+        check(1)
+        for missing in ["optimizer", "extra"]:
+            cfg.checkpoint.load_contents = [requested, missing]
+            check(0)
+        cfg.checkpoint.load_contents = [requested]
+        cfg.megatron.use_dist_checkpointing = True
+        check(0)
+        cfg.megatron.use_dist_checkpointing = False
+        model.lora = {"rank": 4}
+        check(0)
+        model.lora.rank = 0
+        cfg.strategy = "fsdp2"
+        check(0)
+        cfg.strategy = "megatron"
+        check(1)
+        if saved == "model":
+            path = tmp_path / "global_step_1/COMMIT.json"
+            manifest = json.loads(path.read_text())
+            manifest["artifacts"].append({"relpath": f"{role}/model/dist_ckpt/.metadata"})
+            path.write_text(json.dumps(manifest))
+            check(0)
+    finally:
+        trainer._drain_checkpoint_coordinator()
+        actor.close()
+        critic.close()

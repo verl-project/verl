@@ -43,7 +43,7 @@ Checkpoint Callback
 
 Set ``trainer.checkpoint_callback_class`` to the fully qualified class name of a
 ``verl.trainer.ppo.checkpoint_callback.CheckpointCallback`` subclass to run custom
-code after each trainer checkpoint save,
+code when the trainer requests a checkpoint,
 for example uploading checkpoints to object storage, registering them in a model
 registry, or triggering evaluations.
 The interface mirrors the ``on_save`` event of the HuggingFace ``transformers``
@@ -64,16 +64,16 @@ keyword arguments:
 
     class MyCheckpointCallback(CheckpointCallback):
         def on_save(self, trainer, global_step, checkpoint_dir, async_save=False, **kwargs):
-            upload_to_my_storage(checkpoint_dir, step=global_step)
+            if not async_save:
+                upload_to_my_storage(checkpoint_dir, step=global_step)
 
 Hook semantics:
 
-- ``on_save`` is called after the save of a ``global_step_{N}`` directory and
-  only fires when the save path completed without raising. With
-  ``async_save=True`` (Megatron asynchronous checkpointing), worker-side writes
-  may still be in flight when ``on_save`` fires and
-  ``latest_checkpointed_iteration.txt`` has not been written, so do not assume
-  the checkpoint is durable yet.
+- With synchronous saving, ``on_save`` receives the completed checkpoint directory.
+  With ``async_save=True``, writes may still be in progress. Coordinated saves
+  publish ``global_step_{N}`` only at commit, so ``checkpoint_dir`` may not exist
+  when the hook runs. The trainer does not call the hook again at commit.
+  The example skips asynchronous uploads for this reason.
 - The hook runs only on the driver process, after the worker-group RPCs.
   Per-rank hooks inside the FSDP/Megatron checkpoint managers are not covered.
 - Exceptions raised by the hook propagate and abort training. Wrap the hook
@@ -492,10 +492,12 @@ The Driver coordinates the two stages (``SOURCE_FROZEN -> PERSISTED -> COMMITTED
 - ``find_latest_ckpt_path()`` selects the highest numeric step among valid manifests
   and the legacy checkpoint named by ``latest_checkpointed_iteration.txt``. A legacy
   directory has no ``COMMIT.json``. A damaged or incompatible manifest disqualifies
-  the step even when the tracker points to it. In auto mode, the trainer checks
-  each active role's ``load_contents``. With the default training state, it skips
-  newer exports that lack optimizer state. Explicit model-only restores can
-  still select partial checkpoints without moving the global tracker backward.
+  the step even when the tracker points to it. For checkpoints with a manifest,
+  auto-resume checks each active role's ``load_contents``. Plain Megatron-Bridge
+  weights support both ``model`` and ``hf_model`` when distributed checkpointing
+  and PEFT are disabled. Optimizer and extra state must still match the request.
+  A tracker-selected legacy checkpoint bypasses these checks. Loading it can
+  fail if it lacks requested state such as the optimizer.
 - If the root directory sync fails after the rename, the driver preserves both
   the renamed directory and the last confirmed checkpoint. A later successful
   sync lets the driver verify the manifest and include that step in retention.

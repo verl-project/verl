@@ -328,6 +328,14 @@ def _save_phase_worker(
         async_fg_ms = (time.monotonic_ns() - t_async0) / 1e6
         assert rec2_frozen is not None and rec2_frozen.stage == SaveStage.SOURCE_FROZEN
 
+        # The real MCore strategy must isolate model, optimizer and extra results.
+        (active,) = mgr._coord_calls.values()
+        aid, queues = active
+        assert aid == p2_info["attempt_id"]
+        if rank == 0:
+            assert len(queues) == 3
+        assert len({id(q) for q in queues}) == len(queues)
+
         # Immediately mutate live GPU weights in-place after SOURCE_FROZEN!
         with torch.no_grad():
             for p in ddp_model.parameters():
