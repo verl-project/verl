@@ -258,8 +258,9 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
         if self._server_address:
-            # Propagate the node IP to non-Ray MP WorkerProcs so direct sharded_p2p binds ZMQ on a reachable IP.
+            # Propagate the Ray node IP to non-Ray MP WorkerProcs so direct sharded_p2p binds ZMQ/P2P on it.
             os.environ.setdefault("VERL_ZMQ_IP", self._server_address)
+            os.environ.setdefault("VERL_P2P_HOST", self._server_address)
         self._server_port = None
 
         # used for controlling vllm server profiler

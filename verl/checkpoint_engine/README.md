@@ -307,7 +307,7 @@ Native checkpoint quantization (`quant_method=fp8`, `weight_block_size=[32, 32]`
 
 ##### C. Hardware Bugs Found & Fixed During Ascend 950DT Verification
 
-1. **IPv6-only node IP detection in non-Ray spawned vLLM workers** (`verl/plugin/platform/p2p/backends/hixl.py`, `verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py`): probe non-loopback IPv6 when `HCCL_SOCKET_FAMILY=AF_INET6` instead of falling back to `127.0.0.1` / IPv4.
+1. **IPv6 node IP propagation to non-Ray spawned vLLM workers** (`verl/workers/rollout/vllm/vllm_async_server.py`, `verl/plugin/platform/p2p/backends/hixl.py`, `verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py`): propagate `ray.util.get_node_ip_address()` via `VERL_ZMQ_IP` / `VERL_P2P_HOST` and reuse `net_utils.is_valid_ipv6_address` / `get_free_port` instead of socket probing.
 2. **vLLM-Ascend `W4A8_MXFP` unpacked `w13_weight`/`w2_weight` naming for `compressed-tensors` MXFP4** (`verl/workers/rollout/vllm/patch/npu_patch.py`, `verl/workers/rollout/vllm/utils/vllm_utils.py`): rewrite `*.weight_packed` → `*.weight` when the target NPU model exposes unpacked fused MoE parameter names.
 3. **CANN 9.3.0.P036 HIXL `UB_D2D` same-physical-NPU cross-process transfer failure in colocated mode** (`verl/plugin/platform/p2p/backends/hixl.py`): route same-`(host_boot_id, phy_dev_id)` cross-process device transfers over cached `torch_npu` IPC while keeping all cross-NPU and cross-node transfers on HIXL RDMA.
 4. **DeepSeek-V4.1 vision tower falsely matched by FP8 dense suffixes** (`verl/workers/qat/compressed_tensors.py`): `vision.blocks.{0..31}.attn.wo.weight` matched `.attn.wo.weight` and emitted spurious `.scale` tensors; skip `vision.`/`visual.` prefixes in `Fp8ConfigWeightQuantizer.recipe_for_shard()` for `deepseek_v4`.

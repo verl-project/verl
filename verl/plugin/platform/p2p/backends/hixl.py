@@ -62,6 +62,8 @@ from typing import Any, Callable, Literal, Optional, Sequence
 import hixl
 import torch
 
+from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
+
 from ..base import MemHandle, P2PBackendRegistry, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
 from ..utils import _resolve_npu_device_ids, _select_npu_roce_nic_and_ip
 
@@ -376,49 +378,6 @@ def _ipc_collect_npu() -> None:
             logger.debug("HIXL: torch.npu.ipc_collect() failed, continuing: %s", exc)
 
 
-def _probe_non_loopback_host() -> Optional[str]:
-    prefer_ipv6 = os.environ.get("HCCL_SOCKET_FAMILY", "").upper() == "AF_INET6"
-
-    def _try_ipv4() -> Optional[str]:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.connect(("10.255.255.255", 1))
-                ip = sock.getsockname()[0]
-                if ip and ip != "127.0.0.1":
-                    return ip
-        except OSError:
-            pass
-        return None
-
-    def _try_ipv6() -> Optional[str]:
-        for target in (("2001:4860:4860::8888", 80), ("fd00::1", 1)):
-            try:
-                with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
-                    sock.connect(target)
-                    ip = sock.getsockname()[0].split("%")[0]
-                    if ip and ip != "::1" and not ip.startswith("fe80:"):
-                        return ip
-            except OSError:
-                continue
-        return None
-
-    for probe in (_try_ipv6, _try_ipv4) if prefer_ipv6 else (_try_ipv4, _try_ipv6):
-        ip = probe()
-        if ip:
-            return ip
-
-    families = (socket.AF_INET6, socket.AF_INET) if prefer_ipv6 else (socket.AF_INET, socket.AF_INET6)
-    for fam in families:
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None, fam):
-                ip = info[4][0].split("%")[0]
-                if ip and ip not in ("127.0.0.1", "::1") and not ip.startswith("fe80:"):
-                    return ip
-        except OSError:
-            continue
-    return None
-
-
 def _default_host() -> str:
     env_host = os.environ.get("VERL_P2P_HOST")
     if env_host:
@@ -428,37 +387,29 @@ def _default_host() -> str:
 
         if ray.is_initialized():
             ip = ray.util.get_node_ip_address().strip("[]")
-            if ip and ip != "127.0.0.1":
+            if ip:
                 return ip
     except Exception:
         pass
-    probed = _probe_non_loopback_host()
-    if probed:
-        return probed
-    try:
-        return socket.gethostbyname(socket.gethostname())
-    except OSError:
-        return "127.0.0.1"
+    zmq_ip = os.environ.get("VERL_ZMQ_IP")
+    if zmq_ip:
+        return zmq_ip.strip("[]")
+    return "127.0.0.1"
 
 
 def _pick_free_port(host: str) -> int:
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    bind_host = "::" if family == socket.AF_INET6 else ""
     try:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((host, 0))
-            return int(sock.getsockname()[1])
+        port, _ = get_free_port(host)
+        return int(port)
     except OSError:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((bind_host, 0))
-            return int(sock.getsockname()[1])
+        bind_host = "::" if is_valid_ipv6_address(host) else ""
+        port, _ = get_free_port(bind_host)
+        return int(port)
 
 
 def _format_endpoint(host: str, port: int = 0) -> str:
     clean = host.strip("[]")
-    wrapped = f"[{clean}]" if ":" in clean else clean
+    wrapped = f"[{clean}]" if is_valid_ipv6_address(clean) else clean
     return f"{wrapped}:{port}" if port > 0 else wrapped
 
 
