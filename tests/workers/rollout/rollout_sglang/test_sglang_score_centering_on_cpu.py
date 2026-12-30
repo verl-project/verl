@@ -339,6 +339,7 @@ class _GenerateRequest:
     bootstrap_host: str | None = None
     bootstrap_port: int | None = None
     bootstrap_room: int | None = None
+    priority: int | None = None
 
 
 @pytest.fixture
@@ -754,6 +755,28 @@ async def test_generate_nonempty_abort_preserves_complete_records(sglang_server_
     assert len(requests) == 1 and out.stop_reason == "abort"
     assert out.token_ids == [4] and out.log_probs == pytest.approx([np.log(0.7)])
     assert out.extra_fields["response_support_complete"].tolist() == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("priority", [None, 0, -17])
+async def test_generate_pd_forwards_priority_to_both_legs(sglang_server_module, priority):
+    prefill, prefill_requests = _server_with_response(sglang_server_module, [], {}, k=0)
+    decode, decode_requests = _server_with_response(sglang_server_module, [6], {}, k=0)
+    prefill._disaggregation_role = "prefill"
+    prefill._pd_bootstrap_host = "127.0.0.1"
+    prefill._disaggregation_bootstrap_port = 12345
+    prefill._pd_decode_peers = [SimpleNamespace(generate=SimpleNamespace(remote=decode.generate))]
+    decode._disaggregation_role = "decode"
+    # Each server applies its own scheduler's priority convention exactly once.
+    prefill._priority_sign = -1
+    decode._priority_sign = 1
+
+    await prefill.generate([0], {"max_tokens": 1}, "pd-priority", priority=priority)
+
+    (prefill_req,) = prefill_requests
+    (decode_req,) = decode_requests
+    assert prefill_req.priority == (-priority if priority is not None else None)
+    assert decode_req.priority == priority
 
 
 @pytest.mark.asyncio

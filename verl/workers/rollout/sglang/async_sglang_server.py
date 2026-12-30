@@ -642,6 +642,7 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         request_id: str,
         image_data: Optional[list[Any]],
         video_data: Optional[list[Any]],
+        priority: Optional[int],
     ) -> TokenOutput:
         """Fan out paired local-prefill + remote-decode calls and return the decode output."""
         room = secrets.randbits(63)
@@ -650,6 +651,7 @@ class SGLangHttpServer(BaseRolloutHttpServer):
             prompt_ids,
             dict(sampling_params),
             f"{request_id}_P",
+            priority=priority,
             image_data=image_data,
             video_data=video_data,
             bootstrap_host=self._pd_bootstrap_host,
@@ -660,6 +662,7 @@ class SGLangHttpServer(BaseRolloutHttpServer):
             prompt_ids,
             dict(sampling_params),
             f"{request_id}_D",
+            priority=priority,
             image_data=image_data,
             video_data=video_data,
             bootstrap_host=self._pd_bootstrap_host,
@@ -911,7 +914,9 @@ class SGLangHttpServer(BaseRolloutHttpServer):
             rejected = await self._park_until_admitted(request_id)
             if rejected is not None:
                 return rejected
-            return await self._generate_disaggregated(prompt_ids, sampling_params, request_id, image_data, video_data)
+            return await self._generate_disaggregated(
+                prompt_ids, sampling_params, request_id, image_data, video_data, priority=priority
+            )
 
         # TODO(@wuxibin): switch to `/generate` http endpoint once multi-modal support ready.
         is_pd_prefill_leg = self._disaggregation_role == "prefill" and bootstrap_room is not None
