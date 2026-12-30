@@ -383,7 +383,8 @@ def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_in
     trainer.use_critic = False
     batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}, {}])
 
-    trainer._compute_advantage(batch, {})
+    updated = trainer._compute_advantage(batch, {})
+    assert updated.extra_info["rollout_rs_kept_rows"] == [True, False]
 
     data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask", "loss_mask"])
     response_mask, loss_mask = data["response_mask"], data["loss_mask"]
@@ -540,7 +541,8 @@ def test_fully_rejected_batch_keeps_token_mean_loss_finite(tq_init, partition_id
     trainer.use_critic = False
     batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}, {}])
 
-    trainer._compute_advantage(batch, {})
+    updated = trainer._compute_advantage(batch, {})
+    assert updated.extra_info["rollout_rs_kept_rows"] == [False, False]
 
     data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask", "loss_mask"])
     response_mask, loss_mask = data["response_mask"], data["loss_mask"]

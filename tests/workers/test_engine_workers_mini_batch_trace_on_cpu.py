@@ -186,3 +186,41 @@ def test_forward_only_stage_is_not_a_profiler_step():
 
     assert TrainingWorker.infer_batch(worker, data) is None
     worker.profiler.step.assert_not_called()
+
+
+@pytest.mark.parametrize("last_epoch", [False, True])
+def test_fully_rejected_minibatch_preserves_adam_state(last_epoch):
+    param = torch.nn.Parameter(torch.tensor([1.0]))
+    optimizer = torch.optim.AdamW([param], lr=0.1, weight_decay=0.0)
+    engine = _engine(is_mp_src_rank_with_outputs=lambda: True, lr_scheduler_step=MagicMock(return_value=0.01))
+    worker = _worker(engine)
+    snapshots = []
+
+    def train(batch):
+        optimizer.zero_grad()
+        loss = param * batch["advantage"]
+        loss.backward()
+        optimizer.step()
+        snapshots.append((param.detach().clone(), {k: v.clone() for k, v in optimizer.state[param].items()}))
+        return tu.get_tensordict({}, {"metrics": {"loss": loss.item(), "grad_norm": param.grad.item(), "mfu": 0.3}})
+
+    worker.train_batch = train
+    # An ordinary zero-advantage update still steps Adam. A rejected one must not.
+    data = TensorDict({"advantage": torch.tensor([1.0, 0.0, 0.0])}, batch_size=[3])
+    tu.assign_non_tensor_data(data, "global_mini_batch_sizes", [1, 1, 1])
+    tu.assign_non_tensor_data(data, "global_mini_batch_padding_counts", [0, 0, 0])
+    tu.assign_non_tensor_data(data, "rejected_mini_batches", [False, False, True])
+    tu.assign_non_tensor(data, is_last_epoch_dispatch=last_epoch)
+    metrics = tu.get(worker.train_mini_batch(data), "metrics")
+
+    expected_param, expected_state = snapshots[1]
+    torch.testing.assert_close(param, expected_param, rtol=0, atol=0)
+    for key, value in expected_state.items():
+        torch.testing.assert_close(optimizer.state[param][key], value, rtol=0, atol=0)
+    assert expected_state["step"].item() == 2
+    assert worker.profiler.step.call_count == 3
+    assert engine.lr_scheduler_step.call_count == int(last_epoch)
+    assert metrics.get("lr", []) == ([0.01] if last_epoch else [])
+    assert metrics["loss"] == [1.0, 0.0, 0.0]
+    assert metrics["grad_norm"] == [1.0, 0.0, 0.0]
+    assert metrics["mfu"] == [0.3, 0.3, 0.0]

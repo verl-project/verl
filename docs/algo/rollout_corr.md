@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 12/08/2026.
+Last updated: 12/31/2026.
 
 ---
 
@@ -799,6 +799,15 @@ config = RolloutCorrectionConfig(
 ```
 
 **Properties:** Sequence-level RS mask, no IS reweighting.
+
+In V1 decoupled mode, rejection sampling can remove every response token
+in an optimizer mini-batch. For example, a per-token ratio of 1.025 over
+32 tokens gives a sequence ratio above 2. The actor and critic skip such
+updates to keep momentum and weight decay from changing the model. If any
+rank retains a token, all ranks still train, even when advantages are zero.
+The learning rate schedule still follows the outer PPO step. This check
+uses the mask available before dispatch and does not apply to rejection
+inside the bypass loss.
 
 ---
 
