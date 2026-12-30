@@ -291,6 +291,10 @@ def get_seqlen_balanced_partitions(seqlen_list: list[int], k_partitions: int, eq
     """
     assert len(seqlen_list) >= k_partitions, f"number of items:[{len(seqlen_list)}] < k_partitions:[{k_partitions}]"
 
+    # With one partition the sorted result is independent of all workload values.
+    if k_partitions == 1:
+        return [list(range(len(seqlen_list)))]
+
     def _check_and_sort_partitions(partitions):
         assert len(partitions) == k_partitions, f"{len(partitions)} != {k_partitions}"
         seen_idx = set()
