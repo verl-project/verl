@@ -248,6 +248,23 @@ def hf_processor(name_or_path, **kwargs):
     """
     from transformers import AutoConfig, AutoProcessor, PreTrainedTokenizerBase
 
+    # Check for models whose multimodal processor is implemented natively in verl
+    # (e.g. deepseek_v41, whose model_type is not yet in upstream transformers).
+    try:
+        import json
+        import os
+
+        cfg_file = os.path.join(os.fspath(name_or_path), "config.json")
+        if os.path.isfile(cfg_file):
+            with open(cfg_file, encoding="utf-8") as f:
+                raw_cfg = json.load(f)
+            if raw_cfg.get("model_type") == "deepseek_v41":
+                from .deepseek_v41 import DeepseekV41Processor
+
+                return DeepseekV41Processor.from_pretrained(name_or_path, **kwargs)
+    except Exception as e:
+        warnings.warn(f"Failed to create verl native processor: {e}", stacklevel=1)
+
     try:
         processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
         # In newer transformers, AutoProcessor may legitimately fall back to a
@@ -284,6 +301,8 @@ def hf_processor(name_or_path, **kwargs):
                 model_class = Glm46VModel
             case "MllamaProcessor":
                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
+            case "MiniMaxVLProcessor" | "MiniMaxM3VLProcessor" if config.model_type == "minimax_m3_vl":
+                pass  # Text positions are 1D; vision RoPE is applied inside the vision tower.
             case "Gemma4Processor":
                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                 # per-image-token check (which Qwen's processor lacks).

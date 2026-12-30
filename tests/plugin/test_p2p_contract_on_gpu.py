@@ -76,7 +76,8 @@ def _is_host_roce_only_npu(platform) -> bool:
         _HOST_ROCE_ONLY_CACHE = False
         return False
     host_only = False
-    with _engine(platform, "initiator") as probe:
+    probe_dev = platform.current_device() if platform.device_name == "npu" else None
+    with _engine(platform, "initiator", device_id=probe_dev) as probe:
         if getattr(probe, "_host_roce_only", False):
             host_only = True
         else:
@@ -112,11 +113,11 @@ def _slab(platform, nbytes, kind, seed=None):
 
 
 @contextmanager
-def _engine(platform, role):
+def _engine(platform, role, device_id=None):
     original_device = platform.current_device() if platform.device_name == "npu" else None
     try:
         if original_device is not None:
-            platform.set_device(0 if role == "target" else 1)
+            platform.set_device((0 if role == "target" else 1) if device_id is None else device_id)
         engine = platform.new_p2p_engine(role=role)
         assert engine is not None
         try:
@@ -469,4 +470,149 @@ def test_cross_process_two_device_read_and_write():
         results[role] = tb
     assert results.get("initiator") is None, f"initiator failed:\n{results.get('initiator')}"
     assert results.get("target") is None, f"target failed:\n{results.get('target')}"
+    assert i_proc.exitcode == 0 and t_proc.exitcode == 0
+
+
+def _same_device_target_worker(dev_id: int, nboxes: int, rounds: int, user_ucx_env: dict, info_q, cmd_q, ack_q, err_q):
+    target = None
+    sent_info = False
+    try:
+        _reset_inherited_ucx_env(user_ucx_env)
+        platform = get_platform()
+        platform.set_device(dev_id)
+        target = platform.new_p2p_engine(role="target")
+        assert target is not None
+
+        nbytes = nboxes * BOX
+        slab = platform.alloc_p2p_device(nbytes)
+        slab.copy_(_pattern(nbytes, 100))
+        platform.synchronize(dev_id)
+        region = target.register(slab).remote_region
+        info_q.put((target.connect_info(), region))
+        sent_info = True
+
+        for r in range(rounds):
+            msg = cmd_q.get(timeout=60)
+            if msg is None:
+                return
+            write_seed, ranges = msg
+            # Verify WRITE visibility immediately while initiator is still open (no close() flush).
+            platform.synchronize(dev_id)
+            got = slab.cpu()
+            written = _pattern(nbytes, write_seed)
+            for local, remote, size in ranges:
+                assert torch.equal(got[remote : remote + size], written[local : local + size])
+            # Update slab with fresh data for next round's READ.
+            next_seed = 100 + r + 1
+            slab.copy_(_pattern(nbytes, next_seed))
+            platform.synchronize(dev_id)
+            ack_q.put(next_seed)
+        err_q.put(("target", None))
+    except BaseException:
+        if not sent_info:
+            info_q.put(None)
+        err_q.put(("target", traceback.format_exc()))
+    finally:
+        if target is not None:
+            target.close()
+
+
+def _same_device_initiator_worker(
+    dev_id: int, nboxes: int, rounds: int, user_ucx_env: dict, info_q, cmd_q, ack_q, err_q
+):
+    initiator = None
+    try:
+        _reset_inherited_ucx_env(user_ucx_env)
+        platform = get_platform()
+        platform.set_device(dev_id)
+        initiator = platform.new_p2p_engine(role="initiator")
+        assert initiator is not None
+
+        nbytes = nboxes * BOX
+        dst_buf = platform.alloc_p2p_device(nbytes).zero_()
+        src_buf = platform.alloc_p2p_device(nbytes).zero_()
+        platform.synchronize(dev_id)
+        dst_mem = initiator.register(dst_buf)
+        src_mem = initiator.register(src_buf)
+
+        payload = info_q.get(timeout=60)
+        if payload is None:
+            return
+        connect_info, region = payload
+        initiator.add_peer(connect_info)
+
+        ranges = [(i * BOX, (nboxes - 1 - i) * BOX, BOX) for i in range(0, nboxes, 2)]
+        read_seed = 100
+        for r in range(rounds):
+            dst_buf.zero_()
+            platform.synchronize(dev_id)
+            asyncio.run(initiator.read_ranges(dst_mem, region, ranges))
+            expected_read = _pattern(nbytes, read_seed)
+            got_read = dst_buf.cpu()
+            for local, remote, size in ranges:
+                assert torch.equal(got_read[local : local + size], expected_read[remote : remote + size])
+
+            write_seed = 200 + r
+            src_buf.copy_(_pattern(nbytes, write_seed))
+            platform.synchronize(dev_id)
+            asyncio.run(initiator.write_ranges(src_mem, region, ranges))
+            cmd_q.put((write_seed, ranges))
+            read_seed = ack_q.get(timeout=60)
+
+        if type(initiator).__name__ == "HixlEngine":
+            assert not initiator._connected, "same-physical-NPU IPC should not open a HIXL connection"
+            reg = initiator._known_peers[region.peer]
+            assert list(reg.ipc_views) == [region.addr], "expected exactly one cached IPC view"
+        err_q.put(("initiator", None))
+    except BaseException:
+        with suppress(Exception):
+            cmd_q.put(None)
+        err_q.put(("initiator", traceback.format_exc()))
+    finally:
+        if initiator is not None:
+            initiator.close()
+
+
+def test_cross_process_same_device_read_and_write():
+    """Spawned target and initiator on the exact same physical device (colocate pattern) exercise
+    multi-round cross-process READ and WRITE (routing over cached torch_npu IPC on Ascend HIXL)."""
+    platform = get_platform()
+    if not platform.is_available():
+        pytest.skip(f"no {platform.device_name} device")
+    if P2PBackendRegistry.resolve("auto", vendor=platform.vendor_name, default=platform.default_p2p_backend()) is None:
+        pytest.skip(f"{platform.device_name} has no P2P backend")
+    if _is_host_roce_only_npu(platform):
+        pytest.skip("Ascend Host-RoCE-only node does not support Device HBM registration.")
+
+    ctx = mp.get_context("spawn")
+    info_q, cmd_q, ack_q, err_q = ctx.Queue(), ctx.Queue(), ctx.Queue(), ctx.Queue()
+    nboxes, rounds = 8, 3
+    t_proc = ctx.Process(
+        target=_same_device_target_worker,
+        args=(0, nboxes, rounds, _USER_UCX_ENV, info_q, cmd_q, ack_q, err_q),
+    )
+    i_proc = ctx.Process(
+        target=_same_device_initiator_worker,
+        args=(0, nboxes, rounds, _USER_UCX_ENV, info_q, cmd_q, ack_q, err_q),
+    )
+    t_proc.start()
+    i_proc.start()
+    try:
+        i_proc.join(timeout=90)
+        t_proc.join(timeout=90)
+        assert not i_proc.is_alive(), "initiator worker timed out"
+        assert not t_proc.is_alive(), "target worker timed out"
+    finally:
+        for p in (i_proc, t_proc):
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+
+    results = {}
+    while not err_q.empty():
+        role, tb = err_q.get_nowait()
+        results[role] = tb
+    assert results.get("initiator") is None, f"initiator failed:\n{results.get('initiator')}"
+    assert results.get("target") is None, f"target failed:\n{results.get('target')}"
+    assert "initiator" in results and "target" in results
     assert i_proc.exitcode == 0 and t_proc.exitcode == 0

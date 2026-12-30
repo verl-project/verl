@@ -27,7 +27,8 @@ top_p: 1
 full_determinism: false
 
 # Random seed for rollout. Used as the seed for vLLM sampling and
-# enable_full_determinism() when full_determinism is True.
+# enable_full_determinism() when full_determinism is True. With SGLang
+# deterministic inference, per-request sampling seeds are derived from it.
 seed: 42
 
 # typically the same as data max prompt length
@@ -102,6 +103,22 @@ enable_prefix_caching: True
 # store (SGLang HiCache storage is not cleared); "salt" keeps external stores and salts every request
 # with "<run>:<global_steps>", so entries written under older weights are never matched.
 external_kv_cache_invalidation: reset
+
+# Prefix-cache salting and salt lifetime policy, decoupled from external_kv_cache_invalidation.
+# Enable this to isolate GPU-local prefix KV by weight version (e.g. when keeping KV across weight syncs)
+# without changing external KV connector invalidation behavior.
+prefix_cache_salt:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.workers.config.PrefixCacheSaltConfig
+
+  # Enable versioned prefix-cache salting ("<run>:<version>") independently of external_kv_cache_invalidation.
+  enable: False
+
+  # Maximum weight-version age a session's initial salt may be carried across weight updates before
+  # re-pinning to the current version (0 = strict per-version salt). Requires enable=True and cannot
+  # be combined with external_kv_cache_invalidation="salt".
+  carried_max_age: 0
 
 # logprobs mode for rollout logprobs
 logprobs_mode: processed_logprobs
@@ -602,7 +619,7 @@ kv_cache_pool:
     config_path: null
 
     # GPU only. null = rdma. Allowed: rdma|tcp.
-    # Sleep mode accepts only rdma, unless extra_config.reuse_pd_transfer_engine=true.
+    # With sleep, GPU Store requires rdma unless it reuses the P2P engine (the CUDA Mooncake PD default).
     protocol: null
 
     # Per-rank CPU segment. NPU must be 1GB-aligned.
@@ -612,8 +629,7 @@ kv_cache_pool:
     local_buffer_size: 4GB
 
     # GPU only. Independent from disaggregation.ib_device.
-    # Required while sleep mode stays on, unless extra_config.reuse_pd_transfer_engine=true
-    # or a hand-written JSON sets device_name_per_gpu. 
+    # Required for a GPU Store with sleep and no engine reuse unless the JSON sets device_name_per_gpu.
     device_name: ""
 
   # Store child kv_connector_extra_config first-class fields.

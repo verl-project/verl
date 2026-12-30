@@ -39,7 +39,7 @@ pytest.importorskip("vllm")
 from vllm.logprobs import Logprob
 from vllm.sampling_params import RequestOutputKind
 
-from verl.workers.config import RolloutConfig
+from verl.workers.config import MtpConfig, PrefixCacheSaltConfig, RolloutConfig
 from verl.workers.rollout.vllm import vllm_async_server
 
 
@@ -372,6 +372,20 @@ def _request_output(token_ids, rows=None, *, finish_reason="stop"):
     return SimpleNamespace(outputs=[completion], num_cached_tokens=0, prompt_logprobs=None)
 
 
+def test_generate_forwards_spec_decode_metrics(monkeypatch):
+    result = _request_output([5, 9, 7])
+    result.outputs[0].spec_decode_metrics = SimpleNamespace(
+        to_dict=lambda: {"num_draft_tokens": 3, "num_accepted_draft_tokens": 1, "num_spec_steps": 2}
+    )
+    server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [result])
+    server.config = RolloutConfig(name="vllm", max_model_len=64, mtp=MtpConfig(enable=True, enable_rollout=True))
+
+    output = asyncio.run(server.generate([1, 2, 3], {"max_tokens": 3}, "r"))
+    assert output.extra_fields["spec_num_draft_tokens"] == 3
+    assert output.extra_fields["spec_num_accepted_tokens"] == 1
+    assert output.extra_fields["spec_num_verify_steps"] == 2
+
+
 @pytest.mark.parametrize(("finish_reason", "stop_reason"), [("stop", "completed"), ("length", "length")])
 def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, finish_reason, stop_reason):
     async def main():
@@ -382,7 +396,7 @@ def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, fini
 
         assert server.engine.sampling_params[0].logprob_token_ids is None
         assert output.token_ids == [5, 9] and output.stop_reason == stop_reason
-        assert output.extra_fields == {"global_steps": 7, "num_cached_tokens": 0}
+        assert output.extra_fields == {"global_steps": 7, "min_global_steps": 7, "num_cached_tokens": 0}
         assert server.engine.closed == 1
         assert server._admitting == 0
 
@@ -623,6 +637,19 @@ def _salted(server):
     return server
 
 
+def _locally_salted(server, carried_max_age=0):
+    server.config = RolloutConfig(
+        name="vllm",
+        max_model_len=64,
+        prompt_length=32,
+        response_length=16,
+        external_kv_cache_invalidation="reset",
+        prefix_cache_salt=PrefixCacheSaltConfig(enable=True, carried_max_age=carried_max_age),
+        prefix_cache_namespace="run",
+    )
+    return server
+
+
 def test_salt_request_parked_across_weight_update_uses_new_version(monkeypatch):
     async def main():
         server = _salted(_make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])]))
@@ -637,6 +664,305 @@ def test_salt_request_parked_across_weight_update_uses_new_version(monkeypatch):
         await asyncio.wait_for(task, timeout=5)
 
         assert server.engine.prompts[0]["cache_salt"] == "run:8"
+
+    asyncio.run(main())
+
+
+def test_request_spanning_a_keep_mode_weight_update_reports_its_start_version(monkeypatch):
+    """A weight sync that keeps in-flight requests can land mid-request: report start and end versions."""
+
+    async def main():
+        server = _salted(_make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])]))
+        generate_admitted = server._generate_admitted
+
+        async def weights_change_mid_request(**kwargs):
+            await server.set_global_steps(8)
+            return await generate_admitted(**kwargs)
+
+        monkeypatch.setattr(server, "_generate_admitted", weights_change_mid_request)
+
+        output = await server.generate([1, 2, 3], {}, "spans")
+
+        assert server.engine.prompts[0]["cache_salt"] == "run:7"
+        assert output.extra_fields["min_global_steps"] == 7
+        assert output.extra_fields["global_steps"] == 8
+
+    asyncio.run(main())
+
+
+def test_request_admitted_before_the_first_weight_version_reports_the_end_version(monkeypatch):
+    """Admitted while global_steps is still None and finished after the first set_global_steps: the start version
+    falls back to the end version, so a client's setdefault() never keeps None."""
+
+    async def main():
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])])
+        server.global_steps = None
+        generate_admitted = server._generate_admitted
+
+        async def first_version_mid_request(**kwargs):
+            await server.set_global_steps(0)
+            return await generate_admitted(**kwargs)
+
+        monkeypatch.setattr(server, "_generate_admitted", first_version_mid_request)
+
+        output = await server.generate([1, 2, 3], {}, "early")
+
+        assert output.extra_fields["min_global_steps"] == 0
+        assert output.extra_fields["global_steps"] == 0
+
+    asyncio.run(main())
+
+
+def test_carried_salt_pins_a_session_to_its_first_version_up_to_the_max_age(monkeypatch):
+    """With prefix_cache_salt.carried_max_age, a session keeps the salt of its first admitted version (so its later
+    turns reuse their own history KV) until that version is too old; other and new sessions use the current version.
+    Works with external_kv_cache_invalidation='reset' (no external KV side effects)."""
+
+    async def main():
+        outputs = [_request_output([5]) for _ in range(5)]
+        server = _locally_salted(
+            _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, outputs),
+            carried_max_age=2,
+        )
+
+        async def turn(session):
+            server.engine.outputs = [_request_output([5])]
+            return await server.generate([1, 2, 3], {}, f"{session}-{len(server.engine.prompts)}", session_id=session)
+
+        first = await turn("episode")  # admitted at 7: pins 7
+        await server.set_global_steps(8)
+        second = await turn("episode")  # 1 version old: still 7
+        other = await turn("other")  # a new session at 8 never matches 7
+        await server.set_global_steps(10)
+        third = await turn("episode")  # 3 versions old > 2: re-pinned to 10
+
+        salts = [prompt["cache_salt"] for prompt in server.engine.prompts]
+        assert salts == ["run:7", "run:7", "run:8", "run:10"]
+        assert [o.extra_fields["salt_global_steps"] for o in (first, second, other, third)] == [7, 7, 8, 10]
+        # The admission version is still reported as the start version, independent of the pinned salt.
+        assert second.extra_fields["min_global_steps"] == 8
+
+    asyncio.run(main())
+
+
+def test_carried_salt_is_shared_by_sessions_pinned_to_the_same_version(monkeypatch):
+    """The salt holds the version, not the session: two sessions started at version 7 both keep "run:7" at version 8
+    (sharing a common prefix such as the system prompt), while a session started at 8 does not match them."""
+
+    async def main():
+        server = _locally_salted(
+            _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])]),
+            carried_max_age=2,
+        )
+
+        async def turn(session):
+            server.engine.outputs = [_request_output([5])]
+            await server.generate([1, 2, 3], {}, f"{session}-{len(server.engine.prompts)}", session_id=session)
+
+        await turn("a")
+        await turn("b")
+        await server.set_global_steps(8)
+        await turn("a")
+        await turn("b")
+        await turn("c")
+        assert [prompt["cache_salt"] for prompt in server.engine.prompts] == [
+            "run:7",
+            "run:7",
+            "run:7",
+            "run:7",
+            "run:8",
+        ]
+
+    asyncio.run(main())
+
+
+def test_carried_salt_session_map_is_bounded(monkeypatch):
+    """Many sessions without a weight sync (e.g. a long evaluation) cannot grow the pinned-session map unbounded."""
+    monkeypatch.setattr(vllm_async_server, "_MAX_PINNED_SESSIONS", 3)
+    server = _locally_salted(
+        _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, []), carried_max_age=2
+    )
+    for i in range(10):
+        server._session_salt_version(f"s{i}", 7)
+    assert list(server._session_salt_versions) == ["s7", "s8", "s9"]
+
+
+@pytest.mark.parametrize("helper", [_salted, _locally_salted])
+def test_carried_salt_is_off_by_default(monkeypatch, helper):
+    async def main():
+        server = helper(_make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5])]))
+        await server.generate([1, 2, 3], {}, "r0", session_id="episode")
+        await server.set_global_steps(8)
+        server.engine.outputs = [_request_output([5])]
+        await server.generate([1, 2, 3], {}, "r1", session_id="episode")
+        assert [prompt["cache_salt"] for prompt in server.engine.prompts] == ["run:7", "run:8"]
+
+    asyncio.run(main())
+
+
+def test_prefix_cache_salt_config_validation():
+    with pytest.raises(ValueError, match="carried_max_age must be >= 0"):
+        PrefixCacheSaltConfig(enable=True, carried_max_age=-1)
+
+    with pytest.raises(ValueError, match="requires rollout.prefix_cache_salt.enable=True"):
+        RolloutConfig(
+            name="vllm",
+            max_model_len=64,
+            prompt_length=32,
+            response_length=16,
+            prefix_cache_salt=PrefixCacheSaltConfig(enable=False, carried_max_age=2),
+        )
+
+    # Carrying a salt across weight updates must not silently weaken external_kv_cache_invalidation='salt'.
+    with pytest.raises(ValueError, match="cannot be combined with external_kv_cache_invalidation='salt'"):
+        RolloutConfig(
+            name="vllm",
+            max_model_len=64,
+            prompt_length=32,
+            response_length=16,
+            external_kv_cache_invalidation="salt",
+            prefix_cache_salt=PrefixCacheSaltConfig(enable=True, carried_max_age=2),
+        )
+
+    # Mapping/dict input is coerced to PrefixCacheSaltConfig cleanly.
+    cfg = RolloutConfig(
+        name="vllm",
+        max_model_len=64,
+        prompt_length=32,
+        response_length=16,
+        prefix_cache_salt={
+            "_target_": "verl.workers.config.PrefixCacheSaltConfig",
+            "enable": True,
+            "carried_max_age": 3,
+        },
+    )
+    assert isinstance(cfg.prefix_cache_salt, PrefixCacheSaltConfig)
+    assert cfg.prefix_cache_salt.enable is True and cfg.prefix_cache_salt.carried_max_age == 3
+
+    # Local salting does not trigger external KV connector compatibility checks.
+    cfg_with_unrecognized_connector = RolloutConfig(
+        name="vllm",
+        max_model_len=64,
+        prompt_length=32,
+        response_length=16,
+        external_kv_cache_invalidation="reset",
+        prefix_cache_salt=PrefixCacheSaltConfig(enable=True, carried_max_age=2),
+        engine_kwargs={"vllm": {"kv_transfer_config": {"kv_connector": "CustomConnector"}}},
+    )
+    assert cfg_with_unrecognized_connector.prefix_cache_salt.enable is True
+
+    # PD disaggregation is rejected for local salting just as for external salting.
+    with pytest.raises(ValueError, match="does not support PD disaggregation"):
+        RolloutConfig(
+            name="vllm",
+            max_model_len=64,
+            prompt_length=32,
+            response_length=16,
+            prefix_cache_salt=PrefixCacheSaltConfig(enable=True),
+            disaggregation={"enabled": True},
+        )
+
+
+def test_carried_salt_requires_vllm_backend():
+    with pytest.raises(ValueError, match="only supported for rollout.name='vllm'"):
+        RolloutConfig(
+            name="sglang",
+            max_model_len=64,
+            prompt_length=32,
+            response_length=16,
+            prefix_cache_salt=PrefixCacheSaltConfig(enable=True, carried_max_age=2),
+        )
+    # Strict per-version local salting (carried_max_age=0) stays valid for non-vLLM backends.
+    cfg = RolloutConfig(
+        name="sglang",
+        max_model_len=64,
+        prompt_length=32,
+        response_length=16,
+        prefix_cache_salt=PrefixCacheSaltConfig(enable=True, carried_max_age=0),
+    )
+    assert cfg.prefix_cache_salt.enable is True and cfg.prefix_cache_salt.carried_max_age == 0
+
+
+def test_carried_salt_rejects_full_determinism_and_never_pins_det_sessions(monkeypatch):
+    with pytest.raises(ValueError, match="not supported with full_determinism=True"):
+        RolloutConfig(
+            name="vllm",
+            max_model_len=64,
+            prompt_length=32,
+            response_length=16,
+            prefix_cache_salt=PrefixCacheSaltConfig(enable=True, carried_max_age=2),
+            full_determinism=True,
+        )
+    # Age 0 stays valid with full_determinism=True.
+    cfg = RolloutConfig(
+        name="vllm",
+        max_model_len=64,
+        prompt_length=32,
+        response_length=16,
+        prefix_cache_salt=PrefixCacheSaltConfig(enable=True, carried_max_age=0),
+        full_determinism=True,
+    )
+    assert cfg.full_determinism is True
+
+    # Defense-in-depth: even if full_determinism or external_kv_cache_invalidation='salt' is set on a
+    # non-validated config object, _session_salt_version must never pin sessions.
+    server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [])
+    server.config = SimpleNamespace(
+        external_kv_cache_invalidation="reset",
+        prefix_cache_namespace="run",
+        prefix_cache_salt=SimpleNamespace(enable=True, carried_max_age=2),
+        full_determinism=True,
+    )
+    assert server._session_salt_version("det-0", 7) == 7
+    assert server._session_salt_version("det-0", 8) == 8
+    assert "_session_salt_versions" not in server.__dict__
+
+    server.config = SimpleNamespace(
+        external_kv_cache_invalidation="salt",
+        prefix_cache_namespace="run",
+        prefix_cache_salt=SimpleNamespace(enable=True, carried_max_age=2),
+        full_determinism=False,
+    )
+    assert server._session_salt_version("ep-0", 7) == 7
+    assert server._session_salt_version("ep-0", 8) == 8
+    assert "_session_salt_versions" not in server.__dict__
+
+
+def test_local_prefix_cache_salt_decoupled_from_external_kv_connector_reset(monkeypatch):
+    """Enabling prefix_cache_salt with external_kv_cache_invalidation='reset' must keep reset_connector=True
+    on abort/clear/sleep while still failing closed on the admission gate barrier."""
+    monkeypatch.setattr(vllm_async_server, "_GATE_BARRIER_TIMEOUT_S", 0.05)
+
+    async def main():
+        cfg = RolloutConfig(
+            name="vllm",
+            free_cache_engine=True,
+            external_kv_cache_invalidation="reset",
+            prefix_cache_salt=PrefixCacheSaltConfig(enable=True, carried_max_age=2),
+        )
+        server = _make_server()
+        server.config = cfg
+        await server.abort_all_requests()
+        assert server.engine.pause_kwargs[0]["clear_cache"] is True
+        assert server.engine.reset_connector_args == []
+
+        await server.clear_kv_cache()
+        assert server.engine.reset_connector_args == [True]
+
+        server.rollout_mode = vllm_async_server.RolloutMode.HYBRID
+        server.model_config = SimpleNamespace(lora_rank=0, lora={})
+        server.engine = _SleepEngineKeepsConnector()
+        await server.sleep()
+        assert len(server.engine.sleep_calls) == 1
+        assert server.engine.sleep_calls[0]["reset_connector"] is True
+
+        # Gate barrier timeout still fails closed when local salting is enabled.
+        server_barrier = _make_server()
+        server_barrier.config = cfg
+        server_barrier._admitting = 1
+        with pytest.raises(RuntimeError, match="barrier timed out"):
+            await server_barrier.abort_all_requests()
+        assert server_barrier.engine.pause_calls == 0
 
     asyncio.run(main())
 
@@ -726,5 +1052,56 @@ def test_sleep_keeps_external_kv_store_only_when_salted(rollout_mode, method, mo
 
         (call,) = server.engine.sleep_calls
         assert call.get("reset_connector", "unsupported") == expected_reset
+
+    asyncio.run(main())
+
+
+def test_local_prefix_cache_reset_drops_carried_session_pins():
+    """An abort-and-reset sync clears the local prefix cache, so carried session pins from before the reset
+    must be dropped; keep-mode pauses never call abort_all_requests(reset_prefix_cache=True) or clear_kv_cache."""
+
+    class _ResetEngine:
+        def __init__(self):
+            self.output_processor = SimpleNamespace(request_states={})
+
+        async def pause_generation(self, **kwargs):
+            pass
+
+        async def reset_prefix_cache(self, reset_connector=True):
+            return True
+
+        async def reset_mm_cache(self):
+            pass
+
+        async def reset_encoder_cache(self):
+            pass
+
+    async def main():
+        cfg = RolloutConfig(
+            name="vllm",
+            free_cache_engine=True,
+            external_kv_cache_invalidation="reset",
+            prefix_cache_salt=PrefixCacheSaltConfig(enable=True, carried_max_age=3),
+        )
+        server = _make_server()
+        server.config = cfg
+        server.engine = _ResetEngine()
+
+        assert server._session_salt_version("ep-1", 5) == 5
+        assert server._session_salt_versions["ep-1"] == 5
+
+        # abort_all_requests(reset_prefix_cache=False) preserves pins (cache not cleared).
+        await server.abort_all_requests(reset_prefix_cache=False)
+        assert server._session_salt_version("ep-1", 6) == 5
+
+        # abort_all_requests(reset_prefix_cache=True) clears local cache and drops carried pins.
+        await server.abort_all_requests(reset_prefix_cache=True)
+        assert "_session_salt_versions" not in server.__dict__
+        assert server._session_salt_version("ep-1", 6) == 6
+
+        # clear_kv_cache() also drops carried pins.
+        await server.clear_kv_cache()
+        assert "_session_salt_versions" not in server.__dict__
+        assert server._session_salt_version("ep-1", 7) == 7
 
     asyncio.run(main())

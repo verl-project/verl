@@ -95,5 +95,10 @@ RUN git clone --recursive https://github.com/verl-project/verl.git && \
 # Show install results
 RUN pip list
 
+# Let Ascend DCMI detect containers without forking during torch_npu import in Ray workers.
+# TODO: Remove this workaround once the Ascend driver includes the upstream fix.
+# https://gitcode.com/cann/driver/issues/296
+RUN touch /.dockerenv
+
 # Setting Default Commands
 CMD ["/bin/bash"]

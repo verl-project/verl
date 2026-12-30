@@ -21,7 +21,8 @@ import platform
 import re
 import signal
 import threading
-from collections.abc import Iterable, Mapping
+import traceback
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
 
@@ -32,30 +33,23 @@ from verl.utils.distributed.device import get_device_name, is_npu_available
 from verl.utils.tokenizer import get_processor_token_id
 from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest, VLLMHijack, resolve_weight_name
 from verl.workers.rollout.vllm.patch.model_patch import (
+    drop_tied_alias_updates,
     monkey_patch_compute_logits,
     patch_vllm_moe_model_weight_loader,
 )
+from verl.workers.rollout.vllm.patch.npu_patch import ascend_weight_reload
 from verl.workers.rollout.vllm.patch.quant_patch import (
     apply_vllm_quant_patches,
     configure_fp8_ignored_layers_match_mode,
     is_quantized_model,
     reset_uncalibrated_kv_cache_scales,
 )
-from verl.workers.rollout.vllm.patch.reload_patch import (
-    ascend_moe_reload,
-    drop_tied_alias_updates,
-)
-from verl.workers.rollout.vllm.patch.rocm_patch import (
-    refresh_rocm_attention_weight_caches,
-    restore_moe_expert_maps,
-)
+from verl.workers.rollout.vllm.patch.rocm_patch import rocm_weight_reload
 from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
 from verl.workers.rollout.vllm.utils.engram import (
-    extract_engram_layer_ids,
-    find_model_engram_parameters,
     has_unpreserved_device_engram_params,
     is_engram_table_param,
-    iter_engram_safetensors_batches,
+    sync_engram_weights,
 )
 from verl.workers.rollout.vllm.utils.weight_update_utils import (
     apply_buffer_updates,
@@ -70,8 +64,7 @@ VLLM_LORA_INT_ID = 123
 VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
 
-VLLM_ASCEND_REQUIRED_ENV_VARS = {"VLLM_ALL2ALL_BACKEND": "flashinfer_all2allv", "VLLM_ASCEND_ENABLE_NZ": "0"}
-_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {
@@ -165,21 +158,36 @@ def get_vision_placeholder_token_ids(processor) -> list[int]:
 
 
 @contextmanager
-def _ascend_compressed_tensors_reload(models: Iterable[torch.nn.Module], vllm_config):
-    """Restore Ascend scheme weights and scales before vLLM receives the first refit bucket."""
-    from vllm.config import set_current_vllm_config
+def _checkpoint_layout_for_bake(model: torch.nn.Module):
+    """Temporarily view PWAL-relaid-out parameters in checkpoint layout during rank_local_bake.
 
-    models = tuple(models)
-    # A CT recipe can leave individual experts unquantized.
-    with set_current_vllm_config(vllm_config), ascend_moe_reload(models):
-        for model in models:
-            for layer in model.modules():
-                adapter = getattr(layer, "quant_method", None)
-                scheme = getattr(adapter, "quant_method", None)
-                restore = getattr(scheme, "restore_weights_for_rl_loading", None)
-                if restore is not None:
-                    restore(layer)
+    No-op when ``begin_direct_reload`` is already active (colocated ``apply``) or when the model
+    has no recorded checkpoint layouts. Ensures standalone ``get_weight_ownership`` RPCs see the
+    same checkpoint layout as reload time (e.g. Ascend FusedMoE weights transposed by PWAL).
+    """
+    try:
+        from vllm.model_executor.model_loader.reload.direct import _checkpoint_views, direct_reload_active
+    except ImportError:
         yield
+        return
+
+    if direct_reload_active(model) or not hasattr(model, "_ckpt_param_names"):
+        yield
+        return
+
+    views = _checkpoint_views(model)
+    if not views:
+        yield
+        return
+
+    saved = [(t, t.data) for t, _ in views]
+    try:
+        for t, view in views:
+            t.data = view
+        yield
+    finally:
+        for t, orig in saved:
+            t.data = orig
 
 
 class vLLMColocateWorkerExtension:
@@ -228,21 +236,14 @@ class vLLMColocateWorkerExtension:
         # from the checkpoint (e.g. DeepSeek-V4) or from rollout.quantization via hf_overrides.
         nvfp4_per_token_config = None
         if is_quantized_model(vllm_config):
-            from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
-                nvfp4_per_token_quantization_config,
-            )
-
             configure_fp8_ignored_layers_match_mode(vllm_config)
             apply_vllm_quant_patches()
-            nvfp4_per_token_config = nvfp4_per_token_quantization_config(vllm_config)
+            if not is_npu_available and torch.version.hip is None:
+                from verl.workers.rollout.vllm.patch.quant_patch import (
+                    nvfp4_per_token_quantization_config,
+                )
 
-        # TODO: For ascend NPU, when the corresponding vllm-ascend version is upgraded to v0.13.0,
-        # please remove the VLLM_ASCEND_REQUIRED_ENV_VARS variable replacement action.
-        # This is only a fix for vllm version < v0.13.0.
-        if is_npu_available:
-            for k in VLLM_ASCEND_REQUIRED_ENV_VARS:
-                if k not in os.environ:
-                    os.environ[k] = VLLM_ASCEND_REQUIRED_ENV_VARS[k]
+                nvfp4_per_token_config = nvfp4_per_token_quantization_config(vllm_config)
 
         # Patch the concrete vLLM worker instead of defining ``sleep`` on the
         # extension: vLLM rejects extension attributes that overlap worker APIs.
@@ -317,7 +318,7 @@ class vLLMColocateWorkerExtension:
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
         if self._nvfp4_per_token_config is not None:
-            from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
+            from verl.workers.rollout.vllm.patch.quant_patch import (
                 attest_nvfp4_per_token_runtime,
                 clear_kv_cache,
             )
@@ -334,58 +335,49 @@ class vLLMColocateWorkerExtension:
             self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
         return self.device
 
-    def _restore_rocm_moe_expert_maps(self) -> None:
-        # The engine came up on dummy weights, whose init zeroes integer buffers on
-        # ROCm -- including the expert-parallel routing maps, which no weight stream
-        # restores. Repair them before the reload so the rollout routes correctly.
-        if torch.version.hip is not None:
-            for model in self._iter_all_models():
-                restore_moe_expert_maps(model)
-
     @contextmanager
     def _weight_reload_context(self):
-        """Bracket a full base-weight reload across IPC or in-worker pull paths.
+        """Bracket a base-weight update and report whether IPC bucket views must be copied."""
+        eplb = getattr(self.model_runner, "eplb_state", None)
+        if eplb is not None and not getattr(eplb, "static_mode", False):
+            raise NotImplementedError("Dynamic EPLB is not supported during vLLM weight reload")
 
-        Resolves ``self.device`` when unset, repairs ROCm dummy-init MoE expert
-        maps before loading, and runs platform-appropriate layout restoration
-        and post-processing once after all weights land (Ascend always uses its
-        own reload path regardless of ``VLLM_RELOAD_MODE``; other platforms use
-        vLLM's ``start_reload`` / ``finish_reload`` lifecycle).
-        """
+        from vllm.config import set_current_vllm_config
+
         device = self._ensure_device()
-        if is_npu_available:
-            vllm_config = self.model_runner.vllm_config
-            quant_config = getattr(vllm_config, "quant_config", None)
-            # Ascend registers its own CT config class under the same vLLM method name.
-            is_ascend_ct = quant_config is not None and quant_config.get_name() == "compressed-tensors"
-            reload_context = nullcontext()
-            if is_ascend_ct:
-                reload_context = _ascend_compressed_tensors_reload(self._iter_all_models(), vllm_config)
-            elif not is_quantized_model(vllm_config):
-                for model in self._iter_all_models():
-                    patch_vllm_moe_model_weight_loader(model)
-                reload_context = ascend_moe_reload(self._iter_all_models())
-            with reload_context:
-                yield
-                # Some post-load transforms are non-idempotent; run once after all weights land.
-                from vllm.model_executor.model_loader.utils import process_weights_after_loading
+        models = tuple(self._iter_all_models_with_config())
+        with set_current_vllm_config(self.model_runner.vllm_config):
+            reload_context = self._native_weight_reload(models, device)
+            if is_npu_available:
+                reload_context = ascend_weight_reload(self.model_runner, models, reload_context)
+            elif torch.version.hip is not None:
+                reload_context = rocm_weight_reload(self.model_runner, models, reload_context)
+            with reload_context as copy_views:
+                yield copy_views
 
-                for model, model_config in self._iter_all_models_with_config():
-                    process_weights_after_loading(model, model_config, device)
-            return
+    @staticmethod
+    def _should_copy_bucket_views(models) -> bool:
+        """Layerwise may retain shards after the next bucket overwrites their storage."""
+        from vllm.model_executor.model_loader.reload.direct import direct_reload_active
 
-        self._restore_rocm_moe_expert_maps()
+        # Check after start_reload because the target and MTP drafter can use different modes.
+        return any(not direct_reload_active(model) for model, _ in models)
+
+    @contextmanager
+    def _native_weight_reload(self, models, device):
+        """Share vLLM's native lifecycle across IPC and in-worker pulls."""
         from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
-        for model in self._iter_all_models():
+        for model, _ in models:
             start_reload(model)
-        yield
-        for model, model_config in self._iter_all_models_with_config():
+
+        yield self._should_copy_bucket_views(models)
+
+        for model, model_config in models:
             finish_reload(model, model_config, device)
         if is_quantized_model(self.model_runner.vllm_config):
-            for model in self._iter_all_models():
+            for model, _ in models:
                 reset_uncalibrated_kv_cache_scales(model)
-                refresh_rocm_attention_weight_caches(model)
 
     def update_weights_from_ipc(
         self,
@@ -455,40 +447,115 @@ class vLLMColocateWorkerExtension:
                 base_sync_done=base_sync_done,
             )
 
-        # Bucketed base-weight sync calls load_weights() once per partial bucket, so
-        # skip per-call completeness checks (for fused shards, tied aliases, and MTP
-        # drafters) during the transfer, including the initial base sync for LoRA.
-        skip_mtp_completeness_check = lora_weights is None and not is_quantized_model(self.model_runner.vllm_config)
-        mtp_load_context = nullcontext
-        if skip_mtp_completeness_check:
-            try:
-                from vllm.model_executor.model_loader.mtp_validation import disable_mtp_completeness_check
-            except ImportError:
-                pass  # Stock vLLM 0.34 removed the per-load check and its helper.
-            else:
-                mtp_load_context = disable_mtp_completeness_check
-
-        with nullcontext() if lora_sync else self._weight_reload_context():
-            copy_bucket_views = False
-            if not lora_sync and not is_npu_available:
-                from vllm.model_executor.model_loader.reload.direct import direct_reload_active
-
-                # Layerwise reload can retain shards past the bucket ACK. Check the actual
-                # mode after start_reload: the model and MTP drafter may differ in auto mode.
-                copy_bucket_views = not all(direct_reload_active(model) for model in self._iter_all_models())
+        reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
+        post_reload_engram = None
+        with reload_context as copy_bucket_views:
             receiver = BucketedWeightReceiver(
                 zmq_handle=self._get_zmq_handle(),
                 device=device,
                 use_shm=use_shm,
                 copy_bucket_views=copy_bucket_views,
             )
-            with mtp_load_context():
-                receiver.receive_weights(on_bucket_received=on_bucket_received)
+            receiver.receive_weights(on_bucket_received=on_bucket_received)
             if lora_weights is None:
-                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
+                post_reload_engram = self._sync_engram_weights_if_needed(
+                    received_engram_from_ipc=received_engram_from_ipc
+                )
+
+        if post_reload_engram is not None:
+            post_reload_engram()
 
         if lora_sync:
             logger.info("LoRA adapter sync, no post-process needed")
+
+    def _is_vllm_layerwise_reload(self) -> bool:
+        try:
+            from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
+        except ImportError:
+            return False
+        try:
+            from vllm.model_executor.model_loader.reload.lifecycle import reloads_directly
+        except ImportError:
+            return not bool(direct_reload_enabled())
+        return not all(reloads_directly(model) for model in self._iter_all_models())
+
+    def _get_sharded_p2p_layout(self) -> Optional[dict]:
+        """Return RolloutLayout for sharded_p2p planning, or None when EPLB disables ownership."""
+        is_layerwise = self._is_vllm_layerwise_reload()
+        try:
+            layout = self.get_weight_ownership(include_rank_local=not is_layerwise)
+        except NotImplementedError:
+            return None
+        if is_layerwise and layout is not None:
+            # Layerwise reload runs model.load_weights() on full tensors; keep EP/PP ownership
+            # filtering while stripping TP rank-local slices and forcing named_tensors wire format.
+            layout = dict(layout)
+            layout.pop("slices", None)
+            layout["wire_formats"] = ["named_tensors"]
+        return layout
+
+    def sharded_p2p_rpc(self, op: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Direct in-worker ShardedP2PCheckpointEngine RPC executed on every vLLM WorkerProc.
+
+        Returns an explicit ``{"ok": bool, ...}`` envelope so ``MultiprocExecutor.collective_rpc``
+        always drains every worker's response queue and surfaces full per-worker tracebacks.
+        """
+        try:
+            result = self._exec_sharded_p2p_rpc(op, payload or {})
+            return {"ok": True, "result": result}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("sharded_p2p_rpc(%s) failed", op)
+            return {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}",
+            }
+
+    def _exec_sharded_p2p_rpc(self, op: str, payload: dict[str, Any]) -> Any:
+        from verl.checkpoint_engine.sharded_p2p_receiver import ShardedP2PWeightReceiver
+
+        receiver: Optional[ShardedP2PWeightReceiver] = getattr(self, "_sharded_p2p_receiver", None)
+        if op in ("finalize", "close"):
+            if receiver is not None:
+                receiver.dispatch_control_op(op, payload)
+                if op == "close":
+                    self._sharded_p2p_receiver = None
+            return None
+        if receiver is None:
+            receiver = ShardedP2PWeightReceiver()
+            self._sharded_p2p_receiver = receiver
+        if op in ("prepare", "init"):
+            return receiver.dispatch_control_op(op, payload)
+        if op == "apply":
+            device = self._ensure_device()
+            received_engram = False
+
+            def on_bucket(weights: list[tuple[str, torch.Tensor]]) -> None:
+                nonlocal received_engram
+                if (
+                    self._is_engram_model
+                    and not received_engram
+                    and any(is_engram_table_param(name) for name, _ in weights)
+                ):
+                    received_engram = True
+                self._update_weights(weights, peft_config=None, base_sync_done=False)
+
+            post_reload_engram = None
+            with torch.no_grad(), self._weight_reload_context() as copy_bucket_views:
+                # Bind rollout layout inside _weight_reload_context() so rank_local_bake dry-run
+                # probes see checkpoint-layout parameter views after start_reload() (e.g. Ascend
+                # FusedMoE weights that process_weights_after_loading transposes in runtime layout).
+                receiver.bind_layout(self._get_sharded_p2p_layout)
+                receiver.apply(
+                    device=device,
+                    on_bucket=on_bucket,
+                    global_steps=payload.get("global_steps"),
+                    clone_device_views=bool(copy_bucket_views),
+                )
+                post_reload_engram = self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram)
+            if post_reload_engram is not None:
+                post_reload_engram()
+            return None
+        raise ValueError(f"Unknown sharded_p2p_rpc op: {op!r}")
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
@@ -528,8 +595,11 @@ class vLLMColocateWorkerExtension:
 
                 param_updates = rank_local_bake.apply(self.model_runner.model, plan, param_updates)
             if param_updates:
+                from verl.workers.rollout.vllm.patch.npu_patch import normalize_npu_mxfp4_weight_names
+
                 for model in self._iter_all_models():
                     model_updates = drop_tied_alias_updates(model, param_updates)
+                    model_updates = normalize_npu_mxfp4_weight_names(model, model_updates)
                     if peft_config is None:
                         model.load_weights(model_updates)
                     else:
@@ -556,7 +626,7 @@ class vLLMColocateWorkerExtension:
         trainer_rank = int(trainer_rank_base) + local_rank if trainer_rank_base is not None else local_rank
         return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
 
-    def get_weight_ownership(self) -> dict:
+    def get_weight_ownership(self, *, include_rank_local: bool = True) -> dict:
         """This worker's parallel layout and resident experts, as a ``RolloutLayout`` dict."""
         from vllm.distributed import parallel_state as ps
 
@@ -605,10 +675,11 @@ class vLLMColocateWorkerExtension:
                 ep_rank = getattr(mod, "ep_rank", None) or getattr(mgr, "ep_rank", None)
                 if ep_size is not None:
                     out["ep_size"], out["ep_rank"] = int(ep_size), int(ep_rank or 0)
-        plan = self._get_rank_local_plan()
-        if plan is not None and plan.slices:
-            out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
-            out["slices"] = plan.slices
+        if include_rank_local:
+            plan = self._get_rank_local_plan()
+            if plan is not None and plan.slices:
+                out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
+                out["slices"] = plan.slices
         return out
 
     def _get_rank_local_plan(self):
@@ -632,7 +703,12 @@ class vLLMColocateWorkerExtension:
             ):
                 from verl.workers.rollout import rank_local_bake
 
-                self._rank_local_plan = rank_local_bake.bake(self.model_runner.model, cfg.model_config.model)
+                hf_config = getattr(cfg.model_config, "hf_config", None)
+                model_type = getattr(hf_config, "model_type", None)
+                with _checkpoint_layout_for_bake(self.model_runner.model):
+                    self._rank_local_plan = rank_local_bake.bake(
+                        self.model_runner.model, cfg.model_config.model, model_type=model_type
+                    )
         return self._rank_local_plan
 
     def _has_unpreserved_device_engram(self) -> bool:
@@ -647,46 +723,33 @@ class vLLMColocateWorkerExtension:
             models_with_prefix.append((self._get_drafter_model(), "draft."))
         return has_unpreserved_device_engram_params(models_with_prefix, preserve_patterns)
 
-    def _sync_engram_weights_if_needed(self, *, received_engram_from_ipc: bool) -> None:
+    def _sync_engram_weights_if_needed(self, *, received_engram_from_ipc: bool) -> Optional[Callable[[], None]]:
         if not self._is_engram_model:
-            return
+            return None
         if received_engram_from_ipc:
             self._engram_weights_loaded = True
-            return
-
+            return None
         if self._engram_weights_loaded:
-            return
+            return None
 
-        engram_params = find_model_engram_parameters(self._iter_all_models())
-        if not engram_params:
-            return
-        self._load_engram_weights_from_safetensors(local_layer_ids=extract_engram_layer_ids(engram_params))
-
-    def _load_engram_weights_from_safetensors(
-        self,
-        local_layer_ids: Optional[set[int]] = None,
-    ) -> int:
-        vllm_config = self.model_runner.vllm_config
-        model_config = vllm_config.model_config
+        model_config = self.model_runner.vllm_config.model_config
         model_path = getattr(model_config, "model_weights", None) or model_config.model
+        loaded, post_reload = sync_engram_weights(
+            models=list(self._iter_all_models()),
+            model_path=model_path,
+            load_batch=lambda batch: self._update_weights(batch, peft_config=None, base_sync_done=False),
+        )
+        if loaded:
+            self._engram_weights_loaded = True
+            return None
+        if post_reload is None:
+            return None
 
-        loaded_count = 0
-        for batch in iter_engram_safetensors_batches(
-            model_path,
-            local_layer_ids=local_layer_ids,
-        ):
-            self._update_weights(batch, peft_config=None, base_sync_done=False)
-            loaded_count += len(batch)
+        def _finish_post_reload() -> None:
+            post_reload()
+            self._engram_weights_loaded = True
 
-        if loaded_count == 0:
-            raise RuntimeError(
-                f"Rollout model expects Engram/PLE weights, but no matching tensors were found in safetensors "
-                f"under {model_path!r}."
-            )
-
-        self._engram_weights_loaded = True
-        logger.info(f"Loaded {loaded_count} Engram/PLE tensor(s) from safetensors under {model_path!r}")
-        return loaded_count
+        return _finish_post_reload
 
 
 class SuppressSignalInThread:

@@ -549,15 +549,18 @@ def index_runs(counts: torch.Tensor, indices: torch.Tensor) -> list[list[tuple[i
 
 
 def plan_indexed_writes(
-    layout: BucketLayout, entries: list[ParamEntry], runs: list[list[tuple[int, int, int]]]
+    layout: BucketLayout | dict[str, list[ChunkSlot]],
+    entries: list[ParamEntry],
+    runs: list[list[tuple[int, int, int]]],
 ) -> list[WriteSlice]:
     """Plan writes from compact values described by :func:`index_runs`."""
+    slots_by_name = layout.slots_by_name if isinstance(layout, BucketLayout) else layout
     out: list[WriteSlice] = []
     for entry, entry_runs in zip(entries, runs, strict=True):
         isz = entry.itemsize
         for hf, value, n in entry_runs:
             dst_start, dst_end = hf * isz, (hf + n) * isz
-            for slot in layout.slots_by_name[entry.name]:
+            for slot in slots_by_name[entry.name]:
                 lo, hi = max(dst_start, slot.chunk_offset), min(dst_end, slot.end)
                 if lo >= hi:
                     continue
@@ -957,7 +960,7 @@ def merge_box_plans(plans: Iterable[dict[str, list[BoxWriteSlice]]]) -> dict[str
 
 # decoder layers only (model.layers.N, model.language_model.layers.N, language_model.model.layers.N):
 # a vision tower's encoder.layers.N is not pipeline-split with them
-_LAYER_RE = re.compile(r"(?:^|\.)(?:model|language_model)\.layers\.(\d+)\.")
+_LAYER_RE = re.compile(r"(?:^|(?:^|\.)(?:model|language_model)\.)layers\.(\d+)\.")
 _EXPERT_RE = re.compile(r"\.experts\.(\d+)\.")
 
 

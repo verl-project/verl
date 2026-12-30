@@ -4,7 +4,7 @@
 
 昇腾全面支持verl使用与开发，本文档全面介绍了如何在华为昇腾芯片NPU上使用verl。
 
-Last updated: 11/03/2026.
+Last updated: 12/22/2026.
 
 ## 目录结构
 
@@ -24,6 +24,9 @@ zh/
 - [verl on Ascend 2026Q2 roadmap](https://github.com/verl-project/verl/issues/5526) - 2026Q2 roadmap已发布
 
 ## 快速开始
+
+> SGLang 1.0.0 镜像仅支持 A3 和 A5（950）。A2（910B）请使用 `latest-vllm-910b-ubuntu`。
+> 如需使用 SGLang，请选择[包含 SGLang 0.5.10 的 verl v0.9.1 发布镜像](./get_start/dockerfile_build_guidance.rst)。
 
 - [昇腾镜像说明](./get_start/dockerfile_build_guidance.rst) - 构建并使用昇腾环境的Docker镜像  
 - [昇腾安装指南](./get_start/install_guidance.rst) - 在昇腾NPU上自定义安装verl                                                    

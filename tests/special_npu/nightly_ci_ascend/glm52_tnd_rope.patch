@@ -1,0 +1,13 @@
+diff --git a/mindspeed_bridge/models/glm_moe_dsa/modelling_glm_moe_dsa/dsa_fused.py b/mindspeed_bridge/models/glm_moe_dsa/modelling_glm_moe_dsa/dsa_fused.py
+--- a/mindspeed_bridge/models/glm_moe_dsa/modelling_glm_moe_dsa/dsa_fused.py
++++ b/mindspeed_bridge/models/glm_moe_dsa/modelling_glm_moe_dsa/dsa_fused.py
+@@ -123,3 +123,3 @@ def forward_with_scores(
+         nope_dim = self.index_head_dim - self.qk_pos_emb_head_dim
+-        q_nope, q_pe = torch.split(q, [nope_dim, self.qk_pos_emb_head_dim], dim=-1)
++        q_pe, q_nope = torch.split(q, [self.qk_pos_emb_head_dim, nope_dim], dim=-1)
+         from megatron.core.models.common.embeddings import apply_rotary_pos_emb
+@@ -149,3 +149,3 @@ def forward_with_scores(
+         nope_dim = self.index_head_dim - self.qk_pos_emb_head_dim
+-        k_nope, k_pe = torch.split(k, [nope_dim, self.qk_pos_emb_head_dim], dim=-1)
++        k_pe, k_nope = torch.split(k, [self.qk_pos_emb_head_dim, nope_dim], dim=-1)
+         cu_seqlens = get_tnd_cu_seqlens(packed_seq_params, kv=True)

@@ -360,3 +360,38 @@ def test_prompt_outer_exception_writes_failure_status(monkeypatch):
         ]
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_deterministic_sessions_are_stable_across_uids_and_distinct_across_samples(monkeypatch):
+    worker = object.__new__(_WorkerTQ)
+    config = SimpleNamespace(name="vllm", full_determinism=True, seed=42, n=5, val_kwargs=SimpleNamespace(n=1))
+    worker.config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=config))
+    requests = []
+
+    async def put(**kwargs):
+        pass
+
+    async def record(*, prompt, sampling_params, **kwargs):
+        assert prompt["priority"] == 7
+        requests.append((prompt["__request_id__"], sampling_params["seed"]))
+
+    monkeypatch.setattr(agent_loop_tq.tq, "async_kv_put", put)
+    worker._run_session = record
+    params = {"temperature": 1.0}
+
+    async def dispatch(uid, index, step=1, validate=False):
+        requests.clear()
+        await worker._run_prompt(
+            prompt={"uid": uid, "priority": 7, "__dispatch_index__": index},
+            sampling_params=params,
+            trajectory={"step": step, "validate": validate},
+        )
+        return list(requests)
+
+    first = await dispatch("uid1", 0)
+    assert len(first) == 5 and first == await dispatch("uid2", 0)
+    others = await dispatch("uid3", 1) + await dispatch("uid4", 0, step=2) + await dispatch("uid5", 0, validate=True)
+    ids, seeds = zip(*(first + others), strict=True)
+    assert len(set(ids)) == len(set(seeds)) == 16
+    assert params == {"temperature": 1.0}

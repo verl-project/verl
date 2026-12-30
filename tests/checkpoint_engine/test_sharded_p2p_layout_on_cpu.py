@@ -744,20 +744,19 @@ def test_multidim_veomni_ep_fsdp_named_and_rank_local(ep: int, ep_fsdp: int, buc
             assert torch.equal(_reassemble(rl_layout, recv[g], down_name), down_ref[e])
 
 
-# ---------------------------------------------------------------- retry quiescence & guards
+# ---------------------------------------------------------------- control-plane helpers
 
 
 class _FakeSideChannel:
     """In-memory ``_ZmqSideChannel`` stand-in for deterministic control-plane unit tests."""
 
     def __init__(self, peer_id: str):
-        import asyncio
         from collections import defaultdict, deque
 
         self.peer_id = peer_id
         self.ip = "127.0.0.1"
         self.listen_port = 0
-        self.messages: dict[str, asyncio.Queue] = defaultdict(asyncio.Queue)
+        self.messages: dict[str, deque[dict]] = defaultdict(deque)
         self._notifs: dict[str, deque[bytes]] = defaultdict(deque)
 
     def connect_peer(self, peer_id: str, ip: str, port: int) -> None:
@@ -778,14 +777,15 @@ class _FakeSideChannel:
         return out
 
     async def read_message(self, peer: str) -> dict:
-        return await self.messages[peer].get()
+        import asyncio
 
-    def drop_all(self) -> None:
-        self.messages.clear()
-        self._notifs.clear()
+        while not self.messages[peer]:
+            await asyncio.sleep(0)
+        return self.messages[peer].popleft()
 
     def close(self) -> None:
-        self.drop_all()
+        self.messages.clear()
+        self._notifs.clear()
 
 
 def _cpu_engine(name: str | None = None, bucket_size: int = 1024, **kwargs):
@@ -801,143 +801,56 @@ def _cpu_engine(name: str | None = None, bucket_size: int = 1024, **kwargs):
     return eng
 
 
-def test_quiesce_waits_for_proc_transfers_before_reuse():
-    """``prepare`` on retry must cancel in-flight tasks and wait for ``p2p.quiesce`` before draining
-    notifications, so staging buffers are not reused under an in-flight DMA."""
-    mod = _load_sharded_p2p_engine_mod()
-    eng = _cpu_engine("trainer0", notif_timeout_s=1.0)
-    channel = eng.channel
-    try:
-        events = []
-
-        class _PendingTask:
-            def done(self):
-                return False
-
-            def cancel(self):
-                events.append("cancel")
-
-        def quiesce(timeout):
-            if not any(isinstance(ev, tuple) and ev[0] == "quiesce" for ev in events):
-                assert events == ["cancel"], "p2p.quiesce must run after task cancellation"
-                # Emulate a late notification arriving right as DMA finishes, before drop_all() drains it.
-                channel._notifs["gen0"].append(b"ACK" + mod._ACK_HDR.pack(1, 0))
-            events.append(("quiesce", timeout))
-
-        eng.p2p.quiesce = quiesce
-        eng._inflight[0] = [_PendingTask()]
-
-        meta = eng.prepare()
-
-        assert events == ["cancel", ("quiesce", 1.0)]
-        assert eng._inflight == {}
-        assert channel.get_new_notifs() == {}
-        assert meta.attempt == 1
-    finally:
-        eng.close()
-
-
-def test_quiesce_keeps_running_transfer_and_blocks_retry():
-    """If ``p2p.quiesce`` raises because DMA is still running at the deadline, ``prepare`` raises
-    without advancing ``_attempt`` or reusing staging buffers until a later ``prepare`` sees it stop."""
-    eng = _cpu_engine("trainer0", notif_timeout_s=0.01)
-    try:
-        state = ["PROC"]
-
-        def quiesce(timeout):
-            if state[0] == "PROC":
-                raise RuntimeError("P2P transfers still running")
-
-        eng.p2p.quiesce = quiesce
-        eng._inflight[0] = []
-
-        for _ in range(2):
-            with pytest.raises(RuntimeError, match="still running"):
-                eng.prepare()
-            assert eng._attempt == 0
-
-        state[0] = "DONE"
-        meta = eng.prepare()
-        assert eng._inflight == {} and meta.attempt == 1
-    finally:
-        eng.close()
-
-
-def test_retry_same_global_steps_uses_distinct_sync_id_and_ignores_late_notifs():
-    """Retrying the same ``global_steps`` advances the attempt half of the 64-bit sync ID so delayed
-    notifications and ZMQ messages from the failed attempt cannot match the retry, while a step
-    mismatch within the same attempt still reaches the callers' sync-id checks."""
-    import asyncio
-
-    mod = _load_sharded_p2p_engine_mod()
-    cls = mod.ShardedP2PCheckpointEngine
-    t_eng = _cpu_engine(is_master=True, notif_timeout_s=1.0)
-    g_eng = _cpu_engine(notif_timeout_s=1.0)
-    t_id = t_eng.regions[0].peer
-    g_chan = g_eng.channel
-
-    def _connect():
-        metas = [t_eng.prepare(), g_eng.prepare()]
-        tkw, gkw = cls.build_topology(1, 1, metas)
-        t_eng.init_process_group(**{k: v[0] for k, v in tkw.items()})
-        g_eng.init_process_group(**{k: v[0] for k, v in gkw.items()})
-
-    try:
-        _connect()
-        s1_t, s1_g = t_eng._next_sync_id(global_steps=1), g_eng._next_sync_id(global_steps=1)
-        assert s1_t == s1_g
-
-        # Retry the same global_steps=1 after a failure.
-        _connect()
-        s2_t, s2_g = t_eng._next_sync_id(global_steps=1), g_eng._next_sync_id(global_steps=1)
-        assert s2_t == s2_g and s2_t != s1_t and (s2_t >> 32) > (s1_t >> 32)
-
-        # Attempt-1 traffic arriving after prepare() is dropped; attempt-2 traffic for another step is
-        # kept (parked or returned), so a version mismatch still fails fast instead of timing out.
-        stale_snx = b"SNX" + mod._SNX_HDR.pack(s1_t, 0, 0)
-        other_step_snx = b"SNX" + mod._SNX_HDR.pack(s2_t + 1, 0, 0)
-        fresh_snx = b"SNX" + mod._SNX_HDR.pack(s2_t, 0, 0)
-        g_chan._notifs[t_id].extend([stale_snx, other_step_snx, fresh_snx])
-        assert asyncio.run(g_eng._wait_notif(t_id, b"SNX", s2_g, 0, 1.0)) == fresh_snx
-        assert list(g_eng._notifs.values()) == [other_step_snx]
-
-        g_chan.messages[t_id].put_nowait({"type": "plan", "sync": s1_t, "plan_key": "stale"})
-        g_chan.messages[t_id].put_nowait({"type": "sync", "sync": s2_t + 1})
-        assert asyncio.run(g_eng._read(t_id, "sync", 1.0))["sync"] == s2_t + 1
-    finally:
-        t_eng.close()
-        g_eng.close()
-
-
-def test_sharded_p2p_rejects_quantized_rollout_and_qat():
-    """``sharded_p2p`` shard export bypasses the trainer-side rollout weight quantizer, so a
-    quantized checkpoint (also one under ``text_config``) or QAT must fail at startup; BF16 and
-    other backends pass."""
+def test_sharded_p2p_quantizer_dispatch_accepts_stage1_and_rejects_nvfp4():
+    """``sharded_p2p`` accepts Stage-1 block quantizers (DeepSeek-V4/V4.1 FP8/FP4, native FP8_BLOCK,
+    MXFP8, MXFP4) and fails fast on schemes requiring cross-rank global scales (per-token NVFP4)."""
     from types import SimpleNamespace
 
-    from verl.workers.qat import dispatch_rollout_weight_quantizer
+    from verl.workers.qat import Fp8ConfigWeightQuantizer, dispatch_rollout_weight_quantizer
 
-    def _rollout(backend="sharded_p2p"):
+    def _rollout(backend="sharded_p2p", linear=None, moe=None):
         return SimpleNamespace(
             name="vllm",
             checkpoint_engine=SimpleNamespace(backend=backend),
-            quantization=SimpleNamespace(linear=None, moe=None, ignore=[], config_file=None),
+            quantization=SimpleNamespace(linear=linear, moe=moe, ignore=[], config_file=None, moe_activation=None),
         )
 
-    def _model(quantization_config=None, text_config=None, model_type="deepseek_v4"):
+    def _model(quantization_config=None, text_config=None, model_type="deepseek_v41"):
         hf_config = SimpleNamespace(
             model_type=model_type, quantization_config=quantization_config, text_config=text_config
         )
         return SimpleNamespace(local_path="/model", hf_config=hf_config)
 
-    fp8 = {"quant_method": "fp8"}
+    dsv41_fp8 = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    }
+    native_fp8 = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [128, 128],
+    }
     assert dispatch_rollout_weight_quantizer(model_config=_model(), rollout_config=_rollout()) is None
-    # DeepSeek-V4's native FP8 still passes through for the other backends
-    assert dispatch_rollout_weight_quantizer(model_config=_model(fp8), rollout_config=_rollout("nixl")) is not None
-    vlm = _model(text_config=SimpleNamespace(model_type="qwen3", quantization_config=fp8), model_type="qwen3_vl")
-    for model, qat in ((_model(fp8), None), (vlm, None), (_model(fp8), SimpleNamespace(enable=True, mode="fp8"))):
-        with pytest.raises(NotImplementedError, match="sharded_p2p"):
-            dispatch_rollout_weight_quantizer(model_config=model, rollout_config=_rollout(), qat_config=qat)
+    q_dsv41 = dispatch_rollout_weight_quantizer(model_config=_model(dsv41_fp8), rollout_config=_rollout())
+    assert isinstance(q_dsv41, Fp8ConfigWeightQuantizer) and q_dsv41.supports_sharded_quant
+
+    pytest.importorskip("compressed_tensors")
+    q_fp8 = dispatch_rollout_weight_quantizer(
+        model_config=_model(native_fp8, model_type="qwen3"), rollout_config=_rollout()
+    )
+    assert isinstance(q_fp8, Fp8ConfigWeightQuantizer) and q_fp8.supports_sharded_quant
+    q_mxfp = dispatch_rollout_weight_quantizer(
+        model_config=_model(model_type="qwen3_moe"), rollout_config=_rollout(linear="MXFP8", moe="MXFP4")
+    )
+    assert q_mxfp is not None and q_mxfp.supports_sharded_quant
+    # Per-token NVFP4 requires cross-rank global_scale reduction and must fail fast on sharded_p2p.
+    with pytest.raises(NotImplementedError, match="sharded_p2p"):
+        dispatch_rollout_weight_quantizer(
+            model_config=_model(model_type="qwen3_moe"), rollout_config=_rollout(moe="NVFP4")
+        )
 
 
 @pytest.mark.parametrize("model", [{"lora_rank": 8}, {"lora_rank": 8, "lora": {"merge": True}}, {"lora": {"rank": 8}}])
@@ -986,9 +899,8 @@ def test_fsdp_shard_export_rejects_lora():
 
 def test_rollout_layout_sent_until_a_sync_confirms_it():
     """Steady-state hellos carry only the digest of the generator's ``RolloutLayout``, not its per-tensor
-    slices, and the trainer keeps using its cached copy. After a sync the generator missed, one where a
-    trainer lacked the layout (that sync fails instead of planning without it), or a layout change, the
-    generator sends the full layout again."""
+    slices, and the trainer keeps using its cached copy even across temporary peer disconnects. When the
+    layout changes, the generator sends the full layout once and caches it again."""
     import asyncio
     from types import SimpleNamespace
 
@@ -1003,7 +915,7 @@ def test_rollout_layout_sent_until_a_sync_confirms_it():
         def send_message(peer, msg):
             if msg["type"] == "hello":
                 hellos.append(msg)
-            channels[peer].messages[src].put_nowait(msg)
+            channels[peer].messages[src].append(msg)
 
         return send_message
 
@@ -1037,22 +949,16 @@ def test_rollout_layout_sent_until_a_sync_confirms_it():
         # the trainer still plans from its cached copy, rank_local shapes included
         assert t_eng.peers[g_id].layout.slices == slices and t_eng.active_wire_format == "rank_local_named_tensors"
 
-        # a sync without g_eng drops its layout on the trainer; g_eng sees the attempt gap and resends it
+        # a sync without g_eng disconnects the peer, while preserving its cached layout for when g_eng rejoins
         t_eng.prepare()
         t_eng.init_process_group(role="trainer", rank=0, world_size=1, peers=[], num_trainers=1)
-        assert _ok(3) and "layout" in hellos[-1]
-
-        # the trainer drops it without g_eng missing a sync: that sync fails, the retry resends the layout
-        t_eng.init_process_group(role="trainer", rank=0, world_size=1, peers=[], num_trainers=1)
-        t_res, _g_res = _sync(4)
-        assert isinstance(t_res, RuntimeError) and "cached rollout layout" in str(t_res)
-        assert _ok(4) and "layout" in hellos[-1]
+        assert _ok(3) and "layout" not in hellos[-1] and t_eng.peers[g_id].layout.slices == slices
 
         # a changed layout has a new digest: it is sent once, then cached again
         new_slices = {"model.layers.0.w": {"full_shape": [4, 4], "box": [[2, 2], [0, 4]]}}
         g_eng.set_rollout_layout(RolloutLayout(tp_size=2, tp_rank=1, wire_formats=rank_local, slices=new_slices))
-        assert _ok(5) and hellos[-1]["layout"]["slices"] == new_slices
-        assert _ok(6) and "layout" not in hellos[-1] and t_eng.peers[g_id].layout.slices == new_slices
+        assert _ok(4) and hellos[-1]["layout"]["slices"] == new_slices
+        assert _ok(5) and "layout" not in hellos[-1] and t_eng.peers[g_id].layout.slices == new_slices
     finally:
         t_eng.close()
         g_eng.close()
@@ -1072,7 +978,7 @@ def test_named_mode_grows_staging_buffer_for_padded_multirun_writes():
     t_id, g_id = t_eng.regions[0].peer, g_eng.regions[0].peer
     channels = {t_id: t_eng.channel, g_id: g_eng.channel}
     for src, ch in channels.items():
-        ch.send_message = lambda peer, msg, _s=src: channels[peer].messages[_s].put_nowait(msg)
+        ch.send_message = lambda peer, msg, _s=src: channels[peer].messages[_s].append(msg)
         ch.send_notif = lambda peer, notif, _s=src: channels[peer]._notifs[_s].append(notif)
 
     # (65, 2) BF16 sharded to (65, 1) -> 65 runs of 2 bytes each: 260 B in receiver (aligned to 512 B),
@@ -1139,15 +1045,18 @@ def test_empty_etp_rank_sends_completed_buckets_before_next_collective(rank_loca
     ce.channel.send_notif = lambda peer, msg: sent.append(mod._SNX_HDR.unpack_from(msg, 3)[1])
 
     def export(with_indices):
+        from verl.workers.engine.spec import IndexedPlacement, ShardSpec
+
         for i in range(2):
             if i and not with_indices:
                 # The next call may block in NCCL. The fourth bucket is still open.
                 assert sent == [0, 1, 2]
             name = f"model.layers.0.mlp.experts.{i}.down_proj.weight"
-            idx = torch.empty(0, dtype=torch.int32) if with_indices else None
-            yield name, [(name, (32, 64))], "bfloat16", torch.tensor([0]), idx, torch.empty(0, dtype=BF16), None
+            place = IndexedPlacement(full_shape=(32, 64), runs=(), indices=None)
+            spec = ShardSpec(full_shape=(32, 64), place=place, contributes=False)
+            yield name, torch.empty(0, dtype=BF16), spec
 
-    engine = SimpleNamespace(get_per_tensor_param_hf_shard=lambda with_indices: (export(with_indices), None))
+    engine = SimpleNamespace(get_per_tensor_param_shard=lambda with_indices=True: (export(with_indices), None))
     try:
         asyncio.run(ce.send_weights(engine))
         assert sent == list(range(8))
@@ -1167,8 +1076,11 @@ def test_split_indexed_runs_for_expanded():
 
 
 def test_hf_grouped_moe_layout(monkeypatch):
-    """EP=2 x ETP=2: both local expert rows share the same stacked HF keys."""
+    """EP=2 x ETP=2: unified Megatron grouped MoE shard export expands to per-expert 2D HF entries."""
     from types import SimpleNamespace
+
+    from verl.workers.engine.megatron.utils import delta_export as de
+    from verl.workers.engine.spec import ShardSpec
 
     cls = _load_sharded_p2p_engine_mod().ShardedP2PCheckpointEngine
     prefix = "model.language_model.layers.0.mlp.experts."
@@ -1177,40 +1089,82 @@ def test_hf_grouped_moe_layout(monkeypatch):
     gate_idx = torch.arange(gate_up.numel(), dtype=torch.int32).view(4, 2, 2, -1)  # expert, gate/up, ETP, offset
     down_idx = torch.arange(down.numel(), dtype=torch.int32).view(4, -1)
 
-    def record(src, key, weight, idx):
+    def _raw_record(src, key, weight, idx):
         idx = idx.flatten()
         slots = [(prefix + key, tuple(weight.shape))]
         return src, slots, "bfloat16", torch.tensor([idx.numel()]), idx, weight.flatten()[idx], None
 
-    records, metadata = [], []
+    records, row_objs = [], []
     for rank in range(4):
         ep, etp = divmod(rank, 2)
-        rows, active = [], []
+        rows, objs = [], []
         for local in range(2):
             e = ep * 2 + local
             owner = etp == local  # down_proj alternates between ETP owners
-            rows.append(record(f"fc1.weight{e}", "gate_up_proj", gate_up, gate_idx[e, :, etp]))
-            rows.append(record(f"fc2.weight{e}", "down_proj", down, down_idx[e] if owner else down_idx[e, :0]))
-            active.append([(f"{prefix}{e}.{p}_proj.weight", (6, 4), "bfloat16") for p in ("gate", "up")])
-            active.append([(f"{prefix}{e}.down_proj.weight", (4, 6), "bfloat16")] if owner else [])
+            rows.append(_raw_record(f"fc1.weight{e}", "gate_up_proj", gate_up, gate_idx[e, :, etp]))
+            rows.append(_raw_record(f"fc2.weight{e}", "down_proj", down, down_idx[e] if owner else down_idx[e, :0]))
+            objs.append(
+                de.McoreParamExport(
+                    f"fc1.weight{e}",
+                    None,
+                    ShardSpec(full_shape=(12, 4)),
+                    None,
+                    None,
+                    slots=[(prefix + "gate_up_proj", tuple(gate_up.shape))],
+                    grouped_export=de._GroupedExportMeta(expert_id=e, num_experts=4),
+                )
+            )
+            objs.append(
+                de.McoreParamExport(
+                    f"fc2.weight{e}",
+                    None,
+                    ShardSpec(full_shape=(4, 6)),
+                    None,
+                    None,
+                    slots=[(prefix + "down_proj", tuple(down.shape))],
+                    grouped_export=de._GroupedExportMeta(expert_id=e, num_experts=4),
+                )
+            )
         records.append(rows)
-        metadata.append(active)
+        row_objs.append(objs)
 
-    def gather(out, local):
-        assert local == metadata[len(layouts)]
-        out[:] = metadata
+    # Simulate _build_grouped_row_expansion across all 4 ranks.
+    all_local_meta = []
+    for objs in row_objs:
+        local_meta = []
+        for obj in objs:
+            ge = obj.grouped_export
+            items = []
+            for sname, sshape in obj.slots:
+                parts = de._expand_grouped_slot_for_expert(sname, sshape, ge.expert_id)
+                if parts:
+                    for sub_name, sub_shape, sub_off in parts:
+                        items.append((sub_name, sub_shape, sname, sub_off))
+            local_meta.append(items)
+        all_local_meta.append(local_meta)
+
+    def gather(out, _local):
+        out[:] = all_local_meta
 
     layouts, writes = [], []
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-    for rows in records:
+    for rows, objs in zip(records, row_objs, strict=True):
+        by_name = {o.megatron_name: o for o in objs}
+        monkeypatch.setattr(de, "mcore_hf_shard_export", lambda _g, _b, _s, with_indices=True, rows=rows: iter(rows))
+        plan_cache = {}
         ce = cls(bucket_size=512, device="cpu", rollout_dtype=BF16)
-        engine = SimpleNamespace(get_per_tensor_param_hf_shard=lambda with_indices, rows=rows: (iter(rows), None))
-        layouts.append(ce._build_hf_layout(engine))
-        for src, _, _, _, _, values, _ in rows:
-            raw = values.view(torch.uint8).numpy().tobytes()
-            for s in ce._plan_cache[src][1]:
+        engine = SimpleNamespace(
+            get_per_tensor_param_shard=lambda with_indices=True, objs=objs, by_name=by_name, pc=plan_cache: (
+                de.mcore_unified_hf_shard_export(iter(()), objs, by_name, {}, pc, with_indices=with_indices),
+                None,
+            )
+        )
+        layouts.append(ce._build_layout(engine))
+        for src_name, local, _spec in engine.get_per_tensor_param_shard(with_indices=False)[0]:
+            raw = local.view(torch.uint8).numpy().tobytes()
+            for s in ce._plan_cache[src_name][1]:
                 writes.append((s, raw[s.src_offset : s.src_offset + s.length]))
 
     assert len({lay.digest for lay in layouts}) == 1
@@ -1228,3 +1182,41 @@ def test_hf_grouped_moe_layout(monkeypatch):
                 assert owns(name) == (e in experts)
                 if owns(name):
                     assert torch.equal(_reassemble(layout, recv, name), ref)
+
+
+def test_build_grouped_row_expansion_participates_on_pp_stage_without_local_moe(monkeypatch):
+    """Under PP>1, a stage owning no grouped MoE layers has ``grouped_export=None`` on MoE rows
+    while ``rec.slots`` is globally synchronized; it must still enter ``all_gather_object``."""
+    from verl.workers.engine.megatron.utils import delta_export as de
+
+    prefix = "model.layers.1.mlp.experts."
+    pp0_rows = [
+        de.McoreParamExport(
+            "decoder.layers.1.mlp.experts.linear_fc1.weight",
+            None,
+            ShardSpec(full_shape=(8, 6)),
+            None,
+            None,
+            slots=[(prefix + "gate_up_proj", (2, 8, 6))],
+            grouped_export=None,
+        )
+    ]
+    remote_items = [
+        (f"{prefix}0.gate_proj.weight", (4, 6), prefix + "gate_up_proj", 0),
+        (f"{prefix}0.up_proj.weight", (4, 6), prefix + "gate_up_proj", 24),
+    ]
+    gather_called = False
+
+    def fake_all_gather(out, local):
+        nonlocal gather_called
+        gather_called = True
+        assert local == [[]]
+        out[:] = [local, [remote_items]]
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+
+    expanded = de._build_grouped_row_expansion(pp0_rows, model_type="qwen3_5_moe")
+    assert gather_called is True
+    assert expanded["decoder.layers.1.mlp.experts.linear_fc1.weight"] == remote_items

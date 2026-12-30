@@ -13,11 +13,7 @@
 # limitations under the License.
 
 
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as get_pkg_version
-
 from msgspec import field
-from packaging import version as vs
 
 try:
     from vllm.lora.lora_model import LoRAModel
@@ -27,14 +23,6 @@ except ImportError:
 from vllm.lora.request import LoRARequest
 from vllm.lora.utils import get_adapter_absolute_path
 from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
-
-
-def get_version(pkg: str) -> str | None:
-    """Return the installed distribution version of ``pkg``, or None if not installed."""
-    try:
-        return get_pkg_version(pkg)
-    except PackageNotFoundError:
-        return None
 
 
 class TensorLoRARequest(LoRARequest):
@@ -138,11 +126,6 @@ class VLLMHijack:
             setattr(target_cls, target_method_name, hooking_method)
 
         do_hijack(LRUCacheWorkerLoRAManager, "_load_adapter", hijack__load_adapter)
-
-
-def is_version_ge(pkg: str = "vllm", minver: str = "0.7.3"):
-    """check if the package version is greater than or equal to the minimum version"""
-    return vs.parse(get_version(pkg)) >= vs.parse(minver)
 
 
 # Whether the installed vLLM ships ``BaseLayerWithLoRA.load_weights`` (landed in
