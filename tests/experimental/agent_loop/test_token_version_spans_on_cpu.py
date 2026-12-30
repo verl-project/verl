@@ -283,6 +283,31 @@ async def test_explicit_empty_spans_preserved_over_scalar_global_steps(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_explicit_empty_spans_with_generated_tokens_not_overwritten_by_scalar(monkeypatch):
+    """An attempt with generated tokens and explicit token_version_spans=[] must keep [] and version -1."""
+    _install_async_segments(
+        monkeypatch,
+        [
+            TokenOutput(
+                token_ids=[101],
+                stop_reason="completed",
+                extra_fields={"global_steps": 5, "token_version_spans": []},
+            )
+        ],
+    )
+    client = FullyAsyncLLMServerClient(config=SimpleNamespace(), load_balancer_handle=None)
+    token_out = await client.generate(request_id="req-explicit-empty-with-token", prompt_ids=[1], sampling_params={})
+
+    assert token_out.token_ids == [101]
+    assert token_out.extra_fields["global_steps"] == 5
+    # Must stay [] rather than falling back to [(0, 1, 5)] via truthiness check.
+    assert token_out.extra_fields["token_version_spans"] == []
+
+    versions = build_token_weight_versions([token_out.extra_fields["token_version_spans"]], response_length=1)
+    assert versions.tolist() == [[-1]]
+
+
+@pytest.mark.asyncio
 async def test_single_turn_agent_loop_clips_and_shifts_token_version_spans():
     """SingleTurnAgentLoop shifts spans past CT boundary tokens, clips to response_length, and avoids mutating input."""
     raw_extra = {"global_steps": 4, "token_version_spans": [(0, 2, 2), (2, 6, 4)]}
