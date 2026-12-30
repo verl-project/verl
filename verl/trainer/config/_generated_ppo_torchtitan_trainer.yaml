@@ -418,6 +418,9 @@ actor_rollout_ref:
       transfer_backend: nixl
       bootstrap_port: null
       ib_device: null
+      deployment: replica
+      quiesce_timeout_s: 300.0
+      request_timeout_s: 1800.0
     kv_cache_pool:
       enabled: false
       extra_config: {}
@@ -843,6 +846,13 @@ reward:
         transfer_backend: nixl
         bootstrap_port: null
         ib_device: null
+        prefill_gpu_memory_utilization: null
+        decode_gpu_memory_utilization: null
+        prefill_engine_kwargs: {}
+        decode_engine_kwargs: {}
+        deployment: replica
+        quiesce_timeout_s: 300.0
+        request_timeout_s: 1800.0
   sandbox_fusion:
     _target_: verl.workers.config.SandboxFusionConfig
     url: null

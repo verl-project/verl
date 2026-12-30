@@ -30,6 +30,11 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
+from verl.workers.rollout.pd_transport import (
+    continue_pd_server_groups,
+    pause_pd_server_groups,
+    publish_pd_server_version,
+)
 from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
 
 
@@ -461,6 +466,18 @@ class RolloutPoolHandle:
     async def weight_transfer_targets(self) -> RolloutPoolTargets:
         return await self._manager.get_pool_weight_transfer_targets.remote(self.name)
 
+    async def pause_pd(self, timeout: float | None = None) -> bool:
+        """Pause a separated PD pool for a weight update; ``False`` for an ordinary pool."""
+        return await self._manager.pause_pd_pool.remote(self.name, timeout=timeout)
+
+    async def publish_pd_version(self, version: int | None) -> bool:
+        """Publish the weight version on a paused separated PD pool; ``False`` if not separated."""
+        return await self._manager.publish_pd_policy_version_pool.remote(self.name, version)
+
+    async def continue_pd(self) -> bool:
+        """Reopen a paused separated PD pool; ``False`` if the pool is not separated."""
+        return await self._manager.continue_pd_pool.remote(self.name)
+
 
 class CheckpointEngineManager:
     """Checkpoint engine manager to coordinate weight synchronization between actor and rollout replicas.
@@ -614,6 +631,86 @@ class CheckpointEngineManager:
         if pool_targets is not None:
             return pool_targets.requires_global_steps
         return any(r.config.external_kv_cache_invalidation == "salt" for r in self.replicas)
+
+    def _separated_pd_groups(self):
+        """Separated PD role handles and replicas, or ``None`` for ordinary replicas.
+
+        Only used when this manager keeps its own replica list; a rollout-pool
+        manager delegates the transaction to the ``LLMServerManager`` actor.
+        """
+        if self._rollout_pool is not None:
+            return None
+        separated = [r for r in self.replicas if hasattr(r, "get_pd_role_handles")]
+        if not separated:
+            return None
+        if len(separated) != len(self.replicas):
+            raise RuntimeError("cannot mix separated PD replicas with ordinary replicas in one weight update")
+        prefill_replicas = [r for r in separated if r.get_pd_role_handles("prefill")]
+        decode_replicas = [r for r in separated if r.get_pd_role_handles("decode")]
+        if not prefill_replicas or not decode_replicas:
+            raise RuntimeError("separated PD pool has an empty prefill or decode group")
+        prefill_handles = [h for r in prefill_replicas for h in r.get_pd_role_handles("prefill")]
+        decode_handles = [h for r in decode_replicas for h in r.get_pd_role_handles("decode")]
+        return prefill_handles, decode_handles, prefill_replicas, decode_replicas
+
+    async def _pause_pd_for_update(self) -> bool:
+        """Pause a separated PD pool before a weight update; ``False`` for ordinary replicas."""
+        if self._rollout_pool is not None:
+            return await self._rollout_pool.pause_pd()
+        groups = self._separated_pd_groups()
+        if groups is None:
+            return False
+        prefill_handles, decode_handles, prefill_replicas, _ = groups
+        timeout = float(getattr(prefill_replicas[0].config.disaggregation, "quiesce_timeout_s", 300.0))
+        await pause_pd_server_groups(prefill_handles, decode_handles, timeout)
+        return True
+
+    async def _publish_pd_version(self, paused: bool, global_steps: int | None) -> None:
+        """Publish the installed weight version while a separated PD pool is still paused."""
+        if not paused:
+            return
+        if self._rollout_pool is not None:
+            await self._rollout_pool.publish_pd_version(global_steps)
+            return
+        groups = self._separated_pd_groups()
+        prefill_handles, decode_handles, _, _ = groups
+        await publish_pd_server_version(prefill_handles, decode_handles, global_steps)
+
+    async def _continue_pd_after_update(self, paused: bool) -> None:
+        """Reopen a paused separated PD pool after weights and KV caches are restored."""
+        if not paused:
+            return
+        if self._rollout_pool is not None:
+            await self._rollout_pool.continue_pd()
+            return
+        groups = self._separated_pd_groups()
+        prefill_handles, decode_handles, _, _ = groups
+        await continue_pd_server_groups(prefill_handles, decode_handles)
+
+    async def _release_kv_cache_for_update(self) -> None:
+        """Release KV caches before a weight sync; decode before prefill for separated PD.
+
+        With a rollout-pool handle the pool method already orders the roles; with
+        an owned replica list the separated groups are ordered here. The order
+        matches :class:`vLLMPDReplica` (Mooncake consumers release first).
+        """
+        groups = self._separated_pd_groups()
+        if groups is None:
+            await self.release_kv_cache_replicas()
+            return
+        _, _, prefill_replicas, decode_replicas = groups
+        await asyncio.gather(*[r.release_kv_cache() for r in decode_replicas])
+        await asyncio.gather(*[r.release_kv_cache() for r in prefill_replicas])
+
+    async def _resume_kv_cache_for_update(self) -> None:
+        """Restore KV caches after a weight sync; prefill before decode for separated PD."""
+        groups = self._separated_pd_groups()
+        if groups is None:
+            await self.resume_kv_cache_replicas()
+            return
+        _, _, prefill_replicas, decode_replicas = groups
+        await asyncio.gather(*[r.resume_kv_cache() for r in prefill_replicas])
+        await asyncio.gather(*[r.resume_kv_cache() for r in decode_replicas])
 
     def add_replicas(self, replicas: list[RolloutReplica]):
         """Add rollout replicas to the manager for elastic scale up, will rebuild process group.
@@ -779,12 +876,15 @@ class CheckpointEngineManager:
             return {}
 
         is_colocated = bool(getattr(self.backend_cls, "is_colocated", False))
+        pd_paused = False
         if is_colocated:
             if wake_servers:
                 await asyncio.gather(*[h.wake_up.remote(tags=["weights"]) for h in wake_servers])
         else:
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
+            pd_paused = await self._pause_pd_for_update()
+            if not pd_paused:
+                await self.abort_replicas()
+            await self._release_kv_cache_for_update()
 
         n = self.actor_wg.world_size
         await asyncio.gather(
@@ -805,8 +905,12 @@ class CheckpointEngineManager:
             if wake_servers:
                 await asyncio.gather(*[h.wake_up.remote(tags=["kv_cache"]) for h in wake_servers])
         else:
-            await self.resume_kv_cache_replicas()
-            await self.resume_generation_replicas()
+            await self._resume_kv_cache_for_update()
+            if pd_paused:
+                await self._publish_pd_version(pd_paused, global_steps)
+                await self._continue_pd_after_update(pd_paused)
+            else:
+                await self.resume_generation_replicas()
         return self._merge_sync_metrics(results)
 
     async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
@@ -825,12 +929,16 @@ class CheckpointEngineManager:
                 workers.extend(replica.workers)
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
+        pd_paused = False
         if not self.backend_cls.support_publish_weights:
             # Coupled transports allocate receive buffers and start collectives in
             # build_process_group(), so preserve the original ordering: quiesce
             # rollout and release its KV cache before either of those operations.
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
+            pd_paused = await self._pause_pd_for_update()
+            if not pd_paused:
+                await self.abort_replicas()
+            await self._release_kv_cache_for_update()
+        self._pd_paused_for_update = pd_paused
 
         # 2. build process group
         self.build_process_group(rollout)
@@ -862,9 +970,12 @@ class CheckpointEngineManager:
         global_steps: int | None,
     ):
         """Install a published weight version on rollout workers."""
+        pd_paused = bool(getattr(self, "_pd_paused_for_update", False))
         if self.backend_cls.support_publish_weights:
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
+            pd_paused = await self._pause_pd_for_update()
+            if not pd_paused:
+                await self.abort_replicas()
+            await self._release_kv_cache_for_update()
 
         self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
@@ -877,8 +988,12 @@ class CheckpointEngineManager:
             *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
         )
 
-        await self.resume_kv_cache_replicas()
-        await self.resume_generation_replicas()
+        await self._resume_kv_cache_for_update()
+        if pd_paused:
+            await self._publish_pd_version(pd_paused, global_steps)
+            await self._continue_pd_after_update(pd_paused)
+        else:
+            await self.resume_generation_replicas()
         return self._merge_sync_metrics(results[: self.actor_wg.world_size])
 
 

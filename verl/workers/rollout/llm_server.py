@@ -35,6 +35,14 @@ from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.logger.logging_utils import update_prometheus_config_async
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.logger.tracking import RLInsightLogger
+from verl.workers.rollout.pd_transport import (
+    PDTransport,
+    continue_pd_server_groups,
+    pause_pd_server_groups,
+    pd_session_index_for_request,
+    publish_pd_server_version,
+    separated_pd_enabled,
+)
 from verl.workers.rollout.replica import (
     RolloutPoolTargets,
     RolloutReplica,
@@ -130,6 +138,7 @@ class LLMServerClient:
         self,
         config: DictConfig,
         load_balancer_handle: ray.actor.ActorHandle = None,
+        pd_endpoints: Optional[dict[str, list[Any]]] = None,
         **kwargs,
     ):
         """Initialize the LLMServerClient.
@@ -139,9 +148,13 @@ class LLMServerClient:
             load_balancer_handle (ray.actor.ActorHandle): the LLMServerManager
                 actor handle (hosts the load balancer). Optional; subclasses
                 that manage server routing externally can pass None.
+            pd_endpoints: Separated PD only: ``{"prefill": [PDEndpoint, ...],
+                "decode": [PDEndpoint, ...]}``. When unset the client asks the
+                manager actor for the current endpoints on first use.
         """
         self.config = config
         self._load_balancer = load_balancer_handle
+        self._pd_endpoints = pd_endpoints
         # Balancer field declarations, queried lazily once.
         self._lb_require_acquire_fields: list[str] | None = None
         self._lb_require_release_fields: list[str] | None = None
@@ -197,6 +210,17 @@ class LLMServerClient:
         Returns:
             TokenOutput | DiffusionOutput: token or diffusion output
         """
+        if separated_pd_enabled(self.config.actor_rollout_ref.rollout):
+            return await self._generate_separated_pd(
+                request_id,
+                prompt_ids=prompt_ids,
+                sampling_params=sampling_params,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+                mm_processor_kwargs=mm_processor_kwargs,
+                **kwargs,
+            )
         server_id, server = await self._acquire_server(
             request_id,
             prompt_ids=prompt_ids,
@@ -246,6 +270,66 @@ class LLMServerClient:
                 server_id,
                 request_id=request_id,
             )
+
+    async def _get_pd_endpoints(self) -> Optional[dict[str, list[Any]]]:
+        if self._pd_endpoints is None and self._load_balancer is not None:
+            self._pd_endpoints = await self._load_balancer.get_pd_endpoints.remote()
+        return self._pd_endpoints
+
+    async def _generate_separated_pd(
+        self,
+        request_id: str,
+        *,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        image_data: Optional[list[Any]] = None,
+        video_data: Optional[list[Any]] = None,
+        audio_data: Optional[list[Any]] = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> TokenOutput:
+        """One generation as a client-orchestrated P -> D pair (``deployment='separated'``).
+
+        The load balancer is bypassed: the manager hands out the prefill and decode
+        endpoint groups, and the transport pins one session to one P/D pair. The policy
+        version is read from a prefill server (published while both groups are paused);
+        a stale version marker (the weights moved on while the segment was pinned) is
+        returned as an aborted output with ``pd_stale`` set, so the fully-async client's
+        retry loop re-enters this method and re-reads the version.
+        """
+        endpoints = await self._get_pd_endpoints()
+        if not endpoints or not endpoints.get("prefill") or not endpoints.get("decode"):
+            raise RuntimeError(
+                "separated PD generation requires the manager to provide prefill and decode endpoints"
+            )
+        prefill_endpoints = endpoints["prefill"]
+        version = None
+        first_handle = prefill_endpoints[0].handle
+        if first_handle is not None:
+            state = await first_handle.pd_get_state.remote()
+            version = state.get("policy_version")
+        transport = PDTransport(prefill=prefill_endpoints, decode=endpoints["decode"])
+        disagg = self.config.actor_rollout_ref.rollout.disaggregation
+        timeout = float(getattr(disagg, "request_timeout_s", 1800.0))
+        priority = kwargs.pop("priority", 0)
+        kwargs.pop("mm_processor_output", None)
+        output = await transport.generate(
+            session_id=request_id,
+            prompt_ids=prompt_ids,
+            sampling_params=sampling_params,
+            session_index=pd_session_index_for_request(request_id),
+            policy_version=version,
+            timeout=timeout,
+            image_data=image_data,
+            video_data=video_data,
+            audio_data=audio_data,
+            mm_processor_kwargs=mm_processor_kwargs,
+            priority=priority,
+        )
+        global_steps = output.extra_fields.get("global_steps")
+        output.extra_fields.setdefault("min_global_steps", global_steps)
+        output.extra_fields.setdefault("max_global_steps", global_steps)
+        return output
 
 
 class FullyAsyncLLMServerClient(LLMServerClient):
@@ -519,6 +603,7 @@ class LLMServerManager:
             self.rollout_replica_class = get_rollout_replica_class(
                 self.rollout_config.name,
                 disaggregation_enabled=self.rollout_config.disaggregation.enabled,
+                deployment=getattr(self.rollout_config.disaggregation, "deployment", "replica"),
             )
 
         if self.rollout_config.trace.enable_otel and self.rollout_config.name != "vllm":
@@ -640,6 +725,32 @@ class LLMServerManager:
                 * rollout_config.pipeline_model_parallel_size
             )
         return world_size
+
+    @staticmethod
+    def _plan_separated_pd_replicas(rollout_config) -> tuple[int, list[str]]:
+        """Replica count and per-replica role of a separated PD pool, sized to the GPU budget.
+
+        Every prefill/decode engine is one replica holding exactly ``role_tp`` GPUs, so
+        the pool must provide exactly ``prefill_replicas * prefill_tp + decode_replicas *
+        decode_tp`` GPUs.
+        """
+        disagg = rollout_config.disaggregation
+        prefill_tp = rollout_config.tensor_model_parallel_size
+        # Inline decode_tp default: OmegaConf/Ray serialization drops dataclass methods.
+        decode_tp = (
+            disagg.decode_tensor_model_parallel_size
+            if disagg.decode_tensor_model_parallel_size is not None
+            else prefill_tp
+        )
+        total_gpus = rollout_config.n_gpus_per_node * rollout_config.nnodes
+        needed = disagg.prefill_replicas * prefill_tp + disagg.decode_replicas * decode_tp
+        if needed != total_gpus:
+            raise ValueError(
+                f"separated PD needs exactly {needed} GPUs (prefill {disagg.prefill_replicas}x{prefill_tp} + "
+                f"decode {disagg.decode_replicas}x{decode_tp}), but the pool config provides {total_gpus}"
+            )
+        roles = ["prefill"] * disagg.prefill_replicas + ["decode"] * disagg.decode_replicas
+        return len(roles), roles
 
     def _pool(self, name: str) -> RolloutPool:
         try:
@@ -798,15 +909,21 @@ class LLMServerManager:
 
         def engine_of(rollout_config) -> tuple:
             disaggregation = getattr(rollout_config, "disaggregation", None)
-            return rollout_config.name, getattr(disaggregation, "enabled", False)
+            return (
+                rollout_config.name,
+                getattr(disaggregation, "enabled", False),
+                getattr(disaggregation, "deployment", "replica"),
+            )
 
         pool_engine = engine_of(pool_rollout_config)
         manager_engine = engine_of(manager_rollout_config)
         if pool_engine != manager_engine:
             raise ValueError(
                 "The standalone pool config must launch the same kind of replica as its manager: it has "
-                f"rollout.name={pool_engine[0]!r}, disaggregation.enabled={pool_engine[1]!r}, but the manager "
-                f"launches rollout.name={manager_engine[0]!r}, disaggregation.enabled={manager_engine[1]!r}. "
+                f"rollout.name={pool_engine[0]!r}, disaggregation.enabled={pool_engine[1]!r}, "
+                f"disaggregation.deployment={pool_engine[2]!r}, but the manager "
+                f"launches rollout.name={manager_engine[0]!r}, disaggregation.enabled={manager_engine[1]!r}, "
+                f"disaggregation.deployment={manager_engine[2]!r}. "
                 "Other rollout settings, such as gpu_memory_utilization, may differ."
             )
 
@@ -850,6 +967,16 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             rollout_config = self.rollout_config
+            disagg = getattr(rollout_config, "disaggregation", None)
+            if (
+                disagg is not None
+                and getattr(disagg, "enabled", False)
+                and getattr(disagg, "deployment", "replica") == "separated"
+            ):
+                raise NotImplementedError(
+                    "rollout.disaggregation.deployment='separated' has no hybrid pool: "
+                    "its prefill/decode engines are standalone replicas on dedicated cards"
+                )
             _apply_kv_cache_pool_address(rollout_config, self.rollout_config)
             self._check_pool_absent(self.HYBRID_POOL)
             self._check_metrics_config(rollout_config)
@@ -950,8 +1077,12 @@ class LLMServerManager:
             self._check_metrics_config(rollout_config)
             self._check_standalone_topology(rollout_config, self.rollout_config)
             assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
-            replica_world_size = self.replica_world_size(rollout_config)
-            num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
+            separated_roles: list[str] | None = None
+            if separated_pd_enabled(rollout_config):
+                num_replicas, separated_roles = self._plan_separated_pd_replicas(rollout_config)
+            else:
+                replica_world_size = self.replica_world_size(rollout_config)
+                num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
             if start_rank is None:
                 first_rank = max([self._next_replica_rank, *(ranks.stop for ranks in self._reserved_ranks.values())])
             else:
@@ -966,21 +1097,41 @@ class LLMServerManager:
                 raise ValueError(
                     f"start_rank={start_rank} overlaps ranks taken by another pool: {sorted(taken_ranks)}."
                 )
-            replicas = [
-                self.rollout_replica_class(
-                    replica_rank=rank,
-                    config=rollout_config,
-                    model_config=model_config,
-                    gpus_per_node=rollout_config.n_gpus_per_node,
-                )
-                for rank in range(first_rank, first_rank + num_replicas)
-            ]
+            if separated_roles is None:
+                replicas = [
+                    self.rollout_replica_class(
+                        replica_rank=rank,
+                        config=rollout_config,
+                        model_config=model_config,
+                        gpus_per_node=rollout_config.n_gpus_per_node,
+                    )
+                    for rank in range(first_rank, first_rank + num_replicas)
+                ]
+            else:
+                # One single-role engine per replica: prefill replicas first, then decode.
+                replicas = [
+                    self.rollout_replica_class(
+                        replica_rank=first_rank + offset,
+                        config=rollout_config,
+                        model_config=model_config,
+                        gpus_per_node=rollout_config.n_gpus_per_node,
+                        role=role,
+                    )
+                    for offset, role in enumerate(separated_roles)
+                ]
             self._reserved_ranks[self.STANDALONE_POOL] = range(first_rank, first_rank + num_replicas)
 
         try:
             for replica in replicas:
                 await replica.prepare_standalone()
-            await self._launch_all([replica.launch_servers() for replica in replicas])
+            if separated_roles is None:
+                await self._launch_all([replica.launch_servers() for replica in replicas])
+            else:
+                # Launch one engine at a time: on Ascend the port reservation only probes
+                # free ranges and releases them before the engine binds, so concurrent
+                # launches on one node could otherwise pick overlapping port blocks.
+                for replica in replicas:
+                    await replica.launch_servers()
             async with self._pool_lock:
                 self._commit_pool(self.STANDALONE_POOL, replicas, rollout_config)
         except BaseException:
@@ -1044,8 +1195,28 @@ class LLMServerManager:
         """Run an async replica method on every replica of a pool."""
         await asyncio.gather(*[getattr(replica, method)(**kwargs) for replica in self._pool(name).replicas])
 
+    def _separated_pd_role_replicas(self, name: str):
+        """``(prefill_replicas, decode_replicas)`` for a separated PD pool, else ``None``."""
+        pool = self._pool(name)
+        separated = [r for r in pool.replicas if hasattr(r, "get_pd_role_handles")]
+        if not separated:
+            return None
+        if len(separated) != len(pool.replicas):
+            raise RuntimeError("cannot mix separated PD replicas with ordinary replicas in one pool")
+        prefill = [r for r in separated if r.get_pd_role_handles("prefill")]
+        decode = [r for r in separated if r.get_pd_role_handles("decode")]
+        if not prefill or not decode:
+            raise RuntimeError("separated PD pool has an empty prefill or decode group")
+        return prefill, decode
+
     async def sleep_pool(self, name: str) -> None:
         """Sleep the engines of a pool: free weight and KV cache device memory."""
+        groups = self._separated_pd_role_replicas(name)
+        if groups is not None:
+            prefill, decode = groups
+            await finish_replicas_after_drain(decode, "sleep_engines")
+            await finish_replicas_after_drain(prefill, "sleep_engines")
+            return
         await finish_replicas_after_drain(self._pool(name).replicas, "sleep_engines")
 
     async def wake_up_pool(self, name: str) -> None:
@@ -1067,11 +1238,78 @@ class LLMServerManager:
 
     async def release_kv_cache_pool(self, name: str) -> None:
         """Release only the KV cache memory of a pool, keeping its model weights in place."""
+        groups = self._separated_pd_role_replicas(name)
+        if groups is not None:
+            prefill, decode = groups
+            await finish_replicas_after_drain(decode, "release_kv_cache_engines")
+            await finish_replicas_after_drain(prefill, "release_kv_cache_engines")
+            return
         await finish_replicas_after_drain(self._pool(name).replicas, "release_kv_cache_engines")
 
     async def resume_kv_cache_pool(self, name: str) -> None:
         """Restore the KV cache memory of a pool after a weight sync."""
+        groups = self._separated_pd_role_replicas(name)
+        if groups is not None:
+            prefill, decode = groups
+            await asyncio.gather(*[replica.resume_kv_cache() for replica in prefill])
+            await asyncio.gather(*[replica.resume_kv_cache() for replica in decode])
+            return
         await self._call_pool(name, "resume_kv_cache")
+
+    async def pause_pd_pool(self, name: str, timeout: Optional[float] = None) -> bool:
+        """Pause a separated PD pool for a weight update (freeze P, drain P, quiesce D).
+
+        Returns ``False`` for an ordinary (non-separated) pool so callers can keep
+        their abort/resume path unchanged.
+        """
+        groups = self._separated_pd_role_replicas(name)
+        if groups is None:
+            return False
+        prefill, decode = groups
+        if timeout is None:
+            timeout = float(getattr(prefill[0].config.disaggregation, "quiesce_timeout_s", 300.0))
+        prefill_handles = [h for r in prefill for h in r.get_pd_role_handles("prefill")]
+        decode_handles = [h for r in decode for h in r.get_pd_role_handles("decode")]
+        await pause_pd_server_groups(prefill_handles, decode_handles, timeout)
+        return True
+
+    async def publish_pd_policy_version_pool(self, name: str, version: Optional[int]) -> bool:
+        """Publish the weight version on a paused separated PD pool."""
+        groups = self._separated_pd_role_replicas(name)
+        if groups is None:
+            return False
+        prefill, decode = groups
+        prefill_handles = [h for r in prefill for h in r.get_pd_role_handles("prefill")]
+        decode_handles = [h for r in decode for h in r.get_pd_role_handles("decode")]
+        await publish_pd_server_version(prefill_handles, decode_handles, version)
+        return True
+
+    async def continue_pd_pool(self, name: str) -> bool:
+        """Reopen a paused separated PD pool (decode first, then prefill)."""
+        groups = self._separated_pd_role_replicas(name)
+        if groups is None:
+            return False
+        prefill, decode = groups
+        prefill_handles = [h for r in prefill for h in r.get_pd_role_handles("prefill")]
+        decode_handles = [h for r in decode for h in r.get_pd_role_handles("decode")]
+        await continue_pd_server_groups(prefill_handles, decode_handles)
+        return True
+
+    async def get_pd_endpoints(self) -> dict[str, list[Any]]:
+        """Separated PD endpoint groups across the manager's pools (empty when not separated)."""
+        endpoints = [
+            endpoint
+            for pool in self._pools.values()
+            for replica in pool.replicas
+            if hasattr(replica, "get_pd_endpoints")
+            for endpoint in replica.get_pd_endpoints()
+        ]
+        if not endpoints:
+            return {}
+        return {
+            "prefill": [endpoint for endpoint in endpoints if endpoint.role == "prefill"],
+            "decode": [endpoint for endpoint in endpoints if endpoint.role == "decode"],
+        }
 
     async def get_pool_weight_transfer_targets(self, name: str) -> RolloutPoolTargets:
         """Return the rollout-side actors a weight update of a pool has to reach.

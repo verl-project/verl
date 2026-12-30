@@ -549,6 +549,19 @@ class RolloutConfig(BaseConfig):
                 f"rollout.disaggregation.enabled=True requires rollout.name in ('sglang', 'vllm'); got {self.name!r}."
             )
 
+        if self.disaggregation.enabled and getattr(self.disaggregation, "deployment", "replica") == "separated":
+            if self.name != "vllm":
+                raise ValueError(
+                    "rollout.disaggregation.deployment='separated' is only supported with "
+                    f"rollout.name='vllm'; got {self.name!r}."
+                )
+            if self.data_parallel_size != 1 or self.pipeline_model_parallel_size != 1:
+                raise ValueError(
+                    "rollout.disaggregation.deployment='separated' requires data_parallel_size=1 and "
+                    "pipeline_model_parallel_size=1 "
+                    f"(got dp={self.data_parallel_size}, pp={self.pipeline_model_parallel_size})."
+                )
+
         if isinstance(self.kv_cache_pool, dict):
             object.__setattr__(self, "kv_cache_pool", KVCachePoolConfig(**self.kv_cache_pool))
         elif not isinstance(self.kv_cache_pool, KVCachePoolConfig):

@@ -556,6 +556,15 @@ disaggregation:
   # InfiniBand device (required for mooncake over RDMA).
   ib_device: null
 
+  # PD deployment: replica (single-node P+D group) or separated (dedicated cross-card P/D pools).
+  deployment: replica
+
+  # Seconds a separated PD pool may take to quiesce before a weight update is refused.
+  quiesce_timeout_s: 300.0
+
+  # Whole-segment timeout in seconds for a client-orchestrated separated P -> D generation.
+  request_timeout_s: 1800.0
+
 # KV Cache Pool. PD builds MultiConnector (P2P + Store). Non-PD builds one Store connector.
 kv_cache_pool:
 
