@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Single-node R3 + top-k OPD | vLLM student and teacher | VeOmni (FSDP2)
-# Point AUX_MOONCAKE_CONFIG at a running standalone store's JSON. See README.md.
 set -euo pipefail
 
 # ---- user-adjustable ----
@@ -105,11 +104,10 @@ DISTILLATION=(
 AUX_REF=(
     transfer_queue.enable=True
     transfer_queue.backend.SimpleStorage.num_data_storage_units=2
-    transfer_queue.aux_output.enable_routed_experts_aux_refs=True
-    transfer_queue.aux_output.enable_teacher_topk_aux_refs=True
-    transfer_queue.aux_output.object_store=mooncake
-    "+transfer_queue.aux_output.extra_config.config_path='$store_config'"
-    +transfer_queue.aux_output.extra_config.hard_pin=True
+    aux_output.rollout.use_object_store=True
+    aux_output.teacher.use_object_store=True
+    "+aux_output.object_store_extra_config.config_path='$store_config'"
+    +aux_output.object_store_extra_config.hard_pin=True
 )
 
 TRAINER=(

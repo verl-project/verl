@@ -3,32 +3,6 @@ enable: False
 
 # Other settings use TransferQueue defaults; override them with ++transfer_queue.<key>=<value>.
 
-# Store selected vLLM outputs externally and pass references through TransferQueue.
-aux_output:
-
-  # Store rollout routing decisions. Requires routing replay, prefix caching and salt invalidation.
-  enable_routed_experts_aux_refs: false
-
-  # Store teacher log-probabilities. Requires top-k distillation and teacher prefix caching.
-  enable_teacher_topk_aux_refs: false
-
-  # Object store shared by rollout and teachers.
-  object_store: mooncake
-
-  # Backend-specific object store options.
-  # With Mooncake and kv_cache_pool enabled, set extra_config.config_path to a separate
-  # standalone-store JSON file because the KV cache pool sets MOONCAKE_CONFIG_PATH.
-  extra_config: {}
-
-  # Run-unique salt and key namespace for AuxRef writers and readers (populated at runtime; leave null).
-  aux_ref_namespace: null
-
-  # External object-store key prefixes registered for active AuxRef writers (populated at runtime; leave empty).
-  aux_ref_object_key_prefixes: []
-
-  # External object-store key prefix used to stage AuxRef payloads restored from checkpoints (populated at runtime; leave null).
-  aux_ref_restore_key_prefix: null
-
 # Pluggable storage and transport backend for TransferQueue
 backend:
 

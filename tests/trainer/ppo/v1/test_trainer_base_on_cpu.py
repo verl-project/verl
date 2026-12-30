@@ -97,9 +97,6 @@ def test_trainer_rejects_invalid_poll_interval(poll_interval):
     config.critic = {"enable": False}
     config.reward = {"reward_model": {"enable": False, "enable_resource_pool": False}}
     config.distillation = {"enabled": False}
-    config.transfer_queue = {
-        "aux_output": {"enable_routed_experts_aux_refs": False, "enable_teacher_topk_aux_refs": False}
-    }
 
     with pytest.raises(ValueError, match=r"poll_interval must be a finite number of seconds > 0"):
         _StubTrainer(config)

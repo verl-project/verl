@@ -1282,8 +1282,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
         # kv_batch_get returns only fields shared by every key in the request.
         trajectory_puts: list[tuple[list[str], TensorDict | None, list[dict]]] = []
         if retained_trajectories:
-            aux_output = self.config.transfer_queue.aux_output
-            use_aux_refs = aux_output.enable_routed_experts_aux_refs or aux_output.enable_teacher_topk_aux_refs
+            use_aux_refs = self.config.transfer_queue.aux_object_store.enable
             aux_get_kwargs = {"resolve_aux": False} if use_aux_refs else {}
             ready_fields_by_key = tq.kv_exists(
                 keys=[old_key for old_key, _, _, _ in retained_trajectories],

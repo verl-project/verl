@@ -144,13 +144,6 @@ class PPOTrainer(ABC):
 
     def __init__(self, config: DictConfig):
         self.config = config
-        aux_output = config.transfer_queue.aux_output
-        if aux_output.enable_routed_experts_aux_refs or aux_output.enable_teacher_topk_aux_refs:
-            self.aux_state = AuxTrainerState(aux_output)
-            # Cleanup may run before _setup finishes creating these resources.
-            self.actor_rollout_wg: RayWorkerGroup | None = None
-            self.checkpoint_manager: CheckpointEngineManager | None = None
-            self.teacher_model_manager: MultiTeacherModelManager | None = None
         self.checkpoint_callback = build_checkpoint_callback(config)
         self.use_critic = need_critic(self.config)
         self.use_reference_policy = need_reference_policy(self.config)
@@ -416,7 +409,7 @@ class PPOTrainer(ABC):
             # are waited for once it is loaded.
             if pending_pools:
                 ray.get(ray.wait(pending_pools, num_returns=len(pending_pools), timeout=0)[0])
-            self.checkpoint_manager = CheckpointEngineManager(
+            self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
                 config=checkpoint_engine_config,
                 actor_wg=self.actor_rollout_wg,
                 rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),

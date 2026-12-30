@@ -51,7 +51,7 @@ def tq_init(request):
     if use_aux_refs:
         pytest.importorskip("transfer_queue.aux_output")
         # Repacking and padding must never open the store.
-        store = {"object_store": "unused.Store", "extra_config": {}, "restore_key_prefix": "restore/"}
+        store = {"enable": True, "object_store": "unused.Store"}
         config = OmegaConf.create({"aux_object_store": store})
     tq.init(config)
     yield use_aux_refs
@@ -82,8 +82,7 @@ class FakeAgentLoopManager:
 def _make_dataloader_stub(global_steps: int = 8):
     """Build an actor implementation stub with the real reissue method."""
     stub = object.__new__(StreamingDataloaderAsync)
-    aux_output = {"enable_routed_experts_aux_refs": False, "enable_teacher_topk_aux_refs": False}
-    stub.config = OmegaConf.create({"transfer_queue": {"aux_output": aux_output}})
+    stub.config = OmegaConf.create({"transfer_queue": {"aux_object_store": {"enable": False}}})
     stub.global_steps = global_steps
     stub.watermark_sessions = 1024
     stub.default_rollout_n = 1
@@ -388,7 +387,7 @@ def test_pack_finished_sessions_batches_session_and_same_schema_trajectory_puts(
     monkeypatch.setattr(tq, "kv_batch_get", spy_batch_get)
     monkeypatch.setattr(tq, "kv_batch_put", spy_batch_put)
     stub = _make_dataloader_stub(global_steps=5)
-    stub.config.transfer_queue.aux_output.enable_routed_experts_aux_refs = use_aux_refs
+    stub.config.transfer_queue.aux_object_store.enable = use_aux_refs
     stub.default_rollout_n = 4
     try:
         assert stub._reissue_inflight_prompts(partition_id) == 1

@@ -1216,18 +1216,18 @@ def test_aux_reclaim_lifecycle(monkeypatch):
         "p4": {"is_prompt": True, "status": "pending", "global_steps": 4},
     }
     monkeypatch.setattr(tq, "kv_list", lambda partition_id: {partition_id: rows})
-    aux_config = SimpleNamespace(
-        enable_routed_experts_aux_refs=True,
-        enable_teacher_topk_aux_refs=True,
-        aux_ref_namespace="ns",
-        aux_ref_object_key_prefixes=["student", "teacher"],
-        aux_ref_restore_key_prefix="restore/",
+    aux_kwargs = dict(
+        rollout_uses_object_store=True,
+        teacher_uses_object_store=True,
+        namespace="ns",
+        object_key_prefixes=["student", "teacher"],
+        restore_key_prefix="restore/",
     )
 
     trainer.trainer_mode = "separate_async"
     trainer.actor_rollout_wg = SimpleNamespace(execute_func_rank_zero=lambda fn, prefixes: fn(prefixes))
     standalone = trainer.standalone_checkpoint_manager
-    state = AuxTrainerState(aux_config)
+    state = AuxTrainerState(**aux_kwargs)
     hybrid = trainer.hybrid_rollout_config
     standalone_only = HybridRolloutSwitchConfig(enable_switch=False)
     # Switching and asynchronous publication each keep one more version live for the pending prompt.
@@ -1288,6 +1288,13 @@ def test_aux_reclaim_lifecycle(monkeypatch):
         "teacher/ns%3A",
     ]
 
+    # Teacher-only storage does not depend on the rollout weight version.
+    events.clear()
+    teacher_only = dict(aux_kwargs, rollout_uses_object_store=False, object_key_prefixes=["teacher"])
+    trainer.aux_state = AuxTrainerState(**teacher_only)
+    trainer.on_init_end()
+    assert events == ["standalone_update", "hybrid_update"]
+
     # Record the wait, since submitting a flush alone cannot protect the objects from deletion.
     def ray_get(refs):
         if isinstance(refs, list):
@@ -1311,5 +1318,5 @@ def test_aux_reclaim_lifecycle(monkeypatch):
         sync_trainer.config = OmegaConf.create(
             {"actor_rollout_ref": {"rollout": {"free_cache_engine": free_cache_engine}}}
         )
-        AuxTrainerState(aux_config).maybe_reclaim(sync_trainer)
+        AuxTrainerState(**aux_kwargs).maybe_reclaim(sync_trainer)
         assert events == [*expected_flushes, "student/ns%3A0/", "teacher/ns%3A0/"]

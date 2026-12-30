@@ -78,8 +78,6 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             )
 
         super().__init__(config)
-        if self.aux_state is not None:
-            self.standalone_checkpoint_manager: CheckpointEngineManager | None = None
 
         # Hybrid replicas on the training GPUs exist only to be lent to generation
         # between steps: without enable_switch they would sleep through all
@@ -259,8 +257,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         self.standalone_checkpoint_manager.update_weights(self.global_steps)
         if self._enable_hybrid_replicas:
             self.checkpoint_manager.update_weights(self.global_steps)
-        if self.aux_state is not None:
-            # External objects for fresh or reissued prompts need the initial/restored weight version.
+        if self.aux_state is not None and self.aux_state.rollout_uses_object_store:
+            # Rollout objects use the installed weight version. Teacher objects use the dispatch step.
             self.standalone_checkpoint_manager.wait_for_weight_update()
 
     def on_train_end(self):

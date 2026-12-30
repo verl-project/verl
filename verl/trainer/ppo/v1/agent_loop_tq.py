@@ -58,7 +58,11 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         tq.init()
-        self.aux_output = self.config.transfer_queue.aux_output
+        self.rollout_uses_object_store = self.rollout_config.aux_output_role == "rollout"
+        self.teacher_uses_object_store = self.distillation_enabled and any(
+            teacher.inference.aux_output_role == "teacher"
+            for teacher in self.teacher_server_manager.teacher_model_configs.values()
+        )
         self.background_tasks = set()
 
     async def generate_sequences(self, batch: TensorDict) -> None:
@@ -217,9 +221,12 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
         await self._compute_score(outputs, kwargs=kwargs)
 
+        use_rollout_store = not validate and self.rollout_uses_object_store
+        use_teacher_store = not validate and self.teacher_uses_object_store
         teacher_kwargs = {}
-        if self.aux_output.enable_teacher_topk_aux_refs and not validate:
-            teacher_kwargs["cache_salt"] = f"{self.aux_output.aux_ref_namespace}:{int(kwargs['global_steps']) - 1}"
+        if use_teacher_store:
+            namespace = self.config.actor_rollout_ref.rollout.prefix_cache_namespace
+            teacher_kwargs["cache_salt"] = f"{namespace}:{int(kwargs['global_steps']) - 1}"
 
         final_output = outputs[-1]
         # TODO: Support output:list[AgentLoopOutput]
@@ -251,7 +258,10 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             field = output.as_dict()
-            pack_agent_aux_refs(field, output, self.aux_output, uid=uid, session_id=session_id, validate=validate)
+            if use_rollout_store:
+                assert output.aux_objects, f"Missing {tq.AUX_SLOT} in session {uid}_{session_id}"
+            if use_rollout_store or use_teacher_store:
+                pack_agent_aux_refs(field, output)
             field.update(kwargs)
             # do not store raw image/video
             field.pop("multi_modal_data", None)
