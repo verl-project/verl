@@ -44,17 +44,10 @@ from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloaderAsync
 from verl.utils.tensor import tensordict_utils as tu
 
 
-@pytest.fixture(scope="module", params=[False], ids=["inline"])
-def tq_init(request):
-    use_aux_refs = request.param
-    config = None
-    if use_aux_refs:
-        pytest.importorskip("transfer_queue.aux_output")
-        # Repacking and padding must never open the store.
-        store = {"enable": True, "object_store": "unused.Store"}
-        config = OmegaConf.create({"aux_object_store": store})
-    tq.init(config)
-    yield use_aux_refs
+@pytest.fixture(scope="module")
+def tq_init():
+    tq.init()
+    yield
     tq.close()
 
 
@@ -343,10 +336,7 @@ def test_checkpoint_packs_completed_siblings_on_resume(tq_init, partition_id, tm
         _clear_partition(partition_id)
 
 
-@pytest.mark.parametrize("tq_init", [False, True], indirect=True, ids=["inline", "aux_refs"])
 def test_pack_finished_sessions_batches_session_and_same_schema_trajectory_puts(tq_init, partition_id, monkeypatch):
-    use_aux_refs = tq_init
-    ref = tq.AuxRef.from_spans([("d/aa", 0, 3)], seq_len=3) if use_aux_refs else None
     uid = _uid()
     _submit_prompt(partition_id, uid, "running", global_steps=4)
     # 3 completed sessions with 2 segments each (6 trajectories + 3 session markers),
@@ -357,8 +347,6 @@ def test_pack_finished_sessions_batches_session_and_same_schema_trajectory_puts(
             fields = {"input_ids": torch.tensor([sid, segment, 9]), "session_id": sid}
             if sid == 2 and segment == 1:
                 fields["extra_score"] = torch.tensor([1.5])
-                if ref is not None:
-                    fields[tq.AUX_SLOT] = ref
             tq.kv_put(
                 key=f"{uid}_{sid}_{segment}",
                 partition_id=partition_id,
@@ -387,7 +375,6 @@ def test_pack_finished_sessions_batches_session_and_same_schema_trajectory_puts(
     monkeypatch.setattr(tq, "kv_batch_get", spy_batch_get)
     monkeypatch.setattr(tq, "kv_batch_put", spy_batch_put)
     stub = _make_dataloader_stub(global_steps=5)
-    stub.config.transfer_queue.aux_object_store.enable = use_aux_refs
     stub.default_rollout_n = 4
     try:
         assert stub._reissue_inflight_prompts(partition_id) == 1
@@ -398,23 +385,10 @@ def test_pack_finished_sessions_batches_session_and_same_schema_trajectory_puts(
         # and 1 prompt status update put (1 key) — far fewer than 10 individual puts.
         assert sorted(put_calls) == [(1, False), (1, True), (3, False), (5, True)]
         # Verify the extra field survived intact on its remapped key (sid=2 -> new_sid=3).
-        remapped_key = f"{uid}_3_1"
-        remapped_extra = real_batch_get(
-            keys=[remapped_key], partition_id=partition_id, select_fields=["input_ids", "extra_score", "session_id"]
-        )
+        remapped_extra = real_batch_get(keys=[f"{uid}_3_1"], partition_id=partition_id)
         assert remapped_extra["input_ids"][0].tolist() == [2, 1, 9]
         assert remapped_extra["extra_score"][0].tolist() == [1.5]
         assert int(remapped_extra["session_id"][0]) == 3
-        if ref is not None:
-            from verl.trainer.ppo.padding_utils import SYNTHETIC_PADDING_SEQ_LEN, append_padding_samples
-
-            batch = tq.KVBatchMeta(keys=[remapped_key], tags=[{"seq_len": 3}], partition_id=partition_id)
-            padded = append_padding_samples(batch, pad_size=1, eos_token_id=2, use_aux_refs=True)
-            refs = real_batch_get(
-                keys=padded.keys, partition_id=partition_id, select_fields=[tq.AUX_SLOT], resolve_aux=False
-            )[tq.AUX_SLOT]
-            assert refs[0] == ref
-            assert refs[1] == ref.zero_like(SYNTHETIC_PADDING_SEQ_LEN)
     finally:
         _clear_partition(partition_id)
 

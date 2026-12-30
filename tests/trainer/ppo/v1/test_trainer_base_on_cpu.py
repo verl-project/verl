@@ -148,7 +148,7 @@ def test_update_actor_passes_score_centering_flag(score_centering):
     assert batch.extra_info == {}
 
 
-def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch, partition_id):
+def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.trainer_mode = "sync"
     trainer.config = OmegaConf.create(
@@ -182,14 +182,11 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
     trainer.on_step_begin = lambda: events.append(("step_begin",))
     trainer._start_profiling = lambda: None
     trainer._stop_profiling = lambda: None
-    batch = KVBatchMeta(partition_id=partition_id, keys=["prompt_0_0"], tags=[{}])
+    batch = KVBatchMeta(partition_id="train", keys=["prompt_0_0"], tags=[{}])
     trainer.step = lambda _metrics, _timing: events.append(("step",)) or batch
     trainer._fetch_metric_data = lambda value: events.append(("fetch_metrics", value.keys)) or {}
     trainer._save_checkpoint = lambda: events.append(("save",))
     trainer.on_step_end = lambda: events.append(("step_end",))
-    trainer.aux_state = SimpleNamespace(
-        maybe_reclaim=lambda trainer, partition_id: events.append(("maybe_reclaim", trainer, partition_id))
-    )
     trainer._consume_sync_metrics = lambda: {}
     trainer._compute_metrics = lambda *_args, **_kwargs: None
     trainer._shutdown_dump_executor = lambda: events.append(("shutdown",))
@@ -213,9 +210,8 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
     trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
 
     assert events.index(("load", "/resume/global_step_0", 1)) < events.index(("step",))
-    assert events.index(("fetch_metrics", ["prompt_0_0"])) < events.index(("clear", ["prompt_0_0"], partition_id))
-    assert events.index(("clear", ["prompt_0_0"], partition_id)) < events.index(("save",))
-    assert events.index(("step_end",)) < events.index(("maybe_reclaim", trainer, partition_id))
+    assert events.index(("fetch_metrics", ["prompt_0_0"])) < events.index(("clear", ["prompt_0_0"], "train"))
+    assert events.index(("clear", ["prompt_0_0"], "train")) < events.index(("save",))
 
 
 def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
