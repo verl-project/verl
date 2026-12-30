@@ -25,6 +25,7 @@ import torch
 from transformers.cache_utils import Cache
 from transformers.modeling_utils import PreTrainedModel
 
+from verl.utils.distributed.device import get_vendor
 from verl.utils.tensor.model import CausalLMOutputForPPO
 from verl.workers.engine.fused_lm_head import (
     SUPPORTED_FUSED_BACKENDS,
@@ -190,6 +191,10 @@ def patch_forward_with_backends(
     model._verl_lm_head_spec = head_spec
     model._verl_fused_kernels_backend = fused_kernels_backend
     model.forward = MethodType(fused_causal_lm_forward, model)
+    if fused_kernels_backend == "tilelang" and get_vendor() == "nvidia":
+        from verl.workers.engine.fsdp.models.rope import patch_tilelang_rope
+
+        patch_tilelang_rope(model)
     print(f"Using {fused_kernels_backend.capitalize()} backend for fused kernels in {model.__class__.__name__}")
 
 
