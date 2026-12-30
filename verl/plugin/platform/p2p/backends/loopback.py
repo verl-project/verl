@@ -290,10 +290,10 @@ class LoopbackEngine(P2PEngine):
                 raise
 
     async def _run_in_pool(self, fn, *args) -> None:
-        fut = self._executor.submit(fn, *args)
         with self._lock:
+            fut = self._executor.submit(fn, *args)
             self._inflight_futs.add(fut)
-        fut.add_done_callback(lambda f: self._discard_fut(f))
+        fut.add_done_callback(self._discard_fut)
         await asyncio.wrap_future(fut)
 
     def _discard_fut(self, fut: concurrent.futures.Future) -> None:

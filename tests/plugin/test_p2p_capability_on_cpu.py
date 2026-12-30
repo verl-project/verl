@@ -24,10 +24,12 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import ctypes
 import importlib
 import sys
 import threading
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -218,6 +220,65 @@ def test_loopback_quiesce_waits_for_inflight_and_times_out_when_stuck():
     finally:
         gate.set()
         engine.close()
+
+
+def test_loopback_quiesce_observes_transfer_submitted_before_add():
+    submitted, release_submit = threading.Event(), threading.Event()
+    quiesce_finished = threading.Event()
+    future = concurrent.futures.Future()
+    failures = []
+
+    class BlockingExecutor:
+        def submit(self, fn, *args, **kwargs):
+            submitted.set()
+            if not release_submit.wait(timeout=5.0):
+                raise AssertionError("test did not release executor submit")
+            return future
+
+        def shutdown(self, wait=False):
+            pass
+
+    engine = LoopbackEngine(role="initiator")
+    engine._executor = BlockingExecutor()
+
+    def run_transfer():
+        try:
+            asyncio.run(engine._run_in_pool(lambda: None))
+        except BaseException as exc:
+            failures.append(exc)
+
+    def run_quiesce():
+        try:
+            engine.quiesce(timeout=5.0)
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            quiesce_finished.set()
+
+    worker = threading.Thread(target=run_transfer)
+    worker.start()
+    quiescer = None
+    try:
+        assert submitted.wait(timeout=1.0)
+        quiescer = threading.Thread(target=run_quiesce)
+        quiescer.start()
+        assert not quiesce_finished.wait(timeout=0.05), "quiesce returned before the in-flight transfer was registered"
+        release_submit.set()
+        deadline = time.monotonic() + 1.0
+        while not engine._inflight_futs and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not quiesce_finished.is_set(), "quiesce returned while the transfer was still running"
+        future.set_result(None)
+    finally:
+        release_submit.set()
+        if not future.done():
+            future.set_result(None)
+        worker.join(timeout=2.0)
+        if quiescer is not None:
+            quiescer.join(timeout=2.0)
+        engine.close()
+    assert quiesce_finished.is_set()
+    assert not failures
 
 
 def test_registry_resolution_and_platform_hooks(monkeypatch):
