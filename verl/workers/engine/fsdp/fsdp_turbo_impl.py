@@ -37,11 +37,8 @@ def _has_safetensors(path):
     )
 
 
-def _streaming_enabled(model_type):
-    value = os.getenv("VERL_FSDP_TURBO_STREAMING_LOAD")
-    if value is None and model_type == "deepseek_v4":
-        value = os.getenv("VERL_DSV4_STREAMING_LOAD")
-    return value is None or value.strip().lower() in ("1", "true", "yes", "on")
+def _streaming_enabled():
+    return os.getenv("VERL_FSDP_TURBO_STREAMING_LOAD", "1").strip().lower() in ("1", "true", "yes", "on")
 
 
 class _Float32Projection(torch.overrides.TorchFunctionMode):
@@ -184,7 +181,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         # Resolve once so meta initialization and post-sharding loading use the same model class.
         self._streaming_loader = None
-        if not self._freeze_vocab and not self._is_lora and _streaming_enabled(self.model_config.hf_config.model_type):
+        if not self._freeze_vocab and not self._is_lora and _streaming_enabled():
             candidate = model_cls or get_model_by_name(self.model_config.hf_config.model_type)
             loader = getattr(candidate, "load_checkpoint_to_local_shards", None)
             if callable(loader) and _has_safetensors(self.model_config.local_path):
