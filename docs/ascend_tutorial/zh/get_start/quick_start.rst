@@ -40,7 +40,7 @@
 配置提示：
 
 - 默认配置：示例脚本均使用 Qwen3-0.6B 模型和 GSM8K 数据集。
-- 硬件适配：将 ``NDEVICES_PER_NODE`` 设为实际可见的逻辑 NPU 设备数，脚本会传给共用的 ``trainer.n_gpus_per_node`` 参数。8 张双 Die A3 卡对应 16 个设备，4 张对应 8 个。请结合 ``npu-smi info`` 和 ``ASCEND_RT_VISIBLE_DEVICES`` 核对实际数量。注意：vLLM 组合脚本使用全部可见设备，FSDP2 + SGLang 脚本按该值派生设备列表，单卡或小规格节点上的运行方法见下文"单卡或小规格节点运行"章节；Megatron + SGLang 脚本仍固定 ``export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7``，设备数不是 8 时需先改这一行，再设置 ``NDEVICES_PER_NODE``。
+- 硬件适配：将 ``NDEVICES_PER_NODE`` 设为实际可见的逻辑 NPU 设备数，脚本会传给共用的 ``trainer.n_gpus_per_node`` 参数。8 张双 Die A3 卡对应 16 个设备，4 张对应 8 个。请结合 ``npu-smi info`` 和 ``ASCEND_RT_VISIBLE_DEVICES`` 核对实际数量。注意：vLLM 组合脚本使用全部可见设备，FSDP2 + SGLang 脚本按该值派生设备列表（脚本会自行导出设备 ``0`` 到 ``N-1`` 的 ``ASCEND_RT_VISIBLE_DEVICES``，事先设置的列表不会保留；要使用其他设备，需改这一行），单卡或小规格节点上的运行方法见下文"单卡或小规格节点运行"章节；Megatron + SGLang 脚本仍固定 ``export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7``，设备数不是 8 时需先改这一行，再设置 ``NDEVICES_PER_NODE``。
 
 环境准备
 ~~~~~~~~~~~~~~~
