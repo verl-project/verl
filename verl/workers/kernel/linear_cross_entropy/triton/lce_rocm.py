@@ -49,21 +49,15 @@ import triton
 from triton import knobs
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.language.core import builtin
 
 LOG2E = gl.constexpr(1.4426950408889634)
 LN2 = gl.constexpr(0.6931471805599453)
 # Additive logit penalty for padded vocab columns (finite so that 0 * penalty == 0).
 MASK_PENALTY = gl.constexpr(-1.0e30)
 
-
-@builtin
-def _reinterpret(desc, dtype, shape, layout, _semantic=None):
-    """View a shared memory descriptor with another dtype / shape / layout. The method is public in
-    Triton 3.9 (``reinterpret``); earlier releases only have it as ``_reinterpret``."""
-    fn = desc.reinterpret if hasattr(desc, "reinterpret") else desc._reinterpret
-    return fn(dtype, shape, layout, _semantic=_semantic)
-
+# Triton 3.9 renamed ``shared_memory_descriptor._reinterpret`` to ``reinterpret``; the arguments are the same.
+_SMEM = gl.shared_memory_descriptor
+_reinterpret = _SMEM.reinterpret if hasattr(_SMEM, "reinterpret") else _SMEM._reinterpret
 
 # ----------------------------------------------------------------------------------------------
 # Tunables
