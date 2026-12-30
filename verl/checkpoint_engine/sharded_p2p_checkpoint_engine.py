@@ -69,7 +69,6 @@ from verl.checkpoint_engine.sharded_p2p_layout import (
     align_up,
     contribution_ranges,
     expand_fused_moe_entry,
-    expand_fused_moe_shards,
     local_entry,
     local_shapes_key,
     merge_box_plans,
@@ -875,7 +874,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         gen, _ = fn(with_indices=with_indices) if self._accepts_kwarg(fn, "with_indices") else fn()
         quantizer = getattr(engine, "_rollout_weight_quantizer", None)
         if quantizer is not None:
-            gen = expand_fused_moe_shards(gen, self._model_type(engine))
             qfn = quantizer.quantize_shards
             if meta_only and self._accepts_kwarg(qfn, "meta_only"):
                 gen = qfn(gen, meta_only=True)

@@ -93,8 +93,7 @@ class LoopbackEngine(P2PEngine):
         **options,
     ):
         super().__init__(role=role, device=device, **options)
-        raw_host = host or os.environ.get("VERL_P2P_HOST", "127.0.0.1")
-        self.host = raw_host.strip("[]")
+        self.host = host or os.environ.get("VERL_P2P_HOST", "127.0.0.1")
         self.mems: list[_LoopbackMem] = []
         self._lock = threading.Lock()
         self._server: Optional[socket.socket] = None
@@ -106,17 +105,14 @@ class LoopbackEngine(P2PEngine):
         self._inflight_futs: set[concurrent.futures.Future] = set()
         self._instance_nonce = f"{os.getpid()}-{id(self):x}"
         if role == "target":
-            family, socktype, proto, _, sockaddr = socket.getaddrinfo(self.host, port, type=socket.SOCK_STREAM)[0]
-            self._server = socket.socket(family, socktype, proto)
+            self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._server.bind(sockaddr)
+            self._server.bind((self.host, port))
             self._server.listen(64)
-            bound_host, bound_port = self._server.getsockname()[:2]
-            self.name = f"[{bound_host}]:{bound_port}" if ":" in bound_host else f"{bound_host}:{bound_port}"
+            self.name = "{}:{}".format(*self._server.getsockname())
             threading.Thread(target=self._serve, name="verl-p2p-loopback", daemon=True).start()
         else:
-            host_fmt = f"[{self.host}]" if ":" in self.host else self.host
-            self.name = f"{host_fmt}:0-{self._instance_nonce}"
+            self.name = f"{self.host}:0-{self._instance_nonce}"
 
     # -- target side -------------------------------------------------------------------------
 
@@ -234,9 +230,7 @@ class LoopbackEngine(P2PEngine):
             sock = self._clients.get(peer)
             lock = self._client_locks.setdefault(peer, threading.Lock())
         if sock is None:
-            host_part, port_part = peer.rsplit(":", 1)
-            host = host_part.strip("[]")
-            port = int(port_part.split("-", 1)[0])
+            host, port = peer.split(":")[0], int(peer.split(":")[1].split("-")[0])
             if port == 0:
                 raise RuntimeError(f"peer {peer} never bound a port; it was built as an initiator")
             sock = socket.create_connection((host, port))
