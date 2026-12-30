@@ -4,9 +4,14 @@
 
 - verl is maintained by the [verl community](https://github.com/verl-project/verl).
 
+- Ascend verl images
+
+    - [Latest daily builds](https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:latest-)
+    - [Nightly builds by date](https://quay.io/repository/ascend/verl?tab=tags&filter_tag_name=like:nightly-) (retained for 30 days)
+    - [All tags, including releases](https://quay.io/repository/ascend/verl?tab=tags)
+
 - Where to get help
 
-    - [Ascend verl Image Registry](https://quay.io/repository/ascend/verl?tab=tags&tag=latest)
     - [verl Documentation](https://verl.readthedocs.io/en/latest/)
     - [Ascend Tutorial](https://github.com/verl-project/verl/tree/main/docs/ascend_tutorial)
     - [Issue Tracker](https://github.com/verl-project/verl/issues)
@@ -17,7 +22,7 @@
 
 verl (Volcano Engine Reinforcement Learning for LLMs) is a flexible, efficient, and production-ready reinforcement learning training library for large language models. The Huawei Ascend container images provide evaluation environments for running verl on Huawei Ascend A2, A3, and A5 hardware.
 
-A2/A3/A5 images are hosted at [quay.io/ascend/verl](https://quay.io/repository/ascend/verl?tab=tags&tag=latest).
+A2/A3/A5 images are hosted at `quay.io/ascend/verl`.
 
 ---
 

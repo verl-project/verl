@@ -1,0 +1,436 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 920" width="1600" height="920">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .sec-title { font-size: 14px; font-weight: 700; letter-spacing: 0.7px; fill: #0072B2; }
+      .sec-title-orange { font-size: 13px; font-weight: 700; letter-spacing: 0.6px; fill: #E69F00; }
+      .box-title-blue { font-size: 15px; font-weight: 700; fill: #0072B2; }
+      .box-title-green { font-size: 15px; font-weight: 700; fill: #009E73; }
+      .box-title-dark { font-size: 14px; font-weight: 700; fill: #333333; }
+      .text-main { font-size: 13px; font-weight: 600; fill: #333333; }
+      .text-sub { font-size: 11.5px; font-weight: 400; fill: #666666; }
+      .text-code { font-size: 12.5px; font-weight: 600; fill: #333333; }
+      .text-alert { font-size: 11.5px; font-weight: 700; fill: #D55E00; }
+      .text-blue { font-size: 12.5px; font-weight: 700; fill: #0072B2; }
+      .step-text { font-size: 11.5px; font-weight: 600; fill: #333333; }
+    </style>
+
+    <!-- Arrow markers -->
+    <marker id="arrow-dark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#4D4D4D"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 9.2 5 L 0 9 z" fill="#0072B2"/>
+    </marker>
+    <marker id="arrow-blue-sm" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#0072B2"/>
+    </marker>
+    <marker id="arrow-grey-sm" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#4D4D4D"/>
+    </marker>
+  </defs>
+
+  <!-- Pure White Canvas -->
+  <rect x="0" y="0" width="1600" height="920" fill="#FFFFFF"/>
+
+  <!-- ====================================================================== -->
+  <!-- TOP CONTROL PLANE                                                      -->
+  <!-- ====================================================================== -->
+  <rect x="20" y="16" width="1560" height="156" rx="10" fill="#F7F7F7" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="800" y="39" text-anchor="middle" class="font sec-title">UNIFIED DIRECT CONTROL PLANE</text>
+  <line x1="40" y1="48" x2="1560" y2="48" stroke="#CCCCCC" stroke-width="1"/>
+
+  <!-- Manager Box -->
+  <rect x="440" y="58" width="720" height="42" rx="8" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+  <text x="800" y="84" text-anchor="middle" class="mono" font-size="15" font-weight="700" fill="#333333">CheckpointEngineManager._update_weights_direct_sharded_p2p()</text>
+
+  <!-- Left Branch (Trainers RPC) -->
+  <path d="M 650 100 L 650 132 L 70 132" fill="none" stroke="#4D4D4D" stroke-width="1.8" marker-end="url(#arrow-dark)"/>
+  <text x="360" y="123" text-anchor="middle" class="font text-main">RayWorkerGroup RPC (prepare / init / update_weights / finalize)</text>
+  <text x="360" y="152" text-anchor="middle" class="font text-sub">Trainer Workers (FSDP / VeOmni / Megatron)</text>
+
+  <!-- Right Branch (Rollout RPC) -->
+  <path d="M 950 100 L 950 132 L 1530 132" fill="none" stroke="#4D4D4D" stroke-width="1.8" marker-end="url(#arrow-dark)"/>
+  <text x="1240" y="123" text-anchor="middle" class="font text-main">RolloutPoolHandle → vLLMHttpServer._dispatch_sharded_p2p()</text>
+  <text x="1240" y="152" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#666666">collective_rpc("sharded_p2p_rpc", op ∈ {prepare, init, apply, finalize})</text>
+
+  <!-- Center label -->
+  <text x="800" y="136" text-anchor="middle" class="font text-sub">Shared Orchestration</text>
+
+  <!-- ====================================================================== -->
+  <!-- LEFT PANEL: MODE A — COLOCATED / HYBRID                                -->
+  <!-- ====================================================================== -->
+  <rect x="20" y="190" width="765" height="630" rx="10" fill="#F7F7F7" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="402.5" y="218" text-anchor="middle" class="font sec-title">MODE A: COLOCATED / HYBRID (2 PROCS / DEVICE, ZERO SERVERADAPTER, ZERO IPC HOP)</text>
+  <line x1="36" y1="228" x2="769" y2="228" stroke="#CCCCCC" stroke-width="1"/>
+
+  <!-- Shared Device Dashed Container -->
+  <rect x="38" y="244" width="729" height="466" rx="10" fill="#FFFFFF" stroke="#999999" stroke-width="1.4" stroke-dasharray="6,4"/>
+  <text x="402.5" y="270" text-anchor="middle" class="font box-title-dark">Shared GPU / NPU Device i (Actor + Rollout)</text>
+
+  <!-- Proc 1: ActorRolloutRefWorker -->
+  <rect x="58" y="288" width="268" height="402" rx="9" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+  <text x="192" y="314" text-anchor="middle" class="font box-title-blue">Proc 1: ActorRolloutRefWorker</text>
+
+  <!-- Sub-box 1a: Model Engine -->
+  <rect x="74" y="328" width="236" height="176" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="192" y="350" text-anchor="middle" class="font text-main">Model Engine</text>
+  <text x="192" y="368" text-anchor="middle" class="font text-sub">(FSDP / VeOmni / Megatron)</text>
+
+  <!-- Monochrome Sharded Tensor Grid Thumbnail -->
+  <g transform="translate(106, 382)">
+    <rect x="0" y="0" width="172" height="58" rx="4" fill="#F7F7F7" stroke="#CCCCCC" stroke-width="1"/>
+    <!-- 4x2 sharded blocks -->
+    <rect x="10" y="9" width="34" height="17" rx="2" fill="#0072B2"/>
+    <rect x="50" y="9" width="34" height="17" rx="2" fill="#D8D8D8"/>
+    <rect x="90" y="9" width="34" height="17" rx="2" fill="#D8D8D8"/>
+    <rect x="130" y="9" width="34" height="17" rx="2" fill="#D8D8D8"/>
+    <rect x="10" y="32" width="34" height="17" rx="2" fill="#0072B2"/>
+    <rect x="50" y="32" width="34" height="17" rx="2" fill="#D8D8D8"/>
+    <rect x="90" y="32" width="34" height="17" rx="2" fill="#D8D8D8"/>
+    <rect x="130" y="32" width="34" height="17" rx="2" fill="#D8D8D8"/>
+  </g>
+  <text x="192" y="462" text-anchor="middle" class="font text-main">Local Shard Export</text>
+  <text x="192" y="480" text-anchor="middle" class="font text-sub">(No Trainer All-Gather)</text>
+
+  <!-- Down arrow between sub-box 1a and 1b -->
+  <line x1="192" y1="504" x2="192" y2="520" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+  <!-- Sub-box 1b: Trainer ShardedP2P CE -->
+  <rect x="74" y="524" width="236" height="150" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="192" y="546" text-anchor="middle" class="font text-main">Trainer ShardedP2P CE</text>
+  <text x="192" y="563" text-anchor="middle" class="font text-sub">(Sender — Double-Buffer Ring)</text>
+
+  <!-- Ring NB=2 Thumbnail -->
+  <g transform="translate(118, 574)">
+    <circle cx="24" cy="22" r="20" fill="#FFFFFF" stroke="#333333" stroke-width="1.6"/>
+    <circle cx="17" cy="15" r="4.2" fill="#0072B2"/>
+    <circle cx="31" cy="15" r="4.2" fill="#0072B2"/>
+    <circle cx="17" cy="29" r="4.2" fill="#CCCCCC"/>
+    <circle cx="31" cy="29" r="4.2" fill="#CCCCCC"/>
+    <text x="58" y="27" class="mono" font-size="13" font-weight="700" fill="#333333">NB = 2</text>
+  </g>
+  <text x="192" y="642" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#4D4D4D">ephemeral_buffers=True</text>
+  <text x="192" y="660" text-anchor="middle" class="font text-sub">(CUDA/NIXL; persistent on HIXL)</text>
+
+  <!-- Between Proc 1 and Proc 2: Data & Control Arrows -->
+  <line x1="330" y1="448" x2="474" y2="448" stroke="#0072B2" stroke-width="3.2" marker-end="url(#arrow-blue)"/>
+  <text x="402.5" y="422" text-anchor="middle" class="font text-blue">1-Sided P2P WRITE</text>
+  <text x="402.5" y="438" text-anchor="middle" class="font text-blue">(NIXL / HIXL)</text>
+
+  <line x1="334" y1="538" x2="470" y2="538" stroke="#4D4D4D" stroke-width="1.8" stroke-dasharray="6,4" marker-start="url(#arrow-dark)" marker-end="url(#arrow-dark)"/>
+  <text x="402.5" y="562" text-anchor="middle" class="font text-main">ZMQ Control Plane</text>
+  <text x="402.5" y="579" text-anchor="middle" class="mono" font-size="11" fill="#666666">(hello / sync /</text>
+  <text x="402.5" y="594" text-anchor="middle" class="mono" font-size="11" fill="#666666">SNX / ACK)</text>
+
+  <!-- Proc 2: vLLM WorkerProc -->
+  <rect x="480" y="288" width="268" height="402" rx="9" fill="#FFFFFF" stroke="#009E73" stroke-width="2"/>
+  <text x="614" y="314" text-anchor="middle" class="font box-title-green">Proc 2: vLLM WorkerProc</text>
+
+  <!-- Sub-box 2a: Receiver + rank_local_bake -->
+  <rect x="496" y="328" width="236" height="236" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="614" y="350" text-anchor="middle" class="font text-main">ShardedP2PWeightReceiver</text>
+  <text x="614" y="367" text-anchor="middle" class="font text-sub">(Recv Staging Ring, NB = 2)</text>
+  <line x1="510" y1="378" x2="718" y2="378" stroke="#CCCCCC" stroke-width="1" stroke-dasharray="4,3"/>
+  <text x="614" y="399" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#333333">receive_buckets(on_bucket)</text>
+  <text x="614" y="417" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#333333">→ rank_local_bake.apply()</text>
+
+  <!-- Two-tone Box-Slice Scatter Thumbnail -->
+  <g transform="translate(524, 432)">
+    <rect x="0" y="0" width="180" height="82" rx="4" fill="#F7F7F7" stroke="#CCCCCC" stroke-width="1"/>
+    <!-- TP slice matrix -->
+    <rect x="12" y="10" width="20" height="17" rx="1.5" fill="#0072B2"/>
+    <rect x="36" y="10" width="20" height="17" rx="1.5" fill="#0072B2"/>
+    <rect x="12" y="32" width="20" height="17" rx="1.5" fill="#0072B2"/>
+    <rect x="36" y="32" width="20" height="17" rx="1.5" fill="#0072B2"/>
+    <rect x="12" y="54" width="20" height="17" rx="1.5" fill="#0072B2"/>
+    <rect x="36" y="54" width="20" height="17" rx="1.5" fill="#0072B2"/>
+
+    <rect x="64" y="10" width="19" height="17" rx="1.5" fill="#BDD7EE"/>
+    <rect x="86" y="10" width="19" height="17" rx="1.5" fill="#BDD7EE"/>
+    <rect x="108" y="10" width="19" height="17" rx="1.5" fill="#BDD7EE"/>
+    <rect x="64" y="32" width="19" height="17" rx="1.5" fill="#BDD7EE"/>
+    <rect x="86" y="32" width="19" height="17" rx="1.5" fill="#BDD7EE"/>
+    <rect x="108" y="32" width="19" height="17" rx="1.5" fill="#BDD7EE"/>
+    <rect x="64" y="54" width="19" height="17" rx="1.5" fill="#BDD7EE"/>
+    <rect x="86" y="54" width="19" height="17" rx="1.5" fill="#BDD7EE"/>
+    <rect x="108" y="54" width="19" height="17" rx="1.5" fill="#BDD7EE"/>
+
+    <rect x="135" y="10" width="15" height="17" rx="1.5" fill="#D4D4D4"/>
+    <rect x="153" y="10" width="15" height="17" rx="1.5" fill="#D4D4D4"/>
+    <rect x="135" y="32" width="15" height="17" rx="1.5" fill="#D4D4D4"/>
+    <rect x="153" y="32" width="15" height="17" rx="1.5" fill="#D4D4D4"/>
+    <rect x="135" y="54" width="15" height="17" rx="1.5" fill="#D4D4D4"/>
+    <rect x="153" y="54" width="15" height="17" rx="1.5" fill="#D4D4D4"/>
+  </g>
+  <text x="614" y="546" text-anchor="middle" class="font text-sub">Direct as_strided().copy_() scatter</text>
+
+  <!-- Down arrow -->
+  <line x1="614" y1="564" x2="614" y2="579" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+  <!-- Sub-box 2b: vLLM Model Parameters -->
+  <rect x="496" y="584" width="236" height="90" rx="7" fill="#FFFFFF" stroke="#009E73" stroke-width="1.4"/>
+  <text x="614" y="608" text-anchor="middle" class="font box-title-green" font-size="14">vLLM Model Parameters (HBM)</text>
+  <text x="614" y="630" text-anchor="middle" class="font text-main">Checkpoint-Layout Views</text>
+  <text x="614" y="648" text-anchor="middle" class="font text-sub">(PWAL-Safe Direct Reload)</text>
+
+  <!-- Mode A: 6-step Lifecycle Strip -->
+  <g transform="translate(38, 728)">
+    <!-- 6 boxes of width 108, gap 16 -->
+    <rect x="0" y="0" width="108" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="54" y="28" text-anchor="middle" class="font step-text">1. resume_</text>
+    <text x="54" y="45" text-anchor="middle" class="font step-text">weights</text>
+
+    <line x1="108" y1="33" x2="122" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="124" y="0" width="108" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="178" y="28" text-anchor="middle" class="font step-text">2. prepare /</text>
+    <text x="178" y="45" text-anchor="middle" class="font step-text">topo</text>
+
+    <line x1="232" y1="33" x2="246" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="248" y="0" width="108" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="302" y="37" text-anchor="middle" class="font step-text">3. init</text>
+
+    <line x1="356" y1="33" x2="370" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="372" y="0" width="108" height="66" rx="7" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.4"/>
+    <text x="426" y="28" text-anchor="middle" class="font step-text" fill="#0072B2">4. send ||</text>
+    <text x="426" y="45" text-anchor="middle" class="font step-text" fill="#0072B2">apply</text>
+
+    <line x1="480" y1="33" x2="494" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="496" y="0" width="108" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="550" y="28" text-anchor="middle" class="font step-text">5. finalize</text>
+    <text x="550" y="45" text-anchor="middle" class="font step-text">(T → R)</text>
+
+    <line x1="604" y1="33" x2="618" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="620" y="0" width="109" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="674.5" y="28" text-anchor="middle" class="font step-text">6. resume_kv</text>
+    <text x="674.5" y="45" text-anchor="middle" class="font step-text">+ clear_kv</text>
+  </g>
+
+  <!-- ====================================================================== -->
+  <!-- RIGHT PANEL: MODE B — STANDALONE / SEPARATE ASYNC                      -->
+  <!-- ====================================================================== -->
+  <rect x="805" y="190" width="775" height="630" rx="10" fill="#F7F7F7" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="1192.5" y="218" text-anchor="middle" class="font sec-title">MODE B: STANDALONE / SEPARATE ASYNC (CROSS-NODE, ZERO CEWORKER)</text>
+  <line x1="821" y1="228" x2="1564" y2="228" stroke="#CCCCCC" stroke-width="1"/>
+
+  <!-- Legacy Comparison Strip -->
+  <rect x="823" y="242" width="739" height="86" rx="8" fill="#FFFFFF" stroke="#E69F00" stroke-width="1.6" stroke-dasharray="6,4"/>
+  <text x="1192.5" y="263" text-anchor="middle" class="font sec-title-orange">LEGACY NCCL / HCCL PATH (CEWORKERS = R)</text>
+  <text x="1192.5" y="288" text-anchor="middle" class="font text-main">[Trainers 0..T-1]  →  all_gather  →  [Rank 0]  →  1-Root Broadcast  →  [R × CEWorker]  →  IPC  →  [R × vLLM WorkerProc]</text>
+  <text x="1120" y="312" text-anchor="middle" class="font text-alert">▲ Single-Root Broadcast Bottleneck + Extra R CEWorker Actors</text>
+
+  <!-- Direct Sharded P2P Cross-Node Architecture -->
+  <!-- Left Column: Trainer Nodes -->
+  <rect x="823" y="344" width="218" height="366" rx="9" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.8"/>
+  <text x="932" y="369" text-anchor="middle" class="font box-title-blue" font-size="14">Trainer Nodes</text>
+  <text x="932" y="387" text-anchor="middle" class="font text-sub">(T GPUs / NPUs)</text>
+
+  <!-- Trainer Rank 0 -->
+  <rect x="836" y="402" width="192" height="76" rx="6" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.3"/>
+  <g transform="translate(845, 417)">
+    <rect x="0" y="0" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="11" y="0" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="22" y="0" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="12" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="11" y="12" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="22" y="12" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="24" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="11" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="22" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+  </g>
+  <text x="886" y="432" class="font text-main">Trainer Rank 0</text>
+  <text x="886" y="451" class="font text-sub">Local Shard + Sender</text>
+
+  <!-- Trainer Rank 1 -->
+  <rect x="836" y="492" width="192" height="76" rx="6" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.3"/>
+  <g transform="translate(845, 507)">
+    <rect x="0" y="0" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="11" y="0" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="22" y="0" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="12" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="11" y="12" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="22" y="12" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="11" y="24" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="22" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+  </g>
+  <text x="886" y="522" class="font text-main">Trainer Rank 1</text>
+  <text x="886" y="541" class="font text-sub">Local Shard + Sender</text>
+
+  <!-- Vertical ellipsis -->
+  <circle cx="932" cy="586" r="2.6" fill="#4D4D4D"/>
+  <circle cx="932" cy="596" r="2.6" fill="#4D4D4D"/>
+  <circle cx="932" cy="606" r="2.6" fill="#4D4D4D"/>
+
+  <!-- Trainer Rank T-1 -->
+  <rect x="836" y="620" width="192" height="76" rx="6" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.3"/>
+  <g transform="translate(845, 635)">
+    <rect x="0" y="0" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="11" y="0" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="22" y="0" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="0" y="12" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="11" y="12" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="22" y="12" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="0" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="11" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="22" y="24" width="9" height="9" rx="1" fill="#0072B2"/>
+  </g>
+  <text x="886" y="650" class="font text-main">Trainer Rank T-1</text>
+  <text x="886" y="669" class="font text-sub">Local Shard + Sender</text>
+
+  <!-- Center Mesh Zone -->
+  <text x="1175" y="370" text-anchor="middle" class="font text-blue">All-Rank Parallel</text>
+  <text x="1175" y="388" text-anchor="middle" class="font text-main">1-Sided P2P WRITE</text>
+  <text x="1175" y="405" text-anchor="middle" class="font text-sub">(RDMA / UB: NIXL / HIXL)</text>
+
+  <!-- Parallel Crossing Mesh Arrows (3x3 clean fan-out, above callout pill) -->
+  <g stroke="#0072B2" stroke-width="1.6" fill="none" opacity="0.9">
+    <!-- From Rank 0 (y=436) -->
+    <line x1="1044" y1="436" x2="1303" y2="436" marker-end="url(#arrow-blue-sm)"/>
+    <line x1="1044" y1="436" x2="1303" y2="516" marker-end="url(#arrow-blue-sm)"/>
+    <line x1="1044" y1="436" x2="1303" y2="594" marker-end="url(#arrow-blue-sm)"/>
+    <!-- From Rank 1 (y=516) -->
+    <line x1="1044" y1="516" x2="1303" y2="436" marker-end="url(#arrow-blue-sm)"/>
+    <line x1="1044" y1="516" x2="1303" y2="516" marker-end="url(#arrow-blue-sm)"/>
+    <line x1="1044" y1="516" x2="1303" y2="594" marker-end="url(#arrow-blue-sm)"/>
+    <!-- From Rank T-1 (y=594) -->
+    <line x1="1044" y1="594" x2="1303" y2="436" marker-end="url(#arrow-blue-sm)"/>
+    <line x1="1044" y1="594" x2="1303" y2="516" marker-end="url(#arrow-blue-sm)"/>
+    <line x1="1044" y1="594" x2="1303" y2="594" marker-end="url(#arrow-blue-sm)"/>
+  </g>
+
+  <!-- Callout Pill: RolloutLayout Ownership Filter -->
+  <rect x="1055" y="616" width="240" height="90" rx="8" fill="#FFFFFF" stroke="#E69F00" stroke-width="1.6"/>
+  <text x="1175" y="636" text-anchor="middle" class="font sec-title-orange" font-size="12">RolloutLayout TP/EP</text>
+  <text x="1175" y="654" text-anchor="middle" class="font text-main" font-size="12">Ownership Filter +</text>
+  <text x="1175" y="672" text-anchor="middle" class="mono" font-size="11.2" font-weight="700" fill="#333333">rank_local_named_tensors</text>
+  <text x="1175" y="690" text-anchor="middle" class="font text-sub">(Shared Slices Packed Once)</text>
+
+  <!-- Right Column: Rollout Nodes -->
+  <rect x="1308" y="344" width="254" height="366" rx="9" fill="#FFFFFF" stroke="#009E73" stroke-width="1.8"/>
+  <text x="1435" y="369" text-anchor="middle" class="font box-title-green" font-size="14">Rollout Nodes</text>
+  <text x="1435" y="387" text-anchor="middle" class="font text-sub">(K Replicas, R GPUs/NPUs, CEWorkers = 0)</text>
+
+  <!-- Replica 0 -->
+  <rect x="1321" y="402" width="228" height="76" rx="6" fill="#FFFFFF" stroke="#009E73" stroke-width="1.3"/>
+  <g transform="translate(1330, 417)">
+    <rect x="0" y="0" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="11" y="0" width="9" height="9" rx="1" fill="#009E73"/>
+    <rect x="22" y="0" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="12" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="11" y="12" width="9" height="9" rx="1" fill="#009E73"/>
+    <rect x="22" y="12" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="11" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="22" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+  </g>
+  <text x="1371" y="425" class="font text-main">Replica 0: vLLM Worker</text>
+  <text x="1371" y="444" class="mono" font-size="10.2" fill="#4D4D4D">ShardedP2PWeightReceiver</text>
+  <text x="1371" y="463" class="font text-sub">TP/EP slices direct to HBM</text>
+
+  <!-- Replica 1 -->
+  <rect x="1321" y="492" width="228" height="76" rx="6" fill="#FFFFFF" stroke="#009E73" stroke-width="1.3"/>
+  <g transform="translate(1330, 507)">
+    <rect x="0" y="0" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="11" y="0" width="9" height="9" rx="1" fill="#009E73"/>
+    <rect x="22" y="0" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="12" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="11" y="12" width="9" height="9" rx="1" fill="#009E73"/>
+    <rect x="22" y="12" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="11" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="22" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+  </g>
+  <text x="1371" y="515" class="font text-main">Replica 1: vLLM Worker</text>
+  <text x="1371" y="534" class="mono" font-size="10.2" fill="#4D4D4D">ShardedP2PWeightReceiver</text>
+  <text x="1371" y="553" class="font text-sub">TP/EP slices direct to HBM</text>
+
+  <!-- Vertical ellipsis -->
+  <circle cx="1435" cy="586" r="2.6" fill="#4D4D4D"/>
+  <circle cx="1435" cy="596" r="2.6" fill="#4D4D4D"/>
+  <circle cx="1435" cy="606" r="2.6" fill="#4D4D4D"/>
+
+  <!-- Replica K-1 -->
+  <rect x="1321" y="620" width="228" height="76" rx="6" fill="#FFFFFF" stroke="#009E73" stroke-width="1.3"/>
+  <g transform="translate(1330, 635)">
+    <rect x="0" y="0" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="11" y="0" width="9" height="9" rx="1" fill="#009E73"/>
+    <rect x="22" y="0" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="12" width="9" height="9" rx="1" fill="#0072B2"/>
+    <rect x="11" y="12" width="9" height="9" rx="1" fill="#009E73"/>
+    <rect x="22" y="12" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="0" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="11" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+    <rect x="22" y="24" width="9" height="9" rx="1" fill="#D4D4D4"/>
+  </g>
+  <text x="1371" y="643" class="font text-main">Replica K-1: vLLM Worker</text>
+  <text x="1371" y="662" class="mono" font-size="10.2" fill="#4D4D4D">ShardedP2PWeightReceiver</text>
+  <text x="1371" y="681" class="font text-sub">TP/EP slices direct to HBM</text>
+
+  <!-- Mode B: 6-step Lifecycle Strip -->
+  <g transform="translate(823, 728)">
+    <rect x="0" y="0" width="110" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="55" y="28" text-anchor="middle" class="font step-text">1. abort +</text>
+    <text x="55" y="45" text-anchor="middle" class="font step-text">release_kv</text>
+
+    <line x1="110" y1="33" x2="124" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="126" y="0" width="110" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="181" y="28" text-anchor="middle" class="font step-text">2. prepare /</text>
+    <text x="181" y="45" text-anchor="middle" class="font step-text">topo</text>
+
+    <line x1="236" y1="33" x2="250" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="252" y="0" width="110" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="307" y="37" text-anchor="middle" class="font step-text">3. init</text>
+
+    <line x1="362" y1="33" x2="376" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="378" y="0" width="110" height="66" rx="7" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.4"/>
+    <text x="433" y="28" text-anchor="middle" class="font step-text" fill="#0072B2">4. send ||</text>
+    <text x="433" y="45" text-anchor="middle" class="font step-text" fill="#0072B2">apply</text>
+
+    <line x1="488" y1="33" x2="502" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="504" y="0" width="110" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="559" y="28" text-anchor="middle" class="font step-text">5. finalize</text>
+    <text x="559" y="45" text-anchor="middle" class="font step-text">(T → R)</text>
+
+    <line x1="614" y1="33" x2="628" y2="33" stroke="#4D4D4D" stroke-width="1.5" marker-end="url(#arrow-grey-sm)"/>
+
+    <rect x="630" y="0" width="109" height="66" rx="7" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+    <text x="684.5" y="28" text-anchor="middle" class="font step-text">6. resume_kv</text>
+    <text x="684.5" y="45" text-anchor="middle" class="font step-text">+ resume_gen</text>
+  </g>
+
+  <!-- ====================================================================== -->
+  <!-- BOTTOM LEGEND BAR                                                      -->
+  <!-- ====================================================================== -->
+  <rect x="20" y="838" width="1560" height="64" rx="8" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+
+  <!-- Item 1 -->
+  <line x1="60" y1="870" x2="128" y2="870" stroke="#0072B2" stroke-width="3" marker-end="url(#arrow-blue)"/>
+  <text x="142" y="875" class="font text-main">1-Sided P2P WRITE (Data Plane: NIXL / HIXL)</text>
+
+  <!-- Item 2 -->
+  <line x1="485" y1="870" x2="553" y2="870" stroke="#4D4D4D" stroke-width="1.8" stroke-dasharray="6,4" marker-end="url(#arrow-dark)"/>
+  <text x="567" y="875" class="font text-main">ZMQ / RPC Control Plane</text>
+
+  <!-- Item 3 -->
+  <rect x="780" y="857" width="42" height="26" rx="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+  <text x="834" y="875" class="font text-main">Trainer ShardedP2P Sender</text>
+
+  <!-- Item 4 -->
+  <rect x="1040" y="857" width="42" height="26" rx="4" fill="#FFFFFF" stroke="#009E73" stroke-width="2"/>
+  <text x="1094" y="875" class="font text-main">Direct vLLM WorkerProc Receiver</text>
+
+  <!-- Item 5 -->
+  <rect x="1338" y="857" width="42" height="26" rx="4" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
+  <text x="1392" y="875" class="font text-main">Ownership / Legacy Path</text>
+</svg>

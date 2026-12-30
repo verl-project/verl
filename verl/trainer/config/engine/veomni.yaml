@@ -66,6 +66,7 @@ entropy_checkpointing: false
 forward_only: false
 
 enable_fsdp_offload: false
+fsdp_offload_pin_memory: true
 
 enable_reentrant: false
 
