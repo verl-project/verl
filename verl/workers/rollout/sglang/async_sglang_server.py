@@ -58,6 +58,11 @@ from verl.utils.profiler import (
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.server import BaseRolloutHttpServer
+from verl.workers.rollout.sglang.utils.deterministic_sampling import (
+    apply_full_determinism,
+    inject_sampling_seed,
+    uses_deterministic_sampling,
+)
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -226,6 +231,8 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         # Tracks currently offloaded SGLang memory tags once any release runs on this server.
         # ``None`` means no release has been observed yet on this instance.
         self._offloaded_tags: Optional[set[str]] = None
+        # Set in launch_server: the engine samples with per-row seeds, so each request needs its own.
+        self._deterministic_sampling = False
 
         # PD peer linkage populated post-launch by SGLangPDReplica.set_pd_peer.
         self._pd_decode_peers: list[ActorHandle] = []
@@ -323,6 +330,8 @@ class SGLangHttpServer(BaseRolloutHttpServer):
                 self._master_port = master_port
 
         engine_kwargs = self.config.get("engine_kwargs", {}).get("sglang", {}) or {}
+        apply_full_determinism(engine_kwargs, self.config.full_determinism)
+        self._deterministic_sampling = uses_deterministic_sampling(engine_kwargs)
         attention_backend = engine_kwargs.pop("attention_backend", None)
         mm_attention_backend = engine_kwargs.pop("mm_attention_backend", None)
         # Delta checkpoint engines apply sparse weight updates in place through SGLang's
@@ -907,6 +916,10 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         # TODO(@wuxibin): switch to `/generate` http endpoint once multi-modal support ready.
         is_pd_prefill_leg = self._disaggregation_role == "prefill" and bootstrap_room is not None
         return_logprob, topk_log_probs, prompt_logprobs = self._prepare_sampling_params(prompt_ids, sampling_params)
+        if self._deterministic_sampling:
+            # Without a per-request seed SGLang reuses one default seed, so all n samples of a
+            # prompt come out identical and GRPO groups collapse.
+            inject_sampling_seed(sampling_params, self.config.seed, request_id)
 
         request: dict[str, Any] = {
             "rid": request_id,

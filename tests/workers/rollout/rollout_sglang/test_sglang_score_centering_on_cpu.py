@@ -401,6 +401,7 @@ def _server_with_response(server_module, output_ids, meta_info, *, k, finish="st
     server._default_stop_token_ids = ()
     server._topk_budget_warnings = set()
     server._topk_coverage_warnings = set()
+    server._deterministic_sampling = False
     server.config = server_module.RolloutConfig(
         name="sglang", max_model_len=64, topk_log_probs=k, calculate_log_probs=True
     )

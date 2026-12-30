@@ -387,7 +387,8 @@ class RolloutConfig(BaseConfig):
     full_determinism: bool = False
 
     # Random seed for rollout. Used as the seed for vLLM sampling and
-    # enable_full_determinism() when full_determinism is True.
+    # enable_full_determinism() when full_determinism is True. With SGLang
+    # deterministic inference, per-request sampling seeds are derived from it.
     seed: int = 42
 
     # Early termination threshold for multi-turn rollout in sglang.
