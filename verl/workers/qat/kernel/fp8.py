@@ -128,6 +128,7 @@ def fp8_quant(
     scale_dtype: torch.dtype = torch.float32,
     scale_fmt: ScaleFormat | None = None,
     dequant: bool = False,
+    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Quantize the last two dimensions of a tensor in independent FP8 blocks.
 
@@ -181,6 +182,7 @@ def fp8_quant(
     tl_scale_dtype = _E8M0 if kernel_scale_dtype == torch.float8_e8m0fnu else _FP32
 
     backend_kernels = _get_backend_kernels(x.device.type)
+    div = 448.0 if scale_divisor is None else float(scale_divisor)
     if block_rows == 1:
         kernel = backend_kernels.row_quant_kernel(
             cols,
@@ -189,6 +191,7 @@ def fp8_quant(
             tl_scale_dtype,
             scale_fmt,
             dequant,
+            scale_divisor=div,
         )
     else:
         kernel = backend_kernels.block_quant_kernel(
@@ -199,6 +202,7 @@ def fp8_quant(
             tl_scale_dtype,
             scale_fmt,
             dequant,
+            scale_divisor=div,
         )
     kernel(
         x.view(-1, cols),

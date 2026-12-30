@@ -253,19 +253,22 @@ def _compress_weight(
 
     if is_supported_device and preset == ("MXFP8", None):
         from verl.workers.qat.kernel.fp8 import fp8_quant
+        from verl.workers.qat.sharded_quant import resolve_fp8_scale_divisor
 
         quantized, scale = fp8_quant(
             weight,
             (1, scheme.weights.group_size),
             scale_dtype=torch.float8_e8m0fnu,
             scale_fmt="e8m0",
+            scale_divisor=resolve_fp8_scale_divisor(weight.dtype, "e8m0"),
         )
         return {"weight_scale": scale.view(torch.uint8), "weight": quantized}
 
     if is_supported_device and preset == ("MXFP4", None):
         from verl.workers.qat.kernel.fp4 import fp4_quant
+        from verl.workers.qat.sharded_quant import resolve_fp4_scale_divisor
 
-        quantized, scale = fp4_quant(weight)
+        quantized, scale = fp4_quant(weight, scale_divisor=resolve_fp4_scale_divisor(weight.dtype))
         return {
             "weight_packed": quantized.view(torch.uint8),
             "weight_scale": scale.view(torch.uint8),

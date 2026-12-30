@@ -1337,3 +1337,255 @@ def test_iter_export_propagates_internal_type_error():
     )
     assert len(list(ce._iter_export(legacy_engine, with_indices=True, meta_only=True))) == 1
     assert q_calls == 1
+
+
+def test_fp32_direct_shifted_scale_divisors_match_veomni_1708(monkeypatch):
+    """FP32-direct quantization applies VeOmni #1708 anti-cliff divisors (7.0 / 464.0) including Stage-2 cuts."""
+    from torch.distributed.tensor import Shard
+
+    from verl.workers.qat import sharded_quant as sq
+    from verl.workers.qat.sharded_quant import (
+        FP4_SHIFTED_SCALE_DIVISOR,
+        FP8_SHIFTED_SCALE_DIVISOR,
+        resolve_fp4_scale_divisor,
+        resolve_fp8_scale_divisor,
+    )
+
+    assert resolve_fp4_scale_divisor(torch.float32) == FP4_SHIFTED_SCALE_DIVISOR == 7.0
+    assert resolve_fp4_scale_divisor(torch.bfloat16) == 6.0
+    assert resolve_fp8_scale_divisor(torch.float32, "ue8m0") == FP8_SHIFTED_SCALE_DIVISOR == 464.0
+    assert resolve_fp8_scale_divisor(torch.float32, "e8m0") == FP8_SHIFTED_SCALE_DIVISOR == 464.0
+    assert resolve_fp8_scale_divisor(torch.float32, None) == 448.0
+    assert resolve_fp8_scale_divisor(torch.bfloat16, "ue8m0") == 448.0
+
+    # MXFP4 anti-cliff: amax in (6.0, 7.0] stays at E8M0 scale 1.0 (byte 127) for FP32, doubles (128) for BF16.
+    fp4_recipe = BlockQuantRecipe(
+        block_rows=1,
+        block_cols=32,
+        pack_factor=2,
+        weight_dtype=torch.uint8,
+        scale_dtype=torch.uint8,
+        scale_fmt="e8m0",
+        weight_key="weight",
+        scale_key="scale",
+        is_fp4=True,
+    )
+    x_fp4 = torch.zeros((3, 32), dtype=torch.float32)
+    x_fp4[0, 0] = 6.5
+    x_fp4[1, 0] = 7.0
+    x_fp4[2, 0] = 7.25
+    _, s_fp4_fp32 = quantize_2d_tensor(x_fp4, fp4_recipe)
+    _, s_fp4_bf16 = quantize_2d_tensor(x_fp4.to(torch.bfloat16), fp4_recipe)
+    assert s_fp4_fp32.squeeze(-1).tolist() == [127, 127, 128]
+    assert s_fp4_bf16.squeeze(-1).tolist() == [128, 128, 128]
+
+    # FP8 UE8M0 anti-cliff: amax in (448.0, 464.0] stays at scale 1.0 (127) for FP32, doubles (128) for BF16.
+    fp8_ue8m0_recipe = BlockQuantRecipe(
+        block_rows=32,
+        block_cols=32,
+        pack_factor=1,
+        weight_dtype=torch.float8_e4m3fn,
+        scale_dtype=torch.uint8,
+        scale_fmt="ue8m0",
+        weight_key="weight",
+        scale_key="scale",
+        is_fp4=False,
+    )
+    x_fp8 = torch.zeros((96, 32), dtype=torch.float32)
+    x_fp8[0, 0] = 456.0
+    x_fp8[32, 0] = 464.0
+    x_fp8[64, 0] = 466.0
+    _, s_fp8_fp32 = quantize_2d_tensor(x_fp8, fp8_ue8m0_recipe)
+    _, s_fp8_bf16 = quantize_2d_tensor(x_fp8.to(torch.bfloat16), fp8_ue8m0_recipe)
+    assert s_fp8_fp32.squeeze(-1).tolist() == [127, 127, 128]
+    assert s_fp8_bf16.squeeze(-1).tolist() == [128, 128, 128]
+
+    # Stage-2 cross-rank boundary blocks with FP32 must match full-tensor quantize_2d_tensor bitwise.
+    g = torch.Generator().manual_seed(1708)
+    full_fp32 = torch.randn((96, 64), generator=g, dtype=torch.float32) * 100.0
+    full_fp32[31, 0] = 456.0  # sits right on a cross-rank boundary inside block row 0
+    full_fp32[63, 32] = 464.0
+    exp_w, exp_s = quantize_2d_tensor(full_fp32, fp8_ue8m0_recipe)
+
+    ws = 4
+    splits = [24, 24, 24, 24]
+    offsets = [0, 24, 48, 72]
+
+    class _FakeMesh:
+        ndim = 1
+        shape = (ws,)
+
+        def __init__(self, r: int):
+            self._r = r
+            self._sym_get_coordinate = [r]
+
+        def _is_current_rank_part_of_mesh(self) -> bool:
+            return True
+
+        def size(self, dim: int) -> int:
+            assert dim == 0
+            return ws
+
+        def get_coordinate(self):
+            return [self._r]
+
+        def get_local_rank(self, dim: int = 0) -> int:
+            assert dim == 0
+            return self._r
+
+        def get_group(self, mesh_dim: int = 0):
+            return f"pg_{mesh_dim}"
+
+    all_bufs: list[torch.Tensor] = []
+
+    def _collect_amax(buf: torch.Tensor, _pg):
+        all_bufs.append(buf.clone())
+        return buf
+
+    monkeypatch.setattr(sq, "_all_reduce_max_inplace", _collect_amax)
+    for r in range(ws):
+        local = full_fp32[offsets[r] : offsets[r] + splits[r]].contiguous()
+        spec = ShardSpec(full_shape=(96, 64), mesh=_FakeMesh(r), placements=(Shard(0),))
+        quantize_param_shard("layers.0.attn.wq_a.weight", local, spec, fp8_ue8m0_recipe)
+
+    global_amax = torch.stack(all_bufs, dim=0).amax(dim=0)
+    monkeypatch.setattr(sq, "_all_reduce_max_inplace", lambda _buf, _pg: global_amax.clone())
+
+    got_w = torch.empty_like(exp_w)
+    got_s = torch.empty_like(exp_s)
+    for r in range(ws):
+        local = full_fp32[offsets[r] : offsets[r] + splits[r]].contiguous()
+        spec = ShardSpec(full_shape=(96, 64), mesh=_FakeMesh(r), placements=(Shard(0),))
+        (_, w_flat, w_spec), (_, s_flat, s_spec) = quantize_param_shard(
+            "layers.0.attn.wq_a.weight", local, spec, fp8_ue8m0_recipe
+        )
+        r0, _ = w_spec.place.global_offset
+        nr, nc = w_spec.place.local_shape
+        got_w[r0 : r0 + nr, :nc] = w_flat.view(nr, nc)
+        if s_spec.contributes:
+            sr0, _ = s_spec.place.global_offset
+            snr, snc = s_spec.place.local_shape
+            got_s[sr0 : sr0 + snr, :snc] = s_flat.view(snr, snc)
+
+    assert torch.equal(got_w.view(torch.uint8), exp_w.view(torch.uint8))
+    assert torch.equal(got_s, exp_s)
+
+
+def test_veomni_shard_export_keeps_fp32_for_quant_without_bf16_roundtrip(monkeypatch):
+    """``veomni_shard_export(keep_fp32_for_quant=True)`` keeps FP32 master weights for direct quantization."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    from verl.workers.engine.veomni.utils.veomni_utils import veomni_shard_export
+
+    class _Mapper:
+        skip_names: set[str] = set()
+
+        def map_dense(self, name):
+            return name
+
+        def map_expert(self, name, expert_id):
+            if name.endswith(".gate_up_proj"):
+                prefix = name[: -len(".gate_up_proj")]
+                return [
+                    (f"{prefix}.{expert_id}.gate_proj.weight", "gate"),
+                    (f"{prefix}.{expert_id}.up_proj.weight", "up"),
+                ]
+            prefix = name[: -len(".down_proj")]
+            return [(f"{prefix}.{expert_id}.down_proj.weight", "full")]
+
+        def keep_fp32(self, name):
+            return name == "keep_fp32_buf"
+
+    fake_ps = SimpleNamespace(ep_enabled=False, ep_size=1, ep_rank=0, ep_fsdp_enabled=False)
+    fake_parallel_state = types.ModuleType("veomni.distributed.parallel_state")
+    fake_parallel_state.get_parallel_state = lambda: fake_ps
+    fake_distributed = types.ModuleType("veomni.distributed")
+    fake_distributed.parallel_state = fake_parallel_state
+    fake_checkpoint = types.ModuleType("veomni.models.checkpoint")
+    fake_checkpoint.get_checkpoint_tensor_converter = lambda _m: None
+    fake_checkpoint.get_export_name_mapper = lambda _m, **_kw: _Mapper()
+    fake_models = types.ModuleType("veomni.models")
+    fake_models.checkpoint = fake_checkpoint
+    fake_veomni = types.ModuleType("veomni")
+    fake_veomni.distributed = fake_distributed
+    fake_veomni.models = fake_models
+
+    for mod_name, mod in (
+        ("veomni", fake_veomni),
+        ("veomni.distributed", fake_distributed),
+        ("veomni.distributed.parallel_state", fake_parallel_state),
+        ("veomni.models", fake_models),
+        ("veomni.models.checkpoint", fake_checkpoint),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dense = torch.nn.Linear(8, 8, bias=False, dtype=torch.float32)
+            self.keep_fp32_buf = torch.nn.Parameter(torch.randn(8, dtype=torch.float32))
+            experts = torch.nn.Module()
+            experts.gate_up_proj = torch.nn.Parameter(torch.randn(2, 8, 8, dtype=torch.float32))
+            mlp = torch.nn.Module()
+            mlp.experts = experts
+            layer0 = torch.nn.Module()
+            layer0.mlp = mlp
+            self.layers = torch.nn.ModuleList([layer0])
+
+    model = _Model()
+
+    # Quantized rollout export: keep FP32 master weights (preserve_dtype=False so unquantized weights wire as BF16).
+    shards_iter, _ = veomni_shard_export(model, keep_fp32_for_quant=True)
+    exported = {name: (tensor, spec) for name, tensor, spec in shards_iter}
+    assert exported["dense.weight"][0].dtype == torch.float32
+    assert exported["dense.weight"][1].preserve_dtype is False
+    assert exported["keep_fp32_buf"][0].dtype == torch.float32
+    assert exported["keep_fp32_buf"][1].preserve_dtype is True
+    assert exported["layers.0.mlp.experts.0.gate_proj.weight"][0].dtype == torch.float32
+    assert exported["layers.0.mlp.experts.0.gate_proj.weight"][1].preserve_dtype is False
+    assert exported["layers.0.mlp.experts.1.up_proj.weight"][0].dtype == torch.float32
+
+    # Unquantized / delta export: keep_fp32_for_quant=False casts non-keep_fp32 weights to BF16.
+    bf16_iter, _ = veomni_shard_export(model, keep_fp32_for_quant=False)
+    bf16_exported = {name: tensor.dtype for name, tensor, _ in bf16_iter}
+    assert bf16_exported["dense.weight"] == torch.bfloat16
+    assert bf16_exported["keep_fp32_buf"] == torch.float32
+    assert bf16_exported["layers.0.mlp.experts.0.gate_proj.weight"] == torch.bfloat16
+
+
+def test_load_veomni_model_to_gpu_reattaches_low_precision_all_gather(monkeypatch):
+    """``load_veomni_model_to_gpu`` calls VeOmni's ``reattach_low_precision_all_gather`` when present."""
+    import sys
+    import types
+
+    from verl.workers.engine.veomni.utils import veomni_utils
+
+    calls: list[str] = []
+
+    class _DummyModel:
+        def to(self, device):
+            calls.append(f"to:{device}")
+            return self
+
+    monkeypatch.setattr(veomni_utils, "get_device_id", lambda: "cpu")
+
+    fake_lp = types.ModuleType("veomni.distributed.fsdp2.low_precision_all_gather")
+    fake_lp.reattach_low_precision_all_gather = lambda m: calls.append("reattach")
+    fake_fsdp2 = types.ModuleType("veomni.distributed.fsdp2")
+    fake_fsdp2.low_precision_all_gather = fake_lp
+    fake_dist = types.ModuleType("veomni.distributed")
+    fake_dist.fsdp2 = fake_fsdp2
+    fake_veomni = types.ModuleType("veomni")
+    fake_veomni.distributed = fake_dist
+    for mod_name, mod in (
+        ("veomni", fake_veomni),
+        ("veomni.distributed", fake_dist),
+        ("veomni.distributed.fsdp2", fake_fsdp2),
+        ("veomni.distributed.fsdp2.low_precision_all_gather", fake_lp),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    veomni_utils.load_veomni_model_to_gpu(_DummyModel())
+    assert calls == ["to:cpu", "reattach"]

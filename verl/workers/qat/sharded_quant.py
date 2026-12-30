@@ -55,18 +55,38 @@ from verl.workers.engine.spec import (
 
 __all__ = [
     "BlockQuantRecipe",
+    "FP4_SHIFTED_SCALE_DIVISOR",
+    "FP8_SHIFTED_SCALE_DIVISOR",
     "index_runs_1d",
     "quantize_2d_tensor",
     "quantize_param_shard",
     "quantize_shard_stream",
+    "resolve_fp4_scale_divisor",
+    "resolve_fp8_scale_divisor",
 ]
 
 _FP8_E4M3_MAX = 448.0
 _FP8_MIN_AMAX = 1e-4
 _FP4_E2M1_MAX = 6.0
+# Anti-cliff UE8M0 scale divisors for direct FP32 weight quantization (without
+# BF16 intermediate rounding), matching VeOmni PR #1708 (veomni/ops/qat/scale.py).
+FP4_SHIFTED_SCALE_DIVISOR = 7.0
+FP8_SHIFTED_SCALE_DIVISOR = 464.0
 # Positive E2M1 representable magnitudes indexed by 3-bit code 0..7.
 _E2M1_POS_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+
+def resolve_fp4_scale_divisor(dtype: torch.dtype) -> float:
+    """Resolve the UE8M0 scale divisor for MXFP4 weight quantization."""
+    return FP4_SHIFTED_SCALE_DIVISOR if dtype == torch.float32 else _FP4_E2M1_MAX
+
+
+def resolve_fp8_scale_divisor(dtype: torch.dtype, scale_fmt: Optional[str]) -> float:
+    """Resolve the scale divisor for blockwise FP8 weight quantization."""
+    if dtype == torch.float32 and scale_fmt in ("e8m0", "ue8m0"):
+        return FP8_SHIFTED_SCALE_DIVISOR
+    return _FP8_E4M3_MAX
 
 
 @dataclass(frozen=True)
@@ -100,11 +120,13 @@ def index_runs_1d(indices: Optional[torch.Tensor]) -> tuple[tuple[int, int, int]
 
 
 def _e8m0_from_fp32_scale(scale_fp32: torch.Tensor, target_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-    """Upward power-of-two E8M0 rounding matching DeepSeek / TileLang ``e8m0``/``ue8m0``."""
-    exp = torch.ceil(torch.log2(scale_fp32.clamp(min=2.0**-127)))
-    exp_i32 = exp.to(torch.int32).clamp(-127, 127)
-    pow2 = torch.exp2(exp_i32.float())
-    raw_u8 = (exp_i32 + 127).to(torch.uint8)
+    """Upward power-of-two E8M0 rounding matching DeepSeek / TileLang ``e8m0``/``ue8m0`` bitwise."""
+    bits = scale_fp32.float().contiguous().view(torch.int32)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    e8m0 = (exponent + (mantissa != 0).to(torch.int32)).clamp(0, 254)
+    pow2 = (e8m0 << 23).view(torch.float32)
+    raw_u8 = e8m0.to(torch.uint8)
     if target_dtype == torch.uint8:
         return pow2, raw_u8
     if target_dtype == torch.float8_e8m0fnu:
@@ -112,21 +134,17 @@ def _e8m0_from_fp32_scale(scale_fp32: torch.Tensor, target_dtype: torch.dtype) -
     return pow2, pow2.to(target_dtype)
 
 
-def _fp8_scales_from_amax(amax: torch.Tensor, recipe: BlockQuantRecipe) -> tuple[torch.Tensor, torch.Tensor]:
+def _fp8_scales_from_amax(
+    amax: torch.Tensor,
+    recipe: BlockQuantRecipe,
+    *,
+    in_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute FP8 ``(scale_fp32, stored_scale)`` matching TileLang ``fp8_cuda``/``fp8_asc`` bitwise."""
-    raw_scale = amax.float().clamp(min=_FP8_MIN_AMAX) * (1.0 / _FP8_E4M3_MAX)
+    scale_divisor = resolve_fp8_scale_divisor(in_dtype, recipe.scale_fmt)
+    raw_scale = amax.float().clamp(min=_FP8_MIN_AMAX) * (1.0 / scale_divisor)
     if recipe.scale_fmt in ("e8m0", "ue8m0"):
-        bits = raw_scale.contiguous().view(torch.int32)
-        exponent = (bits >> 23) & 0xFF
-        mantissa = bits & 0x7FFFFF
-        e8m0 = (exponent + (mantissa != 0).to(torch.int32)).clamp(0, 254)
-        scale_fp32 = (e8m0 << 23).view(torch.float32)
-        e8m0_u8 = e8m0.to(torch.uint8)
-        if recipe.scale_dtype == torch.uint8:
-            return scale_fp32, e8m0_u8
-        if recipe.scale_dtype == torch.float8_e8m0fnu:
-            return scale_fp32, e8m0_u8.view(torch.float8_e8m0fnu)
-        return scale_fp32, scale_fp32.to(recipe.scale_dtype)
+        return _e8m0_from_fp32_scale(raw_scale, recipe.scale_dtype)
     return raw_scale, raw_scale.to(recipe.scale_dtype)
 
 
@@ -137,10 +155,12 @@ def _quantize_2d_cpu_reference(tensor_2d: torch.Tensor, recipe: BlockQuantRecipe
     x = tensor_2d.float()
     if recipe.is_fp4:
         assert br == 1 and bc == 32 and recipe.pack_factor == 2
+        scale_divisor = resolve_fp4_scale_divisor(tensor_2d.dtype)
+        min_amax = max(_FP4_E2M1_MAX, scale_divisor) * (2.0**-126)
         groups = x.view(rows, cols // bc, bc)
-        amax = groups.abs().amax(dim=-1).clamp(min=1e-12)
-        pow2, scales = _e8m0_from_fp32_scale(amax / _FP4_E2M1_MAX, recipe.scale_dtype)
-        norm = groups / pow2.unsqueeze(-1)
+        amax = groups.abs().amax(dim=-1).clamp(min=min_amax)
+        pow2, scales = _e8m0_from_fp32_scale(amax * (1.0 / scale_divisor), recipe.scale_dtype)
+        norm = (groups / pow2.unsqueeze(-1)).clamp(-_FP4_E2M1_MAX, _FP4_E2M1_MAX)
         sign = (norm < 0).to(torch.uint8) << 3
         mag = norm.abs()
         mids = torch.tensor(_E2M1_MIDPOINTS, dtype=torch.float32, device=x.device)
@@ -151,7 +171,7 @@ def _quantize_2d_cpu_reference(tensor_2d: torch.Tensor, recipe: BlockQuantRecipe
 
     tiles = x.view(rows // br, br, cols // bc, bc)
     amax = tiles.abs().amax(dim=(1, 3))
-    scale_fp32, scales = _fp8_scales_from_amax(amax, recipe)
+    scale_fp32, scales = _fp8_scales_from_amax(amax, recipe, in_dtype=tensor_2d.dtype)
     q = (tiles / scale_fp32[:, None, :, None]).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
     q = q.to(recipe.weight_dtype).reshape(rows, cols).contiguous()
     return q, scales.contiguous()
@@ -178,7 +198,7 @@ def quantize_2d_tensor(tensor_2d: torch.Tensor, recipe: BlockQuantRecipe) -> tup
     if recipe.is_fp4:
         from verl.workers.qat.kernel.fp4 import fp4_quant
 
-        q, s = fp4_quant(tensor_2d)
+        q, s = fp4_quant(tensor_2d, scale_divisor=resolve_fp4_scale_divisor(tensor_2d.dtype))
         q_out = q.view(recipe.weight_dtype) if q.dtype != recipe.weight_dtype else q
         if recipe.scale_dtype == torch.uint8 and s.dtype == torch.float8_e8m0fnu:
             s_out = s.view(torch.uint8)
@@ -200,6 +220,7 @@ def quantize_2d_tensor(tensor_2d: torch.Tensor, recipe: BlockQuantRecipe) -> tup
         (recipe.block_rows, recipe.block_cols),
         scale_dtype=kernel_scale_dtype,
         scale_fmt=recipe.scale_fmt,
+        scale_divisor=resolve_fp8_scale_divisor(tensor_2d.dtype, recipe.scale_fmt),
     )
     if recipe.scale_dtype == torch.uint8 and s.dtype == torch.float8_e8m0fnu:
         s_out = s.view(torch.uint8)
@@ -413,7 +434,7 @@ def _quantize_row_cross_boundary(
         s_own[b_mid_start - own_b_start : b_mid_end - own_b_start] = s_mid
 
     for loc_lo, loc_hi, b_row in partial_segments:
-        scale_fp32, scale_stored = _fp8_scales_from_amax(amax_buf[b_row], recipe)
+        scale_fp32, scale_stored = _fp8_scales_from_amax(amax_buf[b_row], recipe, in_dtype=local.dtype)
         seg = x_2d[loc_lo:loc_hi].float().view(loc_hi - loc_lo, scale_cols, bc)
         q_seg = (seg / scale_fp32.view(1, scale_cols, 1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(recipe.weight_dtype)
         q_2d[loc_lo:loc_hi] = q_seg.reshape(loc_hi - loc_lo, full_cols)

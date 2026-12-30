@@ -91,6 +91,11 @@ def offload_veomni_model_to_cpu(model, empty_cache: bool = True):
 def load_veomni_model_to_gpu(model):
     device = get_device_id()
     model.to(device)
+    try:
+        from veomni.distributed.fsdp2.low_precision_all_gather import reattach_low_precision_all_gather
+    except ImportError:
+        return
+    reattach_low_precision_all_gather(model)
 
 
 @torch.no_grad()
@@ -313,7 +318,7 @@ def hf_entry_converter(name, spec, place, lidx, lval):
     return spec.hf_slots, str(lval.dtype).replace("torch.", ""), counts, entry_idx, entry_val
 
 
-def veomni_shard_export(module):
+def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
     """Build the per-rank HF-mapped shard export ``(gen, None)`` for
     :meth:`VeOmniEngine.get_per_tensor_param_shard`.
 
@@ -324,6 +329,13 @@ def veomni_shard_export(module):
     :func:`veomni.models.checkpoint.get_export_name_mapper`. ``ep_size=1`` uses
     the same geometry with the manual EP split degenerate; Replicate dims on
     the block mesh (HSDP) deduplicate via ``spec.contributes``.
+
+    When ``keep_fp32_for_quant=True`` (used when a rollout weight quantizer is
+    attached), FP32 master weights stay in ``float32`` (with
+    ``spec.preserve_dtype=False`` so unquantized weights still wire in
+    ``rollout_dtype``) so export quantization runs single-step
+    ``fp32 -> fp8/fp4`` without BF16 intermediate rounding, matching VeOmni
+    PR #1708.
     """
     import torch.distributed as dist
     from torch.distributed.tensor import DTensor
@@ -378,11 +390,18 @@ def veomni_shard_export(module):
                     continue
                 keep_fp32 = bool(mapper.keep_fp32(hf_name))
                 is_fp8 = param.is_floating_point() and param.element_size() == 1
-                if param.is_floating_point() and param.dtype != torch.bfloat16 and not keep_fp32 and not is_fp8:
+                if (
+                    param.is_floating_point()
+                    and param.dtype != torch.bfloat16
+                    and not keep_fp32
+                    and not is_fp8
+                    and not keep_fp32_for_quant
+                ):
                     # mixed-precision keeps fp32 master weights; the wire (and the
                     # rollout side) speak bf16, so cast before diffing unless the
-                    # checkpoint explicitly keeps this key in fp32 or already stores
-                    # it in 1-byte FP8.
+                    # checkpoint explicitly keeps this key in fp32, already stores
+                    # it in 1-byte FP8, or a rollout weight quantizer will quantize
+                    # directly from FP32 (VeOmni PR #1708).
                     param = param.to(torch.bfloat16)
                 spec = ShardSpec.from_param(param)
                 if keep_fp32 or is_fp8:
@@ -391,7 +410,7 @@ def veomni_shard_export(module):
                 yield hf_name, local.reshape(-1), spec
                 continue
 
-            if param.is_floating_point() and param.dtype != torch.bfloat16:
+            if param.is_floating_point() and param.dtype != torch.bfloat16 and not keep_fp32_for_quant:
                 param = param.to(torch.bfloat16)
 
             # local fused block: [n_local_experts, ...] (ep split already applied)

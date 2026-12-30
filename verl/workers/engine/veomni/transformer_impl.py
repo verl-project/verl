@@ -780,7 +780,10 @@ class VeOmniEngine(FSDPEngine):
         manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
         if manual_offload:
             load_veomni_model_to_gpu(self.module)
-        gen, meta = veomni_shard_export(self.module)
+        gen, meta = veomni_shard_export(
+            self.module,
+            keep_fp32_for_quant=self._rollout_weight_quantizer is not None,
+        )
 
         def _with_offload_back():
             try:
