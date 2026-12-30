@@ -208,5 +208,24 @@ class TestPlatformRegistry:
             _create_platform("nonexistent_platform")
 
 
+class TestNPURolloutEnvVars:
+    """Test NPUPlatform rollout-only env var overrides."""
+
+    def test_rollout_hccl_buffsize_override(self):
+        from verl.plugin.platform.platform_npu import PlatformNPU
+
+        platform = PlatformNPU()
+        with mock.patch.dict(os.environ, {"HCCL_BUFFSIZE": "128"}, clear=False):
+            os.environ.pop("VLLM_ASCEND_HCCL_BUFFSIZE", None)
+            assert "HCCL_BUFFSIZE" not in platform.rollout_env_vars()
+
+        with mock.patch.dict(
+            os.environ,
+            {"HCCL_BUFFSIZE": "128", "VLLM_ASCEND_HCCL_BUFFSIZE": "512"},
+            clear=False,
+        ):
+            assert platform.rollout_env_vars()["HCCL_BUFFSIZE"] == "512"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

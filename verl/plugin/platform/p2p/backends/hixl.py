@@ -62,6 +62,8 @@ from typing import Any, Callable, Literal, Optional, Sequence
 import hixl
 import torch
 
+from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
+
 from ..base import MemHandle, P2PBackendRegistry, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
 from ..utils import _resolve_npu_device_ids, _select_npu_roce_nic_and_ip
 
@@ -385,40 +387,29 @@ def _default_host() -> str:
 
         if ray.is_initialized():
             ip = ray.util.get_node_ip_address().strip("[]")
-            if ip and ip != "127.0.0.1":
+            if ip:
                 return ip
     except Exception:
         pass
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("10.255.255.255", 1))
-            return sock.getsockname()[0]
-    except OSError:
-        pass
-    try:
-        return socket.gethostbyname(socket.gethostname())
-    except OSError:
-        return "127.0.0.1"
+    zmq_ip = os.environ.get("VERL_ZMQ_IP")
+    if zmq_ip:
+        return zmq_ip.strip("[]")
+    return "127.0.0.1"
 
 
 def _pick_free_port(host: str) -> int:
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    bind_host = "::" if family == socket.AF_INET6 else ""
     try:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((host, 0))
-            return int(sock.getsockname()[1])
+        port, _ = get_free_port(host)
+        return int(port)
     except OSError:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((bind_host, 0))
-            return int(sock.getsockname()[1])
+        bind_host = "::" if is_valid_ipv6_address(host) else ""
+        port, _ = get_free_port(bind_host)
+        return int(port)
 
 
 def _format_endpoint(host: str, port: int = 0) -> str:
     clean = host.strip("[]")
-    wrapped = f"[{clean}]" if ":" in clean else clean
+    wrapped = f"[{clean}]" if is_valid_ipv6_address(clean) else clean
     return f"{wrapped}:{port}" if port > 0 else wrapped
 
 

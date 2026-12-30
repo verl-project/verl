@@ -766,24 +766,31 @@ class VeOmniEngine(FSDPEngine):
             offload_veomni_optimizer(self.optimizer)
 
     def get_per_tensor_param_shard(self, **kwargs):
-        """Yield each rank's *local* shard ``(name, local_shard, ShardSpec)`` -- the
-        DTensor export plus veomni's EP declarations. The mechanics live in
-        :func:`verl.workers.engine.veomni.utils.veomni_utils.veomni_shard_export`; this wrapper
-        owns the offload dance (CPUOffloadPolicy manages placement itself -- see
-        #5995 -- and the delta path returns early in update_weights, so the
-        offload-back happens here, after the exporter is exhausted).
+        """Yield each rank's *local* HF-mapped shard ``(hf_name, local_shard, ShardSpec)``.
+
+        Pure ``weight -> HF safetensor`` mapping (unquantized): the DTensor + EP +
+        VeOmni ``ExportNameMapper`` mechanics live in
+        :func:`verl.workers.engine.veomni.utils.veomni_utils.veomni_shard_export`.
+        Rollout quantization is applied uniformly by the consuming checkpoint
+        engine. This wrapper also owns the manual offload dance
+        (CPUOffloadPolicy manages placement itself -- see #5995).
         """
         from .utils.veomni_utils import veomni_shard_export
 
         manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
         if manual_offload:
             load_veomni_model_to_gpu(self.module)
-        gen, meta = veomni_shard_export(self.module)
+        gen, meta = veomni_shard_export(
+            self.module,
+            keep_fp32_for_quant=self._rollout_weight_quantizer is not None,
+        )
 
         def _with_offload_back():
-            yield from gen
-            if manual_offload and self._is_offload_param:
-                offload_veomni_model_to_cpu(self.module)
+            try:
+                yield from gen
+            finally:
+                if manual_offload and self._is_offload_param:
+                    offload_veomni_model_to_cpu(self.module)
 
         return _with_offload_back(), meta
 

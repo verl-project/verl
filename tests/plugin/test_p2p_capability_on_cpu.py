@@ -1998,3 +1998,26 @@ def test_hixl_same_npu_ipc_restart_open_error_and_validation(hixl_env, monkeypat
         if target2 is not None:
             target2.close()
     assert refcounts[open_calls[0][1]]["count"] == 0 and refcounts[open_calls[1][1]]["count"] == 0
+
+
+def test_hixl_default_host_uses_ray_and_env_ip(hixl_env, monkeypatch):
+    """_default_host resolves IPv4/IPv6 from VERL_P2P_HOST, Ray node IP, or VERL_ZMQ_IP without socket probing."""
+    import ray
+
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    monkeypatch.delenv("VERL_P2P_HOST", raising=False)
+    monkeypatch.delenv("VERL_ZMQ_IP", raising=False)
+    monkeypatch.setattr(ray, "is_initialized", lambda: False)
+    assert hixl_mod._default_host() == "127.0.0.1"
+
+    monkeypatch.setenv("VERL_ZMQ_IP", "[fdbd:dc61:23:1::42]")
+    assert hixl_mod._default_host() == "fdbd:dc61:23:1::42"
+
+    monkeypatch.setattr(ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "[fdbd:dc61:23:1::77]")
+    assert hixl_mod._default_host() == "fdbd:dc61:23:1::77"
+    assert hixl_mod._format_endpoint("fdbd:dc61:23:1::77", 12345) == "[fdbd:dc61:23:1::77]:12345"
+    assert hixl_mod._format_endpoint("10.10.0.2", 12345) == "10.10.0.2:12345"
+
+    monkeypatch.setenv("VERL_P2P_HOST", "[fdbd:dc61:23:1::99]")
+    assert hixl_mod._default_host() == "fdbd:dc61:23:1::99"
