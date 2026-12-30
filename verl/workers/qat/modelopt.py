@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from modelopt.torch.quantization.config import _default_disabled_quantizer_cfg
+from modelopt.torch.quantization.nn.modules import tensor_quantizer
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     GroupedQuantizer,
     TensorQuantizer,
@@ -145,22 +146,122 @@ def _nvfp4_weight_qdq(inputs: torch.Tensor) -> torch.Tensor:
     return _Nvfp4FakeQuant.apply(inputs, False)
 
 
+def _grouped_linear_type():
+    # ModelOpt's weight-loop callback is private. Leave other versions on the native path.
+    import modelopt
+
+    if not torch.version.hip or modelopt.__version__ != "0.47.0":
+        return ()
+    try:
+        from modelopt.torch.quantization.plugins.transformer_engine import _QuantTEGroupedLinear
+    except ImportError:
+        return ()
+    return _QuantTEGroupedLinear
+
+
+def _plain_nvfp4_quantizer(q, cache):
+    return (
+        type(q) is TensorQuantizer
+        and q._quantizer_cache is cache
+        and q.backend == _NVFP4_WEIGHT_BACKEND
+        and q.is_enabled
+        and q._if_quant
+        and not q._if_calib
+        and q.fake_quant
+        and not q.is_static_block_quant
+        and q.pre_quant_scale is None
+        and not q.rotate_is_enabled
+        and not q._forward_hooks
+        and not q._forward_pre_hooks
+        and not q._backward_hooks
+        and not q._backward_pre_hooks
+        and "forward" not in vars(q)
+        and "_fake_quantize" not in vars(q)
+    )
+
+
+class _NVFP4ScaleLoop:
+    """Group only a cold fill, after the owning linear's DDP pre-hook."""
+
+    def __init__(self, linear, cache):
+        self.linear = linear
+        self.cache = cache
+        self.filled = False
+
+    def __call__(self, *weights):
+        # A pre-hook may have replaced the entire quantizer group since installation.
+        quantizers = self.linear.weight_quantizer
+        if not self.filled and not torch.compiler.is_compiling() and not torch.is_inference_mode_enabled():
+            values = self._try_fill(quantizers, weights)
+            if values is not None:
+                self.filled = True
+                return values
+        return tuple(q(w) for q, w in zip(quantizers, weights, strict=True))
+
+    def _try_fill(self, quantizers, weights):
+        from .kernel import nvfp4_scale
+        from .kernel.nvfp4 import fake_quantize_nvfp4
+
+        cache = self.cache
+        hooks = nn.modules.module
+        # ModelOpt permits re-registering a custom backend under an existing name.
+        backends = getattr(tensor_quantizer, "_QUANT_FUNCTIONAL_BACKENDS", {})
+        if (
+            backends.get(_NVFP4_WEIGHT_BACKEND) is not _nvfp4_weight_backend
+            or len(weights) != len(quantizers)
+            or hooks._global_forward_hooks
+            or hooks._global_forward_pre_hooks
+            or hooks._global_backward_hooks
+            or hooks._global_backward_pre_hooks
+            or not nvfp4_scale.supported(weights)
+            or not all(_plain_nvfp4_quantizer(q, cache) for q in quantizers)
+            or any(w.untyped_storage() not in cache.storages for w in weights)
+        ):
+            return None
+        keys = tuple(map(cache.key, weights))
+        if len(set(keys)) != len(keys) or any(key in cache.entries for key in keys):
+            return None
+        with torch.no_grad():
+            scales = nvfp4_scale.grouped_global_scales(weights)
+            values = tuple(fake_quantize_nvfp4(w, s) for w, s in zip(weights, scales.unbind(), strict=True))
+        return tuple(cache.store(k, w, v) for k, w, v in zip(keys, weights, values, strict=True))
+
+
 @contextmanager
-def cache_nvfp4_weights(chunks: list[nn.Module]):
+def cache_nvfp4_weights(chunks: list[nn.Module], *, grouped_scales: bool = False):
     """Reuse weight QDQ only while parameters are fixed, including checkpoint recomputation."""
     cache = NVFP4WeightCache(chunks)
+    linear_type = _grouped_linear_type() if grouped_scales else ()
+    linears = []
+    installed = []
     owners = []
     try:
         for chunk in chunks:
             for module in chunk.modules():
+                if grouped_scales and isinstance(module, linear_type):
+                    linears.append(module)
                 if not isinstance(module, TensorQuantizer) or module.backend != _NVFP4_WEIGHT_BACKEND:
                     continue
                 # Don't replace an existing cache (including an outer scope).
                 if module._quantizer_cache is None:
                     module._quantizer_cache = cache
                     owners.append(module)
+        for linear in linears:
+            qs = linear.weight_quantizer
+            if (
+                isinstance(qs, GroupedQuantizer)
+                and len(qs) == linear.num_gemms
+                and not hasattr(linear, "_compiled_weight_quantizer_loop")
+                and all(isinstance(q, TensorQuantizer) and q._quantizer_cache is cache for q in qs)
+            ):
+                loop = _NVFP4ScaleLoop(linear, cache)
+                linear._compiled_weight_quantizer_loop = loop
+                installed.append(loop)
         yield cache
     finally:
+        for loop in installed:
+            if getattr(loop.linear, "_compiled_weight_quantizer_loop", None) is loop:
+                del loop.linear._compiled_weight_quantizer_loop
         for module in owners:
             if module._quantizer_cache is cache:
                 module._quantizer_cache = None

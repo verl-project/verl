@@ -1007,7 +1007,9 @@ class MegatronEngine(BaseEngine):
         if not forward_only and self._qat_enabled and getattr(self._qat_config, "cache_weight_quantization", False):
             from verl.workers.qat.modelopt import cache_nvfp4_weights
 
-            weight_cache = cache_nvfp4_weights(self.module)
+            weight_cache = cache_nvfp4_weights(
+                self.module, grouped_scales=getattr(self._qat_config, "grouped_weight_scales", False)
+            )
 
         with weight_cache:
             # for flash-attn: (seq_len, batch_size, hidden_size) = (mbs*seq_len, 1, hidden_size)

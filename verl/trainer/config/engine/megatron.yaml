@@ -147,6 +147,8 @@ qat:
   group_size: 16
   # Reuse NVFP4 expert weight QDQ within one Megatron training schedule.
   cache_weight_quantization: false
+  # Compute one independent scale per expert in a grouped reduction on cache fill.
+  grouped_weight_scales: false
   # Module name patterns to exclude from quantization (fnmatch style for Megatron)
   ignore_patterns:
     - "lm_head"

@@ -213,6 +213,12 @@ training schedule. It defaults to `false`. Budget two bytes per cached BF16/FP16
 element. Weights must remain fixed until the cache is cleared before the optimizer
 step. With a single microbatch and no recomputation there is no reuse.
 
+With the cache enabled, `actor_rollout_ref.actor.megatron.qat.grouped_weight_scales=true`
+computes independent FP32 scales together on the first fill of a TE grouped linear.
+Weight QDQ still runs per matrix. This opt-in path requires ModelOpt 0.47.0 on
+gfx942 and equally shaped, contiguous BF16 or FP16 matrices. Other layouts, compiled loops
+and hooked quantizers keep the ordinary per-weight path.
+
 ### Engine notes
 
 - **vLLM**: quantized FP8/MXFP8/MXFP4 rollouts default to

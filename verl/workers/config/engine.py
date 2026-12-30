@@ -161,6 +161,7 @@ class QATEngineConfig(BaseConfig):
         group_size (int): Group size for blockwise quantization, default 16
         ignore_patterns (list[str]): Module name patterns to exclude from quantization
         cache_weight_quantization (bool): Reuse NVFP4 expert weight QDQ within a training schedule.
+        grouped_weight_scales (bool): Reduce independent NVFP4 expert scales together on cache fill.
     """
 
     enable: bool = False
@@ -168,10 +169,13 @@ class QATEngineConfig(BaseConfig):
     group_size: int = 16
     ignore_patterns: list[str] = field(default_factory=lambda: ["lm_head", "embed_tokens", "re:.*mlp.gate$"])
     cache_weight_quantization: bool = False
+    grouped_weight_scales: bool = False
 
     def __post_init__(self):
         if self.cache_weight_quantization and not (self.enable and self.mode == "nvfp4"):
             raise ValueError("cache_weight_quantization requires enabled NVFP4 QAT")
+        if self.grouped_weight_scales and not self.cache_weight_quantization:
+            raise ValueError("grouped_weight_scales requires cache_weight_quantization")
 
 
 @dataclass

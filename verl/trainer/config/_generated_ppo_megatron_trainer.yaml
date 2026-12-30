@@ -92,6 +92,7 @@ actor_rollout_ref:
         mode: fp8
         group_size: 16
         cache_weight_quantization: false
+        grouped_weight_scales: false
         ignore_patterns:
         - lm_head
         - '*mlp.gate'
@@ -301,6 +302,7 @@ actor_rollout_ref:
         mode: fp8
         group_size: 16
         cache_weight_quantization: false
+        grouped_weight_scales: false
         ignore_patterns:
         - lm_head
         - '*mlp.gate'
@@ -676,6 +678,7 @@ critic:
       mode: fp8
       group_size: 16
       cache_weight_quantization: false
+      grouped_weight_scales: false
       ignore_patterns:
       - lm_head
       - '*mlp.gate'

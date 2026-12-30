@@ -51,3 +51,18 @@ def test_activation_scale_is_per_token(monkeypatch, fast_math):
     out = quantize(inputs)
     assert torch.isfinite(out).all() and out[0].any() and not out[-1].any()
     assert torch.equal(out, torch.cat([quantize(row) for row in inputs.split(1)]))
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_grouped_scales_match_separate_matrices(dtype):
+    from verl.workers.qat.kernel import nvfp4_scale
+
+    # Multiple reduction tiles, a partial final tile, distinct maxima and an all-zero expert.
+    weights = tuple(torch.zeros(33, 144, device="cuda", dtype=dtype) for _ in range(3))
+    weights[0][0, 0] = 0.5
+    weights[1][-1, -1] = -4
+    assert nvfp4_scale.supported(weights)
+    assert not nvfp4_scale.supported((weights[0], weights[1].t()))
+    scales = nvfp4_scale.grouped_global_scales(weights)
+    expected = torch.cat([nvfp4.nvfp4_global_scale(w) for w in weights])
+    assert torch.equal(scales.view(torch.uint8), expected.view(torch.uint8))
