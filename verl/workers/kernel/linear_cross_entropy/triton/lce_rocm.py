@@ -55,6 +55,10 @@ LN2 = gl.constexpr(0.6931471805599453)
 # Additive logit penalty for padded vocab columns (finite so that 0 * penalty == 0).
 MASK_PENALTY = gl.constexpr(-1.0e30)
 
+# Triton 3.9 renamed ``shared_memory_descriptor._reinterpret`` to ``reinterpret``; the arguments are the same.
+_SMEM = gl.shared_memory_descriptor
+_reinterpret = _SMEM.reinterpret if hasattr(_SMEM, "reinterpret") else _SMEM._reinterpret
+
 # ----------------------------------------------------------------------------------------------
 # Tunables
 # ----------------------------------------------------------------------------------------------
@@ -278,10 +282,10 @@ def _gemm_tile(
         smem_b = gl.allocate_shared_memory(w_ptr.type.element_ty, [BLOCK_K, BLOCK_N], plain_b)
         smem_a1 = gl.allocate_shared_memory(h_ptr.type.element_ty, [BLOCK_M, BLOCK_K], plain_a)
         smem_b1 = gl.allocate_shared_memory(w_ptr.type.element_ty, [BLOCK_K, BLOCK_N], plain_b)
-        ra = smem_a._reinterpret(h_ptr.type.element_ty, [BLOCK_M, BLOCK_K], smem_a_layout)
-        rb = smem_b._reinterpret(w_ptr.type.element_ty, [BLOCK_K, BLOCK_N], smem_b_layout)
-        ra1 = smem_a1._reinterpret(h_ptr.type.element_ty, [BLOCK_M, BLOCK_K], smem_a_layout)
-        rb1 = smem_b1._reinterpret(w_ptr.type.element_ty, [BLOCK_K, BLOCK_N], smem_b_layout)
+        ra = _reinterpret(smem_a, h_ptr.type.element_ty, [BLOCK_M, BLOCK_K], smem_a_layout)
+        rb = _reinterpret(smem_b, w_ptr.type.element_ty, [BLOCK_K, BLOCK_N], smem_b_layout)
+        ra1 = _reinterpret(smem_a1, h_ptr.type.element_ty, [BLOCK_M, BLOCK_K], smem_a_layout)
+        rb1 = _reinterpret(smem_b1, w_ptr.type.element_ty, [BLOCK_K, BLOCK_N], smem_b_layout)
         gl.amd.cdna4.async_copy.buffer_load_to_shared(smem_a, a_base, offs_a)
         gl.amd.cdna4.async_copy.buffer_load_to_shared(smem_b, b_base, offs_b)
         gl.amd.cdna4.async_copy.commit_group()
@@ -429,14 +433,14 @@ def _gemm_tile_pp(
     wAb1 = gl.allocate_shared_memory(ety, [HM, BLOCK_K], pA)
     wBl1 = gl.allocate_shared_memory(ety, [BLOCK_K, HN], pB)
     wBr1 = gl.allocate_shared_memory(ety, [BLOCK_K, HN], pB)
-    rAt0 = wAt0._reinterpret(ety, [HM, BLOCK_K], sA)
-    rAb0 = wAb0._reinterpret(ety, [HM, BLOCK_K], sA)
-    rBl0 = wBl0._reinterpret(ety, [BLOCK_K, HN], sB)
-    rBr0 = wBr0._reinterpret(ety, [BLOCK_K, HN], sB)
-    rAt1 = wAt1._reinterpret(ety, [HM, BLOCK_K], sA)
-    rAb1 = wAb1._reinterpret(ety, [HM, BLOCK_K], sA)
-    rBl1 = wBl1._reinterpret(ety, [BLOCK_K, HN], sB)
-    rBr1 = wBr1._reinterpret(ety, [BLOCK_K, HN], sB)
+    rAt0 = _reinterpret(wAt0, ety, [HM, BLOCK_K], sA)
+    rAb0 = _reinterpret(wAb0, ety, [HM, BLOCK_K], sA)
+    rBl0 = _reinterpret(wBl0, ety, [BLOCK_K, HN], sB)
+    rBr0 = _reinterpret(wBr0, ety, [BLOCK_K, HN], sB)
+    rAt1 = _reinterpret(wAt1, ety, [HM, BLOCK_K], sA)
+    rAb1 = _reinterpret(wAb1, ety, [HM, BLOCK_K], sA)
+    rBl1 = _reinterpret(wBl1, ety, [BLOCK_K, HN], sB)
+    rBr1 = _reinterpret(wBr1, ety, [BLOCK_K, HN], sB)
 
     offs_am = gl.arange(0, HM, gl.SliceLayout(1, lA))
     offs_ak = gl.arange(0, BLOCK_K, gl.SliceLayout(0, lA))
@@ -675,7 +679,7 @@ def _fwd_capture_targets(
         flat_l: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[HALF_N, PAD]], [BLOCK_M * HALF_N], [0])
         e_l: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
         buf = gl.allocate_shared_memory(gl.float32, [BLOCK_M, HALF_N], buf_l)
-        flat_buf = buf._reinterpret(gl.float32, [BLOCK_M * HALF_N], flat_l)
+        flat_buf = _reinterpret(buf, gl.float32, [BLOCK_M * HALF_N], flat_l)
         z_even, z_odd = gl.split(gl.reshape(z, [BLOCK_M, HALF_N, 2]))
         for e0 in range(e_begin, e_end, BLOCK_E):
             e = e0 + gl.arange(0, BLOCK_E, layout=e_l)
@@ -723,7 +727,7 @@ def _fwd_capture_targets_lr(
         flat_l: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[HALF_N, PAD]], [BLOCK_M * HALF_N], [0])
         e_l: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
         buf = gl.allocate_shared_memory(gl.float32, [BLOCK_M, HALF_N], buf_l)
-        flat_buf = buf._reinterpret(gl.float32, [BLOCK_M * HALF_N], flat_l)
+        flat_buf = _reinterpret(buf, gl.float32, [BLOCK_M * HALF_N], flat_l)
         zl_even, zl_odd = gl.split(gl.reshape(z_l, [BLOCK_M, HALF_N, 2]))
         zr_even, zr_odd = gl.split(gl.reshape(z_r, [BLOCK_M, HALF_N, 2]))
         for e0 in range(e_begin, e_end, BLOCK_E):
