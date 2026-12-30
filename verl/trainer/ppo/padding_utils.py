@@ -191,8 +191,8 @@ def append_padding_samples(
     template_sample, template_tag = construct_minimal_padding_template(source_td, batch.tags[source_idx], eos_token_id)
     if use_aux_refs:
         # Keep padding and real rows in the same reference format without fetching payloads.
-        for key in (tq.AUX_SLOT, tq.AUX_TEACHER_SLOT):
-            ref = unwrap_non_tensor_data(template_sample.get(key))
+        for key, value in list(template_sample.items()):
+            ref = unwrap_non_tensor_data(value)
             if isinstance(ref, tq.AuxRef):
                 template_sample[key] = ref.zero_like(SYNTHETIC_PADDING_SEQ_LEN)
 

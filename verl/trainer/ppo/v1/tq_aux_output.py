@@ -35,6 +35,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
+ROLLOUT_AUX_SLOT = "__aux_rollout__"
+TEACHER_AUX_SLOT = "__aux_teacher__"
+
 
 def _validate_inference(inference: DictConfig, role: str) -> None:
     if inference.name != "vllm":
@@ -47,20 +50,27 @@ def _validate_inference(inference: DictConfig, role: str) -> None:
 def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
     """Configure vLLM writers and TransferQueue's aux_object_store in place, returning trainer state."""
     aux_output = config.aux_output
+    rollout = config.actor_rollout_ref.rollout
+    slots: dict[str, dict[str, str]] = {}
     # A storage preference alone must not start a writer or change what the model computes.
-    rollout_uses_object_store = (
-        aux_output.rollout.use_object_store and config.actor_rollout_ref.rollout.enable_rollout_routing_replay
-    )
-    teacher_fields = {}
+    if aux_output.rollout.use_object_store and rollout.enable_rollout_routing_replay:
+        slots[ROLLOUT_AUX_SLOT] = {"routed_experts": "routed_experts"}
+
+    teacher_fields: dict[str, Any] = {}
     if aux_output.teacher.use_object_store and config.distillation.enabled:
         from verl.trainer.distillation.losses import get_distillation_loss_settings
 
         loss = config.distillation.distillation_loss
         if get_distillation_loss_settings(loss.loss_mode).use_topk:
             teacher_fields["return_topk_logprobs"] = loss.topk
+            slots[TEACHER_AUX_SLOT] = {
+                "teacher_ids": "topk_token_ids",
+                "teacher_logprobs": "topk_logprobs",
+            }
 
-    teacher_uses_object_store = bool(teacher_fields)
-    enabled = rollout_uses_object_store or teacher_uses_object_store
+    rollout_uses_object_store = ROLLOUT_AUX_SLOT in slots
+    teacher_uses_object_store = TEACHER_AUX_SLOT in slots
+    enabled = bool(slots)
     shared_store = {
         "object_store": aux_output.object_store,
         "object_store_extra_config": OmegaConf.to_container(aux_output.object_store_extra_config, resolve=True),
@@ -68,7 +78,7 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
     OmegaConf.update(
         config.transfer_queue,
         "aux_object_store",
-        {**shared_store, "enable": enabled, "restore_key_prefix": None},
+        {**shared_store, "enable": enabled, "restore_key_prefix": None, "slots": slots},
         merge=False,
         force_add=True,
     )
@@ -76,9 +86,8 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
         return None
 
     # Fail before rollout starts. A missing API in a worker would cause every prompt to be retried.
-    from transfer_queue import AUX_SLOT, AUX_TEACHER_SLOT, AuxRef, get_aux_store  # noqa: F401
+    from transfer_queue import AuxRef, get_aux_store  # noqa: F401
 
-    rollout = config.actor_rollout_ref.rollout
     namespace = rollout.get("prefix_cache_namespace") or uuid.uuid4().hex
     writers: list[tuple[DictConfig, str, str, dict]] = []
     if rollout_uses_object_store:
@@ -127,11 +136,11 @@ def pack_agent_aux_refs(field: dict[str, Any], output: AgentLoopOutput) -> None:
     seq_len = prompt_len + len(output.response_ids)
     if output.aux_objects is not None:
         spans = clip_aux_spans(output.aux_objects, seq_len)
-        field[tq.AUX_SLOT] = tq.AuxRef.from_spans(spans, seq_len=seq_len)
+        field[ROLLOUT_AUX_SLOT] = tq.AuxRef.from_spans(spans, seq_len=seq_len)
     if output.teacher_aux_objects is not None:
         # Each response token is predicted by the preceding input row.
         spans = clip_aux_spans(output.teacher_aux_objects, end=seq_len - 1, start=max(prompt_len - 1, 0))
-        field[tq.AUX_TEACHER_SLOT] = tq.AuxRef.from_spans(spans, seq_len=seq_len)
+        field[TEACHER_AUX_SLOT] = tq.AuxRef.from_spans(spans, seq_len=seq_len)
 
 
 def reclaim_aux_prefixes(prefixes: list[str]) -> None:

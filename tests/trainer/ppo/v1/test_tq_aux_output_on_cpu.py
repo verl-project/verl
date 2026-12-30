@@ -23,7 +23,6 @@ from urllib.parse import quote
 import pytest
 import transfer_queue as tq
 from hydra import compose, initialize_config_module
-from omegaconf import OmegaConf
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
 from verl.experimental.teacher_loop.teacher_manager import AsyncTeacherLLMServerManager
@@ -31,20 +30,23 @@ from verl.trainer.ppo.padding_utils import SYNTHETIC_PADDING_SEQ_LEN, append_pad
 from verl.trainer.ppo.v1 import tq_schema
 from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopWorkerTQ
 from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloaderAsync
-from verl.trainer.ppo.v1.tq_aux_output import AuxTrainerState, configure_aux_object_store
+from verl.trainer.ppo.v1.tq_aux_output import (
+    ROLLOUT_AUX_SLOT,
+    TEACHER_AUX_SLOT,
+    AuxTrainerState,
+    configure_aux_object_store,
+)
 from verl.utils.aux_output import stitch_aux_spans
 
 
 @pytest.fixture
 def aux_config(monkeypatch):
-    # Keep veRL's config and span-boundary tests runnable when the pinned CPU wheel predates AuxRef.
+    # Keep verl's config and span-boundary tests runnable when the pinned CPU wheel predates AuxRef.
     if find_spec("transfer_queue.aux_output") is None:
 
         def from_spans(spans, seq_len):
             return SimpleNamespace(seq_len=seq_len, to_spans=lambda: spans)
 
-        monkeypatch.setattr(tq, "AUX_SLOT", "__aux__", raising=False)
-        monkeypatch.setattr(tq, "AUX_TEACHER_SLOT", "__aux_teacher__", raising=False)
         monkeypatch.setattr(tq, "AuxRef", SimpleNamespace(from_spans=from_spans), raising=False)
         monkeypatch.setattr(tq, "get_aux_store", object(), raising=False)
 
@@ -132,35 +134,37 @@ async def test_aux_spans_and_agent_loop_packing(monkeypatch, aux_config):
 
     fields = put.await_args.kwargs["fields"]
     assert "aux_objects" not in fields.keys() and "teacher_ids" not in fields.keys()
-    student_ref, teacher_ref = fields[tq.AUX_SLOT][0], fields[tq.AUX_TEACHER_SLOT][0]
+    student_ref, teacher_ref = fields[ROLLOUT_AUX_SLOT][0], fields[TEACHER_AUX_SLOT][0]
     assert student_ref.seq_len == teacher_ref.seq_len == 5
     assert student_ref.to_spans() == [("v7/a", 0, 3), ("v8/b", 3, 5)]
     # Response tokens [3, 5) are predicted by teacher input rows [2, 4).
     assert teacher_ref.to_spans() == [("teacher/a", 2, 3), ("teacher/b", 3, 4)]
 
 
-def test_aux_refs_preserved_across_repack_and_padding():
+def test_aux_refs_preserved_across_repack_and_padding(aux_config):
     pytest.importorskip("transfer_queue.aux_output")
     # Neither session repacking nor synthetic padding may open the external store.
-    config = OmegaConf.create(
-        {"transfer_queue": {"aux_object_store": {"enable": True, "object_store": "unused.Store"}}}
-    )
+    aux_config.aux_output.object_store = "unused.Store"
+    aux_config.aux_output.rollout.use_object_store = True
+    aux_config.actor_rollout_ref.rollout.external_kv_cache_invalidation = "salt"
+    aux_config.transfer_queue.backend.SimpleStorage.num_data_storage_units = 2
+    configure_aux_object_store(aux_config)
     partition_id = f"test-{uuid.uuid4().hex}"
     uid = "u0"
     aux_ref = tq.AuxRef.from_spans([("student/a", 0, 3)], seq_len=3)
-    tq.init(config.transfer_queue)
+    tq.init(aux_config.transfer_queue)
     try:
         tq.kv_put(uid, partition_id, fields={"uid": uid}, tag=tq_schema.prompt_tag("running", global_steps=4))
         tq.kv_put(
             key=f"{uid}_0_0",
             partition_id=partition_id,
-            fields={"session_id": 0, tq.AUX_SLOT: aux_ref},
+            fields={"session_id": 0, ROLLOUT_AUX_SLOT: aux_ref},
             tag={"status": "success", "global_steps": 4},
         )
         tq.kv_put(key=f"{uid}_0", partition_id=partition_id, tag=tq_schema.session_tag("finished", session_id=0))
 
         dataloader = object.__new__(StreamingDataloaderAsync)
-        dataloader.config = config
+        dataloader.config = aux_config
         dataloader.global_steps = 5
         dataloader.default_rollout_n = 2
         dataloader.agent_loop_manager = SimpleNamespace(generate_sequences=lambda _batch: None)
@@ -170,8 +174,8 @@ def test_aux_refs_preserved_across_repack_and_padding():
         batch = tq.KVBatchMeta(keys=[f"{uid}_1_0"], tags=[{"seq_len": 3}], partition_id=partition_id)
         padded_batch = append_padding_samples(batch, pad_size=1, eos_token_id=2, use_aux_refs=True)
         stored_refs = tq.kv_batch_get(
-            keys=padded_batch.keys, partition_id=partition_id, select_fields=[tq.AUX_SLOT], resolve_aux=False
-        )[tq.AUX_SLOT]
+            keys=padded_batch.keys, partition_id=partition_id, select_fields=[ROLLOUT_AUX_SLOT], resolve_aux=False
+        )[ROLLOUT_AUX_SLOT]
         assert stored_refs[0] == aux_ref
         assert stored_refs[1] == aux_ref.zero_like(SYNTHETIC_PADDING_SEQ_LEN)
     finally:

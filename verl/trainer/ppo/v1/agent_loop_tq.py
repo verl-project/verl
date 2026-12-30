@@ -258,7 +258,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             field = output.as_dict()
             if not validate and (self.rollout_uses_object_store or self.teacher_uses_object_store):
                 if self.rollout_uses_object_store:
-                    assert output.aux_objects, f"Missing {tq.AUX_SLOT} in session {uid}_{session_id}"
+                    assert output.aux_objects, f"Missing aux_objects in session {uid}_{session_id}"
                 pack_agent_aux_refs(field, output)
             field.update(kwargs)
             # do not store raw image/video
