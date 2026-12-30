@@ -438,7 +438,7 @@ def index_select_tensor_dict(batch: TensorDict, indices: torch.Tensor | list[int
 
     Args:
         batch: The TensorDict to index into. Can be None.
-        indices: 1D tensor or list of integers specifying which rows to select.
+        indices: 1D row indices or a boolean mask matching the batch length.
 
     Returns:
         A new TensorDict containing only the selected rows, or None if
@@ -454,22 +454,38 @@ def index_select_tensor_dict(batch: TensorDict, indices: torch.Tensor | list[int
         - NonTensorData (scalar metadata) is preserved unchanged
     """
     if isinstance(indices, list):
-        indices = torch.tensor(indices)
+        indices = torch.tensor(indices) if indices else torch.empty(0, dtype=torch.long)
 
     assert indices.dim() == 1, "indices must be a 1D tensor"
+    if indices.dtype == torch.bool and batch is not None:
+        if len(indices) != len(batch):
+            raise IndexError("Boolean mask must match the batch length")
+        indices = indices.nonzero(as_tuple=True)[0]
 
     data_dict = {}
     batch_size = indices.shape[0]
+    row_indices = None
 
     if batch is not None:
         for key, tensor in batch.items():
             if isinstance(tensor, torch.Tensor) and not tensor.is_nested:
                 data_dict[key] = tensor[indices]
             elif isinstance(tensor, torch.Tensor) and tensor.is_nested:
-                tensor_lst = tensor.unbind()  # for performance
-                selected_tensors = [tensor_lst[idx] for idx in indices]
+                ragged_idx = getattr(tensor, "_ragged_idx", tensor.dim() - 1)
+                if not batch_size:
+                    # There are no rows from which to infer the dense dimensions.
+                    data_dict[key] = torch.nested.nested_tensor_from_jagged(
+                        tensor.values().narrow(ragged_idx - 1, 0, 0),
+                        offsets=tensor.offsets()[:1],
+                        jagged_dim=ragged_idx,
+                    )
+                    continue
+                if row_indices is None:
+                    # Avoid synchronizing once per row and per nested field on CUDA.
+                    row_indices = indices.tolist()
+                tensor_lst = tensor.unbind()
                 data_dict[key] = nested_tensor_from_tensor_list(
-                    selected_tensors, ragged_idx=getattr(tensor, "_ragged_idx", tensor.dim() - 1)
+                    [tensor_lst[idx] for idx in row_indices], ragged_idx=ragged_idx
                 )
             else:
                 # This handles NonTensorStack (indexable by batch dim) and NonTensorData (scalar metadata).
@@ -648,6 +664,7 @@ def assert_tensordict_eq(tensordict1: TensorDict, tensordict2: TensorDict):
         - Nested tensors are unbound and compared component by component
         - Non-tensor values are compared with standard equality
     """
+    assert tensordict1.batch_size == tensordict2.batch_size, "TensorDict batch sizes differ"
     tensordict1_key_set = set(tensordict1.keys())
     tensordict2_key_set = set(tensordict2.keys())
     assert tensordict1_key_set == tensordict2_key_set, (
@@ -670,7 +687,7 @@ def assert_tensordict_eq(tensordict1: TensorDict, tensordict2: TensorDict):
                 for c1, c2 in zip(t1, t2, strict=True):
                     assert torch.equal(c1, c2), f"Nested tensor components have different values. {c1=} vs {c2=}"
             else:
-                assert torch.all(torch.eq(val, val2)).item()
+                assert torch.equal(val, val2), f"Tensor values or shapes differ for {key}"
         else:
             assert val == val2
 
@@ -715,7 +732,7 @@ def get_keys(tensordict: TensorDict, keys: Iterable[str]) -> TensorDict:
     """Extract a subset of keys from a TensorDict into a new TensorDict.
 
     Creates a new TensorDict containing only the specified keys. Values
-    are properly categorized as tensor or non-tensor data.
+    retain their storage and the original batch dimensions, even for metadata-only selections.
 
     Args:
         tensordict: The source TensorDict.
@@ -733,21 +750,7 @@ def get_keys(tensordict: TensorDict, keys: Iterable[str]) -> TensorDict:
         >>> list(subset.keys())
         ['a', 'c']
     """
-    tensor_output = {}
-    non_tensor_output = {}
-    for key in keys:
-        if key not in tensordict.keys():
-            raise KeyError(f"key {key} not in tensordict")
-        output = tensordict.get(key)
-        if isinstance(output, torch.Tensor):
-            tensor_output[key] = output
-        elif isinstance(output, NonTensorStack):
-            tensor_output[key] = output.tolist()
-        else:
-            assert isinstance(output, NonTensorData)
-            non_tensor_output[key] = output.data
-
-    return get_tensordict(tensor_output, non_tensor_output)
+    return tensordict.select(*keys, strict=True)
 
 
 def pop(tensordict: TensorDict, key: str, default=None) -> Any:
@@ -789,7 +792,7 @@ def pop_keys(tensordict: TensorDict, keys: Iterable[str]) -> TensorDict:
     """Remove multiple keys from a TensorDict and return them as a new TensorDict.
 
     Removes the specified keys from the source TensorDict and creates a new
-    TensorDict containing those keys and their values.
+    TensorDict containing those keys and their values. Missing or duplicate keys leave the input unchanged.
 
     Args:
         tensordict: The source TensorDict to pop from (modified in-place).
@@ -809,21 +812,13 @@ def pop_keys(tensordict: TensorDict, keys: Iterable[str]) -> TensorDict:
         >>> list(popped.keys())
         ['a', 'c']
     """
-    tensor_output = {}
-    non_tensor_output = {}
+    keys = list(keys)
+    if len(set(keys)) != len(keys):
+        raise KeyError("Cannot pop the same key twice")
+    selected = get_keys(tensordict, keys)
     for key in keys:
-        if key not in tensordict.keys():
-            raise KeyError(f"key {key} not in tensordict")
-        output = tensordict.get(key)
-        if isinstance(output, torch.Tensor):
-            tensor_output[key] = tensordict.pop(key)
-        elif isinstance(output, NonTensorStack):
-            tensor_output[key] = tensordict.pop(key).tolist()
-        else:
-            assert isinstance(output, NonTensorData)
-            non_tensor_output[key] = tensordict.pop(key)
-
-    return get_tensordict(tensor_output, non_tensor_output)
+        del tensordict[key]
+    return selected
 
 
 def pad_to_divisor(data: TensorDict, size_divisor: int):
