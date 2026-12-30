@@ -349,6 +349,13 @@ async def async_kv_batch_meta2batch_meta(meta: KVBatchMeta) -> BatchMeta:
         TQ_INITIALIZED = True
     tq_client = tq.get_client()
     batch_meta = await tq_client.async_kv_retrieve_meta(keys=meta.keys, partition_id=meta.partition_id, create=False)
+    # TransferQueue leaves unknown keys out of the result, so check before the requested count is lost.
+    if batch_meta.size != len(meta.keys):
+        raise RuntimeError(
+            f"TransferQueue found only {batch_meta.size} of {len(meta.keys)} requested keys in partition "
+            f"{meta.partition_id!r}. The missing keys were cleared or never registered (the TransferQueue "
+            "controller log lists them)."
+        )
     fields = meta.fields
     if fields is not None:
         if isinstance(fields, str):

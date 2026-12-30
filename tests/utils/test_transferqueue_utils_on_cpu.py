@@ -14,6 +14,7 @@
 
 import gc
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -122,3 +123,18 @@ def test_meta_to_realdata_passes_complete_batch(monkeypatch):
         tqu._shutdown_async_bridge_runtime()
     assert data.batch_size[0] == 4
     assert "loss_mask" in data.keys()
+
+
+@pytest.mark.parametrize("found", [0, 1])
+def test_kv_batch_meta2batch_meta_raises_on_missing_keys(monkeypatch, found):
+    class _FakeKVClient:
+        async def async_kv_retrieve_meta(self, keys, partition_id, create):
+            return _FakeMeta(size=found, field_names=[])
+
+    monkeypatch.setattr(tqu, "tq", SimpleNamespace(get_client=_FakeKVClient))
+    monkeypatch.setattr(tqu, "TQ_INITIALIZED", True)
+    try:
+        with pytest.raises(RuntimeError, match=f"found only {found} of 2 requested keys"):
+            tqu.kv_batch_meta2batch_meta(SimpleNamespace(keys=["a", "b"], partition_id="train"))
+    finally:
+        tqu._shutdown_async_bridge_runtime()
