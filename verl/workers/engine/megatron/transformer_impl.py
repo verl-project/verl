@@ -15,6 +15,7 @@
 import inspect
 import logging
 import os
+from contextlib import nullcontext
 from functools import partial
 from typing import Any, Callable, ContextManager, Iterator
 
@@ -1001,17 +1002,24 @@ class MegatronEngine(BaseEngine):
         # batch should be a list of batches inside micro-batches
         batch_generator = make_batch_generator(micro_batches, vpp_size=len(self.module))
 
-        # TODO: we may use the new schedule instead
-        # for flash-attn: (seq_len, batch_size, hidden_size) = (mbs*seq_len, 1, hidden_size)
-        losses_reduced = forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=batch_generator,
-            model=self.module,
-            num_microbatches=n_micro_batch,
-            seq_length=1,  # the communication shape is obtained via p2p comm
-            micro_batch_size=1,  # the communication shape is obtained via p2p comm
-            forward_only=forward_only,
-        )
+        # A schedule may recompute forwards, but cannot span an optimizer update.
+        weight_cache = nullcontext()
+        if not forward_only and self._qat_enabled and getattr(self._qat_config, "cache_weight_quantization", False):
+            from verl.workers.qat.modelopt import cache_nvfp4_weights
+
+            weight_cache = cache_nvfp4_weights(self.module)
+
+        with weight_cache:
+            # for flash-attn: (seq_len, batch_size, hidden_size) = (mbs*seq_len, 1, hidden_size)
+            losses_reduced = forward_backward_func(
+                forward_step_func=forward_step,
+                data_iterator=batch_generator,
+                model=self.module,
+                num_microbatches=n_micro_batch,
+                seq_length=1,  # the communication shape is obtained via p2p comm
+                micro_batch_size=1,  # the communication shape is obtained via p2p comm
+                forward_only=forward_only,
+            )
 
         if self.model_config.mtp.enable and mpu.is_pipeline_last_stage(ignore_virtual=True):
             # All CP ranks must participate in the all_reduce inside get_megatron_mtp_loss,

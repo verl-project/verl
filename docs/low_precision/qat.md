@@ -207,6 +207,12 @@ agreement with CUDA. The FlashInfer comparison below applies to CUDA.
   `FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH`; set it the same way for the trainer and the rollout. The rollout
   quantizes the `down_proj` input inside the fused kernel, so that input matches only approximately.
 
+With Megatron DDP, `actor_rollout_ref.actor.megatron.qat.cache_weight_quantization=true`
+reuses dequantized expert weights across microbatches and recomputation in one
+training schedule. It defaults to `false`. Budget two bytes per cached BF16/FP16
+element. Weights must remain fixed until the cache is cleared before the optimizer
+step. With a single microbatch and no recomputation there is no reuse.
+
 ### Engine notes
 
 - **vLLM**: quantized FP8/MXFP8/MXFP4 rollouts default to

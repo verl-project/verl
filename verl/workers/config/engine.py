@@ -160,12 +160,18 @@ class QATEngineConfig(BaseConfig):
         mode (str): Quantization mode, "fp8", "mxfp8", "mxfp4", or "nvfp4", default "fp8"
         group_size (int): Group size for blockwise quantization, default 16
         ignore_patterns (list[str]): Module name patterns to exclude from quantization
+        cache_weight_quantization (bool): Reuse NVFP4 expert weight QDQ within a training schedule.
     """
 
     enable: bool = False
     mode: str = "fp8"
     group_size: int = 16
     ignore_patterns: list[str] = field(default_factory=lambda: ["lm_head", "embed_tokens", "re:.*mlp.gate$"])
+    cache_weight_quantization: bool = False
+
+    def __post_init__(self):
+        if self.cache_weight_quantization and not (self.enable and self.mode == "nvfp4"):
+            raise ValueError("cache_weight_quantization requires enabled NVFP4 QAT")
 
 
 @dataclass
@@ -241,6 +247,9 @@ class McoreEngineConfig(EngineConfig):
         assert self.strategy == "megatron"
         assert self.dtype in ["bfloat16", "float16"], f"dtype {self.dtype} not supported"
         from verl.workers.qat.low_precision import real_nvfp4_enabled
+
+        if self.use_megatron_fsdp and getattr(self.qat, "cache_weight_quantization", False):
+            raise ValueError("cache_weight_quantization requires Megatron DDP with stable parameter storage")
 
         if real_nvfp4_enabled(self.override_transformer_config):
             if self.qat.enable:

@@ -145,6 +145,8 @@ qat:
   mode: "fp8"
   # Group size for blockwise quantization (NVFP4 requires 16)
   group_size: 16
+  # Reuse NVFP4 expert weight QDQ within one Megatron training schedule.
+  cache_weight_quantization: false
   # Module name patterns to exclude from quantization (fnmatch style for Megatron)
   ignore_patterns:
     - "lm_head"
