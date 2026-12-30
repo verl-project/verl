@@ -359,6 +359,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             num_preempted=0,
         )
         min_global_steps, max_global_steps = None, None
+        salt_global_steps, last_salt_global_steps = None, None
+        saw_salted_tokens = False
+        saw_unsalted_tokens = False
+        last_attempt_salted = False
         # Prefix-cache hits are reported per prefill. The base client returns the
         # server's TokenOutput directly (so sync mode surfaces num_cached_tokens),
         # but here we rebuild a fresh TokenOutput across resume iterations, so we
@@ -413,6 +417,13 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 final_output.extra_fields["response_support_complete"] = np.concatenate([previous, current])
             final_output.stop_reason = output.stop_reason
 
+            # Each resume is a new backend request. Only aggregate reported
+            # counters: some backends omit statistics for aborted segments.
+            for key in ("spec_num_draft_tokens", "spec_num_accepted_tokens", "spec_num_verify_steps"):
+                value = output.extra_fields.get(key)
+                if value is not None:
+                    final_output.extra_fields[key] = final_output.extra_fields.get(key, 0) + int(value)
+
             # carry the initial prefill's prefix-cache hit count forward
             if num_cached_tokens is None:
                 num_cached_tokens = output.extra_fields.get("num_cached_tokens")
@@ -421,8 +432,27 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             # and keep min/max monotonic across retries that may hit an older replica)
             global_steps = output.extra_fields.get("global_steps", None)
             if global_steps is not None and len(output.token_ids) > 0:
-                min_global_steps = global_steps if min_global_steps is None else min(min_global_steps, global_steps)
+                # The version the server admitted this attempt on: a keep-mode weight sync can land
+                # mid-request, so ``global_steps`` is the version the attempt *finished* on.
+                start = output.extra_fields.get("min_global_steps")
+                if start is None:  # a server that does not report it, or reports None
+                    start = global_steps
+                min_global_steps = start if min_global_steps is None else min(min_global_steps, start)
                 max_global_steps = global_steps if max_global_steps is None else max(max_global_steps, global_steps)
+
+            has_salt = "salt_global_steps" in output.extra_fields
+            attempt_salt = output.extra_fields.get("salt_global_steps", None)
+            last_attempt_salted = has_salt
+            last_salt_global_steps = attempt_salt if has_salt else None
+            if len(output.token_ids) > 0:
+                if has_salt:
+                    saw_salted_tokens = True
+                    if attempt_salt is not None:
+                        salt_global_steps = (
+                            attempt_salt if salt_global_steps is None else min(salt_global_steps, attempt_salt)
+                        )
+                else:
+                    saw_unsalted_tokens = True
 
             # 3. update max_new_tokens
             if original_max_tokens is not None:
@@ -446,6 +476,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         final_output.extra_fields["min_global_steps"] = min_global_steps
         final_output.extra_fields["max_global_steps"] = max_global_steps
         final_output.extra_fields["num_cached_tokens"] = num_cached_tokens
+        if saw_salted_tokens:
+            final_output.extra_fields["salt_global_steps"] = salt_global_steps
+        elif not saw_unsalted_tokens and last_attempt_salted:
+            final_output.extra_fields["salt_global_steps"] = last_salt_global_steps
         return final_output
 
 

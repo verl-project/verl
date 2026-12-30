@@ -28,11 +28,13 @@ The weights are already sharded on the trainer; ``sharded_p2p`` keeps them shard
 ``CheckpointEngineManager`` -> ``CheckpointEngineWorker`` flow as the other engines.
 
 **Export.** The engine takes the training engine in ``send_weights(engine, global_steps)`` and exports
-each rank's local shards: ``get_per_tensor_param_shard()`` for FSDP (a ``Shard(0)`` or replicated shard
-is one byte interval of the flattened tensor) and ``get_per_tensor_param_hf_shard()`` for Megatron (local
-shards in final HF coordinates, reusing the ``delta_sharded`` Megatron-Bridge probe). Nothing is sent
-twice: TP-sharded Megatron parameters come from data-parallel rank 0 only, and replicated experts
-round-robin over the expert-data-parallel group.
+each rank's local shards via the unified ``get_per_tensor_param_shard()`` contract across FSDP, VeOmni,
+and Megatron (each backend performs its own HF safetensor name mapping, returning ``BlockPlacement`` for
+rectangular shards or ``IndexedPlacement`` for arbitrary Megatron run maps; when rollout quantization is
+configured, ``ShardedP2PCheckpointEngine`` applies sharded block quantization — Stage-1 rank-local across
+all backends, plus Stage-2 cross-rank boundary ``amax`` reduction for VeOmni/FSDP2 dense 2D row cuts —
+uniformly outside the backends). Nothing is sent twice: TP-sharded Megatron parameters come from
+data-parallel rank 0 only, and replicated experts round-robin over the expert-data-parallel group.
 
 **Ownership.** Before the first sync every rollout worker reports a ``RolloutLayout`` through
 ``BaseRollout.get_weight_ownership()``: TP/PP/EP ranks, layer range, resident experts and accepted wire
@@ -67,17 +69,11 @@ records ``narrow()`` calls and catches the final ``copy_``. A name copied as one
 parameter gets a slice; anything else is sent whole and goes through ``load_weights``. Received slices
 are copied straight into their parameter views.
 
-**Completion and failure.** Sync ids combine a monotonic attempt counter with the step and must match.
+**Completion and failure.** Every sync message carries the sync id (``global_steps``) and must match.
 The engine relies on the P2P transport for data integrity; it does not independently detect silent
 payload corruption. A trainer sends the fixed-size SNX only after ``write_ranges`` succeeds, or
 immediately if it has no slices for that worker. A failed WRITE raises without sending SNX. Workers
 acknowledge a bucket only after its consumer has finished copying the data.
-
-A sync that fails part-way leaves a mix of old and new weights, so ``CheckpointEngineManager`` keeps
-``resume_generation_replicas`` raising until a later ``update_weights`` completes; every sync is dense, so
-that retry repairs every weight. Before the retry, ``prepare`` cancels the failed sync's leftover send or
-receive, waits for any in-flight P2P WRITEs to quiesce before reusing staging buffers, and drops stale
-notifications.
 
 **API.** Two opt-in ``CheckpointEngine`` class attributes, both ``False`` by default:
 ``send_weights_takes_engine`` (``send_weights`` gets the training engine instead of an all-gathered
@@ -136,9 +132,6 @@ trainer mode with a separate rollout, such as v1 ``separate_async``.
   until shard export and dynamic expert ownership support them.
 - Rank-local slices need vLLM with plain bf16, TP>1 and a local checkpoint; quantization, LoRA,
   speculative decoding and PP fall back to full tensors.
-- The fail-closed marker lives in ``CheckpointEngineManager``, so a replica resumed through another
-  handle (the ``fully_async`` rollouter's rebalance) bypasses it; moving it onto the rollout server actors
-  would close that gap.
 - Tested with FSDP and Megatron trainers, vLLM rollout and v1 ``separate_async``; SGLang, ``fully_async``
   and ``one_step_off`` are untested.
 - On small dense models the per-sync overhead dominates and ``nccl`` stays faster; this is not investigated

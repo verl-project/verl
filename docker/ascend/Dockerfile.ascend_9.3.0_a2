@@ -1,5 +1,5 @@
 # Pull base image
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261222201300-910b-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261224174000-910b-ubuntu22.04-py3.12
 
 ARG SOC_VERSION="ascend910b1"
 
@@ -98,6 +98,11 @@ RUN git clone --recursive https://github.com/verl-project/verl.git && \
 
 # Show install results
 RUN pip list
+
+# Let Ascend DCMI detect containers without forking during torch_npu import in Ray workers.
+# TODO: Remove this workaround once the Ascend driver includes the upstream fix.
+# https://gitcode.com/cann/driver/issues/296
+RUN touch /.dockerenv
 
 # Setting Default Commands
 CMD ["/bin/bash"]

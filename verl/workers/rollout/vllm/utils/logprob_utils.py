@@ -69,7 +69,7 @@ def extract_response_topk_logprobs(logprobs, k: int) -> tuple[list[float], np.nd
     validate_topk_logprobs(log_probs)
     if not np.all(np.isfinite(log_probs[:, 0])) or np.any(~np.isfinite(head_log_probs).any(-1)):
         raise ValueError("the sampled token and at least one head token must have finite log-probs")
-    validate_ranked_topk_rows(head_ids, head_log_probs)
+    validate_ranked_topk_rows(head_ids, head_log_probs, rank_atol=1e-6)
     validate_topk_head_mass(np.exp(head_log_probs).sum(-1))
     validate_topk_sampled_logprobs(head_ids, head_log_probs, ids[:, 0], log_probs[:, 0])
     return log_probs[:, 0].tolist(), head_ids.copy(), head_log_probs.copy()

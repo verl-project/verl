@@ -37,6 +37,7 @@ __all__ = [
     "ServerConfig",
     "PrometheusConfig",
     "RolloutConfig",
+    "PrefixCacheSaltConfig",
     "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
 ]
@@ -111,6 +112,34 @@ class ServerConfig(BaseConfig):
     retry_delay: float = 2.0
     max_connections: int = 1000
     max_start_wait_time: float = 300.0
+
+
+@dataclass
+class PrefixCacheSaltConfig(BaseConfig):
+    """Prefix-cache salting and salt lifetime policy, decoupled from ``external_kv_cache_invalidation``.
+
+    Both external KV invalidation (``external_kv_cache_invalidation="salt"``) and local keep-mode
+    prefix isolation (e.g. ``pause_generation(mode="keep", clear_cache=False)``) share the same
+    underlying salt mechanism. Enabling this sub-config turns on versioned prefix-cache salting
+    (``"<run>:<version>"``) without altering ``external_kv_cache_invalidation`` (leaving external KV
+    connector resets and connector compatibility checks untouched).
+    """
+
+    # Enable versioned prefix-cache salting independently of external_kv_cache_invalidation.
+    enable: bool = False
+
+    # Maximum weight-version age a session's initial salt may be carried across weight updates before
+    # re-pinning to the current version (0 = strict per-version salt, no cross-version carry).
+    # Requires enable=True and cannot be combined with external_kv_cache_invalidation="salt".
+    carried_max_age: int = 0
+
+    def __post_init__(self) -> None:
+        if self.carried_max_age < 0:
+            raise ValueError(f"rollout.prefix_cache_salt.carried_max_age must be >= 0, got {self.carried_max_age}")
+        if self.carried_max_age > 0 and not self.enable:
+            raise ValueError(
+                "rollout.prefix_cache_salt.carried_max_age > 0 requires rollout.prefix_cache_salt.enable=True"
+            )
 
 
 @dataclass
@@ -358,7 +387,8 @@ class RolloutConfig(BaseConfig):
     full_determinism: bool = False
 
     # Random seed for rollout. Used as the seed for vLLM sampling and
-    # enable_full_determinism() when full_determinism is True.
+    # enable_full_determinism() when full_determinism is True. With SGLang
+    # deterministic inference, per-request sampling seeds are derived from it.
     seed: int = 42
 
     # Early termination threshold for multi-turn rollout in sglang.
@@ -442,7 +472,10 @@ class RolloutConfig(BaseConfig):
     # "reset" or "salt"; see rollout.yaml.
     external_kv_cache_invalidation: str = "reset"
 
-    # Run-unique part of the cache salt under "salt", filled in by RolloutReplica. Internal.
+    # Local prefix-cache salting and salt lifetime policy, decoupled from external_kv_cache_invalidation.
+    prefix_cache_salt: PrefixCacheSaltConfig = field(default_factory=PrefixCacheSaltConfig)
+
+    # Run-unique part of the cache salt when prefix-cache salting is active, filled in by RolloutReplica. Internal.
     prefix_cache_namespace: Optional[str] = None
 
     load_format: str = "dummy"
@@ -521,6 +554,33 @@ class RolloutConfig(BaseConfig):
                 f"rollout.external_kv_cache_invalidation must be 'reset' or 'salt', "
                 f"got {self.external_kv_cache_invalidation!r}"
             )
+        if self.prefix_cache_salt is None:
+            object.__setattr__(self, "prefix_cache_salt", PrefixCacheSaltConfig())
+        elif isinstance(self.prefix_cache_salt, Mapping) and not isinstance(
+            self.prefix_cache_salt, PrefixCacheSaltConfig
+        ):
+            object.__setattr__(
+                self,
+                "prefix_cache_salt",
+                PrefixCacheSaltConfig(**{k: v for k, v in self.prefix_cache_salt.items() if k != "_target_"}),
+            )
+        if self.prefix_cache_salt.carried_max_age > 0:
+            if self.external_kv_cache_invalidation == "salt":
+                raise ValueError(
+                    "rollout.prefix_cache_salt.carried_max_age > 0 cannot be combined with "
+                    "external_kv_cache_invalidation='salt' (carrying a salt across weight updates would "
+                    "relax external KV cache invalidation)"
+                )
+            if self.name != "vllm":
+                raise ValueError(
+                    f"rollout.prefix_cache_salt.carried_max_age > 0 is only supported for rollout.name='vllm', "
+                    f"got {self.name!r}"
+                )
+            if self.full_determinism:
+                raise ValueError(
+                    "rollout.prefix_cache_salt.carried_max_age > 0 is not supported with full_determinism=True "
+                    "(deterministic runs reuse det-{priority} session IDs across batches)"
+                )
 
         if self.pipeline_model_parallel_size > 1:
             if self.name == "vllm" or self.name == "sglang" or self.name == "trtllm":
@@ -597,6 +657,8 @@ class RolloutConfig(BaseConfig):
             # The pool's own connector is not in engine_kwargs.
             if self.name == "vllm" and not self.kv_cache_pool.enabled:
                 _check_salted_kv_connectors(self.engine_kwargs)
+        elif self.prefix_cache_salt.enable and self.disaggregation.enabled:
+            raise ValueError("rollout.prefix_cache_salt.enable=True does not support PD disaggregation yet")
 
         if self.topk_log_probs < 0:
             raise ValueError("rollout.topk_log_probs must be non-negative.")

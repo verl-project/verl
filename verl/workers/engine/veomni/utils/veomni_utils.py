@@ -20,6 +20,10 @@ from verl.utils.distributed.device import get_device_id, get_torch_device
 from verl.workers.engine.utils import _prodshape
 
 VL_TYPE2INDEX = {
+    "minimax_m3_vl": {
+        "IMAGE_INPUT_INDEX": 200025,
+        "VIDEO_INPUT_INDEX": 200026,
+    },
     "qwen2_5_vl": {
         "IMAGE_INPUT_INDEX": 151655,
         "VIDEO_INPUT_INDEX": 151656,
@@ -43,6 +47,10 @@ VL_TYPE2INDEX = {
     "qwen4_exp": {
         "IMAGE_INPUT_INDEX": 248056,
         "VIDEO_INPUT_INDEX": 248057,
+    },
+    "deepseek_v41": {
+        "IMAGE_INPUT_INDEX": 129264,
+        "VIDEO_INPUT_INDEX": -1,
     },
 }
 
@@ -83,6 +91,11 @@ def offload_veomni_model_to_cpu(model, empty_cache: bool = True):
 def load_veomni_model_to_gpu(model):
     device = get_device_id()
     model.to(device)
+    try:
+        from veomni.distributed.fsdp2.low_precision_all_gather import reattach_low_precision_all_gather
+    except ImportError:
+        return
+    reattach_low_precision_all_gather(model)
 
 
 @torch.no_grad()
@@ -305,53 +318,45 @@ def hf_entry_converter(name, spec, place, lidx, lval):
     return spec.hf_slots, str(lval.dtype).replace("torch.", ""), counts, entry_idx, entry_val
 
 
-def veomni_shard_export(module):
-    """Build the per-rank shard export ``(gen, None)`` for
+def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
+    """Build the per-rank HF-mapped shard export ``(gen, None)`` for
     :meth:`VeOmniEngine.get_per_tensor_param_shard`.
 
     Dense params pass their FSDP DTensor placement through verbatim (flat
-    ``Shard(0)`` fast path). Grouped expert params are split twice: the expert
-    dim (0) is split *manually* across ``ep_group`` (outside DTensor), and the
-    local expert block is FSDP-sharded as a DTensor. That combination is not
-    expressible as DTensor placements, so the spec carries an explicit
-    :class:`BlockPlacement` in a virtual full tensor of all experts
-    (dim-0 offset = ``ep_rank * n_local_experts`` + the DTensor block offset)
-    with the world group as the gather group, and a ``to_hf_chunk`` closure over
-    the veomni MoE param handler (pure slice + rename: fused -> per-expert HF
-    names) plus its ``hf_slots`` output enumeration. ``ep_size=1`` is the same
-    geometry with the manual split degenerate; Replicate dims on the block mesh
-    (newer veomni HSDPs the expert block) dedupe via ``spec.contributes``.
+    ``Shard(0)`` fast path). Grouped 3D MoE expert stacks are split across
+    ``ep_group`` (dim 0) and FSDP-sharded locally as a DTensor, then expanded
+    directly into per-expert 2D HF safetensor shards via VeOmni's
+    :func:`veomni.models.checkpoint.get_export_name_mapper`. ``ep_size=1`` uses
+    the same geometry with the manual EP split degenerate; Replicate dims on
+    the block mesh (HSDP) deduplicate via ``spec.contributes``.
+
+    When ``keep_fp32_for_quant=True`` (used when a rollout weight quantizer is
+    attached), FP32 master weights stay in ``float32`` (with
+    ``spec.preserve_dtype=False`` so unquantized weights still wire in
+    ``rollout_dtype``) so export quantization runs single-step
+    ``fp32 -> fp8/fp4`` without BF16 intermediate rounding, matching VeOmni
+    PR #1708.
     """
     import torch.distributed as dist
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
     from veomni.distributed import parallel_state
+    from veomni.models.checkpoint import get_checkpoint_tensor_converter, get_export_name_mapper
 
     from verl.utils.tensor.model import convert_weight_keys
 
-    try:
-        from veomni.models.frozen_ple import has_frozen_ple_embeddings, is_ple_table
-    except ImportError:
-        skip_frozen_ple = False
-    else:
-        skip_frozen_ple = has_frozen_ple_embeddings(module)
+    from ...spec import BlockPlacement, ShardSpec
+
+    unwrapped = getattr(module, "_fsdp_wrapped_module", module)
+    conv = get_checkpoint_tensor_converter(unwrapped)
+    has_custom_mapper = conv is not None and callable(getattr(conv, "get_export_name_mapper", None))
+    mapper = get_export_name_mapper(unwrapped, skip_frozen_ple=True, skip_frozen_engram=True)
 
     params = module.state_dict()
-    params = convert_weight_keys(params, getattr(module, "_fsdp_wrapped_module", module))
+    if not has_custom_mapper:
+        params = convert_weight_keys(params, unwrapped)
 
     ps = parallel_state.get_parallel_state()
-    model_type = getattr(module.config, "model_type", "default")
-    # Delta export must be separable by expert row even when EP is disabled.
-    # The packed GPT-OSS handler produces one global tensor and therefore cannot
-    # describe sparse row updates; use vLLM's streamed expert format here.
-    process_func = (
-        streamed_gpt_oss_moe_param_handler
-        if model_type == "gpt_oss"
-        else get_moe_param_handler(model_type, ps.ep_enabled)
-    )
-
-    from torch.distributed.tensor import DTensor
-    from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
-
-    from ...spec import BlockPlacement, ShardSpec
 
     # Structural fact source: ParallelPlan.apply hangs fqn -> SpecInfo on the
     # model itself (it survives state_dict, unlike per-param attributes). Every
@@ -359,9 +364,7 @@ def veomni_shard_export(module):
     # placement=Replicate() and the SAME para_name -- so the discriminator is
     # the placement type, never ``para_name`` (veomni's own DCP checkpointer
     # keys off ``isinstance(placement, Shard)`` too).
-    fqn2si = getattr(module, "_fqn2spec_info", None) or getattr(
-        getattr(module, "_fsdp_wrapped_module", module), "_fqn2spec_info", None
-    )
+    fqn2si = getattr(module, "_fqn2spec_info", None) or getattr(unwrapped, "_fqn2spec_info", None)
 
     def _is_ep_param(name, param):
         if fqn2si is not None:
@@ -371,25 +374,44 @@ def veomni_shard_export(module):
 
                 return getattr(si, "para_name", "ep") == "ep" and isinstance(si.placement, Shard)
         # fallback: key conversion may have renamed the fqn; historical name match.
-        return "mlp.experts." in name and any(p in name for p in ["down_proj", "gate_proj", "up_proj", "gate_up_proj"])
+        return ".experts." in name and any(p in name for p in ["down_proj", "gate_proj", "up_proj", "gate_up_proj"])
 
     def _gen():
         for name, param in params.items():
-            if skip_frozen_ple and is_ple_table(name):
+            if name in mapper.skip_names:
                 continue
             # NOT gated on ep_enabled: the fused expert stack exists (and needs
             # the per-expert HF renaming, like the seed path does) even with
             # ep_size=1 -- that is just the degenerate ep_rank=0 geometry.
             is_expert = _is_ep_param(name, param)
-            if param.is_floating_point() and param.dtype != torch.bfloat16:
-                # mixed-precision keeps fp32 master weights; the wire (and the
-                # rollout side) speak bf16, so cast before diffing.
-                param = param.to(torch.bfloat16)
             if not is_expert:
+                hf_name = mapper.map_dense(name)
+                if hf_name is None:
+                    continue
+                keep_fp32 = bool(mapper.keep_fp32(hf_name))
+                is_fp8 = param.is_floating_point() and param.element_size() == 1
+                if (
+                    param.is_floating_point()
+                    and param.dtype != torch.bfloat16
+                    and not keep_fp32
+                    and not is_fp8
+                    and not keep_fp32_for_quant
+                ):
+                    # mixed-precision keeps fp32 master weights; the wire (and the
+                    # rollout side) speak bf16, so cast before diffing unless the
+                    # checkpoint explicitly keeps this key in fp32, already stores
+                    # it in 1-byte FP8, or a rollout weight quantizer will quantize
+                    # directly from FP32 (VeOmni PR #1708).
+                    param = param.to(torch.bfloat16)
                 spec = ShardSpec.from_param(param)
+                if keep_fp32 or is_fp8:
+                    spec.preserve_dtype = True
                 local = param.to_local() if isinstance(param, DTensor) else param
-                yield name, local.reshape(-1), spec
+                yield hf_name, local.reshape(-1), spec
                 continue
+
+            if param.is_floating_point() and param.dtype != torch.bfloat16 and not keep_fp32_for_quant:
+                param = param.to(torch.bfloat16)
 
             # local fused block: [n_local_experts, ...] (ep split already applied)
             contributes = True
@@ -415,29 +437,68 @@ def veomni_shard_export(module):
             n_local = int(param.shape[0])
             full_shape = (n_local * ep_size,) + tuple(param.shape[1:])
             offset = (ep_rank * n_local + int(goff[0]),) + tuple(int(o) for o in goff[1:])
-            block = BlockPlacement(tuple(int(x) for x in lshape), offset, full_shape)
 
             # the blocks of one expert tensor are spread over ep x (block mesh,
             # replicas included); v1 requires that to cover the whole trainer
             # world so the world group doubles as the gather group (rank 0 ==
             # engine master). Replicas are deduplicated via ``contributes``.
             mesh_world = param.device_mesh.size() if isinstance(param, DTensor) else 1
-            assert ep_size * mesh_world == dist.get_world_size(), (
+            world_size = dist.get_world_size() if dist.is_initialized() else 1
+            world_pg = dist.group.WORLD if dist.is_initialized() else None
+            assert ep_size * mesh_world == world_size, (
                 f"expert blocks must cover the trainer world: ep={ep_size} x "
-                f"block mesh={mesh_world} != world={dist.get_world_size()}"
+                f"block mesh={mesh_world} != world={world_size}"
             )
-            spec = ShardSpec(
-                full_shape=full_shape,
-                place=block,
-                gather_group=dist.group.WORLD,
-                contributes=contributes,
-                # dim-0-separable: a segment is a run of whole experts starting at
-                # global expert id ``start`` -- exactly the handler's contract.
-                to_hf_chunk=lambda start, seg, _f=process_func, _n=name: list(_f(_n, seg, expert_id_base=start)),
-                # slot table enables sender-side conversion; probed once from
-                # the handler itself, so any handler is supported.
-                hf_slots=enumerate_hf_slots(process_func, name, full_shape, torch.bfloat16, device=local.device),
-            )
-            yield name, local.reshape(-1), spec
+            if len(full_shape) != 3:
+                raise ValueError(f"{name}: expected 3D fused expert stack, got shape {full_shape}")
+
+            # Expand 3D fused MoE stack directly into per-expert 2D HF safetensor shards
+            # in deterministic global expert order so both delta_sync and sharded_p2p
+            # consume the exact same 1-to-1 HF shard stream.
+            num_experts, full_rows, full_cols = (int(d) for d in full_shape)
+            e0, r0, c0 = (int(o) for o in offset)
+            le, lr, lc = (int(s) for s in lshape)
+            empty_buf = torch.empty(0, dtype=local.dtype, device=local.device)
+
+            for expert_id in range(num_experts):
+                owns_expert = contributes and (e0 <= expert_id < e0 + le)
+                for hf_name, slice_kind in mapper.map_expert(name, expert_id):
+                    if slice_kind == "gate":
+                        assert full_rows % 2 == 0, f"{name}: dim 1 ({full_rows}) is not 2*intermediate"
+                        p_lo, p_hi = 0, full_rows // 2
+                    elif slice_kind == "up":
+                        assert full_rows % 2 == 0, f"{name}: dim 1 ({full_rows}) is not 2*intermediate"
+                        p_lo, p_hi = full_rows // 2, full_rows
+                    else:
+                        p_lo, p_hi = 0, full_rows
+                    proj_shape = (p_hi - p_lo, full_cols)
+                    if owns_expert:
+                        lo = max(r0, p_lo)
+                        hi = min(r0 + lr, p_hi)
+                        if lo < hi and lc > 0:
+                            sub = local[expert_id - e0, lo - r0 : hi - r0, :].contiguous()
+                            sub_place = BlockPlacement((hi - lo, lc), (lo - p_lo, c0), proj_shape)
+                            yield (
+                                hf_name,
+                                sub,
+                                ShardSpec(
+                                    full_shape=proj_shape,
+                                    place=sub_place,
+                                    gather_group=world_pg,
+                                    contributes=True,
+                                ),
+                            )
+                            continue
+                    empty_place = BlockPlacement((0, lc), (0, c0), proj_shape)
+                    yield (
+                        hf_name,
+                        empty_buf,
+                        ShardSpec(
+                            full_shape=proj_shape,
+                            place=empty_place,
+                            gather_group=world_pg,
+                            contributes=False,
+                        ),
+                    )
 
     return _gen(), None

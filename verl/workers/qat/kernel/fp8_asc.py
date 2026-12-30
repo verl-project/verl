@@ -76,9 +76,9 @@ def _select_row_tile_groups(block_cols: int, in_bytes: int, out_bytes: int, in_p
     return block_groups, dma_aligned
 
 
-def _fp8_scale_and_e8m0(amax, use_e8m0_scale: bool):
+def _fp8_scale_and_e8m0(amax, use_e8m0_scale: bool, scale_divisor: float = _FP8_MAX):
     """Match DeepSeek-V4's FP8 scale recipe and return (fp32_scale, e8m0_byte)."""
-    raw_scale = T.max(amax, _MIN_AMAX) * (1.0 / _FP8_MAX)
+    raw_scale = T.max(amax, _MIN_AMAX) * (1.0 / scale_divisor)
     if use_e8m0_scale:
         bits = T.reinterpret(raw_scale, _UINT32)
         exponent = (bits >> 23) & 0xFF
@@ -98,6 +98,7 @@ def _build_row_quant_kernel(
     use_e8m0_scale: bool,
     dequant: bool,
     num_cores: int,
+    scale_divisor: float = _FP8_MAX,
 ):
     """Compile and cache row-wise FP8 quantization on Ascend vector cores."""
     rows = T.dynamic("rows")
@@ -149,7 +150,7 @@ def _build_row_quant_kernel(
                                 amax = T.alloc_var(_FP32, init=0.0)
                                 for j in range(block_cols):
                                     amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
-                                scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
+                                scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale, scale_divisor)
                                 s_val = e8m0 if is_e8m0 else scale
                                 if s_dma_aligned:
                                     s_ub[i] = s_val
@@ -182,7 +183,7 @@ def _build_row_quant_kernel(
                                     amax = T.alloc_var(_FP32, init=0.0)
                                     for j in range(block_cols):
                                         amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
-                                    scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
+                                    scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale, scale_divisor)
                                     if is_e8m0:
                                         s_u8[row, col_group] = e8m0
                                     else:
@@ -211,10 +212,11 @@ def row_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    scale_divisor: float = _FP8_MAX,
 ):
     """Return a callable executing Ascend row-wise FP8 quantization."""
     return _build_row_quant_kernel(
-        cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, _num_vector_cores()
+        cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, _num_vector_cores(), scale_divisor
     )
 
 
@@ -228,6 +230,7 @@ def _build_block_quant_kernel(
     use_e8m0_scale: bool,
     dequant: bool,
     num_cores: int,
+    scale_divisor: float = _FP8_MAX,
 ):
     """Compile and cache 2D block FP8 quantization on Ascend vector cores."""
     rows = T.dynamic("rows")
@@ -280,7 +283,7 @@ def _build_block_quant_kernel(
                         amax_frag = T.alloc_fragment((1,), _FP32)
                         T.finalize_reducer(acc, amax_frag)
                         if T.get_thread_binding() == 0:
-                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale, scale_divisor)
                             scale_ub[0] = scale
                             if is_e8m0:
                                 e8m0_ub[0] = e8m0
@@ -310,7 +313,7 @@ def _build_block_quant_kernel(
                         amax_frag = T.alloc_fragment((1,), _FP32)
                         T.finalize_reducer(acc, amax_frag)
                         if T.get_thread_binding() == 0:
-                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale, scale_divisor)
                             scale_ub[0] = scale
                             if is_e8m0:
                                 e8m0_ub[0] = e8m0
@@ -350,10 +353,19 @@ def block_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    scale_divisor: float = _FP8_MAX,
 ):
     """Return a callable executing Ascend 2D block FP8 quantization."""
     return _build_block_quant_kernel(
-        cols, block_rows, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, _num_vector_cores()
+        cols,
+        block_rows,
+        block_cols,
+        in_dtype,
+        scale_dtype,
+        scale_fmt is not None,
+        dequant,
+        _num_vector_cores(),
+        scale_divisor,
     )
 
 

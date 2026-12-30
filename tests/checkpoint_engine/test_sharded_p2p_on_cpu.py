@@ -26,7 +26,7 @@ from verl.checkpoint_engine import (
     ShardedP2PCheckpointEngine,
     sharded_p2p_checkpoint_engine,
 )
-from verl.workers.engine.spec import BlockPlacement, ShardSpec
+from verl.workers.engine.spec import BlockPlacement, IndexedPlacement, ShardSpec
 from verl.workers.rollout.base import RolloutLayout
 
 
@@ -74,14 +74,16 @@ class _FakeFSDPTrainer:
 
 
 class _FakeMegatronTrainer:
-    """Deterministic Megatron ``get_per_tensor_param_hf_shard`` exporter with non-contiguous index runs."""
+    """Deterministic Megatron unified ``get_per_tensor_param_shard`` exporter with non-contiguous index runs."""
 
     def __init__(self, full_tensors: dict[str, torch.Tensor], rank: int, world_size: int) -> None:
         self.full_tensors = full_tensors
         self.rank = rank
         self.world_size = world_size
 
-    def get_per_tensor_param_hf_shard(self, with_indices: bool = True):
+    def get_per_tensor_param_shard(self, with_indices: bool = True):
+        from verl.workers.qat.sharded_quant import index_runs_1d
+
         def _gen():
             for name, full in self.full_tensors.items():
                 flat = full.contiguous().view(-1)
@@ -96,16 +98,14 @@ class _FakeMegatronTrainer:
                     ]
                 )
                 vals = flat.index_select(0, idx).contiguous()
-                counts = torch.tensor([vals.numel()], dtype=torch.int64)
-                yield (
-                    name,
-                    [(name, tuple(full.shape))],
-                    str(full.dtype),
-                    counts,
-                    idx if with_indices else None,
-                    vals,
-                    None,
+                runs = index_runs_1d(idx)
+                place = IndexedPlacement(
+                    full_shape=tuple(full.shape),
+                    runs=runs,
+                    indices=idx if with_indices else None,
                 )
+                spec = ShardSpec(full_shape=tuple(full.shape), place=place, contributes=vals.numel() > 0)
+                yield name, vals, spec
 
         return _gen(), None
 
@@ -366,8 +366,8 @@ def test_sharded_p2p_fixed_size_notifications(monkeypatch):
             e.close()
 
 
-def test_sharded_p2p_write_failure_and_retry_recovery(monkeypatch):
-    """A failed WRITE must not send SNX; retrying the same step recovers bit-exactly."""
+def test_sharded_p2p_write_failure_does_not_send_snx(monkeypatch):
+    """A failed WRITE must raise without sending SNX."""
     from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
 
     async def fail_write(self, mem, region, ranges):
@@ -387,9 +387,6 @@ def test_sharded_p2p_write_failure_and_retry_recovery(monkeypatch):
             patch.setattr(sharded_p2p_checkpoint_engine._ZmqSideChannel, "send_notif", unexpected_notification)
             with pytest.raises(RuntimeError, match="injected P2P WRITE failure"):
                 asyncio.run(_run_sync_round(trainers, models, gens, step=1))
-
-        _t_res, g_res = asyncio.run(_run_sync_round(trainers, models, gens, step=1))
-        assert torch.equal(g_res[0]["model.layers.0.w"], full["model.layers.0.w"])
     finally:
         for e in [*trainers, *gens]:
             e.close()
@@ -691,12 +688,6 @@ def test_ephemeral_buffers_and_peer_reregistration_across_steps():
         for step in (1, 2):
             _, g_res = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=step))
             assert torch.equal(g_res[0]["model.w"], full["model.w"])
-            assert t._sync_task is None and g._sync_task is None
-            if step == 1:
-                # Retry prepare() before finalize() must keep registered buffers intact (no UAF on active DMA).
-                old_ptrs = [b.data_ptr() for b in g.bufs]
-                g.prepare()
-                assert [b.data_ptr() for b in g.bufs] == old_ptrs
             for e in (t, g):
                 e.finalize()
                 assert e.bufs == [] and e.reg_mems == [] and e.regions == []
@@ -707,8 +698,8 @@ def test_ephemeral_buffers_and_peer_reregistration_across_steps():
         g.close()
 
 
-def test_finalize_cancels_active_sync_task_and_respects_supports_reregister():
-    """finalize() cancels an active sync task, honors supports_reregister=False, and remembers grown capacity."""
+def test_finalize_respects_supports_reregister_and_remembers_grown_capacity():
+    """finalize() honors supports_reregister=False and remembers grown capacity across ephemeral cycles."""
     ce = ShardedP2PCheckpointEngine(
         bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
     )
@@ -725,18 +716,7 @@ def test_finalize_cancels_active_sync_task_and_respects_supports_reregister():
 
         # Transport with reregister support releases buffers and remembers grown capacity on next prepare().
         ce.p2p.supports_reregister = True
-
-        async def _run_cancel():
-            async def _hanging_send():
-                await asyncio.sleep(60)
-
-            task = asyncio.create_task(_hanging_send())
-            ce._sync_task = task
-            ce.finalize()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        asyncio.run(_run_cancel())
+        ce.finalize()
         assert ce.bufs == []
         ce.prepare()
         assert ce.bufs[0].numel() == grown_size

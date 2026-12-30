@@ -33,6 +33,7 @@ Last updated: 11/03/2026.
    model_support/examples/gspo_optimization_practice
    model_support/examples/multi-machine_task_startup_practice
    model_support/examples/qwen3_5_megatron_npu
+   model_support/examples/minimax_m3_veomni
 
 .. toctree::
    :maxdepth: 1

@@ -108,7 +108,7 @@ jobs:
   sgl:
     needs: setup
     runs-on: ["${{ needs.setup.outputs.runner-label || 'L20x8' }}"]
-    timeout-minutes: 35 # Increase this timeout value as needed
+    timeout-minutes: 45 # Increase this timeout value as needed
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: 1
@@ -143,6 +143,10 @@ jobs:
         run: |
           $UV_RUN ray stop --force
           $UV_RUN pytest tests/workers/rollout/rollout_sglang/test_sglang_score_centering.py -v -s
+      - name: Test SGLang deterministic sampling (distinct group samples, bitwise replay)
+        run: |
+          $UV_RUN ray stop --force
+          DETERMINISTIC_SAMPLING_TEST_ATTENTION_BACKEND=triton $UV_RUN pytest tests/workers/rollout/rollout_sglang/test_sglang_deterministic_sampling.py -v -s
 
   sgl_checkpoint_engine:
     needs: setup

@@ -20,6 +20,7 @@ import os
 import time
 import uuid
 import zlib
+from collections import OrderedDict
 from collections.abc import Mapping
 from pprint import pprint
 from typing import Any, Callable, Optional
@@ -45,7 +46,6 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
     get_device_name,
-    get_resource_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
 )
@@ -61,7 +61,15 @@ from verl.utils.profiler import (
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.config.rollout import validate_vllm_head_dtype
-from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.replica import (
+    VLLM_NATIVE_BACKEND_NAMES,
+    RolloutMode,
+    RolloutReplica,
+    TokenOutput,
+    prefix_cache_salt,
+    prefix_cache_salting_enabled,
+)
+from verl.workers.rollout.server import BaseRolloutHttpServer
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -106,6 +114,8 @@ _VERL_MANAGED_VLLM_ARGS = {
 
 # Max wait for admissions already past the submission gate to reach the engine.
 _GATE_BARRIER_TIMEOUT_S = 60.0
+# Upper bound on sessions remembered by prefix_cache_salt.carried_max_age (least recently used are dropped).
+_MAX_PINNED_SESSIONS = 65536
 
 if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
     get_encoding()
@@ -150,7 +160,7 @@ def _build_mooncake_decode_kv_params(
     return params
 
 
-class vLLMHttpServer:
+class vLLMHttpServer(BaseRolloutHttpServer):
     """vLLM http server in single node, this is equivalent to launch server with command line:
     ```
     vllm serve --tensor-parallel-size=8 ...
@@ -227,15 +237,13 @@ class vLLMHttpServer:
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
 
+        super().__init__(node_rank=node_rank)
         self.rollout_mode = rollout_mode
         self.workers = workers
 
         self.replica_rank = replica_rank
-        self.node_rank = node_rank
         self.gpus_per_node = gpus_per_node
         self.nnodes = nnodes
-        # model weights version, set by ServerAdapter when update weights.
-        self.global_steps = None
         self._warned_missing_spec_decode_stats = False
 
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
@@ -249,6 +257,10 @@ class vLLMHttpServer:
 
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
+        if self._server_address:
+            # Propagate the Ray node IP to non-Ray MP WorkerProcs so direct sharded_p2p binds ZMQ/P2P on it.
+            os.environ.setdefault("VERL_ZMQ_IP", self._server_address)
+            os.environ.setdefault("VERL_P2P_HOST", self._server_address)
         self._server_port = None
 
         # used for controlling vllm server profiler
@@ -340,6 +352,21 @@ class vLLMHttpServer:
             args=args,
             kwargs=kwargs,
         )
+
+    async def _dispatch_sharded_p2p(
+        self,
+        op: str,
+        payload: dict[str, Any],
+    ) -> list[dict[str, Any] | None]:
+        raw_results = await self.collective_rpc("sharded_p2p_rpc", args=(op, payload))
+        results: list[dict[str, Any] | None] = []
+        for worker_idx, item in enumerate(raw_results):
+            if not item["ok"]:
+                raise RuntimeError(
+                    f"vLLM sharded_p2p_rpc(op={op!r}) failed on worker {worker_idx}: {item.get('error')}"
+                )
+            results.append(item.get("result"))
+        return results
 
     async def init_weight_transfer_engine(self, init_info: dict[str, Any]):
         """Initialize vLLM's native weight transfer engine across all workers."""
@@ -492,6 +519,11 @@ class vLLMHttpServer:
                 args["served_model_name"] = served_model_name
 
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
+            if (
+                "per_request_spec_decode_metrics" in inspect.signature(AsyncEngineArgs).parameters
+                and "per-request-spec-decode-metrics" not in args
+            ):
+                args.setdefault("per_request_spec_decode_metrics", "summary")
             args["speculative_config"] = build_mtp_speculative_config(
                 self.config.mtp.method,
                 self.config.mtp.num_speculative_tokens,
@@ -503,14 +535,17 @@ class vLLMHttpServer:
                 "gpus_per_node should be divisible by tensor_model_parallel_size"
             )
             data_parallel_size_local = self.gpus_per_node // self.config.tensor_model_parallel_size
-            assert len(self.workers) == data_parallel_size_local * self.config.tensor_model_parallel_size, (
-                f"num workers ({len(self.workers)}) should be equal to "
-                f"dp_size_local ({data_parallel_size_local}) * tp_size ({self.config.tensor_model_parallel_size})"
-            )
+            if self.workers:
+                assert len(self.workers) == data_parallel_size_local * self.config.tensor_model_parallel_size, (
+                    f"num workers ({len(self.workers)}) should be equal to "
+                    f"dp_size_local ({data_parallel_size_local}) * tp_size ({self.config.tensor_model_parallel_size})"
+                )
             dp_args = {
                 "data_parallel_size": self.config.data_parallel_size,
                 "data_parallel_size_local": data_parallel_size_local,
-                "data_parallel_address": self._master_address,
+                # For single-node DP replicas, use IPv4 loopback so vLLM's AF_INET
+                # stateless DP port binding works on IPv6-only clusters.
+                "data_parallel_address": "127.0.0.1" if self.nnodes == 1 else self._master_address,
                 "data_parallel_rpc_port": self._dp_rpc_port,
             }
             if self.node_rank > 0:
@@ -795,7 +830,7 @@ class vLLMHttpServer:
             warned_signatures=budget_warnings,
         )
         self._topk_budget_warnings = budget_warnings
-        prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
+        prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor, image_count=len(image_data or []))
         multi_modal_data = {}
         if image_data is not None:
             multi_modal_data["image"] = image_data
@@ -826,7 +861,12 @@ class vLLMHttpServer:
         if rejected is not None:
             return rejected
 
-        cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        # Weight version this request starts on. A weight sync that keeps in-flight requests
+        # (no abort) can advance ``self.global_steps`` before the request finishes, so the
+        # version read after generation is the *end* version; staleness metrics need both.
+        start_global_steps = self.global_steps
+        salt_global_steps = self._session_salt_version(session_id, start_global_steps)
+        cache_salt = prefix_cache_salt(self.config, salt_global_steps)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
 
@@ -844,7 +884,12 @@ class vLLMHttpServer:
             )
             assert final_res is not None
 
-        extra_fields = {"global_steps": self.global_steps}
+        # Before the first set_global_steps the admission version is None; report the end version then, so that
+        # LLMServerClient's setdefault() does not keep a None start version.
+        min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
+        extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
+        if cache_salt is not None:
+            extra_fields["salt_global_steps"] = salt_global_steps
         # Handle abort case: when the request is aborted by pause_generation(abort),
         # outputs may be empty. Return empty results with stop_reason="aborted"
         # instead of crashing with "IndexError: list index out of range".
@@ -921,18 +966,15 @@ class vLLMHttpServer:
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            spec_decode_stats = getattr(final_res.metrics, "request_spec_decode_stats", None)
-            if spec_decode_stats is None:
-                if not self._warned_missing_spec_decode_stats:
-                    logger.warning(
-                        "vLLM MTP rollout metrics do not include request_spec_decode_stats; "
-                        "speculative decoding acceptance metrics will be skipped."
-                    )
-                    self._warned_missing_spec_decode_stats = True
-            else:
-                extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
-                extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
-                extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
+            stats = getattr(final_res.outputs[0], "spec_decode_metrics", None)
+            if stats is not None:
+                summary = stats.to_dict()
+                extra_fields["spec_num_draft_tokens"] = summary["num_draft_tokens"]
+                extra_fields["spec_num_accepted_tokens"] = summary["num_accepted_draft_tokens"]
+                extra_fields["spec_num_verify_steps"] = summary["num_spec_steps"]
+            elif stop_reason != "aborted" and not self._warned_missing_spec_decode_stats:
+                logger.warning("vLLM returned no per-request speculative decoding statistics.")
+                self._warned_missing_spec_decode_stats = True
         output = TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
@@ -1110,7 +1152,20 @@ class vLLMHttpServer:
         # weights; with no connector it is a no-op success. Under "salt" those entries
         # are unreachable through their old salt, so the store, which other replicas may
         # still be reading and writing, is left intact.
-        await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        ok = await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
+        if ok is False:
+            raise RuntimeError("vLLM engine.reset_prefix_cache() returned False")
+        # Local prefix cache was cleared, so carried session pins from before the reset are stale.
+        self.__dict__.pop("_session_salt_versions", None)
+
+    @RLInsightLogger.trace_state_decorator(
+        "resume_weights", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
+    )
+    async def resume_weights(self):
+        """Restore model weight buffers while leaving KV cache asleep."""
+        if self.node_rank != 0 or not self.config.free_cache_engine:
+            return
+        await self.engine.wake_up(tags=["weights"])
 
     @RLInsightLogger.trace_state_decorator(
         "clear_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1127,11 +1182,16 @@ class vLLMHttpServer:
     )
     async def release_kv_cache(self):
         """Free the kv_cache pool for the duration of a weight sync."""
-        # TODO: use the real release_kv_cache() method after vllm supports it (vllm#44890/46438)
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
         if self.rollout_mode == RolloutMode.COLOCATED:
             return
+        if hasattr(self.engine, "release_kv_cache_memory"):
+            await self.engine.release_kv_cache_memory(
+                reset_connector=self.config.external_kv_cache_invalidation == "reset"
+            )
+            return
+        # Fallback for older vLLM builds without release_kv_cache_memory().
         # This sync path never re-sends LoRA adapters, so keep adapter-mode weights even with lora.resync_base.
         await self._engine_sleep(level=1 if self.lora_as_adapter else self._resolve_sleep_level())
         await self.engine.wake_up(tags=["weights"])
@@ -1254,9 +1314,59 @@ class vLLMHttpServer:
                 self.profiler_keep_global_ranks,
             )
 
-    async def set_global_steps(self, global_steps: int):
+    def _carried_cache_salt_max_age(self) -> int:
+        """Maximum age (in weight versions) for carrying a session's salt, or 0 when disabled."""
+        if getattr(self.config, "external_kv_cache_invalidation", "reset") == "salt":
+            return 0
+        salt_cfg = getattr(self.config, "prefix_cache_salt", None)
+        if salt_cfg is None:
+            return 0
+        enabled = salt_cfg.get("enable", False) if hasattr(salt_cfg, "get") else getattr(salt_cfg, "enable", False)
+        if not enabled:
+            return 0
+        max_age = (
+            salt_cfg.get("carried_max_age", 0) if hasattr(salt_cfg, "get") else getattr(salt_cfg, "carried_max_age", 0)
+        )
+        return max_age or 0
+
+    async def set_global_steps(self, global_steps: int) -> None:
         """Set the global steps of the model weights."""
-        self.global_steps = global_steps
+        await super().set_global_steps(global_steps)
+        max_age = self._carried_cache_salt_max_age()
+        pinned = getattr(self, "_session_salt_versions", None)
+        if pinned and global_steps is not None:
+            # Sessions past the age limit would be re-pinned on their next request anyway.
+            for session_id in [s for s, v in pinned.items() if global_steps - v > max_age]:
+                del pinned[session_id]
+
+    def _session_salt_version(self, session_id: Optional[str], current: Optional[int]) -> Optional[int]:
+        """Weight version to salt a request with: the session's pinned version while it is at most
+        ``prefix_cache_salt.carried_max_age`` versions old, otherwise (and when disabled) the current one.
+
+        Pinning lets a multi-turn episode reuse the KV of its own earlier turns across syncs that keep
+        in-flight requests. The salt holds the version only, not the session: sessions pinned to the same
+        version share that salt (so they keep sharing a common prefix such as the system prompt), while
+        sessions pinned to other versions, and sessions started after a version change, never match it.
+        At admission time, any request routed to ``<run>:k`` starts on weights between versions ``k`` and
+        ``k + carried_max_age``; an in-flight request admitted at ``k + carried_max_age`` that spans a
+        keep-mode weight sync may continue computing/writing blocks under ``<run>:k`` with later weights
+        until it completes.
+        """
+        max_age = self._carried_cache_salt_max_age()
+        if max_age <= 0 or session_id is None or current is None:
+            return current
+        if getattr(self.config, "full_determinism", False):
+            return current
+        pinned = self.__dict__.get("_session_salt_versions")
+        if pinned is None:
+            pinned = self.__dict__["_session_salt_versions"] = OrderedDict()
+        version = pinned.get(session_id)
+        if version is None or current - version > max_age or version > current:
+            pinned[session_id] = version = current
+        pinned.move_to_end(session_id)
+        while len(pinned) > _MAX_PINNED_SESSIONS:
+            pinned.popitem(last=False)  # least recently used; it re-pins to the current version if it returns
+        return version
 
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
@@ -1328,9 +1438,9 @@ class vLLMHttpServer:
             deadline = time.monotonic() + _GATE_BARRIER_TIMEOUT_S
             while self._admitting > 0:
                 if time.monotonic() > deadline:
-                    if self.config.external_kv_cache_invalidation == "salt":
+                    if prefix_cache_salting_enabled(self.config):
                         # A straggler would run on the new weights under its old salt and write
-                        # into the kept KV store, so do not proceed with the weight update.
+                        # into the kept KV cache, so do not proceed with the weight update.
                         raise RuntimeError(
                             f"Submission gate barrier timed out with {self._admitting} admission(s) in flight"
                         )
@@ -1361,6 +1471,9 @@ class vLLMHttpServer:
             await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
             if reset_prefix_cache and not reset_connector:
                 await self.clear_kv_cache()
+            elif reset_prefix_cache:
+                # Local prefix cache was cleared by pause_generation(clear_cache=True), so drop carried pins.
+                self.__dict__.pop("_session_salt_versions", None)
 
             logger.info(f"Aborted {len(request_ids)} requests: {request_ids}")
             return {"aborted_count": len(request_ids), "request_ids": request_ids}
@@ -1647,7 +1760,11 @@ class vLLMHttpServer:
         # The trainer quantizes every refit to this config; vLLM picks the method up from hf_overrides.
         quantization_config = quantization.build_quantization_config(self.model_config.local_path)
         default_format = quantization_config.get("format")
-        if get_platform().device_name == "npu" and default_format != "mixed-precision":
+        if (
+            get_platform().device_name == "npu"
+            and quantization_config.get("quant_method") == "compressed-tensors"
+            and default_format != "mixed-precision"
+        ):
             groups = quantization_config["config_groups"].values()
             if any((group.get("format") or default_format) == "mxfp8-quantized" for group in groups):
                 # vLLM-Ascend reads MXFP8 input activations under a mixed-precision top-level format.
@@ -1656,7 +1773,7 @@ class vLLMHttpServer:
                     if group.get("format") is None and default_format is not None:
                         group["format"] = default_format
                 quantization_config["format"] = "mixed-precision"
-        logger.info(f"Rollout compressed-tensors quantization_config: {quantization_config}")
+        logger.info(f"Rollout quantization_config: {quantization_config}")
         return {"quantization_config": quantization_config}
 
     def _get_worker_extension_cls(self) -> str:
@@ -1793,27 +1910,24 @@ class vLLMReplica(RolloutReplica):
             **get_platform().rollout_env_vars(),
         }
 
+    def supports_direct_sharded_p2p(self) -> bool:
+        """Ordinary vLLM replicas handle sharded_p2p directly inside WorkerProc without CEWorker/ServerAdapter."""
+        config = getattr(self, "config", None)
+        return not bool(getattr(getattr(config, "disaggregation", None), "enabled", False))
+
+    def supports_server_driven_weight_sync(self) -> bool:
+        """Ordinary vLLM replicas run native and direct sharded_p2p transfers on server actors without CEWorkers."""
+        config = getattr(self, "config", None)
+        if bool(getattr(getattr(config, "disaggregation", None), "enabled", False)):
+            return False
+        ce_backend = getattr(getattr(config, "checkpoint_engine", None), "backend", None)
+        return ce_backend in VLLM_NATIVE_BACKEND_NAMES or ce_backend == "sharded_p2p"
+
     async def launch_servers(self):
         """Launch http server in each node."""
-        assert len(self.workers) == self.world_size, (
-            f"worker number {len(self.workers)} not equal to world size {self.world_size}"
-        )
         kv_transfer_cfg, pool_env = self._prepare_kv_transfer_config()
 
-        # get (node_id, accelerator ids) of all workers; a worker that holds no accelerator has no ids
-        worker_infos = await asyncio.gather(
-            *[
-                worker.__ray_call__.remote(
-                    lambda self: (
-                        ray.get_runtime_context().get_node_id(),
-                        ray.get_runtime_context().get_accelerator_ids().get(get_resource_name(), []),
-                    )
-                )
-                for worker in self.workers
-            ]
-        )
-        worker_accelerator_ids = [worker_info[1] for worker_info in worker_infos]
-        worker_node_ids = [worker_info[0] for worker_info in worker_infos]
+        worker_node_ids, worker_accelerator_ids = await self.resolve_placements()
 
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node

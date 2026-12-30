@@ -102,6 +102,9 @@ vllm = [
     "transformers==5.24.1",
 ]
 
+# Optional CUDA 13 Store SDK; ordinary vLLM rollouts do not need it.
+mooncake = ["mooncake-transfer-engine-cuda13==0.3.14"]
+
 sglang = [
     "verl[verl-core]",
     "torch==2.14.1",
@@ -493,7 +496,7 @@ apex               = { index = "verl-wheelhouse" }
 flash-attn         = { index = "verl-wheelhouse" }
 transformer-engine = { index = "verl-wheelhouse" }
 megatron-bridge    = { index = "verl-wheelhouse" }
-veomni             = { git = "https://github.com/ByteDance-Seed/VeOmni.git", rev = "963ca2bfdd6ca46db36f6640b040baba6bce2400" }
+veomni             = { git = "https://github.com/ByteDance-Seed/VeOmni.git", rev = "d9cfdb5fa41e6bf4e4459e503e5d511f05e057ef" }
 
 # megatron-core isn't in the wheelhouse; git-sourced (built at sync
 # time). The wheelhouse megatron-bridge 0.6.2 (v0.6.2 tag) pairs with
