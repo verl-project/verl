@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+_STUBS = {}
 for _mod in (
     "veomni",
     "veomni.arguments",
@@ -39,11 +40,24 @@ for _mod in (
     "veomni.utils.moe_router_replay",
     "veomni.utils.seqlen_pos_transform_utils",
 ):
-    sys.modules.setdefault(_mod, MagicMock())
+    if _mod not in sys.modules:
+        sys.modules[_mod] = _STUBS[_mod] = MagicMock()
 
 from verl.workers.config.optimizer import VeOmniOptimizerConfig  # noqa: E402
 from verl.workers.engine.veomni import transformer_impl  # noqa: E402
 from verl.workers.engine.veomni.transformer_impl import VeOmniEngine  # noqa: E402
+
+# A stub left in sys.modules makes a later pytest.importorskip("veomni...") think
+# VeOmni is installed, so remove them now and put them back only during each test.
+for _mod in _STUBS:
+    del sys.modules[_mod]
+
+
+@pytest.fixture(autouse=True)
+def _veomni_stubs(monkeypatch):
+    # The code under test imports veomni when it runs, not only when it is imported.
+    for name, stub in _STUBS.items():
+        monkeypatch.setitem(sys.modules, name, stub)
 
 
 @dataclass
