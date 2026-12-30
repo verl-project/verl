@@ -86,7 +86,7 @@ def test_configure_aux_object_store(aux_config, role):
     state = configure_aux_object_store(aux_config)
     store = aux_config.transfer_queue.aux_object_store
     assert store.enable and store.restore_key_prefix == state.restore_key_prefix
-    assert active.aux_output_role == role
+    assert active.enable_aux_object_store
     assert "aux_output_config" not in inactive.engine_kwargs.get("vllm", {})
     writer = json.loads(active.engine_kwargs.vllm.aux_output_config)
     assert writer["object_store"] == store.object_store == "mooncake"
@@ -97,22 +97,21 @@ def test_configure_aux_object_store(aux_config, role):
 
 
 @pytest.mark.asyncio
-async def test_aux_spans_and_agent_loop_packing(monkeypatch, aux_config):
+@pytest.mark.parametrize("rollout_uses_object_store", [False, True])
+async def test_aux_spans_and_agent_loop_packing(monkeypatch, aux_config, rollout_uses_object_store):
     aux_config.distillation.enabled = True
-    aux_config.aux_output.rollout.use_object_store = True
+    aux_config.aux_output.rollout.use_object_store = rollout_uses_object_store
     aux_config.actor_rollout_ref.rollout.external_kv_cache_invalidation = "salt"
     aux_state = configure_aux_object_store(aux_config)
-    assert aux_state.rollout_uses_object_store and aux_state.teacher_uses_object_store
 
-    async def generate(*, prompt_ids, sampling_params, **_kwargs):
+    async def generate(*, prompt_ids, sampling_params, teacher_cache_salt, **_kwargs):
         assert sampling_params["prompt_logprobs"] is None
-        assert sampling_params["cache_salt"] == f"{aux_state.namespace}:0"
+        assert "cache_salt" not in sampling_params
+        assert teacher_cache_salt == f"{aux_state.namespace}:0"
         return SimpleNamespace(aux_objects=[("teacher/a", 0, 3), ("teacher/b", 3, len(prompt_ids))])
 
     worker = object.__new__(AgentLoopWorkerTQ.__ray_metadata__.modified_class)
-    worker.config = aux_config
-    worker.rollout_uses_object_store = aux_state.rollout_uses_object_store
-    worker.teacher_uses_object_store = aux_state.teacher_uses_object_store
+    worker.rollout_config = SimpleNamespace(enable_aux_object_store=aux_state.rollout_uses_object_store)
     worker.distillation_enabled = aux_config.distillation.enabled
     worker.teacher_key = aux_config.distillation.teacher_key
     worker.processor = None
@@ -128,16 +127,21 @@ async def test_aux_spans_and_agent_loop_packing(monkeypatch, aux_config):
         response_mask=[1, 1],
         num_turns=1,
         metrics=AgentLoopMetrics(),
-        aux_objects=stitch_aux_spans([("v7/a", 0, 3)], [("v8/b", 0, 6)]),
     )
+    if rollout_uses_object_store:
+        output.aux_objects = stitch_aux_spans([("v7/a", 0, 3)], [("v8/b", 0, 6)])
     await worker._agent_loop_postprocess(output, validate=False, uid="u0", session_id=0, global_steps=1)
 
     fields = put.await_args.kwargs["fields"]
     assert "aux_objects" not in fields.keys() and "teacher_ids" not in fields.keys()
-    student_ref, teacher_ref = fields[ROLLOUT_AUX_SLOT][0], fields[TEACHER_AUX_SLOT][0]
-    assert student_ref.seq_len == teacher_ref.seq_len == 5
-    assert student_ref.to_spans() == [("v7/a", 0, 3), ("v8/b", 3, 5)]
+    assert (ROLLOUT_AUX_SLOT in fields.keys()) == rollout_uses_object_store
+    if rollout_uses_object_store:
+        student_ref = fields[ROLLOUT_AUX_SLOT][0]
+        assert student_ref.seq_len == 5
+        assert student_ref.to_spans() == [("v7/a", 0, 3), ("v8/b", 3, 5)]
     # Response tokens [3, 5) are predicted by teacher input rows [2, 4).
+    teacher_ref = fields[TEACHER_AUX_SLOT][0]
+    assert teacher_ref.seq_len == 5
     assert teacher_ref.to_spans() == [("teacher/a", 2, 3), ("teacher/b", 3, 4)]
 
 
@@ -227,7 +231,7 @@ def test_aux_reclaim_watermark_and_cleanup(monkeypatch):
         restore_key_prefix="restore/",
     )
     aux_state.maybe_reclaim(trainer)
-    assert events == ["student/ns%3A0/", "student/ns%3A1/", "teacher/ns%3A0/", "teacher/ns%3A1/"]
+    assert sorted(events) == ["student/ns%3A0/", "student/ns%3A1/", "teacher/ns%3A0/", "teacher/ns%3A1/"]
 
     # Restored checkpoint objects must stay alive until all pre-resume trajectories drain.
     events.clear()
@@ -243,11 +247,11 @@ def test_aux_reclaim_watermark_and_cleanup(monkeypatch):
 
     events.clear()
     aux_state.cleanup(trainer)
-    assert events == [
+    # Both producers must drain before either prefix is reclaimed.
+    assert set(events[:-2]) == {
         "wait_weights",
         "remove_servers",
         ("rollout_abort", True),
         ("teacher_abort", True, False),
-        "student/ns%3A",
-        "teacher/ns%3A",
-    ]
+    }
+    assert set(events[-2:]) == {"student/ns%3A", "teacher/ns%3A"}

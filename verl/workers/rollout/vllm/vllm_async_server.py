@@ -702,12 +702,14 @@ class vLLMHttpServer:
         priority: int = 0,
         kv_transfer_params: Optional[dict] = None,
         session_id: Optional[str] = None,
+        teacher_cache_salt: Optional[str] = None,
     ) -> TokenOutput:
         """Generate sequence with token-in-token-out.
 
         Args:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
+            teacher_cache_salt: Dispatch-step salt for external teacher outputs.
         """
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
@@ -789,10 +791,6 @@ class vLLMHttpServer:
         # change which completion verl reads from final_res.outputs[0].
         if (sampling_params.get("n") or 1) == 1:
             sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
-        # Only external teacher outputs use a dispatch-step salt. Rollout uses the
-        # installed weight version after admission, including requests parked during a sync.
-        aux_role = self.config.aux_output_role
-        teacher_cache_salt = sampling_params.pop("cache_salt") if aux_role == "teacher" else None
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
@@ -836,6 +834,7 @@ class vLLMHttpServer:
         if rejected is not None:
             return rejected
 
+        # Rollout requests parked across a weight update must use the version installed after admission.
         cache_salt = teacher_cache_salt or prefix_cache_salt(self.config, self.global_steps)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
@@ -910,7 +909,7 @@ class vLLMHttpServer:
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
-        aux_objects = final_res.outputs[0].aux_objects if aux_role else None
+        aux_objects = final_res.outputs[0].aux_objects if self.config.enable_aux_object_store else None
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason

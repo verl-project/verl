@@ -123,17 +123,20 @@ class AsyncTeacherLLMServerManager:
         mm_processor_output: Optional[list[dict[str, Any]]] = None,
         routing_key: Optional[str] = None,
         *,
-        cache_salt: Optional[str] = None,
+        dispatch_step: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | list[AuxSpan]:
-        """Compute teacher log probabilities for a single unpadded sequence."""
+        """Return (token IDs, log probabilities) inline or a list of object-store spans for the unpadded input."""
         multi_modal_data = multi_modal_data or {}
         teacher_key = self._resolve_teacher_key(routing_key)
         teacher_model_config = self.teacher_model_configs[teacher_key]
+        inference = teacher_model_config.inference
         client = self.teacher_client[teacher_key]
         sampling_params = _get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config)
-        if cache_salt is not None:
+        request_kwargs = {}
+        if inference.enable_aux_object_store:
+            assert dispatch_step is not None, "External teacher outputs require the sample's dispatch step"
             sampling_params["prompt_logprobs"] = None
-            sampling_params["cache_salt"] = cache_salt
+            request_kwargs["teacher_cache_salt"] = f"{inference.prefix_cache_namespace}:{int(dispatch_step) - 1}"
         teacher_output = await client.generate(
             request_id=uuid4().hex,
             prompt_ids=sequence_ids,
@@ -143,8 +146,9 @@ class AsyncTeacherLLMServerManager:
             audio_data=multi_modal_data.get("audios"),
             mm_processor_output=mm_processor_output,
             mm_processor_kwargs=mm_processor_kwargs,
+            **request_kwargs,
         )
-        if cache_salt is not None:
+        if inference.enable_aux_object_store:
             # With one generated token, the raw spans cover the entire teacher input.
             spans = teacher_output.aux_objects
             assert spans, f"Teacher {teacher_key!r} returned no AuxOutput spans"

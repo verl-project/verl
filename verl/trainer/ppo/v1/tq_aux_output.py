@@ -89,13 +89,13 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
     from transfer_queue import AuxRef, get_aux_store  # noqa: F401
 
     namespace = rollout.get("prefix_cache_namespace") or uuid.uuid4().hex
-    writers: list[tuple[DictConfig, str, str, dict]] = []
+    writers: list[tuple[DictConfig, str, dict]] = []
     if rollout_uses_object_store:
         _validate_inference(rollout, "rollout")
         if rollout.external_kv_cache_invalidation != "salt":
             raise ValueError("aux_output.rollout.use_object_store=True requires external_kv_cache_invalidation='salt'")
         # Rollout already passes the routing replay flag to vLLM.
-        writers.append((rollout, "rollout", f"verl-{namespace}", {}))
+        writers.append((rollout, f"verl-{namespace}", {}))
 
     if teacher_uses_object_store:
         models = config.distillation.teacher_models
@@ -105,15 +105,16 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
                 continue
             key = "default" if len(models) == 1 else teacher.key
             _validate_inference(teacher.inference, f"teacher {key!r} inference")
+            OmegaConf.update(teacher.inference, "prefix_cache_namespace", namespace, force_add=True)
             prefix = f"verl-opd-{quote(str(key), safe='')}-{namespace}"
-            writers.append((teacher.inference, "teacher", prefix, teacher_fields))
+            writers.append((teacher.inference, prefix, teacher_fields))
 
     OmegaConf.update(rollout, "prefix_cache_namespace", namespace, force_add=True)
 
     object_key_prefixes: list[str] = []
-    for inference, role, prefix, fields in writers:
+    for inference, prefix, fields in writers:
         writer = {**shared_store, "object_key_prefix": prefix, **fields}
-        OmegaConf.update(inference, "aux_output_role", role, force_add=True)
+        OmegaConf.update(inference, "enable_aux_object_store", True, force_add=True)
         OmegaConf.update(inference, "engine_kwargs.vllm.aux_output_config", json.dumps(writer), force_add=True)
         object_key_prefixes.append(prefix)
 
@@ -196,7 +197,7 @@ class AuxTrainerState:
             # Even an empty queue can be refilled at the current dispatch step until the next sample RPC.
             watermark = min(watermark, trainer.global_steps - 1)
 
-        for tag in (tq.kv_list(partition_id) or {}).get(partition_id, {}).values():
+        for tag in tq.kv_list(partition_id).get(partition_id, {}).values():
             if tq_schema.is_session_tag(tag):
                 continue
             if tq_schema.is_prompt_tag(tag) and tag.get("status") not in tq_schema.PROMPT_INFLIGHT_STATUSES:
@@ -248,7 +249,7 @@ class AuxTrainerState:
             aux_salt_prefix(root, f"{self.namespace}:").removesuffix("/") for root in self.object_key_prefixes
         ]
         checkpoint_managers = []
-        if trainer.trainer_mode == "separate_async" and trainer.standalone_checkpoint_manager is not None:
+        if trainer.trainer_mode == "separate_async":
             checkpoint_managers.append(trainer.standalone_checkpoint_manager)
         if trainer.checkpoint_manager is not None:
             checkpoint_managers.append(trainer.checkpoint_manager)
@@ -260,7 +261,7 @@ class AuxTrainerState:
                 ray.get(trainer.llm_server_manager.remove_servers.remote(servers))
             for manager in checkpoint_managers:
                 manager.abort_replicas(reject_request=True)
-            if self.teacher_uses_object_store and trainer.teacher_model_manager is not None:
+            if self.teacher_uses_object_store:
                 trainer.teacher_model_manager.abort_replicas(reject_request=True, reset_prefix_cache=False)
             trainer.actor_rollout_wg.execute_func_rank_zero(reclaim_aux_prefixes, run_prefixes)
         except Exception:

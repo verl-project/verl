@@ -445,8 +445,8 @@ class RolloutConfig(BaseConfig):
     # Run-unique part of the cache salt under "salt", filled in by RolloutReplica. Internal.
     prefix_cache_namespace: Optional[str] = None
 
-    # Set by the TransferQueue adapter only for external object writers ("rollout" or "teacher").
-    aux_output_role: Optional[str] = None
+    # Set by the TransferQueue adapter when this engine delivers auxiliary outputs as objects.
+    enable_aux_object_store: bool = False
 
     load_format: str = "dummy"
 

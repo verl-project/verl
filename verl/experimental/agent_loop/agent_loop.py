@@ -1160,13 +1160,13 @@ class AgentLoopWorker:
         response_ids: list[int],
         validate: bool,
         sample_kwargs: Optional[dict[str, Any]] = None,
-        *,
-        cache_salt: Optional[str] = None,
     ) -> None:
         """Compute teacher logprobs for single sample."""
         if self.distillation_enabled and not validate:
             routing_key = None
+            dispatch_step = None
             if sample_kwargs is not None:
+                dispatch_step = sample_kwargs.get("global_steps")
                 routing_value = sample_kwargs.get(self.teacher_key)
                 if routing_value is not None:
                     # Non-tensor batch values arrive as 0-d numpy objects / arrays; normalize to Python.
@@ -1177,9 +1177,9 @@ class AgentLoopWorker:
                 mm_processor_kwargs=output.mm_processor_kwargs,
                 mm_processor_output=getattr(output, "mm_processor_output", None),
                 routing_key=routing_key,
-                cache_salt=cache_salt,
+                dispatch_step=dispatch_step,
             )
-            if cache_salt is not None:
+            if isinstance(teacher_output, list):
                 output.teacher_aux_objects = teacher_output
                 return
             teacher_ids, teacher_logprobs = teacher_output
