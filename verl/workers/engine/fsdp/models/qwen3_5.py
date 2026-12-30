@@ -139,7 +139,9 @@ def _build_fla_cp_context(
     )
 
 
-def _prepend_cp_conv_prefix(mixed_qkv: torch.Tensor, cp_context) -> tuple[torch.Tensor, int]:
+def _prepend_cp_conv_prefix(
+    mixed_qkv: torch.Tensor, cp_context, *, channel_last: bool = False
+) -> tuple[torch.Tensor, int]:
     prefix_len = max(int(cp_context.conv1d_kernel_size or 0) - 1, 0)
     if prefix_len == 0:
         return mixed_qkv, 0
@@ -154,6 +156,11 @@ def _prepend_cp_conv_prefix(mixed_qkv: torch.Tensor, cp_context) -> tuple[torch.
     if valid_prefix_len < prefix_len:
         prefix = prefix.clone()
         prefix[..., : prefix_len - valid_prefix_len] = 0
+    if channel_last:
+        # Packed causal_conv1d needs unit channel stride. Concatenate in its layout
+        # so preparing the input does not copy the whole local sequence twice.
+        joined = torch.cat((prefix.transpose(1, 2), mixed_qkv.transpose(1, 2)), dim=1)
+        return joined.transpose(1, 2), prefix_len
     return torch.cat((prefix, mixed_qkv), dim=-1), prefix_len
 
 
@@ -300,7 +307,10 @@ def qwen3_5_gated_delta_net_forward(
             conv_prefix_len = 0
             conv_input = mixed_qkv
             if cp_context is not None:
-                conv_input, conv_prefix_len = _prepend_cp_conv_prefix(mixed_qkv, cp_context)
+                # Keep the training layout and its backward graph unchanged.
+                conv_input, conv_prefix_len = _prepend_cp_conv_prefix(
+                    mixed_qkv, cp_context, channel_last=not torch.is_grad_enabled()
+                )
             if model_cu_seqlens is not None:
                 conv_input = _as_channel_last_conv1d_input(conv_input)
             seq_idx = (
@@ -315,6 +325,7 @@ def qwen3_5_gated_delta_net_forward(
                 activation=self.activation,
                 seq_idx=seq_idx,
             )
+            del conv_input
             mixed_qkv = conv_output[..., conv_prefix_len:] if conv_prefix_len else conv_output
         elif model_cu_seqlens is not None:
             if cp_context is not None:
