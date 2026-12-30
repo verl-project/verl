@@ -285,6 +285,7 @@ def test_veomni_model_merger_fp32_with_bf16_base_model_and_converter_guard(monke
         streamed = dict(merger_fp32.iter_hf_tensors())
         assert streamed[q_key].dtype == torch.float32
         assert torch.equal(streamed[q_key], full_sd[q_key])
+        assert torch.equal(streamed["mtp.head.weight"], untrained_mtp)
 
         merger_fp32.merge_and_save()
     finally:

@@ -37,7 +37,7 @@ from tqdm import tqdm
 
 from verl.utils.tensor.model import convert_weight_keys
 
-from .base_model_merger import BaseModelMerger
+from .base_model_merger import BaseModelMerger, collect_dtype_preserved_names
 
 _PEFT_BASE_LAYER_RE = re.compile(r"\.base_layer(?=\.|$)")
 
@@ -483,29 +483,13 @@ class FSDPModelMerger(BaseModelMerger):
                 trust_remote_code=self.config.trust_remote_code,
             )
 
-        preserved_names = {name for name, _ in model.named_buffers()}
-        preserved_names.update(name for name, p in model.named_parameters() if p.dtype != self.export_dtype)
-        get_dtype_plan = getattr(model, "_get_dtype_plan", None)
-        if callable(get_dtype_plan):
-            dtype_plan = get_dtype_plan(self.export_dtype) or {}
-            keep_patterns = [pat for pat, dt in dtype_plan.items() if dt != self.export_dtype]
-            if keep_patterns:
-                try:
-                    from transformers.core_model_loading import build_glob_alternation
-
-                    keep_re, _, _ = build_glob_alternation(keep_patterns)
-                    preserved_names.update(name for name, _ in model.named_parameters() if keep_re.search(name))
-                except ImportError:
-                    preserved_names.update(
-                        name for name, _ in model.named_parameters() if any(pat in name for pat in keep_patterns)
-                    )
-        get_ignored_modules = getattr(model, "get_ignore_modules_in_mixed_precision", None)
-        ignored_classes = get_ignored_modules() if callable(get_ignored_modules) else None
-        if ignored_classes:
-            for module_name, module in model.named_modules():
-                if isinstance(module, ignored_classes):
-                    prefix = f"{module_name}." if module_name else ""
-                    preserved_names.update(f"{prefix}{name}" for name, _ in module.named_parameters())
+        internal_preserved = collect_dtype_preserved_names(
+            model,
+            export_dtype=self.export_dtype,
+            canonical_hf_keys=False,
+        )
+        canonical_preserved = _map_internal_keys_to_hf(model, internal_preserved)
+        self._dtype_preserved_names = set(canonical_preserved)
 
         tied_aliases: set[str] = set()
         tie_word_embeddings = getattr(self.model_config, "tie_word_embeddings", False) or getattr(
@@ -533,7 +517,9 @@ class FSDPModelMerger(BaseModelMerger):
 
         if canonical_hf_keys:
             tied_aliases = _map_internal_keys_to_hf(model, tied_aliases)
-            preserved_names = _map_internal_keys_to_hf(model, preserved_names)
+            preserved_names = canonical_preserved
+        else:
+            preserved_names = internal_preserved
 
         return model, tied_aliases, preserved_names
 

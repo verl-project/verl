@@ -39,6 +39,7 @@ __all__ = [
     "is_nvfp4_per_token_scheme",
     "nvfp4_per_token_module_matcher",
     "qat_modes_for_config",
+    "translate_mxfp8_to_sglang_fp8_config",
 ]
 
 # Match routed-expert module names independently of the model's MoE container
@@ -584,7 +585,53 @@ def is_all_mxfp8_config(ct_config: Mapping[str, Any]) -> bool:
     return all(_preset_of(scheme) == ("MXFP8", None) for scheme in _group_schemes(ct_config))
 
 
-def _is_mxfp4_args(args: Any) -> bool:
+_REGEX_IGNORE_TO_SGLANG: dict[str, str | tuple[str, ...]] = {
+    r"re:.*lm_head$": "lm_head",
+    r"re:.*embed_tokens$": "embed_tokens",
+    r"re:.*visual\..*": "visual",
+    r"re:^mtp\..*": "mtp",
+    r"re:.*mlp\.gate$": "mlp.gate",
+    r"re:.*block_sparse_moe\.gate$": "block_sparse_moe.gate",
+    r"re:.*shared_expert_gate$": "shared_expert_gate",
+    r"re:.*mlp\.experts\..*": "mlp.experts",
+    MOE_TARGET: ("mlp.experts", "block_sparse_moe.experts"),
+    # Qwen3.5 stores these separately in HF/Megatron but SGLang fuses them.
+    r"re:.*linear_attn\.in_proj_[ab]$": ("in_proj_ba", "in_proj_b", "in_proj_a"),
+}
+
+
+def _translate_sglang_ignored_layers(ignored_layers: Iterable[str]) -> list[str]:
+    translated: list[str] = []
+    for ignored in ignored_layers:
+        if ignored.startswith("re:"):
+            native = _REGEX_IGNORE_TO_SGLANG.get(ignored)
+            if native is None:
+                raise ValueError(
+                    f"SGLang native MXFP8 does not support regex ignored layer {ignored!r}; "
+                    "use an exact module path or add an engine-name translation"
+                )
+            native_names = native if isinstance(native, tuple) else (native,)
+        else:
+            native_names = (ignored,)
+        for native_name in native_names:
+            if native_name not in translated:
+                translated.append(native_name)
+    return translated
+
+
+def translate_mxfp8_to_sglang_fp8_config(ct_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate an all-MXFP8 compressed-tensors override to native SGLang ``quantization_config``."""
+    if not is_all_mxfp8_config(ct_config):
+        raise ValueError("SGLang native MXFP8 translation requires every config group to use MXFP8")
+    return {
+        "quant_method": "mxfp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [1, 32],
+        "ignored_layers": _translate_sglang_ignored_layers(ct_config.get("ignore") or []),
+    }
+
+
+def _is_mxfp4_weight_args(args: Any) -> bool:
     if args is None:
         return False
     get = args.get if isinstance(args, Mapping) else lambda key: getattr(args, key, None)
@@ -615,20 +662,35 @@ def _is_mxfp4_args(args: Any) -> bool:
     )
 
 
-def is_mxfp4_w4a16_scheme(weights: Any, input_activations: Any, output_activations: Any = None) -> bool:
+def is_mxfp4_w4a16_scheme(
+    weights: Any,
+    input_activations: Any,
+    output_activations: Any = None,
+    *,
+    group_format: Optional[str] = None,
+) -> bool:
     """Whether a config group is weight-only MXFP4 (group-32 E8M0 weights, unquantized activations)."""
-    return _is_mxfp4_args(weights) and input_activations is None and output_activations is None
+    if input_activations is not None or output_activations is not None:
+        return False
+    if group_format is not None and group_format not in ("mxfp4-pack-quantized", "mixed-precision"):
+        return False
+    return _is_mxfp4_weight_args(weights)
 
 
 def is_mxfp4_w4a16_config(quantization_config: Any) -> bool:
-    """Whether a ``quantization_config`` (dict or HF config object) has a weight-only MXFP4 group."""
+    """Whether a ``quantization_config`` (dict or HF config object) has a weight-only MXFP4 (W4A16) group."""
     if hasattr(quantization_config, "to_dict"):
         quantization_config = quantization_config.to_dict()
     if not isinstance(quantization_config, Mapping) or quantization_config.get("quant_method") != "compressed-tensors":
         return False
     groups = (quantization_config.get("config_groups") or {}).values()
     return any(
-        is_mxfp4_w4a16_scheme(group.get("weights"), group.get("input_activations"), group.get("output_activations"))
+        is_mxfp4_w4a16_scheme(
+            group.get("weights"),
+            group.get("input_activations"),
+            group.get("output_activations"),
+            group_format=group.get("format"),
+        )
         for group in groups
     )
 
@@ -641,11 +703,16 @@ def has_mixed_mxfp4_w4a16_and_w4a8_groups(quantization_config: Any) -> bool:
         return False
     groups = list((quantization_config.get("config_groups") or {}).values())
     has_w4a16 = any(
-        is_mxfp4_w4a16_scheme(group.get("weights"), group.get("input_activations"), group.get("output_activations"))
+        is_mxfp4_w4a16_scheme(
+            group.get("weights"),
+            group.get("input_activations"),
+            group.get("output_activations"),
+            group_format=group.get("format"),
+        )
         for group in groups
     )
     has_quantized_act_mxfp4 = any(
-        _is_mxfp4_args(group.get("weights"))
+        _is_mxfp4_weight_args(group.get("weights"))
         and (group.get("input_activations") is not None or group.get("output_activations") is not None)
         for group in groups
     )
@@ -663,7 +730,12 @@ def has_non_w4a16_moe_groups(quantization_config: Any) -> bool:
     other_targets: list[str] = []
     for group in groups:
         targets = list(group.get("targets") or [])
-        if is_mxfp4_w4a16_scheme(group.get("weights"), group.get("input_activations"), group.get("output_activations")):
+        if is_mxfp4_w4a16_scheme(
+            group.get("weights"),
+            group.get("input_activations"),
+            group.get("output_activations"),
+            group_format=group.get("format"),
+        ):
             w4a16_targets.extend(targets)
         else:
             other_targets.extend(targets)
@@ -798,6 +870,9 @@ def _config_group(targets: list[str], preset: str, moe_activation: Optional[str]
 
 def _load_config_file(config_file: str, model_path: Optional[str] = None) -> dict[str, Any]:
     """Read a ``quantization_config`` (compressed-tensors or dynamic blockwise FP8)."""
+    import torch
+    from compressed_tensors.compressors.format import infer_module_format
+
     with open(config_file) as f:
         config = json.load(f)
     config = config.get("quantization_config", config)
@@ -813,12 +888,37 @@ def _load_config_file(config_file: str, model_path: Optional[str] = None) -> dic
         return config
     if quant_method != "compressed-tensors" or not config.get("config_groups"):
         raise ValueError(f"{config_file} is not a compressed-tensors quantization_config with config_groups")
+    inferred_formats: set[str] = set()
     for name, scheme in zip(config["config_groups"], _group_schemes(config), strict=True):
-        if _preset_of(scheme) is None:
+        group_raw = config["config_groups"][name]
+        group_fmt = group_raw.get("format") if isinstance(group_raw, Mapping) else None
+        expected_fmt = infer_module_format(torch.nn.Linear, scheme).value
+        if group_fmt is not None and group_fmt != expected_fmt:
+            raise ValueError(
+                f"{config_file}: config group {name!r} declares format={group_fmt!r}, "
+                f"which contradicts inferred format {expected_fmt!r}"
+            )
+        inferred_formats.add(expected_fmt)
+        if _preset_of(scheme) is None and not is_mxfp4_w4a16_scheme(
+            scheme.weights,
+            scheme.input_activations,
+            scheme.output_activations,
+            group_format=group_fmt,
+        ):
             raise ValueError(
                 f"{config_file}: config group {name!r} does not match any supported scheme {sorted(SUPPORTED_SCHEMES)}"
             )
     _check_required_activations(config, config_file, model_path=model_path)
+    top_fmt = config.get("format")
+    if top_fmt is not None:
+        valid_top_fmts = (
+            {next(iter(inferred_formats)), "mixed-precision"} if len(inferred_formats) == 1 else {"mixed-precision"}
+        )
+        if top_fmt not in valid_top_fmts:
+            raise ValueError(
+                f"{config_file}: top-level format={top_fmt!r} contradicts config_groups inferred formats "
+                f"{sorted(inferred_formats)}"
+            )
     return config
 
 
