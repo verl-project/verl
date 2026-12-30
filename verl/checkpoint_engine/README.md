@@ -82,7 +82,7 @@ pytest tests/checkpoint_engine/test_special_server_adapter.py
 
 `sharded_p2p` (`ShardedP2PCheckpointEngine`) is a hardware-neutral, ownership-aware weight synchronization engine designed for large dense and MoE models across both **colocated/hybrid** and **standalone/separate-async** deployments:
 
-- **No trainer-side all-gather:** `send_weights(engine, global_steps)` exports only each trainer rank's local HF-mapped parameter shards via the unified `get_per_tensor_param_shard()` contract across FSDP, VeOmni, and Megatron/MindSpeed (each backend performs pure `weight -> HF safetensor` mapping, and `ShardedP2PCheckpointEngine` applies Stage-1 block quantization uniformly outside the backends). All trainer ranks transmit in parallel.
+- **No trainer-side all-gather:** `send_weights(engine, global_steps)` exports only each trainer rank's local HF-mapped parameter shards via the unified `get_per_tensor_param_shard()` contract across FSDP, VeOmni, and Megatron/MindSpeed (each backend performs pure `weight -> HF safetensor` mapping, and `ShardedP2PCheckpointEngine` applies sharded block quantization uniformly outside the backends). All trainer ranks transmit in parallel.
 - **One-sided P2P `WRITE` over pluggable `P2PEngine`:** Uses `verl.plugin.platform.p2p` — **NIXL/UCX** on NVIDIA/AMD GPUs, **HIXL** on Ascend NPUs, and **Loopback** for CPU CI — writing directly into each rollout worker's registered staging ring buffers without creating a cross-cluster NCCL/HCCL communicator.
 - **Ownership filtering & rank-local TP slicing:** Each rollout worker advertises its `RolloutLayout` (`get_weight_ownership()`: TP/PP/EP ranks and resident experts) and receives only the parameters it loads. When vLLM reports per-rank TP slice tables (`rank_local_named_tensors`, produced via single-pass `rank_local_bake` dry-run), each TP rank receives only its slice and scatters weights directly into parameter views; `TP=1` or layerwise reload automatically falls back to `named_tensors`.
 - **Direct server-driven vLLM receiver (zero `CEWorker` / zero `ServerAdapter`):** On vLLM (`rollout.name=vllm`, `checkpoint_engine.backend=sharded_p2p`, `disaggregation.enabled=False`), `ShardedP2PWeightReceiver` runs directly inside every model-owning vLLM `WorkerProc`, eliminating both the `ServerAdapter` IPC hop in colocated mode and all `CheckpointEngineWorker` actors in standalone mode.
@@ -205,110 +205,70 @@ Verified through `LLMServerManager` (`init_hybrid_pool` / `init_standalone_pool`
 
 > **Engineering note (Megatron Step-1 cold start):** On Megatron-Bridge models, Step 1 carries a one-time export/planning cost (`74–115s` in 32-NPU standalone, `202–352s` in 64-NPU colocated, with transient Step-1 HBM overhead) before dropping `33–95×` to `2.51–6.28s` steady-state on Steps 2–4.
 
-### 5. Low-Precision Quantized Weight Sync (Design)
+### 5. Low-Precision Quantized Weight Sync
 
-This section describes the phased design for trainer-side local-rank quantization in `sharded_p2p` (aligned with [`docs/low_precision/qat.md`](../../docs/low_precision/qat.md) and RFC [#8919](https://github.com/verl-project/verl/issues/8919)). The goal is to quantize BF16 shards directly on each trainer rank **without** trainer-side weight `all_gather`, shrinking wire payload and staging HBM by **~1.94×** (FP8 / MXFP8) to **~3.76×** (MXFP4).
+`sharded_p2p` supports trainer-side sharded block quantization (aligned with [`docs/low_precision/qat.md`](../../docs/low_precision/qat.md) and RFC [#8919](https://github.com/verl-project/verl/issues/8919)), quantizing BF16 parameter shards directly on each trainer rank **without** trainer-side BF16 weight `all_gather`. This shrinks wire payload and staging HBM by **~1.94×** (FP8 / MXFP8) to **~3.76×** (MXFP4) while preserving bit-exact equivalence with full-tensor export.
 
-#### 5.1 Unified Block-Quantization Model & Phased Scope
+![Low-Precision Quantized Sharded P2P Architecture](../../docs/advance/images/sharded_p2p/sharded_p2p_quant_architecture.svg)
 
-All target formats share a single parameterized 2D block descriptor `(block_rows, block_cols, pack_factor, scale_dtype, scale_fmt, wire_keys)`:
+#### 5.1 Architecture & Dataflow
 
-| Precision | Block `(B_r, B_c)` | Scale / Pack | Scope | Stage 1 (Aligned Local) | Stage 2 (Cross-Boundary `amax`) |
-|---|---|---|---|---|---|
-| **`MXFP8`** | `(1, 32)` | `uint8` E8M0, `pack=1` (`weight`, `weight_scale` / `weight_scale_inv`) | Linear + MoE | **Supported** (zero-comm local) | Same (also handles unaligned dim-1 cuts if any) |
-| **`MXFP4`** | `(1, 32)` | `uint8` E8M0, `pack=2` (`weight_packed`, `weight_scale`) | MoE routed experts (Linear: BF16 or `MXFP8`) | **Supported** (zero-comm local) | Same |
-| **DeepSeek-V4.1 FP8/FP4** | Linear: **`(32, 32)`** (`wo_a` may be `128×128`)<br>MoE: **`(1, 32)`** FP4 | `uint8` UE8M0, `.scale` suffix (`pack=1` dense / `pack=2` MoE) | Native release checkpoint | **Supported when shard aligns to `(B_r, B_c)`** (assert otherwise; MoE `1×32` always aligns) | **Full support** (handles small dense matrices like `wkv`/`wq_a` or large `dp_shard` where `M_local < 32` or `M_local % 32 != 0`) |
-| **`FP8_BLOCK`** | `(128, 128)` | `float32` (`weight_scale` / `weight_scale_inv`), `pack=1` | Linear + MoE | **Supported when shard aligns to `(128, 128)`** (assert otherwise) | **Full support** via generic `(B_r, B_c)` boundary `amax` reduction |
-| **`NVFP4` (`1×16`)** | `(1, 16)` + per-tensor `global_scale` | `float8_e4m3fn` + `fp32` shared `gate+up` `global_scale` | MoE | **Unsupported** (fail-fast) | **Unsupported** (legacy; superseded by 2D `16×16`) |
-| **`NVFP4` (`16×16`)** | `(16, 16)` + per-tensor `global_scale` | `float8_e4m3fn` + `fp32` `global_scale`, `pack=2` | MoE / Linear | **Deferred** (fail-fast) | **Follow-up** (reuses Stage 2 `amax` reduction channel for both `16×16` tiles and scalar `global_scale`) |
+Quantization is decoupled from both training backends and the P2P transport through four clean layers:
 
-**Phased rollout strategy:**
-- **Stage 1 (Aligned rank-local quantization, zero collectives):** Assert that every quantized local shard/run is aligned to `(B_r, B_c)` (`r0 % B_r == 0`, `nr % B_r == 0`, `c0 % B_c == 0`, `nc % B_c == 0`). This immediately unlocks **all `MXFP8`/`MXFP4` (`1×32`) workloads** on both VeOmni and Megatron with zero extra communication, as well as any 2D block-quantized workload (`32×32`, `128×128`) whose shard geometry divides evenly by `(B_r, B_c)`. Unaligned 2D cuts fail fast with a clear diagnostic rather than silently producing wrong scales.
-- **Stage 2 (Cross-boundary 2D block `amax` reduction):** Lift the Stage-1 alignment assertion by exchanging only tiny boundary block `amax` values (`all_reduce(MAX)` inside each DP domain's shard group) and assigning a deterministic single owner rank for every shared scale tile, without ever gathering BF16 weights.
+1. **Pure Backend HF Shard Export (`get_per_tensor_param_shard`):** Every training backend (`FSDP2`, `VeOmni`, `Megatron / MindSpeed`) exposes only unquantized local shards mapped to canonical HF safetensor names and global placements (`BlockPlacement` or `IndexedPlacement`), without performing weight gathers or quantization. Models with custom HF layouts (e.g., Kimi-K3, DeepSeek-V4 / V4.1) provide a collective-free `ExportNameMapper`.
+2. **Unified Sharded Quantizer (`ShardedWeightQuantizer`):** Sits in `verl/workers/qat/` outside the training backends and transforms `(hf_name, bf16_shard, ShardSpec)` into quantized `(weight, scale)` shard pairs with `preserve_dtype=True`. It supports two execution paths:
+   - **Rank-local block quantization (default, zero collectives):** Validates `(B_r, B_c)` shard boundary alignment and runs local TileLang `fp8_quant` / `fp4_quant` kernels directly on each rank's shard.
+   - **Cross-rank 2D row-cut quantization (VeOmni / FSDP2 dense `Shard(0)` only):** When a 2D block-quantized dense linear weight is row-sharded across `dp_shard_sp` with `chunk % B_r != 0`, interior complete blocks stay on the local fast path while at most two partial boundary row bands exchange tiny FP32 `amax` vectors via `all_reduce(MAX)` over `dp_shard_sp`. Each global block row `b` is written by the unique rank owning row `b * B_r` (producing one contiguous scale slice `[ceil(r0 / B_r), ceil((r0 + nr) / B_r))` and `0` bytes on non-owning ranks).
+   - **Zero-compute layout pass (`meta_only=True`):** Step-1 `_build_layout()` invokes the same stream with `device="meta"` tensors, validating alignment and emitting exact output names, wire dtypes, and placements with zero quantization kernels and zero collectives.
+3. **Dtype-Preserving P2P Transport (`ShardedP2PCheckpointEngine`):** Compiles static `BucketLayout` and `WriteSlice` / `BoxWriteSlice` plans once on Step 1, preserves quantized (`fp8`, packed `uint8` `fp4`, `e8m0`/`fp32` scales) and FP32 parameter dtypes without casting to `rollout_dtype`, skips non-contributing HSDP replicas (`contributes=False`), and streams buckets via one-sided P2P `WRITE` (NIXL / HIXL).
+4. **Ownership-Filtered vLLM Receiver (`ShardedP2PWeightReceiver`):** Filters incoming shards by rollout EP/PP ownership (`owned_name_filter()` matches `.weight`, `.weight_packed`, `.weight_scale`, `.weight_scale_inv`, and `.scale`) and loads buckets inside `_weight_reload_context()` so `process_weights_after_loading()` runs once after all buckets arrive.
 
-#### 5.2 Shard Alignment Across Backends (`1×32` vs 2D `B_r×B_c`)
+#### 5.2 Supported Precision Formats
 
-For a logical HF 2D weight `[M, N]` (or 3D stacked MoE `[E, out, in]` where the trailing two dims are `[M, N]`):
+All supported schemes share a parameterized 2D block descriptor `(B_r, B_c, pack_factor, scale_dtype, scale_fmt, wire_keys)`:
 
-| Backend | Parameter Kind | Trainer Sharding | Local Shard Geometry (`[M, N]`) | Stage 1: `1×32` (`MXFP8`/`MXFP4`) | Stage 1: 2D `(B_r, B_c)` (`32×32` / `128×128`) | Stage 2: Cross-Boundary Handling |
+| Precision / Config | Block `(B_r, B_c)` | Scale / Wire Layout | Target Modules | Support Status |
+|---|---|---|---|---|
+| **`MXFP8`** (`compressed-tensors`) | `(1, 32)` | `uint8` E8M0, `pack=1` (`weight`, `weight_scale` / `weight_scale_inv`) | Dense Linear + MoE | Supported (rank-local) |
+| **`MXFP4`** (`compressed-tensors`) | `(1, 32)` | `uint8` E8M0, `pack=2` (`weight_packed`, `weight_scale`) | MoE routed experts (Linear: BF16 or `MXFP8`) | Supported (rank-local) |
+| **`FP8_BLOCK` / Native `fp8`** | `(128, 128)` | `float32` (`weight_scale` / `weight_scale_inv`), `pack=1` | Dense Linear + MoE | Supported (local + VeOmni/FSDP2 dense cross-rank) |
+| **DeepSeek-V4 / V4.1 Native** | Linear: `(32, 32)` FP8<br>MoE: `(1, 32)` FP4 | `uint8` UE8M0, `.scale` suffix (`pack=1` dense / `pack=2` MoE) | Native HF release checkpoint | Supported (local + VeOmni/FSDP2 dense cross-rank) |
+| **`NVFP4` (`1×16` / `16×16`)** | Requires per-tensor `global_scale` | `float8_e4m3fn` + `fp32` `global_scale` | MoE / Linear | Unsupported (fail-fast `NotImplementedError`) |
+
+#### 5.3 Alignment Constraints & Design Tradeoffs
+
+**Core Constraint — Single Supported Cross-Rank Case:**
+Only **VeOmni / FSDP2 dense linear 2D block quantization under `Shard(0)` (including HSDP `(Replicate(), Shard(0))`)** supports cross-rank quantization blocks. Every other backend and sharding axis — all `1×32` schemes, **Megatron TP / EP / ETP**, and **VeOmni MoE `ep_fsdp`** — is strictly constrained to **rank-local block quantization** (`r0 % B_r == 0`, `nr % B_r == 0`, `c0 % B_c == 0`, `nc % B_c == 0`) and fails fast with a diagnostic `ValueError` at layout time if a shard crosses a block boundary.
+
+| Backend | Parameter Kind | Trainer Sharding | Local Shard Geometry (`[M, N]`) | `1×32` (`MXFP8` / `MXFP4`) | 2D `(B_r, B_c)` (`32×32` / `128×128`) | Cross-Rank Policy |
 |---|---|---|---|---|---|---|
-| **VeOmni** | Dense / Attn / MLP / Shared Expert | FSDP2 `Shard(0)` or HSDP `(Replicate(), Shard(0))` | `[M_local, N]`, offset `(r0, 0)` | **Always aligned** (`B_r=1`, `N` intact) | Aligned iff `r0 % B_r == 0` and `M_local % B_r == 0` (fails on small `M` / large `dp_shard` where `M_local < B_r`) | `all_reduce(MAX)` on block-row `amax` over `dp_shard` (supports block spanning `K = ⌈B_r / M_local⌉` ranks) |
-| **VeOmni** | MoE Experts `[E, out, in]` | `EP=1` `Shard(0)` or `EP + FSDP Shard(0)` | Whole experts `[E_l / ep_fsdp, out, in]` | **Always aligned** | **Always aligned** (whole 2D matrix per rank) | None needed |
-| **VeOmni** | MoE Experts `[E, out, in]` | `EP + FSDP Shard(1)` (default) | `[E_l, out / ep_fsdp, in]` (cuts 2D row dim) | **Always aligned** (`3D dim-2 = in` intact) | Aligned iff per-projection row offset & width are multiples of `B_r` (respecting `gate`/`up` seam at `I`) | `all_reduce(MAX)` on per-expert block-row `amax` over `ep_fsdp` |
-| **VeOmni** | MoE Experts `[E, in, out]` (`gpt_oss`) | `EP + FSDP Shard(1)` | `[E_l, in / ep_fsdp, out]` (cuts `in` dim) | Fail-fast if `in` cut not 32-aligned | Fail-fast if `in` cut not `B_c`-aligned | `all_reduce(MAX)` over `ep_fsdp` (if needed) |
-| **Megatron** | Dense / Attn / MLP | TP ColumnParallel (`qkv`, `gate_up`) | `[M / TP, N]` | **Always aligned** | Aligned iff `(M / TP) % B_r == 0` | `all_reduce(MAX)` on boundary row blocks over `tp_group` |
-| **Megatron** | Dense / Attn / MLP | TP RowParallel (`o_proj`, `down_proj`) | `[M, N / TP]`, col offset `tp_rank * (N / TP)` | Aligned when `(N / TP) % 32 == 0` (asserted) | Aligned iff `(N / TP) % B_c == 0` | `all_reduce(MAX)` on boundary col blocks over `tp_group` |
-| **Megatron** | MoE Experts | `EP` (`ETP=1`) | Whole `[I, H]` / `[H, I]` | **Always aligned** | **Always aligned** | None needed |
-| **Megatron** | MoE Experts (`linear_fc1`) | `EP + ETP` ColumnParallel | `[I / ETP, H]` | **Always aligned** | Aligned iff `(I / ETP) % B_r == 0` | `all_reduce(MAX)` on boundary row blocks over `etp_group` |
-| **Megatron** | MoE Experts (`linear_fc2`) | `EP + ETP` RowParallel | Whole `[H, I]` on `owner_etp_rank` (`etp_coalesce`) | **Always aligned** | **Always aligned** (already coalesced over intra-node `etp_group`) | None needed |
+| **VeOmni / FSDP2** | Dense / Attn / MLP / Shared Expert | `Shard(0)` or HSDP `(Replicate(), Shard(0))` | `[M_local, N]`, offset `(r0, 0)` | Always aligned (local) | Aligned when `chunk % B_r == 0`; otherwise boundary `amax` `all_reduce(MAX)` over `dp_shard_sp` | **Supported (sole cross-rank case)** |
+| **VeOmni** | MoE Experts `[E, out, in]` | `EP=1 Shard(0)` or `EP + FSDP Shard(0)` | Whole experts `[E_l / ep_fsdp, out, in]` | Always aligned (local) | Always aligned (local) | Local only |
+| **VeOmni** | MoE Experts `[E, out, in]` | `EP + FSDP Shard(1)` (default) | `[E_l, out / ep_fsdp, in]` | Always aligned (local) | Aligned iff per-projection row cuts divide `B_r` (respecting `gate`/`up` seam) | **Fail-fast if unaligned** (use aligned `ep_fsdp` or `expert_fsdp_shard_dim=0`) |
+| **VeOmni** | Transposed MoE `[E, in, out]` (`gpt_oss`) | `EP + FSDP Shard(1)` | `[E_l, in / ep_fsdp, out]` | Local if `in` cut 32-aligned | Local if `in` cut `B_c`-aligned | **Fail-fast if unaligned** |
+| **Megatron** | Dense / Attn / MLP | TP ColumnParallel (`[M/TP, N]`) / RowParallel (`[M, N/TP]`) | Rectangular TP cut | Local (`(N/TP) % 32 == 0`) | Local (`(M/TP) % B_r == 0` or `(N/TP) % B_c == 0`) | **Fail-fast if unaligned** |
+| **Megatron** | MoE Experts | `EP` (`ETP=1`), or `EP + ETP` (`fc1` ColParallel, `fc2` `etp_coalesce`) | `[I/ETP, H]` / coalesced `[H, I]` | Always aligned (local) | Local (`(I/ETP) % B_r == 0`; `fc2` always aligned) | **Fail-fast if unaligned** |
 
-#### 5.3 Architecture & Integration Points
+**Key Architectural Tradeoffs:**
 
-```text
-  Trainer local rank r (BF16 shard + placement)
-    │
-    ▼  1. Backend Unified HF Shard Export (`get_per_tensor_param_shard`, no gather)
-          - Megatron: mcore_unified_hf_shard_export() via Megatron-Bridge probe
-                      (BlockPlacement for rectangular TP/EP cuts, IndexedPlacement fallback)
-          - VeOmni:   veomni_shard_export() + veomni.models.checkpoint.get_export_name_mapper()
-                      (standard HF, Kimi-K3 w1/w2/w3, DeepSeek-V4/V4.1 release reverse map)
-          - FSDP:     fsdp2_shard_export()
-    │
-    ▼  2. ShardedWeightQuantizer (`quantizer.quantize_shards()`, verl-side unified quantization)
-          - Stage 1: assert (B_r, B_c) alignment -> local TileLang fp8_quant / fp4_quant
-          - Stage 2: boundary block amax all_reduce(MAX) within shard group
-                     -> quantize local slice with shared scales
-                     -> single-owner WriteSlice for every shared scale tile
-    │
-    ▼  3. ShardedP2PCheckpointEngine (unified static BucketLayout + WriteSlice / BoxWriteSlice)
-          One-sided P2P WRITE (NIXL / HIXL) into vLLM WorkerProc recv_buf[k % NB]
-    │
-    ▼  4. ShardedP2PWeightReceiver -> _weight_reload_context() -> model.load_weights() -> finish_reload()
-```
+1. **Why cross-rank 2D blocks are supported *only* for VeOmni / FSDP2 dense `Shard(0)`:**
+   - Under large `dp_shard_sp` (e.g., `FSDP=8/16/64`), small dense projections such as `Qwen3.5` `k_proj`/`v_proj` `(512, 2048)` or `DeepSeek-V4.1` `wq_a` `(1280, 5120)` inevitably shard below `B_r` (`nr = 64, 32, 20`). Because FSDP2 dense sharding is a uniform 1D row split, boundary `amax` reduction requires only one `all_reduce(MAX)` of a few KB over `dp_shard_sp` (with empty tail ranks participating to prevent deadlock) and guarantees a single contiguous owner per scale tile.
+   - By contrast, Megatron TP/ETP and VeOmni MoE `ep_fsdp` dimensions are naturally multiples of `32`/`128` in practical training topologies (and VeOmni MoE can always fall back to `expert_fsdp_shard_dim=0` for whole-expert sharding). Supporting cross-rank reductions across arbitrary column cuts, TP/ETP axes, and fused `gate`/`up` MoE seams would introduce multi-group collective coordination and non-contiguous scale ownership for negligible practical gain, so those paths deliberately enforce local alignment and fail fast.
+2. **`amax`-only exchange vs. BF16 weight `all_gather`:**
+   - Exchanging only boundary block `amax` values preserves the core `sharded_p2p` memory invariant: trainer ranks never materialize full BF16 dense weights, yet produce bit-identical FP8 payloads and scales to full-tensor quantization.
+3. **Fail-fast over silent fallback:**
+   - Unsupported unaligned cuts and per-tensor `global_scale` schemes (`NVFP4`) raise immediately during Step-1 `meta_only=True` planning rather than silently emitting mismatched scales or triggering an unexpected OOM-prone BF16 gather.
 
-1. **Unified Backend HF Shard Export & Decoupled Name Mapping**
-   - All training backends (`FSDP`, `VeOmni`, `Megatron`) implement the same `get_per_tensor_param_shard()` contract for both `delta_sync` and `sharded_p2p`: each backend owns only its pure, unquantized `weight -> HF safetensor` mapping and emits `(hf_name, local_shard, ShardSpec)` tuples with `BlockPlacement` (for rectangular FSDP/VeOmni/Megatron shards) or `IndexedPlacement` (for arbitrary Megatron run maps).
-   - To unify **BF16**, **override-quantized** (`rollout.quantization`), and **native low-precision HF** checkpoints (Kimi-K3 `compressed-tensors`, DeepSeek-V4 / V4.1 `fp8` + `fp4` experts) without duplicating quantizers per backend:
-     - **Megatron:** `mcore_unified_hf_shard_export()` maps Megatron names to canonical HF names via the cached Megatron-Bridge probe (expanding 3D fused MoE stacks inline without materializing full expert tensors and promoting rectangular runs to `BlockPlacement`).
-     - **VeOmni:** Standard HF models are already aligned. Models with custom `CheckpointTensorConverter` layouts (Kimi-K3 `block_sparse_moe.experts.{e}.{w1,w3,w2}`, DeepSeek-V4 / V4.1 `layers.{i}.attn.wq_a` / `ffn.experts.{e}.{w1,w2,w3}` + `skip_frozen_engram` + FP32 suffix preservation) implement `veomni.models.checkpoint.get_export_name_mapper(model)` — a **pure, collective-free name mapper** separate from `converter.export_weights()`.
+#### 5.4 Rollout Receiver Scope & Known Limitations
 
-2. **Quantizer Dispatch & Stage-1 Sharded Quantization (`verl/workers/qat/sharded_quant.py`, `compressed_tensors.py`)**
-   - `dispatch_rollout_weight_quantizer()` enables `ce_backend == "sharded_p2p"` for all block schemes with `supports_sharded_quant = True`:
-     - Native `compressed-tensors` & verl override (`MXFP8`, `MXFP4`, `FP8_BLOCK`, mixed `MXFP8 + MXFP4`).
-     - Native `Fp8Config` (any `[B_r, B_c]`, e.g. `128×128` FP32 or `32×32` UE8M0) and DeepSeek-V4 / V4.1 mixed `32×32 FP8 UE8M0` dense + `1×32 FP4 E8M0` routed experts.
-     - Keeps fail-fast `NotImplementedError` for unsupported schemes (e.g. per-token `NVFP4`).
-   - `quantize_param_shard()` & `quantize_shard_stream()` operate directly on `(hf_name, local_shard, ShardSpec)`:
-     - **Stage 1:** strictly asserts `(B_r, B_c)` alignment (`r0 % B_r == 0`, `nr % B_r == 0`, `c0 % B_c == 0`, `nc % B_c == 0`, raising `ValueError` on any crossing cut), invokes the shared TileLang `fp8_quant` / `fp4_quant` kernels (or pure-PyTorch reference on CPU), and emits `(weight_name, q_local, q_spec)` + `(scale_name, s_local, s_spec)` with `preserve_dtype=True`.
-     - **Stage 2 (planned):** boundary block `amax` `all_reduce(MAX)` within the shard subgroup (`dp_shard` / `ep_fsdp` / `tp_group` / `etp_group`) with single-owner scale emission.
+- **Ownership filtering (`named_tensors` + EP/PP):** Quantized refits currently use `named_tensors` with EP/PP ownership filtering (`layer_range`, `local_experts`), immediately achieving `1/EP` traffic filtering on MoE expert weights and scales while remaining compatible with both direct reload and layerwise reload (e.g., `vllm-ascend` native `fp8` `128×128`, where PWAL replaces `weight_scale_inv` with transposed `weight_scale`).
+- **Quantized `TP > 1` slicing (follow-up):** `rank_local_named_tensors` TP slicing is currently disabled for quantized weights (every TP rank receives the full linear weight + scale and slices inside `load_weights()`). Pairing each weight box `((r0, nr), (c0, nc))` with its scale box `((r0 // B_r, nr // B_r), (c0 // B_c, nc // B_c))` (or adopting vLLM 0.34+ `BoxSource`) is left as a clean follow-up.
 
-3. **Unified `ShardedP2PCheckpointEngine` Path (`_build_layout` & `send_weights`)**
-   - Consumes `engine.get_per_tensor_param_shard(with_indices=...)` directly for every backend and wraps `engine._rollout_weight_quantizer.quantize_shards(...)` uniformly in `_iter_export()` — no backend-specific HF branch, no per-backend quantizer boilerplate, and no post-hoc MoE expansion in the checkpoint engine.
-   - Plans both `BlockPlacement` (via `plan_writes` / `plan_box_writes`) and `IndexedPlacement` (via `plan_indexed_writes`) uniformly, preserves quantized and FP32 `preserve_dtype=True` wire dtypes without casting to `rollout_dtype`, and runs quantization only during `send_weights` (skipping non-contributing HSDP replicas when their slice list is empty).
+#### 5.5 Ascend 950DT / 950PR VeOmni Verification Plan & Results (`R3=ON`, `QAT=OFF`)
 
-5. **Rollout Receiver Side (vLLM)**
-   - **MVP (`named_tensors` + EP/PP ownership filtering):**
-     - Fix `_get_sharded_p2p_layout()` in `verl/workers/rollout/vllm/utils/vllm_utils.py` so quantized models and layerwise reload still publish EP/PP ownership (`layer_range`, `local_experts`) and only omit `rank_local_named_tensors` `slices`.
-     - `owned_name_filter()` matches layer/expert indices on `.weight`, `.weight_packed`, `.weight_scale`, `.weight_scale_inv`, and `.scale` without changes, immediately giving MoE routed experts full `1/EP` traffic filtering.
-     - Buckets load through `_weight_reload_context()` -> `model.load_weights()` -> `finish_reload()`, running `process_weights_after_loading()` once after all buckets arrive.
-   - **Follow-up (`rank_local_named_tensors` for quantized `TP > 1`):**
-     - Pair each linear weight box `((r0, nr), (c0, nc))` with its scale box `((r0 // B_r, nr // B_r), (c0 // B_c, nc // B_c))` (or adopt vLLM 0.34+ `PlanLoadsSource` / `BoxSource` from PR [#9501](https://github.com/verl-project/verl/pull/9501)).
+All runs below use `scripts/rollout_logprob_diff.py --backend veomni --engine vllm --r3-router-replay` (QAT disabled) on Ascend 950DT (`96 GiB` HBM per NPU) or Ascend 950PR (`128 GiB` HBM per NPU, noted per row). For `Qwen3.5-35B-A3B-Base` / `Qwen3.5-35B-A3B` (`qwen3_5_moe`, 40 layers, 256 experts, `H=2048, I_moe=512, I_shared=512`), `linear_attn.in_proj_[ab]` (`(32, 2048)`) is ignored via `--quant-ignore 're:.*linear_attn\.in_proj_[ab]$'` (or `ignored_layers` for native `fp8`).
 
-#### 5.4 Validation Plan
-
-1. **Stage 1 CPU unit tests (`LoopbackEngine`, `tests/checkpoint_engine/`):**
-   - `BucketLayout` / `WriteSlice` / run-projection tests for `MXFP8 (1×32)`, `MXFP4 (1×32)`, and aligned 2D `(32×32)` / `(128×128)` across VeOmni (`Shard(0)`, HSDP, `EP+FSDP Shard(0)` / `Shard(1)`, odd `ep_fsdp` across `gate`/`up` seam) and Megatron (TP Column/Row, EP, `ETP > 1`).
-   - Fail-fast guard tests for unaligned `(B_r, B_c)` cuts, transposed `gpt_oss` under `Shard(1)`, and unsupported `NVFP4`.
-2. **Stage 2 CPU & multi-rank tests:**
-   - Cross-boundary 2D block tests covering `M_local < B_r` (1 block spanning `K` ranks), uneven FSDP `Shard(0)` offsets (`r0 % B_r != 0`), Megatron TP Column/Row non-divisible cuts, and verification that each shared scale entry is written by exactly one owner rank and matches full-tensor quantization bit-for-bit.
-3. **GPU / NPU bit-exact parity & E2E tests:**
-   - Per-tensor bit-exact hash parity between `sharded_p2p` and `naive` full-tensor export on both **VeOmni** and **Megatron** (`MXFP8`, `MXFP4`, `MXFP8 + MXFP4`, and DeepSeek-V4.1 `32×32 FP8 + 1×32 FP4`).
-   - Logprob mismatch (`scripts/rollout_logprob_diff.py`) and end-to-end colocated & standalone sync latency / HBM benchmarks.
-
-#### 5.5 Ascend 950DT VeOmni Verification Plan & Results (`R3=ON`, `QAT=OFF`)
-
-All runs below use `scripts/rollout_logprob_diff.py --backend veomni --engine vllm --r3-router-replay` (QAT disabled) on Ascend 950DT (`96 GiB` HBM per NPU). For `Qwen3.5-35B-A3B-Base` (`qwen3_5_moe`, 40 layers, 256 experts, `H=2048, I_moe=512`), `linear_attn.in_proj_[ab]` (`(32, 2048)`) is ignored via `--quant-ignore 're:.*linear_attn\.in_proj_[ab]$'`.
-
-##### A. `Qwen/Qwen3.5-35B-A3B-Base` (1 node × 8 Ascend 950DT)
+##### A. `Qwen/Qwen3.5-35B-A3B-Base` & `Qwen/Qwen3.5-35B-A3B` (Ascend 950DT 1×8 / Ascend 950PR 1×8 & 1×16)
 
 | ID | VeOmni Parallelism | vLLM Rollout | Quant (`linear` / `moe`) | Block / Group Format | Sync Backend | Refit Rounds | `k3_kl` (text / mm) | Status |
 |---|---|---|---|---|---|---|---|---|
@@ -326,6 +286,12 @@ All runs below use `scripts/rollout_logprob_diff.py --backend veomni --engine vl
 | **Q8** | `EP=4, HSDP 2×4` (`fsdp_size=4`) | `TP=2` | `MXFP8` / `MXFP4` | HSDP replica dedup (`contributes=False`) | `sharded_p2p` | 1 | `0.007331` / `0.009475` (`overall=0.008716`) | ✅ PASS |
 | **Q9** | `EP=8, FSDP=8` | `DP=4, TP=2, EP=8` | `MXFP8` / `MXFP4` | Rollout EP ownership filtering on `.weight_packed`/`.weight_scale` | `sharded_p2p` | 2 | `0.007356` / `0.009927` (`overall=0.009072`) | ✅ PASS |
 | **Q10** | `EP=8, FSDP=8` vs `fsdp_size=4` | `TP=2` | `FP8_BLOCK` / `FP8_BLOCK` | 2D `128×128` block (`compressed-tensors`) | `sharded_p2p` | 1 | *N/A* | ⚠️ Unsupported in `vllm-ascend` (`AscendCompressedTensorsConfig._detect_quant_type()` raises `NotImplementedError` on `128×128` `FP8_BLOCK`) |
+| **Q10a** | `EP=8, FSDP=8` (1×8 950PR) | `TP=2` | Native `fp8` `128×128` | 2D `128×128` FP32 (`quant_method=fp8`, `fp8_mode=native` baseline) | `naive` | 1 | `0.002099` / `0.003435` (`overall=0.002796`) | ✅ PASS |
+| **Q10b** | `EP=8, FSDP=8` (1×8 950PR) | `TP=2` | Native `fp8` `128×128` | Stage-2 2-rank cross-boundary (`nr=64 < 128` on `(512, 2048)` dense weights) | `sharded_p2p` | 2 | `0.002169` / `0.003178` (`overall=0.002703`; r1=`0.002702`, r2=`0.002703`) | ✅ PASS |
+| **Q10c** | `EP=16, FSDP=16` (1×16 950PR) | `TP=2` | Native `fp8` `128×128` | Stage-2 4-rank cross-boundary (`nr=32 < 128`, `own_nb=0` on 3/4 ranks) | `sharded_p2p` | 2 | `0.002275` / `0.003314` (`overall=0.002806`; r1=`0.002748`, r2=`0.002806`) | ✅ PASS |
+| **Q10d** | `EP=8, HSDP 2×8` (`fsdp_size=8`, 1×16 950PR) | `TP=2` | Native `fp8` `128×128` | Stage-2 2-rank cross-boundary (`nr=64`) + HSDP replica dedup (`contributes=False`) | `sharded_p2p` | 2 | `0.002121` / `0.003371` (`overall=0.002740`; r1=`0.002718`, r2=`0.002740`) | ✅ PASS |
+
+> **Notes on Q10a–Q10d (Stage-2 2D Cross-Rank Verification on Ascend 950PR)**: While `vllm-ascend` rejects `compressed-tensors` `FP8_BLOCK` (**Q10**), it natively supports HF `quant_method="fp8"` with `weight_block_size=[128, 128]`, `activation_scheme="dynamic"`, and `additional_config.fp8_mode="native"` (`AscendNativeFp8BlockLinearMethod` / `AscendNativeFp8BlockFusedMoEMethod`, running with `VLLM_RELOAD_MODE=layerwise` / `VERL_VLLM_USE_LOAD_PLAN=0` because `process_weights_after_loading()` deletes `weight_scale_inv` and registers transposed `weight_scale`). On `Qwen3.5-35B-A3B`, dense `self_attn.{k_proj,v_proj}` and `mlp.shared_expert.{gate_proj,up_proj}` have `full_shape=(512, 2048)`: `FSDP=8` (**Q10b**, **Q10d**) shards them to `nr=64` (every `128×128` block spans 2 ranks, `own_nb=0` on odd ranks) and `FSDP=16` (**Q10c**) shards them to `nr=32` (every `128×128` block spans 4 ranks, `own_nb=0` on 3/4 ranks). Across all three Stage-2 topologies and 2 refit rounds, `sharded_p2p` matches the `naive` baseline (**Q10a**, `overall=0.002796`) with `overall k3_kl = 0.002702–0.002806`.
 
 ##### B. `DeepSeek/DeepSeek-V4.1-Flash` (8 nodes × Ascend 950DT)
 

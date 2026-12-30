@@ -376,11 +376,11 @@ class CompressedTensorsWeightQuantizer:
             raise NotImplementedError(f"Sharded quantization does not support scheme {_preset_of(scheme) or scheme}")
         return recipe
 
-    def quantize_shards(self, shards):
-        """Quantize an HF-mapped ``(name, local_shard, ShardSpec)`` stream in Stage-1 local mode."""
+    def quantize_shards(self, shards, *, meta_only: bool = False):
+        """Quantize an HF-mapped ``(name, local_shard, ShardSpec)`` stream."""
         from verl.workers.qat.sharded_quant import quantize_shard_stream
 
-        return quantize_shard_stream(shards, self.recipe_for_shard)
+        return quantize_shard_stream(shards, self.recipe_for_shard, meta_only=meta_only)
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in weights:
@@ -665,10 +665,10 @@ class SGLangMxfp8WeightQuantizer:
         recipe = self.compressed_tensors.recipe_for_shard(name, full_shape, dtype)
         return None if recipe is None else replace(recipe, scale_key="weight_scale_inv")
 
-    def quantize_shards(self, shards):
+    def quantize_shards(self, shards, *, meta_only: bool = False):
         from verl.workers.qat.sharded_quant import quantize_shard_stream
 
-        return quantize_shard_stream(shards, self.recipe_for_shard)
+        return quantize_shard_stream(shards, self.recipe_for_shard, meta_only=meta_only)
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in self.compressed_tensors(weights):

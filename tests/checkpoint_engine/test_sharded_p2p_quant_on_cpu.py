@@ -861,3 +861,289 @@ def test_veomni_export_name_mappers_and_shard_export():
         val,
         kimi.model.layers[0].block_sparse_moe.experts.gate_up_proj.detach()[1, 65, 3].view(1),
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. Stage-2 VeOmni/FSDP2 Dense Shard(0) 2D cross-boundary amax all_reduce + meta_only
+# ---------------------------------------------------------------------------
+
+
+def _assemble_and_verify_from_ranks(
+    rank: int,
+    world_size: int,
+    out_pair: list[tuple[str, torch.Tensor, ShardSpec]],
+    expected_w: torch.Tensor,
+    expected_s: torch.Tensor,
+    *,
+    expect_unique_scale_owners: bool = True,
+) -> None:
+    """Gather quantized (weight, scale) shards across ranks via Gloo and verify exact assembly."""
+    import torch.distributed as dist
+
+    packed = []
+    for name, tensor, spec in out_pair:
+        place = spec.place
+        assert isinstance(place, BlockPlacement)
+        raw_bytes = tensor.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+        packed.append(
+            (
+                name,
+                raw_bytes,
+                str(tensor.dtype),
+                tuple(int(d) for d in place.local_shape),
+                tuple(int(d) for d in place.global_offset),
+                tuple(int(d) for d in spec.full_shape),
+                bool(spec.contributes),
+            )
+        )
+    gathered: list = [None] * world_size
+    dist.all_gather_object(gathered, packed)
+    if rank != 0:
+        return
+
+    for slot_idx, expected in enumerate((expected_w, expected_s)):
+        full_shape = tuple(expected.shape)
+        assembled = torch.zeros(full_shape, dtype=expected.dtype)
+        write_counts = torch.zeros(full_shape, dtype=torch.int32)
+        for rank_items in gathered:
+            _name, raw_bytes, dtype_str, lshape, goff, fshape, contributes = rank_items[slot_idx]
+            assert dtype_str == str(expected.dtype)
+            assert fshape == full_shape
+            flat = (
+                torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8).view(expected.dtype)
+                if raw_bytes
+                else torch.empty(0, dtype=expected.dtype)
+            )
+            if not contributes:
+                assert flat.numel() == 0
+                assert lshape[0] == 0
+                continue
+            r0, c0 = goff
+            nr, nc = lshape
+            assert flat.numel() == nr * nc
+            assembled[r0 : r0 + nr, c0 : c0 + nc] = flat.view(nr, nc)
+            write_counts[r0 : r0 + nr, c0 : c0 + nc] += 1
+        if expect_unique_scale_owners or slot_idx == 0:
+            assert torch.all(write_counts == 1), (
+                f"slot {slot_idx}: expected every element written exactly once, "
+                f"min={write_counts.min().item()}, max={write_counts.max().item()}"
+            )
+        _assert_bit_exact(assembled, expected)
+
+
+def _stage2_gloo_worker(rank: int, world_size: int, init_file: str) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Replicate, Shard
+    from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    try:
+        mesh_1d = init_device_mesh("cpu", (world_size,), mesh_dim_names=("dp_shard",))
+        mesh_hsdp = init_device_mesh("cpu", (2, world_size // 2), mesh_dim_names=("dp_replicate", "dp_shard"))
+
+        recipe_32_ue8m0 = BlockQuantRecipe(
+            block_rows=32,
+            block_cols=32,
+            pack_factor=1,
+            weight_dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.float8_e8m0fnu,
+            scale_fmt="ue8m0",
+            weight_key="weight",
+            scale_key="scale",
+            is_fp4=False,
+        )
+        recipe_128_fp32 = BlockQuantRecipe(
+            block_rows=128,
+            block_cols=128,
+            pack_factor=1,
+            weight_dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.float32,
+            scale_fmt=None,
+            weight_key="weight",
+            scale_key="weight_scale",
+            is_fp4=False,
+        )
+        recipe_2x4_fp32 = BlockQuantRecipe(
+            block_rows=2,
+            block_cols=4,
+            pack_factor=1,
+            weight_dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.float32,
+            scale_fmt=None,
+            weight_key="weight",
+            scale_key="weight_scale",
+            is_fp4=False,
+        )
+
+        # Cases on 1D Shard(0) mesh (world_size=4):
+        # - (64, 64) 32x32: nr=16 < 32, ranks 1 & 3 own 0 scale rows
+        # - (96, 64) 32x32: nr=24 < 32, ranks 1 & 2 straddle block boundaries, rank 3 owns 0 scale rows
+        # - (160, 64) 32x32: nr=40 > 32, mix of interior + head/tail partial bands
+        # - (288, 64) 32x32: nr=72 > 2*32, rank 1 has head + interior + tail simultaneously
+        # - (128, 128) 128x128: 1 block spans all 4 ranks (nr=32), only rank 0 owns scale
+        # - (256, 128) 128x128: 2 ranks per 128-row block (nr=64)
+        # - (2, 8) 2x4: M < dp_shard -> ranks 2 & 3 have nr=0 (deadlock guard!)
+        # - (10, 8) 2x4: uneven Shard(0) split (3, 3, 3, 1 rows)
+        cases = [
+            ("layers.0.attn.wq_a.weight", (64, 64), recipe_32_ue8m0, 101),
+            ("layers.0.attn.wkv.weight", (96, 64), recipe_32_ue8m0, 102),
+            ("layers.0.attn.wq_b.weight", (160, 64), recipe_32_ue8m0, 103),
+            ("layers.0.attn.wo_b.weight", (288, 64), recipe_32_ue8m0, 104),
+            ("model.layers.0.self_attn.k_proj.weight", (128, 128), recipe_128_fp32, 105),
+            ("model.layers.0.self_attn.q_proj.weight", (256, 128), recipe_128_fp32, 106),
+            ("model.layers.0.self_attn.tiny_empty_tail.weight", (2, 8), recipe_2x4_fp32, 107),
+            ("model.layers.0.self_attn.tiny_uneven.weight", (10, 8), recipe_2x4_fp32, 108),
+        ]
+
+        for name, shape, recipe, seed in cases:
+            g = torch.Generator().manual_seed(seed)
+            full = torch.randn(shape, generator=g, dtype=torch.bfloat16)
+            # Also inject a near-zero block (< _FP8_MIN_AMAX) to verify min-amax parity.
+            full[: min(shape[0], recipe.block_rows), : recipe.block_cols] = 0.0
+            exp_w, exp_s = quantize_2d_tensor(full, recipe)
+
+            spec = ShardSpec(full_shape=shape, mesh=mesh_1d, placements=(Shard(0),))
+            lshape, goff = compute_local_shape_and_global_offset(shape, mesh_1d, [Shard(0)])
+            r0, nr = int(goff[0]), int(lshape[0])
+            local = full[r0 : r0 + nr, :].contiguous().reshape(-1)
+
+            # 1) meta_only=True must run ZERO all_reduce and match placements/dtypes/numels exactly.
+            orig_all_reduce = dist.all_reduce
+
+            def _forbid_all_reduce(*_args, **_kwargs):
+                raise AssertionError("meta_only=True must not invoke dist.all_reduce")
+
+            dist.all_reduce = _forbid_all_reduce
+            try:
+                meta_out = quantize_param_shard(name, local, spec, recipe, meta_only=True)
+            finally:
+                dist.all_reduce = orig_all_reduce
+
+            from verl.checkpoint_engine.sharded_p2p_layout import contribution_ranges
+
+            out = quantize_param_shard(name, local, spec, recipe, meta_only=False)
+            for (mn, mt, ms), (rn, rt, rs) in zip(meta_out, out, strict=True):
+                assert mn == rn
+                assert mt.device.type == "meta"
+                assert mt.dtype == rt.dtype
+                assert mt.numel() == rt.numel()
+                assert ms.full_shape == rs.full_shape
+                assert ms.place == rs.place
+                assert ms.contributes == rs.contributes
+                assert ms.preserve_dtype == rs.preserve_dtype is True
+                assert contribution_ranges(ms, mt.numel(), mt.element_size()) == contribution_ranges(
+                    rs, rt.numel(), rt.element_size()
+                )
+
+            _assemble_and_verify_from_ranks(rank, world_size, out, exp_w, exp_s)
+
+        # HSDP 2D mesh: (dp_replicate=2, dp_shard=2), placements=(Replicate(), Shard(0))
+        # Replica 0 (ranks 0, 1) reduces over its dp_shard subgroup; Replica 1 (ranks 2, 3) skips all_reduce.
+        g = torch.Generator().manual_seed(202)
+        hsdp_full = torch.randn((32, 64), generator=g, dtype=torch.bfloat16)
+        hsdp_exp_w, hsdp_exp_s = quantize_2d_tensor(hsdp_full, recipe_32_ue8m0)
+        hsdp_spec = ShardSpec(full_shape=(32, 64), mesh=mesh_hsdp, placements=(Replicate(), Shard(0)))
+        lshape, goff = compute_local_shape_and_global_offset((32, 64), mesh_hsdp, [Replicate(), Shard(0)])
+        r0, nr = int(goff[0]), int(lshape[0])
+        local = hsdp_full[r0 : r0 + nr, :].contiguous().reshape(-1)
+        if rank >= world_size // 2:
+            # Non-contributing HSDP replica must never call all_reduce.
+            orig_all_reduce = dist.all_reduce
+
+            def _forbid_replica_ar(*_args, **_kwargs):
+                raise AssertionError("non-contributing HSDP replica must not call all_reduce")
+
+            dist.all_reduce = _forbid_replica_ar
+            try:
+                hsdp_out = quantize_param_shard("layers.0.attn.wq_a.weight", local, hsdp_spec, recipe_32_ue8m0)
+            finally:
+                dist.all_reduce = orig_all_reduce
+            assert all(not sp.contributes and t.numel() == 0 for _, t, sp in hsdp_out)
+        else:
+            hsdp_out = quantize_param_shard("layers.0.attn.wq_a.weight", local, hsdp_spec, recipe_32_ue8m0)
+        _assemble_and_verify_from_ranks(rank, world_size, hsdp_out, hsdp_exp_w, hsdp_exp_s)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_stage2_fsdp_dense_2d_cross_boundary_gloo(tmp_path):
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip("Requires Gloo")
+    init_file = str(tmp_path / "gloo_stage2_init")
+    mp.spawn(_stage2_gloo_worker, args=(4, init_file), nprocs=4, join=True)
+
+
+def test_sharded_p2p_build_layout_uses_meta_only_without_quant_kernels(monkeypatch):
+    """Step-1 ``_build_layout`` passes ``meta_only=True`` so quantization kernels run once per sync, not twice."""
+    import verl.workers.qat.sharded_quant as sq
+
+    dsv41_qcfg = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+    }
+    quantizer = Fp8ConfigWeightQuantizer(dsv41_qcfg, model_types={"deepseek_v41"})
+    g = torch.Generator().manual_seed(303)
+    full = {
+        "layers.0.attn.wq_a.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+        "layers.0.ffn.experts.0.w1.weight": torch.randn(64, 64, generator=g, dtype=torch.bfloat16),
+    }
+    expected = _expected_quantized_reference(full, quantizer)
+
+    quant_calls = 0
+    orig_quant = sq.quantize_2d_tensor
+
+    def _counting_quant(tensor_2d, recipe):
+        nonlocal quant_calls
+        quant_calls += 1
+        return orig_quant(tensor_2d, recipe)
+
+    monkeypatch.setattr(sq, "quantize_2d_tensor", _counting_quant)
+
+    trainers = [_UnifiedBlockTrainer(full, rank=r, world_size=2, quantizer=quantizer) for r in range(2)]
+    res = asyncio.run(_run_loopback_sync(trainers, steps=(1, 2)))
+    for step_res in res:
+        got = step_res[0]
+        assert set(got.keys()) == set(expected.keys())
+        for k, exp in expected.items():
+            _assert_bit_exact(got[k], exp)
+
+    # 2 trainers x 2 tensors x 2 sync steps = 8 calls total (0 extra calls during Step-1 _build_layout).
+    assert quant_calls == 2 * len(full) * 2
+
+
+def test_load_config_file_native_dynamic_fp8_blockwise(tmp_path):
+    """``rollout.quantization.config_file`` accepts native HF dynamic blockwise ``fp8`` configs."""
+    import json
+
+    valid = tmp_path / "fp8_block128.json"
+    valid.write_text(
+        json.dumps(
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [128, 128],
+                "ignored_layers": ["lm_head", "in_proj_a"],
+                "ignored_layers_match_mode": "substring",
+            }
+        )
+    )
+    loaded = build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(valid))
+    assert loaded["quant_method"] == "fp8"
+    assert loaded["weight_block_size"] == [128, 128]
+    q = Fp8ConfigWeightQuantizer(loaded)
+    assert q.recipe_for_shard("model.layers.0.self_attn.k_proj.weight", (512, 2048), torch.bfloat16) is not None
+    assert q.recipe_for_shard("model.layers.0.linear_attn.in_proj_a.weight", (32, 2048), torch.bfloat16) is None
+
+    invalid = tmp_path / "fp8_static.json"
+    invalid.write_text(
+        json.dumps({"quant_method": "fp8", "activation_scheme": "static", "weight_block_size": [128, 128]})
+    )
+    with pytest.raises(ValueError, match="activation_scheme='dynamic'"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(invalid))

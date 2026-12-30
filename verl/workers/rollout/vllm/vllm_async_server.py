@@ -1759,7 +1759,11 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         # The trainer quantizes every refit to this config; vLLM picks the method up from hf_overrides.
         quantization_config = quantization.build_quantization_config(self.model_config.local_path)
         default_format = quantization_config.get("format")
-        if get_platform().device_name == "npu" and default_format != "mixed-precision":
+        if (
+            get_platform().device_name == "npu"
+            and quantization_config.get("quant_method") == "compressed-tensors"
+            and default_format != "mixed-precision"
+        ):
             groups = quantization_config["config_groups"].values()
             if any((group.get("format") or default_format) == "mxfp8-quantized" for group in groups):
                 # vLLM-Ascend reads MXFP8 input activations under a mixed-precision top-level format.
@@ -1768,7 +1772,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                     if group.get("format") is None and default_format is not None:
                         group["format"] = default_format
                 quantization_config["format"] = "mixed-precision"
-        logger.info(f"Rollout compressed-tensors quantization_config: {quantization_config}")
+        logger.info(f"Rollout quantization_config: {quantization_config}")
         return {"quantization_config": quantization_config}
 
     def _get_worker_extension_cls(self) -> str:

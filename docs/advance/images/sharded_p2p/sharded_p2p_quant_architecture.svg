@@ -1,0 +1,315 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title-main { font-size: 16px; font-weight: 700; letter-spacing: 0.6px; fill: #0072B2; }
+      .sec-title { font-size: 13.5px; font-weight: 700; letter-spacing: 0.6px; fill: #0072B2; }
+      .sec-title-green { font-size: 13.5px; font-weight: 700; letter-spacing: 0.6px; fill: #009E73; }
+      .sec-title-orange { font-size: 13.5px; font-weight: 700; letter-spacing: 0.6px; fill: #D55E00; }
+      .box-title-blue { font-size: 14px; font-weight: 700; fill: #0072B2; }
+      .box-title-green { font-size: 14px; font-weight: 700; fill: #009E73; }
+      .box-title-orange { font-size: 14px; font-weight: 700; fill: #D55E00; }
+      .box-title-dark { font-size: 14px; font-weight: 700; fill: #333333; }
+      .text-main { font-size: 12.5px; font-weight: 600; fill: #333333; }
+      .text-sub { font-size: 11.5px; font-weight: 400; fill: #555555; }
+      .text-code { font-size: 11.5px; font-weight: 600; fill: #333333; }
+      .text-blue { font-size: 12px; font-weight: 700; fill: #0072B2; }
+      .text-green { font-size: 12px; font-weight: 700; fill: #009E73; }
+      .text-orange { font-size: 12px; font-weight: 700; fill: #D55E00; }
+      .badge-text { font-size: 11px; font-weight: 700; fill: #FFFFFF; }
+      .tbl-hdr { font-size: 11.5px; font-weight: 700; fill: #333333; }
+      .tbl-cell { font-size: 11.5px; font-weight: 500; fill: #333333; }
+      .tbl-sub { font-size: 11px; font-weight: 400; fill: #555555; }
+    </style>
+
+    <marker id="arrow-dark" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#4D4D4D"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 9.2 5 L 0 9 z" fill="#0072B2"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#009E73"/>
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#D55E00"/>
+    </marker>
+  </defs>
+
+  <!-- Pure White Canvas -->
+  <rect x="0" y="0" width="1600" height="900" fill="#FFFFFF"/>
+
+  <!-- ====================================================================== -->
+  <!-- TOP PANEL: END-TO-END QUANTIZED WEIGHT SYNC PIPELINE                   -->
+  <!-- ====================================================================== -->
+  <rect x="20" y="16" width="1560" height="392" rx="10" fill="#F7F7F7" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="800" y="42" text-anchor="middle" class="font title-main">UNIFIED LOW-PRECISION QUANTIZED SHARDED P2P ARCHITECTURE</text>
+  <line x1="36" y1="53" x2="1564" y2="53" stroke="#CCCCCC" stroke-width="1"/>
+
+  <!-- STAGE 1: Backend HF Shard Export -->
+  <rect x="38" y="72" width="320" height="270" rx="9" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+  <rect x="52" y="84" width="24" height="22" rx="5" fill="#0072B2"/>
+  <text x="64" y="99" text-anchor="middle" class="font badge-text">1</text>
+  <text x="84" y="100" class="font box-title-blue">Backend HF Shard Export</text>
+  <text x="52" y="122" class="mono text-code">get_per_tensor_param_shard()</text>
+  <text x="52" y="140" class="font text-sub">Pure unquantized weight → HF mapping</text>
+  <text x="52" y="156" class="font text-sub">(zero trainer-side weight all_gather)</text>
+
+  <rect x="52" y="170" width="292" height="44" rx="6" fill="#F2F8FC" stroke="#B7D7EC" stroke-width="1"/>
+  <text x="64" y="188" class="font text-main">VeOmni / FSDP2</text>
+  <text x="64" y="205" class="font text-sub">DTensor local shard + ExportNameMapper</text>
+
+  <rect x="52" y="222" width="292" height="44" rx="6" fill="#F2F8FC" stroke="#B7D7EC" stroke-width="1"/>
+  <text x="64" y="240" class="font text-main">Megatron / MindSpeed</text>
+  <text x="64" y="257" class="font text-sub">Bridge probe + inline MoE split</text>
+
+  <rect x="52" y="276" width="292" height="52" rx="6" fill="#F7F7F7" stroke="#D0D0D0" stroke-width="1"/>
+  <text x="64" y="295" class="font text-main">Uniform Stream Output:</text>
+  <text x="64" y="313" class="mono text-code">(hf_name, bf16_shard, ShardSpec)</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="358" y1="205" x2="394" y2="205" stroke="#0072B2" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+
+  <!-- STAGE 2: Unified Sharded Quantizer -->
+  <rect x="398" y="72" width="440" height="270" rx="9" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+  <rect x="412" y="84" width="24" height="22" rx="5" fill="#0072B2"/>
+  <text x="424" y="99" text-anchor="middle" class="font badge-text">2</text>
+  <text x="444" y="100" class="font box-title-blue">Unified Sharded Quantizer (verl-side)</text>
+  <text x="412" y="122" class="mono text-code">quantizer.quantize_shards(meta_only=...)</text>
+  <text x="412" y="140" class="font text-sub">Decoupled from backends · CompressedTensors &amp; Native FP8</text>
+
+  <!-- Path A: Local Block Quantization -->
+  <rect x="412" y="152" width="412" height="84" rx="7" fill="#EFF9F5" stroke="#009E73" stroke-width="1.5"/>
+  <text x="424" y="172" class="font text-green">Path A — Local Block Quantization (Default · 0 Comm)</text>
+  <text x="424" y="191" class="font text-sub">• Asserts (B_r, B_c) alignment (fail-fast ValueError)</text>
+  <text x="424" y="208" class="font text-sub">• Local TileLang fp8_quant / fp4_quant → weight + scale</text>
+  <text x="424" y="225" class="font text-sub">• All 1×32 (MXFP8/4), Megatron TP/EP/ETP, VeOmni MoE</text>
+
+  <!-- Path B: Cross-Rank 2D Row-Cut -->
+  <rect x="412" y="244" width="412" height="84" rx="7" fill="#FFF8EE" stroke="#E69F00" stroke-width="1.5"/>
+  <text x="424" y="264" class="font text-orange">Path B — Cross-Rank 2D Row-Cut (VeOmni/FSDP2 Dense)</text>
+  <text x="424" y="283" class="font text-sub">• DTensor Shard(0) / HSDP when chunk % B_r != 0</text>
+  <text x="424" y="300" class="font text-sub">• Interior: local · ≤2 boundary bands: amax all_reduce</text>
+  <text x="424" y="317" class="font text-sub">• Single owner per shared scale tile (bit-exact w/ full)</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="838" y1="205" x2="874" y2="205" stroke="#0072B2" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+
+  <!-- STAGE 3: ShardedP2P Engine -->
+  <rect x="878" y="72" width="320" height="270" rx="9" fill="#FFFFFF" stroke="#0072B2" stroke-width="2"/>
+  <rect x="892" y="84" width="24" height="22" rx="5" fill="#0072B2"/>
+  <text x="904" y="99" text-anchor="middle" class="font badge-text">3</text>
+  <text x="924" y="100" class="font box-title-blue">ShardedP2P Engine</text>
+  <text x="892" y="122" class="mono text-code">ShardedP2PCheckpointEngine</text>
+
+  <rect x="892" y="138" width="292" height="58" rx="6" fill="#F2F8FC" stroke="#B7D7EC" stroke-width="1"/>
+  <text x="904" y="156" class="font text-main">Static BucketLayout &amp; Write Plans</text>
+  <text x="904" y="173" class="font text-sub">Step 1 uses meta_only=True (0 kernels,</text>
+  <text x="904" y="188" class="font text-sub">0 collectives) · cached across Steps 2..N</text>
+
+  <rect x="892" y="204" width="292" height="58" rx="6" fill="#F2F8FC" stroke="#B7D7EC" stroke-width="1"/>
+  <text x="904" y="222" class="font text-main">Wire Dtype &amp; Replica Dedup</text>
+  <text x="904" y="239" class="font text-sub">preserve_dtype=True (FP8/FP4/E8M0/FP32)</text>
+  <text x="904" y="254" class="font text-sub">HSDP non-owners skipped (contributes=False)</text>
+
+  <rect x="892" y="270" width="292" height="58" rx="6" fill="#F7F7F7" stroke="#D0D0D0" stroke-width="1"/>
+  <text x="904" y="288" class="font text-main">One-Sided P2P WRITE (~1.94×–3.76× less)</text>
+  <text x="904" y="305" class="font text-sub">NIXL (GPU) / HIXL (Ascend) / Loopback</text>
+  <text x="904" y="320" class="font text-sub">Double-buffered ring recv_buf[k % NB]</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="1198" y1="205" x2="1234" y2="205" stroke="#009E73" stroke-width="2.2" marker-end="url(#arrow-green)"/>
+
+  <!-- STAGE 4: vLLM Receiver -->
+  <rect x="1238" y="72" width="324" height="270" rx="9" fill="#FFFFFF" stroke="#009E73" stroke-width="2"/>
+  <rect x="1252" y="84" width="24" height="22" rx="5" fill="#009E73"/>
+  <text x="1264" y="99" text-anchor="middle" class="font badge-text">4</text>
+  <text x="1284" y="100" class="font box-title-green">vLLM Direct Receiver</text>
+  <text x="1252" y="122" class="mono text-code">ShardedP2PWeightReceiver</text>
+
+  <rect x="1252" y="138" width="296" height="62" rx="6" fill="#EFF9F5" stroke="#A6DFC9" stroke-width="1"/>
+  <text x="1264" y="156" class="font text-main">EP / PP Ownership Filtering</text>
+  <text x="1264" y="173" class="font text-sub">owned_name_filter() matches .weight,</text>
+  <text x="1264" y="188" class="font text-sub">.weight_packed, .weight_scale*, .scale</text>
+
+  <rect x="1252" y="208" width="296" height="58" rx="6" fill="#EFF9F5" stroke="#A6DFC9" stroke-width="1"/>
+  <text x="1264" y="226" class="font text-main">Bucket Stream Reload</text>
+  <text x="1264" y="243" class="font text-sub">_weight_reload_context() → load_weights()</text>
+  <text x="1264" y="258" class="font text-sub">→ finish_reload() (1× PWAL per sync)</text>
+
+  <rect x="1252" y="274" width="296" height="54" rx="6" fill="#F7F7F7" stroke="#D0D0D0" stroke-width="1"/>
+  <text x="1264" y="292" class="font text-main">Reload Mode &amp; Future Work</text>
+  <text x="1264" y="308" class="font text-sub">named_tensors + EP/PP today (1/EP traffic);</text>
+  <text x="1264" y="322" class="font text-sub">paired weight+scale TP box slicing follow-up</text>
+
+  <!-- Control-plane fast-path strip across bottom of Top Panel -->
+  <rect x="38" y="356" width="1524" height="36" rx="7" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.2" stroke-dasharray="6,4"/>
+  <text x="800" y="379" text-anchor="middle" class="font text-main">
+    <tspan fill="#0072B2" font-weight="700">Step-1 Layout Planning Fast Path:</tspan>
+    <tspan> Stages 1 → 2 → 3 run with </tspan>
+    <tspan class="mono" fill="#0072B2">meta_only=True</tspan>
+    <tspan> (zero-byte meta tensors, 0 quant kernels, 0 collectives) to compile exact bucket sizes, wire dtypes &amp; P2P write plans once.</tspan>
+  </text>
+
+  <!-- ====================================================================== -->
+  <!-- BOTTOM LEFT PANEL: CROSS-RANK 2D BLOCK MECHANICS                       -->
+  <!-- ====================================================================== -->
+  <rect x="20" y="426" width="765" height="456" rx="10" fill="#F7F7F7" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="402.5" y="452" text-anchor="middle" class="font sec-title-orange">CROSS-RANK 2D BLOCK QUANTIZATION (VEOMNI / FSDP2 DENSE Shard(0) ONLY)</text>
+  <line x1="36" y1="463" x2="769" y2="463" stroke="#CCCCCC" stroke-width="1"/>
+
+  <text x="42" y="486" class="font text-sub">Example: 2D weight W [M, N] (B_r=128) across 4 FSDP ranks (e.g., M=512, local_rows=64)</text>
+
+  <!-- Left: Partitioned Weight Matrix -->
+  <text x="155" y="514" text-anchor="middle" class="font text-main">Sharded BF16 Weight W [M, N]</text>
+
+  <!-- Global Block 0 bracket -->
+  <line x1="50" y1="526" x2="44" y2="526" stroke="#D55E00" stroke-width="1.6"/>
+  <line x1="44" y1="526" x2="44" y2="622" stroke="#D55E00" stroke-width="1.6"/>
+  <line x1="44" y1="622" x2="50" y2="622" stroke="#D55E00" stroke-width="1.6"/>
+  <text x="36" y="574" text-anchor="middle" class="font text-orange" transform="rotate(-90 36 574)">Block b=0</text>
+
+  <!-- Rank 0 slice -->
+  <rect x="56" y="526" width="204" height="46" rx="4" fill="#FFF2E0" stroke="#E69F00" stroke-width="1.6"/>
+  <text x="158" y="546" text-anchor="middle" class="font text-main">Rank 0: rows [0, 64)</text>
+  <text x="158" y="563" text-anchor="middle" class="font text-orange">Owns row 0 (scale owner)</text>
+
+  <!-- Rank 1 slice -->
+  <rect x="56" y="576" width="204" height="46" rx="4" fill="#FFF2E0" stroke="#E69F00" stroke-width="1.6"/>
+  <text x="158" y="596" text-anchor="middle" class="font text-main">Rank 1: rows [64, 128)</text>
+  <text x="158" y="613" text-anchor="middle" class="font text-sub">Boundary half · own_nb = 0</text>
+
+  <!-- Block boundary dashed line -->
+  <line x1="48" y1="628" x2="268" y2="628" stroke="#666666" stroke-width="1.2" stroke-dasharray="4,3"/>
+
+  <!-- Global Block 1 bracket -->
+  <line x1="50" y1="634" x2="44" y2="634" stroke="#0072B2" stroke-width="1.6"/>
+  <line x1="44" y1="634" x2="44" y2="730" stroke="#0072B2" stroke-width="1.6"/>
+  <line x1="44" y1="730" x2="50" y2="730" stroke="#0072B2" stroke-width="1.6"/>
+  <text x="36" y="682" text-anchor="middle" class="font text-blue" transform="rotate(-90 36 682)">Block b=1</text>
+
+  <!-- Rank 2 slice -->
+  <rect x="56" y="634" width="204" height="46" rx="4" fill="#EEF6FC" stroke="#0072B2" stroke-width="1.6"/>
+  <text x="158" y="654" text-anchor="middle" class="font text-main">Rank 2: rows [128, 192)</text>
+  <text x="158" y="671" text-anchor="middle" class="font text-blue">Owns row 128 (scale owner)</text>
+
+  <!-- Rank 3 slice -->
+  <rect x="56" y="684" width="204" height="46" rx="4" fill="#EEF6FC" stroke="#0072B2" stroke-width="1.6"/>
+  <text x="158" y="704" text-anchor="middle" class="font text-main">Rank 3: rows [192, 256)</text>
+  <text x="158" y="721" text-anchor="middle" class="font text-sub">Boundary half · own_nb = 0</text>
+
+  <!-- Center: amax all_reduce(MAX) -->
+  <rect x="292" y="544" width="200" height="168" rx="8" fill="#FFFFFF" stroke="#D55E00" stroke-width="1.8"/>
+  <text x="392" y="568" text-anchor="middle" class="font box-title-orange">Boundary amax Sync</text>
+  <text x="392" y="590" text-anchor="middle" class="mono text-code">all_reduce(MAX)</text>
+  <text x="392" y="608" text-anchor="middle" class="font text-sub">over dp_shard_sp group</text>
+  <line x1="308" y1="619" x2="476" y2="619" stroke="#EEEEEE" stroke-width="1"/>
+  <text x="392" y="638" text-anchor="middle" class="font text-sub">Payload: only [K_blk, N/B_c]</text>
+  <text x="392" y="655" text-anchor="middle" class="font text-sub">FP32 amax (~few KB / layer)</text>
+  <text x="392" y="676" text-anchor="middle" class="font text-main">Zero BF16 weight gather</text>
+  <text x="392" y="695" text-anchor="middle" class="font text-sub">(tail nr=0 ranks participate)</text>
+
+  <!-- Arrows Weight -> amax Sync -->
+  <line x1="260" y1="574" x2="290" y2="594" stroke="#D55E00" stroke-width="1.8" marker-end="url(#arrow-orange)"/>
+  <line x1="260" y1="682" x2="290" y2="662" stroke="#0072B2" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+
+  <!-- Right: Quantized Outputs + Single-Owner Scale Grid -->
+  <text x="646" y="514" text-anchor="middle" class="font text-main">Emitted P2P Shards (No Overlap)</text>
+
+  <!-- Quantized FP8 Weight box -->
+  <rect x="528" y="526" width="236" height="90" rx="7" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.5"/>
+  <text x="646" y="547" text-anchor="middle" class="font text-blue">FP8 Weight (Every Rank)</text>
+  <text x="646" y="567" text-anchor="middle" class="font text-sub">Each rank quantizes its local rows</text>
+  <text x="646" y="584" text-anchor="middle" class="font text-sub">with the shared boundary scale →</text>
+  <text x="646" y="602" text-anchor="middle" class="mono text-code">BlockPlacement [r0, r0+nr)</text>
+
+  <!-- Single-Owner Scale box -->
+  <rect x="528" y="628" width="236" height="102" rx="7" fill="#EFF9F5" stroke="#009E73" stroke-width="1.5"/>
+  <text x="646" y="649" text-anchor="middle" class="font text-green">Scale Grid (Single Owner / Tile)</text>
+  <text x="646" y="669" text-anchor="middle" class="font text-sub">Owner(b) = rank holding row b·B_r</text>
+  <text x="646" y="688" text-anchor="middle" class="mono text-code">Rank 0 → b=0 · Rank 2 → b=1</text>
+  <text x="646" y="707" text-anchor="middle" class="font text-sub">Rank 1, 3 emit own_nb=0 (0 bytes)</text>
+
+  <!-- Arrows amax Sync -> Outputs -->
+  <line x1="492" y1="600" x2="526" y2="574" stroke="#0072B2" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <line x1="492" y1="654" x2="526" y2="676" stroke="#009E73" stroke-width="1.8" marker-end="url(#arrow-green)"/>
+
+  <!-- Key Properties Footer in Bottom-Left -->
+  <rect x="42" y="750" width="722" height="114" rx="8" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="58" y="773" class="font text-main">Key Invariants Guaranteed Across All Topologies (FSDP=8, FSDP=16, HSDP 2×8):</text>
+  <text x="58" y="794" class="font text-sub">1. <tspan font-weight="700" fill="#333333">Bit-Exact Parity:</tspan> Max-reduced scales yield identical FP8 &amp; scale bytes as full-tensor export.</text>
+  <text x="58" y="814" class="font text-sub">2. <tspan font-weight="700" fill="#333333">Interior Fast Path:</tspan> Complete B_r-aligned row bands skip amax sync and run local TileLang.</text>
+  <text x="58" y="834" class="font text-sub">3. <tspan font-weight="700" fill="#333333">Single-Owner Scales:</tspan> Rank writes [ceil(r0/B_r), ceil((r0+nr)/B_r)) → 1 slice, 0 races.</text>
+  <text x="58" y="854" class="font text-sub">4. <tspan font-weight="700" fill="#333333">HSDP Isolation:</tspan> Non-owning replicas skip both all_reduce and P2P WRITE (contributes=False).</text>
+
+  <!-- ====================================================================== -->
+  <!-- BOTTOM RIGHT PANEL: CONSTRAINTS & TRADEOFF MATRIX                      -->
+  <!-- ====================================================================== -->
+  <rect x="805" y="426" width="775" height="456" rx="10" fill="#F7F7F7" stroke="#CCCCCC" stroke-width="1.2"/>
+  <text x="1192.5" y="452" text-anchor="middle" class="font sec-title">QUANTIZATION CONSTRAINTS &amp; ARCHITECTURAL TRADEOFFS</text>
+  <line x1="821" y1="463" x2="1564" y2="463" stroke="#CCCCCC" stroke-width="1"/>
+
+  <!-- Matrix Table -->
+  <rect x="823" y="478" width="739" height="230" rx="8" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1.2"/>
+  <!-- Header row -->
+  <rect x="823" y="478" width="739" height="32" rx="8" fill="#EEF6FC"/>
+  <line x1="823" y1="510" x2="1562" y2="510" stroke="#CCCCCC" stroke-width="1"/>
+  <text x="836" y="499" class="font tbl-hdr">Backend &amp; Sharding Axis</text>
+  <text x="1076" y="499" class="font tbl-hdr">1×32 (MXFP8/4)</text>
+  <text x="1202" y="499" class="font tbl-hdr">2D (32×32 / 128×128)</text>
+  <text x="1378" y="499" class="font tbl-hdr">Cross-Rank Policy</text>
+
+  <!-- Row 1: VeOmni / FSDP2 Dense Shard(0) -->
+  <rect x="824" y="511" width="737" height="42" fill="#FFFDF7"/>
+  <text x="836" y="529" class="font tbl-cell" font-weight="700">VeOmni / FSDP2 Dense</text>
+  <text x="836" y="545" class="font tbl-sub">Shard(0) / HSDP (Rep, Shard(0))</text>
+  <text x="1076" y="536" class="font text-green">Local (always)</text>
+  <text x="1202" y="536" class="font text-orange">Local or Cross-Rank</text>
+  <rect x="1376" y="520" width="172" height="24" rx="5" fill="#E69F00"/>
+  <text x="1462" y="536" text-anchor="middle" class="font badge-text">ONLY Cross-Rank Case</text>
+  <line x1="823" y1="553" x2="1562" y2="553" stroke="#EAEAEA" stroke-width="1"/>
+
+  <!-- Row 2: VeOmni MoE -->
+  <text x="836" y="572" class="font tbl-cell" font-weight="700">VeOmni MoE Experts</text>
+  <text x="836" y="588" class="font tbl-sub">EP + FSDP Shard(0) or Shard(1)</text>
+  <text x="1076" y="579" class="font text-green">Local (aligned)</text>
+  <text x="1202" y="579" class="font text-blue">Local (aligned)</text>
+  <text x="1378" y="579" class="font tbl-sub">Fail-fast if unaligned</text>
+  <line x1="823" y1="597" x2="1562" y2="597" stroke="#EAEAEA" stroke-width="1"/>
+
+  <!-- Row 3: Megatron Dense TP -->
+  <text x="836" y="616" class="font tbl-cell" font-weight="700">Megatron Dense (TP)</text>
+  <text x="836" y="632" class="font tbl-sub">ColumnParallel / RowParallel</text>
+  <text x="1076" y="623" class="font text-green">Local (aligned)</text>
+  <text x="1202" y="623" class="font text-blue">Local (aligned)</text>
+  <text x="1378" y="623" class="font tbl-sub">Fail-fast if unaligned</text>
+  <line x1="823" y1="641" x2="1562" y2="641" stroke="#EAEAEA" stroke-width="1"/>
+
+  <!-- Row 4: Megatron MoE EP/ETP -->
+  <text x="836" y="660" class="font tbl-cell" font-weight="700">Megatron MoE (EP / ETP)</text>
+  <text x="836" y="676" class="font tbl-sub">fc1 ColParallel · fc2 etp_coalesce</text>
+  <text x="1076" y="667" class="font text-green">Local (aligned)</text>
+  <text x="1202" y="667" class="font text-blue">Local (aligned)</text>
+  <text x="1378" y="667" class="font tbl-sub">Fail-fast if unaligned</text>
+  <line x1="823" y1="685" x2="1562" y2="685" stroke="#EAEAEA" stroke-width="1"/>
+
+  <!-- Row 5: Per-tensor global_scale (NVFP4) -->
+  <text x="836" y="701" class="font tbl-cell" font-weight="700">Per-Tensor global_scale (NVFP4)</text>
+  <text x="1076" y="701" class="font text-orange">Unsupported</text>
+  <text x="1202" y="701" class="font text-orange">Unsupported</text>
+  <text x="1378" y="701" class="font text-orange">Fail-fast NotImplemented</text>
+
+  <!-- Design Tradeoffs Summary Box -->
+  <rect x="823" y="724" width="739" height="140" rx="8" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.4"/>
+  <text x="839" y="747" class="font box-title-blue">Why This Boundary? (Core Engineering Tradeoffs)</text>
+
+  <text x="839" y="769" class="font text-sub">• <tspan font-weight="700" fill="#333333">Local-First Simplicity:</tspan> Restricting Megatron TP/ETP &amp; VeOmni MoE to local block quantization avoids multi-axis</text>
+  <text x="850" y="785" class="font text-sub">(TP/ETP/ep_fsdp/gate-up seam) collective planning and keeps zero-communication sync in &gt;95% of cases.</text>
+
+  <text x="839" y="806" class="font text-sub">• <tspan font-weight="700" fill="#333333">Targeted Cross-Rank Support:</tspan> Only FSDP2 dense Shard(0) inevitably splits small projections below B_r at large</text>
+  <text x="850" y="822" class="font text-sub">dp_shard_sp (e.g., 512/16=32 &lt; 128); 1D row-cut amax reduction solves it cleanly with minimal KB-scale comms.</text>
+
+  <text x="839" y="843" class="font text-sub">• <tspan font-weight="700" fill="#333333">Fail-Fast Safety:</tspan> Any unsupported unaligned cut or global-scale scheme raises immediately at Step-1 layout time</text>
+  <text x="850" y="857" class="font text-sub">rather than silently producing corrupted scales or falling back to an OOM-prone BF16 all_gather.</text>
+</svg>

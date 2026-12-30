@@ -896,14 +896,20 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 self._inflight.pop(k, None)
 
     # ------------------------------------------------------------------ trainer side
-    def _iter_export(self, engine, *, with_indices: bool = True):
+    def _iter_export(self, engine, *, with_indices: bool = True, meta_only: bool = False):
         try:
             gen, _ = engine.get_per_tensor_param_shard(with_indices=with_indices)
         except TypeError:
             gen, _ = engine.get_per_tensor_param_shard()
         quantizer = getattr(engine, "_rollout_weight_quantizer", None)
         if quantizer is not None:
-            gen = quantizer.quantize_shards(gen)
+            if meta_only:
+                try:
+                    gen = quantizer.quantize_shards(gen, meta_only=True)
+                except TypeError:
+                    gen = quantizer.quantize_shards(gen)
+            else:
+                gen = quantizer.quantize_shards(gen)
         return gen
 
     def _model_type(self, engine) -> Optional[str]:
@@ -930,7 +936,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         indexed_runs: dict[str, list[list[tuple[int, int, int]]]] = {}
         plan: dict[str, tuple[Optional[list[tuple[int, int, int]]], list[WriteSlice]]] = {}
         slots_by_name: dict[str, list] = {}
-        for src_name, local, spec in self._iter_export(engine, with_indices=True):
+        for src_name, local, spec in self._iter_export(engine, with_indices=True, meta_only=True):
             entries = expand_fused_moe_entry(
                 src_name, tuple(spec.full_shape), self._wire_dtype(local, spec), model_type
             )

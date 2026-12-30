@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Stage-1 rank-local block quantization for sharded weight export.
+"""Stage-1/2 block quantization for sharded weight export.
 
 All supported block-quantized formats share one parameterized descriptor
 :class:`BlockQuantRecipe` ``(block_rows, block_cols, pack_factor, ...)``:
@@ -22,10 +22,18 @@ All supported block-quantized formats share one parameterized descriptor
 * DeepSeek-V4 / V4.1 native: dense ``(32, 32)`` (or ``(128, 128)``) FP8 + UE8M0 ``.scale``;
   routed experts ``(1, 32)`` FP4 + E8M0 ``.scale``
 
-Stage 1 enforces the strict non-crossing invariant: every local shard must align
-to ``(block_rows, block_cols)`` boundaries so quantization is strictly rank-local
-with zero cross-rank communication and bitwise identical to full-tensor export.
-Unaligned cuts raise :class:`ValueError` fail-fast.
+Stage 1 enforces strict local-rank alignment on every sharded backend (Megatron
+TP/ETP, VeOmni MoE ``ep_fsdp``, and aligned DTensor shards) with zero cross-rank
+communication. Stage 2 extends VeOmni/FSDP2 dense ``Shard(0)`` (including HSDP
+``(Replicate(), Shard(0))``) 2D FP8 weights to cross ``B_r`` row boundaries via
+a tiny boundary-block ``all_reduce(MAX)`` over the FSDP shard group and
+deterministic single-owner scale emission, while keeping Megatron TP/ETP and
+VeOmni MoE ``ep_fsdp`` strictly aligned fail-fast.
+
+``meta_only=True`` derives exact output names, wire dtypes, full shapes, and
+placements (returning zero-byte ``meta`` tensors with exact ``numel()``) without
+running quantization kernels or collectives -- used by layout/window compilation
+on both P2P WRITE (``_build_layout``) and RDMA READ paths.
 """
 
 from __future__ import annotations
@@ -40,6 +48,7 @@ from verl.workers.engine.spec import (
     BlockPlacement,
     IndexedPlacement,
     ShardSpec,
+    _shard_dim,
     derive_dtensor_placement,
     runs_to_block_placement,
 )
@@ -53,6 +62,7 @@ __all__ = [
 ]
 
 _FP8_E4M3_MAX = 448.0
+_FP8_MIN_AMAX = 1e-4
 _FP4_E2M1_MAX = 6.0
 # Positive E2M1 representable magnitudes indexed by 3-bit code 0..7.
 _E2M1_POS_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -102,6 +112,24 @@ def _e8m0_from_fp32_scale(scale_fp32: torch.Tensor, target_dtype: torch.dtype) -
     return pow2, pow2.to(target_dtype)
 
 
+def _fp8_scales_from_amax(amax: torch.Tensor, recipe: BlockQuantRecipe) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute FP8 ``(scale_fp32, stored_scale)`` matching TileLang ``fp8_cuda``/``fp8_asc`` bitwise."""
+    raw_scale = amax.float().clamp(min=_FP8_MIN_AMAX) * (1.0 / _FP8_E4M3_MAX)
+    if recipe.scale_fmt in ("e8m0", "ue8m0"):
+        bits = raw_scale.contiguous().view(torch.int32)
+        exponent = (bits >> 23) & 0xFF
+        mantissa = bits & 0x7FFFFF
+        e8m0 = (exponent + (mantissa != 0).to(torch.int32)).clamp(0, 254)
+        scale_fp32 = (e8m0 << 23).view(torch.float32)
+        e8m0_u8 = e8m0.to(torch.uint8)
+        if recipe.scale_dtype == torch.uint8:
+            return scale_fp32, e8m0_u8
+        if recipe.scale_dtype == torch.float8_e8m0fnu:
+            return scale_fp32, e8m0_u8.view(torch.float8_e8m0fnu)
+        return scale_fp32, scale_fp32.to(recipe.scale_dtype)
+    return raw_scale, raw_scale.to(recipe.scale_dtype)
+
+
 def _quantize_2d_cpu_reference(tensor_2d: torch.Tensor, recipe: BlockQuantRecipe) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure-PyTorch CPU reference for block FP8 / MXFP8 / MXFP4 (used in CPU CI tests)."""
     rows, cols = tensor_2d.shape
@@ -122,12 +150,8 @@ def _quantize_2d_cpu_reference(tensor_2d: torch.Tensor, recipe: BlockQuantRecipe
         return packed.view(recipe.weight_dtype), scales.contiguous()
 
     tiles = x.view(rows // br, br, cols // bc, bc)
-    amax = tiles.abs().amax(dim=(1, 3)).clamp(min=1e-12)
-    if recipe.scale_fmt in ("e8m0", "ue8m0"):
-        scale_fp32, scales = _e8m0_from_fp32_scale(amax / _FP8_E4M3_MAX, recipe.scale_dtype)
-    else:
-        scale_fp32 = amax / _FP8_E4M3_MAX
-        scales = scale_fp32.to(recipe.scale_dtype)
+    amax = tiles.abs().amax(dim=(1, 3))
+    scale_fp32, scales = _fp8_scales_from_amax(amax, recipe)
     q = (tiles / scale_fp32[:, None, :, None]).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
     q = q.to(recipe.weight_dtype).reshape(rows, cols).contiguous()
     return q, scales.contiguous()
@@ -210,16 +234,222 @@ def _assert_block_aligned(
         )
 
 
+def _dtensor_row_shard_size(spec: ShardSpec) -> Optional[int]:
+    """Return the dim-0 FSDP shard group size for pure DTensor ``Shard(0)`` (or HSDP), else ``None``.
+
+    Explicit-place specs (Megatron TP/ETP, VeOmni MoE ``ep_fsdp``) return ``None`` and stay
+    strictly local-rank aligned.
+    """
+    if spec.place is not None or spec.mesh is None or spec.placements is None:
+        return None
+    shard_dims = [d for d, p in enumerate(spec.placements) if _shard_dim(p) is not None]
+    if len(shard_dims) != 1 or _shard_dim(spec.placements[shard_dims[0]]) != 0:
+        return None
+    return int(spec.mesh.size(shard_dims[0]))
+
+
+def _all_reduce_max_inplace(buf: torch.Tensor, pg) -> torch.Tensor:
+    """``all_reduce(MAX)`` over ``pg``, staging CPU-offloaded tensors onto the accelerator for NCCL/HCCL."""
+    import torch.distributed as dist
+
+    orig_device = buf.device
+    if orig_device.type == "cpu" and dist.get_backend(pg) != "gloo":
+        from verl.utils.distributed.device import get_device_id
+
+        dev_buf = buf.to(get_device_id())
+        dist.all_reduce(dev_buf, op=dist.ReduceOp.MAX, group=pg)
+        return dev_buf.to(orig_device)
+    dist.all_reduce(buf, op=dist.ReduceOp.MAX, group=pg)
+    return buf
+
+
+def _empty_shard_pair(
+    w_name: str,
+    s_name: str,
+    w_full: tuple[int, int],
+    s_full: tuple[int, int],
+    place: int | BlockPlacement | IndexedPlacement,
+    pg,
+    recipe: BlockQuantRecipe,
+    device: torch.device | str,
+) -> list[tuple[str, torch.Tensor, ShardSpec]]:
+    if isinstance(place, IndexedPlacement):
+        empty_w_place: BlockPlacement | IndexedPlacement = IndexedPlacement(full_shape=w_full, runs=(), indices=None)
+        empty_s_place: BlockPlacement | IndexedPlacement = IndexedPlacement(full_shape=s_full, runs=(), indices=None)
+    else:
+        empty_w_place = BlockPlacement((0, w_full[1]), (0, 0), w_full)
+        empty_s_place = BlockPlacement((0, s_full[1]), (0, 0), s_full)
+    return [
+        (
+            w_name,
+            torch.empty(0, dtype=recipe.weight_dtype, device=device),
+            ShardSpec(full_shape=w_full, place=empty_w_place, gather_group=pg, contributes=False, preserve_dtype=True),
+        ),
+        (
+            s_name,
+            torch.empty(0, dtype=recipe.scale_dtype, device=device),
+            ShardSpec(full_shape=s_full, place=empty_s_place, gather_group=pg, contributes=False, preserve_dtype=True),
+        ),
+    ]
+
+
+def _quantize_row_cross_boundary(
+    w_name: str,
+    s_name: str,
+    local: torch.Tensor,
+    full_shape: tuple[int, int],
+    w_full: tuple[int, int],
+    s_full: tuple[int, int],
+    r0: int,
+    nr: int,
+    pg,
+    recipe: BlockQuantRecipe,
+    *,
+    meta_only: bool = False,
+) -> list[tuple[str, torch.Tensor, ShardSpec]]:
+    """Quantize a DTensor ``Shard(0)`` 2D FP8 dense shard whose row cuts cross ``B_r`` boundaries.
+
+    Every rank in the active ``pg`` (including ``nr == 0`` tail ranks when ``full_rows < shard_size``)
+    enters the ``all_reduce(MAX)`` together so the reduction is strictly deadlock-free.
+    Each global block row ``b`` is written by the unique rank owning its first row ``b * B_r``,
+    yielding a single contiguous scale range ``[ceil(r0 / B_r), ceil((r0 + nr) / B_r))``.
+    """
+    full_rows, full_cols = full_shape
+    br, bc = recipe.block_rows, recipe.block_cols
+    scale_rows, scale_cols = full_rows // br, full_cols // bc
+
+    if nr > 0:
+        own_b_start = (r0 + br - 1) // br
+        own_b_end = (r0 + nr + br - 1) // br
+        own_nb = own_b_end - own_b_start
+    else:
+        own_b_start = own_b_end = own_nb = 0
+
+    w_place = (
+        BlockPlacement((nr, full_cols), (r0, 0), w_full) if nr > 0 else BlockPlacement((0, w_full[1]), (0, 0), w_full)
+    )
+    s_place = (
+        BlockPlacement((own_nb, scale_cols), (own_b_start, 0), s_full)
+        if own_nb > 0
+        else BlockPlacement((0, scale_cols), (0, 0), s_full)
+    )
+
+    if meta_only:
+        return [
+            (
+                w_name,
+                torch.empty((nr * full_cols,), dtype=recipe.weight_dtype, device="meta"),
+                ShardSpec(full_shape=w_full, place=w_place, gather_group=pg, contributes=(nr > 0), preserve_dtype=True),
+            ),
+            (
+                s_name,
+                torch.empty((own_nb * scale_cols,), dtype=recipe.scale_dtype, device="meta"),
+                ShardSpec(
+                    full_shape=s_full, place=s_place, gather_group=pg, contributes=(own_nb > 0), preserve_dtype=True
+                ),
+            ),
+        ]
+
+    # Partition local rows [r0, r0 + nr) into:
+    # - interior complete blocks [mid_start, mid_end) -> existing TileLang fp8_quant fast path
+    # - at most 2 partial boundary segments (head and/or tail) -> cross-rank amax all_reduce(MAX)
+    partial_segments: list[tuple[int, int, int]] = []
+    mid_start = mid_end = 0
+    x_2d: Optional[torch.Tensor] = None
+    if nr > 0:
+        x_2d = local.detach().reshape(nr, full_cols)
+        r_end = r0 + nr
+        mid_start = ((r0 + br - 1) // br) * br
+        mid_end = (r_end // br) * br
+        if mid_start <= mid_end:
+            if r0 < mid_start:
+                partial_segments.append((0, mid_start - r0, r0 // br))
+            if mid_end < r_end:
+                partial_segments.append((mid_end - r0, nr, mid_end // br))
+        else:
+            b_head = r0 // br
+            b_last = (r_end - 1) // br
+            if b_head == b_last:
+                partial_segments.append((0, nr, b_head))
+            else:
+                split_local = (b_head + 1) * br - r0
+                partial_segments.append((0, split_local, b_head))
+                partial_segments.append((split_local, nr, b_last))
+
+    amax_buf = torch.zeros((scale_rows, scale_cols), dtype=torch.float32, device=local.device)
+    if x_2d is not None:
+        for loc_lo, loc_hi, b_row in partial_segments:
+            seg_amax = x_2d[loc_lo:loc_hi].float().abs().view(loc_hi - loc_lo, scale_cols, bc).amax(dim=(0, 2))
+            amax_buf[b_row] = seg_amax
+    amax_buf = _all_reduce_max_inplace(amax_buf, pg)
+
+    if nr == 0:
+        return [
+            (
+                w_name,
+                torch.empty(0, dtype=recipe.weight_dtype, device=local.device),
+                ShardSpec(full_shape=w_full, place=w_place, gather_group=pg, contributes=False, preserve_dtype=True),
+            ),
+            (
+                s_name,
+                torch.empty(0, dtype=recipe.scale_dtype, device=local.device),
+                ShardSpec(full_shape=s_full, place=s_place, gather_group=pg, contributes=False, preserve_dtype=True),
+            ),
+        ]
+
+    assert x_2d is not None
+    q_2d = torch.empty((nr, full_cols), dtype=recipe.weight_dtype, device=local.device)
+    s_own = (
+        torch.empty((own_nb, scale_cols), dtype=recipe.scale_dtype, device=local.device)
+        if own_nb > 0
+        else torch.empty(0, dtype=recipe.scale_dtype, device=local.device)
+    )
+
+    if mid_start < mid_end:
+        q_mid, s_mid = quantize_2d_tensor(x_2d[mid_start - r0 : mid_end - r0].contiguous(), recipe)
+        q_2d[mid_start - r0 : mid_end - r0] = q_mid
+        b_mid_start = mid_start // br
+        b_mid_end = mid_end // br
+        s_own[b_mid_start - own_b_start : b_mid_end - own_b_start] = s_mid
+
+    for loc_lo, loc_hi, b_row in partial_segments:
+        scale_fp32, scale_stored = _fp8_scales_from_amax(amax_buf[b_row], recipe)
+        seg = x_2d[loc_lo:loc_hi].float().view(loc_hi - loc_lo, scale_cols, bc)
+        q_seg = (seg / scale_fp32.view(1, scale_cols, 1)).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(recipe.weight_dtype)
+        q_2d[loc_lo:loc_hi] = q_seg.reshape(loc_hi - loc_lo, full_cols)
+        if own_b_start <= b_row < own_b_end:
+            s_own[b_row - own_b_start] = scale_stored
+
+    return [
+        (
+            w_name,
+            q_2d.reshape(-1),
+            ShardSpec(full_shape=w_full, place=w_place, gather_group=pg, contributes=True, preserve_dtype=True),
+        ),
+        (
+            s_name,
+            s_own.reshape(-1),
+            ShardSpec(full_shape=s_full, place=s_place, gather_group=pg, contributes=(own_nb > 0), preserve_dtype=True),
+        ),
+    ]
+
+
 def quantize_param_shard(
     name: str,
     local: torch.Tensor,
     spec: ShardSpec,
     recipe: BlockQuantRecipe,
+    *,
+    meta_only: bool = False,
 ) -> list[tuple[str, torch.Tensor, ShardSpec]]:
     """Quantize one HF-mapped 2D parameter shard into ``[(weight_shard), (scale_shard)]``.
 
-    Enforces Stage-1 strict block alignment: any shard whose placement crosses a
-    ``(recipe.block_rows, recipe.block_cols)`` tile boundary raises ``ValueError``.
+    Supports:
+    - Stage 1 (all backends): strict local-rank alignment to ``(block_rows, block_cols)``.
+    - Stage 2 (VeOmni / FSDP2 dense DTensor ``Shard(0)`` / HSDP): cross-boundary 2D FP8
+      row cuts via ``all_reduce(MAX)`` over the shard group with single-owner scale emission.
+    - ``meta_only=True``: validates shapes/alignment and emits exact placements with zero-byte
+      ``meta`` tensors (no quantization kernels or collectives).
     """
     if len(spec.full_shape) != 2:
         raise ValueError(f"Block quantization expects 2D full_shape for {name!r}, got {spec.full_shape}")
@@ -240,29 +470,43 @@ def quantize_param_shard(
     else:
         place, contributes, pg = derive_dtensor_placement(spec)
 
-    if not contributes or local.numel() == 0:
-        if isinstance(place, IndexedPlacement):
-            empty_w_place = IndexedPlacement(full_shape=w_full, runs=(), indices=None)
-            empty_s_place = IndexedPlacement(full_shape=s_full, runs=(), indices=None)
-        else:
-            empty_w_place = BlockPlacement((0, w_full[1]), (0, 0), w_full)
-            empty_s_place = BlockPlacement((0, s_full[1]), (0, 0), s_full)
-        return [
-            (
+    empty_dev: torch.device | str = "meta" if meta_only else local.device
+    if not contributes:
+        return _empty_shard_pair(w_name, s_name, w_full, s_full, place, pg, recipe, empty_dev)
+
+    # Stage 2: VeOmni / FSDP2 dense DTensor Shard(0) (including HSDP) with 2D FP8 block_rows > 1.
+    # Evaluated BEFORE checking local.numel() == 0 so nr == 0 tail ranks (when full_rows < shard_size)
+    # still participate in the shard-group all_reduce(MAX) without deadlocking.
+    row_shard_size = _dtensor_row_shard_size(spec)
+    if (
+        row_shard_size is not None
+        and row_shard_size > 1
+        and br > 1
+        and not recipe.is_fp4
+        and pack == 1
+        and pg is not None
+        and isinstance(place, BlockPlacement)
+        and int(place.global_offset[1]) == 0
+        and int(place.local_shape[1]) == full_cols
+    ):
+        chunk = (full_rows + row_shard_size - 1) // row_shard_size
+        if chunk % br != 0:
+            return _quantize_row_cross_boundary(
                 w_name,
-                torch.empty(0, dtype=recipe.weight_dtype, device=local.device),
-                ShardSpec(
-                    full_shape=w_full, place=empty_w_place, gather_group=pg, contributes=False, preserve_dtype=True
-                ),
-            ),
-            (
                 s_name,
-                torch.empty(0, dtype=recipe.scale_dtype, device=local.device),
-                ShardSpec(
-                    full_shape=s_full, place=empty_s_place, gather_group=pg, contributes=False, preserve_dtype=True
-                ),
-            ),
-        ]
+                local,
+                (full_rows, full_cols),
+                w_full,
+                s_full,
+                int(place.global_offset[0]),
+                int(place.local_shape[0]),
+                pg,
+                recipe,
+                meta_only=meta_only,
+            )
+
+    if local.numel() == 0:
+        return _empty_shard_pair(w_name, s_name, w_full, s_full, place, pg, recipe, empty_dev)
 
     # Normalize int (replicated / whole tensor) -> BlockPlacement.
     if isinstance(place, int):
@@ -291,6 +535,7 @@ def quantize_param_shard(
                 runs,
                 pg,
                 recipe,
+                meta_only=meta_only,
             )
 
     assert isinstance(place, BlockPlacement), type(place)
@@ -300,18 +545,24 @@ def quantize_param_shard(
 
     nr, nc = local_shape
     r0, c0 = global_offset
-    q_2d, s_2d = quantize_2d_tensor(local.detach().reshape(nr, nc), recipe)
     w_place = BlockPlacement((nr, nc // pack), (r0, c0 // pack), w_full)
     s_place = BlockPlacement((nr // br, nc // bc), (r0 // br, c0 // bc), s_full)
+    if meta_only:
+        q_flat = torch.empty((nr * (nc // pack),), dtype=recipe.weight_dtype, device="meta")
+        s_flat = torch.empty(((nr // br) * (nc // bc),), dtype=recipe.scale_dtype, device="meta")
+    else:
+        q_2d, s_2d = quantize_2d_tensor(local.detach().reshape(nr, nc), recipe)
+        q_flat = q_2d.reshape(-1)
+        s_flat = s_2d.reshape(-1)
     return [
         (
             w_name,
-            q_2d.reshape(-1),
+            q_flat,
             ShardSpec(full_shape=w_full, place=w_place, gather_group=pg, contributes=True, preserve_dtype=True),
         ),
         (
             s_name,
-            s_2d.reshape(-1),
+            s_flat,
             ShardSpec(full_shape=s_full, place=s_place, gather_group=pg, contributes=True, preserve_dtype=True),
         ),
     ]
@@ -328,6 +579,8 @@ def _quantize_indexed_shard(
     runs: tuple[tuple[int, int, int], ...],
     pg,
     recipe: BlockQuantRecipe,
+    *,
+    meta_only: bool = False,
 ) -> list[tuple[str, torch.Tensor, ShardSpec]]:
     """Quantize a non-rectangular ``IndexedPlacement`` when every run aligns to ``(B_r, B_c)``."""
     _full_rows, full_cols = full_shape
@@ -339,9 +592,15 @@ def _quantize_indexed_shard(
                     f"Stage-1 sharded quantization does not allow indexed runs to cross (1, {bc}) "
                     f"boundaries for {name!r}: run={(hf, val, n)}, full_shape={full_shape}"
                 )
-        q_2d, s_2d = quantize_2d_tensor(local.detach().reshape(-1, bc), recipe)
         w_runs = tuple((hf // pack, val // pack, n // pack) for hf, val, n in runs)
         s_runs = tuple((hf // bc, val // bc, n // bc) for hf, val, n in runs)
+        if meta_only:
+            q_flat = torch.empty((sum(n for _, _, n in w_runs),), dtype=recipe.weight_dtype, device="meta")
+            s_flat = torch.empty((sum(n for _, _, n in s_runs),), dtype=recipe.scale_dtype, device="meta")
+        else:
+            q_2d, s_2d = quantize_2d_tensor(local.detach().reshape(-1, bc), recipe)
+            q_flat = q_2d.reshape(-1)
+            s_flat = s_2d.reshape(-1)
     else:
         row_block_elems = br * full_cols
         block_elems = br * bc
@@ -351,14 +610,20 @@ def _quantize_indexed_shard(
                     f"Stage-1 sharded quantization does not allow non-rectangular indexed runs to cross "
                     f"({br}, {bc}) block boundaries for {name!r}: run={(hf, val, n)}, full_shape={full_shape}"
                 )
-        q_2d, s_2d = quantize_2d_tensor(local.detach().reshape(-1, full_cols), recipe)
         w_runs = tuple((hf // pack, val // pack, n // pack) for hf, val, n in runs)
         s_runs = tuple((hf // block_elems, val // block_elems, n // block_elems) for hf, val, n in runs)
+        if meta_only:
+            q_flat = torch.empty((sum(n for _, _, n in w_runs),), dtype=recipe.weight_dtype, device="meta")
+            s_flat = torch.empty((sum(n for _, _, n in s_runs),), dtype=recipe.scale_dtype, device="meta")
+        else:
+            q_2d, s_2d = quantize_2d_tensor(local.detach().reshape(-1, full_cols), recipe)
+            q_flat = q_2d.reshape(-1)
+            s_flat = s_2d.reshape(-1)
 
     return [
         (
             w_name,
-            q_2d.reshape(-1),
+            q_flat,
             ShardSpec(
                 full_shape=w_full,
                 place=IndexedPlacement(full_shape=w_full, runs=w_runs),
@@ -369,7 +634,7 @@ def _quantize_indexed_shard(
         ),
         (
             s_name,
-            s_2d.reshape(-1),
+            s_flat,
             ShardSpec(
                 full_shape=s_full,
                 place=IndexedPlacement(full_shape=s_full, runs=s_runs),
@@ -384,11 +649,13 @@ def _quantize_indexed_shard(
 def quantize_shard_stream(
     shards: Iterable[tuple[str, torch.Tensor, ShardSpec]],
     recipe_fn: Callable[[str, tuple[int, ...], torch.dtype], Optional[BlockQuantRecipe]],
+    *,
+    meta_only: bool = False,
 ) -> Iterator[tuple[str, torch.Tensor, ShardSpec]]:
-    """Apply Stage-1 block quantization to an HF-mapped ``(name, local, ShardSpec)`` stream."""
+    """Apply Stage-1/2 block quantization to an HF-mapped ``(name, local, ShardSpec)`` stream."""
     for name, local, spec in shards:
         recipe = recipe_fn(name, tuple(int(d) for d in spec.full_shape), local.dtype)
         if recipe is None:
             yield name, local, spec
             continue
-        yield from quantize_param_shard(name, local, spec, recipe)
+        yield from quantize_param_shard(name, local, spec, recipe, meta_only=meta_only)
