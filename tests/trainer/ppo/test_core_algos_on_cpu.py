@@ -399,10 +399,27 @@ class TestAdaptiveKLController(unittest.TestCase):
         ctrl.update(current_kl=0.2, n_steps=2560)
         self.assertGreater(ctrl.value, 0.0008)
 
-    def test_large_n_steps_high_kl_capped(self):
+    def test_large_n_steps_high_kl_unchanged(self):
+        # A positive multiplier is preserved exactly, including growth
+        # beyond one horizon worth of adjustment.
         ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
         ctrl.update(current_kl=0.2, n_steps=4096)
-        self.assertAlmostEqual(ctrl.value, 0.0012)
+        self.assertAlmostEqual(ctrl.value, 0.0026)
+
+    def test_positive_multiplier_preserved_exactly(self):
+        # n_steps == 4 * horizon with low KL gives a multiplier of 0.2.
+        # It is still positive, so the original update stands.
+        ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        ctrl.update(current_kl=0.0, n_steps=2048)
+        self.assertAlmostEqual(ctrl.value, 0.0002)
+
+    def test_smaller_error_crossing_zero_falls_back(self):
+        # proportional_error is -0.1 here, so the original multiplier
+        # at n_steps == 12 * horizon is -0.2. The fallback is one
+        # horizon worth of adjustment, a multiplier of 0.9.
+        ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        ctrl.update(current_kl=0.09, n_steps=6144)
+        self.assertAlmostEqual(ctrl.value, 0.0009)
 
     def test_n_steps_within_horizon_unchanged(self):
         # Behavior is identical to the original formula when

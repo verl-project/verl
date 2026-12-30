@@ -202,11 +202,16 @@ class AdaptiveKLController:
         """
         target = self.target
         proportional_error = np.clip(current_kl / target - 1, -0.2, 0.2)
-        # Cap the effective step count at the horizon so a single update
-        # moves the coefficient by at most 20%. Without the cap, a large
-        # n_steps / horizon ratio makes the multiplier zero or negative,
-        # which disables or reverses the KL penalty.
-        mult = 1 + proportional_error * min(n_steps, self.horizon) / self.horizon
+        mult = 1 + proportional_error * n_steps / self.horizon
+        if mult <= 0:
+            # A large n_steps / horizon ratio can make the multiplier
+            # zero or negative, which disables or reverses the KL
+            # penalty. Only in that case, fall back to one horizon
+            # worth of adjustment. proportional_error is clipped to
+            # [-0.2, 0.2], so the fallback multiplier stays in [0.8, 1).
+            # Every update whose original multiplier is positive,
+            # including a large drop or growth, is left unchanged.
+            mult = 1 + proportional_error
         self.value *= mult
 
 
