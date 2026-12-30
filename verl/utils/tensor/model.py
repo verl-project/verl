@@ -305,8 +305,11 @@ def _checkpoint_converters(model: PreTrainedModel) -> list:
 
     if not hasattr(model, "_checkpoint_sources"):
         return []
-    conversions = model._weight_conversions[::-1]
-    return [conversion.reverse_transform() for conversion in conversions if isinstance(conversion, WeightConverter)]
+    conversions = reversed(model._weight_conversions)
+    converters = [entry.reverse_transform() for entry in conversions if isinstance(entry, WeightConverter)]
+    # Qwen3-VL-MoE's Transpose(check_dims=True) leaves a tensor alone that has the shape in the model, as all have here.
+    # It would look that shape up in the model, which fails under PEFT and FSDP1.
+    return [entry for entry in converters if not all(getattr(op, "check_dims", False) for op in entry.operations)]
 
 
 def _conversion_group(name: str, converters: list) -> Optional[str]:

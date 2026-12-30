@@ -22,11 +22,15 @@ import pytest
 import torch
 from peft import LoraConfig, get_peft_model
 from safetensors.torch import load_file, save_file
-from transformers import CONFIG_MAPPING, AutoConfig, AutoModelForCausalLM
+from transformers import CONFIG_MAPPING, AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
 from verl.utils.tensor.model import convert_weight_keys, convert_weight_layout, record_checkpoint_sources
 from verl.workers.engine.fsdp import transformer_impl
-from verl.workers.engine.fsdp.utils.fsdp_utils import replace_lora_wrapper, unfuse_moe_params
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
+    normalize_peft_param_name,
+    replace_lora_wrapper,
+    unfuse_moe_params,
+)
 
 TINY = dict(
     vocab_size=32,
@@ -143,6 +147,25 @@ def test_lora_base_weights_equal_the_checkpoint(checkpoint):
     assert {name.replace(".base_layer.", ".") for name in weights} == expected.keys()
     for name, tensor in weights.items():
         torch.testing.assert_close(tensor, expected[name.replace(".base_layer.", ".")], rtol=0, atol=0)
+
+
+def test_qwen3_vl_moe_with_lora_equals_the_checkpoint(tmp_path):
+    """Its conversion looks parameters up in the model, where PEFT and FSDP1 hide them."""
+    vision = dict(depth=1, hidden_size=16, intermediate_size=16, num_heads=2, out_hidden_size=16)
+    vision |= dict(num_position_embeddings=16, deepstack_visual_indexes=[0])
+    config = AutoConfig.for_model("qwen3_vl_moe", text_config=TINY, vision_config=vision, tie_word_embeddings=False)
+    AutoModelForImageTextToText.from_config(config).save_pretrained(tmp_path)
+    expected = load_file(tmp_path / "model.safetensors")
+    model = AutoModelForImageTextToText.from_pretrained(tmp_path, dtype="float32")
+    record_checkpoint_sources(model, tmp_path)
+    model = get_peft_model(model, LoraConfig(target_modules=["q_proj", "v_proj"]))
+
+    params = convert_weight_keys(normalize_peft_param_name(model.state_dict()), model)
+    weights = dict(convert_weight_layout(params.items(), model, params))
+
+    assert weights.keys() == expected.keys()
+    for name, tensor in weights.items():
+        torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
 
 
 def test_layout_conversion_streams_layer_by_layer(checkpoint):
