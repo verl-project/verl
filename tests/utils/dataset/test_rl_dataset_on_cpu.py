@@ -94,6 +94,18 @@ def test_rl_dataset_with_max_samples():
     assert len(dataset) == 5
 
 
+@pytest.mark.parametrize("need_tools_kwargs, should_warn", [(None, True), (False, False)])
+def test_null_extra_info_defaults(need_tools_kwargs, should_warn, caplog):
+    dataset = _mock_rlhf_dataset()
+    dataset.need_tools_kwargs = True
+    dataset.dataframe = [{"prompt": [], "extra_info": {"index": None, "need_tools_kwargs": need_tools_kwargs}}]
+
+    row = dataset[0]
+
+    assert row["index"] == 0
+    assert ("tools_kwargs is empty for index 0" in caplog.text) == should_warn
+
+
 def test_build_messages_accepts_image_path():
     dataset = _mock_rlhf_dataset()
     image_path = "file:///tmp/image.jpg"
