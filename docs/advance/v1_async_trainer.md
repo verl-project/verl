@@ -1,6 +1,6 @@
 # V1 Async Trainer
 
-Last updated: 12/14/2026.
+Last updated: 12/30/2026.
 
 The V1 trainer provides two asynchronous PPO training modes under the standard `verl.trainer.main_ppo` entry point:
 
@@ -162,6 +162,9 @@ With `max_off_policy_strategy=wait`, stale groups are not evicted. Instead, samp
 With `max_off_policy_threshold=null` (set via `trainer.v1.sampler.max_off_policy_threshold=null`), off-policy version control is disabled entirely: no samples are dropped or awaited for staleness.
 
 When async trainer saves a checkpoint, pending and running groups have already consumed dataloader entries, so their missing sessions are reissued from saved prompts during `load_checkpoint` recovery. Finished sessions and their trajectories are preserved, even inside a partially completed group. During recovery, finished sessions are renumbered into the tail of each group, including their markers, trajectory keys and session ID fields. Partial writes from unfinished sessions are cleared. The empty prefix is regenerated using the existing per-prompt `__rollout_n__` override; the configured training group size is unchanged. A group becomes sampleable only after all its sessions finish. Normal watermark refill starts after recovery dispatch and counts only unfinished sessions, including those in pending groups.
+
+During recovery, the loader reads consecutive prompts together only when they have the same saved fields.
+For example, a prompt that specifies `agent_name` keeps its agent even if the next prompt uses the default.
 
 ### StreamingDataloader actor
 

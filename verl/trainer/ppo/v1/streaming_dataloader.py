@@ -35,6 +35,7 @@ import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from enum import Enum
+from itertools import groupby
 from typing import Any
 
 import numpy as np
@@ -1277,10 +1278,14 @@ class StreamingDataloaderAsync(StreamingDataloader):
         tq.kv_batch_put(keys=inflight_uids, partition_id=partition_id, tags=tags)
 
         if reissued_uids:
-            batch = tq.kv_batch_get(keys=reissued_uids, partition_id=partition_id)
-            tu.assign_non_tensor_stack(batch, "__rollout_n__", [missing_by_uid[uid] for uid in reissued_uids])
-            tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
-            self.agent_loop_manager.generate_sequences(batch)
+            # kv_batch_get returns only shared fields. Group adjacent prompts to keep their dispatch order.
+            fields_by_uid = tq.kv_exists(keys=reissued_uids, partition_id=partition_id)
+            for _, group in groupby(reissued_uids, key=fields_by_uid.__getitem__):
+                uids = list(group)
+                batch = tq.kv_batch_get(keys=uids, partition_id=partition_id)
+                tu.assign_non_tensor_stack(batch, "__rollout_n__", [missing_by_uid[uid] for uid in uids])
+                tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
+                self.agent_loop_manager.generate_sequences(batch)
         return len(reissued_uids)
 
     @staticmethod

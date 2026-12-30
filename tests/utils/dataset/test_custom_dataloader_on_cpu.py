@@ -319,6 +319,9 @@ class MemoryQueue:
             self.tags[partition_id].pop(key, None)
             self.fields[partition_id].pop(key, None)
 
+    def kv_exists(self, *, keys, partition_id):
+        return {key: sorted(self.fields[partition_id][key]) for key in keys}
+
     def kv_batch_get(self, *, keys, partition_id, select_fields=None):
         rows = [self.fields[partition_id][key] for key in keys]
         return Batch({name: [row[name] for row in rows] for name in (select_fields or rows[0])})

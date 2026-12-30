@@ -870,6 +870,7 @@ def test_recovery_196_partial_groups_dispatches_1022_sessions(monkeypatch):
     def put(keys, tags, **kwargs):
         items.update(zip(keys, tags, strict=True))
 
+    monkeypatch.setattr(streaming_module.tq, "kv_exists", lambda keys, **kw: dict.fromkeys(keys, ["index", "uid"]))
     monkeypatch.setattr(streaming_module.tq, "kv_batch_get", get)
     monkeypatch.setattr(streaming_module.tq, "kv_batch_put", put)
     monkeypatch.setattr(streaming_module.tq, "kv_clear", lambda **_k: pytest.fail("no unfinished payload to clear"))
@@ -877,6 +878,7 @@ def test_recovery_196_partial_groups_dispatches_1022_sessions(monkeypatch):
     actor._pack_finished_sessions = lambda *args: packed.append(args)
     assert actor._reissue_inflight_prompts() == 196
     assert len(packed) == 196
+    assert len(batches) == 1
     assert sum(batches[0]["__rollout_n__"]) == 1022
     actor.pending_keys = {"train": {f"p{i}" for i in range(196)}}
     actor.running_keys = {"train": set()}

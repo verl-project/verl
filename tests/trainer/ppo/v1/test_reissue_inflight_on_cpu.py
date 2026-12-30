@@ -281,6 +281,37 @@ def test_save_load_then_reissue_only_inflight(tq_init, partition_id, tmp_path):
         _clear_partition(partition_id)
 
 
+def test_reissue_preserves_optional_prompt_fields(tq_init, partition_id, tmp_path):
+    """A prompt that uses the default agent must not change its neighbors on resume."""
+    first, plain, last = _uid(), _uid(), _uid()
+    agents = {first: "tool_agent", last: "single_turn_agent"}
+    try:
+        for uid in (first, plain, last):
+            _submit_prompt(partition_id, uid, "running", global_steps=4)
+        tq.kv_batch_put(
+            keys=list(agents),
+            partition_id=partition_id,
+            fields=tu.get_tensordict({"agent_name": list(agents.values())}),
+        )
+        checkpoint = str(tmp_path / "transfer_queue")
+        tq.save_checkpoint(checkpoint, metadata={"global_steps": 4})
+        _clear_partition(partition_id)
+        tq.load_checkpoint(checkpoint)
+
+        order = list(tq.kv_list(partition_id=partition_id)[partition_id])
+        stub = _make_dataloader_stub(global_steps=5)
+        assert stub._reissue_inflight_prompts(partition_id) == 3
+        batches = stub.agent_loop_manager.batches
+        assert [uid for batch in batches for uid in batch["uid"]] == order
+        restored = {}
+        for batch in batches:
+            if "agent_name" in batch:
+                restored.update(zip(batch["uid"], batch["agent_name"], strict=True))
+        assert restored == agents
+    finally:
+        _clear_partition(partition_id)
+
+
 @pytest.mark.parametrize("completed", [(0, 2), (1, 3), (0, 1, 2, 3), ()])
 def test_checkpoint_packs_completed_siblings_on_resume(tq_init, partition_id, tmp_path, completed):
     uid = _uid()
