@@ -107,13 +107,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
-        if self.engine_config.expert_pre_h2d_cache or self.engine_config.linear_pre_h2d_cache:
+        if self.engine_config.pre_h2d_enabled:
             fsdp = self.fsdp_turbo_config.distributed.fsdp_plan
-            if (
-                not self.engine_config.weight_quant_cache_enabled
-                or not fsdp.cpu_offload
-                or fsdp.fsdp_implementation != "native"
-            ):
+            if not fsdp.cpu_offload or fsdp.fsdp_implementation != "native":
                 raise ValueError("Pre-H2D lookup requires a native offloaded FSDP weight cache")
         rr_cfg = getattr(self.engine_config, "router_replay", None)
         rr_mode = (
@@ -208,7 +204,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
-        if getattr(self.engine_config, "weight_quant_cache_enabled", False):
+        if self.engine_config.weight_quant_cache_enabled:
             self._bind_weight_quant_cache(module)
 
         return module
@@ -229,14 +225,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         for parameter in module.parameters():
             local_weight = parameter._local_tensor if isinstance(parameter, DTensor) else parameter
             config = getattr(local_weight, "config", None)
-            if (
-                config is None
-                or getattr(config, "quant_mode", None) != "lp_ag"
-                or not hasattr(local_weight, "_quantizer")
-            ):
+            if getattr(config, "quant_mode", None) != "lp_ag" or not hasattr(local_weight, "_quantizer"):
                 continue
             source = getattr(local_weight, "_tensor", None)
-            if self._weight_quant_cache.enabled and source is not None and source.device.type == "cpu":
+            if source is not None and source.device.type == "cpu":
                 # The NPU staging wrapper inherits this parameter's config.
                 copied_config = copy(config)
                 copied_config.weight_quant_fn = self._weight_quant_cache.bind_cpu_weight(source)
@@ -251,7 +243,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             local_weight.config = copied_config
             bound_count += 1
         early = {"expert": 0, "linear": 0}
-        if self.engine_config.expert_pre_h2d_cache or self.engine_config.linear_pre_h2d_cache:
+        if self.engine_config.pre_h2d_enabled:
             from fsdp_turbo.quantization.expert_staging import install_staging_cache
 
             early = install_staging_cache(

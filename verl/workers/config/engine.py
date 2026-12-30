@@ -335,6 +335,11 @@ class FSDPEngineConfig(EngineConfig):
     linear_pre_h2d_cache: bool = False
     expert_pre_h2d_cache: bool = False
 
+    @property
+    def pre_h2d_enabled(self) -> bool:
+        """Whether any weight requests a lookup before CPU offload staging."""
+        return self.linear_pre_h2d_cache or self.expert_pre_h2d_cache
+
     def __post_init__(self):
         super().__post_init__()
         budget = self.weight_quant_cache_max_bytes
@@ -342,7 +347,7 @@ class FSDPEngineConfig(EngineConfig):
             raise ValueError("Weight cache budget must be None or a positive number of bytes")
         if self.weight_quant_cache_enabled and self.strategy != "fsdp_turbo":
             raise ValueError("Weight cache requires fsdp_turbo")
-        if (self.linear_pre_h2d_cache or self.expert_pre_h2d_cache) and not self.weight_quant_cache_enabled:
+        if self.pre_h2d_enabled and not self.weight_quant_cache_enabled:
             raise ValueError("Pre-H2D lookup requires the weight cache")
         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
 

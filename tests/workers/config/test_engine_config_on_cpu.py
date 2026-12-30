@@ -51,12 +51,14 @@ class TestFSDPEngineConfigCPU:
         config = FSDPEngineConfig(strategy="fsdp_turbo", weight_quant_cache_enabled=True)
         assert not config.linear_pre_h2d_cache
         assert not config.expert_pre_h2d_cache
+        assert not config.pre_h2d_enabled
 
     @pytest.mark.parametrize("flag", ["linear_pre_h2d_cache", "expert_pre_h2d_cache"])
     def test_pre_h2d_requires_weight_cache(self, flag):
         with pytest.raises(ValueError, match="requires the weight cache"):
             FSDPEngineConfig(strategy="fsdp_turbo", **{flag: True})
         config = FSDPEngineConfig(strategy="fsdp_turbo", weight_quant_cache_enabled=True, **{flag: True})
+        assert config.pre_h2d_enabled
         assert config.linear_pre_h2d_cache == (flag == "linear_pre_h2d_cache")
         assert config.expert_pre_h2d_cache == (flag == "expert_pre_h2d_cache")
 
