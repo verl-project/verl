@@ -1,140 +1,159 @@
 # Sharded P2P Weight Sync (``sharded_p2p``)
 
-Last updated: 12/15/2026.
+Last updated: 12/28/2026.
 
-Design doc for the ``sharded_p2p`` checkpoint engine: trainer-to-rollout weight sync in which every trainer
-rank writes the shards it holds straight into the rollout workers' buffers over a pluggable L0 ``P2PEngine``
-transport (NIXL on NVIDIA/AMD GPUs, HIXL on Ascend NPUs), with no trainer-side all-gather. Code:
-``verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py`` (protocol),
-``verl/checkpoint_engine/sharded_p2p_layout.py`` (planning) and
-``verl/workers/rollout/rank_local_bake.py`` (rank-local TP slices).
+Design doc for the unified one-sided **READ** ``sharded_p2p`` checkpoint engine: trainer-to-rollout weight
+sync in which every trainer rank publishes its local HF shards into registered staging slabs and every
+rollout worker independently pulls only the sub-boxes it owns over a pluggable L0 ``P2PEngine`` transport
+(NIXL on NVIDIA/AMD GPUs, HIXL on Ascend NPUs, Loopback for CPU CI), with no trainer-side all-gather and
+no ``RolloutLayout`` push from rollout to trainer.
+
+Code lives under ``verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py`` and
+``verl/checkpoint_engine/sharded_p2p/``:
+
+- ``verl/workers/engine/hf_shard.py`` — canonical HF shard descriptors (``HFShard``, ``ExportGroup``)
+  exported by FSDP/VeOmni (``get_per_tensor_param_shard``) and Megatron/MindSpeed
+  (``get_per_tensor_param_hf_shard``).
+- ``verl/checkpoint_engine/sharded_p2p/layout.py`` & ``moe.py`` — canonical slab packing, stream window
+  compilation, MoE fused/unfused coordinate expansion, and reader-side ``compile_read_batches()``.
+- ``verl/checkpoint_engine/sharded_p2p/flow.py`` — minimal ZMQ flow control
+  (``JOIN`` / ``READY`` / ``CONSUMED``).
+- ``verl/checkpoint_engine/sharded_p2p/wire.py`` & ``transport.py`` — wire metadata/plan serialization
+  (``ShardedP2PTargetMeta``, ``layout_*_wire``, ``stream_plan_*_wire``) and shared P2P engine,
+  staging buffer, and accelerator event helpers.
+- ``verl/checkpoint_engine/sharded_p2p/publisher.py`` — trainer-side ``StreamPublisher`` (multi-buffered
+  registered staging ring).
+- ``verl/checkpoint_engine/sharded_p2p/puller.py`` — rollout-side ``StreamPuller`` driving one-sided
+  ``P2PEngine.read_ranges``.
+- ``verl/checkpoint_engine/sharded_p2p/installer.py`` — rollout-side ``BoxSource`` hierarchy
+  (``PlanLoadsSource`` via vLLM native ``reload.plan.plan_loads()``, ``RankLocalBakeSource`` via
+  ``verl/workers/rollout/rank_local_bake.py``, and ``BoxSource`` full-tensor fallback) + ``WeightInstaller``.
+- ``verl/checkpoint_engine/sharded_p2p/receiver.py`` — in-worker ``ShardedP2PWeightReceiver`` facade
+  (direct server-driven vLLM path).
+- ``verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py`` — ``ShardedP2PCheckpointEngine``
+  (registered ``"sharded_p2p"`` backend and fallback ``CheckpointEngineWorker`` path for non-vLLM
+  rollouts such as SGLang).
 
 ## Motivation
 
-In a disaggregated setup (``hybrid_engine=False``) every step ends with a full weight sync. The ``nccl``
-and ``nixl`` engines all-gather full tensors on the trainer and send the whole model from trainer rank 0
-to every rollout worker. Two costs follow:
+In disaggregated and hybrid RL setups, naive/NCCL/NIXL checkpoint engines all-gather full parameters on
+trainer rank 0 and broadcast every parameter to every rollout worker. Two bottlenecks follow:
 
-- **One sender.** The sync is bounded by rank 0's gather and link, so a larger trainer does not make it
-  faster: at Qwen3-235B-A22B both engines take ~20 s whether the trainer has 16 or 32 GPUs.
-- **Everything to everyone.** Every rollout worker receives every parameter, although with rollout EP it
-  loads only its experts, with PP only its layers, and with TP only a slice of each tensor.
+- **Single sender:** Sync throughput is capped by rank 0's gather and NIC/interconnect bandwidth, so
+  adding trainer ranks does not speed up weight sync.
+- **Full-model fan-out:** Every rollout worker receives every tensor even when rollout EP loads only its
+  local experts, PP loads only its layers, and TP loads only a slice of each tensor.
 
-The weights are already sharded on the trainer; ``sharded_p2p`` keeps them sharded on the wire.
+With one-sided **READ**, trainers stay completely rollout-agnostic: each trainer rank simply packs and
+publishes its local shards once into canonical slabs, while each rollout worker compiles its own local
+``read_ranges`` plan from its local ``BoxSource`` (TP/PP/EP slices) and pulls only what it needs.
 
 ## Design
 
-``sharded_p2p`` is a ``CheckpointEngine`` backend, so it plugs into the same
-``CheckpointEngineManager`` -> ``CheckpointEngineWorker`` flow as the other engines.
+### 1. Trainer-Side Export & Canonical Slab Layout
 
-**Export.** The engine takes the training engine in ``send_weights(engine, global_steps)`` and exports
-each rank's local shards via the unified ``get_per_tensor_param_shard()`` contract across FSDP, VeOmni,
-and Megatron (each backend performs its own HF safetensor name mapping, returning ``BlockPlacement`` for
-rectangular shards or ``IndexedPlacement`` for arbitrary Megatron run maps; when rollout quantization is
-configured, ``ShardedP2PCheckpointEngine`` applies sharded block quantization — Stage-1 rank-local across
-all backends, plus Stage-2 cross-rank boundary ``amax`` reduction for VeOmni/FSDP2 dense 2D row cuts —
-uniformly outside the backends). Nothing is sent twice: TP-sharded Megatron parameters come from
-data-parallel rank 0 only, and replicated experts round-robin over the expert-data-parallel group.
+``ShardedP2PCheckpointEngine`` sets ``send_weights_takes_engine = True`` so ``send_weights(engine,
+global_steps)`` receives the training engine directly instead of an all-gathered tensor iterator:
 
-**Ownership.** Before the first sync every rollout worker reports a ``RolloutLayout`` through
-``BaseRollout.get_weight_ownership()``: TP/PP/EP ranks, layer range, resident experts and accepted wire
-formats. The engine drops what a worker does not load, and expands fused MoE tensors into the per-expert
-HF names vLLM loads. A rollout that returns ``None`` receives everything.
+- **FSDP / VeOmni** exports local ``HFShard`` descriptors via ``get_per_tensor_param_shard()``.
+- **Megatron / MindSpeed** exports local ``HFShard`` descriptors in final HF coordinates via
+  ``get_per_tensor_param_hf_shard()`` (reusing ``delta_export`` Megatron-Bridge probes).
 
-**Static layout.** Every trainer rank exports the same ``(name, shape, dtype)`` sequence, so all ranks
-compute the same bucket layout without communicating. Each trainer caches each worker's ``RolloutLayout``
-and keeps its per-slice write tables local. Rollout workers cache the bucket layout and confirm each
-trainer's plan key, which covers the layout, ownership and wire format.
+Each trainer rank packs its owned shards into fixed-size canonical ``SlabLayout`` windows (up to
+``bucket_size``, double-buffered with ``num_buffers >= 2``). Trainers do not know rollout parallelism,
+replica count, or TP/EP/PP layouts.
 
-**Transport.** Per sync (S = sync id, NB staging buffers per worker):
+### 2. Rollout-Side ``BoxSource`` & ``WeightInstaller``
+
+On direct vLLM rollouts (``rollout.name=vllm``, ``checkpoint_engine.backend=sharded_p2p``,
+``disaggregation.enabled=False``), ``ShardedP2PWeightReceiver`` runs directly inside every model-owning
+vLLM ``WorkerProc`` (zero ``CheckpointEngineWorker`` actors and zero ``ServerAdapter`` IPC hops).
+
+Each receiver selects a ``BoxSource`` inside vLLM's ``_weight_reload_context()``:
+
+1. ``PlanLoadsSource`` (preferred when vLLM exposes ``reload.plan.plan_loads``): asks vLLM directly for
+   the exact destination parameter views and checkpoint sub-boxes owned by this worker.
+2. ``RankLocalBakeSource``: falls back to ``verl/workers/rollout/rank_local_bake.py`` dry-run probing to
+   discover per-rank TP/EP/PP boxes and direct parameter scatter views.
+3. ``BoxSource``: full-tensor fallback used automatically for EPLB, speculative decoding, layerwise reload,
+   quantized/unsupported parameters, or non-direct ``CheckpointEngineWorker`` rollouts (e.g., SGLang).
+
+``compile_read_batches()`` intersects the trainer ``SlabLayout`` windows (with automatic MoE fused/unfused
+coordinate translation) against the local ``BoxSource`` boxes to produce minimal coalesced ``read_ranges``
+byte descriptors. ``WeightInstaller`` scatters pulled boxes directly into destination parameter views and
+routes any non-boxable tensors through ``model.load_weights()``.
+
+### 3. Per-Sync Wire Protocol (Streaming One-Sided READ)
+
+Per sync (``S`` = monotonic session ID, ``NB = num_buffers >= 2`` staging slots per trainer rank):
 
 ```text
-rollout worker g -> every trainer rank: hello{S, rollout layout or its digest, cached digests} (ZMQ)
-trainer rank 0   -> every worker:       sync{S, layout digest, num_buckets}                   (ZMQ)
-trainer rank r   -> worker g:           plan{S, plan key} if not cached                      (ZMQ)
-for bucket k:
-    trainer rank r: wait ACK(S, k-NB) from every worker; pack its slices into buffer k % NB;
-                    P2P WRITE them into every worker's buffer k % NB, then send SNX{S, k, r} (ZMQ)
-    worker g:       wait SNX from every trainer rank; load bucket k; send ACK{S, k}
+  Manager -> trainers & rollouts:  prepare()  -> trainer target metas + canonical window layouts
+  rollout worker g -> trainers:    JOIN{S}                                                     (ZMQ)
+  for window w in 0 .. W - 1:
+      trainer r:  wait CONSUMED(S, w - NB) from all joined readers;
+                  pack local shards for window w into send_buf[w % NB];
+                  broadcast READY{S, w} to readers                                             (ZMQ)
+      worker g:   wait READY{S, w} from all trainer ranks;
+                  for each compiled ReadBatch:
+                      P2P READ read_ranges(recv_buf, trainer[r].region[w % NB], ranges)        (P2P)
+                      WeightInstaller.install_segments(recv_buf, segs)
+                  send CONSUMED{S, w} to trainer ranks                                         (ZMQ)
 ```
 
-Writes are one-sided, so there is no NCCL/HCCL group between trainer and rollout and every trainer rank sends
-in parallel. Staging buffers live in accelerator memory (GPUDirect RDMA / HCCS) or pinned host memory.
-
-**Rank-local TP slices.** When every rollout worker advertises ``rank_local_named_tensors`` with a table
-of the slices it keeps, the engine plans a second layout over those local shapes, and each TP rank
-receives only its slices; pieces that several workers need are packed once. The slices come from vLLM
-itself: a dry run of ``model.load_weights`` feeds each checkpoint tensor as a storage-less stand-in that
-records ``narrow()`` calls and catches the final ``copy_``. A name copied as one strict sub-box of one
-parameter gets a slice; anything else is sent whole and goes through ``load_weights``. Received slices
-are copied straight into their parameter views.
-
-**Completion and failure.** Every sync message carries the sync id (``global_steps``) and must match.
-The engine relies on the P2P transport for data integrity; it does not independently detect silent
-payload corruption. A trainer sends the fixed-size SNX only after ``write_ranges`` succeeds, or
-immediately if it has no slices for that worker. A failed WRITE raises without sending SNX. Workers
-acknowledge a bucket only after its consumer has finished copying the data.
-
-**API.** Two opt-in ``CheckpointEngine`` class attributes, both ``False`` by default:
-``send_weights_takes_engine`` (``send_weights`` gets the training engine instead of an all-gathered
-iterator; ``delta_sharded`` now uses it too) and ``needs_rollout_layout`` (the worker's ``RolloutLayout``
-goes to ``set_rollout_layout`` before the first receive). ``BaseRollout.get_weight_ownership()`` returns
-``None`` by default; the vLLM ``ServerAdapter`` implements it.
-
-## Alternatives considered
-
-- **NCCL resharding (#7432, #7552, #8087, #8088).** The same goal, each worker receiving only its
-  destination shards, over NCCL collectives between trainer and rollout. #8087 uses the same
-  ``rank_local_named_tensors`` wire format name, so the two vLLM receive paths could be shared.
-- **Mooncake P2P (#7108).** Per-rank RDMA writes from Megatron to SGLang over Mooncake. This RFC targets
-  vLLM over NIXL and also supports FSDP trainers.
-- **Sparse deltas (``delta_sharded``).** Orthogonal: it shrinks what is sent, not who sends it, and still
-  funnels through rank 0. Combining the two is future work.
-
-## Measured results
-
-B300 nodes, 400 Gb/s RoCE, GPUDirect RDMA, NIXL 1.4.1 (UCX), vLLM 0.24.0, 512 MB buckets.
-
-| Setup | ``nixl`` | ``nccl`` | ``sharded_p2p`` |
-|---|---|---|---|
-| Qwen3-235B-A22B, Megatron TP=4/PP=2/CP=2/EP=8 (16 GPUs) to vLLM TP=16/EP=16 (16 GPUs) | 21.1 s | 21.7 s | **6.35 s** |
-| Same, trainer TP=4/PP=4/CP=2/EP=8 (32 GPUs) | 19.8 s | 21.5 s | **6.36 s** |
-| GRPO, Qwen3-30B-A3B, Megatron TP=4/PP=2/EP=4 to 2 x vLLM TP=4/EP=4 | 9.3 s | 9.4 s | **7.5 s** |
-
-The 235B rows come from a standalone benchmark that checks vLLM's greedy output against reference tokens
-after every sync; they were measured with slice hashing off. The GRPO row is the median ``update_weights`` time over 6 steps of
-``tests/special_e2e/run_v1_separate_async.sh`` on GSM8K, where rollout-vs-trainer log-prob agreement
-matched ``nccl`` and ``nixl``. At 235B the network is far from saturated (~87 GB/s across 16 workers);
-most of the sync is the rollout side loading each bucket into vLLM.
+- **No cross-cluster NCCL/HCCL communicator:** Data movement is purely one-sided ``P2PEngine.read_ranges``
+  over NIXL/UCX (GPU), HIXL (Ascend NPU), or Loopback (CPU CI).
+- **Failure cleanup:** ``CheckpointEngineManager`` races trainer and rollout tasks with
+  ``FIRST_EXCEPTION``, cancels in-flight Ray tasks on failure, and runs bounded ``finalize()`` cleanup
+  (rollout initiators before trainer targets) so transports and staging buffers are not left wedged.
+- **Deterministic non-direct fallback:** On non-direct ``CheckpointEngineWorker`` rollouts (such as
+  SGLang), ``ShardedP2PCheckpointEngine.receive_weights()`` pulls in deterministic canonical order so
+  collective TP weight-update RPCs remain synchronized across ranks.
 
 ## Usage
 
 ```yaml
 actor_rollout_ref:
   rollout:
+    name: vllm
+    mode: async
     checkpoint_engine:
       backend: sharded_p2p
       update_weights_bucket_megabytes: 512
       engine_kwargs:
         sharded_p2p:
-          device: auto             # staging buffers: auto (accelerator, or cpu on Host-RoCE-only backends), cuda, npu, or cpu
-          p2p_backend: auto        # L0 P2P transport: auto (nixl on GPU, hixl on NPU), nixl, hixl, loopback
-          rollout_dtype: bfloat16  # wire dtype of floating-point weights; match the rollout dtype
-          ownership: adapter       # send each rollout worker only what it loads; "all" sends everything
+          publish_mode: stream     # "stream" (windowed streaming READ)
+          device: auto             # "auto" (accelerator HBM, or "cpu" on Host-RoCE-only backends), "cuda", "npu", or "cpu"
+          p2p_backend: auto        # "auto" (nixl on GPU, hixl on NPU), "nixl", "hixl", or "loopback"
+          num_buffers: 2           # staging ring slots per trainer rank
+          ephemeral_buffers: true  # default: true in colocated mode, false in standalone mode
+          box_source: auto         # optional override: "plan_loads", "rank_local_bake", "ownership", or "none"
 ```
 
-It needs a platform P2P transport (``pip install nixl`` on CUDA/ROCm, or CANN ``hixl`` on Ascend NPU) and a
-trainer mode with a separate rollout, such as v1 ``separate_async``.
+Legacy WRITE-mode kwargs (``ownership``, ``rollout_dtype``, ``align``, ``ack_timeout_s``,
+``notif_timeout_s``) are no longer used and raise ``ValueError`` if passed.
 
-## Limitations and roadmap
+## Low-Precision Quantized Weight Sync
 
-- LoRA, quantized rollouts / QAT and vLLM EPLB (redundant/rebalanced experts) are rejected at startup
-  until shard export and dynamic expert ownership support them.
-- Rank-local slices need vLLM with plain bf16, TP>1 and a local checkpoint; quantization, LoRA,
-  speculative decoding and PP fall back to full tensors.
-- Tested with FSDP and Megatron trainers, vLLM rollout and v1 ``separate_async``; SGLang, ``fully_async``
-  and ``one_step_off`` are untested.
-- On small dense models the per-sync overhead dominates and ``nccl`` stays faster; this is not investigated
-  yet.
-- verl CI does not install NIXL/HIXL, so the accelerator tests skip there; planning and end-to-end
-  ``LoopbackEngine`` tests run on CPU CI, and the vLLM bake test runs in the vLLM CI job.
+``ShardSpecHFShardSource`` integrates Stage-1/2 sharded block quantization directly on each trainer
+rank's local HF-mapped shard stream (without trainer-side BF16 ``all_gather``):
+
+- **Formats:** ``MXFP8`` (``1x32`` E8M0), ``MXFP4`` (``1x32`` E8M0, ``pack=2``), ``FP8_BLOCK`` / native
+  ``fp8`` (``128x128`` FP32 scales), and DeepSeek-V4 / V4.1 native mixed ``32x32`` UE8M0 FP8 dense +
+  ``1x32`` E8M0 FP4 routed experts.
+- **Stage-1 rank-local & Stage-2 cross-boundary:** All backends (FSDP2, VeOmni, Megatron) quantize
+  block-aligned shards locally with zero collectives; FSDP2 / VeOmni dense ``Shard(0)`` (including HSDP)
+  also supports cross-boundary 2D FP8 row cuts via a tiny boundary-block ``all_reduce(MAX)`` scheduled in
+  lockstep by ``ExportGroup.collective``.
+- **Rollout ownership & reload:** vLLM workers use ``PlanLoadsSource`` when direct reload is active, and
+  fall back to ``OwnershipFilterBoxSource`` (``box_source: ownership``) under PP>1 / EP>1 for layerwise,
+  ``vllm-ascend``, or unplannable quantized reloads so unowned layers/experts (both weights and scales)
+  pull 0 bytes.
+
+## Limitations
+
+- Requires a platform P2P transport (``pip install nixl`` on CUDA/ROCm, or CANN ``hixl`` on Ascend NPU).
+- EPLB and speculative decoding fall back to unfiltered ``BoxSource()`` loading via ``model.load_weights()``;
+  layerwise and unplannable quantized reloads use ``OwnershipFilterBoxSource`` under PP>1 / EP>1.
+- verl CPU CI runs planning, ``BoxSource``, quantization, and end-to-end ``LoopbackEngine`` tests; vLLM
+  ``BoxSource`` reload tests run in the vLLM CI job.

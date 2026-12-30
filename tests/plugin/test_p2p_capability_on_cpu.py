@@ -2021,3 +2021,38 @@ def test_hixl_default_host_uses_ray_and_env_ip(hixl_env, monkeypatch):
 
     monkeypatch.setenv("VERL_P2P_HOST", "[fdbd:dc61:23:1::99]")
     assert hixl_mod._default_host() == "fdbd:dc61:23:1::99"
+
+
+def test_hixl_warmup_peers_skips_same_npu_ipc(hixl_env, monkeypatch):
+    """warmup_peers() must skip same-physical-NPU IPC peers (0 connect calls) while warming cross-NPU peers."""
+    _fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    _install_fake_npu_ipc(monkeypatch, hixl_mod)
+
+    same_npu_target = _make_ipc_engine(HixlEngine, "target", node="node-a", pid=2001, phy={0: 3})
+    other_npu_target = _make_ipc_engine(HixlEngine, "target", node="node-a", pid=2002, phy={0: 5})
+    initiator = _make_ipc_engine(HixlEngine, "initiator", node="node-a", pid=2000, phy={0: 3})
+    try:
+        m_same = _register_device(same_npu_target, torch.zeros((64,), dtype=torch.uint8), dev_id=0)
+        m_other = _register_device(other_npu_target, torch.zeros((64,), dtype=torch.uint8), dev_id=0)
+        _register_device(initiator, torch.zeros((64,), dtype=torch.uint8), dev_id=0)
+
+        initiator.add_peer(same_npu_target.connect_info())
+        initiator.add_peer(other_npu_target.connect_info())
+
+        connected_peers: list[str] = []
+        orig_connect = initiator.engine.connect
+
+        def _spy_connect(peer, *args, **kwargs):
+            connected_peers.append(peer)
+            return orig_connect(peer, *args, **kwargs)
+
+        initiator.engine.connect = _spy_connect
+        initiator.warmup_peers([m_same.remote_region, m_other.remote_region])
+
+        assert m_same.remote_region.peer not in connected_peers
+        assert connected_peers == [m_other.remote_region.peer]
+    finally:
+        initiator.close()
+        same_npu_target.close()
+        other_npu_target.close()

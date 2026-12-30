@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU end-to-end tests of ``ShardedP2PCheckpointEngine`` over ``LoopbackEngine`` + ZMQ side channel."""
+"""CPU end-to-end tests of unified one-sided READ ``ShardedP2PCheckpointEngine`` over ``LoopbackEngine``."""
 
 from __future__ import annotations
 
@@ -21,47 +21,42 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.checkpoint_engine import (
-    CheckpointEngineRegistry,
-    ShardedP2PCheckpointEngine,
-    sharded_p2p_checkpoint_engine,
+from verl.checkpoint_engine import CheckpointEngineRegistry, ShardedP2PCheckpointEngine
+from verl.checkpoint_engine.sharded_p2p import (
+    BoxSource,
+    Scatter,
+    ScatterTarget,
+    ShardedP2PWeightReceiver,
+    Skip,
+    stream_plan_to_wire,
 )
-from verl.workers.engine.spec import BlockPlacement, IndexedPlacement, ShardSpec
-from verl.workers.rollout.base import RolloutLayout
+from verl.workers.engine.hf_shard import ExportGroup, HFShardMeta, HFShardSource, ShardSpecHFShardSource
+from verl.workers.engine.spec import BlockPlacement, ShardSpec
 
 
 class _FakeFSDPTrainer:
-    """Deterministic Shard(0) + replicated FSDP2-like exporter for multi-rank CPU E2E tests."""
+    """Deterministic Shard(0) + replicated FSDP2-like exporter returning a unified HFShardSource."""
 
-    def __init__(
-        self,
-        full_tensors: dict[str, torch.Tensor],
-        rank: int,
-        world_size: int,
-        model_type: str = "qwen3",
-    ) -> None:
+    def __init__(self, full_tensors: dict[str, torch.Tensor], rank: int, world_size: int) -> None:
         self.full_tensors = full_tensors
         self.rank = rank
         self.world_size = world_size
-        self.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
 
-    def get_per_tensor_param_shard(self):
+    def get_per_tensor_param_shard(self, meta_only: bool = False):
         def _gen():
             for name, full in self.full_tensors.items():
                 if full.ndim >= 1 and full.shape[0] % self.world_size == 0 and full.shape[0] >= self.world_size:
                     rows = full.shape[0] // self.world_size
                     start = self.rank * rows
-                    local = full[start : start + rows].contiguous()
-                    local_shape = (rows, *full.shape[1:])
-                    global_off = (start, *([0] * (full.ndim - 1)))
+                    local = torch.empty(0, dtype=full.dtype) if meta_only else full[start : start + rows].contiguous()
                     place = BlockPlacement(
-                        local_shape=local_shape,
-                        global_offset=global_off,
+                        local_shape=(rows, *full.shape[1:]),
+                        global_offset=(start, *([0] * (full.ndim - 1))),
                         full_shape=tuple(full.shape),
                     )
                     spec = ShardSpec(full_shape=tuple(full.shape), place=place, contributes=True)
                 else:
-                    local = full.contiguous()
+                    local = torch.empty(0, dtype=full.dtype) if meta_only else full.contiguous()
                     place = BlockPlacement(
                         local_shape=tuple(full.shape),
                         global_offset=tuple([0] * full.ndim),
@@ -72,653 +67,585 @@ class _FakeFSDPTrainer:
 
         return _gen(), None
 
+    def get_hf_shard_source(self):
+        return ShardSpecHFShardSource(self, cast_fp32_to=None)
 
-class _FakeMegatronTrainer:
-    """Deterministic Megatron unified ``get_per_tensor_param_shard`` exporter with non-contiguous index runs."""
+
+class _FakeMegatronSource(HFShardSource):
+    """Deterministic Megatron-style column-sharded HFShardSource."""
 
     def __init__(self, full_tensors: dict[str, torch.Tensor], rank: int, world_size: int) -> None:
         self.full_tensors = full_tensors
         self.rank = rank
         self.world_size = world_size
 
-    def get_per_tensor_param_shard(self, with_indices: bool = True):
-        from verl.workers.qat.sharded_quant import index_runs_1d
+    def plan(self) -> list[ExportGroup]:
+        groups: list[ExportGroup] = []
+        for name, full in self.full_tensors.items():
+            if full.ndim == 2 and full.shape[1] % self.world_size == 0:
+                cols = full.shape[1] // self.world_size
+                start = self.rank * cols
+                meta = HFShardMeta(name, tuple(full.shape), full.dtype, (0, start), (full.shape[0], cols))
+            else:
+                meta = HFShardMeta(name, tuple(full.shape), full.dtype, (0,) * full.ndim, tuple(full.shape))
+            groups.append(ExportGroup(src_name=name, metas=(meta,), collective=False))
+        return groups
 
-        def _gen():
-            for name, full in self.full_tensors.items():
-                flat = full.contiguous().view(-1)
-                # Interleaved 8-element blocks per rank to exercise multi-run indexed_writes without
-                # turning every scalar element into an 8-byte-padded staging slice.
-                block = 8
-                n_blocks = flat.numel() // block
-                idx = torch.cat(
-                    [
-                        torch.arange(b * block, (b + 1) * block, dtype=torch.int64)
-                        for b in range(self.rank, n_blocks, self.world_size)
-                    ]
-                )
-                vals = flat.index_select(0, idx).contiguous()
-                runs = index_runs_1d(idx)
-                place = IndexedPlacement(
-                    full_shape=tuple(full.shape),
-                    runs=runs,
-                    indices=idx if with_indices else None,
-                )
-                spec = ShardSpec(full_shape=tuple(full.shape), place=place, contributes=vals.numel() > 0)
-                yield name, vals, spec
-
-        return _gen(), None
+    def iter_shards(self):
+        for name, full in self.full_tensors.items():
+            if full.ndim == 2 and full.shape[1] % self.world_size == 0:
+                cols = full.shape[1] // self.world_size
+                start = self.rank * cols
+                local = full[:, start : start + cols].contiguous()
+                meta = HFShardMeta(name, tuple(full.shape), full.dtype, (0, start), (full.shape[0], cols))
+            else:
+                local = full.contiguous()
+                meta = HFShardMeta(name, tuple(full.shape), full.dtype, (0,) * full.ndim, tuple(full.shape))
+            yield name, local, meta
 
 
-async def _run_sync_round(
-    trainers: list[ShardedP2PCheckpointEngine],
-    trainer_models: list[object],
-    generators: list[ShardedP2PCheckpointEngine],
-    step: int,
-):
-    metas = [t.prepare() for t in trainers] + [g.prepare() for g in generators]
-    tkw, gkw = ShardedP2PCheckpointEngine.build_topology(len(trainers), len(generators), metas)
-    for i, t in enumerate(trainers):
-        t.init_process_group(**{k: v[i] for k, v in tkw.items()})
-    for j, g in enumerate(generators):
-        g.init_process_group(**{k: v[j] for k, v in gkw.items()})
+class _FakeMegatronTrainer:
+    """Deterministic Megatron exporter with column-sharded HF shards."""
 
-    async def _recv_all(gen: ShardedP2PCheckpointEngine) -> dict[str, torch.Tensor]:
-        out: dict[str, torch.Tensor] = {}
-        async for name, w in gen.receive_weights(global_steps=step):
-            out[name] = w.clone()
-        return out
+    def __init__(self, full_tensors: dict[str, torch.Tensor], rank: int, world_size: int) -> None:
+        self.full_tensors = full_tensors
+        self.rank = rank
+        self.world_size = world_size
 
-    send_tasks = [
-        asyncio.create_task(t.send_weights(m, global_steps=step)) for t, m in zip(trainers, trainer_models, strict=True)
-    ]
-    recv_tasks = [asyncio.create_task(_recv_all(g)) for g in generators]
-    all_tasks = [*send_tasks, *recv_tasks]
-    try:
-        results = await asyncio.gather(*all_tasks)
-    finally:
-        for task in all_tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*all_tasks, return_exceptions=True)
-    return results[: len(trainers)], results[len(trainers) :]
+    def get_hf_shard_source(self):
+        return _FakeMegatronSource(self.full_tensors, self.rank, self.world_size)
 
 
-def _make_engines(
+def test_registry_registers_unified_sharded_p2p():
+    assert CheckpointEngineRegistry.get("sharded_p2p") is ShardedP2PCheckpointEngine
+    assert ShardedP2PCheckpointEngine.supports_publish({"publish_mode": "stream"}) is False
+    assert ShardedP2PCheckpointEngine.supports_publish({"publish_mode": "snapshot"}) is False
+
+
+@pytest.mark.parametrize("num_trainers,num_readers", [(2, 1), (2, 3), (3, 2)])
+@pytest.mark.parametrize("bucket_size", [256, 4096])
+@pytest.mark.parametrize("ephemeral_buffers", [False, True])
+def test_stream_read_e2e_fsdp_over_loopback(
     num_trainers: int,
-    num_generators: int,
-    bucket_size: int = 1024,
-    backend_name: str = "sharded_p2p",
-    trainer_extra: dict | None = None,
-    gen_extra: dict | None = None,
+    num_readers: int,
+    bucket_size: int,
+    ephemeral_buffers: bool,
 ):
-    trainers = [
-        CheckpointEngineRegistry.new(
-            backend_name,
+    """Full M-to-N one-sided READ streaming over LoopbackEngine + ZMQ ROUTER/DEALER across 2 steps."""
+    torch.manual_seed(123)
+    full_step1 = {
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(12, 8, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(12, 12, dtype=torch.bfloat16),
+        "model.layers.0.mlp.down_proj.weight": torch.randn(12, 12, dtype=torch.bfloat16),
+        "model.layers.0.input_layernorm.weight": torch.randn(12, dtype=torch.float32),
+        # Oversized tensor > 256 B to exercise geometric splitting across consecutive windows.
+        "model.embed_tokens.weight": torch.randn(24, 16, dtype=torch.bfloat16),
+    }
+    full_step2 = {k: torch.randn_like(v) for k, v in full_step1.items()}
+
+    trainers = [_FakeFSDPTrainer(full_step1, r, num_trainers) for r in range(num_trainers)]
+    all_groups = [t.get_hf_shard_source().plan() for t in trainers]
+    windows = ShardedP2PCheckpointEngine.compile_plan(all_groups, bucket_size=bucket_size, layout_mode="canonical")
+    wire_plan = stream_plan_to_wire(windows)
+
+    trainer_engines = [
+        ShardedP2PCheckpointEngine(
             bucket_size=bucket_size,
             is_master=(r == 0),
             device="cpu",
             p2p_backend="loopback",
-            **(trainer_extra or {}),
+            num_buffers=2,
+            ephemeral_buffers=ephemeral_buffers,
+            timeout=30.0,
         )
         for r in range(num_trainers)
     ]
-    generators = [
-        CheckpointEngineRegistry.new(
-            backend_name,
-            bucket_size=bucket_size,
-            is_master=False,
-            device="cpu",
-            p2p_backend="loopback",
-            **(gen_extra or {}),
-        )
-        for _g in range(num_generators)
+    receivers = [ShardedP2PWeightReceiver() for _ in range(num_readers)]
+    # Persistent per-reader model parameter destinations across RL steps.
+    direct_dsts: list[dict[str, torch.Tensor]] = [
+        {
+            "model.layers.0.self_attn.o_proj.weight": torch.zeros(12, 6, dtype=torch.bfloat16),
+            "model.layers.0.mlp.down_proj.weight": torch.zeros(12, 6, dtype=torch.bfloat16),
+        }
+        for _ in range(num_readers)
     ]
-    return trainers, generators
 
+    async def _run_step(step: int, full_tensors: dict[str, torch.Tensor]) -> None:
+        for r, tr in enumerate(trainers):
+            tr.full_tensors = full_tensors
 
-def test_registry_registration():
-    assert CheckpointEngineRegistry._registry.get("sharded_p2p") is ShardedP2PCheckpointEngine
-    assert "sharded_nixl" not in CheckpointEngineRegistry._registry
+        t_metas = [eng.prepare(rank=r, role="trainer") for r, eng in enumerate(trainer_engines)]
+        r_metas = [
+            rec.prepare(
+                bucket_size=bucket_size,
+                engine_kwargs={
+                    "device": "cpu",
+                    "p2p_backend": "loopback",
+                    "ephemeral_buffers": ephemeral_buffers,
+                    "timeout": 30.0,
+                },
+                reader_index=idx,
+            )
+            for idx, rec in enumerate(receivers)
+        ]
+        peer_rank_map = {m["peer_id"]: idx for idx, m in enumerate(r_metas)}
 
+        for r, eng in enumerate(trainer_engines):
+            eng.init_process_group(
+                rank=r,
+                world_size=num_trainers + num_readers,
+                role="trainer",
+                num_trainers=num_trainers,
+                num_readers=num_readers,
+                windows=windows,
+            )
+        wire_targets = [m.to_wire_dict() for m in t_metas]
+        for rec in receivers:
+            rec.init(target_metas=wire_targets, stream_plan=wire_plan, peer_rank_map=peer_rank_map)
 
-def test_sharded_p2p_multi_trainer_multi_generator_e2e():
-    """2 FSDP trainers -> 3 generators over LoopbackEngine + ZMQ, testing multi-bucket chunking,
-    oversized tensors (> bucket_size), and steady-state caching."""
-    torch.manual_seed(42)
-    full = {
-        "model.embed_tokens.weight": torch.randn(32, 32, dtype=torch.float32),  # 2048 B in bf16 (> 1024 B bucket)
-        "model.layers.0.input_layernorm.weight": torch.randn(32, dtype=torch.bfloat16),  # replicated small
-        "model.layers.0.mlp.up_proj.weight": torch.randn(16, 24, dtype=torch.bfloat16),
-        "lm_head.weight": torch.randn(20, 32, dtype=torch.bfloat16),  # 1280 B (> 1024 B bucket)
-    }
-    expected = {k: (v.to(torch.bfloat16) if v.is_floating_point() else v) for k, v in full.items()}
+        # Each reader requests a different TP slice of o_proj and down_proj + skips embed on odd readers!
+        received_fallbacks: list[dict[str, torch.Tensor]] = [{} for _ in range(num_readers)]
 
-    trainers, gens = _make_engines(
-        num_trainers=2,
-        num_generators=3,
-        bucket_size=1024,
-        trainer_extra={"align": 64},
-        gen_extra={"align": 64},
-    )
-    models = [_FakeFSDPTrainer(full, r, 2) for r in range(2)]
+        def _make_box_source(idx: int):
+            col_start = 0 if idx % 2 == 0 else 6
+
+            def _factory(shapes, dtypes, prefer):
+                src = BoxSource()
+                src.name = f"tp_test_{idx}"
+                src.plans["model.layers.0.self_attn.o_proj.weight"] = Scatter(
+                    targets=(
+                        ScatterTarget(
+                            ((0, col_start), (12, 6)), direct_dsts[idx]["model.layers.0.self_attn.o_proj.weight"]
+                        ),
+                    )
+                )
+                src.plans["model.layers.0.mlp.down_proj.weight"] = Scatter(
+                    targets=(
+                        ScatterTarget(
+                            ((0, col_start), (12, 6)), direct_dsts[idx]["model.layers.0.mlp.down_proj.weight"]
+                        ),
+                    )
+                )
+                if idx % 2 == 1:
+                    src.plans["model.embed_tokens.weight"] = Skip()
+                return src
+
+            return _factory
+
+        async def _run_reader(idx: int) -> dict:
+            return await asyncio.to_thread(
+                receivers[idx].apply,
+                device="cpu",
+                on_fallback=lambda batch: received_fallbacks[idx].update({n: t.clone() for n, t in batch}),
+                make_box_source=_make_box_source(idx),
+                session_id=step,
+            )
+
+        send_coros = [eng.send_weights(trainers[r], global_steps=step) for r, eng in enumerate(trainer_engines)]
+        recv_coros = [_run_reader(idx) for idx in range(num_readers)]
+        trainer_metrics, reader_metrics = await asyncio.gather(
+            asyncio.gather(*send_coros),
+            asyncio.gather(*recv_coros),
+        )
+
+        for tm in trainer_metrics:
+            assert tm["windows"] == len(windows)
+        for rm in reader_metrics:
+            assert rm["boxed_names"] == 2
+
+        for idx in range(num_readers):
+            col_start = 0 if idx % 2 == 0 else 6
+            assert torch.equal(
+                direct_dsts[idx]["model.layers.0.self_attn.o_proj.weight"],
+                full_tensors["model.layers.0.self_attn.o_proj.weight"][:, col_start : col_start + 6],
+            )
+            assert torch.equal(
+                direct_dsts[idx]["model.layers.0.mlp.down_proj.weight"],
+                full_tensors["model.layers.0.mlp.down_proj.weight"][:, col_start : col_start + 6],
+            )
+            assert torch.equal(
+                received_fallbacks[idx]["model.layers.0.self_attn.q_proj.weight"],
+                full_tensors["model.layers.0.self_attn.q_proj.weight"],
+            )
+            assert torch.equal(
+                received_fallbacks[idx]["model.layers.0.input_layernorm.weight"],
+                full_tensors["model.layers.0.input_layernorm.weight"],
+            )
+            if idx % 2 == 1:
+                assert "model.embed_tokens.weight" not in received_fallbacks[idx]
+            else:
+                assert torch.equal(
+                    received_fallbacks[idx]["model.embed_tokens.weight"],
+                    full_tensors["model.embed_tokens.weight"],
+                )
+
+        for eng in trainer_engines:
+            eng.finalize()
+        for rec in receivers:
+            rec.finalize()
+
     try:
-        all_metrics = []
-        for step in (1, 2, 3):
-            t_res, g_res = asyncio.run(_run_sync_round(trainers, models, gens, step=step))
-            assert t_res[0] is not None and t_res[1] is None
-            all_metrics.append(t_res[0])
-            for g_out in g_res:
-                assert set(g_out) == set(expected)
-                for k, exp in expected.items():
-                    assert torch.equal(g_out[k], exp), f"mismatch at {k} step={step}"
-        # Steady-state sync sends drastically fewer metadata bytes than first sync.
-        assert all_metrics[-1]["checkpoint_engine/metadata_bytes"] < all_metrics[0]["checkpoint_engine/metadata_bytes"]
+        asyncio.run(_run_step(1, full_step1))
+        asyncio.run(_run_step(2, full_step2))
     finally:
-        for e in [*trainers, *gens]:
-            e.close()
+        for eng in trainer_engines:
+            eng.close()
+        for rec in receivers:
+            rec.close()
 
 
-@pytest.mark.parametrize("num_trainers", [1, 2])
-def test_sharded_p2p_rank_local_tp2_and_buffer_growth(num_trainers: int):
-    """``rank_local_named_tensors`` slices each tensor to the generator's TP=2 box; with 1 trainer,
-    packing both TP boxes into one bucket grows the trainer's staging buffers dynamically."""
+def test_stream_read_megatron_and_ce_worker_receive_weights():
+    """Megatron column-sharded exporter + legacy CheckpointEngine.receive_weights() generator path."""
     torch.manual_seed(7)
     full = {
-        "model.layers.0.self_attn.q_proj.weight": torch.randn(32, 32, dtype=torch.bfloat16),  # row-sharded TP
-        "model.layers.0.self_attn.o_proj.weight": torch.randn(32, 32, dtype=torch.bfloat16),  # col-sharded TP
-        "model.layers.0.input_layernorm.weight": torch.randn(32, dtype=torch.bfloat16),  # unsliced
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(8, 12, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(8, 12, dtype=torch.bfloat16),
+        "model.layers.0.norm.weight": torch.randn(8, dtype=torch.float32),
     }
-    trainers, gens = _make_engines(
-        num_trainers=num_trainers,
-        num_generators=2,
-        bucket_size=2048,
-        trainer_extra={"align": 64},
-        gen_extra={"align": 64},
+    trainers = [_FakeMegatronTrainer(full, r, 2) for r in range(2)]
+    windows = ShardedP2PCheckpointEngine.compile_plan(
+        [t.get_hf_shard_source().plan() for t in trainers],
+        bucket_size=512,
+        layout_mode="canonical",
     )
-    for tp_rank, g in enumerate(gens):
-        slices = {
-            "model.layers.0.self_attn.q_proj.weight": {
-                "full_shape": [32, 32],
-                "box": [[tp_rank * 16, 16], [0, 32]],
-            },
-            "model.layers.0.self_attn.o_proj.weight": {
-                "full_shape": [32, 32],
-                "box": [[0, 32], [tp_rank * 16, 16]],
-            },
-        }
-        g.set_rollout_layout(
-            RolloutLayout(
-                tp_size=2,
-                tp_rank=tp_rank,
-                wire_formats=["named_tensors", "rank_local_named_tensors"],
-                slices=slices,
-            )
-        )
-    models = [_FakeFSDPTrainer(full, r, num_trainers) for r in range(num_trainers)]
-    try:
-        for step in (1, 2):
-            t_res, g_res = asyncio.run(_run_sync_round(trainers, models, gens, step=step))
-            assert t_res[0]["checkpoint_engine/rank_local"] == 1.0
-            for tp_rank, g_out in enumerate(g_res):
-                assert torch.equal(
-                    g_out["model.layers.0.self_attn.q_proj.weight"],
-                    full["model.layers.0.self_attn.q_proj.weight"][tp_rank * 16 : (tp_rank + 1) * 16, :],
-                )
-                assert torch.equal(
-                    g_out["model.layers.0.self_attn.o_proj.weight"],
-                    full["model.layers.0.self_attn.o_proj.weight"][:, tp_rank * 16 : (tp_rank + 1) * 16],
-                )
-                assert torch.equal(
-                    g_out["model.layers.0.input_layernorm.weight"],
-                    full["model.layers.0.input_layernorm.weight"],
-                )
-        if num_trainers == 1:
-            assert trainers[0].bufs[0].numel() >= 2048
-    finally:
-        for e in [*trainers, *gens]:
-            e.close()
 
-
-def test_sharded_p2p_moe_ep_ownership_and_megatron_hf_export():
-    """FSDP fused MoE expansion + EP=2 ownership filtering, plus Megatron indexed HF-shard export."""
-    torch.manual_seed(19)
-    # 4 experts: gate_up_proj fused shape [4, 16, 8] -> transposed/unfused per expert by qwen3_moe rule
-    gate_up = torch.randn(4, 8, 16, dtype=torch.bfloat16)
-    down = torch.randn(4, 16, 8, dtype=torch.bfloat16)
-    norm = torch.randn(8, dtype=torch.bfloat16)
-    full_moe = {
-        "model.layers.0.input_layernorm.weight": norm,
-        "model.layers.0.mlp.experts.gate_up_proj": gate_up,
-        "model.layers.0.mlp.experts.down_proj": down,
-    }
-    trainers, gens = _make_engines(num_trainers=2, num_generators=2, bucket_size=4096)
-    for ep_rank, g in enumerate(gens):
-        g.set_rollout_layout(
-            RolloutLayout(
-                ep_size=2,
-                ep_rank=ep_rank,
-                local_experts={0: [ep_rank * 2, ep_rank * 2 + 1]},
-            )
-        )
-    models = [_FakeFSDPTrainer(full_moe, r, 2, model_type="qwen3_moe") for r in range(2)]
-    try:
-        _t_res, g_res = asyncio.run(_run_sync_round(trainers, models, gens, step=1))
-        for ep_rank, g_out in enumerate(g_res):
-            owned = {ep_rank * 2, ep_rank * 2 + 1}
-            assert "model.layers.0.input_layernorm.weight" in g_out
-            for e_idx in range(4):
-                k_gu = f"model.layers.0.mlp.experts.{e_idx}.gate_proj.weight"
-                if e_idx in owned:
-                    assert k_gu in g_out
-                else:
-                    assert k_gu not in g_out
-    finally:
-        for e in [*trainers, *gens]:
-            e.close()
-
-    # Megatron indexed HF shard export
-    mt_full = {
-        "model.layers.0.mlp.gate_proj.weight": torch.randn(16, 16, dtype=torch.bfloat16),
-        "model.layers.0.input_layernorm.weight": torch.randn(16, dtype=torch.bfloat16),
-    }
-    mt_trainers, mt_gens = _make_engines(num_trainers=2, num_generators=2, bucket_size=512)
-    mt_models = [_FakeMegatronTrainer(mt_full, r, 2) for r in range(2)]
-    try:
-        for step in (1, 2):
-            _t_res, g_res = asyncio.run(_run_sync_round(mt_trainers, mt_models, mt_gens, step=step))
-            for g_out in g_res:
-                for k, exp in mt_full.items():
-                    assert torch.equal(g_out[k], exp)
-    finally:
-        for e in [*mt_trainers, *mt_gens]:
-            e.close()
-
-
-def test_sharded_p2p_fixed_size_notifications(monkeypatch):
-    """Many indexed writes still need only one completion header per bucket and no wire tables."""
-    channel = sharded_p2p_checkpoint_engine._ZmqSideChannel
-    route = channel._route_packet
-    notifications, plans = [], []
-
-    def record_packet(self, packet):
-        _, kind, body = packet
-        if kind == "notif" and body.startswith(b"SNX"):
-            notifications.append(body)
-        if kind == "msg" and body["type"] == "plan":
-            plans.append(body)
-        route(self, packet)
-
-    monkeypatch.setattr(channel, "_route_packet", record_packet)
-    full = {"model.layers.0.w": torch.randn(32, 16, dtype=torch.bfloat16)}
-    trainers, gens = _make_engines(2, 1, bucket_size=256)
-    models = [_FakeMegatronTrainer(full, r, 2) for r in range(2)]
-    try:
-        for step in (1, 2):
-            _, received = asyncio.run(_run_sync_round(trainers, models, gens, step=step))
-            assert torch.equal(received[0]["model.layers.0.w"], full["model.layers.0.w"])
-        assert len(plans) == 2  # one per trainer on the first sync only
-        assert all(set(p) == {"type", "sync", "plan_key"} for p in plans)
-        assert len(notifications) == 2 * 2 * 4  # steps * trainers * buckets
-        assert all(len(n) == 3 + 8 + 4 + 4 for n in notifications)  # SNX + sync + bucket + rank
-    finally:
-        for e in [*trainers, *gens]:
-            e.close()
-
-
-def test_sharded_p2p_write_failure_does_not_send_snx(monkeypatch):
-    """A failed WRITE must raise without sending SNX."""
-    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
-
-    async def fail_write(self, mem, region, ranges):
-        raise RuntimeError("injected P2P WRITE failure")
-
-    def unexpected_notification(self, peer_id, payload):
-        pytest.fail(f"unexpected notification after a failed WRITE: {payload!r}")
-
-    torch.manual_seed(99)
-    full = {"model.layers.0.w": torch.randn(16, 16, dtype=torch.bfloat16)}
-    options = {"ack_timeout_s": 2, "notif_timeout_s": 2}
-    trainers, gens = _make_engines(1, 1, trainer_extra=options, gen_extra=options)
-    models = [_FakeFSDPTrainer(full, 0, 1)]
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(LoopbackEngine, "write_ranges", fail_write)
-            patch.setattr(sharded_p2p_checkpoint_engine._ZmqSideChannel, "send_notif", unexpected_notification)
-            with pytest.raises(RuntimeError, match="injected P2P WRITE failure"):
-                asyncio.run(_run_sync_round(trainers, models, gens, step=1))
-    finally:
-        for e in [*trainers, *gens]:
-            e.close()
-
-
-def test_sharded_p2p_uses_remote_region_peer_and_platform_device_alloc(monkeypatch):
-    """Engines without a ``.name`` attribute (like ``HixlEngine``) derive ``peer_id`` from
-    ``mem.remote_region.peer``, and non-CUDA accelerator staging delegates to ``alloc_p2p_device``."""
-    from verl.plugin.platform.p2p import P2PEngine
-    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
-
-    class _EndpointOnlyEngine(P2PEngine):
-        """Strict ``P2PEngine`` wrapper exposing only the abstract contract (no ``.name``)."""
-
-        def __init__(self) -> None:
-            super().__init__(role="target", device="cpu")
-            self._inner = LoopbackEngine(role="target", device="cpu")
-
-        def register(self, tensor):
-            return self._inner.register(tensor)
-
-        def unregister(self, mem):
-            self._inner.unregister(mem)
-
-        def connect_info(self):
-            return self._inner.connect_info()
-
-        def add_peer(self, info):
-            return self._inner.add_peer(info)
-
-        def invalidate_peer(self, peer):
-            self._inner.invalidate_peer(peer)
-
-        async def read_ranges(self, mem, region, ranges):
-            await self._inner.read_ranges(mem, region, ranges)
-
-        async def write_ranges(self, mem, region, ranges):
-            await self._inner.write_ranges(mem, region, ranges)
-
-        def quiesce(self, timeout=60.0):
-            self._inner.quiesce(timeout)
-
-        def close(self):
-            self._inner.close()
-
-    alloc_calls: list[int] = []
-
-    class _FakeNpuPlatform:
-        device_name = "npu"
-        vendor_name = "huawei"
-
-        def is_available(self) -> bool:
-            return False
-
-        def alloc_p2p_device(self, nbytes: int) -> torch.Tensor:
-            alloc_calls.append(nbytes)
-            return torch.empty(nbytes, dtype=torch.uint8, device="cpu")
-
-    import verl.checkpoint_engine.sharded_p2p_checkpoint_engine as mod
-
-    monkeypatch.setattr(mod, "get_platform", lambda: _FakeNpuPlatform())
-
-    torch.manual_seed(123)
-    full = {"model.layers.0.w": torch.randn(16, 16, dtype=torch.bfloat16)}
-    trainers = [
-        ShardedP2PCheckpointEngine(
-            bucket_size=1024,
-            is_master=True,
-            device="npu",
-            p2p_backend="loopback",
-            engine_factory=_EndpointOnlyEngine,
-        )
+    t_engines = [
+        ShardedP2PCheckpointEngine(bucket_size=512, is_master=(r == 0), device="cpu", p2p_backend="loopback")
+        for r in range(2)
     ]
-    gens = [
-        ShardedP2PCheckpointEngine(
-            bucket_size=1024,
-            is_master=False,
-            device="npu",
-            p2p_backend="loopback",
-            engine_factory=_EndpointOnlyEngine,
-        )
-    ]
-    try:
-        _t_res, g_res = asyncio.run(_run_sync_round(trainers, [_FakeFSDPTrainer(full, 0, 1)], gens, step=1))
-        assert torch.equal(g_res[0]["model.layers.0.w"], full["model.layers.0.w"])
-        assert alloc_calls == [1024, 1024, 1024, 1024]
-    finally:
-        for e in [*trainers, *gens]:
-            e.close()
-
-
-def test_sharded_p2p_auto_device_switches_to_host_for_host_roce_only(monkeypatch):
-    """When ``device='auto'`` on a Host-RoCE-only backend (e.g. Ascend 950PR), staging automatically
-    switches to ``platform.alloc_pinned_host()``; explicit ``device='npu'`` is not silently overridden."""
-    from verl.plugin.platform.p2p import P2PEngine
-    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
-    from verl.utils.distributed.device import AscendHardwareVersion
-
-    class _HostRoceOnlyEngine(P2PEngine):
-        def __init__(self, *, flag_host_only: bool = True) -> None:
-            super().__init__(role="target", device="npu")
-            self._inner = LoopbackEngine(role="target", device="cpu")
-            self._host_roce_only = flag_host_only
-
-        def register(self, tensor):
-            if getattr(tensor, "_fake_npu_device", False):
-                raise RuntimeError("HIXL Host RoCE mode does not support Device HBM registration")
-            return self._inner.register(tensor)
-
-        def unregister(self, mem):
-            self._inner.unregister(mem)
-
-        def connect_info(self):
-            return self._inner.connect_info()
-
-        def add_peer(self, info):
-            return self._inner.add_peer(info)
-
-        def invalidate_peer(self, peer):
-            self._inner.invalidate_peer(peer)
-
-        async def read_ranges(self, mem, region, ranges):
-            await self._inner.read_ranges(mem, region, ranges)
-
-        async def write_ranges(self, mem, region, ranges):
-            await self._inner.write_ranges(mem, region, ranges)
-
-        def quiesce(self, timeout=60.0):
-            self._inner.quiesce(timeout)
-
-        def close(self):
-            self._inner.close()
-
-    host_alloc_calls: list[int] = []
-    dev_alloc_calls: list[int] = []
-
-    class _FakeA5Platform:
-        device_name = "npu"
-        vendor_name = "huawei"
-
-        def is_available(self) -> bool:
-            return True
-
-        def current_device(self) -> int:
-            return 0
-
-        def synchronize(self) -> None:
-            pass
-
-        def alloc_pinned_host(self, nbytes: int) -> torch.Tensor:
-            host_alloc_calls.append(nbytes)
-            return torch.empty(nbytes, dtype=torch.uint8, device="cpu")
-
-        def alloc_p2p_device(self, nbytes: int) -> torch.Tensor:
-            dev_alloc_calls.append(nbytes)
-            t = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
-            t._fake_npu_device = True
-            return t
-
-    import verl.checkpoint_engine.sharded_p2p_checkpoint_engine as mod
-
-    orig_zeros = torch.zeros
-
-    def _safe_zeros(*args, **kwargs):
-        if isinstance(kwargs.get("device"), str) and kwargs["device"].startswith("npu"):
-            kwargs = {**kwargs, "device": "cpu"}
-        return orig_zeros(*args, **kwargs)
-
-    monkeypatch.setattr(mod, "get_platform", lambda: _FakeA5Platform())
-    monkeypatch.setattr(mod.torch, "zeros", _safe_zeros)
-
-    # 1. device="auto" with _host_roce_only=True selects host staging directly without trying device HBM.
-    torch.manual_seed(321)
-    full = {"model.layers.0.w": torch.randn(16, 16, dtype=torch.bfloat16)}
-    trainers = [
-        ShardedP2PCheckpointEngine(
-            bucket_size=1024,
-            is_master=True,
-            device="auto",
-            p2p_backend="auto",
-            engine_factory=lambda: _HostRoceOnlyEngine(flag_host_only=True),
-        )
-    ]
-    gens = [
-        ShardedP2PCheckpointEngine(
-            bucket_size=1024,
-            is_master=False,
-            device="auto",
-            p2p_backend="auto",
-            engine_factory=lambda: _HostRoceOnlyEngine(flag_host_only=True),
-        )
-    ]
-    try:
-        _t_res, g_res = asyncio.run(_run_sync_round(trainers, [_FakeFSDPTrainer(full, 0, 1)], gens, step=1))
-        assert torch.equal(g_res[0]["model.layers.0.w"], full["model.layers.0.w"])
-        assert trainers[0].device == "cpu" and gens[0].device == "cpu"
-        assert dev_alloc_calls == []
-        assert host_alloc_calls == [1024, 1024, 1024, 1024]
-    finally:
-        for e in [*trainers, *gens]:
-            e.close()
-
-    # 2. device="auto" on A5 when Host RoCE is configured externally (e.g. GlobalResourceConfig, _host_roce_only=False)
-    #    falls back cleanly on first device registration failure.
-    host_alloc_calls.clear()
-    dev_alloc_calls.clear()
-    monkeypatch.setattr("verl.utils.distributed.device.get_npu_hardware_version", lambda: AscendHardwareVersion.A5)
-    eng_fallback = ShardedP2PCheckpointEngine(
-        bucket_size=1024,
-        is_master=True,
-        device="auto",
-        p2p_backend="auto",
-        engine_factory=lambda: _HostRoceOnlyEngine(flag_host_only=False),
-    )
-    try:
-        eng_fallback.prepare()
-        assert eng_fallback.device == "cpu"
-        assert dev_alloc_calls == [1024]
-        assert host_alloc_calls == [1024, 1024]
-    finally:
-        eng_fallback.close()
-
-    # 3. Explicit device="npu" must NOT silently fall back to CPU host staging.
-    host_alloc_calls.clear()
-    dev_alloc_calls.clear()
-    eng_explicit = ShardedP2PCheckpointEngine(
-        bucket_size=1024,
-        is_master=True,
-        device="npu",
-        p2p_backend="auto",
-        engine_factory=lambda: _HostRoceOnlyEngine(flag_host_only=True),
-    )
-    try:
-        with pytest.raises(RuntimeError, match="Host RoCE"):
-            eng_explicit.prepare()
-        assert eng_explicit.device == "npu"
-        assert dev_alloc_calls == [1024]
-        assert host_alloc_calls == []
-    finally:
-        eng_explicit.close()
-
-
-def test_resolve_zmq_bind_ip_falls_back_to_p2p_host(monkeypatch):
-    import ray
-
-    from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import _resolve_zmq_bind_ip
-
-    monkeypatch.delenv("VERL_ZMQ_IP", raising=False)
-    monkeypatch.setenv("VERL_P2P_HOST", "[10.20.30.40]")
-    assert _resolve_zmq_bind_ip() == "10.20.30.40"
-
-    # Ray node IP takes precedence over VERL_P2P_HOST, while VERL_ZMQ_IP overrides both.
-    monkeypatch.setattr(ray, "is_initialized", lambda: True)
-    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "10.10.0.2")
-    assert _resolve_zmq_bind_ip() == "10.10.0.2"
-
-    monkeypatch.setenv("VERL_ZMQ_IP", "10.99.0.1")
-    assert _resolve_zmq_bind_ip() == "10.99.0.1"
-
-
-def test_wait_xfers_done_cancels_sibling_tasks_on_error():
-    ce = ShardedP2PCheckpointEngine(bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback")
+    r_engine = ShardedP2PCheckpointEngine(bucket_size=512, is_master=False, device="cpu", p2p_backend="loopback")
 
     async def _run():
-        sibling_cancelled = False
+        t_metas = [eng.prepare(rank=r, role="trainer") for r, eng in enumerate(t_engines)]
+        r_meta = r_engine.prepare(rank=0, role="rollout")
+        actor_kw, rollout_kw = ShardedP2PCheckpointEngine.build_topology(2, 1, [*t_metas, r_meta], windows=windows)
+        for r, eng in enumerate(t_engines):
+            eng.init_process_group(**{k: v[r] for k, v in actor_kw.items()})
+        r_engine.init_process_group(**{k: v[0] for k, v in rollout_kw.items()})
 
-        async def _slow_sibling():
-            nonlocal sibling_cancelled
-            try:
-                await asyncio.sleep(60)
-            except asyncio.CancelledError:
-                sibling_cancelled = True
-                raise
+        got: dict[str, torch.Tensor] = {}
 
-        async def _failing_peer():
-            await asyncio.sleep(0.01)
-            raise RuntimeError("peer write failed")
+        async def _consume():
+            async for name, tensor in r_engine.receive_weights(global_steps=1):
+                got[name] = tensor.clone()
 
-        ce._inflight[0] = [asyncio.create_task(_slow_sibling()), asyncio.create_task(_failing_peer())]
-        with pytest.raises(RuntimeError, match="peer write failed"):
-            await ce._wait_xfers_done(0, timeout=5.0)
-        assert sibling_cancelled is True
-        assert 0 not in ce._inflight
+        await asyncio.gather(
+            *(eng.send_weights(trainers[r], global_steps=1) for r, eng in enumerate(t_engines)),
+            _consume(),
+        )
+        for name, expected in full.items():
+            assert torch.equal(got[name], expected)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        for eng in t_engines:
+            eng.close()
+        r_engine.close()
+
+
+@pytest.mark.parametrize("model", [{"lora_rank": 8}, {"lora_rank": 8, "lora": {"merge": True}}, {"lora": {"rank": 8}}])
+def test_sharded_p2p_rejects_lora_at_config_validation(model, monkeypatch):
+    """validate_config rejects LoRA with sharded_p2p while other backends accept it."""
+    from omegaconf import OmegaConf
+
+    from verl.trainer.utils import config as config_mod
+
+    monkeypatch.setattr(config_mod, "omega_conf_to_dataclass", lambda cfg: SimpleNamespace(validate=lambda *a: None))
+
+    def _validate(backend):
+        rollout = {"name": "sglang", "val_kwargs": {"do_sample": False}, "checkpoint_engine": {"backend": backend}}
+        cfg = OmegaConf.create(
+            {
+                "data": {"train_batch_size": 4},
+                "algorithm": {},
+                "trainer": {"n_gpus_per_node": 1, "nnodes": 1},
+                "actor_rollout_ref": {
+                    "actor": {"use_dynamic_bsz": True, "policy_loss": {}},
+                    "model": model,
+                    "rollout": rollout,
+                },
+            }
+        )
+        config_mod.validate_config(cfg, use_reference_policy=False, use_critic=False)
+
+    _validate("nixl")
+    with pytest.raises(NotImplementedError, match="LoRA"):
+        _validate("sharded_p2p")
+
+
+def test_fsdp_shard_export_rejects_lora():
+    """FSDPEngine.get_per_tensor_param_shard rejects a LoRA actor even when validate_config is skipped."""
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+
+    with pytest.raises(NotImplementedError, match="LoRA"):
+        FSDPEngine.get_per_tensor_param_shard(SimpleNamespace(_is_lora=True))
+
+
+def test_stream_publisher_empty_collective_lockstep_and_gpt_oss_preserve_fused():
+    """Empty collective groups advance in lockstep and gpt_oss preserve_fused=True survives full wire round-trip."""
+    from verl.workers.engine.hf_shard import ExportGroup, HFShardMeta, HFShardSource
+
+    gu_name = "model.layers.0.mlp.experts.gate_up_proj"
+    dn_name = "model.layers.0.mlp.experts.down_proj"
+    # Interleaved gpt_oss shapes [E, H, 2I] and [E, I, H] that moe.expand_shapes would reject if unstack_moe=True.
+    gu = torch.arange(2 * 4 * 6, dtype=torch.bfloat16).reshape(2, 4, 6)
+    dn = torch.arange(2 * 3 * 4, dtype=torch.bfloat16).reshape(2, 3, 4)
+    collective_events: list[tuple[int, str]] = []
+    drained: list[int] = []
+
+    class _MockSource(HFShardSource):
+        def __init__(self, rank: int):
+            self.rank = rank
+
+        def plan(self):
+            if self.rank == 0:
+                return [
+                    ExportGroup(
+                        "etp_coll", (HFShardMeta(gu_name, gu.shape, gu.dtype, (0, 0, 0), gu.shape, True),), True
+                    ),
+                    ExportGroup("tail_empty", (), False),
+                ]
+            return [
+                ExportGroup("etp_coll", (), True),
+                ExportGroup("dn_grp", (HFShardMeta(dn_name, dn.shape, dn.dtype, (0, 0, 0), dn.shape, True),), False),
+                ExportGroup("tail_empty", (), False),
+            ]
+
+        def iter_groups(self):
+            if self.rank == 0:
+                collective_events.append((0, "etp_coll"))
+                yield "etp_coll", ((gu_name, gu, HFShardMeta(gu_name, gu.shape, gu.dtype, (0, 0, 0), gu.shape, True)),)
+                yield "tail_empty", ()
+                drained.append(0)
+            else:
+                collective_events.append((1, "etp_coll"))
+                yield "etp_coll", ()
+                yield "dn_grp", ((dn_name, dn, HFShardMeta(dn_name, dn.shape, dn.dtype, (0, 0, 0), dn.shape, True)),)
+                yield "tail_empty", ()
+                drained.append(1)
+
+        def iter_shards(self):
+            for _gid, shards in self.iter_groups():
+                yield from shards
+
+    sources = [_MockSource(0), _MockSource(1)]
+    windows = ShardedP2PCheckpointEngine.compile_plan([s.plan() for s in sources], bucket_size=1024)
+    t_engines = [
+        ShardedP2PCheckpointEngine(bucket_size=1024, is_master=(r == 0), device="cpu", p2p_backend="loopback")
+        for r in range(2)
+    ]
+    r_engine = ShardedP2PCheckpointEngine(bucket_size=1024, is_master=False, device="cpu", p2p_backend="loopback")
+
+    async def _run():
+        t_metas = [eng.prepare(rank=r, role="trainer") for r, eng in enumerate(t_engines)]
+        r_meta = r_engine.prepare(rank=0, role="rollout")
+        actor_kw, rollout_kw = ShardedP2PCheckpointEngine.build_topology(2, 1, [*t_metas, r_meta], windows=windows)
+        for r, eng in enumerate(t_engines):
+            eng.init_process_group(**{k: v[r] for k, v in actor_kw.items()})
+        r_engine.init_process_group(**{k: v[0] for k, v in rollout_kw.items()})
+        # tensor_metas() must preserve gpt_oss fused shapes without raising ValueError.
+        metas = r_engine._ensure_puller().tensor_metas()
+        assert metas[gu_name] == (gu.shape, gu.dtype)
+        assert metas[dn_name] == (dn.shape, dn.dtype)
+
+        got: dict[str, torch.Tensor] = {}
+
+        async def _consume():
+            async for name, tensor in r_engine.receive_weights(global_steps=1):
+                got[name] = tensor.clone()
+
+        await asyncio.gather(
+            *(eng.send_weights(sources[r], global_steps=1) for r, eng in enumerate(t_engines)),
+            _consume(),
+        )
+        assert torch.equal(got[gu_name], gu)
+        assert torch.equal(got[dn_name], dn)
+        assert set(collective_events) == {(0, "etp_coll"), (1, "etp_coll")}
+        assert set(drained) == {0, 1}
+
+    try:
+        asyncio.run(_run())
+    finally:
+        for eng in t_engines:
+            eng.close()
+        r_engine.close()
+
+
+def test_host_roce_env_and_auto_device_registration_fallback(monkeypatch):
+    """VERL_P2P_HIXL_HOST_ONLY=1 resolves to cpu, and auto-device rolls back & retries on cpu on register error."""
+    from verl.checkpoint_engine.sharded_p2p import publisher as pub_mod
+    from verl.checkpoint_engine.sharded_p2p import transport as transport_mod
+
+    monkeypatch.setenv("VERL_P2P_HIXL_HOST_ONLY", "1")
+    assert transport_mod.resolve_staging_device("auto", publish_mode="stream") == "cpu"
+    monkeypatch.delenv("VERL_P2P_HIXL_HOST_ONLY")
+
+    unregistered: list[object] = []
+    created_devices: list[str] = []
+
+    class _FlakyP2P:
+        def __init__(self, device: str):
+            self.device = device
+            self.count = 0
+
+        def register(self, buf):
+            self.count += 1
+            if self.device != "cpu" and self.count == 2:
+                raise RuntimeError("device HBM RDMA unsupported")
+            return SimpleNamespace(id=f"{self.device}-{self.count}", remote_region=None)
+
+        def unregister(self, mem):
+            unregistered.append(mem.id)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pub_mod, "resolve_staging_device", lambda dev, publish_mode="stream": "cuda")
+    monkeypatch.setattr(pub_mod, "allocate_buffer", lambda nbytes, device: torch.empty(nbytes, dtype=torch.uint8))
+    monkeypatch.setattr(
+        pub_mod,
+        "create_p2p_engine",
+        lambda *, role, device, p2p_backend="auto", **kw: (created_devices.append(device) or _FlakyP2P(device)),
+    )
+
+    pub = pub_mod.StreamPublisher(bucket_size=256, num_buffers=2, device="auto", p2p_backend="loopback")
+    try:
+        pub._ensure_ring()
+        assert created_devices == ["cuda", "cpu"]
+        assert unregistered == ["cuda-1"]
+        assert pub.device == "cpu"
+        assert len(pub._mems) == 2
+    finally:
+        pub.close()
+
+
+def test_gather_fail_fast_and_receive_weights_early_close():
+    """gather_fail_fast cancels & awaits siblings; receive_weights cancels producer cleanly on early exit."""
+    from verl.checkpoint_engine.sharded_p2p.flow import gather_fail_fast
+
+    cancelled = False
+
+    async def _slow():
+        nonlocal cancelled
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    async def _boom():
+        await asyncio.sleep(0.01)
+        raise RuntimeError("boom")
+
+    async def _run():
+        with pytest.raises(RuntimeError, match="boom"):
+            await gather_fail_fast([_slow(), _boom()])
+        assert cancelled is True
 
     asyncio.run(_run())
 
 
-def test_ephemeral_buffers_and_peer_reregistration_across_steps():
-    """ephemeral_buffers releases on finalize(), reallocates on prepare(), and re-adds invalidated peers."""
-    torch.manual_seed(99)
-    full = {"model.w": torch.randn(16, 16, dtype=torch.bfloat16)}
-    t = ShardedP2PCheckpointEngine(
-        bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+def test_plan_id_compression_rank_slicing_and_receiver_cache_e2e():
+    """Compressed wire plan + rank-sliced trainer windows + Step-2 plan_id cache hit & mismatch guard."""
+    from verl.checkpoint_engine.sharded_p2p import (
+        compress_stream_plan_wire,
+        slice_windows_for_rank,
+        stream_plan_from_wire,
     )
-    g = ShardedP2PCheckpointEngine(
-        bucket_size=1024, is_master=False, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+
+    torch.manual_seed(31)
+    full1 = {
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(8, 12, dtype=torch.bfloat16),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(8, 12, dtype=torch.bfloat16),
+    }
+    full2 = {k: torch.randn_like(v) for k, v in full1.items()}
+    trainers = [_FakeFSDPTrainer(full1, r, 2) for r in range(2)]
+    windows = ShardedP2PCheckpointEngine.compile_plan(
+        [t.get_hf_shard_source().plan() for t in trainers],
+        bucket_size=256,
+        layout_mode="canonical",
     )
+    raw_wire = stream_plan_to_wire(windows)
+    plan_id, comp_wire = compress_stream_plan_wire(raw_wire)
+    assert comp_wire["encoding"] == "json+zlib"
+    assert stream_plan_from_wire(comp_wire) == stream_plan_from_wire(raw_wire)
+
+    t_engines = [
+        ShardedP2PCheckpointEngine(bucket_size=256, is_master=(r == 0), device="cpu", p2p_backend="loopback")
+        for r in range(2)
+    ]
+    rec = ShardedP2PWeightReceiver()
+
+    async def _run():
+        t_metas = [eng.prepare(rank=r, role="trainer") for r, eng in enumerate(t_engines)]
+        r_meta1 = rec.prepare(bucket_size=256, engine_kwargs={"device": "cpu", "p2p_backend": "loopback"})
+        assert r_meta1["plan_id"] is None
+        for r, eng in enumerate(t_engines):
+            eng.init_process_group(
+                rank=r,
+                world_size=3,
+                role="trainer",
+                num_trainers=2,
+                num_readers=1,
+                windows=slice_windows_for_rank(windows, r),
+                plan_id=plan_id,
+            )
+        rec.init([m.to_wire_dict() for m in t_metas], comp_wire, plan_id=plan_id)
+
+        got1: dict[str, torch.Tensor] = {}
+
+        def _pull1():
+            return rec.apply(
+                device="cpu",
+                on_fallback=lambda batch: got1.update({k: v.clone() for k, v in batch}),
+                session_id=1,
+            )
+
+        await asyncio.gather(
+            *(eng.send_weights(trainers[r], global_steps=1) for r, eng in enumerate(t_engines)),
+            asyncio.to_thread(_pull1),
+        )
+        for name, expected in full1.items():
+            assert torch.equal(got1[name], expected)
+
+        for tr in trainers:
+            tr.full_tensors = full2
+        t_metas2 = [eng.prepare(rank=r, role="trainer") for r, eng in enumerate(t_engines)]
+        r_meta2 = rec.prepare(bucket_size=256, engine_kwargs={"device": "cpu", "p2p_backend": "loopback"})
+        assert r_meta2["plan_id"] == plan_id
+        for r, eng in enumerate(t_engines):
+            eng.init_process_group(
+                rank=r, world_size=3, role="trainer", num_trainers=2, num_readers=1, windows=None, plan_id=plan_id
+            )
+        rec.init([m.to_wire_dict() for m in t_metas2], None, plan_id=plan_id)
+
+        got2: dict[str, torch.Tensor] = {}
+
+        def _pull2():
+            return rec.apply(
+                device="cpu",
+                on_fallback=lambda batch: got2.update({k: v.clone() for k, v in batch}),
+                session_id=2,
+            )
+
+        await asyncio.gather(
+            *(eng.send_weights(trainers[r], global_steps=2) for r, eng in enumerate(t_engines)),
+            asyncio.to_thread(_pull2),
+        )
+        for name, expected in full2.items():
+            assert torch.equal(got2[name], expected)
+
+        with pytest.raises(RuntimeError, match="cached plan_id"):
+            rec.init([m.to_wire_dict() for m in t_metas2], None, plan_id="wrong-plan-id")
+        with pytest.raises(RuntimeError, match="cached plan_id"):
+            t_engines[0].init_process_group(
+                rank=0, world_size=3, role="trainer", num_trainers=2, num_readers=1, windows=None, plan_id="wrong-id"
+            )
+
     try:
-        for step in (1, 2):
-            _, g_res = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=step))
-            assert torch.equal(g_res[0]["model.w"], full["model.w"])
-            for e in (t, g):
-                e.finalize()
-                assert e.bufs == [] and e.reg_mems == [] and e.regions == []
-            if step == 1:
-                t.p2p.invalidate_peer(g.p2p.name)
+        asyncio.run(_run())
     finally:
-        t.close()
-        g.close()
-
-
-def test_finalize_respects_supports_reregister_and_remembers_grown_capacity():
-    """finalize() honors supports_reregister=False and remembers grown capacity across ephemeral cycles."""
-    ce = ShardedP2PCheckpointEngine(
-        bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
-    )
-    try:
-        ce.prepare()
-        ce._ensure_send_capacity(2 << 20)
-        grown_size = ce.bufs[0].numel()
-        assert grown_size >= (2 << 20)
-
-        # Transport without reregister support keeps buffers allocated on finalize().
-        ce.p2p.supports_reregister = False
-        ce.finalize()
-        assert len(ce.bufs) == ce.num_buffers
-
-        # Transport with reregister support releases buffers and remembers grown capacity on next prepare().
-        ce.p2p.supports_reregister = True
-        ce.finalize()
-        assert ce.bufs == []
-        ce.prepare()
-        assert ce.bufs[0].numel() == grown_size
-    finally:
-        ce.close()
+        for eng in t_engines:
+            eng.close()
+        rec.close()
