@@ -1,7 +1,7 @@
 Verl LLM Best Practices (DAPO + Qwen3-235B)
 ===========================================
 
-Last updated: 11/03/2025.
+Last updated: 12/30/2026.
 
 Purpose
 -------
@@ -219,6 +219,10 @@ Megatron-related parameters
   - ``actor_rollout_ref.actor.megatron.param_offload`` / ``optimizer_offload``:
     Offload parameters and optimizer states to CPU when GPU memory is insufficient. Parameter offload also releases
     gradient buffers while the actor is inactive.
+    On NVIDIA GPUs with PyTorch 2.13 or later, PPO skips rounding and caching for pinned allocations above
+    16 MiB in the actor worker group when actor parameter offload is enabled. This affects colocated roles
+    and may slow repeated allocations. PPO skips this change if the task runner sees a PyTorch allocator
+    environment variable. To keep PyTorch defaults, set ``PYTORCH_ALLOC_CONF: ""`` in the Ray job's ``env_vars``.
   - ``+actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method`` / ``recompute_granularity`` / ``recompute_num_layers``:
     Gradient checkpointing controls. Enable (e.g., ``uniform``, ``full``, ``1``) to trade computation for memory.
   - ``+actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype`` / ``moe_shared_expert_overlap`` / ``moe_permute_fusion`` / ``moe_enable_deepep`` / ``moe_token_dispatcher_type``:

@@ -22,10 +22,12 @@ enough, with the remaining mini-batches served by the standalone pool alone.
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
+from torch.torch_version import TorchVersion
 
 import verl.trainer.ppo.v1.trainer_base as base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
@@ -837,6 +839,34 @@ def _trainer_recording_the_setup_order(
     monkeypatch.setattr(trainer_module.ray, "get", get)
     monkeypatch.setattr(trainer_module.ray, "wait", wait)
     return trainer, events
+
+
+@pytest.mark.parametrize(
+    "strategy,offload,version,existing,enabled",
+    [
+        ("megatron", True, "2.13", None, True),
+        ("megatron", False, "2.14", None, False),
+        ("fsdp", True, "2.14", None, False),
+        ("megatron", True, "2.9", None, False),
+        ("megatron", True, "2.14", "PYTORCH_CUDA_ALLOC_CONF", False),
+        ("megatron", True, "2.14", "PYTORCH_ALLOC_CONF", False),
+    ],
+)
+def test_megatron_pinned_allocator_default(monkeypatch, strategy, offload, version, existing, enabled):
+    trainer, _ = _trainer_recording_the_setup_order(monkeypatch, hybrid_enabled=True)
+    trainer.config.trainer.device = "cuda"
+    trainer.config.actor_rollout_ref.actor = {"strategy": strategy, "megatron": {"param_offload": offload}}
+    monkeypatch.setattr("verl.utils.distributed.device.get_platform", lambda: SimpleNamespace(vendor_name="nvidia"))
+    monkeypatch.setattr(base_module.torch, "__version__", TorchVersion(version))
+    for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        monkeypatch.delenv(key, raising=False)
+    if existing:
+        monkeypatch.setenv(existing, "expandable_segments:True")
+
+    with patch.object(base_module, "RayWorkerGroup", wraps=base_module.RayWorkerGroup) as group:
+        trainer._setup()
+    defaults = {"PYTORCH_ALLOC_CONF": "pinned_max_round_threshold_mb:16,pinned_max_cached_size_mb:16"}
+    assert group.call_args.kwargs.get("worker_env", {}) == (defaults if enabled else {})
 
 
 def test_setup_waits_for_the_hybrid_pool_then_loads_the_checkpoint_then_waits_for_the_standalone_pool(monkeypatch):
