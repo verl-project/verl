@@ -113,6 +113,8 @@ class StreamingDataloader:
 
     # Whether train prompt fields are stored under their prompt keys (enabled by async for checkpoint recovery).
     _persist_prompt_fields = False
+    _dispatch_order: dict[str, dict[str, int]] | None = None
+    _dispatch_step: int | None = None
     input_exhausted: bool = False
 
     def __init__(
@@ -131,6 +133,9 @@ class StreamingDataloader:
         self.config = config
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.global_steps = 0
+        # Only sync sampling drains its outstanding prompts before advancing the step.
+        if self.trainer_mode == "sync" and config.actor_rollout_ref.rollout.get("full_determinism", False):
+            self._dispatch_order = defaultdict(dict)
         self.train_dataset_size: int | None = None
         self.steps_per_epoch: int | None = None
 
@@ -384,6 +389,11 @@ class StreamingDataloader:
         return batch, acc_metrics, len(batch)
 
     def _compute_dapo_dispatch(self, refill_credit: int, inflight_count: int) -> int:
+        # In deterministic mode, wait for the entire round before spending refill credit.
+        # Otherwise completion timing can change where the next step starts in the dataset.
+        if self._dispatch_order is not None and inflight_count > 0:
+            return 0
+
         max_inflight = self.max_inflight_gen_batches * self.train_batch_size
         available = max(0, max_inflight - inflight_count)
         # Round up so credit < gen_batch_size still dispatches when nothing is in flight.
@@ -500,6 +510,15 @@ class StreamingDataloader:
     def _submit_batch_to_rollout(self, batch: TensorDict, partition_id: str) -> int:
         if self.agent_loop_manager is None:
             raise RuntimeError("AgentLoopManager is not initialized; call init_agent_loop_manager() first.")
+        if self._dispatch_order is not None:
+            # Assign positions before worker chunking. A step may span several refills or validation batches.
+            if self._dispatch_step != self.global_steps:
+                self._dispatch_order.clear()
+                self._dispatch_step = self.global_steps
+            order = self._dispatch_order[partition_id]
+            start = len(order)
+            order.update((uid, start + i) for i, uid in enumerate(batch["uid"]))
+            batch["__dispatch_index__"] = torch.arange(start, start + len(batch))
         self._register_prompts(batch, partition_id)
         self.agent_loop_manager.generate_sequences(batch)
         return len(batch)
@@ -722,7 +741,10 @@ class StreamingDataloader:
     ) -> tuple[list[str], dict[str, dict], dict[str, int]]:
         prompt_steps = dict(self.prompt_global_steps[partition_id])
         partition_snapshot = dict(self.partitions[partition_id])
-        ordered = sorted(sampleable_keys, key=lambda key: prompt_steps[key])
+        if self._dispatch_order is not None:
+            ordered = sorted(sampleable_keys, key=self._dispatch_order[partition_id].__getitem__)
+        else:
+            ordered = sorted(sampleable_keys, key=lambda key: prompt_steps[key])
         return ordered[:batch_size], partition_snapshot, prompt_steps
 
     def _materialize_batch(
@@ -742,11 +764,17 @@ class StreamingDataloader:
         for status_keys in self._session_status_sets():
             status_keys[partition_id].difference_update(session_keys)
 
-        keys, tags = [], []
-        for key, tag in partition_snapshot.items():
-            if tq_schema.uid_of(key) in selected:
-                keys.append(key)
-                tags.append(tag)
+        keys = [key for key in partition_snapshot if tq_schema.uid_of(key) in selected]
+        if self._dispatch_order is not None:
+            # Completion order would otherwise change which trajectories share an optimizer mini-batch.
+            positions = {uid: i for i, uid in enumerate(selected_prompt_uids)}
+
+            def trajectory_order(key):
+                uid, session, index = tq_schema.parse_trajectory_key(key)
+                return positions[uid], session, index
+
+            keys.sort(key=trajectory_order)
+        tags = [partition_snapshot[key] for key in keys]
         return KVBatchMeta(partition_id=partition_id, keys=keys, tags=tags)
 
 

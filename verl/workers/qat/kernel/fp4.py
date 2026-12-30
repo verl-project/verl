@@ -94,6 +94,7 @@ def fp4_quant(
     x: torch.Tensor,
     *,
     dequant: bool = False,
+    scale_divisor: float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Quantize the last dimension using the MXFP4 1x32 recipe.
 
@@ -123,10 +124,12 @@ def fp4_quant(
         output = torch.empty((*x.shape[:-1], cols // 2), dtype=torch.float4_e2m1fn_x2, device=x.device)
 
     backend_kernels = _get_backend_kernels(x.device.type)
+    div = 6.0 if scale_divisor is None else float(scale_divisor)
     kernel = backend_kernels.fp4_quant_kernel(
         cols,
         _TORCH_TO_TILELANG_DTYPE[x.dtype],
         dequant,
+        scale_divisor=div,
     )
     kernel(
         x.view(-1, cols),

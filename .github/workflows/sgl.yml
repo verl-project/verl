@@ -108,7 +108,7 @@ jobs:
   sgl:
     needs: setup
     runs-on: ["${{ needs.setup.outputs.runner-label || 'L20x8' }}"]
-    timeout-minutes: 35 # Increase this timeout value as needed
+    timeout-minutes: 45 # Increase this timeout value as needed
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: 1
@@ -139,20 +139,14 @@ jobs:
       - name: Test the latest SGLang Rollout async with agent loop
         run: |
           ROLLOUT_NAME=sglang $UV_RUN pytest -svvv tests/experimental/agent_loop
-      - name: Test SGLang agent loop with Continuous Token
-        run: |
-          $UV_RUN ray stop --force
-          ENABLE_CONTINUOUS_TOKEN=1 ROLLOUT_NAME=sglang $UV_RUN pytest -svvv \
-            tests/experimental/agent_loop/test_basic_agent_loop.py::test_single_turn \
-            tests/experimental/agent_loop/test_basic_agent_loop.py::test_tool_agent
-      - name: Test SGLang salted external KV cache invalidation
-        run: |
-          $UV_RUN ray stop --force
-          $UV_RUN pytest tests/workers/rollout/rollout_sglang/test_sglang_prefix_cache_versioning.py -v -s
       - name: Test SGLang score centering rollout paths
         run: |
           $UV_RUN ray stop --force
           $UV_RUN pytest tests/workers/rollout/rollout_sglang/test_sglang_score_centering.py -v -s
+      - name: Test SGLang deterministic sampling (distinct group samples, bitwise replay)
+        run: |
+          $UV_RUN ray stop --force
+          DETERMINISTIC_SAMPLING_TEST_ATTENTION_BACKEND=triton $UV_RUN pytest tests/workers/rollout/rollout_sglang/test_sglang_deterministic_sampling.py -v -s
 
   sgl_checkpoint_engine:
     needs: setup

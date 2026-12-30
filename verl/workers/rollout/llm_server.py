@@ -27,7 +27,7 @@ from uuid import uuid4
 
 import numpy as np
 import ray
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
@@ -40,6 +40,7 @@ from verl.workers.rollout.replica import (
     RolloutReplica,
     TokenOutput,
     collect_rollout_pool_targets,
+    finish_replicas_after_drain,
     get_rollout_replica_class,
 )
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config  # noqa: F401
@@ -57,6 +58,52 @@ def _as_actor(cls: type["LLMServerManager"]) -> "ray.actor.ActorClass":
     the actor runs.
     """
     return ray.remote(cls).options(num_cpus=0)
+
+
+def _setup_rollout_kv_cache_pool(rollout_config) -> None:
+    """Start the job-level Mooncake master on the driver before the manager actor exists."""
+    if rollout_config is None or not hasattr(rollout_config, "get"):
+        return
+    pool = rollout_config.get("kv_cache_pool")
+    if pool is None or not bool(pool.get("enabled", False)):
+        return
+    if rollout_config.get("name") != "vllm":
+        return
+    from verl.workers.rollout.vllm.kv_cache_pool import setup_kv_cache_pool
+
+    setup_kv_cache_pool(rollout_config)
+
+
+def _apply_kv_cache_pool_address(rollout_config, source_config) -> None:
+    """Copy ``mooncake_master.address`` from ``source_config`` onto ``rollout_config``."""
+    if rollout_config is None or not hasattr(rollout_config, "get"):
+        return
+    pool = rollout_config.get("kv_cache_pool")
+    if pool is None or not bool(pool.get("enabled", False)):
+        return
+    if rollout_config.get("name") != "vllm":
+        return
+    master = pool.get("mooncake_master")
+    auto_start = True if master is None else bool(master.get("auto_start", True))
+    current = None if master is None else master.get("address")
+    if not auto_start or current:
+        return
+    address = None
+    if source_config is not None and hasattr(source_config, "get"):
+        source_pool = source_config.get("kv_cache_pool")
+        source_master = None
+        if source_pool is not None and hasattr(source_pool, "get"):
+            source_master = source_pool.get("mooncake_master")
+        if source_master is not None and hasattr(source_master, "get"):
+            address = source_master.get("address") or None
+    if not address:
+        raise ValueError(
+            "kv_cache_pool.mooncake_master.auto_start=True requires LLMServerManager.create "
+            "to start mooncake_master on the driver from actor_rollout_ref.rollout. "
+            "Enable kv_cache_pool on that config, or set auto_start=false and provide "
+            "mooncake_master.address or mooncake_store.config_path."
+        )
+    OmegaConf.update(rollout_config, "kv_cache_pool.mooncake_master.address", address, force_add=True)
 
 
 @dataclass
@@ -312,6 +359,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             num_preempted=0,
         )
         min_global_steps, max_global_steps = None, None
+        salt_global_steps, last_salt_global_steps = None, None
+        saw_salted_tokens = False
+        saw_unsalted_tokens = False
+        last_attempt_salted = False
         # Prefix-cache hits are reported per prefill. The base client returns the
         # server's TokenOutput directly (so sync mode surfaces num_cached_tokens),
         # but here we rebuild a fresh TokenOutput across resume iterations, so we
@@ -366,6 +417,13 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 final_output.extra_fields["response_support_complete"] = np.concatenate([previous, current])
             final_output.stop_reason = output.stop_reason
 
+            # Each resume is a new backend request. Only aggregate reported
+            # counters: some backends omit statistics for aborted segments.
+            for key in ("spec_num_draft_tokens", "spec_num_accepted_tokens", "spec_num_verify_steps"):
+                value = output.extra_fields.get(key)
+                if value is not None:
+                    final_output.extra_fields[key] = final_output.extra_fields.get(key, 0) + int(value)
+
             # carry the initial prefill's prefix-cache hit count forward
             if num_cached_tokens is None:
                 num_cached_tokens = output.extra_fields.get("num_cached_tokens")
@@ -374,8 +432,27 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             # and keep min/max monotonic across retries that may hit an older replica)
             global_steps = output.extra_fields.get("global_steps", None)
             if global_steps is not None and len(output.token_ids) > 0:
-                min_global_steps = global_steps if min_global_steps is None else min(min_global_steps, global_steps)
+                # The version the server admitted this attempt on: a keep-mode weight sync can land
+                # mid-request, so ``global_steps`` is the version the attempt *finished* on.
+                start = output.extra_fields.get("min_global_steps")
+                if start is None:  # a server that does not report it, or reports None
+                    start = global_steps
+                min_global_steps = start if min_global_steps is None else min(min_global_steps, start)
                 max_global_steps = global_steps if max_global_steps is None else max(max_global_steps, global_steps)
+
+            has_salt = "salt_global_steps" in output.extra_fields
+            attempt_salt = output.extra_fields.get("salt_global_steps", None)
+            last_attempt_salted = has_salt
+            last_salt_global_steps = attempt_salt if has_salt else None
+            if len(output.token_ids) > 0:
+                if has_salt:
+                    saw_salted_tokens = True
+                    if attempt_salt is not None:
+                        salt_global_steps = (
+                            attempt_salt if salt_global_steps is None else min(salt_global_steps, attempt_salt)
+                        )
+                else:
+                    saw_unsalted_tokens = True
 
             # 3. update max_new_tokens
             if original_max_tokens is not None:
@@ -399,6 +476,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         final_output.extra_fields["min_global_steps"] = min_global_steps
         final_output.extra_fields["max_global_steps"] = max_global_steps
         final_output.extra_fields["num_cached_tokens"] = num_cached_tokens
+        if saw_salted_tokens:
+            final_output.extra_fields["salt_global_steps"] = salt_global_steps
+        elif not saw_unsalted_tokens and last_attempt_salted:
+            final_output.extra_fields["salt_global_steps"] = last_salt_global_steps
         return final_output
 
 
@@ -511,6 +592,8 @@ class LLMServerManager:
         Returns:
             The actor handle.
         """
+        rollout_config = getattr(getattr(config, "actor_rollout_ref", None), "rollout", None)
+        _setup_rollout_kv_cache_pool(rollout_config)
         if constructor_kwargs.get("load_balancer_cls") is None:
             router_config = load_router_config(getattr(config.actor_rollout_ref.rollout, "router_config_path", None))
             if router_config is not None:
@@ -801,6 +884,7 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             rollout_config = self.rollout_config
+            _apply_kv_cache_pool_address(rollout_config, self.rollout_config)
             self._check_pool_absent(self.HYBRID_POOL)
             self._check_metrics_config(rollout_config)
             replica_world_size = self.replica_world_size(rollout_config)
@@ -895,6 +979,7 @@ class LLMServerManager:
         async with self._pool_lock:
             self._check_pool_absent(self.STANDALONE_POOL)
             rollout_config = self.rollout_config if config is None else config.actor_rollout_ref.rollout
+            _apply_kv_cache_pool_address(rollout_config, self.rollout_config)
             model_config = self.model_config if config is None else config.actor_rollout_ref.model
             self._check_metrics_config(rollout_config)
             self._check_standalone_topology(rollout_config, self.rollout_config)
@@ -987,7 +1072,7 @@ class LLMServerManager:
             pool = self._pool(name)
             self.global_load_balancer.remove_servers(pool.server_addresses)
             await asyncio.gather(*[replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
-            await asyncio.gather(*[replica.sleep() for replica in pool.replicas])
+            await finish_replicas_after_drain(pool.replicas, "sleep_engines")
 
     async def _call_pool(self, name: str, method: str, **kwargs) -> None:
         """Run an async replica method on every replica of a pool."""
@@ -995,7 +1080,7 @@ class LLMServerManager:
 
     async def sleep_pool(self, name: str) -> None:
         """Sleep the engines of a pool: free weight and KV cache device memory."""
-        await self._call_pool(name, "sleep")
+        await finish_replicas_after_drain(self._pool(name).replicas, "sleep_engines")
 
     async def wake_up_pool(self, name: str) -> None:
         """Wake the engines of a pool: recover KV cache and weights device memory."""
@@ -1016,7 +1101,7 @@ class LLMServerManager:
 
     async def release_kv_cache_pool(self, name: str) -> None:
         """Release only the KV cache memory of a pool, keeping its model weights in place."""
-        await self._call_pool(name, "release_kv_cache")
+        await finish_replicas_after_drain(self._pool(name).replicas, "release_kv_cache_engines")
 
     async def resume_kv_cache_pool(self, name: str) -> None:
         """Restore the KV cache memory of a pool after a weight sync."""

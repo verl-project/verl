@@ -17,8 +17,9 @@ import json
 import logging
 import os
 import warnings
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from typing import Callable, Generator, Optional
+from typing import Callable, Generator, Iterator, Optional
 
 import torch
 import torch.distributed
@@ -40,6 +41,21 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version, get_fsdp_sta
 # Setup logging
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+@contextmanager
+def sync_checkpoint_errors(stage: str):
+    """Propagate local I/O errors after all ranks finish the same collective operations."""
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    message = f"{type(error).__name__}: {error}" if error is not None else None
+    errors = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(errors, message)
+    if any(errors):
+        raise RuntimeError(f"{stage} failed: {errors}") from error
 
 
 @dataclass
@@ -141,9 +157,21 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         memory can be exported. fp32 parameters are narrowed to ``hf_export_dtype``.
         """
         per_tensor_param, _ = self.per_tensor_param_fn()
+        weights = iter(per_tensor_param)
+        with sync_checkpoint_errors("HF export"):
+            try:
+                if self.rank == 0:
+                    self._write_hf_shards(hf_local_path, weights, max_shard_bytes)
+            finally:
+                # Non-writers and a failed writer must still join the remaining weight collectives.
+                for _ in weights:
+                    pass
+
+    def _write_hf_shards(self, hf_local_path: str, weights: Iterator[tuple[str, torch.Tensor]], max_shard_bytes: int):
+        """Write the shards and index on rank 0 while consuming the shared weight stream."""
         unwrap_model = getattr(self.model, "_fsdp_wrapped_module", self.model)
-        tied_aliases = self._get_tied_alias_names(unwrap_model) if self.rank == 0 else set()
-        preserved_names = self._get_dtype_preserved_names(unwrap_model) if self.rank == 0 else set()
+        tied_aliases = self._get_tied_alias_names(unwrap_model)
+        preserved_names = self._get_dtype_preserved_names(unwrap_model)
 
         shard, shard_bytes, total_size = {}, 0, 0
         tmp_shards: list[tuple[str, list[str]]] = []
@@ -155,9 +183,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             tmp_shards.append((tmp_path, list(shard)))
             shard, shard_bytes = {}, 0
 
-        # Every rank must drain the generator since it issues collectives; only rank 0 writes.
-        for name, tensor in per_tensor_param:
-            if self.rank != 0 or name in tied_aliases:
+        for name, tensor in weights:
+            if name in tied_aliases:
                 continue
             if self.hf_export_dtype is not None and tensor.dtype == torch.float32 and name not in preserved_names:
                 tensor = tensor.to(self.hf_export_dtype)
@@ -170,8 +197,6 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             shard_bytes += nbytes
             total_size += nbytes
 
-        if self.rank != 0:
-            return
         if shard:
             flush_shard()
 
@@ -180,8 +205,10 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             file_name = f"model-{i:05d}-of-{len(tmp_shards):05d}.safetensors"
             os.replace(tmp_path, os.path.join(hf_local_path, file_name))
             weight_map.update(dict.fromkeys(names, file_name))
-        with open(os.path.join(hf_local_path, "model.safetensors.index.json"), "w") as f:
+        index_path = os.path.join(hf_local_path, "model.safetensors.index.json")
+        with open(index_path + ".tmp", "w") as f:
             json.dump({"metadata": {"total_size": total_size}, "weight_map": weight_map}, f, indent=2)
+        os.replace(index_path + ".tmp", index_path)
         log_with_rank(
             f"Saved hf_model ({len(weight_map)} tensors in {len(tmp_shards)} shards) "
             f"to {os.path.abspath(hf_local_path)}",
@@ -509,8 +536,6 @@ class FSDPCheckpointManager(BaseCheckpointManager):
 
         if self.should_save_hf_model:
             self._save_hf_weights_from_per_tensor_param(os.path.join(local_path, "huggingface"))
-            # wait for rank0 to dump hf_model to local
-            torch.distributed.barrier()
 
         if self.rank == 0:
             self.register_checkpoint(local_path, max_ckpt_to_keep)

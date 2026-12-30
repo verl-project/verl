@@ -28,7 +28,7 @@ Wire contract (what the delta checkpoint engine sends per flush):
 * ``__delta_spec__`` — uint8 tensor holding a JSON manifest
   ``{"encoding", "params": [DeltaParam-dict...], "checksum"}``.
 * ``__positions__`` — uint8 blob of packed positions (per-param slices are
-  byte offsets ``pos_start:pos_end``; ``indices`` packs little-endian int32
+  byte offsets ``pos_start:pos_end``; ``pos_width`` selects int32 or int64
   absolute positions).
 * ``__values__``  — the changed values in the flush's (uniform) dtype;
   per-param slices are element offsets ``val_start:val_end``.
@@ -174,13 +174,21 @@ def _verify_dense(model: torch.nn.Module, params: list[dict], values: torch.Tens
             )
 
 
-def _decode_one(encoding: str, positions: torch.Tensor, values: torch.Tensor, p: dict) -> torch.Tensor:
-    """Densify one param's sparse delta into a full-shape NaN-masked tensor.
+def _decode_indices(positions: torch.Tensor, p: dict) -> torch.Tensor:
+    """Reinterpret the packed positions without narrowing a large HF slot."""
+    width = p.get("pos_width", 4)
+    if width not in (4, 8):
+        raise ValueError(f"unsupported delta position width: {width}")
+    pos_b = positions[p["pos_start"] : p["pos_end"]]
+    # An odd count of int32 positions can precede an int64 piece. A contiguous
+    # slice can still have a storage offset unsuitable for view(dtype).
+    if pos_b.storage_offset() % width:
+        pos_b = pos_b.clone()
+    return pos_b.view(torch.int64 if width == 8 else torch.int32).long()
 
-    ``indices`` positions are reinterpreted via an int32 view (8 B/element
-    transient) rather than a per-byte int64 unpack (32 B/element), so even a
-    full-seed flush of a large embedding stays within a few GiB.
-    """
+
+def _decode_one(encoding: str, positions: torch.Tensor, values: torch.Tensor, p: dict) -> torch.Tensor:
+    """Densify one param's sparse delta into a full-shape NaN-masked tensor."""
     numel = math.prod(p["shape"])
     dtype = getattr(torch, p["dtype"])
     flat = torch.full((numel,), float("nan"), dtype=dtype, device=values.device)
@@ -188,10 +196,8 @@ def _decode_one(encoding: str, positions: torch.Tensor, values: torch.Tensor, p:
     if vals.numel() == 0:
         return flat.view(p["shape"])
 
-    pos_b = positions[p["pos_start"] : p["pos_end"]]
     if encoding == "indices":
-        # pos_start is always int32-aligned (each entry packs nnz * 4 bytes).
-        idx = pos_b.view(torch.int32).to(torch.int64)
+        idx = _decode_indices(positions, p)
     else:
         raise ValueError(f"unsupported delta encoding: {encoding!r}")
 

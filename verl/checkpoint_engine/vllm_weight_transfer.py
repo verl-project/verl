@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator, Mapping
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import Any
 
 import ray
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
+from verl.utils.distributed.device import is_torch_npu_available
 from verl.utils.distributed.net_utils import get_free_port
 
 try:
@@ -34,7 +35,7 @@ except ImportError:
     _vllm_dtensor_layout = None
 
 VLLM_NATIVE_BACKENDS: dict[str, str] = {
-    "vllm_ipc": "ipc",
+    "vllm_ipc": "npu_ipc" if is_torch_npu_available(check_device=False) else "ipc",
     "vllm_nccl": "nccl",
     "vllm_sparse_nccl": "sparse_nccl",
     "vllm_sharded_rdt": "sharded_rdt",
@@ -42,6 +43,53 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
 }
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
+_SPARSE_INDEX_LIMIT = 1 << 31
+
+
+def _large_expert_layout(name: str, shape: tuple[int, ...], dtype: torch.dtype, hf_config: Any):
+    """vLLM requires int32 positions. Use the same 2-D Linear names as sharded_p2p."""
+    from verl.checkpoint_engine.sharded_p2p_layout import expand_fused_moe_entry
+
+    model_type = getattr(hf_config, "model_type", None)
+    hidden = getattr(getattr(hf_config, "text_config", hf_config), "hidden_size", None)
+    gate_up = name.endswith(".mlp.experts.gate_up_proj")
+    if len(shape) != 3 or not (gate_up or name.endswith(".mlp.experts.down_proj")) or model_type == "gpt_oss":
+        raise ValueError(f"{name}: vLLM sparse_nccl requires int32 positions; cannot split shape {shape}")
+    if hidden not in shape[1:]:
+        raise ValueError(f"{name}: cannot identify hidden axis of {shape} with hidden_size={hidden}")
+    transpose = shape[2 if gate_up else 1] != hidden
+    canonical = (shape[0], shape[2], shape[1]) if transpose else shape
+    parts = expand_fused_moe_entry(name, canonical, dtype, model_type)
+    if parts[0].numel >= _SPARSE_INDEX_LIMIT:
+        raise ValueError(f"{name}: even a single expert projection exceeds the int32 position limit")
+    return parts, transpose
+
+
+def _split_large_expert_delta(
+    parts, transpose: bool, shape: tuple[int, ...], indices: torch.Tensor, values: torch.Tensor
+) -> Iterator[tuple[str, tuple[int, ...], torch.Tensor, torch.Tensor]]:
+    """Map sparse checkpoint coordinates to uniform expert projections without densifying."""
+    if indices.dtype != torch.int64:
+        raise ValueError("large expert positions must be int64 before rebasing")
+    if transpose:
+        rows, cols = shape[1:]
+        expert, offset = indices // (rows * cols), indices % (rows * cols)
+        indices = expert * (rows * cols) + (offset % cols) * rows + offset // cols
+    size = parts[0].numel
+    groups = indices // size
+    # Transposed gate/up columns can interleave within every original row.
+    if transpose and len(parts) > shape[0]:
+        order = groups.argsort(stable=True)
+        groups, indices, values = groups[order], indices[order], values[order]
+    ids, counts = torch.unique_consecutive(groups, return_counts=True)
+    start = 0
+    for part_id, count in zip(ids.tolist(), counts.tolist(), strict=True):
+        if not 0 <= part_id < len(parts):
+            raise ValueError(f"expert projection index {part_id} outside shape {shape}")
+        part = parts[part_id]
+        end = start + count
+        yield part.name, part.shape, (indices[start:end] - part.src_elem_offset).int(), values[start:end]
+        start = end
 
 
 def resolve_vllm_weight_transfer_backend(
@@ -199,6 +247,9 @@ class VerlEngineWeightSource(_WeightSourceBase):
                 metas.append(ParamMeta(name, p.dtype, tuple(p.shape), **extra))
         return metas
 
+    def __iter__(self):
+        return self.iter_full()
+
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         return _iter_engine_params(self._engine, layered_summon=self._layered_summon)
 
@@ -240,6 +291,12 @@ def _build_trainer_init_info(
     trainer_kwargs: dict[str, Any],
 ) -> Any:
     kw = dict(trainer_kwargs)
+    if backend == "npu_ipc":
+        from vllm.plugins import load_general_plugins
+        from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
+
+        load_general_plugins()
+        return NPUIPCTrainerInitInfo(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
     if backend == "ipc":
         from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 
@@ -396,6 +453,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         pending: list[Any] = []
         pending_bytes = flushes = changed_elems = total_elems = wire_bytes = 0
         started = False
+        hf_config = getattr(getattr(engine, "model_config", None), "hf_config", None)
 
         def _push(name: str, shape: tuple[int, ...], indices: torch.Tensor, values: torch.Tensor) -> None:
             nonlocal pending_bytes, flushes, changed_elems, wire_bytes, started
@@ -419,6 +477,12 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                 pending.append(SparseWeightPatch(name=name, indices=indices[s:e], values=values[s:e], full_shape=shape))
                 pending_bytes += pb
 
+        def _seed(name: str, tensor: torch.Tensor) -> None:
+            flat = tensor.contiguous().view(-1)
+            for s in range(0, flat.numel(), _SPARSE_MAX_ENTRY_ELEMS):
+                e = min(s + _SPARSE_MAX_ENTRY_ELEMS, flat.numel())
+                _push(name, tuple(tensor.shape), torch.arange(s, e, dtype=torch.int32, device=flat.device), flat[s:e])
+
         if not self._shard_seeded:
             if not self.skip_seed:
                 for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
@@ -430,22 +494,38 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                     if not is_sender:
                         del tensor
                         continue
-                    flat = tensor.contiguous().reshape(-1)
-                    numel, shape = int(flat.numel()), tuple(tensor.shape)
-                    total_elems += numel
-                    for s in range(0, numel, _SPARSE_MAX_ENTRY_ELEMS):
-                        e = min(s + _SPARSE_MAX_ENTRY_ELEMS, numel)
-                        _push(name, shape, torch.arange(s, e, dtype=torch.int32, device=flat.device), flat[s:e])
+                    total_elems += tensor.numel()
+                    if tensor.numel() < _SPARSE_INDEX_LIMIT:
+                        _seed(name, tensor)
+                    else:
+                        parts, transpose = _large_expert_layout(name, tuple(tensor.shape), tensor.dtype, hf_config)
+                        canonical = tensor.transpose(1, 2) if transpose else tensor
+                        # Keep copies bounded to one projection, even for transposed checkpoints.
+                        for part in parts:
+                            expert, offset = divmod(part.src_elem_offset, canonical[0].numel())
+                            row = offset // part.shape[1]
+                            _seed(part.name, canonical[expert, row : row + part.shape[0]])
             engine.prime_delta_snapshots()
             self._shard_seeded = True
         else:
             weights, _ = engine.get_per_tensor_param_delta_shard()
 
+            # Consecutive per-expert rows share the same stacked slot. Expand
+            # its names once per layer, not once per expert.
+            @lru_cache(maxsize=4)
+            def _layout(name, shape, dtype):
+                return _large_expert_layout(name, shape, dtype, hf_config)
+
             def _consume(name, _dtype_str, full_shape, full_numel, aidx, aval):
                 nonlocal total_elems
                 total_elems += int(full_numel)
                 if aidx is not None and aval is not None and aidx.numel() > 0:
-                    _push(name, tuple(full_shape), aidx.contiguous().to(dtype=torch.int32), aval.contiguous())
+                    if full_numel < _SPARSE_INDEX_LIMIT:
+                        _push(name, tuple(full_shape), aidx.contiguous().int(), aval.contiguous())
+                    else:
+                        parts, transpose = _layout(name, tuple(full_shape), aval.dtype)
+                        for patch in _split_large_expert_delta(parts, transpose, full_shape, aidx, aval):
+                            _push(*patch)
 
             gq = _GatherQueue(self.batch_gather, self.bucket_size, is_sender, _consume)
             for slots, dtype_str, counts, hf_idx, hf_val, pg in weights:
@@ -485,6 +565,6 @@ for _ce_name, _wt_name in VLLM_NATIVE_BACKENDS.items():
         type(
             f"VLLM{_wt_name.upper()}CheckpointEngine",
             (VLLMWeightTransferCheckpointEngine,),
-            {"vllm_backend": _wt_name, "is_colocated": _wt_name == "ipc"},
+            {"vllm_backend": _wt_name, "is_colocated": _wt_name in ("ipc", "npu_ipc")},
         )
     )

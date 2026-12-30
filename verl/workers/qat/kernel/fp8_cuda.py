@@ -45,9 +45,9 @@ def _round_up_to_power_of_two(value):
     return T.reinterpret((ceil_exponent + 127) << 23, "float32")
 
 
-def _fp8_scale(amax, use_e8m0_scale: bool):
+def _fp8_scale(amax, use_e8m0_scale: bool, scale_divisor: float = 448.0):
     """Match DeepSeek-V4's FP8 scale recipe."""
-    scale = T.max(amax, 1e-4) * (1.0 / 448.0)
+    scale = T.max(amax, 1e-4) * (1.0 / scale_divisor)
     if use_e8m0_scale:
         scale = _round_up_to_power_of_two(scale)
     return scale
@@ -61,6 +61,7 @@ def _build_row_quant_kernel(
     scale_dtype: str,
     use_e8m0_scale: bool,
     dequant: bool,
+    scale_divisor: float = 448.0,
 ):
     """Compile and cache row-wise quantization with several independent rows per CTA."""
     rows = T.dynamic("rows")
@@ -85,11 +86,11 @@ def _build_row_quant_kernel(
             T.copy(X[pid_m * cta_rows, pid_n * block_cols], x_shared, disable_tma=True)
             T.reduce_absmax(x_shared, amax_rows, dim=1)
             for i in T.Parallel(cta_rows):
-                scale_local[i] = _fp8_scale(amax_rows[i], use_e8m0_scale)
+                scale_local[i] = _fp8_scale(amax_rows[i], use_e8m0_scale, scale_divisor)
             T.copy(scale_local, scale_shared, disable_tma=True)
 
             for i, j in T.Parallel(cta_rows, block_cols):
-                quantized = T.Cast(_FP8, T.clamp(x_shared[i, j] / scale_shared[i], -fp8_max, fp8_max))
+                quantized = T.Cast(_FP8, T.clamp(T.Cast(_FP32, x_shared[i, j]) / scale_shared[i], -fp8_max, fp8_max))
                 if dequant:
                     y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[i])
                 else:
@@ -111,9 +112,12 @@ def row_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    scale_divisor: float = 448.0,
 ):
     """Return a callable executing CUDA row-wise FP8 quantization."""
-    return _build_row_quant_kernel(cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant)
+    return _build_row_quant_kernel(
+        cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, scale_divisor
+    )
 
 
 @tilelang.jit(pass_configs=pass_configs)
@@ -125,6 +129,7 @@ def _build_block_quant_kernel(
     scale_dtype: str,
     use_e8m0_scale: bool,
     dequant: bool,
+    scale_divisor: float = 448.0,
 ):
     """Compile and cache two-dimensional quantization with one independently scaled block per CTA."""
     rows = T.dynamic("rows")
@@ -149,11 +154,11 @@ def _build_block_quant_kernel(
             T.copy(X[pid_m * block_rows, pid_n * block_cols], x_shared, disable_tma=True)
             T.reduce_absmax(x_shared, amax_rows, dim=1)
             T.reduce_absmax(amax_rows, scale_local, dim=0)
-            scale_local[0] = _fp8_scale(scale_local[0], use_e8m0_scale)
+            scale_local[0] = _fp8_scale(scale_local[0], use_e8m0_scale, scale_divisor)
             T.copy(scale_local, scale_shared, disable_tma=True)
 
             for i, j in T.Parallel(block_rows, block_cols):
-                quantized = T.Cast(_FP8, T.clamp(x_shared[i, j] / scale_shared[0], -fp8_max, fp8_max))
+                quantized = T.Cast(_FP8, T.clamp(T.Cast(_FP32, x_shared[i, j]) / scale_shared[0], -fp8_max, fp8_max))
                 if dequant:
                     y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[0])
                 else:
@@ -174,10 +179,11 @@ def block_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    scale_divisor: float = 448.0,
 ):
     """Return a callable executing CUDA 2D block FP8 quantization."""
     return _build_block_quant_kernel(
-        cols, block_rows, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant
+        cols, block_rows, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, scale_divisor
     )
 
 

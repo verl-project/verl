@@ -86,7 +86,7 @@ jobs:
         run: |
           pip install --no-deps -e .
           pip install "veomni @ git+https://github.com/ByteDance-Seed/VeOmni.git@3336c403bc86e68927bbc1259571402333e0facb" --ignore-requires-python --no-deps
-          pip install transformers==5.16.1
+          pip install transformers==5.19.0
       - name: Check final pip list
         run: |
           pip list

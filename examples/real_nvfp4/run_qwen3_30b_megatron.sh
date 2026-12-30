@@ -216,7 +216,8 @@ HYDRA_ARGS=(
   "${FORWARD_ONLY[@]}" \
   "${REWARD[@]}" \
   "${TRAINER[@]}" \
-  "${PRECISION[@]}"
+  "${PRECISION[@]}" \
+  "$@"
 )
 
 if [[ "${CONFIG_ONLY:-0}" = 1 ]]; then
