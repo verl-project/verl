@@ -534,7 +534,8 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         self.is_deepseek_v4 = bool(_DEEPSEEK_V4_MODEL_TYPES & self.model_types)
         self.passthrough = self.is_deepseek_v4
         if self.is_deepseek_v4:
-            wbs = fp8_config.get("weight_block_size") or [32, 32]
+            default_wbs = [32, 32] if "deepseek_v41" in self.model_types else [128, 128]
+            wbs = fp8_config.get("weight_block_size") or default_wbs
             if isinstance(wbs, list | tuple) and len(wbs) == 2:
                 br, bc = int(wbs[0]), int(wbs[1])
             else:
@@ -840,7 +841,14 @@ def dispatch_rollout_weight_quantizer(
         else:
             quantizer = CompressedTensorsWeightQuantizer(quantization_config)
     elif "fp8" in quant_method and "mxfp8" not in quant_method:
-        quantizer = Fp8ConfigWeightQuantizer(quantization_config, model_types=model_types)
+        fp8_cfg = dict(quantization_config)
+        if "deepseek_v4" in model_types and "deepseek_v41" not in model_types:
+            top_level_expert_dtype = getattr(hf_config, "expert_dtype", None)
+            if top_level_expert_dtype is None:
+                top_level_expert_dtype = getattr(getattr(hf_config, "text_config", None), "expert_dtype", None)
+            if top_level_expert_dtype is not None:
+                fp8_cfg["expert_dtype"] = top_level_expert_dtype
+        quantizer = Fp8ConfigWeightQuantizer(fp8_cfg, model_types=model_types)
         qat_modes = quantizer.compatible_qat_modes
     else:
         raise NotImplementedError(

@@ -57,6 +57,7 @@ __all__ = [
     "IndexedPlacement",
     "ShardSpec",
     "derive_dtensor_placement",
+    "index_runs_1d",
     "runs_to_block_placement",
     "translate_flat_indices",
 ]
@@ -174,6 +175,21 @@ class IndexedPlacement:
     full_shape: tuple[int, ...]
     runs: Optional[tuple[tuple[int, int, int], ...]] = None
     indices: Optional[torch.Tensor] = None
+
+
+def index_runs_1d(indices: Optional[torch.Tensor]) -> tuple[tuple[int, int, int], ...]:
+    """Compress a 1D flat HF index tensor into contiguous ``(hf_elem, val_elem, n)`` runs."""
+    if indices is None or indices.numel() == 0:
+        return ()
+    idx = indices.reshape(-1)
+    n = idx.numel()
+    if n == 1:
+        return ((int(idx[0].item()), 0, 1),)
+    breaks = (idx[1:] != idx[:-1] + 1).nonzero(as_tuple=False).view(-1).cpu().tolist()
+    starts = [0, *(b + 1 for b in breaks)]
+    ends = [*(b + 1 for b in breaks), n]
+    firsts = idx[starts].cpu().tolist()
+    return tuple((int(h), int(s), int(e - s)) for h, s, e in zip(firsts, starts, ends, strict=True))
 
 
 def runs_to_block_placement(

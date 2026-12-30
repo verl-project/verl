@@ -1356,7 +1356,7 @@ def mcore_unified_hf_shard_export(
     carried as :class:`IndexedPlacement`. Step-2+ calls with ``with_indices=False``
     replay cached placements and value slices without allocating HF index tensors.
     """
-    from verl.workers.qat.sharded_quant import index_runs_1d
+    from verl.workers.engine.spec import index_runs_1d
 
     grouped_expansion = plan_cache.get("__grouped_expansion__")
     if grouped_expansion is None:

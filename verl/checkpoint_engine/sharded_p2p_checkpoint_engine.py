@@ -896,8 +896,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
 
     def _build_layout(self, engine) -> BucketLayout:
         """First sync: one unified pass over ``get_per_tensor_param_shard`` builds the layout and write plan."""
-        from verl.workers.engine.spec import IndexedPlacement
-        from verl.workers.qat.sharded_quant import index_runs_1d
+        from verl.workers.engine.spec import IndexedPlacement, index_runs_1d
 
         model_type = self._model_type(engine)
         builder = LayoutBuilder(self.bucket_size, self.align)

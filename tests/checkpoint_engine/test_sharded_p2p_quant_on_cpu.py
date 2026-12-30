@@ -553,6 +553,38 @@ def test_deepseek_v4_fp8_experts_and_generic_fp8_config():
     assert r_mtp is not None and r_mtp.scale_dtype == torch.float32 and r_mtp.scale_fmt == "ue8m0"
     assert r_exp is not None and not r_exp.is_fp4 and r_exp.scale_dtype == torch.float32
 
+    # DeepSeek-V4 defaults weight_block_size to [128, 128] (V4.1 defaults to [32, 32])
+    # and honors top-level hf_config.expert_dtype over quantization_config.expert_dtype.
+    from types import SimpleNamespace
+
+    from verl.workers.qat import dispatch_rollout_weight_quantizer
+
+    q_v4_default = dispatch_rollout_weight_quantizer(
+        model_config=SimpleNamespace(
+            local_path="/model",
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v4",
+                text_config=None,
+                expert_dtype="fp4",
+                quantization_config={"quant_method": "fp8"},
+            ),
+        ),
+        rollout_config=SimpleNamespace(
+            name="vllm",
+            checkpoint_engine=SimpleNamespace(backend="sharded_p2p"),
+            quantization=SimpleNamespace(linear=None, moe=None, ignore=[], config_file=None, moe_activation=None),
+        ),
+    )
+    assert isinstance(q_v4_default, Fp8ConfigWeightQuantizer)
+    r_v4_dense = q_v4_default.recipe_for_shard("layers.0.attn.wq_a.weight", (256, 256), torch.bfloat16)
+    r_v4_exp = q_v4_default.recipe_for_shard("layers.0.ffn.experts.0.w1.weight", (64, 64), torch.bfloat16)
+    assert r_v4_dense is not None and (r_v4_dense.block_rows, r_v4_dense.block_cols) == (128, 128)
+    assert r_v4_dense.scale_dtype == torch.float8_e8m0fnu
+    assert r_v4_exp is not None and r_v4_exp.is_fp4 and (r_v4_exp.block_rows, r_v4_exp.block_cols) == (1, 32)
+    q_v41_default = Fp8ConfigWeightQuantizer({"quant_method": "fp8"}, model_types={"deepseek_v41"})
+    r_v41_dense = q_v41_default.recipe_for_shard("layers.0.attn.wq_a.weight", (64, 64), torch.bfloat16)
+    assert r_v41_dense is not None and (r_v41_dense.block_rows, r_v41_dense.block_cols) == (32, 32)
+
     # Generic native Fp8Config -> emits .weight_scale_inv and honors ignored_layers
     pytest.importorskip("compressed_tensors")
     native_fp8_cfg = {
