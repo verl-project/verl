@@ -1589,3 +1589,170 @@ def test_load_veomni_model_to_gpu_reattaches_low_precision_all_gather(monkeypatc
 
     veomni_utils.load_veomni_model_to_gpu(_DummyModel())
     assert calls == ["to:cpu", "reattach"]
+
+
+def test_expand_fused_moe_shards_before_quantization():
+    """FSDP 3D fused MoE shards expand to 2D per-expert shards before block quantization."""
+    from verl.checkpoint_engine.sharded_p2p_layout import expand_fused_moe_shards
+
+    torch.manual_seed(42)
+    num_experts, inter, hidden = 4, 32, 64
+    gate_up = torch.randn(num_experts, 2 * inter, hidden, dtype=torch.bfloat16)
+    down = torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16)
+
+    quantizer = Fp8ConfigWeightQuantizer(
+        {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+        }
+    )
+
+    # Simulate 2 FSDP ranks sharding dim 0 of both 3D packed expert tensors.
+    assembled_w: dict[str, torch.Tensor] = {}
+    assembled_s: dict[str, torch.Tensor] = {}
+    for rank in range(2):
+        lo, hi = rank * 2, (rank + 1) * 2
+        rank_shards = [
+            (
+                "model.layers.0.mlp.experts.gate_up_proj",
+                gate_up[lo:hi].reshape(-1),
+                ShardSpec(
+                    full_shape=tuple(gate_up.shape),
+                    place=BlockPlacement((2, 2 * inter, hidden), (lo, 0, 0), tuple(gate_up.shape)),
+                    contributes=True,
+                ),
+            ),
+            (
+                "model.layers.0.mlp.experts.down_proj",
+                down[lo:hi].reshape(-1),
+                ShardSpec(
+                    full_shape=tuple(down.shape),
+                    place=BlockPlacement((2, hidden, inter), (lo, 0, 0), tuple(down.shape)),
+                    contributes=True,
+                ),
+            ),
+        ]
+        out = list(quantizer.quantize_shards(expand_fused_moe_shards(rank_shards)))
+        # Both ranks emit identical parameter names in lockstep (4 experts * 3 projs * 2 tensors = 24).
+        assert len(out) == num_experts * 3 * 2
+        for name, tensor, spec in out:
+            if not spec.contributes:
+                assert tensor.numel() == 0
+                continue
+            if name.endswith(".weight"):
+                assembled_w[name] = tensor.reshape(spec.full_shape)
+            else:
+                assembled_s[name] = tensor.reshape(spec.full_shape)
+
+    ref = dict(
+        quantizer(
+            [
+                ("model.layers.0.mlp.experts.gate_up_proj", gate_up),
+                ("model.layers.0.mlp.experts.down_proj", down),
+            ]
+        )
+    )
+    assert set(assembled_w) | set(assembled_s) == set(ref)
+    for name, expected in ref.items():
+        actual = assembled_w[name] if name.endswith(".weight") else assembled_s[name]
+        _assert_bit_exact(actual, expected)
+
+    # gpt_oss retains its fused 3D experts untouched.
+    gpt_oss_out = list(
+        expand_fused_moe_shards(
+            [
+                (
+                    "model.layers.0.mlp.experts.gate_up_proj",
+                    gate_up.reshape(-1),
+                    ShardSpec(full_shape=tuple(gate_up.shape)),
+                )
+            ],
+            model_type="gpt_oss",
+        )
+    )
+    assert len(gpt_oss_out) == 1 and gpt_oss_out[0][0] == "model.layers.0.mlp.experts.gate_up_proj"
+
+
+def test_fp4_cpu_reference_rtne_midpoints():
+    """CPU FP4 reference uses round-to-nearest-even at every E2M1 midpoint (0.25..5.0)."""
+    recipe = BlockQuantRecipe(
+        block_rows=1,
+        block_cols=32,
+        weight_dtype=torch.uint8,
+        scale_dtype=torch.uint8,
+        scale_fmt="ue8m0",
+        weight_key="weight",
+        scale_key="scale",
+        is_fp4=True,
+        pack_factor=2,
+    )
+    # Put amax = 6.0 in slot 0 so scale = 2^0 = 1.0 (for BF16 divisor 6.0) and normalized values equal inputs.
+    mids = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0]
+    expected_even_codes = [0, 2, 2, 4, 4, 6, 6]
+    row = torch.zeros(1, 32, dtype=torch.bfloat16)
+    row[0, 0] = 6.0
+    for i, m in enumerate(mids):
+        row[0, 1 + i] = m
+        row[0, 1 + len(mids) + i] = -m
+
+    packed, scale = quantize_2d_tensor(row, recipe)
+    assert scale.item() == 127  # 2^0 in E8M0
+    lo_nib = packed[0] & 0x0F
+    hi_nib = (packed[0] >> 4) & 0x0F
+    nibbles = torch.stack([lo_nib, hi_nib], dim=-1).reshape(-1).tolist()
+    assert nibbles[0] == 7  # +6.0
+    for i, exp_code in enumerate(expected_even_codes):
+        assert nibbles[1 + i] == exp_code
+        assert nibbles[1 + len(mids) + i] == (0x8 | exp_code)
+
+
+def test_fp8_custom_block_quantizer_per_expert_ignore():
+    """Custom block/UE8M0 ``Fp8ConfigWeightQuantizer.__call__`` applies ``ignored_layers`` per unpacked expert."""
+    torch.manual_seed(7)
+    down = torch.randn(2, 32, 32, dtype=torch.bfloat16)
+    quantizer = Fp8ConfigWeightQuantizer(
+        {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "ignored_layers": ["model.layers.0.mlp.experts.0.down_proj"],
+        }
+    )
+    out = dict(quantizer([("model.layers.0.mlp.experts.down_proj", down)]))
+    assert "model.layers.0.mlp.experts.0.down_proj.weight" in out
+    assert out["model.layers.0.mlp.experts.0.down_proj.weight"].dtype == torch.bfloat16
+    assert "model.layers.0.mlp.experts.0.down_proj.weight_scale_inv" not in out
+    assert out["model.layers.0.mlp.experts.1.down_proj.weight"].dtype == torch.float8_e4m3fn
+    assert out["model.layers.0.mlp.experts.1.down_proj.weight_scale_inv"].dtype == torch.float8_e8m0fnu
+
+
+def test_loopback_engine_ipv6_roundtrip():
+    """``LoopbackEngine`` binds and connects over IPv6 literals (e.g. ``::1``)."""
+    import asyncio
+    import socket
+
+    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 not supported")
+    try:
+        target = LoopbackEngine(role="target", host="::1")
+    except OSError as exc:
+        pytest.skip(f"IPv6 loopback unavailable: {exc}")
+
+    initiator = LoopbackEngine(role="initiator", host="::1")
+    try:
+        assert target.name.startswith("[::1]:")
+        src = torch.arange(16, dtype=torch.int32)
+        dst = torch.zeros_like(src)
+        t_mem = target.register(src)
+        i_mem = initiator.register(dst)
+        initiator.add_peer(target.connect_info())
+        asyncio.run(initiator.read_ranges(i_mem, t_mem.remote_region, [(0, 0, src.nbytes)]))
+        assert torch.equal(dst, src)
+    finally:
+        initiator.close()
+        target.close()

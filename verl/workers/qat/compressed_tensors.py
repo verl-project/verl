@@ -680,9 +680,18 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         from verl.workers.qat.sharded_quant import quantize_2d_tensor
 
         for name, tensor in weights:
-            packed = _PACKED_EXPERTS.match(name) if tensor.ndim == 3 else None
-            if packed and not self._is_ignored(f"{packed['prefix']}.0.gate_proj"):
-                for exp_name, exp_weight in _unpack_experts(name, tensor):
+            packed = (
+                _PACKED_EXPERTS.match(name) if tensor.ndim == 3 and tensor.dtype in _HIGH_PRECISION_DTYPES else None
+            )
+            if packed:
+                unpacked = list(_unpack_experts(name, tensor))
+                if not any(not self._is_ignored(exp_name[: -len(".weight")]) for exp_name, _ in unpacked):
+                    yield name, tensor
+                    continue
+                for exp_name, exp_weight in unpacked:
+                    if self._is_ignored(exp_name[: -len(".weight")]):
+                        yield exp_name, exp_weight
+                        continue
                     q, s = quantize_2d_tensor(exp_weight.contiguous(), recipe)
                     prefix = exp_name[: -len("weight")]
                     yield prefix + recipe.weight_key, q

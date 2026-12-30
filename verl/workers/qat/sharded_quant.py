@@ -74,7 +74,6 @@ FP4_SHIFTED_SCALE_DIVISOR = 7.0
 FP8_SHIFTED_SCALE_DIVISOR = 464.0
 # Positive E2M1 representable magnitudes indexed by 3-bit code 0..7.
 _E2M1_POS_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
 
 def resolve_fp4_scale_divisor(dtype: torch.dtype) -> float:
@@ -163,8 +162,18 @@ def _quantize_2d_cpu_reference(tensor_2d: torch.Tensor, recipe: BlockQuantRecipe
         norm = (groups / pow2.unsqueeze(-1)).clamp(-_FP4_E2M1_MAX, _FP4_E2M1_MAX)
         sign = (norm < 0).to(torch.uint8) << 3
         mag = norm.abs()
-        mids = torch.tensor(_E2M1_MIDPOINTS, dtype=torch.float32, device=x.device)
-        code = torch.bucketize(mag, mids).to(torch.uint8)
+        # Round-to-nearest-even (matches fp4_asc.py / fp4_cuda.py):
+        # ties at 0.25, 1.25, 2.5, 5.0 go to even codes (0, 2, 4, 6);
+        # ties at 0.75, 1.75, 3.5 also go to even codes (2, 4, 6).
+        code = (
+            (mag > 0.25).to(torch.uint8)
+            + (mag >= 0.75).to(torch.uint8)
+            + (mag > 1.25).to(torch.uint8)
+            + (mag >= 1.75).to(torch.uint8)
+            + (mag > 2.5).to(torch.uint8)
+            + (mag >= 3.5).to(torch.uint8)
+            + (mag > 5.0).to(torch.uint8)
+        )
         nibbles = (sign | code).view(rows, cols // 2, 2)
         packed = (nibbles[..., 0] | (nibbles[..., 1] << 4)).contiguous()
         return packed.view(recipe.weight_dtype), scales.contiguous()
