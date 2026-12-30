@@ -221,12 +221,10 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
         await self._compute_score(outputs, kwargs=kwargs)
 
-        use_rollout_store = not validate and self.rollout_uses_object_store
-        use_teacher_store = not validate and self.teacher_uses_object_store
-        teacher_kwargs = {}
-        if use_teacher_store:
+        teacher_cache_salt = None
+        if not validate and self.teacher_uses_object_store:
             namespace = self.config.actor_rollout_ref.rollout.prefix_cache_namespace
-            teacher_kwargs["cache_salt"] = f"{namespace}:{int(kwargs['global_steps']) - 1}"
+            teacher_cache_salt = f"{namespace}:{int(kwargs['global_steps']) - 1}"
 
         final_output = outputs[-1]
         # TODO: Support output:list[AgentLoopOutput]
@@ -236,7 +234,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             response_ids=final_output.response_ids,
             validate=validate,
             sample_kwargs=kwargs,
-            **teacher_kwargs,
+            cache_salt=teacher_cache_salt,
         )
 
         if final_output.reward_score is not None:
@@ -258,9 +256,9 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             field = output.as_dict()
-            if use_rollout_store:
-                assert output.aux_objects, f"Missing {tq.AUX_SLOT} in session {uid}_{session_id}"
-            if use_rollout_store or use_teacher_store:
+            if not validate and (self.rollout_uses_object_store or self.teacher_uses_object_store):
+                if self.rollout_uses_object_store:
+                    assert output.aux_objects, f"Missing {tq.AUX_SLOT} in session {uid}_{session_id}"
                 pack_agent_aux_refs(field, output)
             field.update(kwargs)
             # do not store raw image/video

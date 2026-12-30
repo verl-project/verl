@@ -1171,16 +1171,15 @@ class AgentLoopWorker:
                 if routing_value is not None:
                     # Non-tensor batch values arrive as 0-d numpy objects / arrays; normalize to Python.
                     routing_key = routing_value.item() if hasattr(routing_value, "item") else routing_value
-            teacher_kwargs = {"cache_salt": cache_salt} if cache_salt is not None else {}
             teacher_output = await self.teacher_server_manager.compute_teacher_logprobs_single(
                 sequence_ids=prompt_ids + response_ids,
                 multi_modal_data=output.multi_modal_data,
                 mm_processor_kwargs=output.mm_processor_kwargs,
                 mm_processor_output=getattr(output, "mm_processor_output", None),
                 routing_key=routing_key,
-                **teacher_kwargs,
+                cache_salt=cache_salt,
             )
-            if cache_salt is not None and isinstance(teacher_output, list):
+            if cache_salt is not None:
                 output.teacher_aux_objects = teacher_output
                 return
             teacher_ids, teacher_logprobs = teacher_output

@@ -125,7 +125,7 @@ class AsyncTeacherLLMServerManager:
         *,
         cache_salt: Optional[str] = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | list[AuxSpan]:
-        """Return teacher tensors, or object spans for an external top-k request."""
+        """Compute teacher log probabilities for a single unpadded sequence."""
         multi_modal_data = multi_modal_data or {}
         teacher_key = self._resolve_teacher_key(routing_key)
         teacher_model_config = self.teacher_model_configs[teacher_key]

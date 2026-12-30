@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import uuid
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -89,21 +88,15 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
         # Rollout already passes the routing replay flag to vLLM.
         writers.append((rollout, "rollout", f"verl-{namespace}", {}))
 
-    # Check all teacher prefixes before changing any writer configuration.
     if teacher_uses_object_store:
         models = config.distillation.teacher_models
-        seen_prefixes: set[str] = set()
         for name, teacher in models.items():
             # The default teacher is only a template in multi-teacher configurations.
             if len(models) > 1 and name == "teacher_model":
                 continue
             key = "default" if len(models) == 1 else teacher.key
             _validate_inference(teacher.inference, f"teacher {key!r} inference")
-            safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(key))
-            prefix = f"verl-opd-{safe_key}-{namespace}"
-            if prefix in seen_prefixes:
-                raise ValueError(f"Duplicate AuxOutput object_key_prefix: {prefix}")
-            seen_prefixes.add(prefix)
+            prefix = f"verl-opd-{quote(str(key), safe='')}-{namespace}"
             writers.append((teacher.inference, "teacher", prefix, teacher_fields))
 
     OmegaConf.update(rollout, "prefix_cache_namespace", namespace, force_add=True)
