@@ -26,6 +26,7 @@ from verl.utils.tensor.torch_functional import (
     distributed_mean_max_min_std,
     expand_as_nested,
     masked_mean,
+    remove_pad_token,
 )
 
 
@@ -178,3 +179,11 @@ def test_expand_as_nested():
 
     with pytest.raises(AssertionError):
         expand_as_nested(tensor, nested_tensor.unsqueeze(-1))
+
+
+def test_remove_pad_token():
+    """Valid token ids must be selected by attention_mask, regardless of padding side."""
+    input_ids = torch.tensor([[5, 6, 7, 0, 0], [0, 0, 8, 9, 10]])
+    attention_mask = torch.tensor([[1, 1, 1, 0, 0], [0, 0, 1, 1, 1]])
+
+    assert remove_pad_token(input_ids, attention_mask) == [[5, 6, 7], [8, 9, 10]]
