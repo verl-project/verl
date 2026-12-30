@@ -258,8 +258,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
         if self._server_address:
-            # Propagate the Ray node IP to non-Ray MP WorkerProcs so direct sharded_p2p binds ZMQ/P2P on it.
-            os.environ.setdefault("VERL_ZMQ_IP", self._server_address)
+            # Propagate the Ray node IP to non-Ray MP WorkerProcs so P2P endpoints bind on a reachable IP.
             os.environ.setdefault("VERL_P2P_HOST", self._server_address)
         self._server_port = None
 
@@ -343,7 +342,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             # DPLBAsyncMPClient.call_utility_async broadcasts to every DP EngineCore via
             # call_utility_all_async but discards [1:] and returns only DP rank 0's workers.
             # Flatten every managed DP EngineCore's per-worker results in DP rank order so
-            # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
+            # callers see all DP * TP * PP workers.
             per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
             return [item for engine_results in per_engine for item in engine_results]
         return await self.engine.collective_rpc(

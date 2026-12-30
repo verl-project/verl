@@ -162,6 +162,9 @@ class ShardedP2PWeightReceiver:
         if self._puller is None:
             raise RuntimeError("ShardedP2PWeightReceiver.apply called before prepare")
 
+        if self._box_source is not None and not self._box_source.is_valid():
+            self._box_source = None
+
         if self._box_source is None:
             if make_box_source is not None:
                 metas = self._puller.tensor_metas()

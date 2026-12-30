@@ -35,6 +35,7 @@ from verl.workers.engine.hf_shard import Box
 from verl.workers.rollout import rank_local_bake
 
 from .layout import SKIP, WHOLE, Segment, intersect
+from .transport import copy_tensor_bytes
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -133,6 +134,10 @@ class BoxSource:
         across sleep/wake cycles can refresh their views.
         """
         return {name: action.targets for name, action in self.plans.items() if isinstance(action, Scatter)}
+
+    def is_valid(self) -> bool:
+        """Return False if cached parameter views have been invalidated (e.g. across sleep/wake)."""
+        return True
 
     def mark_loaded(self, names: Sequence[str]) -> None:  # noqa: B027
         """Optional hook called after direct-scatter writes complete."""
@@ -278,7 +283,7 @@ class WeightInstaller:
             src_dev = stored if stored.device == self.device else stored.to(self.device, non_blocking=non_blocking)
             staged.append((dst, src_dev))
         for dst, src_dev in staged:
-            dst.copy_(src_dev.transpose(-1, -2))
+            copy_tensor_bytes(dst, src_dev.transpose(-1, -2))
         if synchronize:
             self._synchronize()
         self._untranspose_s += time.perf_counter() - start
@@ -295,8 +300,8 @@ class WeightInstaller:
         self.on_fallback(batch)
         self._loaded_fallback_names += len(batch)
 
-    def _enqueue_fallback(self, name: str, tensor: torch.Tensor) -> None:
-        dev_tensor = self._to_device(tensor)
+    def _enqueue_fallback(self, name: str, tensor: torch.Tensor, *, detached: bool = False) -> None:
+        dev_tensor = tensor if (detached and tensor.device == self.device) else self._to_device(tensor)
         nbytes = dev_tensor.numel() * dev_tensor.element_size()
         self._fallback_batch.append((name, dev_tensor))
         self._fallback_batch_bytes += nbytes
@@ -310,14 +315,22 @@ class WeightInstaller:
         if is_full and seg.name not in self._whole_staging:
             t = seg.tensor(buffer)
             if seg.transposed:
-                # Materialize row-major on target device (or CPU if target is CPU).
+                # Materialize row-major on target device into fresh storage: for singleton dims
+                # (e.g. [1, K] small scales), transpose(-1, -2).contiguous() returns a view
+                # aliasing the receive ring buffer, which would be overwritten before flush.
                 stored_dev = t.transpose(-1, -2)
                 if stored_dev.device != self.device:
                     stored_dev = stored_dev.to(self.device, non_blocking=non_blocking)
-                t = stored_dev.transpose(-1, -2).contiguous()
-            elif t.device == self.device and not self.clone_device_views:
+                out = torch.empty(seg.global_shape, dtype=seg.dtype, device=self.device)
+                copy_tensor_bytes(out, stored_dev.transpose(-1, -2), non_blocking=non_blocking)
+                self._enqueue_fallback(seg.name, out, detached=True)
+                return
+            if t.device == self.device:
                 # Buffer may be reused by the next ReadBatch before on_fallback completes.
-                t = t.clone()
+                out = torch.empty(seg.global_shape, dtype=seg.dtype, device=self.device)
+                copy_tensor_bytes(out, t, non_blocking=non_blocking)
+                self._enqueue_fallback(seg.name, out, detached=True)
+                return
             self._enqueue_fallback(seg.name, t)
             return
 
@@ -333,9 +346,9 @@ class WeightInstaller:
         if seg.transposed:
             stored = seg.view(buffer)
             src_dev = stored if stored.device == self.device else stored.to(self.device, non_blocking=non_blocking)
-            dst_view.copy_(src_dev.transpose(-1, -2))
+            copy_tensor_bytes(dst_view, src_dev.transpose(-1, -2))
         else:
-            dst_view.copy_(seg.tensor(buffer), non_blocking=non_blocking)
+            copy_tensor_bytes(dst_view, seg.tensor(buffer), non_blocking=non_blocking)
 
         self._whole_received[seg.name] += math.prod(seg.shape)
         if self._whole_received[seg.name] >= expected:
@@ -384,7 +397,7 @@ class WeightInstaller:
                         stored = seg.view(buffer)
                         stored_part = stored if not seg_sl else stored[_swap_slices(seg_sl)]
                         if stored_part.device == self.device:
-                            dst_view.copy_(stored_part.transpose(-1, -2))
+                            copy_tensor_bytes(dst_view, stored_part.transpose(-1, -2))
                         else:
                             # Copy into a contiguous slice only if needed, then batch H2D + transpose.
                             self._pending_transposed.append((dst_view, stored_part))
@@ -395,7 +408,7 @@ class WeightInstaller:
                     else:
                         src = seg.tensor(buffer)
                         src_part = src if not seg_sl else src[seg_sl]
-                        dst_view.copy_(src_part, non_blocking=(self.device.type != "cpu"))
+                        copy_tensor_bytes(dst_view, src_part, non_blocking=(self.device.type != "cpu"))
 
         # Flush pending reads referencing `buffer`.
         self._flush_transposed(synchronize=synchronize)
