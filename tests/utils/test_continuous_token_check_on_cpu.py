@@ -18,7 +18,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from verl.utils.tokenizer import continuous_token_check
+from verl.utils.tokenizer.continuous_token import MergeResult
 from verl.utils.tokenizer.continuous_token_check import (
+    _classify,
     _simulate_generation,
     _stop_token_ids,
     check_continuous_token_builder,
@@ -247,3 +250,37 @@ def test_stop_token_ids_merges_generation_config_and_tokenizer():
     assert _stop_token_ids(tokenizer, SimpleNamespace(eos_token_id=[5, 6, None])) == {5, 6, 7}
     assert _stop_token_ids(SimpleNamespace(eos_token_id=(3, 4)), None) == {3, 4}
     assert _stop_token_ids(SimpleNamespace(), None) == set()
+
+
+class _SquashTokenizer:
+    """Token 0 is whitespace; every other token is a distinct printable character."""
+
+    def decode(self, ids):
+        return "".join(" " if i == 0 else chr(96 + i) for i in ids)
+
+
+def _dropped_token_result(tokenizer):
+    merge_result = MergeResult(token_ids=[1, 2, 0, 0], appended_token_count=0, kind="context")
+    return _classify(tokenizer, "tool.merge_at3.tool", [1, 2, 0, 0], merge_result, [1, 2, 0, 3])
+
+
+def test_dropped_boundary_token_is_not_whitespace_only():
+    # The aligned window is [3] ("c") but the builder kept [0] (" "): a content token was dropped.
+    result = _dropped_token_result(_SquashTokenizer())
+    assert result.status == "boundary"
+    assert result.whitespace_only is False
+
+
+def test_ignore_strippable_raises_on_dropped_boundary_token(monkeypatch, caplog):
+    builder = SimpleNamespace(tokenizer=_SquashTokenizer())
+
+    def check(builder, *, stop_token_ids):
+        return [_dropped_token_result(builder.tokenizer)]
+
+    monkeypatch.setattr(continuous_token_check, "check_continuous_token_builder", check)
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        with pytest.raises(ValueError, match="does not reproduce the chat template"):
+            verify_continuous_token_builder(
+                builder, mode="ignore_strippable", hf_model_type=None, generation_config=None
+            )
+    assert "tolerated by ignore_strippable" not in caplog.text
