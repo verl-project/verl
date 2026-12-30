@@ -82,15 +82,16 @@ def _is_cuda_platform() -> bool:
         current_platform = None
     if current_platform is not None and not current_platform.is_unspecified():
         return bool(current_platform.is_cuda())
-    from verl.utils.distributed.device import is_torch_npu_available
-
     return not is_torch_npu_available(check_device=False)
 
 
 def _is_hopper() -> bool:
-    from vllm.platforms import current_platform
+    try:
+        from vllm.platforms import current_platform
+    except ImportError:
+        return False
 
-    return current_platform.is_device_capability(90)
+    return bool(current_platform.is_device_capability(90))
 
 
 def _should_auto_disable_deep_gemm(hf_config: Any) -> bool:

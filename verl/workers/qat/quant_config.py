@@ -669,23 +669,51 @@ def has_non_w4a16_moe_groups(quantization_config: Any) -> bool:
             other_targets.extend(targets)
     if not other_targets:
         return False
-    w4a16_covers_all_experts = MOE_TARGET in w4a16_targets
-    mentioned = sorted({int(tok) for pat in other_targets for tok in re.findall(r"\d+", pat) if int(tok) <= 2048})[:24]
-    nums = sorted({0, 1, 2, *mentioned})
-    expert_probes = [
-        f"{prefix}.{layer}.{container}.0.{proj}"
+    ignore = list(quantization_config.get("ignore") or [])
+    w4a16_explicit = [t for t in w4a16_targets if t != "Linear"]
+    mentioned = sorted(
+        {
+            int(tok)
+            for pat in (*w4a16_targets, *other_targets, *ignore)
+            for tok in re.findall(r"\d+", pat)
+            if int(tok) <= 2048
+        }
+    )[:24]
+    nums = sorted({0, 1, 2, 3, 64, *mentioned, *(m + 1 for m in mentioned if m < 2048)})
+    family_probes = [
+        [f"{prefix}.{layer}.{container}.{eid}.{proj}" for layer in nums for eid in (0, 1) for proj in projs]
         for prefix in ("model.layers", "language_model.model.layers", "language_model.layers")
-        for layer in nums
-        for container, proj in (("mlp.experts", "gate_proj"), ("block_sparse_moe.experts", "w1"))
+        for container, projs in (
+            ("mlp.experts", ("gate_proj", "up_proj", "down_proj")),
+            ("block_sparse_moe.experts", ("w1", "w2", "w3")),
+        )
     ]
+    expert_probes = [probe for probes in family_probes for probe in probes]
+    active_families = [
+        probes
+        for probes in family_probes
+        if any(not _matches(probe, ignore) and _matches(probe, w4a16_explicit) for probe in probes)
+    ]
+    w4a16_covers_all_experts = MOE_TARGET in w4a16_targets or (
+        bool(active_families)
+        and all(
+            _matches(probe, w4a16_explicit)
+            for probes in active_families
+            for probe in probes
+            if not _matches(probe, ignore)
+        )
+    )
     for target in other_targets:
         if target == "Linear":
             if not w4a16_covers_all_experts:
                 return True
-        elif ".experts." in target.replace(r"\.", ".").replace("[.]", ".") or any(
-            _matches(probe, [target]) for probe in expert_probes
-        ):
-            return True
+        else:
+            matched_probes = [probe for probe in expert_probes if _matches(probe, [target])]
+            if matched_probes:
+                if any(not _matches(probe, ignore) for probe in matched_probes):
+                    return True
+            elif ".experts." in target.replace(r"\.", ".").replace("[.]", "."):
+                return True
     return False
 
 

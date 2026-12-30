@@ -1178,15 +1178,47 @@ def test_real_vllm_compressed_tensors_config_keeps_qwen3_moe_router_unquantized(
 def test_shared_experts_fp8_group_is_not_classified_as_routed_moe(monkeypatch):
     from verl.workers.qat.quant_config import has_non_w4a16_moe_groups
 
+    fp8_weights = {"num_bits": 8, "type": "float", "strategy": "block", "block_structure": [128, 128]}
     cfg = _raw_ct_config(
         linear_group={
             "targets": [r"re:.*\.shared_experts\..*"],
-            "weights": {"num_bits": 8, "type": "float", "strategy": "block", "block_structure": [128, 128]},
+            "weights": fp8_weights,
         },
         moe_group=_raw_mxfp4_group(),
     )
     assert has_non_w4a16_moe_groups(cfg) is False
     monkeypatch.setattr(quant_patch, "_is_cuda_platform", lambda: True)
+    monkeypatch.setattr(quant_patch, "_is_hopper", lambda: False)
+    monkeypatch.setattr(quant_patch, "_should_auto_disable_deep_gemm", lambda hf_config: False)
     kwargs = {"moe_backend": "marlin"}
     quant_patch.set_default_vllm_quantization_backends(cfg, kwargs)
     assert kwargs["moe_backend"] == "marlin"
+
+    # Equivalent routed-expert regexes (e.g. [.] dot classes or container-scoped mlp.experts) take precedence
+    # over a fallback "Linear" FP8 group, whereas single-expert W4A16 leaves remaining experts on "Linear".
+    for equivalent_moe_regex in (r"re:.*[.]experts[.].*", r"re:.*\.mlp\.experts\..*"):
+        equiv_cfg = _raw_ct_config(
+            linear_group={"targets": ["Linear"], "weights": fp8_weights},
+            moe_group={**_raw_mxfp4_group(), "targets": [equivalent_moe_regex]},
+        )
+        assert has_non_w4a16_moe_groups(equiv_cfg) is False
+        options = {}
+        quant_patch.set_default_vllm_quantization_backends(equiv_cfg, options)
+        assert options == {"moe_backend": "marlin", "linear_backend": "deep_gemm"}
+
+    single_expert_cfg = _raw_ct_config(
+        linear_group={"targets": ["Linear"], "weights": fp8_weights},
+        moe_group={**_raw_mxfp4_group(), "targets": [r"re:.*\.experts\.0\..*"]},
+    )
+    assert has_non_w4a16_moe_groups(single_expert_cfg) is True
+
+    # Without vllm installed (CPU-only CI), _is_hopper() degrades gracefully instead of raising ModuleNotFoundError.
+    monkeypatch.undo()
+    monkeypatch.setattr(quant_patch, "_is_cuda_platform", lambda: True)
+    monkeypatch.setitem(sys.modules, "vllm", None)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", None)
+    monkeypatch.setitem(sys.modules, "vllm.utils.deep_gemm", None)
+    assert quant_patch._is_hopper() is False
+    options = {}
+    quant_patch.set_default_vllm_quantization_backends(cfg, options)
+    assert options == {"moe_backend": "marlin", "linear_backend": "deep_gemm"}

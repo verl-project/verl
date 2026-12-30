@@ -30,6 +30,7 @@ from verl.workers.qat.compressed_tensors import (  # noqa: E402
 )
 from verl.workers.rollout.vllm.patch.quant_patch import (  # noqa: E402
     apply_vllm_quant_patches,
+    clear_kv_cache,
     set_default_vllm_quantization_backends,
 )
 
@@ -149,8 +150,6 @@ def test_mxfp4_w4a16_marlin_direct_reload_matches_cold_load_under_cudagraphs(tmp
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
         CompressedTensorsMoEMethod,
     )
-
-    from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import clear_kv_cache
 
     request.addfinalizer(lambda: _set_reload_mode(monkeypatch, None))
     _set_reload_mode(monkeypatch, "direct")
