@@ -31,7 +31,12 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
-from verl.workers.rollout.replica import RolloutMode, RolloutPoolTargets, collect_rollout_pool_targets
+from verl.workers.rollout.replica import (
+    RolloutMode,
+    RolloutPoolTargets,
+    collect_rollout_pool_targets,
+    prefix_cache_salting_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -611,7 +616,7 @@ class CheckpointEngineManager:
         """Whether the rollout side tells weight versions apart by ``global_steps`` in a shared KV cache."""
         if pool_targets is not None:
             return pool_targets.requires_global_steps
-        return any(r.config.external_kv_cache_invalidation == "salt" for r in self.replicas)
+        return any(prefix_cache_salting_enabled(r.config) for r in self.replicas)
 
     def add_replicas(self, replicas: list[RolloutReplica]):
         """Add rollout replicas to the manager for elastic scale up, will rebuild process group.
@@ -765,7 +770,7 @@ class CheckpointEngineManager:
         """Drive vLLM's native WeightTransferEngine directly from trainer to vLLM servers."""
         pool_targets = await self._pool_targets()
         if global_steps is None and self._requires_global_steps(pool_targets):
-            raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
+            raise ValueError("prefix cache salting requires global_steps on every weight update")
         if pool_targets is None:
             pool_targets = collect_rollout_pool_targets(self.replicas)
         if not pool_targets.server_handles:
@@ -822,7 +827,7 @@ class CheckpointEngineManager:
                 pool_targets = collect_rollout_pool_targets(self.replicas)
 
         if global_steps is None and self._requires_global_steps(pool_targets):
-            raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
+            raise ValueError("prefix cache salting requires global_steps on every weight update")
 
         if not pool_targets.server_handles:
             return {}
@@ -978,7 +983,7 @@ class CheckpointEngineManager:
         # is no longer wiped, so a weight change without a new version would serve stale KV.
         pool_targets = await self._pool_targets()
         if global_steps is None and self._requires_global_steps(pool_targets):
-            raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
+            raise ValueError("prefix cache salting requires global_steps on every weight update")
 
         # 1. create a temporay worker group for all replicas
         if pool_targets is not None:
