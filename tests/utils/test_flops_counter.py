@@ -587,6 +587,21 @@ def test_tpu_device_flops(device_name: str, expected_tflops: float):
 
 
 @pytest.mark.parametrize(
+    ("unit", "expected_flops"),
+    [
+        ("K", 989000000000.0),
+        ("M", 989000000.0),
+        ("B", 989000.0),
+        ("G", 989000.0),
+        ("T", 989.0),
+        ("P", 0.989),
+    ],
+)
+def test_get_device_flops_units(unit: str, expected_flops: float):
+    assert math.isclose(get_device_flops(unit=unit, device_name="H100"), expected_flops)
+
+
+@pytest.mark.parametrize(
     ("vl_key", "text_model_type"),
     [
         ("qwen3_5", "qwen3_5_text"),
