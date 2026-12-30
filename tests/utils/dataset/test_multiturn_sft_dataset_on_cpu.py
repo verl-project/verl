@@ -546,6 +546,8 @@ def test_multiturn_sft_vlm_dataloader_on_cpu(model_path, vlm_data_file):
         ("Qwen2.5-0.5B", "split_separator"),
         ("Qwen2.5-0.5B", "mixed_separator"),
         ("Qwen2.5-0.5B", "trim_mixed_separator"),
+        ("Qwen2.5-0.5B", "normalized_separator"),
+        ("Qwen2.5-0.5B", "rejected_separator_probe"),
         ("Qwen2.5-0.5B", "role_blank_line"),
         ("Qwen2.5-0.5B", "trim_newlines"),
         ("Qwen2.5-0.5B", "literal_newlines"),
@@ -554,6 +556,7 @@ def test_multiturn_sft_vlm_dataloader_on_cpu(model_path, vlm_data_file):
         ("Qwen2.5-0.5B", "literal_suffix"),
         ("Qwen2.5-0.5B", "requires_metadata"),
         ("Qwen2.5-0.5B", "json_metadata"),
+        ("Qwen2.5-0.5B", "required_answer_tag"),
         ("Qwen2.5-0.5B", "conditional_header"),
         ("Qwen2.5-0.5B", "literal_role"),
         ("Qwen2.5-0.5B", "implicit_system"),
@@ -587,6 +590,15 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
         elif case == "trim_mixed_separator":
             prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant \t \n"
             content = "{{ message.content | trim }}"
+        elif case in ("normalized_separator", "rejected_separator_probe"):
+            prompt = "<|im_start|>assistant\n"
+            header = "<|im_start|>assistant \t{{ '' if message.content.startswith(' ') else ' \\n' }}"
+            if case == "normalized_separator":
+                content = "{{ message.content.replace('  ', ' ') }}"
+            else:
+                # Only the probe with an extra space fails.
+                reject = "{% if message.content.startswith('  ') %}{{ message.content.index('!') }}{% endif %}"
+                content = reject + content
         elif case in ("role_blank_line", "trim_newlines"):
             prompt, header = "<|im_start|>assistant\n", "<|im_start|>assistant\n\n"
             content = "{{ message.content | trim }}"
@@ -611,6 +623,9 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
         elif case == "json_metadata":
             prompt = "<|im_start|>assistant\n"
             header = "{% set _ = message.reasoning_content | tojson %}" + prompt
+        elif case == "required_answer_tag":
+            prompt = "<|im_start|>assistant\n"
+            header = "{% set _ = message.content.index('<answer>') %}" + prompt
         elif case == "literal_suffix":
             prompt, header = "<|im_start|>assistant\n<think>\n", "<|im_start|>assistant\n"
         elif case == "literal_thinking":
@@ -636,6 +651,14 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
     if case in ("requires_metadata", "json_metadata"):
         for message in messages:
             message["reasoning_content"] = "Test"
+    elif case == "required_answer_tag":
+        for message in messages:
+            if message["role"] == "assistant":
+                message["content"] = f"<answer>{message['content']}</answer>"
+    elif case in ("normalized_separator", "rejected_separator_probe"):
+        # The final separator token belongs to the answer, even when that is the whole answer.
+        messages[1]["content"] = " \nB"
+        messages[3]["content"] = " \n"
     elif case == "literal_role":
         messages[1]["content"] = " assistant"
     elif case == "literal_whitespace":
@@ -681,4 +704,7 @@ def test_multiturn_sft_assistant_loss_mask(tmp_path: Path, model: str, case: str
     if case == "json_metadata":
         # Only synthetic probes may fail without aborting a sample.
         with pytest.raises(TypeError):
+            dataset._process_single_message(1, {"role": "assistant", "content": "B"}, messages)
+    elif case == "required_answer_tag":
+        with pytest.raises(ValueError, match="substring not found"):
             dataset._process_single_message(1, {"role": "assistant", "content": "B"}, messages)

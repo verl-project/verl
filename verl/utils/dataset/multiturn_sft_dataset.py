@@ -42,6 +42,9 @@ from verl.utils.tokenizer.chat_template import apply_chat_template, extract_syst
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
+# Synthetic turns may lack fields or content that the template expects.
+_PROBE_ERRORS = (TemplateError, TypeError, ValueError, KeyError, IndexError, AttributeError)
+
 
 def _common_prefix_len(left: list[int], right: list[int]) -> int:
     for i, (a, b) in enumerate(zip(left, right, strict=False)):
@@ -211,8 +214,7 @@ class MultiTurnSFTDataset(Dataset):
                     add_generation_prompt=False,
                     **kwargs,
                 )
-            except (TemplateError, TypeError):
-                # A probe may lack real message fields, e.g. a value passed to Jinja's tojson.
+            except _PROBE_ERRORS:
                 return []
             return normalize_token_ids(tokens)[len(self.system_prompt) :]
 
@@ -231,23 +233,26 @@ class MultiTurnSFTDataset(Dataset):
         if start is None:
             return len(token_ids)
 
-        # Repeating the first whitespace character leaves a trimmed answer unchanged.
-        # Probe only ambiguous turns, retaining the original metadata and options.
-        try:
-            probe = apply_chat_template(
-                self.processor if self.processor is not None else self.tokenizer,
-                messages=[{**message, "content": content[0] + content}],
-                tools=tools,
-                add_generation_prompt=False,
-                return_dict=True,
-                return_tensors="pt",
-                **template_kwargs,
-            )
-        except (TemplateError, TypeError):
-            pass  # If the probe fails, keep the ambiguous token supervised.
-        else:
-            if torch.equal(probe["input_ids"][0], turn_ids):
-                return len(token_ids)
+        def unchanged_with(extra: str) -> bool:
+            try:
+                probe = apply_chat_template(
+                    self.processor if self.processor is not None else self.tokenizer,
+                    messages=[{**message, "content": content[0] + extra + content[1:]}],
+                    tools=tools,
+                    add_generation_prompt=False,
+                    return_dict=True,
+                    return_tensors="pt",
+                    **template_kwargs,
+                )
+            except _PROBE_ERRORS:
+                return False
+            return torch.equal(probe["input_ids"][0], turn_ids)
+
+        # A template can collapse repeated spaces without trimming the first one.
+        # Also try different whitespace, keeping the first character for conditional headers.
+        other = "\t" if content[0] != "\t" else " "
+        if unchanged_with(content[0]) and unchanged_with(other):
+            return len(token_ids)
 
         for i in range(len(token_ids)):
             if len(self.tokenizer.decode(token_ids[: i + 1])) > start:
