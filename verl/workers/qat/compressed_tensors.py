@@ -196,19 +196,21 @@ def _unpack_experts(name: str, tensor: torch.Tensor) -> Iterator[tuple[str, torc
 def _unpack_compressed_experts(
     name: str,
     compressed: Mapping[str, torch.Tensor],
+    expert_ids: Optional[list[int]] = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Split grouped quantization outputs into vLLM's per-expert parameter names."""
     match = _PACKED_EXPERTS.match(name)
     prefix, proj = match["prefix"], match["proj"]
-    for expert_id in range(next(iter(compressed.values())).shape[0]):
+    for row in range(next(iter(compressed.values())).shape[0]):
+        expert_id = row if expert_ids is None else expert_ids[row]
         if proj == "gate_up_proj":
             for projection_id, projection in enumerate(("gate_proj", "up_proj")):
                 for key, value in compressed.items():
-                    part = value[expert_id].chunk(2, dim=0)[projection_id]
+                    part = value[row].chunk(2, dim=0)[projection_id]
                     yield f"{prefix}.{expert_id}.{projection}.{key}", part
         else:
             for key, value in compressed.items():
-                yield f"{prefix}.{expert_id}.down_proj.{key}", value[expert_id]
+                yield f"{prefix}.{expert_id}.down_proj.{key}", value[row]
 
 
 class CompressedTensorsWeightQuantizer:
@@ -221,6 +223,19 @@ class CompressedTensorsWeightQuantizer:
     outputs. Everything else passes through unchanged.
     """
 
+    mxfp8_export_bf16 = False
+
+    def _export_input(self, tensor: torch.Tensor, scheme: "QuantizationScheme") -> torch.Tensor:
+        """Match the training operand precision without changing the quantization backend."""
+        if (
+            self.mxfp8_export_bf16
+            and tensor.device.type == "npu"
+            and tensor.dtype == torch.float32
+            and _preset_of(scheme) == ("MXFP8", None)
+        ):
+            return tensor.to(torch.bfloat16)
+        return tensor
+
     def __init__(self, ct_config: Mapping[str, Any]):
         self.ignore = list(ct_config.get("ignore") or [])
         self.schemes = _group_schemes(ct_config)
@@ -231,6 +246,7 @@ class CompressedTensorsWeightQuantizer:
         name: str,
         tensor: torch.Tensor,
         scheme: "QuantizationScheme",
+        expert_export_plan=None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Quantize a fused expert tensor once, then emit per-expert parameters."""
         preset = _preset_of(scheme)
@@ -247,7 +263,19 @@ class CompressedTensorsWeightQuantizer:
             if rows % 2 or (rows // 2) % block_rows:
                 raise ValueError(f"gate/up rows ({rows // 2}) must be divisible by FP8 block rows ({block_rows})")
 
-        for output_name, value in _unpack_compressed_experts(name, _compress_weight(tensor, scheme)):
+        # The normal FSDP path already split Qwen weights. Other CT aliases
+        # (e.g. experts.down_proj.weight) reach us packed. Preserve the original
+        # grouped quantizer and map its compact rows back to global expert ids.
+        expert_ids = None
+        if expert_export_plan is not None and preset == ("MXFP8", None):
+            ids = expert_export_plan.ids_for(name, tensor.shape[0])
+            if len(ids) < tensor.shape[0]:
+                expert_ids = list(ids)
+                tensor = tensor[expert_ids]
+        elif expert_export_plan is not None:
+            expert_export_plan.fallbacks["non_mxfp8_packed"] += 1
+        compressed = _compress_weight(self._export_input(tensor, scheme), scheme)
+        for output_name, value in _unpack_compressed_experts(name, compressed, expert_ids):
             prefix, key = output_name.rsplit(".", 1)
             yield f"{prefix}.{self._compressed_key(key)}", value
 
@@ -268,19 +296,23 @@ class CompressedTensorsWeightQuantizer:
             return None
         return self._module_scheme(name[: -len(".weight")])
 
-    def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
+    def __call__(
+        self, weights: Iterable[tuple[str, torch.Tensor]], *, expert_export_plan=None
+    ) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in weights:
             packed = _PACKED_EXPERTS.match(name) if tensor.ndim == 3 else None
             scheme = self._module_scheme(f"{packed['prefix']}.0.gate_proj") if packed else None
             if packed and scheme is not None:
-                yield from self._compress_packed_experts(name, tensor, scheme)
+                yield from self._compress_packed_experts(name, tensor, scheme, expert_export_plan)
                 continue
+            if packed and expert_export_plan is not None:
+                expert_export_plan.fallbacks["unquantized_packed"] += 1
             scheme = self._scheme_for(name, tensor)
             if scheme is None:
                 yield name, tensor
                 continue
             prefix = name[: -len("weight")]
-            for key, value in _compress_weight(tensor, scheme).items():
+            for key, value in _compress_weight(self._export_input(tensor, scheme), scheme).items():
                 yield prefix + self._compressed_key(key), value
 
 
@@ -351,14 +383,16 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
         scheme = self._module_scheme(f"{packed['prefix']}.0.gate_proj" if packed else name[: -len(".weight")])
         return scheme is not None and is_nvfp4_per_token_scheme(scheme.weights, scheme.input_activations)
 
-    def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
+    def __call__(
+        self, weights: Iterable[tuple[str, torch.Tensor]], *, expert_export_plan=None
+    ) -> Iterator[tuple[str, torch.Tensor]]:
         # gate_proj waits here for its up_proj, which shares its global scale.
         pending: dict[str, dict[str, torch.Tensor]] = {}
         for name, tensor in weights:
             per_token = self._is_per_token_expert(name, tensor)
             self._check_carveout(name, per_token)
             if not per_token:
-                yield from super().__call__([(name, tensor)])
+                yield from super().__call__([(name, tensor)], expert_export_plan=expert_export_plan)
                 continue
             experts = _unpack_experts(name, tensor) if tensor.ndim == 3 else [(name, tensor)]
             for weight_name, weight in experts:
@@ -429,7 +463,9 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
     def _compressed_key(self, key: str) -> str:
         return "weight_scale_inv" if key == "weight_scale" else key
 
-    def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
+    def __call__(
+        self, weights: Iterable[tuple[str, torch.Tensor]], *, expert_export_plan=None
+    ) -> Iterator[tuple[str, torch.Tensor]]:
         if self.passthrough:
             # Megatron-Bridge already exported DeepSeek-V4's private FP8/FP4
             # layout. vLLM allocated the expert bytes as uint8, so only
@@ -439,7 +475,7 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
                     tensor = tensor.view(torch.uint8)
                 yield name, tensor
             return
-        yield from super().__call__(weights)
+        yield from super().__call__(weights, expert_export_plan=expert_export_plan)
 
 
 class SGLangMxfp8WeightQuantizer:
@@ -570,6 +606,7 @@ def dispatch_rollout_weight_quantizer(
             quantizer = SGLangMxfp8WeightQuantizer(quantization_config)
         else:
             quantizer = CompressedTensorsWeightQuantizer(quantization_config)
+            quantizer.mxfp8_export_bf16 = getattr(rollout_config, "mxfp8_export_bf16", False)
     elif "fp8" in quant_method:
         qat_modes = {"fp8"}
         quantizer = Fp8ConfigWeightQuantizer(quantization_config, model_types=model_types)

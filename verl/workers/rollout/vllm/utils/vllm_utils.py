@@ -64,7 +64,7 @@ VLLM_LORA_INT_ID = 123
 VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
 
-_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?=\.)")
 
 ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {
@@ -73,6 +73,13 @@ ENGRAM_MODEL_ARCHITECTURES = frozenset(
         "Qwen4MoeForConditionalGeneration",
     }
 )
+
+
+def _get_expert_map(module):
+    # Some backends expose a binary mask on the module, not the global-to-local map.
+    manager = getattr(module, "expert_map_manager", None)
+    mapping = getattr(manager, "expert_map", None)
+    return mapping if mapping is not None else getattr(module, "expert_map", None)
 
 
 def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config: Any) -> int:
@@ -606,6 +613,67 @@ class vLLMColocateWorkerExtension:
             loaded_buffers = self._apply_buffer_updates_all_models(buffer_updates, named_buffers)
             logger.info(f"vLLM load weights, loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}")
 
+    def get_ep_local_export_layout(self):
+        """Report this worker only. The server flattens results across DP engines."""
+        try:
+            from vllm.distributed import get_ep_group
+            from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+        except ImportError:
+            # Older vLLM versions cannot report the layout of the packed expert weights.
+            return None
+
+        config = self.model_runner.vllm_config
+        pc = config.parallel_config
+        node = os.environ.get("VERL_RAY_NODE_ID")
+        if (
+            not node
+            or not getattr(pc, "enable_expert_parallel", False)
+            or getattr(pc, "enable_eplb", True)
+            or getattr(pc, "pipeline_parallel_size", None) != 1
+            or not getattr(pc, "tensor_parallel_size", None)
+            or getattr(config, "speculative_config", True)
+            or getattr(config, "lora_config", True)
+        ):
+            return None
+
+        group = get_ep_group()
+        counts = {}
+        local = {}
+        for name, mod in self.model_runner.get_model().named_modules():
+            if not isinstance(mod, RoutedExperts):
+                continue
+            moe = getattr(mod, "moe_config", None)
+            matches = _LAYER_RE.findall(name + ".")
+            count = getattr(moe, "num_logical_experts", None)
+            if (
+                len(matches) != 1
+                or count is None
+                or getattr(mod, "dynamic_eplb", False)
+                or getattr(moe, "num_experts", None) != count
+                or getattr(moe, "tp_size", None) != 1
+            ):
+                return None
+            layer = int(matches[0])
+            expert_map = _get_expert_map(mod)
+            if layer in counts or getattr(expert_map, "shape", None) != (count,):
+                return None
+            counts[layer] = int(count)
+            local[layer] = (expert_map >= 0).nonzero(as_tuple=True)[0].tolist()
+        if not local:
+            return None
+        return {
+            "node": node,
+            "ipc": self._get_zmq_handle(),
+            "num_experts": counts,
+            "layout": {
+                "tp_size": int(pc.tensor_parallel_size),
+                "tp_rank": int(self.local_rank) % pc.tensor_parallel_size,
+                "ep_size": int(group.world_size),
+                "ep_rank": int(group.rank_in_group),
+                "local_experts": local,
+            },
+        }
+
     def _get_zmq_handle(self) -> str:
         """Get ZMQ handle for communication.
 
@@ -657,9 +725,7 @@ class vLLMColocateWorkerExtension:
             # an AITER kernel is active, which would make every expert look resident.
             for name, mod in model.named_modules():
                 mgr = getattr(mod, "expert_map_manager", None)
-                emap = getattr(mgr, "expert_map", None) if mgr is not None else None
-                if emap is None:
-                    emap = getattr(mod, "expert_map", None)
+                emap = _get_expert_map(mod)
                 if emap is None:
                     continue
                 m = _LAYER_RE.search(name + ".")

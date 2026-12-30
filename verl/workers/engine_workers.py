@@ -924,8 +924,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         # 2. determine if we need a base weight sync (adapter path only)
+        export_kwargs = {}
+        plan = None
+        if (
+            getattr(self.config.rollout, "ep_local_expert_export", False)
+            and getattr(self.actor.engine.engine_config, "strategy", None) == "fsdp_turbo"
+            and self.config.rollout.name == "vllm"
+            and getattr(self.actor.engine, "_rollout_weight_quantizer", None) is not None
+        ):
+            plan = await self.rollout.get_ep_local_export_plan()
+            export_kwargs["expert_export_plan"] = plan
+            logger.info(
+                "EP_LOCAL_EXPORT rank=%s replica=%s ep=%s layers=%s local_expert_slots=%s",
+                torch.distributed.get_rank(),
+                self.rollout.replica_rank,
+                plan.layout.ep_size if plan else "full",
+                len(plan.num_experts) if plan else 0,
+                sum(map(len, plan.layout.local_experts.values())) if plan else "full",
+            )
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
+            layered_summon=self.layered_summon, base_sync_done=True, **export_kwargs
         )
 
         do_lora_base_sync = (
@@ -942,9 +960,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 per_tensor_param_base, peft_config=_base_peft_config, base_sync_done=False, global_steps=global_steps
             )
 
+        if plan is not None:
+            per_tensor_param = plan.track_outputs(per_tensor_param)
         await self.rollout.update_weights(
             per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
         )
+        if plan is not None:
+            logger.info(
+                "EP_LOCAL_EXPORT_RESULT rank=%s step=%s candidates=%s selected=%s weights=%s scales=%s "
+                "other_expert_keys=%s fallback_tensors=%s",
+                torch.distributed.get_rank(),
+                global_steps,
+                plan.candidates,
+                plan.selected,
+                plan.emitted["weight"],
+                plan.emitted["weight_scale"],
+                plan.emitted["other"],
+                dict(plan.fallbacks),
+            )
+            if not plan.candidates:
+                logger.warning("EP-local layout resolved but no supported packed expert tensors were found")
 
         log_gpu_memory_usage("After update_weights", logger=logger)
 

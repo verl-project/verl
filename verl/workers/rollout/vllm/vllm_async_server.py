@@ -216,6 +216,9 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         if placement_group is None:
             os.environ[get_visible_devices_keyword()] = cuda_visible_devices
         os.environ["VERL_REPLICA_RANK"] = str(replica_rank)
+        # Different hosts of the same replica may use identical node-local IPC paths.
+        if getattr(config, "ep_local_expert_export", False):
+            os.environ["VERL_RAY_NODE_ID"] = ray.get_runtime_context().get_node_id()
         # Forward the Ray job id into the vLLM worker subprocess so the
         # colocated weight-transfer IPC socket path is unique per Ray job.
         # Without this, two concurrent verl jobs on the same node both bind

@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+from collections.abc import Callable
+from contextlib import ExitStack
 from functools import wraps
 
 import torch
 import torch.nn.functional as F
+from tensordict import TensorDict
 
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.torch_dtypes import PrecisionType
@@ -25,6 +29,8 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
+
+logger = logging.getLogger(__name__)
 
 
 class _Float32Projection(torch.overrides.TorchFunctionMode):
@@ -83,7 +89,15 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.utils.device import set_accelerator_compatible
 
         set_accelerator_compatible()
-        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
+        turbo_config = self.engine_config.turbo_config
+        quantization = turbo_config.get("quantization") or {}
+        plan = quantization.get("quantization_plan") or {}
+        if self.engine_config.weight_quant_cache_enabled and plan:
+            # Keep singleton experts cacheable even when both staging shortcuts are disabled.
+            extra_args = plan.get("extra_args") or {}
+            plan = {**plan, "extra_args": {**extra_args, "enable_local_expert_cache": True}}
+            turbo_config = {**turbo_config, "quantization": {**quantization, "quantization_plan": plan}}
+        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, turbo_config)
         plan = getattr(self.fsdp_turbo_config.distributed, "vp_plan", None)
         self._freeze_vocab = getattr(plan, "freeze", False)
         # Older Turbo parsers silently ignore unknown fields.
@@ -93,6 +107,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
+        if self.engine_config.pre_h2d_enabled:
+            fsdp = self.fsdp_turbo_config.distributed.fsdp_plan
+            if not fsdp.cpu_offload or fsdp.fsdp_implementation != "native":
+                raise ValueError("Pre-H2D lookup requires a native offloaded FSDP weight cache")
         rr_cfg = getattr(self.engine_config, "router_replay", None)
         rr_mode = (
             rr_cfg.get("mode", "disabled") if hasattr(rr_cfg, "get") else getattr(rr_cfg, "mode", "disabled")
@@ -186,7 +204,82 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if self.engine_config.weight_quant_cache_enabled:
+            self._bind_weight_quant_cache(module)
+
         return module
+
+    def _bind_weight_quant_cache(self, module) -> None:
+        from copy import copy
+
+        from fsdp_turbo.quantization.cache import EngineWeightQuantCache
+        from torch.distributed.tensor import DTensor
+
+        self._weight_quant_cache = EngineWeightQuantCache(
+            enabled=self.engine_config.weight_quant_cache_enabled,
+            max_bytes=self.engine_config.weight_quant_cache_max_bytes,
+        )
+        copied_configs = {}
+        bound_count = 0
+        offload_bound_count = 0
+        for parameter in module.parameters():
+            local_weight = parameter._local_tensor if isinstance(parameter, DTensor) else parameter
+            config = getattr(local_weight, "config", None)
+            if getattr(config, "quant_mode", None) != "lp_ag" or not hasattr(local_weight, "_quantizer"):
+                continue
+            source = getattr(local_weight, "_tensor", None)
+            if source is not None and source.device.type == "cpu":
+                # The NPU staging wrapper inherits this parameter's config.
+                copied_config = copy(config)
+                copied_config.weight_quant_fn = self._weight_quant_cache.bind_cpu_weight(source)
+                offload_bound_count += 1
+            else:
+                config_id = id(config)
+                if config_id not in copied_configs:
+                    copied_config = copy(config)
+                    copied_config.weight_quant_fn = self._weight_quant_cache.quantize
+                    copied_configs[config_id] = copied_config
+                copied_config = copied_configs[config_id]
+            local_weight.config = copied_config
+            bound_count += 1
+        early = {"expert": 0, "linear": 0}
+        if self.engine_config.pre_h2d_enabled:
+            from fsdp_turbo.quantization.expert_staging import install_staging_cache
+
+            early = install_staging_cache(
+                module,
+                self._weight_quant_cache,
+                experts=self.engine_config.expert_pre_h2d_cache,
+                linear=self.engine_config.linear_pre_h2d_cache,
+            )
+        logger.info(
+            "MXFP8 cache bound=%d offloaded=%d expert_pre_h2d_bound=%d linear_pre_h2d_bound=%d",
+            bound_count,
+            offload_bound_count,
+            early["expert"],
+            early["linear"],
+        )
+
+    def forward_backward_batch(
+        self, data: TensorDict, loss_function: Callable | None, forward_only: bool = False
+    ) -> list[TensorDict]:
+        """Keep quantized weights within one update, and activations within one attention call."""
+        cache = getattr(self, "_weight_quant_cache", None)
+        with ExitStack() as stack:
+            if cache is not None:
+                stack.enter_context(cache.window())
+            if self.engine_config.reuse_mxfp8_qkv_inputs:
+                from torchao_ascend.ops.npu.qkv_reuse import reuse_qkv_inputs
+
+                stack.enter_context(reuse_qkv_inputs(self.module))
+            result = super().forward_backward_batch(data, loss_function, forward_only)
+        if cache is not None:
+            logger.info(
+                "MXFP8 cache role=%s stats=%s",
+                "ref" if self.engine_config.forward_only else ("oldlp" if forward_only else "actor"),
+                cache.snapshot(),
+            )
+        return result
 
     def prepare_model_inputs(self, micro_batch):
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
