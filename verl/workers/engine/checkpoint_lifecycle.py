@@ -1200,7 +1200,7 @@ class TrainerCheckpointCoordinator:
         for item in nested_receipts:
             if isinstance(item, WorkerSaveReceipt):
                 coord.record_receipt(item)
-            elif isinstance(item, (list, tuple)):
+            elif isinstance(item, list | tuple):
                 for sub in item:
                     if isinstance(sub, WorkerSaveReceipt):
                         coord.record_receipt(sub)
