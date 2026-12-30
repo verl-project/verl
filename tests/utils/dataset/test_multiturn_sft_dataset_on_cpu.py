@@ -308,6 +308,58 @@ def test_multiturn_sft_dataset_with_chat_template_kwargs(model_path: str, apply_
     print("All chat_template_kwargs tests passed!")
 
 
+def _no_padding_truncation_dataset(monkeypatch, truncation, max_length, seq_len):
+    """Build a no_padding dataset with deterministic tensors, without model files."""
+    input_ids = torch.arange(seq_len, dtype=torch.long) + 1000
+    loss_mask = torch.arange(seq_len, dtype=torch.long) % 2
+
+    dataset = MultiTurnSFTDataset.__new__(MultiTurnSFTDataset)
+    dataset.pad_mode = DatasetPadMode.NO_PADDING
+    dataset.truncation = truncation
+    dataset.max_length = max_length
+    dataset.processor = None
+    dataset.tokenizer = None
+    dataset.tools = None
+    dataset.enable_thinking = None
+    dataset.enable_thinking_default = None
+    dataset.apply_chat_template_kwargs = {}
+    dataset.dataframe = pd.DataFrame({"messages": [[]]})
+
+    def build_messages(self, example):
+        return [{"role": "user", "content": "x"}]
+
+    def process_single_message(self, index, message, full_message, tools=None, enable_thinking=None):
+        return input_ids, loss_mask, torch.ones_like(input_ids), {}
+
+    monkeypatch.setattr(MultiTurnSFTDataset, "_build_messages", build_messages)
+    monkeypatch.setattr(MultiTurnSFTDataset, "_process_single_message", process_single_message)
+    monkeypatch.setattr(MultiTurnSFTDataset, "sanity_check", lambda self, *args, **kwargs: None)
+    monkeypatch.setattr(
+        "verl.utils.dataset.multiturn_sft_dataset.print_assembled_message", lambda *args, **kwargs: None
+    )
+    return dataset, input_ids, loss_mask
+
+
+@pytest.mark.parametrize("truncation, expected_slice", [("left", slice(-6, None)), ("right", slice(0, 6))])
+def test_no_padding_truncation(monkeypatch, truncation, expected_slice):
+    seq_len, max_length = 16, 6
+    dataset, input_ids, loss_mask = _no_padding_truncation_dataset(monkeypatch, truncation, max_length, seq_len)
+
+    item = dataset[0]
+
+    assert set(item) == {"input_ids", "position_ids", "loss_mask"}
+    assert torch.equal(item["input_ids"], input_ids[expected_slice])
+    assert torch.equal(item["loss_mask"], loss_mask[expected_slice])
+    assert torch.equal(item["position_ids"], torch.arange(seq_len)[expected_slice])
+
+
+def test_no_padding_truncation_error(monkeypatch):
+    dataset, _, _ = _no_padding_truncation_dataset(monkeypatch, "error", 6, 16)
+
+    with pytest.raises(ValueError, match="is larger than"):
+        dataset[0]
+
+
 def generate_image(description: str, size: str = "256x256"):
     """Generate a simple image based on description.
 
