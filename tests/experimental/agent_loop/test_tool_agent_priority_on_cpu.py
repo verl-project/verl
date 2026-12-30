@@ -325,3 +325,47 @@ async def test_tool_agent_minimal_stub_remains_compatible():
 
     assert server.calls[0]["priority_present"] is True
     assert server.calls[0]["priority"] == 0
+
+
+@pytest.mark.asyncio
+async def test_tool_agent_sibling_sessions_share_priority_with_distinct_routing_keys():
+    """Sibling sessions from the same prompt can share a scheduling priority without sharing
+    a routing key (request_id), and later turns of each session retain their own routing key."""
+    num_siblings = 4
+    turns_per_session = 3
+    shared_server = _RecordingServerManager(
+        [TokenOutput(token_ids=[10 + i], stop_reason="completed") for i in range(num_siblings * turns_per_session)]
+    )
+    loops = [
+        _make_tool_loop(
+            shared_server,
+            continuation_priority_boost=100,
+            full_determinism=False,
+            tool_call_turns=turns_per_session - 1,
+        )
+        for _ in range(num_siblings)
+    ]
+
+    await asyncio.gather(
+        *(
+            loop.run(
+                sampling_params={},
+                priority=np.int64(7),
+                raw_prompt=[{"role": "user", "content": "shared prompt"}],
+            )
+            for loop in loops
+        )
+    )
+
+    assert len(shared_server.calls) == num_siblings * turns_per_session
+    calls_by_routing_key: dict[str, list[dict[str, Any]]] = {}
+    for call in shared_server.calls:
+        calls_by_routing_key.setdefault(call["request_id"], []).append(call)
+
+    # All n=4 sibling sessions have distinct routing keys despite sharing priority=7.
+    assert len(calls_by_routing_key) == num_siblings
+    for routing_key, session_calls in calls_by_routing_key.items():
+        assert len(session_calls) == turns_per_session
+        assert all(c["request_id"] == routing_key for c in session_calls)
+        assert [c["priority"] for c in session_calls] == [7, -93, -193]
+        assert all(type(c["priority"]) is int for c in session_calls)
