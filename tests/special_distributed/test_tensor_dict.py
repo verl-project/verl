@@ -172,23 +172,20 @@ def test_vocab_parallel_sum_pi_squared():
         )
         pre_call = vocab_parallel_logits.detach().clone()
 
-        output = vocab_parallel_sum_pi_squared(vocab_parallel_logits)
+        output = vocab_parallel_sum_pi_squared(vocab_parallel_logits, chunk_size=32)
         output.sum().backward()
 
         full_ref = logits_dt.detach().clone().requires_grad_(True)
-        target = calculate_sum_pi_squared_from_logits(full_ref)
+        target = calculate_sum_pi_squared_from_logits(full_ref, chunk_size=32)
         target.sum().backward()
 
         torch.testing.assert_close(output, target, atol=1e-5, rtol=1e-5)
         # non-destructive: input shard must not be mutated
         torch.testing.assert_close(vocab_parallel_logits.detach(), pre_call)
         gtol = 2e-2 if dtype == torch.bfloat16 else (2e-3 if dtype == torch.float16 else 1e-5)
-        torch.testing.assert_close(
-            vocab_parallel_logits.grad,
-            full_ref.grad[:, tp_rank * vocab_size_per_tp : (tp_rank + 1) * vocab_size_per_tp],
-            atol=gtol,
-            rtol=gtol,
-        )
+        ref_grad_shard = full_ref.grad[:, tp_rank * vocab_size_per_tp : (tp_rank + 1) * vocab_size_per_tp]
+        assert ref_grad_shard.abs().max() > 5 * gtol
+        torch.testing.assert_close(vocab_parallel_logits.grad, ref_grad_shard, atol=gtol, rtol=gtol)
         # sanity: Σπ² ∈ (0, 1]
         assert torch.all(output > 0)
         assert torch.all(output <= 1.0 + 1e-5)

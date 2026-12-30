@@ -259,15 +259,32 @@ def _worker_vocab_parallel_sum_pi_squared_gloo(rank: int, world_size: int, rende
                 torch.manual_seed(123)
                 vocab_size = 64 * world_size
                 v_local = vocab_size // world_size
-                full = torch.randn(7, vocab_size, dtype=dtype) * 3.0
-                # Concentrate global peak on rank 0 for rows 0..2 and rank 1 for rows 3..6
-                full[:3, 0] = 28.0
-                full[3:, vocab_size - 1] = 28.0
+                tol = 1e-10 if dtype == torch.float64 else 1e-5
+                gtol = 2e-2 if dtype == torch.bfloat16 else (2e-3 if dtype == torch.float16 else 1e-5)
+
+                # Forward stability under saturated cross-rank peaks (rank 0 on rows 0..2, rank 1 on rows 3..6)
+                full_peaked = torch.randn(7, vocab_size, dtype=dtype) * 3.0
+                full_peaked[:3, 0] = 28.0
+                full_peaked[3:, vocab_size - 1] = 28.0
+                shard_peaked = full_peaked[:, rank * v_local : (rank + 1) * v_local].clone()
+                shard_peaked_pre = shard_peaked.clone()
+                out_peaked_tp = tp_utils.vocab_parallel_sum_pi_squared(shard_peaked, chunk_size=3)
+                out_peaked_ref = calculate_sum_pi_squared_from_logits(full_peaked, chunk_size=3)
+                torch.testing.assert_close(out_peaked_tp, out_peaked_ref, atol=tol, rtol=tol)
+                torch.testing.assert_close(shard_peaked, shard_peaked_pre, atol=0.0, rtol=0.0)
+
+                # Forward + multi-chunk backward on moderate cross-rank peaks so every row on both ranks
+                # has large gradients (positive on the peak rank, negative on the competing rank)
+                full = torch.randn(7, vocab_size, dtype=dtype) * 0.5
+                full[:3, 0] = 5.8
+                full[:3, vocab_size - 1] = 4.3
+                full[3:, 0] = 4.3
+                full[3:, vocab_size - 1] = 5.8
                 shard = full[:, rank * v_local : (rank + 1) * v_local].clone().requires_grad_(True)
                 shard_pre = shard.detach().clone()
 
                 grad_out = torch.linspace(
-                    0.25, 1.75, 7, dtype=torch.float64 if dtype == torch.float64 else torch.float32
+                    0.5, 1.75, 7, dtype=torch.float64 if dtype == torch.float64 else torch.float32
                 )
                 out_tp = tp_utils.vocab_parallel_sum_pi_squared(shard, chunk_size=3)
                 (out_tp * grad_out).sum().backward()
@@ -276,16 +293,12 @@ def _worker_vocab_parallel_sum_pi_squared_gloo(rank: int, world_size: int, rende
                 out_ref = calculate_sum_pi_squared_from_logits(full_ref, chunk_size=3)
                 (out_ref * grad_out).sum().backward()
 
-                tol = 1e-10 if dtype == torch.float64 else 1e-5
                 torch.testing.assert_close(out_tp, out_ref, atol=tol, rtol=tol)
                 torch.testing.assert_close(shard.detach(), shard_pre, atol=0.0, rtol=0.0)
-                gtol = 2e-2 if dtype == torch.bfloat16 else (2e-3 if dtype == torch.float16 else 1e-5)
-                torch.testing.assert_close(
-                    shard.grad,
-                    full_ref.grad[:, rank * v_local : (rank + 1) * v_local],
-                    atol=gtol,
-                    rtol=gtol,
-                )
+                ref_grad_shard = full_ref.grad[:, rank * v_local : (rank + 1) * v_local]
+                # Ensure every chunk row has gradient magnitude above gtol so zero/truncated backward fails
+                assert (ref_grad_shard.abs().amax(dim=-1) > gtol).all()
+                torch.testing.assert_close(shard.grad, ref_grad_shard, atol=gtol, rtol=gtol)
 
             # Large-vocabulary float16 (152,064 > 65,504) must not overflow local or global exp sums
             v_big = 152064 // world_size
