@@ -67,7 +67,7 @@ class SFTTensorCollator:
 
         # Handle tensor values by creating a NestedTensor.
         for key in tensor_keys:
-            if isinstance(batch[0][key], torch.Tensor):
+            if isinstance(batch[0].get(key), torch.Tensor):
                 tensors = [item[key] for item in batch]
                 final_batch[key] = nested_tensor_from_tensor_list(tensors)
             else:
