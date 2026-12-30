@@ -15,6 +15,7 @@
 import importlib.util
 import sys
 import types
+from collections import namedtuple
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock
@@ -646,6 +647,143 @@ def _install_fake_reload(monkeypatch, events, *, is_npu=False, direct=True):
     config = types.ModuleType("vllm.config")
     config.set_current_vllm_config = lambda cfg: nullcontext()
     monkeypatch.setitem(sys.modules, config.__name__, config)
+
+
+@pytest.fixture
+def ipc_plan(monkeypatch):
+    events = []
+    _install_fake_reload(monkeypatch, events)
+    monkeypatch.setattr(_vllm_rollout_utils, "is_cuda_available", True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    reload = sys.modules["vllm.model_executor.model_loader.reload"]
+    reload.check_plannable = Mock()
+    direct = sys.modules[reload.__name__ + ".direct"]
+    direct.loadable_tensors = lambda model: model.named_parameters()
+    base = types.ModuleType("vllm.distributed.weight_transfer.base")
+    base.ParamMeta = namedtuple("ParamMeta", "name dtype shape")
+    monkeypatch.setitem(sys.modules, base.__name__, base)
+
+    model = _ToyModel()
+    for name in ("a", "b"):
+        model.register_parameter(name, torch.nn.Parameter(torch.zeros(2)))
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(model)
+    config = worker.model_runner.vllm_config
+    config.model_config = None
+    config.additional_config = {"use_load_plan": True}
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+    state = types.SimpleNamespace(value=1, dtype=torch.float32, shape=(2,), events=events)
+
+    def trace(target, metadata):
+        events.append("trace")
+        assert list(metadata) == [base.ParamMeta(n, state.dtype, state.shape) for n in ("a", "b")]
+        return {n: getattr(target, n).detach() for n in ("a", "b")}
+
+    def copy(weights, plan=None):
+        events.append("normal" if plan is None else "planned")
+        for name, tensor in weights:
+            dest = getattr(model, name).detach() if plan is None else plan[name]
+            dest.copy_(tensor.flatten())
+
+    model.load_weights = copy
+    reload.plan_loads = Mock(side_effect=trace)
+    reload.load_planned = lambda model, plan, weights: copy(weights, plan)
+
+    def receive(on_bucket_received):
+        bucket = torch.full(state.shape, state.value, dtype=state.dtype)
+        on_bucket_received([("a", bucket)], False)
+        buffer = ("model.layers.0.e_score_correction_bias", torch.full((4,), float(state.value)))
+        on_bucket_received([("b", bucket.fill_(-state.value)), buffer], True)
+        bucket.zero_()  # The sender can overwrite the buffer after the callback.
+        events.append("drained")
+
+    receiver = types.SimpleNamespace(receive_weights=receive)
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", lambda **kwargs: receiver)
+    return worker, reload, state
+
+
+def test_ipc_plan_reuses_live_views_only_for_ipc(ipc_plan):
+    worker, _, state = ipc_plan
+    model = worker.model_runner.model
+    for i in range(1, 5):
+        if i == 4:
+            model.a.data = model.a.data.clone()
+        state.value = i
+        state.events.clear()
+        worker.update_weights_from_ipc()
+        trace = ["trace"] if i in (2, 4) else []
+        copies = ["normal" if i == 1 else "planned"] * 2
+        assert state.events == ["start_reload", *trace, *copies, "drained", "finish_reload"]
+        torch.testing.assert_close(model.a, torch.full_like(model.a, i))
+        torch.testing.assert_close(model.b, torch.full_like(model.b, -i))
+        assert model.model.layers[0].e_score_correction_bias.tolist() == [i] * 4
+
+    worker._update_weights([("a", torch.zeros(2))], peft_config=None, base_sync_done=False)
+    assert state.events[-1] == "normal"
+
+
+@pytest.mark.parametrize("change", [{"dtype": torch.float16}, {"shape": (1, 2)}])
+def test_ipc_plan_relearns_changed_metadata(ipc_plan, change):
+    worker, reload, state = ipc_plan
+    worker.update_weights_from_ipc()
+    worker.update_weights_from_ipc()
+    vars(state).update(change)
+    state.events.clear()
+    worker.update_weights_from_ipc()
+    assert state.events.count("normal") == 2
+    worker.update_weights_from_ipc()
+    worker.update_weights_from_ipc()
+    assert reload.plan_loads.call_count == 2
+    assert state.events[-4:] == ["planned", "planned", "drained", "finish_reload"]
+
+
+@pytest.mark.parametrize("stage", ["disabled", "layerwise", "check", "trace"])
+def test_ipc_plan_falls_back_without_repeated_probes(ipc_plan, stage):
+    worker, reload, state = ipc_plan
+    if stage == "disabled":
+        worker.model_runner.vllm_config.additional_config.clear()
+    elif stage == "layerwise":
+        sys.modules[reload.__name__ + ".direct"].direct_reload_active = lambda model: False
+    elif stage == "check":
+        reload.check_plannable.side_effect = RuntimeError("load plan: EPLB is not supported (layer)")
+    else:
+        reload.plan_loads.side_effect = RuntimeError("load plan: 1 fallback names write nothing themselves (e.g. x)")
+    for _ in range(3):
+        worker.update_weights_from_ipc()
+    assert state.events.count("normal") == 6
+    assert reload.plan_loads.call_count == int(stage == "trace")
+    if stage == "check":
+        reload.check_plannable.assert_called_once()
+    elif stage != "trace":
+        reload.check_plannable.assert_not_called()
+
+
+def test_ipc_plan_unexpected_trace_error_drains_then_disables(ipc_plan):
+    worker, reload, state = ipc_plan
+    worker.update_weights_from_ipc()
+    reload.plan_loads.side_effect = RuntimeError(
+        "load plan: tracing load_weights failed: RuntimeError('1 fallback names write nothing themselves')"
+    )
+    state.events.clear()
+    with pytest.raises(RuntimeError, match="tracing load_weights failed"):
+        worker.update_weights_from_ipc()
+    assert state.events == ["start_reload", "drained"]
+    worker.update_weights_from_ipc()
+    assert state.events.count("normal") == 2
+    reload.plan_loads.assert_called_once()
+
+
+def test_ipc_plan_not_cached_after_finish_failure(ipc_plan, monkeypatch):
+    worker, reload, _ = ipc_plan
+    worker.update_weights_from_ipc()
+    with monkeypatch.context() as patch:
+        patch.setattr(reload, "finish_reload", Mock(side_effect=RuntimeError("incomplete update")))
+        with pytest.raises(RuntimeError, match="incomplete update"):
+            worker.update_weights_from_ipc()
+    worker.update_weights_from_ipc()
+    worker.update_weights_from_ipc()
+    assert reload.plan_loads.call_count == 2
 
 
 @pytest.mark.parametrize("scheme", ["compressed-tensors", "fp8"])
