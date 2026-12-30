@@ -61,9 +61,6 @@ class RankLocalPlan:
     scatters: dict[str, Scatter] = field(default_factory=dict)
     skip: set[str] = field(default_factory=set)
     errors: dict[str, str] = field(default_factory=dict)
-    _params_cache: tuple[int, dict[str, torch.nn.Parameter]] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
 
 
 class _Unsupported(RuntimeError):
@@ -387,11 +384,7 @@ def bake(
 
 def targets(model: torch.nn.Module, plan: RankLocalPlan) -> dict[str, torch.Tensor]:
     """Return live strided destination views ``{hf_name: view}`` for every baked scatter."""
-    cache = plan._params_cache
-    if cache is None or cache[0] != id(model):
-        cache = (id(model), dict(model.named_parameters()))
-        plan._params_cache = cache
-    params = cache[1]
+    params = dict(model.named_parameters())
     out: dict[str, torch.Tensor] = {}
     for name, sc in plan.scatters.items():
         p = params.get(sc.param)

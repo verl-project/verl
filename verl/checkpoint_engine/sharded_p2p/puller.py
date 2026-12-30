@@ -174,8 +174,12 @@ class StreamPuller:
         *,
         reader_index: Optional[int] = None,
         plan_id: Optional[str] = None,
-    ) -> None:
-        """Connect to all publishing trainer targets and cache reader-facing window layouts."""
+    ) -> bool:
+        """Connect to all publishing trainer targets and cache reader-facing window layouts.
+
+        Returns ``True`` when the cached stream plan changed (callers should rebuild any
+        cached :class:`BoxSource`).
+        """
         p2p = self._ensure_engine()
         assert self._flow is not None
         if reader_index is not None and int(reader_index) != self.reader_index:
@@ -214,17 +218,19 @@ class StreamPuller:
                     f"StreamPuller(peer={self.peer_id}): init omitted stream_plan for plan_id={plan_id!r}, "
                     f"but cached plan_id is {self._plan_id!r}"
                 )
-            return
+            return False
 
         new_windows = list(window_layouts)
         new_key = (len(new_windows), sum(len(lay.segments) for _, ls in new_windows for lay in ls))
-        if (plan_id is not None and self._plan_id != plan_id) or self._plan_key != new_key:
+        plan_changed = (plan_id is not None and self._plan_id != plan_id) or self._plan_key != new_key
+        if plan_changed:
             self._window_layouts = new_windows
             self._plan_key = new_key
             self._plan_id = plan_id
             self._compiled_batches = None
         elif plan_id is not None:
             self._plan_id = plan_id
+        return plan_changed
 
     def tensor_metas(self) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
         """Global ``{name: (shape, dtype)}`` derived from cached window layouts (MoE-expanded)."""

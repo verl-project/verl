@@ -213,11 +213,13 @@ class _FakeActorWG:
         self.calls: list[str] = []
         self.ce_calls: list[tuple[list[str], dict[str, Any]]] = []
         self.plan_calls: int = 0
+        self.plan_force_flags: list[bool] = []
         self.seen_steps: list[int | None] = []
         self.cached_plan_ids: list[str | None] = [None] * world_size
 
-    def plan_sharded_p2p(self):
+    def plan_sharded_p2p(self, force_replan: bool = False):
         self.plan_calls += 1
+        self.plan_force_flags.append(bool(force_replan))
         return [
             [
                 ExportGroup(
@@ -571,16 +573,38 @@ def test_direct_sharded_p2p_caches_plan_id_slices_trainer_windows_and_handles_re
     assert init_payloads[2]["stream_plan"]["encoding"] == "json+zlib"
 
     # Simulate trainer rank 1 restart losing its cached plan_id -> Step 4 collectively re-plans
-    # across ALL trainer ranks (avoiding Megatron WORLD collective divergence) and resends windows.
+    # across ALL trainer ranks with force_replan=True (avoiding Megatron WORLD collective divergence).
     prev_plan_calls = actor.plan_calls
     actor.cached_plan_ids[1] = None
     mgr.update_weights(global_steps=4)
     assert actor.plan_calls == prev_plan_calls + 1
+    assert actor.plan_force_flags[-1] is True
     actor_inits = [kw for method, kw in actor.ce_calls if method == ["init_process_group", "init_process_group"]]
     assert actor_inits[-1]["windows"][0] is not None
     assert actor_inits[-1]["windows"][1] is not None
     init_payloads = [p for name, p in srv.events if name == "rpc:init"]
     assert init_payloads[-1]["stream_plan"]["encoding"] == "json+zlib"
+
+    # Retrying at the same global_steps must advance session_id while keeping set_global_steps exact.
+    mgr.update_weights(global_steps=4)
+    apply_payloads = [p for name, p in srv.events if name == "rpc:apply"]
+    assert apply_payloads[-2]["session_id"] == 4
+    assert apply_payloads[-1]["session_id"] == 5
+    assert apply_payloads[-1]["global_steps"] == 4
+    assert [v for name, v in srv.events if name == "set_global_steps"][-2:] == [4, 4]
+
+
+def test_direct_sharded_p2p_skips_trainer_finalize_when_rollout_finalize_fails():
+    """If rollout finalize fails during error cleanup, trainer slabs must not be freed underneath readers."""
+    srv = _FakeRolloutServer("fail-fin", world_size=2, fail_op="finalize")
+    rep = _FakeReplica(srv, RolloutMode.HYBRID)
+    actor = _FakeActorWG(world_size=2, fail_update=True)
+    mgr = _make_manager(actor, [rep])
+
+    with pytest.raises(RuntimeError, match="trainer rank 0 exploded"):
+        mgr.update_weights(global_steps=1)
+
+    assert "finalize" not in actor.calls
 
 
 def test_receiver_invalidates_box_source_on_pref_or_plan_change():

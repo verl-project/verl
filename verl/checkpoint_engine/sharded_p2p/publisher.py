@@ -26,7 +26,6 @@ import torch
 
 from verl.plugin.platform import get_platform
 from verl.plugin.platform.p2p import MemHandle, P2PEngine
-from verl.utils.distributed.device import get_torch_device
 from verl.workers.engine.hf_shard import HFShardSource
 
 from .flow import StreamTargetFlow
@@ -155,9 +154,9 @@ class StreamPublisher:
 
     def prepare(self, rank: int) -> ShardedP2PTargetMeta:
         """Ensure P2P target, ZMQ ROUTER, and registered ring exist; return target metadata."""
-        p2p = self._ensure_engine()
         self._ensure_ring()
-        assert self._flow is not None
+        assert self._p2p is not None and self._flow is not None
+        p2p = self._p2p
         regions = [mem.remote_region for mem in self._mems]
         peer_id = regions[0].peer if regions else f"trainer-{rank}-{id(self):x}"
         return ShardedP2PTargetMeta(
@@ -170,10 +169,6 @@ class StreamPublisher:
             num_buffers=self.num_buffers,
             publish_mode="stream",
         )
-
-    def _sync_device(self) -> None:
-        if self.device != "cpu":
-            get_torch_device().synchronize()
 
     @torch.no_grad()
     def _pack_window(

@@ -78,6 +78,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self.is_master = bool(is_master)
         self.publish_mode = publish_mode
         self.layout_mode = layout_mode
+        self._raw_device = device
         self.device = resolve_staging_device(device, publish_mode=publish_mode)
         self.p2p_backend = p2p_backend
         self.num_buffers = int(num_buffers)
@@ -99,17 +100,12 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self._puller: Optional[StreamPuller] = None
         self._sync_counter: int = 0
 
-    @classmethod
-    def supports_publish(cls, engine_kwargs: Optional[dict[str, Any]] = None) -> bool:
-        """Whether this engine configuration publishes an immutable trainer snapshot asynchronously."""
-        return False
-
     def _ensure_publisher(self) -> StreamPublisher:
         if self._publisher is None:
             self._publisher = StreamPublisher(
                 bucket_size=self.bucket_size,
                 num_buffers=self.num_buffers,
-                device=self.device,
+                device=self._raw_device,
                 p2p_backend=self.p2p_backend,
                 ephemeral_buffers=self.ephemeral_buffers,
                 timeout=self.timeout,
@@ -122,7 +118,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             self._puller = StreamPuller(
                 bucket_size=self.bucket_size,
                 reader_index=self._rank,
-                device=self.device,
+                device=self._raw_device,
                 p2p_backend=self.p2p_backend,
                 recv_buffers=self.recv_buffers,
                 ephemeral_buffers=self.ephemeral_buffers,

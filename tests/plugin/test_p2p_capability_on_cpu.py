@@ -2056,3 +2056,18 @@ def test_hixl_warmup_peers_skips_same_npu_ipc(hixl_env, monkeypatch):
         initiator.close()
         same_npu_target.close()
         other_npu_target.close()
+
+
+def test_configure_ucx_respects_explicit_ucx_tls(monkeypatch):
+    """Explicit UCX_TLS must prevent configure_ucx() from binding UCX_NET_DEVICES to an RDMA NIC."""
+    import os
+
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    monkeypatch.setenv("UCX_TLS", "tcp,sm,cuda_copy")
+    monkeypatch.setattr(p2p_utils, "select_rdma_device", lambda: "mlx5_0:1")
+
+    p2p_utils.configure_ucx()
+    assert "UCX_NET_DEVICES" not in os.environ
+    assert os.environ["UCX_TLS"] == "tcp,sm,cuda_copy"

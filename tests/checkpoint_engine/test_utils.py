@@ -54,7 +54,7 @@ class TrainingWorkerTest(TrainingWorker):
         await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def plan_sharded_p2p(self):
+    def plan_sharded_p2p(self, force_replan: bool = False):
         return self.engine.get_hf_shard_source().plan()
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)

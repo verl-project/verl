@@ -500,7 +500,7 @@ class vLLMColocateWorkerExtension:
                     device=device,
                     on_fallback=on_fallback,
                     make_box_source=make_box_source,
-                    session_id=int(payload.get("global_steps") or 0),
+                    session_id=int(payload.get("session_id") or payload.get("global_steps") or 0),
                     clone_device_views=bool(copy_bucket_views),
                     on_seen_names=on_seen_names,
                 )

@@ -118,8 +118,7 @@ class _FakeMegatronTrainer:
 
 def test_registry_registers_unified_sharded_p2p():
     assert CheckpointEngineRegistry.get("sharded_p2p") is ShardedP2PCheckpointEngine
-    assert ShardedP2PCheckpointEngine.supports_publish({"publish_mode": "stream"}) is False
-    assert ShardedP2PCheckpointEngine.supports_publish({"publish_mode": "snapshot"}) is False
+    assert ShardedP2PCheckpointEngine.send_weights_takes_engine is True
 
 
 @pytest.mark.parametrize("num_trainers,num_readers", [(2, 1), (2, 3), (3, 2)])
@@ -649,3 +648,65 @@ def test_plan_id_compression_rank_slicing_and_receiver_cache_e2e():
         for eng in t_engines:
             eng.close()
         rec.close()
+
+
+def test_sharded_p2p_auto_device_fallback_returns_live_connect_info(monkeypatch):
+    """ShardedP2PCheckpointEngine(device='auto') propagates 'auto' to StreamPublisher and returns
+    connect_info() from the replacement CPU P2P engine after device registration fallback."""
+    from verl.checkpoint_engine.sharded_p2p import publisher as pub_mod
+    from verl.plugin.platform.p2p import MemHandle, RemoteRegion
+
+    created: list[object] = []
+
+    class _FakeP2P:
+        def __init__(self, *, is_host: bool):
+            self.is_host = is_host
+            self.closed = False
+            created.append(self)
+
+        def connect_info(self) -> bytes:
+            assert not self.closed, "prepare() queried connect_info() on a closed pre-fallback engine"
+            return b"host-engine-info" if self.is_host else b"device-engine-info"
+
+        def register(self, tensor: torch.Tensor) -> MemHandle:
+            if not self.is_host:
+                raise RuntimeError("cuda RDMA register failed")
+            return MemHandle(
+                tensor=tensor,
+                region=RemoteRegion(
+                    peer="host-peer", addr=tensor.data_ptr(), nbytes=tensor.nbytes, kind="host", dev_id=0
+                ),
+            )
+
+        def unregister(self, mem: MemHandle) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(
+        "verl.checkpoint_engine.sharded_p2p_checkpoint_engine.resolve_staging_device",
+        lambda device, publish_mode="stream": "cuda:0" if device == "auto" else device,
+    )
+    monkeypatch.setattr(
+        pub_mod,
+        "resolve_staging_device",
+        lambda device, publish_mode="stream": "cuda:0" if device == "auto" else device,
+    )
+    monkeypatch.setattr(pub_mod, "allocate_buffer", lambda nbytes, device: torch.empty(nbytes, dtype=torch.uint8))
+    monkeypatch.setattr(
+        pub_mod,
+        "create_p2p_engine",
+        lambda *, role, device, p2p_backend, **kwargs: _FakeP2P(is_host=(device == "cpu")),
+    )
+
+    eng = ShardedP2PCheckpointEngine(bucket_size=256, device="auto", p2p_backend="loopback")
+    try:
+        meta = eng.prepare(rank=0, role="trainer")
+        assert len(created) == 2
+        assert created[0].closed is True
+        assert created[1].closed is False
+        assert meta.p2p_info == b"host-engine-info"
+        assert eng._publisher is not None and eng._publisher.device == "cpu"
+    finally:
+        eng.close()

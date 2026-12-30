@@ -633,7 +633,8 @@ def _gloo_hf_shard_worker(rank: int, world_size: int, init_file: str) -> None:
             contributes=(rank == 0),
         )
 
-        # 2) Stage-2 cross-boundary FP8 with nr==0 tail rank + HSDP inactive replica
+        # 2) Stage-2 cross-boundary FP8 (full_rows=32) + true nr==0 empty tail ranks (full_rows=2, br=2, ws=4)
+        #    + HSDP inactive replica
         fp8_32 = BlockQuantRecipe(
             block_rows=32,
             block_cols=32,
@@ -644,12 +645,31 @@ def _gloo_hf_shard_worker(rank: int, world_size: int, init_file: str) -> None:
             weight_key="weight",
             scale_key="scale",
         )
+        fp8_tail = BlockQuantRecipe(
+            block_rows=2,
+            block_cols=32,
+            pack_factor=1,
+            weight_dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.float32,
+            scale_fmt="fp32",
+            weight_key="weight",
+            scale_key="weight_scale_inv",
+        )
         mesh_1d = init_device_mesh("cpu", (world_size,))
         mesh_hsdp = init_device_mesh("cpu", (2, 2))
         full_s2 = torch.randn((32, 64), generator=g, dtype=torch.bfloat16)
+        exp_s2_w, exp_s2_s = quantize_2d_tensor(full_s2, fp8_32)
         s2_spec = ShardSpec(full_shape=(32, 64), mesh=mesh_1d, placements=(Shard(0),))
         s2_ls, s2_go = compute_local_shape_and_global_offset((32, 64), mesh_1d, [Shard(0)])
         s2_local = full_s2[int(s2_go[0]) : int(s2_go[0]) + int(s2_ls[0]), :].contiguous().reshape(-1)
+
+        # With full_rows=2 on world_size=4, ranks 0..1 get 1 row each and ranks 2..3 get nr==0 rows.
+        full_tail = torch.randn((2, 64), generator=g, dtype=torch.bfloat16)
+        exp_tail_w, exp_tail_s = quantize_2d_tensor(full_tail, fp8_tail)
+        tail_spec = ShardSpec(full_shape=(2, 64), mesh=mesh_1d, placements=(Shard(0),))
+        t_ls, t_go = compute_local_shape_and_global_offset((2, 64), mesh_1d, [Shard(0)])
+        assert (int(t_ls[0]) == 0) == (rank >= 2)
+        tail_local = full_tail[int(t_go[0]) : int(t_go[0]) + int(t_ls[0]), :].contiguous().reshape(-1)
 
         hsdp_spec = ShardSpec(full_shape=(32, 64), mesh=mesh_hsdp, placements=(Replicate(), Shard(0)))
         h_ls, h_go = compute_local_shape_and_global_offset((32, 64), mesh_hsdp, [Replicate(), Shard(0)])
@@ -661,6 +681,8 @@ def _gloo_hf_shard_worker(rank: int, world_size: int, init_file: str) -> None:
                     return mxfp8
                 if name in ("stage2.weight", "hsdp.weight"):
                     return fp8_32
+                if name == "stage2_tail.weight":
+                    return fp8_tail
                 return None
 
         eng = _FakeSpecEngine(
@@ -668,6 +690,7 @@ def _gloo_hf_shard_worker(rank: int, world_size: int, init_file: str) -> None:
                 ("indexed.weight", flat_q[idx].contiguous(), q_spec),
                 ("pp_only.weight", pp_vals, pp_spec),
                 ("stage2.weight", s2_local, s2_spec),
+                ("stage2_tail.weight", tail_local, tail_spec),
                 ("hsdp.weight", h_local, hsdp_spec),
             ]
         )
@@ -676,15 +699,39 @@ def _gloo_hf_shard_worker(rank: int, world_size: int, init_file: str) -> None:
         assert groups[0].collective is True  # non-rectangular quantized IndexedPlacement agreed via all_reduce(MIN)
         assert groups[1].collective is False  # empty PP IndexedPlacement stays strictly local
         assert groups[2].collective is True  # Stage-2 cross-boundary active on all 4 ranks
-        assert groups[3].collective is (rank < 2)  # HSDP active on replica 0, local no-op on replica 1
+        assert groups[3].collective is True  # Stage-2 with nr==0 tail ranks still participates collectively
+        assert groups[4].collective is (rank < 2)  # HSDP active on replica 0, local no-op on replica 1
 
         out = {name: (tensor.clone(), meta) for name, tensor, meta in src.iter_shards()}
         assert torch.equal(out["indexed.weight"][0].view(torch.uint8), exp_w.view(torch.uint8))
         assert torch.equal(out["indexed.weight_scale"][0], exp_s)
+        # Stage-2 exports each active rank's local quantized rows, while rank 0 owns the shared block scale.
+        s2_r0, s2_nr = int(s2_go[0]), int(s2_ls[0])
+        assert out["stage2.weight"][1].offset == (s2_r0, 0)
+        assert torch.equal(out["stage2.weight"][0].view(torch.uint8), exp_s2_w[s2_r0 : s2_r0 + s2_nr].view(torch.uint8))
         if rank == 0:
             assert torch.equal(out["pp_only.weight"][0], full_pp)
+            assert torch.equal(out["stage2.scale"][0].view(torch.uint8), exp_s2_s.view(torch.uint8))
+            assert torch.equal(out["stage2_tail.weight_scale_inv"][0], exp_tail_s)
+            assert torch.equal(out["hsdp.scale"][0].view(torch.uint8), exp_s2_s.view(torch.uint8))
         else:
             assert "pp_only.weight" not in out
+            assert "stage2.scale" not in out
+            assert "stage2_tail.weight_scale_inv" not in out
+            assert "hsdp.scale" not in out
+        # Stage-2 with nr==0 tail ranks: ranks 0..1 emit their 1-row weight shard; ranks 2..3 emit nothing.
+        if rank < 2:
+            t_r0, t_nr = int(t_go[0]), int(t_ls[0])
+            assert out["stage2_tail.weight"][1].offset == (t_r0, 0)
+            assert torch.equal(
+                out["stage2_tail.weight"][0].view(torch.uint8), exp_tail_w[t_r0 : t_r0 + t_nr].view(torch.uint8)
+            )
+            h_r0, h_nr = int(h_go[0]), int(h_ls[0])
+            assert out["hsdp.weight"][1].offset == (h_r0, 0)
+            assert torch.equal(out["hsdp.weight"][0].view(torch.uint8), exp_s2_w[h_r0 : h_r0 + h_nr].view(torch.uint8))
+        else:
+            assert "stage2_tail.weight" not in out
+            assert "hsdp.weight" not in out
     finally:
         dist.destroy_process_group()
 

@@ -11,9 +11,9 @@ no ``RolloutLayout`` push from rollout to trainer.
 Code lives under ``verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py`` and
 ``verl/checkpoint_engine/sharded_p2p/``:
 
-- ``verl/workers/engine/hf_shard.py`` — canonical HF shard descriptors (``HFShard``, ``ExportGroup``)
-  exported by FSDP/VeOmni (``get_per_tensor_param_shard``) and Megatron/MindSpeed
-  (``get_per_tensor_param_hf_shard``).
+- ``verl/workers/engine/hf_shard.py`` — canonical HF shard descriptors (``HFShard``, ``ExportGroup``,
+  ``ShardSpecHFShardSource``) built uniformly on ``engine.get_per_tensor_param_shard()`` across
+  FSDP / VeOmni / Megatron / MindSpeed.
 - ``verl/checkpoint_engine/sharded_p2p/layout.py`` & ``moe.py`` — canonical slab packing, stream window
   compilation, MoE fused/unfused coordinate expansion, and reader-side ``compile_read_batches()``.
 - ``verl/checkpoint_engine/sharded_p2p/flow.py`` — minimal ZMQ flow control
@@ -55,9 +55,9 @@ publishes its local shards once into canonical slabs, while each rollout worker 
 ``ShardedP2PCheckpointEngine`` sets ``send_weights_takes_engine = True`` so ``send_weights(engine,
 global_steps)`` receives the training engine directly instead of an all-gathered tensor iterator:
 
-- **FSDP / VeOmni** exports local ``HFShard`` descriptors via ``get_per_tensor_param_shard()``.
-- **Megatron / MindSpeed** exports local ``HFShard`` descriptors in final HF coordinates via
-  ``get_per_tensor_param_hf_shard()`` (reusing ``delta_export`` Megatron-Bridge probes).
+- **Unified shard export:** FSDP, VeOmni, Megatron, and MindSpeed all expose local HF shards via
+  ``get_per_tensor_param_shard()``, consumed by ``ShardSpecHFShardSource`` (which layers on
+  Stage-1/2 block quantization, FSDP2 MoE expansion, and Megatron ``etp_coalesce``).
 
 Each trainer rank packs its owned shards into fixed-size canonical ``SlabLayout`` windows (up to
 ``bucket_size``, double-buffered with ``num_buffers >= 2``). Trainers do not know rollout parallelism,
