@@ -1284,9 +1284,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
         assert torch.all(temperature > 0).item(), f"temperature tensor must be positive. Got {temperature}"
         logits.div_(temperature.unsqueeze(dim=-1).to(logits.dtype))
         ret = {}
-        # sum_pi_squared is non-destructive — must run before vocab_parallel_entropy.
-        if calculate_sum_pi_squared:
-            ret["sum_pi_squared"] = vocab_parallel_sum_pi_squared(logits)
         if calculate_entropy:
             logits_bak = logits.clone()
             # # disable the hint until the fused_kernel is optimized for triton>=3.3
@@ -1308,6 +1305,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
         else:
             logits_bak = logits
 
+        # sum_pi_squared is non-destructive and reads logits_bak so vocab_parallel_entropy's
+        # in-place backward on logits cannot invalidate its saved tensor.
+        if calculate_sum_pi_squared:
+            ret["sum_pi_squared"] = vocab_parallel_sum_pi_squared(logits_bak)
+
         # logits_processor_func return tensors with shape (1, total_nnz/cp_size)
         if distillation_use_topk or score_centering:
             from verl.workers.engine.megatron.models.util import get_thd_quant_align_size
@@ -1325,9 +1327,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 )
             )
         if not distillation_only:
-            # the cross entropy shifts fp32 logits in place; the score centering hook re-reads them in backward
+            # the cross entropy shifts fp32 logits in place; hooks saving logits_bak re-read it in backward
+            need_clone = score_centering or (calculate_sum_pi_squared and logits_bak.requires_grad)
             ret["log_probs"] = vocab_parallel_log_probs_from_logits(
-                logits_bak.clone() if score_centering else logits_bak, label
+                logits_bak.clone() if need_clone else logits_bak, label
             )
 
         return ret

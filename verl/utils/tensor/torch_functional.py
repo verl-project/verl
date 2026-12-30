@@ -754,21 +754,105 @@ def post_process_logits(input_ids, logits, temperature, top_k, top_p):
     return logits
 
 
-def calculate_sum_pi_squared_from_logits(logits: torch.Tensor):
+class _SumPiSquaredFromLogits(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits: torch.Tensor, chunk_size: int) -> torch.Tensor:
+        compute_dtype = (
+            torch.float32
+            if (not logits.is_floating_point() or logits.dtype in (torch.float16, torch.bfloat16))
+            else logits.dtype
+        )
+        orig_shape = logits.shape[:-1]
+        vocab_size = logits.shape[-1]
+        flat = logits.reshape(-1, vocab_size)
+        n_rows = flat.shape[0]
+
+        flat_max = torch.empty((n_rows, 1), dtype=compute_dtype, device=logits.device)
+        sum_exp = torch.empty((n_rows, 1), dtype=compute_dtype, device=logits.device)
+        out_flat = torch.empty((n_rows, 1), dtype=compute_dtype, device=logits.device)
+        for i in range(0, n_rows, chunk_size):
+            buf = flat[i : i + chunk_size].to(dtype=compute_dtype, copy=True)
+            row_max = buf.amax(dim=-1, keepdim=True)
+            buf.sub_(row_max)
+            buf.exp_()
+            row_sum_exp = buf.sum(dim=-1, keepdim=True)
+            buf.square_()
+            row_sum_exp_sq = buf.sum(dim=-1, keepdim=True)
+            flat_max[i : i + chunk_size] = row_max
+            sum_exp[i : i + chunk_size] = row_sum_exp
+            out_flat[i : i + chunk_size] = row_sum_exp_sq.div_(row_sum_exp.square())
+
+        ctx.save_for_backward(logits, flat_max, sum_exp, out_flat)
+        ctx.compute_dtype = compute_dtype
+        ctx.chunk_size = chunk_size
+        return out_flat.reshape(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        logits, flat_max, sum_exp, out_flat = ctx.saved_tensors
+        vocab_size = logits.shape[-1]
+        flat = logits.reshape(-1, vocab_size)
+        n_rows = flat.shape[0]
+        g = grad_output.reshape(-1, 1).to(ctx.compute_dtype)
+        grad_flat = torch.empty_like(flat)
+        bwd_chunk = max(1, ctx.chunk_size // 2)
+        for i in range(0, n_rows, bwd_chunk):
+            pi = flat[i : i + bwd_chunk].to(dtype=ctx.compute_dtype, copy=True)
+            pi.sub_(flat_max[i : i + bwd_chunk]).exp_()
+            pi.div_(sum_exp[i : i + bwd_chunk])
+            diff = pi - out_flat[i : i + bwd_chunk]
+            pi.mul_(diff).mul_(2.0 * g[i : i + bwd_chunk])
+            grad_flat[i : i + bwd_chunk] = pi.to(logits.dtype)
+        return grad_flat.reshape(logits.shape), None
+
+
+def calculate_sum_pi_squared_from_logits(logits: torch.Tensor, chunk_size: int = 2048) -> torch.Tensor:
     """
-    Compute exact sum of squared probabilities from logits.
-    Formula: Σπ² = exp(logsumexp(2*logits) - 2*logsumexp(logits))
+    Compute exact sum of squared probabilities from logits in memory-bounded chunks.
+    Formula: Σπ² = Σ exp(2 * (z - m)) / (Σ exp(z - m))² where m = max(z).
 
     Used for optimal baseline variance reduction as described in
     "What Matters for Model Merging at Scale?" (arXiv:2410.03617)
 
     Args:
         logits: Logits tensor (..., vocab_size).
+        chunk_size: Number of flattened token rows processed per chunk to bound
+            temporary fp32 workspace on large-vocabulary LLMs. Defaults to 2048.
 
     Returns:
-        Sum of squared probabilities tensor (...).
+        Sum of squared probabilities tensor (...,) in at least float32 precision
+        (preserving float64 inputs).
     """
-    return torch.exp(torch.logsumexp(2.0 * logits, dim=-1) - 2.0 * torch.logsumexp(logits, dim=-1))
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if logits.ndim == 0:
+        raise ValueError("logits must have at least 1 dimension (..., vocab_size)")
+    compute_dtype = (
+        torch.float32
+        if (not logits.is_floating_point() or logits.dtype in (torch.float16, torch.bfloat16))
+        else logits.dtype
+    )
+    if logits.shape[-1] == 0:
+        return logits.to(compute_dtype).sum(dim=-1) + float("nan")
+    if logits.numel() == 0:
+        return logits.to(compute_dtype).sum(dim=-1)
+    if torch.is_grad_enabled() and logits.requires_grad:
+        return _SumPiSquaredFromLogits.apply(logits, chunk_size)
+
+    orig_shape = logits.shape[:-1]
+    vocab_size = logits.shape[-1]
+    flat = logits.reshape(-1, vocab_size)
+    n_rows = flat.shape[0]
+    out = torch.empty(n_rows, dtype=compute_dtype, device=logits.device)
+    for i in range(0, n_rows, chunk_size):
+        buf = flat[i : i + chunk_size].to(dtype=compute_dtype, copy=True)
+        buf.sub_(buf.amax(dim=-1, keepdim=True))
+        buf.exp_()
+        sum_exp = buf.sum(dim=-1)
+        buf.square_()
+        sum_exp_sq = buf.sum(dim=-1)
+        out[i : i + chunk_size] = sum_exp_sq.div_(sum_exp.square_())
+    return out.reshape(orig_shape)
 
 
 """

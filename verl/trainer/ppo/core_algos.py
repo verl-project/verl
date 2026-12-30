@@ -955,9 +955,9 @@ def compute_optimal_token_baseline_advantage(
         # Compute returns (reward-to-go) for each timestep
         returns = (token_level_rewards * response_mask).flip(dims=[-1]).cumsum(dim=-1).flip(dims=[-1])
 
-        # Step 1: Compute w_per_timestep = 1 - 2π_t + Σπ²)
+        # Step 1: Compute w_per_timestep = 1 - 2π_t + Σπ² = ||e_a - π||_2^2 >= 0
         pi_t = torch.exp(old_log_probs)
-        w_per_timestep = 1 - 2 * pi_t + sum_pi_squared
+        w_per_timestep = (1 - 2 * pi_t + sum_pi_squared).clamp_min(0.0)
 
         # Step 2: Apply rollout importance sampling correction (if enabled)
         if rollout_is_weights is not None:
@@ -998,8 +998,8 @@ def compute_optimal_token_baseline_advantage(
 
             baseline_per_step = numerator / denominator  # [seq_len]
 
-            # Assign to all trajectories in this group
-            baselines[traj_idx] = baseline_per_step.unsqueeze(0).expand(N, -1)
+            # Assign to all trajectories in this group (cast to baselines.dtype when sum_pi_squared is upcast)
+            baselines[traj_idx] = baseline_per_step.to(baselines.dtype).unsqueeze(0).expand(N, -1)
 
             if handle_zero_tail:
                 # Optionally zero out the portion of the longest trajectory that extends
@@ -1071,9 +1071,9 @@ def compute_multi_turn_optimal_token_baseline_advantage(
         # Compute returns (reward-to-go) for each timestep
         token_returns = (token_level_rewards * response_mask).flip(dims=[-1]).cumsum(dim=-1).flip(dims=[-1])
 
-        # Step 1: Compute w_per_timestep = 1 - 2π_t + Σπ²)
+        # Step 1: Compute w_per_timestep = 1 - 2π_t + Σπ² = ||e_a - π||_2^2 >= 0
         pi_t = torch.exp(old_log_probs)
-        w_per_timestep = 1 - 2 * pi_t + sum_pi_squared
+        w_per_timestep = (1 - 2 * pi_t + sum_pi_squared).clamp_min(0.0)
 
         # Step 2: Apply rollout importance sampling correction (if enabled)
         if rollout_is_weights is not None:
@@ -1146,7 +1146,7 @@ def compute_multi_turn_optimal_token_baseline_advantage(
         for i in range(len(response_lengths)):
             if response_lengths[i] == 0:
                 continue
-            advantages[i, response_mask[i].bool()] = all_advantages[i, : response_lengths[i]]
+            advantages[i, response_mask[i].bool()] = all_advantages[i, : response_lengths[i]].to(advantages.dtype)
 
         advantages = advantages * response_mask  # [shape: (bs * n * turn, response_length)]
 

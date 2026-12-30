@@ -162,18 +162,36 @@ def test_vocab_parallel_sum_pi_squared():
     tp_rank = mpu.get_tensor_model_parallel_rank()
     vocab_size_per_tp = vocab_size // mpu.get_tensor_model_parallel_world_size()
 
-    vocab_parallel_logits = logits[:, tp_rank * vocab_size_per_tp : (tp_rank + 1) * vocab_size_per_tp].clone()
-    pre_call = vocab_parallel_logits.clone()
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
+        logits_dt = (logits * 3.0).to(dtype)
+        torch.distributed.broadcast(
+            logits_dt, mpu.get_tensor_model_parallel_src_rank(), group=mpu.get_tensor_model_parallel_group()
+        )
+        vocab_parallel_logits = (
+            logits_dt[:, tp_rank * vocab_size_per_tp : (tp_rank + 1) * vocab_size_per_tp].clone().requires_grad_(True)
+        )
+        pre_call = vocab_parallel_logits.detach().clone()
 
-    output = vocab_parallel_sum_pi_squared(vocab_parallel_logits)
-    target = calculate_sum_pi_squared_from_logits(logits)
+        output = vocab_parallel_sum_pi_squared(vocab_parallel_logits)
+        output.sum().backward()
 
-    torch.testing.assert_close(output, target, atol=1e-5, rtol=1e-5)
-    # non-destructive: input shard must not be mutated
-    torch.testing.assert_close(vocab_parallel_logits, pre_call)
-    # sanity: Σπ² ∈ (0, 1]
-    assert torch.all(output > 0)
-    assert torch.all(output <= 1.0 + 1e-5)
+        full_ref = logits_dt.detach().clone().requires_grad_(True)
+        target = calculate_sum_pi_squared_from_logits(full_ref)
+        target.sum().backward()
+
+        torch.testing.assert_close(output, target, atol=1e-5, rtol=1e-5)
+        # non-destructive: input shard must not be mutated
+        torch.testing.assert_close(vocab_parallel_logits.detach(), pre_call)
+        gtol = 2e-2 if dtype == torch.bfloat16 else (2e-3 if dtype == torch.float16 else 1e-5)
+        torch.testing.assert_close(
+            vocab_parallel_logits.grad,
+            full_ref.grad[:, tp_rank * vocab_size_per_tp : (tp_rank + 1) * vocab_size_per_tp],
+            atol=gtol,
+            rtol=gtol,
+        )
+        # sanity: Σπ² ∈ (0, 1]
+        assert torch.all(output > 0)
+        assert torch.all(output <= 1.0 + 1e-5)
 
     if mpu.get_tensor_model_parallel_rank() == 0:
         print("test_vocab_parallel_sum_pi_squared passes")
