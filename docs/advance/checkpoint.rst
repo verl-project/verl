@@ -478,8 +478,11 @@ requested save mode. The trainer rejects missing adapters before staging an epoc
 
 The Actor or Critic can opt in for the whole epoch. If both opt in, set the same
 ``async_error_policy`` on both. The smaller ``max_in_flight_epochs`` and
-``drain_timeout_s`` limits apply. An epoch is resumable only if every model role
-saves ``model``, ``optimizer``, and ``extra``.
+``drain_timeout_s`` limits apply. The roles share one wait deadline. Megatron
+ranks stop polling together on timeout. A writer that is still running retains
+its ``SOURCE_FROZEN`` receipt. Native write failures produce ``FAILED`` receipts
+and follow the configured error policy. The trainer skips ``on_save`` for
+attempts that have already failed.
 
 The Driver coordinates the two stages (``SOURCE_FROZEN -> PERSISTED -> COMMITTED / FAILED``).
 
@@ -489,7 +492,13 @@ The Driver coordinates the two stages (``SOURCE_FROZEN -> PERSISTED -> COMMITTED
 - ``find_latest_ckpt_path()`` selects the highest numeric step among valid manifests
   and the legacy checkpoint named by ``latest_checkpointed_iteration.txt``. A legacy
   directory has no ``COMMIT.json``. A damaged or incompatible manifest disqualifies
-  the step even when the tracker points to it.
+  the step even when the tracker points to it. In auto mode, the trainer checks
+  each active role's ``load_contents``. With the default training state, it skips
+  newer exports that lack optimizer state. Explicit model-only restores can
+  still select partial checkpoints without moving the global tracker backward.
+- If the root directory sync fails after the rename, the driver preserves both
+  the renamed directory and the last confirmed checkpoint. A later successful
+  sync lets the driver verify the manifest and include that step in retention.
 - Retention GC retires expired committed steps atomically via ``.trash/`` only after the new
   epoch is committed and never removes the latest committed step or in-flight/remote-pinned steps.
 - Defaults remain ``async_save=False`` and ``coordinated_commit=False`` for 100% backward

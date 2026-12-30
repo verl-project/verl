@@ -20,17 +20,28 @@ save_checkpoint / load_checkpoint dispatch, and edge cases.
 Uses real megatron.core with gloo backend on a single CPU process.
 """
 
+import errno
 import os
 import shutil
 import tempfile
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 import torch.distributed as dist
 from megatron.core import parallel_state as mpu
+from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest
+from torch.distributed.checkpoint import CheckpointException
 
 from verl.trainer.config import CheckpointConfig
+from verl.workers.engine.checkpoint_lifecycle import (
+    AsyncCheckpointError,
+    CheckpointCoordinator,
+    ParticipantPlan,
+    SaveStage,
+    WorkerSaveReceipt,
+)
 from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
 
 # ---------------------------------------------------------------------------
@@ -109,6 +120,7 @@ def _make_manager(
     bridge="auto",
     peft_cls=None,
     use_distributed_optimizer=False,
+    async_save=False,
 ):
     if save_contents is None:
         save_contents = ["model", "optimizer", "extra"]
@@ -118,7 +130,7 @@ def _make_manager(
     ckpt_config = CheckpointConfig(
         save_contents=list(save_contents),
         load_contents=list(load_contents),
-        async_save=False,
+        async_save=async_save,
     )
 
     model = _make_mock_model()
@@ -659,8 +671,6 @@ class TestModelShardedStateDictNotBuiltUnnecessarily:
 
 @pytest.mark.parametrize("rank,fail_manifest", [(0, False), (0, True), (1, False)])
 def test_coordinated_finalize_only_manifest_owner_scans(tmp_path, rank, fail_manifest):
-    from verl.workers.engine.checkpoint_lifecycle import SaveStage
-
     manager = _make_manager()
     manager.rank = rank
     manager.world_size = 2
@@ -693,3 +703,115 @@ def test_coordinated_finalize_only_manifest_owner_scans(tmp_path, rank, fail_man
             assert "manifest failure" in receipt.error_message
         assert sync.call_count == int(rank == 0 and not fail_manifest)
         assert bool(receipt.files) == (rank == 0 and not fail_manifest)
+
+
+class _NativeQueue:
+    """Reproduce MCore's pop-before-finalize behavior without starting CUDA writers."""
+
+    def __init__(self):
+        self.calls = {}
+        self.next_idx = 7
+        self.ready = False
+
+    def schedule_async_request(self, request):
+        idx = self.next_idx
+        self.next_idx += 1
+        self.calls[idx] = request
+        return idx
+
+    def maybe_finalize_async_calls(self, blocking):
+        assert not blocking
+        completed = []
+        while self.calls and self.ready:
+            idx = next(iter(self.calls))
+            for finalize in self.calls.pop(idx).finalize_fns:
+                finalize()
+            completed.append(idx)
+        return completed
+
+    def get_num_unfinalized_calls(self):
+        return len(self.calls)
+
+
+def _schedule(manager, aid, *, run_id="run", count=1, error=None):
+    frozen = WorkerSaveReceipt(
+        run_id=run_id,
+        attempt_id=aid,
+        global_step=1,
+        role="actor",
+        rank=0,
+        world_size=1,
+        storage_domain="local",
+        stage=SaveStage.SOURCE_FROZEN,
+    )
+    manager._coord_receipts[aid] = frozen
+
+    def persist():
+        manager._coord_receipts[aid] = replace(frozen, stage=SaveStage.PERSISTED)
+
+    requests = [AsyncRequest(async_fn=None, async_fn_args=(), finalize_fns=[]) for _ in range(count)]
+    if error is not None:
+        requests[-1].add_finalize_fn(MagicMock(side_effect=error))
+    manager._dispatch_finalize(requests, persist, attempt_id=aid)
+
+
+@pytest.mark.parametrize("wait, count", [(False, 1), (True, 2)])
+@pytest.mark.parametrize("policy", ["log_and_keep_last", "fail_fast"])
+def test_native_failure_preserves_fifo_and_reaches_error_policy(tmp_path, wait, count, policy):
+    manager = _make_manager(async_save=True)
+    manager._coord_queue = _NativeQueue()
+    manager._coord_queue.ready = True
+    error = CheckpointException("write failed", {}) if wait else OSError(errno.ENOSPC, "disk full")
+    with CheckpointCoordinator(str(tmp_path), async_error_policy=policy) as coord:
+        actor = ParticipantPlan(role="actor", rank=0, world_size=1, backend="megatron_dist", saved_contents=("model",))
+        plan, _ = coord.create_attempt(1, (actor,))
+        aid = plan.attempt_id
+        _schedule(manager, "earlier")
+        _schedule(manager, aid, run_id=plan.run_id, count=count, error=error)
+        _schedule(manager, "later")
+        if wait:
+            (failure,) = manager.wait_async_saves([aid], timeout_s=1)
+        else:
+            (failure,) = manager.poll_async_saves([aid])
+        assert failure.stage == SaveStage.FAILED
+        assert failure.error_type == type(error).__name__
+        assert failure.error_message == str(error)
+        assert failure.failed_stage == "megatron_native_finalize"
+        assert manager._coord_receipts["earlier"].stage == SaveStage.PERSISTED
+        assert manager._coord_receipts["later"].stage == SaveStage.SOURCE_FROZEN
+        assert manager._coord_calls == {9: "later"}
+        assert coord.record_receipt(failure) == SaveStage.FAILED
+        if policy == "fail_fast":
+            with pytest.raises(AsyncCheckpointError, match="megatron_native_finalize"):
+                coord.check_errors()
+        else:
+            assert coord.check_errors()[0].attempt_id == aid
+        assert manager.poll_async_saves(["later"])[0].stage == SaveStage.PERSISTED
+        assert not manager._coord_calls
+
+
+@pytest.mark.parametrize("timeout", [0, 0.025])
+def test_native_timeout_leaves_writer_eligible_for_later_completion(timeout):
+    manager = _make_manager(async_save=True)
+    manager._coord_queue = _NativeQueue()
+    _schedule(manager, "live")
+    with patch("verl.workers.engine.megatron.utils.checkpoint_manager.time") as clock:
+        clock.monotonic.side_effect = [0, 0, 0.01, 0.02, 0.025]
+        (receipt,) = manager.wait_async_saves(["live"], timeout_s=timeout)
+        assert sum(call.args[0] for call in clock.sleep.call_args_list) == pytest.approx(timeout)
+    assert receipt.stage == SaveStage.SOURCE_FROZEN
+    assert manager._coord_calls == {7: "live"}
+    manager._coord_queue.ready = True
+    assert manager.wait_async_saves(["live"], timeout_s=1)[0].stage == SaveStage.PERSISTED
+    assert not manager._coord_calls
+
+
+def test_native_queue_error_before_release_keeps_live_writer():
+    manager = _make_manager(async_save=True)
+    manager._coord_queue = _NativeQueue()
+    _schedule(manager, "live")
+    with patch.object(manager._coord_queue, "maybe_finalize_async_calls", side_effect=RuntimeError("collective")):
+        with pytest.raises(RuntimeError, match="collective"):
+            manager.poll_async_saves(["live"])
+    assert manager._coord_calls == {7: "live"}
+    assert manager.poll_async_saves(["live"])[0].stage == SaveStage.SOURCE_FROZEN

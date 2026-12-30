@@ -20,8 +20,9 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -29,6 +30,7 @@ from omegaconf import OmegaConf
 
 from verl.trainer.ppo.checkpoint_callback import CheckpointCallback
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+from verl.utils.misc.checkpoint_discovery import TRACKER_FILENAME
 from verl.utils.misc.fs import find_latest_ckpt_path
 from verl.workers.engine.checkpoint_lifecycle import (
     SaveStage,
@@ -394,7 +396,9 @@ def test_critic_only_settings_control_failure_backpressure_and_drain(tmp_path):
         assert critic.save_checkpoint_async.call_args.args[-1] == 2
         assert not actor._futures
         coordinator.drain()
-        critic.wait_async_saves.assert_called_once_with([plan.attempt_id], timeout_s=7.0)
+        critic.wait_async_saves.assert_called_once()
+        assert critic.wait_async_saves.call_args.args == ([plan.attempt_id],)
+        assert 0 < critic.wait_async_saves.call_args.kwargs["timeout_s"] <= 7.0
 
         trainer.global_steps = 2
 
@@ -489,3 +493,106 @@ def test_joint_epoch_obeys_tighter_limits(tmp_path):
     finally:
         actor.close()
         critic.close()
+
+
+@pytest.mark.parametrize("async_save,failed", [(False, True), (False, False), (True, False)])
+def test_on_save_only_for_eligible_attempts(tmp_path, async_save, failed):
+    trainer, actor, _ = _make_trainer_shell(
+        str(tmp_path), async_save=async_save, coordinated_commit=True, use_critic=False
+    )
+    trainer.config.actor_rollout_ref.actor.checkpoint.async_error_policy = "log_and_keep_last"
+    trainer.checkpoint_callback = Mock()
+    if failed:
+        save = actor.save_checkpoint_coordinated
+
+        def fail(*args, **kwargs):
+            (receipt,) = save(*args, **kwargs)
+            return [replace(receipt, stage=SaveStage.FAILED, error_message="disk full")]
+
+        actor.save_checkpoint_coordinated = fail
+    try:
+        trainer._save_checkpoint()
+        path = tmp_path / "global_step_1"
+        if failed:
+            trainer.checkpoint_callback.on_save.assert_not_called()
+            assert not path.exists()
+        else:
+            trainer.checkpoint_callback.on_save.assert_called_once_with(
+                trainer=trainer, global_step=1, checkpoint_dir=str(path), async_save=async_save
+            )
+            assert path.is_dir() == (not async_save)
+    finally:
+        trainer._drain_checkpoint_coordinator()
+        actor.close()
+
+
+def test_auto_resume_selects_each_active_roles_load_contents(tmp_path):
+    trainer, actor, critic = _make_trainer_shell(
+        str(tmp_path), async_save=False, coordinated_commit=True, max_actor=4, max_critic=4
+    )
+    trainer.config.trainer.resume_mode = "auto"
+    trainer.config.trainer.del_local_ckpt_after_load = False
+    trainer.config.data = {}
+    actor.load_checkpoint = Mock()
+    critic.load_checkpoint = Mock()
+    actor_cfg = trainer.config.actor_rollout_ref.actor.checkpoint
+    critic_cfg = trainer.config.critic.checkpoint
+    tracker = tmp_path / TRACKER_FILENAME
+
+    def resume(step):
+        trainer._load_checkpoint()
+        assert trainer.global_steps == step
+        path = tmp_path / f"global_step_{step}"
+        actor.load_checkpoint.assert_called_once_with(local_path=str(path / "actor"), del_local_after_load=False)
+        actor.load_checkpoint.reset_mock()
+        if trainer.use_critic:
+            critic.load_checkpoint.assert_called_once_with(local_path=str(path / "critic"), del_local_after_load=False)
+            critic.load_checkpoint.reset_mock()
+        else:
+            critic.load_checkpoint.assert_not_called()
+
+    try:
+        trainer._save_checkpoint()
+        trainer.global_steps = 2
+        actor_cfg.save_contents = ["hf_model"]
+        critic_cfg.save_contents = ["hf_model"]
+        trainer._save_checkpoint()
+        tracker.write_text("1")
+        resume(1)
+        trainer.global_steps = 3
+        actor_cfg.save_contents = ["model"]
+        critic_cfg.save_contents = ["model", "optimizer", "extra"]
+        trainer._save_checkpoint()
+        resume(1)
+        assert tracker.read_text() == "3"
+        actor_cfg.load_contents = ["model"]
+        resume(3)
+        trainer.global_steps = 4
+        trainer.use_critic = False
+        trainer._save_checkpoint()
+        resume(4)
+        trainer.use_critic = True
+        resume(3)
+        assert tracker.read_text() == "4"
+        # Legacy saves have no manifest and rely on the completion tracker.
+        (tmp_path / "global_step_5").mkdir()
+        tracker.write_text("5")
+        resume(5)
+    finally:
+        trainer._drain_checkpoint_coordinator()
+        actor.close()
+        critic.close()
+
+
+def test_worker_waits_share_one_deadline():
+    actor = Mock()
+    critic = Mock()
+    actor.wait_async_saves.return_value = []
+    critic.wait_async_saves.return_value = []
+    trainer = SimpleNamespace(actor_rollout_wg=actor, critic_wg=critic, use_critic=True)
+    coordinator = TrainerCheckpointCoordinator(trainer)
+    with patch("verl.workers.engine.checkpoint_lifecycle.time") as clock:
+        clock.monotonic.side_effect = [10, 18]
+        coordinator._wait_for_workers(Mock(), ["attempt"], deadline=17)
+    actor.wait_async_saves.assert_called_once_with(["attempt"], timeout_s=7)
+    critic.wait_async_saves.assert_called_once_with(["attempt"], timeout_s=0)

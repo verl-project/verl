@@ -115,22 +115,30 @@ def _manifest_matches_requirements(
     required_artifact_kinds: Optional[tuple[str, ...]] = None,
     required_roles: Optional[tuple[str, ...]] = None,
     required_contents: Optional[tuple[str, ...]] = None,
+    required_contents_by_role: Optional[dict[str, tuple[str, ...]]] = None,
 ) -> bool:
     if required_artifact_kinds is not None:
         if manifest.get("artifact_kind") not in required_artifact_kinds:
             return False
     participants = manifest.get("participants", [])
-    if required_roles is not None:
-        present_roles = {p.get("role") for p in participants if isinstance(p, dict)}
-        if not set(required_roles).issubset(present_roles):
+    if not isinstance(participants, list):
+        return False
+    requirements = required_contents_by_role or {}
+    present_roles = set()
+    for participant in participants:
+        if not isinstance(participant, dict) or not isinstance(participant.get("role"), str):
             return False
-    if required_contents is not None:
-        req_set = set(required_contents)
-        model_roles = [p for p in participants if isinstance(p, dict) and p.get("role") in ("actor", "critic")]
-        if model_roles:
-            for p in model_roles:
-                if not req_set.issubset(set(p.get("saved_contents", ()))):
-                    return False
+        role = participant["role"]
+        present_roles.add(role)
+        contents = participant.get("saved_contents", ())
+        if not isinstance(contents, list | tuple) or not all(isinstance(item, str) for item in contents):
+            return False
+        if role in ("actor", "critic") and required_contents and not set(required_contents).issubset(contents):
+            return False
+        if role in requirements and not set(requirements[role]).issubset(contents):
+            return False
+    if not present_roles.issuperset(required_roles or ()) or not present_roles.issuperset(requirements):
+        return False
     return True
 
 
@@ -154,6 +162,7 @@ def discover_latest_checkpoint(
     required_artifact_kinds: Optional[tuple[str, ...]] = None,
     required_roles: Optional[tuple[str, ...]] = None,
     required_contents: Optional[tuple[str, ...]] = None,
+    required_contents_by_role: Optional[dict[str, tuple[str, ...]]] = None,
     repair_tracker: bool = True,
 ) -> Optional[str]:
     """Discover the highest recoverable checkpoint in root_path.
@@ -198,6 +207,7 @@ def discover_latest_checkpoint(
             required_artifact_kinds=required_artifact_kinds,
             required_roles=required_roles,
             required_contents=required_contents,
+            required_contents_by_role=required_contents_by_role,
         ):
             continue
         best_step, best_dir = step, step_dir

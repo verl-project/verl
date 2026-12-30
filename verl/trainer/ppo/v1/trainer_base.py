@@ -1049,7 +1049,12 @@ class PPOTrainer(ABC):
             if not os.path.isabs(checkpoint_folder):
                 working_dir = os.getcwd()
                 checkpoint_folder = os.path.join(working_dir, checkpoint_folder)
-            global_step_folder = find_latest_ckpt_path(checkpoint_folder)  # None if no latest
+            from verl.workers.engine.checkpoint_lifecycle import TrainerCheckpointCoordinator
+
+            global_step_folder = find_latest_ckpt_path(
+                checkpoint_folder,
+                required_contents_by_role=TrainerCheckpointCoordinator.restore_requirements(self),
+            )
             if global_step_folder is None:
                 logger.info("Training from scratch")
                 return

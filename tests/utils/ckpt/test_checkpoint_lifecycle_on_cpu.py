@@ -403,6 +403,42 @@ def test_failed_publication_preserves_previous_epoch(tmp_path, monkeypatch, fail
             assert not (tmp_path / "global_step_2").exists()
 
 
+@pytest.mark.parametrize("retry", ["gc", "publish"])
+def test_renamed_epoch_rejoins_retention_after_root_fsync(tmp_path, monkeypatch, retry):
+    root = str(tmp_path)
+    with CheckpointCoordinator(root, max_ckpt_to_keep=1, async_error_policy="log_and_keep_last") as coord:
+        assert coord.record_receipt(_actor_receipt(coord, 1)) == SaveStage.COMMITTED
+        receipt = _actor_receipt(coord, 2)
+        fsync = lifecycle.fsync_dir
+
+        def fail_root(path):
+            if path == root:
+                raise OSError(errno.EIO, "root fsync failed")
+            fsync(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lifecycle, "fsync_dir", fail_root)
+            assert coord.record_receipt(receipt) == SaveStage.FAILED
+            assert coord.check_errors()[0].failed_stage == "fsync_root"
+            assert coord.run_gc() == []
+            assert coord.committed_frontier_step == 1
+            assert (tmp_path / "global_step_1").is_dir()
+            assert (tmp_path / "global_step_2/actor/model.pt").read_bytes() == b"weights"
+
+        if retry == "gc":
+            assert coord.run_gc() == [1]
+            latest = 2
+        else:
+            assert coord.record_receipt(_actor_receipt(coord, 3)) == SaveStage.COMMITTED
+            latest = 3
+        assert coord.attempts[receipt.attempt_id].stage == SaveStage.COMMITTED
+        assert list(coord.committed_steps) == [latest]
+        assert list(tmp_path.glob("global_step_*")) == [tmp_path / f"global_step_{latest}"]
+        assert (tmp_path / lifecycle.TRACKER_FILENAME).read_text() == str(latest)
+        assert coord.run_gc() == []
+        assert not coord.check_errors()
+
+
 def test_newer_tracked_legacy_epoch_survives_discovery_and_restart(tmp_path):
     root = str(tmp_path)
     with CheckpointCoordinator(root) as coord:

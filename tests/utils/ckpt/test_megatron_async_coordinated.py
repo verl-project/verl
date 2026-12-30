@@ -334,7 +334,9 @@ def _save_phase_worker(
                 p.add_(7.25)
         torch.cuda.synchronize()
 
-        # Non-blocking poll followed by blocking wait to finalize async Megatron dist_ckpt write.
+        # A deadline reached on just one rank must stop all ranks before the next poll.
+        assert not mgr._continue_waiting(pending=True, expired=rank == 0)
+        assert mgr._continue_waiting(pending=rank == 0, expired=False)
         _ = mgr.poll_async_saves([p2_info["attempt_id"]])
         rec2_list = mgr.wait_async_saves([p2_info["attempt_id"]], timeout_s=120)
         async_total_ms = (time.monotonic_ns() - t_async0) / 1e6

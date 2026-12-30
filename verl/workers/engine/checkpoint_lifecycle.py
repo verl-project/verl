@@ -538,6 +538,7 @@ class CheckpointCoordinator:
         self._unacked_errors: list[AsyncCheckpointError] = []
 
         self._failed_cleanup: set[str] = set()
+        self._pending_root_fsync: dict[str, AttemptState] = {}
         self._lock.acquire()
         try:
             if verify_posix:
@@ -719,7 +720,6 @@ class CheckpointCoordinator:
             try:
                 shutil.rmtree(path)
             except FileNotFoundError:
-                # A failed directory fsync may follow a successful rename.
                 pass
             except OSError as exc:
                 logger.warning("Deferred cleanup of failed checkpoint %s: %s", path, exc)
@@ -730,8 +730,9 @@ class CheckpointCoordinator:
         aid = state.plan.attempt_id
         if not state.pending_writers and aid in self._in_flight_attempt_ids:
             self._in_flight_attempt_ids.remove(aid)
-            self._failed_cleanup.add(aid)
-            self._cleanup_failed_attempts()
+            if aid not in self._pending_root_fsync:
+                self._failed_cleanup.add(aid)
+                self._cleanup_failed_attempts()
 
     def _fail_attempt(self, state: AttemptState, err: AsyncCheckpointError) -> None:
         if state.stage in (SaveStage.COMMITTED, SaveStage.FAILED):
@@ -937,6 +938,7 @@ class CheckpointCoordinator:
         try:
             fsync_dir(self.root_path)
         except OSError as exc:
+            self._pending_root_fsync[plan.attempt_id] = state
             err = AsyncCheckpointError(
                 f"Failed to fsync checkpoint root after publishing {target_dir}: {exc}",
                 attempt_id=plan.attempt_id,
@@ -948,7 +950,27 @@ class CheckpointCoordinator:
             self._fail_attempt(state, err)
             return SaveStage.FAILED
 
+        # This fsync covers all earlier renames in the same checkpoint root.
+        self._confirm_pending_publications()
+        self._mark_committed(state)
+        self.run_gc()
+        return SaveStage.COMMITTED
+
+    def _confirm_pending_publications(self) -> None:
+        """Reconcile earlier renames only after a successful root directory fsync."""
+        for aid, pending in list(self._pending_root_fsync.items()):
+            step = pending.plan.global_step
+            manifest = read_commit_manifest(os.path.join(self.root_path, f"global_step_{step}"))
+            if manifest is None or manifest["attempt_id"] != aid or manifest["global_step"] != step:
+                logger.warning("Cannot confirm renamed checkpoint %s at step %s", aid, step)
+                continue
+            del self._pending_root_fsync[aid]
+            self._mark_committed(pending)
+
+    def _mark_committed(self, state: AttemptState) -> None:
+        plan = state.plan
         state.stage = SaveStage.COMMITTED
+        state.failure_error = None
         state.committed_monotonic_ns = time.monotonic_ns()
         self.committed_steps[plan.global_step] = plan.attempt_id
         self.legacy_steps.discard(plan.global_step)
@@ -959,10 +981,6 @@ class CheckpointCoordinator:
 
         # Best-effort tracker index update (failure marks dirty, never revokes COMMITTED)
         self._update_tracker_best_effort(self.committed_frontier_step)
-
-        # Safe GC after atomic publish & index update
-        self.run_gc()
-        return SaveStage.COMMITTED
 
     def pin_for_remote_upload(self, step: int) -> None:
         self.remote_pinned_steps.add(step)
@@ -979,6 +997,13 @@ class CheckpointCoordinator:
     def run_gc(self) -> list[int]:
         """Atomically retire excess old epochs into .trash/ before rmtree."""
         self._cleanup_failed_attempts()
+        if self._pending_root_fsync:
+            try:
+                fsync_dir(self.root_path)
+            except OSError as exc:
+                logger.warning("Deferring checkpoint retention until root fsync succeeds: %s", exc)
+                return []
+            self._confirm_pending_publications()
         if self.committed_index_dirty and self.committed_frontier_step >= 0:
             self._update_tracker_best_effort(self.committed_frontier_step)
 
@@ -1097,6 +1122,19 @@ class TrainerCheckpointCoordinator:
             if critic is not None:
                 return critic.get("checkpoint", {})
         return {}
+
+    @classmethod
+    def restore_requirements(cls, trainer: Any) -> dict[str, tuple[str, ...]]:
+        """Match each active role's load plan, including explicit weights-only restores."""
+
+        def contents(cfg):
+            requested = cfg.get("load_contents")
+            return ("model", "optimizer", "extra") if requested is None else tuple(requested)
+
+        requirements = {"actor": contents(cls._actor_ckpt_cfg(trainer)), "driver": ()}
+        if getattr(trainer, "use_critic", False):
+            requirements["critic"] = contents(cls._critic_ckpt_cfg(trainer))
+        return requirements
 
     @classmethod
     def _coordinating_configs(cls, trainer: Any) -> list:
@@ -1218,21 +1256,30 @@ class TrainerCheckpointCoordinator:
                 self.ingest_receipts(coord, t.critic_wg.poll_async_saves(in_flight))
         coord.check_errors()
 
+    def _wait_for_workers(self, coord: CheckpointCoordinator, attempts: list[str], deadline: float) -> None:
+        """Share the time budget across roles, including the final nonblocking poll."""
+        t = self.trainer
+        groups = [t.actor_rollout_wg]
+        if getattr(t, "use_critic", False):
+            groups.append(t.critic_wg)
+        for group in groups:
+            if hasattr(group, "wait_async_saves"):
+                remaining = max(0.0, deadline - time.monotonic())
+                self.ingest_receipts(coord, group.wait_async_saves(attempts, timeout_s=remaining))
+
     def drain(self, timeout_s: Optional[float] = None, on_exception: bool = False) -> None:
         coord = self._coordinator
         if coord is None:
             return
-        t = self.trainer
         drain_timeout = float(timeout_s) if timeout_s is not None else self._drain_timeout
         if on_exception:
             drain_timeout = min(drain_timeout, 10.0)
         try:
             in_flight = coord.in_flight_attempt_ids()
             if in_flight:
-                if hasattr(t.actor_rollout_wg, "wait_async_saves"):
-                    self.ingest_receipts(coord, t.actor_rollout_wg.wait_async_saves(in_flight, timeout_s=drain_timeout))
-                if getattr(t, "use_critic", False) and hasattr(t.critic_wg, "wait_async_saves"):
-                    self.ingest_receipts(coord, t.critic_wg.wait_async_saves(in_flight, timeout_s=drain_timeout))
+                self._wait_for_workers(coord, in_flight, time.monotonic() + drain_timeout)
+            if coord._pending_root_fsync:
+                coord.run_gc()
             remaining = coord.in_flight_attempt_ids()
             if on_exception:
                 for aid in remaining:
@@ -1291,13 +1338,10 @@ class TrainerCheckpointCoordinator:
         return plans
 
     def _wait_for_backpressure(self, coord: CheckpointCoordinator, max_in_flight: int, drain_timeout: float) -> None:
-        t = self.trainer
+        deadline = time.monotonic() + drain_timeout
         while len(coord.in_flight_attempt_ids()) >= max(1, max_in_flight):
             oldest = coord.in_flight_attempt_ids()[:1]
-            if hasattr(t.actor_rollout_wg, "wait_async_saves"):
-                self.ingest_receipts(coord, t.actor_rollout_wg.wait_async_saves(oldest, timeout_s=drain_timeout))
-            if getattr(t, "use_critic", False) and hasattr(t.critic_wg, "wait_async_saves"):
-                self.ingest_receipts(coord, t.critic_wg.wait_async_saves(oldest, timeout_s=drain_timeout))
+            self._wait_for_workers(coord, oldest, deadline)
             coord.check_errors()
             if oldest[0] in coord.in_flight_attempt_ids():
                 raise AsyncCheckpointError(
@@ -1477,7 +1521,10 @@ class TrainerCheckpointCoordinator:
         )
         coord.check_errors()
 
-        if hasattr(t, "checkpoint_callback") and t.checkpoint_callback is not None:
+        if (
+            coord.attempts[plan.attempt_id].stage != SaveStage.FAILED
+            and getattr(t, "checkpoint_callback", None) is not None
+        ):
             t.checkpoint_callback.on_save(
                 trainer=t,
                 global_step=t.global_steps,

@@ -19,7 +19,7 @@ import random
 import threading
 import time
 import traceback
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from enum import Enum
 
 import megatron.core
@@ -203,6 +203,10 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         self.rank = torch.distributed.get_rank()
         self._coord_lock = threading.Lock()
         self._coord_receipts: dict[str, object] = {}
+        # Own the coordinated FIFO so polling the Actor cannot consume a
+        # colocated Critic's failure (or a legacy save's callback).
+        self._coord_queue = None
+        self._coord_calls: dict[int, str] = {}
 
         # ``use_dist_checkpointing`` selects Megatron shards for the ``model``
         # slot; HF weights always go through ``bridge`` when requested by
@@ -1190,7 +1194,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             if fn is not None:
                 fn(*args, **kwargs)
 
-    def _dispatch_finalize(self, async_requests: list, finalize_save_fn) -> None:
+    def _dispatch_finalize(self, async_requests: list, finalize_save_fn, *, attempt_id: str | None = None) -> None:
         """Run ``finalize_save_fn`` now, or after all async writes complete.
 
         When ``async_save`` is enabled and multiple per-content dist_checkpointing
@@ -1200,12 +1204,10 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         strict FIFO order without concurrent cross-request queue corruption.
         """
         if self.checkpoint_config.async_save and async_requests:
-            from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest
-            from megatron.core.dist_checkpointing.strategies.base import async_calls
+            from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue, AsyncRequest
 
             if len(async_requests) == 1:
-                async_requests[0].add_finalize_fn(finalize_save_fn)
-                async_calls.schedule_async_request(async_requests[0])
+                request = async_requests[0]
             else:
                 prepared_calls = []
                 combined_finalize_fns = []
@@ -1215,13 +1217,21 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                         fn_args[1] = req.preload_fn()
                     prepared_calls.append((req.async_fn, tuple(fn_args), dict(req.async_fn_kwargs or {})))
                     combined_finalize_fns.extend(req.finalize_fns)
-                combined_finalize_fns.append(finalize_save_fn)
-                coalesced = AsyncRequest(
+                request = AsyncRequest(
                     async_fn=self._run_chained_async_fns,
                     async_fn_args=(prepared_calls,),
                     finalize_fns=combined_finalize_fns,
                 )
-                async_calls.schedule_async_request(coalesced)
+            request.add_finalize_fn(finalize_save_fn)
+            if attempt_id is None:
+                from megatron.core.dist_checkpointing.strategies.base import async_calls
+
+                async_calls.schedule_async_request(request)
+            else:
+                if self._coord_queue is None:
+                    self._coord_queue = AsyncCallsQueue()
+                call_idx = self._coord_queue.schedule_async_request(request)
+                self._coord_calls[call_idx] = attempt_id
         else:
             finalize_save_fn()
 
@@ -1388,29 +1398,76 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 role=role,
                 storage_domain=storage_domain,
             ),
+            attempt_id=attempt_id if coordinated and run_id is not None else None,
         )
         if coordinated and attempt_id is not None:
             with self._coord_lock:
                 return self._coord_receipts.get(attempt_id)
 
-    def poll_async_saves(self, attempt_ids: list[str]):
-        if self.checkpoint_config.async_save:
-            try:
-                from megatron.core.dist_checkpointing.strategies.base import async_calls
+    def _finalize_ready_calls(self) -> None:
+        """Collect completed native writes without waiting for a live writer."""
+        from torch.distributed.checkpoint import CheckpointException
 
-                async_calls.maybe_finalize_async_calls(blocking=False)
-            except ImportError:
-                pass
+        from verl.workers.engine.checkpoint_lifecycle import SaveStage
+
+        queue = self._coord_queue
+        if queue is None or not self._coord_calls:
+            return
+        try:
+            completed = queue.maybe_finalize_async_calls(blocking=False)
+        except (CheckpointException, Exception) as exc:
+            # CheckpointException inherits directly from BaseException. MCore
+            # pops a finished call before running its finalize functions. If a
+            # finalizer raises, earlier successes in the batch are not returned.
+            consumed = len(self._coord_calls) - queue.get_num_unfinalized_calls()
+            if consumed <= 0:
+                # The queue did not release a writer. Never report it stopped.
+                raise
+            for _ in range(consumed):
+                attempt_id = self._coord_calls.pop(next(iter(self._coord_calls)))
+            with self._coord_lock:
+                receipt = self._coord_receipts[attempt_id]
+                if receipt.stage != SaveStage.SOURCE_FROZEN:
+                    # A failure after our finalizer is a queue/collective error.
+                    raise
+                self._coord_receipts[attempt_id] = replace(
+                    receipt,
+                    stage=SaveStage.FAILED,
+                    failed_stage="megatron_native_finalize",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    remote_traceback=traceback.format_exc(),
+                )
+        else:
+            for call_idx in completed:
+                del self._coord_calls[call_idx]
+
+    def poll_async_saves(self, attempt_ids: list[str]):
+        """Finalize ready calls and return receipts for the requested attempts."""
+        self._finalize_ready_calls()
         with self._coord_lock:
             return [self._coord_receipts[aid] for aid in attempt_ids if aid in self._coord_receipts]
+
+    @staticmethod
+    def _continue_waiting(pending: bool, expired: bool) -> bool:
+        """All ranks must enter the next collective poll together or leave together."""
+        dist = torch.distributed
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            return pending and not expired
+        device = "cpu" if dist.get_backend() == "gloo" else get_device_name()
+        flags = torch.tensor([int(pending), int(expired)], dtype=torch.int, device=device)
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+        return bool(flags[0].item()) and not flags[1].item()
 
     def wait_async_saves(self, attempt_ids: list[str], timeout_s: float | None = None):
-        if self.checkpoint_config.async_save:
-            try:
-                from megatron.core.dist_checkpointing.strategies.base import async_calls
+        """Poll until completion or a shared deadline. Timeout leaves active receipts frozen."""
+        from verl.workers.engine.checkpoint_lifecycle import SaveStage
 
-                async_calls.maybe_finalize_async_calls(blocking=True)
-            except ImportError:
-                pass
-        with self._coord_lock:
-            return [self._coord_receipts[aid] for aid in attempt_ids if aid in self._coord_receipts]
+        deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+        while True:
+            receipts = self.poll_async_saves(attempt_ids)
+            pending = any(receipt.stage == SaveStage.SOURCE_FROZEN for receipt in receipts)
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if not self._continue_waiting(pending, remaining is not None and remaining <= 0):
+                return receipts
+            time.sleep(0.01 if remaining is None else min(0.01, remaining))
