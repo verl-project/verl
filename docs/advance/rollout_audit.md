@@ -34,6 +34,10 @@ python3 -m verl.trainer.main_ppo \
   `pass@1`, `Maj@k`, and an unclamped `pass@32` (`rlcheck` clamps `pass@32` to
   `pass@n` when fewer than 32 samples are present, so smaller `n` such as `8`
   limits both the reported `pass@32` and its regime diagnosis to `n` samples).
+  Note that custom validation loaders can override `val_kwargs.n` per prompt via
+  `__rollout_n__` (`verl/trainer/ppo/v1/agent_loop_tq.py`), so verify there are
+  no smaller per-prompt overrides and check actual rollout counts per prompt
+  before relying on `pass@32`.
 
 At each step, verl writes `<step>.jsonl` asynchronously from a background
 thread; wait for the `Dumped generations to <path>` log message (or for the run
@@ -93,7 +97,14 @@ object per prompt with a `rollouts` list. Save the following snippet as
 `group_verl_dumps.py` to keep only the final trajectory per session (matching
 verl's validation metrics for multi-output agent loops), drop `uid` (which is a
 per-run/per-trajectory key rather than a stable cross-checkpoint prompt ID),
-and group rows by `(input, str(gts))` while skipping rows without `gts`:
+and group rows by `(input, str(gts))` while skipping rows without `gts`.
+This grouping key assumes the final trajectory's `input` is identical across
+sessions of the same original prompt. For multi-output agent loops where
+different sessions can produce different final `prompt_ids`
+(`verl/trainer/ppo/v1/agent_loop_tq.py`), carry a stable original prompt ID
+across both baseline and RL dumps (for example, in `reward_extra_info`) and
+group by that ID instead so sessions of one prompt are not split into smaller
+records:
 
 ```python
 import json
