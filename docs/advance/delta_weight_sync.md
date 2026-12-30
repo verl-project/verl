@@ -200,22 +200,37 @@ Follow its [recipe setup](https://github.com/verl-project/verl-recipe/tree/main/
 and run from the pinned verl checkout with that recipe revision at ``recipe/``.
 
 Current scope is disaggregated (``hybrid_engine=False``) BF16 rollout. The
-producer side supports FSDP1, FSDP2, and TorchTitan training engines.
+producer side supports FSDP1, FSDP2, TorchTitan, and Megatron-Bridge training engines.
 ``checkpoint_engine.backend=delta_sharded`` targets SGLang; for vLLM, use
 ``checkpoint_engine.backend=vllm_sparse_nccl`` (vLLM's native ``sparse_nccl``
 weight transfer backend, alongside ``vllm_ipc``, ``vllm_nccl``,
 ``vllm_sharded_rdt``, and ``vllm_nccl_m2n``). Selecting any other rollout engine
 with ``delta_sharded`` raises ``NotImplementedError`` at worker startup.
 
+### Experimental Megatron sparse coordinate export
+
+Set ``VERL_MEGATRON_SPARSE_DELTA_EXPORT=1`` in the **training workers'** environment
+(for Ray, set it under ``ray_kwargs.ray_init.runtime_env.env_vars`` as the string
+``"1"``). The default is off.
+
+The seed sync still sends full weights and builds the existing HF slot directory.
+After seeding, a layout trace records supported Megatron-Bridge conversions once,
+without allocating weight buffers. In each steady sync, an Ascend Triton kernel
+fuses filtering and coordinate mapping on changed shard indices. Admission to
+local batches uses a row-count limit and a 32 MiB scratch estimate that includes
+single-pass sorting and any temporary dense shard conversions (for example under
+FP16 training), not a hard limit on peak device memory. Rows exceeding the
+estimate or needing a wide two-pass index sort use per-record sparse export
+outside the fused windows. Unsupported mappings (including grouped expert
+export) and environments without an active Ascend Triton driver use the NaN
+probe. Known Triton compilation errors disable further fusion on that worker
+and replay the affected local batch through the per-record path.
+
+The exporter advances each CPU snapshot only when its corresponding HF entry
+is ready to yield. This protects entries not yet emitted by a failed or stopped
+export; it does not acknowledge delivery to rollout.
+
 ## Roadmap
 
-Planned extensions, in design order:
-
-- **Megatron-core trainers**: the same ``delta_sharded`` backend via a Megatron
-  ``get_per_tensor_param_shard`` export. The native mcore→HF converters are whole-param
-  black boxes, outside the dim-0-separable ``to_hf_chunk`` contract; the path forward is
-  rewriting them per param family as ``to_hf_chunk`` + ``hf_slots`` — the main fusions
-  (interleaved qkv, gate_up concat) are row/block permutations and fit the contract, while
-  TP column splits are already expressible as a ``BlockPlacement`` dim-1 offset (see #7060).
 - **Quantized rollout (fp8 etc.)**: diff the quantized bytes (quantize-then-diff) so a low-precision
   rollout engine can consume deltas without a bf16 intermediate.

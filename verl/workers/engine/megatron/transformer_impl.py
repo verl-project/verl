@@ -1156,6 +1156,18 @@ class MegatronEngine(BaseEngine):
         (zero-count lockstep rows; see the index builder)."""
         return self._mcore_local_shards(raw=True), None
 
+    def prime_delta_snapshots(self) -> None:
+        super().prime_delta_snapshots()
+        if os.getenv("VERL_MEGATRON_SPARSE_DELTA_EXPORT") == "1" and not getattr(
+            self, "_delta_coordinate_plans_prepared", False
+        ):
+            from .utils.delta_export import McoreParamExport
+            from .utils.sparse_batch import prepare_npu_sparse_delta_batch
+
+            individual = [rec for rec in self._delta_export_index if isinstance(rec, McoreParamExport)]
+            self._delta_sparse_batch = prepare_npu_sparse_delta_batch(individual, self._delta_slot_cache)
+            self._delta_coordinate_plans_prepared = True
+
     def get_per_tensor_param_hf_shard(self, with_indices: bool = True):
         """Yield complete local shards converted into final HF coordinates.
         ``with_indices=False`` reuses cached source runs where available;
@@ -1176,8 +1188,9 @@ class MegatronEngine(BaseEngine):
 
         self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
         gen = self._mcore_local_shards()
+        batch = getattr(self, "_delta_sparse_batch", None)
         return mcore_hf_delta_export(
-            gen, self._delta_export_by_name, self._delta_slot_cache, self._delta_shard_snap
+            gen, self._delta_export_by_name, self._delta_slot_cache, self._delta_shard_snap, batch=batch
         ), None
 
     def disable_adapter(self) -> ContextManager:
