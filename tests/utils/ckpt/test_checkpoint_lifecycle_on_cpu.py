@@ -554,18 +554,7 @@ def test_megatron_hf_restore_falls_back_from_incomplete_export(tmp_path, files):
     assert find_latest_ckpt_path(root) == str(tmp_path / "global_step_2")
 
 
-@pytest.mark.parametrize(
-    "shards, weight_map, accepted",
-    [
-        (["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"], None, True),
-        (["pytorch_model-00001-of-00001.bin"], None, True),
-        (["shard.safetensors"], {"a": "shard.safetensors"}, True),
-        (["shard.safetensors"], {"a": "shard.safetensors", "b": "missing.safetensors"}, False),
-        (["adapter_model.safetensors"], {"a": "adapter_model.safetensors"}, False),
-        (["adapter/model.safetensors"], {"a": "adapter/model.safetensors"}, False),
-    ],
-)
-def test_megatron_hf_alias_requires_complete_shards(tmp_path, shards, weight_map, accepted):
+def _commit_bridge_export(tmp_path, shards, weight_map):
     with CheckpointCoordinator(str(tmp_path)) as coord:
         actor = ParticipantPlan(role="actor", rank=0, world_size=1, backend="megatron_dist", saved_contents=("model",))
         plan, staging = coord.create_attempt(1, (actor,))
@@ -578,10 +567,50 @@ def test_megatron_hf_alias_requires_complete_shards(tmp_path, shards, weight_map
         ]
         receipt = dataclasses.replace(receipts[0], files=tuple(r.files[0] for r in receipts))
         assert coord.record_receipt(receipt) == SaveStage.COMMITTED
+
+
+@pytest.mark.parametrize(
+    "shards, weight_map, accepted",
+    [
+        (["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"], None, True),
+        (["pytorch_model-00001-of-00001.bin"], None, True),
+        (["consolidated.safetensors"], None, True),
+        (["encoder.safetensors", "decoder.safetensors"], None, True),
+        (["weights-00001-of-00002.safetensors", "weights-00002-of-00002.safetensors"], None, True),
+        (["weights-00001-of-00002.safetensors", "decoder.safetensors"], None, False),
+        (["weights-00001-of-00002.safetensors", "other-00002-of-00002.safetensors"], None, False),
+        (["adapter_model.safetensors"], None, False),
+        (["training_args.bin"], None, False),
+        (["shard.safetensors"], {"a": "shard.safetensors"}, True),
+        (["shard.safetensors"], {"a": "shard.safetensors", "b": "missing.safetensors"}, False),
+        (["adapter_model.safetensors"], {"a": "adapter_model.safetensors"}, False),
+        (["adapter/model.safetensors"], {"a": "adapter/model.safetensors"}, False),
+    ],
+)
+def test_megatron_hf_alias_requires_complete_shards(tmp_path, shards, weight_map, accepted):
+    _commit_bridge_export(tmp_path, shards, weight_map)
     result = find_latest_ckpt_path(
         str(tmp_path), required_contents_by_role={"actor": (frozenset({"model", "hf_model"}),)}
     )
     assert (result is not None) == accepted
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated", "missing_index"])
+def test_bridge_export_cannot_fall_back_to_surviving_files(tmp_path, damage):
+    root = str(tmp_path)
+    weights = {"e": "encoder.safetensors", "d": "decoder.safetensors"}
+    _commit_bridge_export(tmp_path, weights.values(), weights if damage == "missing_index" else None)
+    requirements = {"actor": (frozenset({"model", "hf_model"}),)}
+    step = tmp_path / "global_step_1"
+    assert find_latest_ckpt_path(root, required_contents_by_role=requirements) == str(step)
+    hf = step / "actor/model/huggingface"
+    if damage == "missing_index":
+        (hf / "model.safetensors.index.json").unlink()
+    elif damage == "missing":
+        (hf / "encoder.safetensors").unlink()
+    else:
+        (hf / "encoder.safetensors").write_bytes(b"e")
+    assert find_latest_ckpt_path(root, required_contents_by_role=requirements) is None
 
 
 def test_attempt_cleanup_is_confined_to_private_staging(tmp_path):

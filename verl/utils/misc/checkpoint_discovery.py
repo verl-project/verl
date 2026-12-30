@@ -110,12 +110,31 @@ def read_commit_manifest(step_dir: str) -> Optional[dict[str, Any]]:
     return data
 
 
+def _complete_unindexed_weights(names: set[str], suffix: str) -> bool:
+    """Check each numbered shard family independently of other weight files."""
+    if not names:
+        return False
+    groups: dict[str, list[tuple[int, int]]] = {}
+    for name in names:
+        match = re.fullmatch(r"(.+)-([0-9]+)-of-([0-9]+)", name.removesuffix(suffix))
+        if match:
+            stem, part, total = match.groups()
+            groups.setdefault(stem, []).append((int(part), int(total)))
+    for shards in groups.values():
+        if any(total != len(shards) for _, total in shards):
+            return False
+        if {part for part, _ in shards} != set(range(1, len(shards) + 1)):
+            return False
+    return True
+
+
 def _has_hf_weights(manifest: dict[str, Any], role: str, step_dir: Optional[str]) -> bool:
     """Require full model files directly under this role's HF export directory."""
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, list) or role not in ("actor", "critic"):
         return False
     prefix = f"{role}/model/huggingface/"
+    listed = set()
     files = set()
     for entry in artifacts:
         path = entry.get("relpath") if isinstance(entry, dict) else None
@@ -124,13 +143,17 @@ def _has_hf_weights(manifest: dict[str, Any], role: str, step_dir: Optional[str]
         name = path[len(prefix) :]
         if (
             "/" in name
-            or name.startswith("adapter_model")
+            or name.startswith((".", "adapter_", "adapter."))
             or not name.endswith((".safetensors", ".bin", ".index.json"))
         ):
             continue
+        listed.add(name)
         if step_dir is not None:
             try:
-                size = os.path.getsize(os.path.join(step_dir, path))
+                full_path = os.path.join(step_dir, path)
+                if not os.path.isfile(full_path):
+                    continue
+                size = os.path.getsize(full_path)
             except (OSError, ValueError):
                 continue
             if not size or size != entry.get("size_bytes", size):
@@ -140,11 +163,10 @@ def _has_hf_weights(manifest: dict[str, Any], role: str, step_dir: Optional[str]
         files.add(name)
 
     for stem, suffix in (("model", ".safetensors"), ("pytorch_model", ".bin")):
-        if stem + suffix in files:
-            return True
         index = stem + suffix + ".index.json"
-        if index in files and step_dir is not None:
-            # Bridge can preserve nonstandard shard names from the source model.
+        if index in listed:
+            if index not in files or step_dir is None:
+                continue
             try:
                 with open(os.path.join(step_dir, prefix, index), encoding="utf-8") as stream:
                     data = json.load(stream)
@@ -159,10 +181,12 @@ def _has_hf_weights(manifest: dict[str, Any], role: str, step_dir: Optional[str]
                 return True
             continue
 
-        # Unindexed exports must contain the entire numbered set.
-        pattern = re.compile(rf"{stem}-([0-9]{{5}})-of-([0-9]{{5}}){re.escape(suffix)}")
-        shards = [match.groups() for name in files if (match := pattern.fullmatch(name))]
-        if shards and all(int(total) == len(shards) and 1 <= int(part) <= len(shards) for part, total in shards):
+        # Bridge preserves source filenames. The committed inventory is the
+        # only record of the complete set when the source had no index.
+        names = {name for name in listed if name.endswith(suffix)}
+        if suffix == ".bin":
+            names = {name for name in names if re.fullmatch(r"pytorch_model(-[0-9]{5}-of-[0-9]{5})?\.bin", name)}
+        if names.issubset(files) and _complete_unindexed_weights(names, suffix):
             return True
     return False
 

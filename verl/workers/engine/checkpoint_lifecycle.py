@@ -1150,14 +1150,25 @@ class TrainerCheckpointCoordinator:
             requirements["critic"] = contents(critic, critic.get("model", {}))
         return requirements
 
-    @classmethod
-    def _coordinating_configs(cls, trainer: Any) -> list:
-        actor = trainer.config.get("actor_rollout_ref", {}).get("actor", {})
-        roles = [actor]
+    @staticmethod
+    def _active_roles(trainer: Any) -> list:
+        roles = [trainer.config.get("actor_rollout_ref", {}).get("actor", {})]
         if getattr(trainer, "use_critic", False) and trainer.config.get("critic") is not None:
             roles.append(trainer.config.get("critic"))
+        return roles
+
+    @classmethod
+    def uses_legacy_async_save(cls, trainer: Any) -> bool:
+        """Only legacy Megatron workers publish the tracker in their async finalizer."""
+        return any(
+            role.get("strategy") == "megatron" and role.get("checkpoint", {}).get("async_save", False)
+            for role in cls._active_roles(trainer)
+        )
+
+    @classmethod
+    def _coordinating_configs(cls, trainer: Any) -> list:
         configs = []
-        for role in roles:
+        for role in cls._active_roles(trainer):
             cfg = role.get("checkpoint", {})
             if cfg.get("coordinated_commit", False) or (
                 cfg.get("async_save", False) and role.get("strategy") in ("fsdp", "fsdp2")

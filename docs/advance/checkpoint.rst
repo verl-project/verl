@@ -75,6 +75,9 @@ Hook semantics:
   when the hook runs. The trainer does not call the hook again at commit.
   The flag covers both the Actor and any active Critic. The example skips
   uploads even when only a legacy Megatron Critic saves asynchronously.
+  On the legacy path, only Megatron workers publish the tracker asynchronously.
+  For synchronous engines such as VeOmni, the driver writes the tracker before
+  calling the hook with ``async_save=False``.
 - The hook runs only on the driver process, after the worker-group RPCs.
   Per-rank hooks inside the FSDP/Megatron checkpoint managers are not covered.
 - Exceptions raised by the hook propagate and abort training. Wrap the hook
@@ -497,6 +500,9 @@ The Driver coordinates the two stages (``SOURCE_FROZEN -> PERSISTED -> COMMITTED
   auto-resume checks each active role's ``load_contents``. Plain Megatron-Bridge
   weights support both ``model`` and ``hf_model`` when distributed checkpointing
   and PEFT are disabled. Auto-resume requires full HF weights for these labels.
+  For unindexed Bridge exports, discovery checks all top-level safetensors
+  recorded in ``COMMIT.json``, including names such as ``consolidated.safetensors``.
+  Each numbered shard set must be complete.
   Configuration files and adapter exports alone do not qualify. Optimizer and
   extra state must still match the request.
   A tracker-selected legacy checkpoint bypasses these checks. Loading it can

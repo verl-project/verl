@@ -1174,10 +1174,8 @@ class PPOTrainer(ABC):
             )
         )
 
-        # A legacy Megatron critic can still be writing after a synchronous
-        # actor save. Leave tracker publication to the asynchronous worker.
-        if TrainerCheckpointCoordinator.is_async(self):
-            logger.info("skip write latest_checkpointed_iteration.txt when async_save is True")
+        if TrainerCheckpointCoordinator.uses_legacy_async_save(self):
+            logger.info("Leaving tracker publication to the asynchronous Megatron worker")
             self.checkpoint_callback.on_save(
                 trainer=self,
                 global_step=self.global_steps,
