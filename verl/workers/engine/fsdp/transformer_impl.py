@@ -895,7 +895,7 @@ class FSDPEngine(BaseEngine):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.optimizer)
 
-    def get_per_tensor_param_shard(self, meta_only: bool = False, keep_fp32_for_quant: bool = False, **kwargs):
+    def get_per_tensor_param_shard(self, meta_only: bool = False, keep_fp32_for_quant: Optional[bool] = None, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* FSDP shard
         ``(name, local_flat_shard, ShardSpec)`` instead of all-gathering the full
         tensor. Pure DTensor export, no side effects -- delta bookkeeping lives in
@@ -917,6 +917,9 @@ class FSDPEngine(BaseEngine):
                 offload_fsdp_model_to_cpu(self.module)
 
         device = None if meta_only else get_device_id()
+        keep_fp32 = (
+            self._rollout_weight_quantizer is not None if keep_fp32_for_quant is None else bool(keep_fp32_for_quant)
+        )
 
         from ..spec import ShardSpec
 
@@ -927,10 +930,7 @@ class FSDPEngine(BaseEngine):
                 if is_fp8:
                     spec.preserve_dtype = True
                 should_cast = (
-                    param.is_floating_point()
-                    and param.dtype != torch.bfloat16
-                    and not is_fp8
-                    and not keep_fp32_for_quant
+                    param.is_floating_point() and param.dtype != torch.bfloat16 and not is_fp8 and not keep_fp32
                 )
                 if meta_only:
                     eff_dtype = torch.bfloat16 if should_cast else param.dtype

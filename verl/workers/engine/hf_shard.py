@@ -35,6 +35,7 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
+from .hf_moe import expand_fused_moe_shard
 from .spec import (
     BlockPlacement,
     IndexedPlacement,
@@ -634,6 +635,7 @@ class _PlannedOutput:
 @dataclass(frozen=True, slots=True)
 class _PlannedGroup:
     src_name: str
+    recipe: Optional[object]
     outputs: tuple[_PlannedOutput, ...]
     group: ExportGroup
 
@@ -650,31 +652,101 @@ class ShardSpecHFShardSource(HFShardSource):
     """Unified :class:`HFShardSource` over ``engine.get_per_tensor_param_shard()``.
 
     Covers FSDP2, VeOmni (FSDP2 + EP + HSDP), TorchTitan (FSDP2 + TP + EP + CP),
-    and Megatron (TP + PP + CP + EP + ETP + DP) in a single implementation.
+    and Megatron (TP + PP + CP + EP + ETP + DP) in a single implementation, with
+    optional Stage-1/2 block quantization via ``engine._rollout_weight_quantizer``
+    (or an explicitly passed ``quantizer``).
     """
 
-    def __init__(self, engine, cast_fp32_to: Optional[torch.dtype] = torch.bfloat16) -> None:
+    def __init__(
+        self,
+        engine,
+        cast_fp32_to: Optional[torch.dtype] = torch.bfloat16,
+        quantizer=None,
+    ) -> None:
         self.engine = engine
         self.cast_fp32_to = cast_fp32_to
+        self._explicit_quantizer = quantizer
         self.model_type = _engine_model_type(engine)
         self._groups: Optional[list[_PlannedGroup]] = None
+        self._planned_quantizer = None
+
+    def _active_quantizer(self):
+        if self._explicit_quantizer is not None:
+            return self._explicit_quantizer
+        return getattr(self.engine, "_rollout_weight_quantizer", None)
 
     def invalidate_plan(self) -> None:
         """Clear cached cold plan so the next :meth:`plan` runs fresh discovery."""
         self._groups = None
+        self._planned_quantizer = None
 
-    def _iter_raw(self, *, with_indices: bool, meta_only: bool):
+    def _iter_raw(self, *, with_indices: bool, meta_only: bool, keep_fp32_for_quant: bool):
         fn = self.engine.get_per_tensor_param_shard
         kwargs = {}
         if _fn_accepts_kwarg(fn, "with_indices"):
             kwargs["with_indices"] = with_indices
         if _fn_accepts_kwarg(fn, "meta_only"):
             kwargs["meta_only"] = meta_only
+        if _fn_accepts_kwarg(fn, "keep_fp32_for_quant"):
+            kwargs["keep_fp32_for_quant"] = keep_fp32_for_quant
         gen, _meta = fn(**kwargs)
         return gen
 
+    def _iter_normalized(self, *, with_indices: bool, meta_only: bool, quantizer):
+        """Stream normalized 1-to-1 HF shard inputs, expanding 3-D stacked MoE before quantization."""
+        keep_fp32 = quantizer is not None
+        for name, local_flat, spec in self._iter_raw(
+            with_indices=with_indices,
+            meta_only=meta_only,
+            keep_fp32_for_quant=keep_fp32,
+        ):
+            if quantizer is not None:
+                expanded = expand_fused_moe_shard(
+                    name,
+                    local_flat,
+                    spec,
+                    model_type=self.model_type,
+                    meta_only=meta_only,
+                )
+                if expanded is not None:
+                    yield from expanded
+                    continue
+            yield name, local_flat, spec
+
+    @staticmethod
+    def _quantize_item(
+        quantizer,
+        name: str,
+        local_flat: torch.Tensor,
+        spec: ShardSpec,
+        *,
+        meta_only: bool,
+        recipe=None,
+        use_cached_recipe: bool = False,
+    ) -> tuple[list[tuple[str, torch.Tensor, ShardSpec]], Optional[object], bool]:
+        if quantizer is None:
+            return [(name, local_flat, spec)], None, False
+
+        if hasattr(quantizer, "recipe_for_shard"):
+            from verl.workers.qat.sharded_quant import needs_cross_rank_quant, quantize_param_shard
+
+            if not use_cached_recipe:
+                recipe = quantizer.recipe_for_shard(name, tuple(int(d) for d in spec.full_shape), local_flat.dtype)
+            if recipe is None:
+                return [(name, local_flat, spec)], None, False
+            cross_rank = needs_cross_rank_quant(spec, recipe) if meta_only else False
+            return quantize_param_shard(name, local_flat, spec, recipe, meta_only=meta_only), recipe, cross_rank
+
+        qfn = quantizer.quantize_shards
+        if meta_only and _fn_accepts_kwarg(qfn, "meta_only"):
+            q_out = list(qfn([(name, local_flat, spec)], meta_only=True))
+        else:
+            q_out = list(qfn([(name, local_flat, spec)]))
+        return q_out, None, False
+
     def plan(self, *, force_replan: bool = False) -> list[ExportGroup]:
-        if force_replan:
+        quantizer = self._active_quantizer()
+        if force_replan or self._planned_quantizer is not quantizer:
             self._groups = None
         if self._groups is not None:
             return [g.group for g in self._groups]
@@ -682,6 +754,7 @@ class ShardSpecHFShardSource(HFShardSource):
         raw_groups: list[
             tuple[
                 str,
+                Optional[object],
                 bool,
                 list[tuple[str, ShardSpec, int | BlockPlacement | IndexedPlacement, bool, bool, torch.dtype]],
             ]
@@ -689,33 +762,51 @@ class ShardSpecHFShardSource(HFShardSource):
         seen_names: set[str] = set()
         local_ok_flags: list[bool] = []
 
-        for name, local_flat, spec in self._iter_raw(with_indices=True, meta_only=True):
+        for name, local_flat, spec in self._iter_normalized(
+            with_indices=True,
+            meta_only=True,
+            quantizer=quantizer,
+        ):
             if name in seen_names:
                 raise ValueError(f"ShardSpecHFShardSource: duplicate export group name {name!r}")
             seen_names.add(name)
 
             base_collective = bool(getattr(spec, "collective_before", False))
-            place, contributes, dense = _derive_placement_no_pg(spec)
-            full_shape = tuple(int(x) for x in spec.full_shape)
-            wire_dt = _wire_dtype(
-                local_flat.dtype,
-                self.cast_fp32_to,
-                preserve_dtype=bool(getattr(spec, "preserve_dtype", False)),
+            q_outputs, recipe, cross_rank_quant = self._quantize_item(
+                quantizer,
+                name,
+                local_flat,
+                spec,
+                meta_only=True,
             )
-            if dense:
-                lshape, goff = _box_of(place, full_shape)
-                local_can = (spec.to_hf_chunk is None) or _can_emit_local_converter(name, spec, lshape, goff)
-            else:
-                local_can = False
 
-            raw_groups.append((name, base_collective, [(name, spec, place, contributes, local_can, wire_dt)]))
-            local_ok_flags.append(local_can)
+            items: list[tuple[str, ShardSpec, int | BlockPlacement | IndexedPlacement, bool, bool, torch.dtype]] = []
+            for out_name, out_flat, out_spec in q_outputs:
+                place, contributes, dense = _derive_placement_no_pg(out_spec)
+                full_shape = tuple(int(x) for x in out_spec.full_shape)
+                wire_dt = _wire_dtype(
+                    out_flat.dtype,
+                    self.cast_fp32_to,
+                    preserve_dtype=bool(getattr(out_spec, "preserve_dtype", False)),
+                )
+                if dense:
+                    lshape, goff = _box_of(place, full_shape)
+                    local_can = (out_spec.to_hf_chunk is None) or _can_emit_local_converter(
+                        out_name, out_spec, lshape, goff
+                    )
+                else:
+                    local_can = False
+                items.append((out_name, out_spec, place, contributes, local_can, wire_dt))
+                local_ok_flags.append(local_can)
+                del out_flat
+
+            raw_groups.append((name, recipe, bool(base_collective or cross_rank_quant), items))
             del local_flat
 
         agreed_ok = _agree_bool_flags(local_ok_flags)
         planned: list[_PlannedGroup] = []
         flag_idx = 0
-        for src_name, base_collective, items in raw_groups:
+        for src_name, recipe, base_collective, items in raw_groups:
             outputs: list[_PlannedOutput] = []
             group_metas: list[HFShardMeta] = []
             any_fallback = False
@@ -748,67 +839,73 @@ class ShardSpecHFShardSource(HFShardSource):
                 metas=tuple(group_metas),
                 collective=bool(base_collective or any_fallback),
             )
-            planned.append(_PlannedGroup(src_name=src_name, outputs=tuple(outputs), group=group))
+            planned.append(_PlannedGroup(src_name=src_name, recipe=recipe, outputs=tuple(outputs), group=group))
 
         self._groups = planned
+        self._planned_quantizer = quantizer
         return [g.group for g in planned]
 
     def iter_groups(self) -> Iterator[tuple[str, tuple[HFShard, ...]]]:
-        if self._groups is None:
-            self.plan()
+        quantizer = self._active_quantizer()
+        if self._groups is None or self._planned_quantizer is not quantizer:
+            self.plan(force_replan=True)
         assert self._groups is not None
 
         for pgroup, (name, local_flat, spec) in zip(
             self._groups,
-            self._iter_raw(with_indices=False, meta_only=False),
+            self._iter_normalized(with_indices=False, meta_only=False, quantizer=quantizer),
             strict=True,
         ):
             if name != pgroup.src_name:
                 raise RuntimeError(f"ShardSpecHFShardSource: export order changed ({name!r} != {pgroup.src_name!r})")
-            out_row = pgroup.outputs[0]
-            if out_row.can_local:
-                if not out_row.contributes:
-                    yield pgroup.src_name, ()
-                    continue
-                lshape, goff = _box_of(out_row.place, spec.full_shape)
-                if 0 in lshape:
-                    yield pgroup.src_name, ()
-                    continue
-                yield (
-                    pgroup.src_name,
-                    tuple(
+
+            q_outputs, _, _ = self._quantize_item(
+                quantizer,
+                name,
+                local_flat,
+                spec,
+                meta_only=False,
+                recipe=pgroup.recipe,
+                use_cached_recipe=True,
+            )
+
+            group_shards: list[HFShard] = []
+            for out_row, (out_name, out_flat, out_spec) in zip(pgroup.outputs, q_outputs, strict=True):
+                if out_row.can_local:
+                    if not out_row.contributes:
+                        continue
+                    lshape, goff = _box_of(out_row.place, out_spec.full_shape)
+                    if 0 in lshape:
+                        continue
+                    group_shards.extend(
                         _emit_local(
-                            name,
-                            local_flat.reshape(lshape),
-                            spec,
+                            out_name,
+                            out_flat.reshape(lshape),
+                            out_spec,
                             goff,
                             lshape,
                             self.cast_fp32_to,
                             model_type=self.model_type,
                         )
-                    ),
-                )
-            else:
-                full = _gather_full(local_flat, spec, out_row.place, out_row.contributes, self.cast_fp32_to)
-                if full is None:
-                    yield pgroup.src_name, ()
-                    continue
-                full_shape = tuple(int(x) for x in spec.full_shape)
-                zero_off = (0,) * len(full_shape)
-                yield (
-                    pgroup.src_name,
-                    tuple(
+                    )
+                else:
+                    full = _gather_full(out_flat, out_spec, out_row.place, out_row.contributes, self.cast_fp32_to)
+                    if full is None:
+                        continue
+                    full_shape = tuple(int(x) for x in out_spec.full_shape)
+                    zero_off = (0,) * len(full_shape)
+                    group_shards.extend(
                         _emit_local(
-                            name,
+                            out_name,
                             full.reshape(full_shape),
-                            spec,
+                            out_spec,
                             zero_off,
                             full_shape,
                             self.cast_fp32_to,
                             model_type=self.model_type,
                         )
-                    ),
-                )
+                    )
+            yield pgroup.src_name, tuple(group_shards)
 
     def iter_shards(self) -> Iterator[HFShard]:
         for _gid, shards in self.iter_groups():

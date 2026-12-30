@@ -59,6 +59,7 @@ __all__ = [
     "FP4_SHIFTED_SCALE_DIVISOR",
     "FP8_SHIFTED_SCALE_DIVISOR",
     "index_runs_1d",
+    "needs_cross_rank_quant",
     "quantize_2d_tensor",
     "quantize_param_shard",
     "quantize_shard_stream",
@@ -262,6 +263,41 @@ def _dtensor_row_shard_size(spec: ShardSpec) -> Optional[int]:
     if len(shard_dims) != 1 or _shard_dim(spec.placements[shard_dims[0]]) != 0:
         return None
     return int(spec.mesh.size(shard_dims[0]))
+
+
+def _is_row_cross_boundary(
+    spec: ShardSpec,
+    place: int | BlockPlacement | IndexedPlacement,
+    pg,
+    recipe: BlockQuantRecipe,
+) -> bool:
+    if len(spec.full_shape) != 2:
+        return False
+    full_rows, full_cols = int(spec.full_shape[0]), int(spec.full_shape[1])
+    row_shard_size = _dtensor_row_shard_size(spec)
+    if (
+        row_shard_size is None
+        or row_shard_size <= 1
+        or recipe.block_rows <= 1
+        or recipe.is_fp4
+        or recipe.pack_factor != 1
+        or pg is None
+        or not isinstance(place, BlockPlacement)
+        or int(place.global_offset[1]) != 0
+        or int(place.local_shape[1]) != full_cols
+    ):
+        return False
+    chunk = (full_rows + row_shard_size - 1) // row_shard_size
+    return (chunk % recipe.block_rows) != 0
+
+
+def needs_cross_rank_quant(spec: ShardSpec, recipe: BlockQuantRecipe) -> bool:
+    """True when :func:`quantize_param_shard` executes a Stage-2 cross-rank ``all_reduce(MAX)``."""
+    if spec.place is not None:
+        place, contributes, pg = spec.place, spec.contributes, spec.gather_group
+    else:
+        place, contributes, pg = derive_dtensor_placement(spec)
+    return bool(contributes) and _is_row_cross_boundary(spec, place, pg, recipe)
 
 
 def _all_reduce_max_inplace(buf: torch.Tensor, pg) -> torch.Tensor:
@@ -493,33 +529,21 @@ def quantize_param_shard(
     # Stage 2: VeOmni / FSDP2 dense DTensor Shard(0) (including HSDP) with 2D FP8 block_rows > 1.
     # Evaluated BEFORE checking local.numel() == 0 so nr == 0 tail ranks (when full_rows < shard_size)
     # still participate in the shard-group all_reduce(MAX) without deadlocking.
-    row_shard_size = _dtensor_row_shard_size(spec)
-    if (
-        row_shard_size is not None
-        and row_shard_size > 1
-        and br > 1
-        and not recipe.is_fp4
-        and pack == 1
-        and pg is not None
-        and isinstance(place, BlockPlacement)
-        and int(place.global_offset[1]) == 0
-        and int(place.local_shape[1]) == full_cols
-    ):
-        chunk = (full_rows + row_shard_size - 1) // row_shard_size
-        if chunk % br != 0:
-            return _quantize_row_cross_boundary(
-                w_name,
-                s_name,
-                local,
-                (full_rows, full_cols),
-                w_full,
-                s_full,
-                int(place.global_offset[0]),
-                int(place.local_shape[0]),
-                pg,
-                recipe,
-                meta_only=meta_only,
-            )
+    if _is_row_cross_boundary(spec, place, pg, recipe):
+        assert isinstance(place, BlockPlacement)
+        return _quantize_row_cross_boundary(
+            w_name,
+            s_name,
+            local,
+            (full_rows, full_cols),
+            w_full,
+            s_full,
+            int(place.global_offset[0]),
+            int(place.local_shape[0]),
+            pg,
+            recipe,
+            meta_only=meta_only,
+        )
 
     if local.numel() == 0:
         return _empty_shard_pair(w_name, s_name, w_full, s_full, place, pg, recipe, empty_dev)
