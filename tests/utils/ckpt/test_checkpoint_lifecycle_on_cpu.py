@@ -519,6 +519,71 @@ def test_failed_attempt_waits_for_last_writer_and_retries_gc(tmp_path, monkeypat
             assert not (tmp_path / f"global_step_{step}").exists()
 
 
+@pytest.mark.parametrize(
+    "files",
+    [
+        ["config.json", "tokenizer.json"],
+        ["config.json", "adapter/adapter_model.safetensors", "adapter/adapter_config.json"],
+        ["adapter/model.safetensors", "adapter_model.safetensors"],
+        ["model.safetensors.index.json"],
+        ["model-00001-of-00002.safetensors"],
+        ["other/model.safetensors"],
+        [],
+    ],
+)
+def test_megatron_hf_restore_falls_back_from_incomplete_export(tmp_path, files):
+    root = str(tmp_path)
+    requirements = {"actor": (frozenset({"model", "hf_model"}),)}
+    with CheckpointCoordinator(root, max_ckpt_to_keep=2) as coord:
+        for step, names in [(1, ["model.safetensors"]), (2, files)]:
+            actor = ParticipantPlan(
+                role="actor", rank=0, world_size=1, backend="megatron_dist", saved_contents=("hf_model",)
+            )
+            plan, staging = coord.create_attempt(step, (actor,), artifact_kind="export_only")
+            receipt = _write_and_receipt(coord, plan, staging, "actor", 0, "actor/ckpt_contents.json", b"{}")
+            hf_files = tuple(
+                _write_and_receipt(coord, plan, staging, "actor", 0, f"actor/model/huggingface/{name}", b"{}").files[0]
+                for name in names
+            )
+            assert (
+                coord.record_receipt(dataclasses.replace(receipt, files=receipt.files + hf_files))
+                == SaveStage.COMMITTED
+            )
+    assert find_latest_ckpt_path(root, required_contents_by_role=requirements) == str(tmp_path / "global_step_1")
+    assert (tmp_path / lifecycle.TRACKER_FILENAME).read_text() == "2"
+    assert find_latest_ckpt_path(root) == str(tmp_path / "global_step_2")
+
+
+@pytest.mark.parametrize(
+    "shards, weight_map, accepted",
+    [
+        (["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"], None, True),
+        (["pytorch_model-00001-of-00001.bin"], None, True),
+        (["shard.safetensors"], {"a": "shard.safetensors"}, True),
+        (["shard.safetensors"], {"a": "shard.safetensors", "b": "missing.safetensors"}, False),
+        (["adapter_model.safetensors"], {"a": "adapter_model.safetensors"}, False),
+        (["adapter/model.safetensors"], {"a": "adapter/model.safetensors"}, False),
+    ],
+)
+def test_megatron_hf_alias_requires_complete_shards(tmp_path, shards, weight_map, accepted):
+    with CheckpointCoordinator(str(tmp_path)) as coord:
+        actor = ParticipantPlan(role="actor", rank=0, world_size=1, backend="megatron_dist", saved_contents=("model",))
+        plan, staging = coord.create_attempt(1, (actor,))
+        payloads = {name: b"weights" for name in shards}
+        if weight_map is not None:
+            payloads["model.safetensors.index.json"] = json.dumps({"weight_map": weight_map}).encode()
+        receipts = [
+            _write_and_receipt(coord, plan, staging, "actor", 0, f"actor/model/huggingface/{name}", data)
+            for name, data in payloads.items()
+        ]
+        receipt = dataclasses.replace(receipts[0], files=tuple(r.files[0] for r in receipts))
+        assert coord.record_receipt(receipt) == SaveStage.COMMITTED
+    result = find_latest_ckpt_path(
+        str(tmp_path), required_contents_by_role={"actor": (frozenset({"model", "hf_model"}),)}
+    )
+    assert (result is not None) == accepted
+
+
 def test_attempt_cleanup_is_confined_to_private_staging(tmp_path):
     with CheckpointCoordinator(str(tmp_path)) as coord:
         for name in (".", "..", "../global_step_1", str(tmp_path)):

@@ -100,6 +100,25 @@ def test_async_save_fires_on_save_with_flag(tmp_path):
     assert not os.path.exists(os.path.join(str(tmp_path), "latest_checkpointed_iteration.txt"))
 
 
+@pytest.mark.parametrize("use_critic, critic_async", [(True, True), (True, False), (False, True)])
+def test_legacy_megatron_critic_controls_callback_and_tracker(tmp_path, use_critic, critic_async):
+    events = []
+    trainer = _make_trainer(tmp_path, events)
+    trainer.config.actor_rollout_ref.actor.strategy = "megatron"
+    trainer.config.critic = {"strategy": "megatron", "checkpoint": {"async_save": critic_async}}
+    trainer.use_critic = use_critic
+    trainer.critic_wg = MagicMock()
+    tracker = tmp_path / "latest_checkpointed_iteration.txt"
+    tracker.write_text("2")
+
+    trainer._save_checkpoint()
+
+    pending = use_critic and critic_async
+    assert trainer.critic_wg.save_checkpoint.called == use_critic
+    assert events[-1] == ("on_save", 3, str(tmp_path / "global_step_3"), pending)
+    assert tracker.read_text() == ("2" if pending else "3")
+
+
 def test_on_save_not_fired_on_worker_failure(tmp_path):
     events = []
     trainer = _make_trainer(tmp_path, events)

@@ -73,7 +73,8 @@ Hook semantics:
   With ``async_save=True``, writes may still be in progress. Coordinated saves
   publish ``global_step_{N}`` only at commit, so ``checkpoint_dir`` may not exist
   when the hook runs. The trainer does not call the hook again at commit.
-  The example skips asynchronous uploads for this reason.
+  The flag covers both the Actor and any active Critic. The example skips
+  uploads even when only a legacy Megatron Critic saves asynchronously.
 - The hook runs only on the driver process, after the worker-group RPCs.
   Per-rank hooks inside the FSDP/Megatron checkpoint managers are not covered.
 - Exceptions raised by the hook propagate and abort training. Wrap the hook
@@ -495,7 +496,9 @@ The Driver coordinates the two stages (``SOURCE_FROZEN -> PERSISTED -> COMMITTED
   the step even when the tracker points to it. For checkpoints with a manifest,
   auto-resume checks each active role's ``load_contents``. Plain Megatron-Bridge
   weights support both ``model`` and ``hf_model`` when distributed checkpointing
-  and PEFT are disabled. Optimizer and extra state must still match the request.
+  and PEFT are disabled. Auto-resume requires full HF weights for these labels.
+  Configuration files and adapter exports alone do not qualify. Optimizer and
+  extra state must still match the request.
   A tracker-selected legacy checkpoint bypasses these checks. Loading it can
   fail if it lacks requested state such as the optimizer.
 - If the root directory sync fails after the rename, the driver preserves both

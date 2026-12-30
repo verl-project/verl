@@ -110,12 +110,70 @@ def read_commit_manifest(step_dir: str) -> Optional[dict[str, Any]]:
     return data
 
 
+def _has_hf_weights(manifest: dict[str, Any], role: str, step_dir: Optional[str]) -> bool:
+    """Require full model files directly under this role's HF export directory."""
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, list) or role not in ("actor", "critic"):
+        return False
+    prefix = f"{role}/model/huggingface/"
+    files = set()
+    for entry in artifacts:
+        path = entry.get("relpath") if isinstance(entry, dict) else None
+        if not isinstance(path, str) or not path.startswith(prefix):
+            continue
+        name = path[len(prefix) :]
+        if (
+            "/" in name
+            or name.startswith("adapter_model")
+            or not name.endswith((".safetensors", ".bin", ".index.json"))
+        ):
+            continue
+        if step_dir is not None:
+            try:
+                size = os.path.getsize(os.path.join(step_dir, path))
+            except (OSError, ValueError):
+                continue
+            if not size or size != entry.get("size_bytes", size):
+                continue
+        elif entry.get("size_bytes") == 0:
+            continue
+        files.add(name)
+
+    for stem, suffix in (("model", ".safetensors"), ("pytorch_model", ".bin")):
+        if stem + suffix in files:
+            return True
+        index = stem + suffix + ".index.json"
+        if index in files and step_dir is not None:
+            # Bridge can preserve nonstandard shard names from the source model.
+            try:
+                with open(os.path.join(step_dir, prefix, index), encoding="utf-8") as stream:
+                    data = json.load(stream)
+            except (OSError, ValueError):
+                continue
+            weights = data.get("weight_map") if isinstance(data, dict) else None
+            if (
+                isinstance(weights, dict)
+                and weights
+                and all(isinstance(name, str) and name.endswith(suffix) and name in files for name in weights.values())
+            ):
+                return True
+            continue
+
+        # Unindexed exports must contain the entire numbered set.
+        pattern = re.compile(rf"{stem}-([0-9]{{5}})-of-([0-9]{{5}}){re.escape(suffix)}")
+        shards = [match.groups() for name in files if (match := pattern.fullmatch(name))]
+        if shards and all(int(total) == len(shards) and 1 <= int(part) <= len(shards) for part, total in shards):
+            return True
+    return False
+
+
 def _manifest_matches_requirements(
     manifest: dict[str, Any],
     required_artifact_kinds: Optional[tuple[str, ...]] = None,
     required_roles: Optional[tuple[str, ...]] = None,
     required_contents: Optional[tuple[str, ...]] = None,
     required_contents_by_role: Optional[dict[str, tuple[str | frozenset[str], ...]]] = None,
+    step_dir: Optional[str] = None,
 ) -> bool:
     if required_artifact_kinds is not None:
         if manifest.get("artifact_kind") not in required_artifact_kinds:
@@ -143,21 +201,9 @@ def _manifest_matches_requirements(
             elif participant.get("backend") != "megatron_dist" or required.isdisjoint(contents):
                 return False
             elif role not in checked_hf_layout:
-                # Older manifests use the same backend tag for HF and sharded
-                # model saves. A sharded-only tree cannot supply HF weights.
-                artifacts = manifest.get("artifacts", [])
-                if not isinstance(artifacts, list):
+                if not _has_hf_weights(manifest, role, step_dir):
                     return False
-                paths = [
-                    entry["relpath"]
-                    for entry in artifacts
-                    if isinstance(entry, dict) and isinstance(entry.get("relpath"), str)
-                ]
                 checked_hf_layout.add(role)
-                if any(path.startswith(f"{role}/model/dist_ckpt/") for path in paths) and not any(
-                    path.startswith(f"{role}/model/huggingface/") for path in paths
-                ):
-                    return False
     if not present_roles.issuperset(required_roles or ()) or not present_roles.issuperset(requirements):
         return False
     return True
@@ -229,6 +275,7 @@ def discover_latest_checkpoint(
             required_roles=required_roles,
             required_contents=required_contents,
             required_contents_by_role=required_contents_by_role,
+            step_dir=step_dir,
         ):
             continue
         best_step, best_dir = step, step_dir

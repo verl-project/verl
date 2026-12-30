@@ -1174,9 +1174,9 @@ class PPOTrainer(ABC):
             )
         )
 
-        # write latest checkpointed iteration tracker for atomic resume
-        actor_ckpt_cfg = self.config.actor_rollout_ref.actor.get("checkpoint", {})
-        if actor_ckpt_cfg.get("async_save", False):
+        # A legacy Megatron critic can still be writing after a synchronous
+        # actor save. Leave tracker publication to the asynchronous worker.
+        if TrainerCheckpointCoordinator.is_async(self):
             logger.info("skip write latest_checkpointed_iteration.txt when async_save is True")
             self.checkpoint_callback.on_save(
                 trainer=self,

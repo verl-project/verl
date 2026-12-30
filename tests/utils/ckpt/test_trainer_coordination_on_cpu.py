@@ -628,6 +628,16 @@ def test_auto_resume_megatron_hf_alias_is_role_specific(tmp_path, role, saved, r
 
     try:
         trainer._save_checkpoint()
+        # The file worker normally writes FSDP fixtures. Model the two
+        # Megatron-Bridge weight trees in the published manifest.
+        path = tmp_path / "global_step_1/COMMIT.json"
+        manifest = json.loads(path.read_text())
+        for name in ("actor", "critic"):
+            weights = path.parent / name / "model/huggingface/pytorch_model.bin"
+            weights.parent.mkdir(parents=True)
+            torch.save({"weight": torch.ones(1)}, weights)
+            manifest["artifacts"].append(compute_file_artifact(str(weights), str(path.parent)).to_dict())
+        path.write_text(json.dumps(manifest))
         check(1)
         for missing in ["optimizer", "extra"]:
             cfg.checkpoint.load_contents = [requested, missing]
@@ -643,9 +653,16 @@ def test_auto_resume_megatron_hf_alias_is_role_specific(tmp_path, role, saved, r
         check(0)
         cfg.strategy = "megatron"
         check(1)
-        if saved == "model":
-            path = tmp_path / "global_step_1/COMMIT.json"
-            manifest = json.loads(path.read_text())
+        if saved == "hf_model":
+            # A manifest alone cannot restore weights lost after publication.
+            (path.parent / role / "model/huggingface/pytorch_model.bin").unlink()
+            check(0)
+        else:
+            manifest["artifacts"] = [
+                entry
+                for entry in manifest["artifacts"]
+                if not entry["relpath"].startswith(f"{role}/model/huggingface/")
+            ]
             manifest["artifacts"].append({"relpath": f"{role}/model/dist_ckpt/.metadata"})
             path.write_text(json.dumps(manifest))
             check(0)
