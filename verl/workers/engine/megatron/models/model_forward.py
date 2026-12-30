@@ -87,7 +87,11 @@ def _build_mtp_loss_mask_nested(response_mask, input_ids_lengths, response_atten
         f"len(input_ids_lengths)={len(input_ids_lengths)} != batch_size={batch_size}"
     )
 
+    # All prompt spans can read from the same scalar. Pack prompts and responses
+    # in a single cat instead of materializing each sample and concatenating twice.
+    zero = torch.zeros((), dtype=response_mask.dtype, device=response_mask.device)
     pieces = []
+    offsets = [0]
     for i in range(batch_size):
         actual_total = int(input_ids_lengths[i])
         actual_response = int(response_lengths[i])
@@ -96,19 +100,25 @@ def _build_mtp_loss_mask_nested(response_mask, input_ids_lengths, response_atten
             f"sample {i}: actual_response={actual_response} > actual_total={actual_total}; "
             "loss_mask cannot be longer than input_ids"
         )
-        prompt_pad = torch.zeros(actual_prompt, dtype=response_mask.dtype, device=response_mask.device)
         # Keep the whole valid response span; response_mask may contain internal zeros for tool outputs.
         if isinstance(response_mask, NestedTensor):
             response_piece = response_values[response_offsets[i] : response_offsets[i + 1]]
         else:
             response_piece = response_mask[i, :actual_response]
-        full = torch.cat([prompt_pad, response_piece], dim=0)
-        assert full.shape[0] == actual_total, (
-            f"sample {i}: built loss_mask length {full.shape[0]} != input_ids length {actual_total}"
+        assert response_piece.shape[0] == actual_response, (
+            f"sample {i}: built loss_mask length {actual_prompt + response_piece.shape[0]} "
+            f"!= input_ids length {actual_total}"
         )
-        pieces.append(full)
+        pieces.extend((zero.expand(actual_prompt), response_piece))
+        offsets.append(offsets[-1] + actual_total)
 
-    return torch.nested.nested_tensor(pieces, layout=torch.jagged)
+    offsets = torch.tensor(offsets, dtype=torch.int64, device=response_mask.device)
+    return torch.nested.nested_tensor_from_jagged(
+        torch.cat(pieces).detach(),
+        offsets=offsets,
+        min_seqlen=min(input_ids_lengths),
+        max_seqlen=max(input_ids_lengths),
+    )
 
 
 def gptmodel_forward_model_engine(
