@@ -20,6 +20,8 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -59,7 +61,7 @@ class _RealFileWorkerGroup:
         self._futures = {}
         self.legacy_save_calls = 0
 
-    def probe_storage_visibility(self, root_path, relpath, token):
+    def probe_storage_visibility(self, root_path, relpath, token, use_async=False):
         return [worker_probe_storage_visibility(root_path, relpath, token, f"{self.role}_rank_0")]
 
     def save_checkpoint(self, *args, **kwargs):
@@ -314,3 +316,176 @@ def test_megatron_legacy_async_unaffected_when_coordinated_false(tmp_path):
         assert TrainerCheckpointCoordinator.is_enabled(trainer) is False
     finally:
         actor_wg.close()
+
+
+def test_fit_closes_readers_when_drain_raises():
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer._fit = Mock()
+    trainer._drain_checkpoint_coordinator = Mock(side_effect=TimeoutError("drain failure"))
+    trainer.close_dataloaders = Mock()
+    with pytest.raises(TimeoutError, match="drain failure"):
+        trainer.fit(None)
+    trainer._drain_checkpoint_coordinator.assert_called_once_with(on_exception=False)
+    trainer.close_dataloaders.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "strategy,async_save,coordinated,enabled",
+    [
+        ("megatron", True, False, False),
+        ("megatron", True, True, True),
+        ("megatron", False, True, True),
+        ("fsdp", True, False, True),
+        ("fsdp2", True, False, True),
+        ("fsdp2", False, False, False),
+    ],
+)
+def test_backend_activation(strategy, async_save, coordinated, enabled):
+    trainer = SimpleNamespace(
+        config={
+            "actor_rollout_ref": {
+                "actor": {
+                    "strategy": strategy,
+                    "checkpoint": {"async_save": async_save, "coordinated_commit": coordinated},
+                }
+            }
+        }
+    )
+    assert TrainerCheckpointCoordinator.is_enabled(trainer) is enabled
+
+
+@pytest.mark.parametrize("async_save", [False, True])
+@pytest.mark.parametrize("role", ["actor", "critic"])
+def test_missing_engine_adapter_rejected_before_staging(tmp_path, async_save, role):
+    from verl.workers.engine_workers import TrainingWorker
+
+    trainer, actor, critic = _make_trainer_shell(
+        str(tmp_path), async_save=async_save, coordinated_commit=not async_save
+    )
+    worker = SimpleNamespace(engine=object())
+    group = actor if role == "actor" else critic
+    group.probe_storage_visibility = lambda *args, **kwargs: TrainingWorker.probe_storage_visibility(
+        worker, *args, **kwargs
+    )
+    try:
+        method = "save_checkpoint_async" if async_save else "save_checkpoint_coordinated"
+        with pytest.raises(NotImplementedError, match=method):
+            trainer._save_checkpoint()
+        assert not any(path.is_dir() for path in (tmp_path / ".staging").iterdir())
+        assert trainer._get_checkpoint_coordinator().coordinator is None
+    finally:
+        actor.close()
+        critic.close()
+
+
+def test_critic_only_settings_control_failure_backpressure_and_drain(tmp_path):
+    trainer, actor, critic = _make_trainer_shell(str(tmp_path), async_save=False, coordinated_commit=False)
+    cfg = trainer.config.critic.checkpoint
+    cfg.async_save = True
+    cfg.async_error_policy = "log_and_keep_last"
+    cfg.max_in_flight_epochs = 2
+    cfg.drain_timeout_s = 7.0
+    coordinator = trainer._get_checkpoint_coordinator()
+    critic.save_checkpoint_async = Mock(wraps=critic.save_checkpoint_async)
+    critic.wait_async_saves = Mock(wraps=critic.wait_async_saves)
+    try:
+        plan = coordinator.save_checkpoint()
+        assert coordinator.coordinator.async_error_policy == "log_and_keep_last"
+        assert critic.save_checkpoint_async.call_args.args[-1] == 2
+        assert not actor._futures
+        coordinator.drain()
+        critic.wait_async_saves.assert_called_once_with([plan.attempt_id], timeout_s=7.0)
+
+        trainer.global_steps = 2
+
+        def fail(local_path, staging_root, run_id, attempt_id, global_step, role, storage_domain, limit):
+            return [
+                WorkerSaveReceipt(
+                    run_id=run_id,
+                    attempt_id=attempt_id,
+                    global_step=global_step,
+                    role=role,
+                    rank=0,
+                    world_size=1,
+                    storage_domain=storage_domain,
+                    stage=SaveStage.FAILED,
+                    error_message="disk full",
+                )
+            ]
+
+        critic.save_checkpoint_async = fail
+        coordinator.save_checkpoint()
+        assert coordinator.coordinator.committed_frontier_step == 1
+        assert not list((tmp_path / ".staging").iterdir())
+    finally:
+        coordinator.drain(on_exception=True)
+        actor.close()
+        critic.close()
+
+
+def test_inconsistent_policies_rejected_before_staging(tmp_path):
+    trainer, actor, critic = _make_trainer_shell(str(tmp_path), async_save=True, coordinated_commit=True)
+    trainer.config.critic.checkpoint.async_error_policy = "log_and_keep_last"
+    try:
+        with pytest.raises(ValueError, match="async_error_policy"):
+            trainer._save_checkpoint()
+        assert not (tmp_path / ".staging").exists()
+    finally:
+        actor.close()
+        critic.close()
+
+
+@pytest.mark.parametrize(
+    "actor_contents,critic_contents,kind",
+    [
+        (["model", "optimizer", "extra"], ["model"], "partial_state"),
+        (["hf_model"], ["model"], "partial_state"),
+        (["hf_model"], ["hf_model"], "export_only"),
+        (["model", "optimizer", "extra"], ["model", "optimizer", "extra"], "resumable_train"),
+    ],
+)
+def test_manifest_classifies_all_model_roles(tmp_path, actor_contents, critic_contents, kind):
+    trainer, actor, critic = _make_trainer_shell(str(tmp_path), async_save=False, coordinated_commit=True)
+    trainer.config.actor_rollout_ref.actor.checkpoint.save_contents = actor_contents
+    trainer.config.critic.checkpoint.save_contents = critic_contents
+    try:
+        trainer._save_checkpoint()
+        assert read_commit_manifest(str(tmp_path / "global_step_1"))["artifact_kind"] == kind
+        selected = find_latest_ckpt_path(str(tmp_path), required_artifact_kinds=("resumable_train",))
+        assert (selected is not None) == (kind == "resumable_train")
+    finally:
+        trainer._drain_checkpoint_coordinator(on_exception=True)
+        actor.close()
+        critic.close()
+
+
+def test_drain_collects_outstanding_worker_after_driver_failure(tmp_path):
+    trainer, actor, _ = _make_trainer_shell(str(tmp_path), async_save=True, coordinated_commit=True, use_critic=False)
+    coordinator = trainer._get_checkpoint_coordinator()
+    trainer.train_dataloader.state_dict = Mock(side_effect=OSError("reader state unavailable"))
+    try:
+        with pytest.raises(OSError, match="reader state unavailable"):
+            trainer._save_checkpoint()
+        assert len(coordinator.coordinator.in_flight_attempt_ids()) == 1
+        coordinator.drain(on_exception=True)
+        assert not list((tmp_path / ".staging").iterdir())
+        assert not (tmp_path / "global_step_1").exists()
+    finally:
+        coordinator.drain(on_exception=True)
+        actor.close()
+
+
+def test_joint_epoch_obeys_tighter_limits(tmp_path):
+    trainer, actor, critic = _make_trainer_shell(str(tmp_path), async_save=True, coordinated_commit=True)
+    trainer.config.actor_rollout_ref.actor.checkpoint.max_in_flight_epochs = 5
+    trainer.config.critic.checkpoint.max_in_flight_epochs = 2
+    trainer.config.actor_rollout_ref.actor.checkpoint.drain_timeout_s = 8
+    coordinator = trainer._get_checkpoint_coordinator()
+    try:
+        assert coordinator._resolve_epoch_settings() == ("fail_fast", 2, 8)
+        trainer.config.critic.checkpoint.drain_timeout_s = 0
+        with pytest.raises(ValueError, match="drain_timeout_s"):
+            coordinator.ensure()
+    finally:
+        actor.close()
+        critic.close()

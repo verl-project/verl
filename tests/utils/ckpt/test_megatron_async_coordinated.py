@@ -51,6 +51,7 @@ from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer  # n
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler  # noqa: E402
 from megatron.core.transformer.transformer_config import TransformerConfig  # noqa: E402
 
+from tests.utils.ckpt._process_utils import run_phase  # noqa: E402
 from verl.utils.misc.fs import find_latest_ckpt_path  # noqa: E402
 from verl.workers.engine.checkpoint_lifecycle import (  # noqa: E402
     TRACKER_FILENAME,
@@ -443,11 +444,7 @@ def test_megatron_2gpu_coordinated_sync_and_async_live_mutation_restore(tmp_path
     port1 = _find_free_port()
     q1: mp.Queue = ctx.Queue()
     p1s = [ctx.Process(target=_save_phase_worker, args=(r, 2, port1, root_dir, q1)) for r in range(2)]
-    for p in p1s:
-        p.start()
-    for p in p1s:
-        p.join(timeout=180)
-        assert p.exitcode == 0
+    run_phase(p1s)
     save_res = sorted([q1.get(timeout=10) for _ in range(2)], key=lambda x: x["rank"])
     for sr in save_res:
         assert sr["ok"], f"Megatron save rank {sr['rank']} failed:\n{sr.get('error')}"
@@ -469,11 +466,7 @@ def test_megatron_2gpu_coordinated_sync_and_async_live_mutation_restore(tmp_path
         )
         for r in range(2)
     ]
-    for p in p2s:
-        p.start()
-    for p in p2s:
-        p.join(timeout=180)
-        assert p.exitcode == 0
+    run_phase(p2s)
     rest_res = sorted([q2.get(timeout=10) for _ in range(2)], key=lambda x: x["rank"])
     for rr in rest_res:
         assert rr["ok"], f"Megatron restore rank {rr['rank']} failed:\n{rr.get('error')}"

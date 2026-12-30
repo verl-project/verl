@@ -515,8 +515,10 @@ class PPOTrainer(ABC):
             training_failed = True
             raise
         finally:
-            self._drain_checkpoint_coordinator(on_exception=training_failed)
-            self.close_dataloaders()
+            try:
+                self._drain_checkpoint_coordinator(on_exception=training_failed)
+            finally:
+                self.close_dataloaders()
 
     def _fit(self, streaming_dataloader):
         """Run the training loop; fit owns custom reader cleanup."""

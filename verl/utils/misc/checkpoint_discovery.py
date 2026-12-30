@@ -70,7 +70,12 @@ def atomic_write_text(path: str, content: str) -> None:
     try:
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
-            os.write(fd, content.encode("utf-8"))
+            remaining = memoryview(content.encode("utf-8"))
+            while remaining:
+                written = os.write(fd, remaining)
+                if written == 0:
+                    raise OSError("Checkpoint metadata write made no progress")
+                remaining = remaining[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -129,6 +134,19 @@ def _manifest_matches_requirements(
     return True
 
 
+def read_tracker_step(root_path: str) -> Optional[int]:
+    """Read the legacy completion marker, ignoring absent or damaged trackers."""
+    tracker = os.path.join(root_path, TRACKER_FILENAME)
+    if not os.path.isfile(tracker):
+        return None
+    try:
+        with open(tracker, encoding="utf-8") as f:
+            step = int(f.read().strip())
+        return step if step >= 0 else None
+    except (OSError, ValueError):
+        return None
+
+
 def discover_latest_checkpoint(
     root_path: str,
     directory_format: str = "global_step_{}",
@@ -140,11 +158,9 @@ def discover_latest_checkpoint(
 ) -> Optional[str]:
     """Discover the highest recoverable checkpoint in root_path.
 
-    COMMIT.json is the sole source of truth for coordinated epochs. Even when
-    latest_checkpointed_iteration.txt points to an older valid step N-1, a higher
-    numeric step N with a valid COMMIT.json is selected and the tracker index is
-    repaired best-effort. Legacy directories without COMMIT.json are only selected
-    via the tracker file when no valid committed epoch satisfies requirements.
+    A coordinated epoch must pass manifest validation even if the tracker
+    points to it. A legacy epoch competes by step only when the tracker
+    explicitly marks it complete and the directory contains no manifest.
     """
     if root_path is None or not os.path.isdir(root_path):
         return None
@@ -152,7 +168,9 @@ def discover_latest_checkpoint(
     prefix, _, suffix = directory_format.partition("{}")
     pattern = re.compile(rf"^{re.escape(prefix)}(\d+){re.escape(suffix)}$")
 
-    committed_candidates: list[tuple[int, str, dict[str, Any]]] = []
+    best_step = -1
+    best_dir = None
+    tracker_step = read_tracker_step(root_path)
     try:
         entries = os.listdir(root_path)
     except OSError:
@@ -166,10 +184,12 @@ def discover_latest_checkpoint(
             continue
         step = int(match.group(1))
         step_dir = os.path.join(root_path, name)
-        if not os.path.isdir(step_dir):
+        if step <= best_step or not os.path.isdir(step_dir) or os.path.islink(step_dir):
             continue
         manifest = read_commit_manifest(step_dir)
         if manifest is None:
+            if step == tracker_step and not os.path.lexists(os.path.join(step_dir, COMMIT_FILENAME)):
+                best_step, best_dir = step, step_dir
             continue
         if manifest.get("global_step") != step:
             continue
@@ -180,42 +200,12 @@ def discover_latest_checkpoint(
             required_contents=required_contents,
         ):
             continue
-        committed_candidates.append((step, step_dir, manifest))
+        best_step, best_dir = step, step_dir
 
-    if committed_candidates:
-        committed_candidates.sort(key=lambda item: item[0], reverse=True)
-        best_step, best_dir, _ = committed_candidates[0]
-        if repair_tracker:
-            tracker_file = os.path.join(root_path, TRACKER_FILENAME)
-            current_tracker_step = None
-            try:
-                if os.path.isfile(tracker_file):
-                    with open(tracker_file, "rb") as f:
-                        current_tracker_step = int(f.read().decode("utf-8").strip())
-            except (OSError, ValueError):
-                current_tracker_step = None
-            if current_tracker_step != best_step:
-                try:
-                    atomic_write_text(tracker_file, str(best_step))
-                except OSError as exc:
-                    logger.warning("Failed to repair checkpoint tracker %s: %s", tracker_file, exc)
-        return best_dir
-
-    # Legacy fallback: read tracker safely without crashing on empty/corrupted files.
-    tracker_file = os.path.join(root_path, TRACKER_FILENAME)
-    if not os.path.isfile(tracker_file):
-        return None
-    try:
-        with open(tracker_file, "rb") as f:
-            raw = f.read().decode("utf-8").strip()
-        if not raw:
-            return None
-        iteration = int(raw)
-    except (OSError, ValueError):
-        logger.warning("Ignoring corrupted checkpoint tracker file: %s", tracker_file)
-        return None
-
-    legacy_dir = os.path.join(root_path, directory_format.format(iteration))
-    if os.path.isdir(legacy_dir):
-        return legacy_dir
-    return None
+    if best_dir is not None and repair_tracker and tracker_step != best_step:
+        tracker_file = os.path.join(root_path, TRACKER_FILENAME)
+        try:
+            atomic_write_text(tracker_file, str(best_step))
+        except OSError as exc:
+            logger.warning("Failed to repair checkpoint tracker %s: %s", tracker_file, exc)
+    return best_dir

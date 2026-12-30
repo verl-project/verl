@@ -655,3 +655,41 @@ class TestModelShardedStateDictNotBuiltUnnecessarily:
 
         mgr.load_checkpoint(ckpt_path)
         mgr.model[0].sharded_state_dict.assert_called_once()
+
+
+@pytest.mark.parametrize("rank,fail_manifest", [(0, False), (0, True), (1, False)])
+def test_coordinated_finalize_only_manifest_owner_scans(tmp_path, rank, fail_manifest):
+    from verl.workers.engine.checkpoint_lifecycle import SaveStage
+
+    manager = _make_manager()
+    manager.rank = rank
+    manager.world_size = 2
+    directory = tmp_path / "actor"
+    directory.mkdir()
+    manifest = directory / "ckpt_contents.json"
+
+    def scan(path):
+        assert rank == 0 and manifest.is_file()
+        assert not (directory / "ckpt_contents.json.tmp").exists()
+
+    with (
+        patch("verl.workers.engine.checkpoint_lifecycle.fsync_tree", side_effect=scan) as sync,
+        patch("os.replace", side_effect=OSError("manifest failure") if fail_manifest else os.replace),
+        patch("torch.distributed.barrier", side_effect=AssertionError("unexpected barrier")),
+    ):
+        manager._finalize_save(
+            local_path=str(directory),
+            hdfs_path=None,
+            global_step=1,
+            max_ckpt_to_keep=None,
+            saved_any_dist_ckpt=True,
+            coordinated=True,
+            run_id="run",
+            attempt_id="attempt",
+        )
+        (receipt,) = manager.poll_async_saves(["attempt"])
+        assert receipt.stage == (SaveStage.FAILED if fail_manifest else SaveStage.PERSISTED)
+        if fail_manifest:
+            assert "manifest failure" in receipt.error_message
+        assert sync.call_count == int(rank == 0 and not fail_manifest)
+        assert bool(receipt.files) == (rank == 0 and not fail_manifest)

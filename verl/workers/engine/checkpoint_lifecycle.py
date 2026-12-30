@@ -21,6 +21,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import socket
@@ -46,6 +47,7 @@ from verl.utils.misc.checkpoint_discovery import (  # noqa: F401
     fsync_file,
     fsync_tree,
     read_commit_manifest,
+    read_tracker_step,
 )
 
 logger = logging.getLogger(__name__)
@@ -259,6 +261,7 @@ class AttemptState:
     plan: SavePlan
     staging_dir: str
     started_monotonic_ns: int
+    pending_writers: set[tuple[str, int]]
     frozen_receipts: dict[tuple[str, int], WorkerSaveReceipt] = field(default_factory=dict)
     persisted_receipts: dict[tuple[str, int], WorkerSaveReceipt] = field(default_factory=dict)
     failed_receipts: dict[tuple[str, int], WorkerSaveReceipt] = field(default_factory=dict)
@@ -523,11 +526,6 @@ class CheckpointCoordinator:
         os.makedirs(self.trash_root, exist_ok=True)
 
         self._lock = SingleWriterLock(self.root_path, self.run_id)
-        self._lock.acquire()
-
-        if verify_posix:
-            probe_local_posix_root(self.root_path)
-
         self.committed_frontier_step: int = -1
         self.remote_frontier_step: int = -1
         self.committed_index_dirty: bool = False
@@ -539,10 +537,21 @@ class CheckpointCoordinator:
         self._in_flight_attempt_ids: list[str] = []
         self._unacked_errors: list[AsyncCheckpointError] = []
 
-        self._startup_scan_and_cleanup()
+        self._failed_cleanup: set[str] = set()
+        self._lock.acquire()
+        try:
+            if verify_posix:
+                probe_local_posix_root(self.root_path)
+            self._startup_scan_and_cleanup()
+        except BaseException:
+            self._lock.release()
+            raise
 
     def close(self) -> None:
-        self._lock.release()
+        try:
+            self._cleanup_failed_attempts()
+        finally:
+            self._lock.release()
 
     def __enter__(self) -> CheckpointCoordinator:
         return self
@@ -558,14 +567,14 @@ class CheckpointCoordinator:
                 continue
             step = int(m.group(1))
             step_dir = os.path.join(self.root_path, name)
-            if not os.path.isdir(step_dir):
+            if not os.path.isdir(step_dir) or os.path.islink(step_dir):
                 continue
             manifest = read_commit_manifest(step_dir)
             if manifest is not None and manifest.get("global_step") == step:
                 self.committed_steps[step] = manifest["attempt_id"]
                 if step > self.committed_frontier_step:
                     self.committed_frontier_step = step
-            else:
+            elif not os.path.lexists(os.path.join(step_dir, COMMIT_FILENAME)):
                 self.legacy_steps.add(step)
 
         # Clean up previous crashed .trash entries
@@ -587,6 +596,11 @@ class CheckpointCoordinator:
             self._update_tracker_best_effort(self.committed_frontier_step)
 
     def _update_tracker_best_effort(self, step: int) -> None:
+        # A later opt-out run may have published a newer legacy checkpoint.
+        tracked = read_tracker_step(self.root_path)
+        if tracked is not None and tracked > step and tracked in self.legacy_steps:
+            self.committed_index_dirty = False
+            return
         tracker_path = os.path.join(self.root_path, TRACKER_FILENAME)
         try:
             atomic_write_text(tracker_path, str(step))
@@ -615,6 +629,8 @@ class CheckpointCoordinator:
             raise ValueError(f"Unsupported artifact_kind: {artifact_kind}")
 
         aid = attempt_id or f"step_{global_step}_{uuid.uuid4().hex[:12]}"
+        if aid in (".", "..") or os.path.basename(aid) != aid:
+            raise ValueError("attempt_id must be a single directory name")
         if aid in self.attempts:
             raise ValueError(f"Duplicate attempt_id: {aid}")
 
@@ -627,7 +643,7 @@ class CheckpointCoordinator:
             participants=tuple(participants),
         )
         staging_dir = os.path.join(self.staging_root, aid)
-        os.makedirs(staging_dir, exist_ok=True)
+        os.mkdir(staging_dir)
         for p in plan.participants:
             if p.role != "driver":
                 os.makedirs(os.path.join(staging_dir, p.role), exist_ok=True)
@@ -636,6 +652,7 @@ class CheckpointCoordinator:
             plan=plan,
             staging_dir=staging_dir,
             started_monotonic_ns=time.monotonic_ns(),
+            pending_writers=set(plan.participant_map()),
         )
         self._in_flight_attempt_ids.append(aid)
         return plan, staging_dir
@@ -695,14 +712,34 @@ class CheckpointCoordinator:
             )
         return pplan
 
+    def _cleanup_failed_attempts(self) -> None:
+        """Retry deletion only for private staging trees with no outstanding writers."""
+        for aid in self._failed_cleanup.copy():
+            path = self.attempts[aid].staging_dir
+            try:
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                # A failed directory fsync may follow a successful rename.
+                pass
+            except OSError as exc:
+                logger.warning("Deferred cleanup of failed checkpoint %s: %s", path, exc)
+                continue
+            self._failed_cleanup.discard(aid)
+
+    def _retire_if_idle(self, state: AttemptState) -> None:
+        aid = state.plan.attempt_id
+        if not state.pending_writers and aid in self._in_flight_attempt_ids:
+            self._in_flight_attempt_ids.remove(aid)
+            self._failed_cleanup.add(aid)
+            self._cleanup_failed_attempts()
+
     def _fail_attempt(self, state: AttemptState, err: AsyncCheckpointError) -> None:
-        if state.stage == SaveStage.COMMITTED:
+        if state.stage in (SaveStage.COMMITTED, SaveStage.FAILED):
             return
         state.stage = SaveStage.FAILED
         state.failure_error = err
-        if state.plan.attempt_id in self._in_flight_attempt_ids:
-            self._in_flight_attempt_ids.remove(state.plan.attempt_id)
         self._unacked_errors.append(err)
+        self._retire_if_idle(state)
 
     def record_receipt(self, receipt: WorkerSaveReceipt) -> SaveStage:
         """Ingest a worker/driver receipt. Auto-commits when all participants reach PERSISTED."""
@@ -718,10 +755,17 @@ class CheckpointCoordinator:
             )
             return SaveStage.FAILED
 
-        if state.stage in (SaveStage.COMMITTED, SaveStage.FAILED):
+        if state.stage == SaveStage.COMMITTED:
             return state.stage
 
+        # A failed epoch cannot publish, but its other ranks can still be writing.
+        # Keep polling them until every participant has sent a terminal receipt.
         pplan = self._validate_receipt_membership(state, receipt)
+        if receipt.stage in (SaveStage.PERSISTED, SaveStage.FAILED):
+            state.pending_writers.discard(receipt.key())
+        if state.stage == SaveStage.FAILED:
+            self._retire_if_idle(state)
+            return state.stage
 
         if receipt.stage == SaveStage.FAILED:
             state.failed_receipts[receipt.key()] = receipt
@@ -872,7 +916,6 @@ class CheckpointCoordinator:
         else:
             try:
                 os.rename(state.staging_dir, target_dir)
-                fsync_dir(self.root_path)
             except OSError as exc:
                 existing_manifest = read_commit_manifest(target_dir) if os.path.isdir(target_dir) else None
                 if existing_manifest is not None and existing_manifest.get("attempt_id") == plan.attempt_id:
@@ -889,7 +932,22 @@ class CheckpointCoordinator:
                     self._fail_attempt(state, err)
                     return SaveStage.FAILED
 
-        # Irrevocable COMMITTED fact from this point onward!
+        # A visible target can disambiguate a rename error, but cannot prove
+        # durability. Never advance the tracker or run retention on fsync failure.
+        try:
+            fsync_dir(self.root_path)
+        except OSError as exc:
+            err = AsyncCheckpointError(
+                f"Failed to fsync checkpoint root after publishing {target_dir}: {exc}",
+                attempt_id=plan.attempt_id,
+                global_step=plan.global_step,
+                failed_stage="fsync_root",
+                error_type=type(exc).__name__,
+                committed_frontier_step=self.committed_frontier_step,
+            )
+            self._fail_attempt(state, err)
+            return SaveStage.FAILED
+
         state.stage = SaveStage.COMMITTED
         state.committed_monotonic_ns = time.monotonic_ns()
         self.committed_steps[plan.global_step] = plan.attempt_id
@@ -920,6 +978,7 @@ class CheckpointCoordinator:
 
     def run_gc(self) -> list[int]:
         """Atomically retire excess old epochs into .trash/ before rmtree."""
+        self._cleanup_failed_attempts()
         if self.committed_index_dirty and self.committed_frontier_step >= 0:
             self._update_tracker_best_effort(self.committed_frontier_step)
 
@@ -993,16 +1052,25 @@ class CheckpointCoordinator:
         if state is None or state.stage == SaveStage.COMMITTED:
             return
         state.stage = SaveStage.FAILED
-        if attempt_id in self._in_flight_attempt_ids:
-            self._in_flight_attempt_ids.remove(attempt_id)
-        if os.path.isdir(state.staging_dir):
-            trash_target = os.path.join(self.trash_root, f"abandoned_{attempt_id}_{uuid.uuid4().hex[:8]}")
-            try:
-                os.rename(state.staging_dir, trash_target)
-                shutil.rmtree(trash_target, ignore_errors=True)
-            except OSError:
-                shutil.rmtree(state.staging_dir, ignore_errors=True)
+        # A timeout does not stop a writer. Unfinished trees are left for
+        # startup recovery if the driver exits before the last receipt.
+        self._retire_if_idle(state)
         logger.warning("Abandoned staging attempt %s (%s)", attempt_id, reason)
+
+
+def require_checkpoint_api(backend: Any, use_async: bool) -> None:
+    """Check the worker RPC surface and its backing engine before staging an epoch."""
+    methods = (
+        ("save_checkpoint_async", "poll_async_saves", "wait_async_saves")
+        if use_async
+        else ("save_checkpoint_coordinated",)
+    )
+    for name in methods:
+        if not callable(getattr(backend, name, None)):
+            raise NotImplementedError(
+                f"{type(backend).__name__} lacks {name} required for coordinated checkpointing. "
+                "Use a supported engine or disable coordinated_commit and async_save."
+            )
 
 
 class TrainerCheckpointCoordinator:
@@ -1031,22 +1099,37 @@ class TrainerCheckpointCoordinator:
         return {}
 
     @classmethod
+    def _coordinating_configs(cls, trainer: Any) -> list:
+        actor = trainer.config.get("actor_rollout_ref", {}).get("actor", {})
+        roles = [actor]
+        if getattr(trainer, "use_critic", False) and trainer.config.get("critic") is not None:
+            roles.append(trainer.config.get("critic"))
+        configs = []
+        for role in roles:
+            cfg = role.get("checkpoint", {})
+            if cfg.get("coordinated_commit", False) or (
+                cfg.get("async_save", False) and role.get("strategy") in ("fsdp", "fsdp2")
+            ):
+                configs.append(cfg)
+        return configs
+
+    @classmethod
     def is_enabled(cls, trainer: Any) -> bool:
-        actor_ckpt = cls._actor_ckpt_cfg(trainer)
-        actor_strategy = str(trainer.config.get("actor_rollout_ref", {}).get("actor", {}).get("strategy", ""))
-        if actor_ckpt.get("coordinated_commit", False):
-            return True
-        if actor_ckpt.get("async_save", False) and actor_strategy in ("fsdp", "fsdp2"):
-            return True
-        if getattr(trainer, "use_critic", False):
-            critic = trainer.config.get("critic", None)
-            critic_ckpt = critic.get("checkpoint", {}) if critic is not None else {}
-            critic_strategy = str(critic.get("strategy", "")) if critic is not None else ""
-            if critic_ckpt.get("coordinated_commit", False):
-                return True
-            if critic_ckpt.get("async_save", False) and critic_strategy in ("fsdp", "fsdp2"):
-                return True
-        return False
+        return bool(cls._coordinating_configs(trainer))
+
+    def _resolve_epoch_settings(self) -> tuple[str, int, float]:
+        """Only opt-in roles select policy. Enforce every opt-in role's resource limits."""
+        configs = self._coordinating_configs(self.trainer)
+        if not configs:
+            raise ValueError("No role enabled coordinated checkpointing")
+        policies = {str(cfg.get("async_error_policy", "fail_fast")) for cfg in configs}
+        if len(policies) != 1:
+            raise ValueError("Coordinating roles must agree on async_error_policy")
+        limits = [int(cfg.get("max_in_flight_epochs", 1)) for cfg in configs]
+        timeouts = [float(cfg.get("drain_timeout_s", 120.0)) for cfg in configs]
+        if min(limits) < 1 or any(not math.isfinite(t) or t <= 0 for t in timeouts):
+            raise ValueError("max_in_flight_epochs and drain_timeout_s must be positive and finite")
+        return policies.pop(), min(limits), min(timeouts)
 
     @classmethod
     def is_async(cls, trainer: Any) -> bool:
@@ -1076,8 +1159,12 @@ class TrainerCheckpointCoordinator:
         max_critic = t.config.trainer.get("max_critic_ckpt_to_keep", None) if not remove_previous else 1
         keep = validate_symmetric_retention(bool(getattr(t, "use_critic", False)), max_actor, max_critic)
 
-        actor_ckpt = self._actor_ckpt_cfg(t)
-        error_policy = str(actor_ckpt.get("async_error_policy", "fail_fast"))
+        error_policy, self._max_in_flight, self._drain_timeout = self._resolve_epoch_settings()
+        workers = [(t.actor_rollout_wg, self._actor_ckpt_cfg(t))]
+        if getattr(t, "use_critic", False):
+            workers.append((t.critic_wg, self._critic_ckpt_cfg(t)))
+        for wg, cfg in workers:
+            require_checkpoint_api(wg, cfg.get("async_save", False))
 
         coord = CheckpointCoordinator(
             root_path=t.config.trainer.default_local_dir,
@@ -1085,12 +1172,17 @@ class TrainerCheckpointCoordinator:
             async_error_policy=error_policy,
         )
         try:
-            if hasattr(t.actor_rollout_wg, "probe_storage_visibility"):
+            if any(hasattr(wg, "probe_storage_visibility") for wg, _ in workers):
 
                 def _probe_workers(root_path: str, relpath: str, token: str):
-                    responses = list(t.actor_rollout_wg.probe_storage_visibility(root_path, relpath, token))
-                    if getattr(t, "use_critic", False) and hasattr(t.critic_wg, "probe_storage_visibility"):
-                        responses.extend(t.critic_wg.probe_storage_visibility(root_path, relpath, token))
+                    responses = []
+                    for wg, cfg in workers:
+                        if hasattr(wg, "probe_storage_visibility"):
+                            responses.extend(
+                                wg.probe_storage_visibility(
+                                    root_path, relpath, token, use_async=cfg.get("async_save", False)
+                                )
+                            )
                     return responses
 
                 verify_bidirectional_storage_visibility(coord.root_path, _probe_workers)
@@ -1131,9 +1223,7 @@ class TrainerCheckpointCoordinator:
         if coord is None:
             return
         t = self.trainer
-        drain_timeout = (
-            float(timeout_s) if timeout_s is not None else float(self._actor_ckpt_cfg(t).get("drain_timeout_s", 120.0))
-        )
+        drain_timeout = float(timeout_s) if timeout_s is not None else self._drain_timeout
         if on_exception:
             drain_timeout = min(drain_timeout, 10.0)
         try:
@@ -1286,17 +1376,8 @@ class TrainerCheckpointCoordinator:
         self.poll()
 
         actor_ckpt = self._actor_ckpt_cfg(t)
-        max_in_flight = int(actor_ckpt.get("max_in_flight_epochs", 1))
-        drain_timeout = float(actor_ckpt.get("drain_timeout_s", 120.0))
-        self._wait_for_backpressure(coord, max_in_flight, drain_timeout)
-
-        actor_contents = set(actor_ckpt.get("save_contents", ["model", "optimizer", "extra"]))
-        if {"model", "optimizer", "extra"}.issubset(actor_contents):
-            artifact_kind = "resumable_train"
-        elif actor_contents == {"hf_model"}:
-            artifact_kind = "export_only"
-        else:
-            artifact_kind = "partial_state"
+        max_in_flight = self._max_in_flight
+        self._wait_for_backpressure(coord, max_in_flight, self._drain_timeout)
 
         participants = self._build_role_participants(
             "actor",
@@ -1313,6 +1394,14 @@ class TrainerCheckpointCoordinator:
                     str(t.config.critic.get("strategy", "fsdp2")),
                 )
             )
+        # Classify the model roles before adding the driver's dataloader state.
+        if all({"model", "optimizer", "extra"}.issubset(p.saved_contents) for p in participants):
+            artifact_kind = "resumable_train"
+        elif all(set(p.saved_contents) == {"hf_model"} for p in participants):
+            artifact_kind = "export_only"
+        else:
+            artifact_kind = "partial_state"
+
         participants.append(
             ParticipantPlan(
                 role="driver",
@@ -1336,24 +1425,51 @@ class TrainerCheckpointCoordinator:
         use_async = self.is_async(t)
         self.ingest_receipts(
             coord,
-            self._save_role(t.actor_rollout_wg, "actor", staging_dir, plan, use_async, max_in_flight),
+            self._save_role(
+                t.actor_rollout_wg, "actor", staging_dir, plan, actor_ckpt.get("async_save", False), max_in_flight
+            ),
         )
         if getattr(t, "use_critic", False):
             self.ingest_receipts(
                 coord,
-                self._save_role(t.critic_wg, critic_role, staging_dir, plan, use_async, max_in_flight),
+                self._save_role(
+                    t.critic_wg,
+                    critic_role,
+                    staging_dir,
+                    plan,
+                    self._critic_ckpt_cfg(t).get("async_save", False),
+                    max_in_flight,
+                ),
             )
 
-        data_artifacts = self._persist_driver_state(staging_dir, t.global_steps)
+        try:
+            data_artifacts = self._persist_driver_state(staging_dir, t.global_steps)
+        except Exception as exc:
+            coord.record_receipt(
+                WorkerSaveReceipt(
+                    run_id=plan.run_id,
+                    attempt_id=plan.attempt_id,
+                    global_step=plan.global_step,
+                    role="driver",
+                    rank=0,
+                    world_size=1,
+                    storage_domain=plan.storage_domain,
+                    stage=SaveStage.FAILED,
+                    failed_stage="driver_state",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                )
+            )
+            raise
         coord.record_receipt(
             WorkerSaveReceipt(
                 run_id=plan.run_id,
                 attempt_id=plan.attempt_id,
-                global_step=t.global_steps,
+                global_step=plan.global_step,
                 role="driver",
                 rank=0,
                 world_size=1,
-                storage_domain="local",
+                storage_domain=plan.storage_domain,
                 stage=SaveStage.PERSISTED,
                 files=data_artifacts,
                 persisted_ts_ns=time.monotonic_ns(),

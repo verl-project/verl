@@ -37,6 +37,7 @@ import pytest
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
+from tests.utils.ckpt._process_utils import receive_ready, run_phase, running_children
 from verl.utils.misc.fs import find_latest_ckpt_path
 from verl.workers.engine.checkpoint_lifecycle import (
     STAGING_DIRNAME,
@@ -211,9 +212,7 @@ def _verify_clean_subprocess_recovery(root_dir: str, expected_step: int, include
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     p = ctx.Process(target=_clean_restore_and_step, args=(root_dir, expected_step, include_critic, q))
-    p.start()
-    p.join(timeout=60)
-    assert p.exitcode == 0
+    run_phase([p], timeout=60)
     res = q.get(timeout=5)
     assert res["ok"], res.get("error")
     assert res["cursor"] == expected_step
@@ -246,16 +245,12 @@ def test_fi_01_valid_stale_pointer_sigkill_driver_and_clean_recovery(tmp_path: P
     ctx = mp.get_context("spawn")
     pc, cc = ctx.Pipe()
     proc = ctx.Process(target=_fi01_driver_proc, args=(root, cc))
-    proc.start()
-    try:
-        assert pc.recv() == "READY_TO_KILL"
+    with pc, cc, running_children(proc):
+        cc.close()
+        assert receive_ready(proc, pc) == "READY_TO_KILL"
         os.kill(proc.pid, signal.SIGKILL)
         proc.join(timeout=10)
         assert proc.exitcode == -signal.SIGKILL
-    finally:
-        if proc.is_alive():
-            os.kill(proc.pid, signal.SIGKILL)
-            proc.join(timeout=5)
     _verify_clean_subprocess_recovery(root, expected_step=10, include_critic=True)
     assert Path(root, TRACKER_FILENAME).read_text(encoding="utf-8").strip() == "10"
 
@@ -363,17 +358,13 @@ def test_fi_05_half_epoch_sigkill_under_keep_1_preserves_previous_epoch(tmp_path
     ctx = mp.get_context("spawn")
     pc, cc = ctx.Pipe()
     proc = ctx.Process(target=_fi05_half_epoch_proc, args=(root, cc))
-    proc.start()
-    try:
-        msg, attempt2 = pc.recv()
+    with pc, cc, running_children(proc):
+        cc.close()
+        msg, attempt2 = receive_ready(proc, pc)
         assert msg == "READY_FOR_KILL"
         os.kill(proc.pid, signal.SIGKILL)
         proc.join(timeout=10)
         assert proc.exitcode == -signal.SIGKILL
-    finally:
-        if proc.is_alive():
-            os.kill(proc.pid, signal.SIGKILL)
-            proc.join(timeout=5)
     assert not os.path.exists(os.path.join(root, "global_step_2"))
     _verify_clean_subprocess_recovery(root, expected_step=1, include_critic=True)
     with CheckpointCoordinator(root, run_id="fi05_recover", max_ckpt_to_keep=1) as c2:

@@ -896,20 +896,10 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         )
         metadata = self._load_content_metadata(metadata_source)
 
-        # Model sharded state dict is shared across the model-load and
-        # optimizer-load metadata inputs, so build it once when either path
-        # needs it. The dist_ckpt model load and the HF+PEFT load both read
-        # Megatron shards, so either branch requires the sharded SD.
-        model_sharded_state_dict = None
-        if (
-            self.should_load_optimizer
-            or self.should_load_dist_ckpt_model
-            or (self.should_load_hf_model and self.peft_cls is not None)
-        ):
-            model_sharded_state_dict = self._build_model_sharded_state_dict(metadata)
-
-        # ── Load model weights ──────────────────────────────────────────────
+        # Build a model layout only for a sharded model read. Optimizer
+        # loading needs its own clean layout after any model read.
         if self.should_load_dist_ckpt_model or (self.should_load_hf_model and self.peft_cls is not None):
+            model_sharded_state_dict = self._build_model_sharded_state_dict(metadata)
             model_sd = self._maybe_filter_peft_state_dict(dict(model_sharded_state_dict))
             loaded_model = load_dist_checkpointing(
                 sharded_state_dict=model_sd,
@@ -1147,10 +1137,12 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                     fsync_tree,
                 )
 
-                fsync_tree(local_path)
-                root = staging_root or os.path.dirname(local_path)
                 arts = []
                 if self.rank == 0:
+                    # Only the manifest owner scans the shared tree. Peers must
+                    # neither race its tmp-file rename nor wait if the write fails.
+                    fsync_tree(local_path)
+                    root = staging_root or os.path.dirname(local_path)
                     for dirpath, _dirnames, filenames in os.walk(local_path):
                         for fname in sorted(filenames):
                             arts.append(compute_file_artifact(os.path.join(dirpath, fname), root))

@@ -15,6 +15,8 @@
 """Tests for shared POSIX atomic checkpoint protocol, frontier discovery, and single-writer lock."""
 
 import dataclasses
+import errno
+import json
 import multiprocessing
 import os
 import signal
@@ -22,7 +24,10 @@ import time
 
 import pytest
 
+from tests.utils.ckpt._process_utils import receive_ready, run_phase, running_children
+from verl.utils.misc.checkpoint_discovery import atomic_write_text
 from verl.utils.misc.fs import find_latest_ckpt_path
+from verl.workers.engine import checkpoint_lifecycle as lifecycle
 from verl.workers.engine.checkpoint_lifecycle import (
     CheckpointCoordinator,
     CheckpointLockError,
@@ -173,17 +178,13 @@ def test_keep_1_sigkill_preserves_prior_epoch_and_cleans_staging(tmp_path):
     ctx = multiprocessing.get_context("spawn")
     parent_conn, child_conn = ctx.Pipe()
     proc = ctx.Process(target=_stage_and_wait_for_sigkill, args=(root, child_conn))
-    proc.start()
-    try:
-        msg, attempt2_id = parent_conn.recv()
+    with parent_conn, child_conn, running_children(proc):
+        child_conn.close()
+        msg, attempt2_id = receive_ready(proc, parent_conn)
         assert msg == "READY_FOR_KILL"
         os.kill(proc.pid, signal.SIGKILL)
         proc.join(timeout=10)
         assert proc.exitcode == -signal.SIGKILL
-    finally:
-        if proc.is_alive():
-            os.kill(proc.pid, signal.SIGKILL)
-            proc.join(timeout=5)
 
     # Prior epoch step 1 must be 100% intact across all roles, and step 2 must NOT exist
     assert os.path.isdir(os.path.join(root, "global_step_1"))
@@ -249,18 +250,15 @@ def test_single_writer_lock_blocks_second_process(tmp_path):
     r_parent, r_child = ctx.Pipe()
     rel_parent, rel_child = ctx.Pipe()
     proc = ctx.Process(target=_hold_lock_subprocess, args=(root, r_child, rel_child))
-    proc.start()
-    try:
-        assert r_parent.recv() == "LOCKED"
+    with r_parent, r_child, rel_parent, rel_child, running_children(proc):
+        r_child.close()
+        rel_child.close()
+        assert receive_ready(proc, r_parent) == "LOCKED"
         with pytest.raises(CheckpointLockError):
             CheckpointCoordinator(root, run_id="second_proc")
         rel_parent.send("RELEASE")
         proc.join(timeout=10)
         assert proc.exitcode == 0
-    finally:
-        if proc.is_alive():
-            os.kill(proc.pid, signal.SIGKILL)
-            proc.join(timeout=5)
 
     # After first process releases lock, second acquires cleanly
     with CheckpointCoordinator(root, run_id="second_proc_ok") as coord:
@@ -320,3 +318,176 @@ def test_symmetric_retention_and_remote_pin_gc(tmp_path):
         assert 1 in coord.remote_failed_steps
         assert not os.path.exists(os.path.join(root, "global_step_1"))
         assert os.path.isdir(os.path.join(root, "global_step_2"))
+
+
+def _child_before_ready(conn, fail):
+    if fail:
+        os._exit(7)
+    time.sleep(60)
+
+
+def test_readiness_reports_premature_exit_and_timeout():
+    ctx = multiprocessing.get_context("spawn")
+    for fail, timeout, reason in ((True, 20, "exitcode=7"), (False, 0.05, "timed out")):
+        parent, child = ctx.Pipe()
+        proc = ctx.Process(target=_child_before_ready, args=(child, fail))
+        with parent, child, running_children(proc):
+            child.close()
+            with pytest.raises(AssertionError, match=reason):
+                receive_ready(proc, parent, timeout)
+        assert not proc.is_alive()
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_failed_phase_reaps_all_children(fail):
+    ctx = multiprocessing.get_context("spawn")
+    children = [ctx.Process(target=time.sleep, args=(60,)), ctx.Process(target=os._exit, args=(7 if fail else 0,))]
+    with pytest.raises(AssertionError, match="exitcode=7" if fail else "timed out"):
+        run_phase(children, timeout=20 if fail else 0.1)
+    assert all(p.exitcode is not None for p in children)
+
+
+def _actor_receipt(coord, step):
+    actor = ParticipantPlan(role="actor", rank=0, world_size=1, backend="fsdp2_pt", saved_contents=("model",))
+    plan, staging = coord.create_attempt(step, (actor,), artifact_kind="partial_state")
+    return _write_and_receipt(coord, plan, staging, "actor", 0, "actor/model.pt", b"weights")
+
+
+def test_atomic_write_retries_partial_utf8_and_cleans_up_on_error(tmp_path, monkeypatch):
+    target = tmp_path / "metadata"
+    write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: write(fd, data[:1]))
+    atomic_write_text(str(target), "step-\u03b1")
+    assert target.read_text() == "step-\u03b1"
+    monkeypatch.setattr(os, "write", lambda fd, data: 0)
+    with pytest.raises(OSError, match="no progress"):
+        atomic_write_text(str(target), "truncated")
+    assert list(tmp_path.iterdir()) == [target]
+    assert target.read_text() == "step-\u03b1"
+
+
+@pytest.mark.parametrize("failure", ["short_write", "fsync_root"])
+def test_failed_publication_preserves_previous_epoch(tmp_path, monkeypatch, failure):
+    root = str(tmp_path)
+    with CheckpointCoordinator(root, max_ckpt_to_keep=1, async_error_policy="log_and_keep_last") as coord:
+        assert coord.record_receipt(_actor_receipt(coord, 1)) == SaveStage.COMMITTED
+        receipt = _actor_receipt(coord, 2)
+        if failure == "short_write":
+            write = os.write
+
+            def short_write(fd, data):
+                if os.lseek(fd, 0, os.SEEK_CUR):
+                    raise OSError(errno.ENOSPC, "disk full")
+                return write(fd, data[:128])
+
+            monkeypatch.setattr(os, "write", short_write)
+        else:
+            fsync = lifecycle.fsync_dir
+
+            def fail_root(path):
+                if path == root:
+                    raise OSError(errno.EIO, "root fsync failed")
+                fsync(path)
+
+            monkeypatch.setattr(lifecycle, "fsync_dir", fail_root)
+
+        assert coord.record_receipt(receipt) == SaveStage.FAILED
+        (error,) = coord.check_errors()
+        assert error.failed_stage == ("commit_manifest" if failure == "short_write" else "fsync_root")
+        assert coord.committed_frontier_step == 1
+        assert coord.run_gc() == []
+        assert (tmp_path / "global_step_1/actor/model.pt").read_bytes() == b"weights"
+        assert (tmp_path / lifecycle.TRACKER_FILENAME).read_text() == "1"
+        assert not list((tmp_path / ".staging").iterdir())
+        if failure == "short_write":
+            assert not (tmp_path / "global_step_2").exists()
+
+
+def test_newer_tracked_legacy_epoch_survives_discovery_and_restart(tmp_path):
+    root = str(tmp_path)
+    with CheckpointCoordinator(root) as coord:
+        assert coord.record_receipt(_actor_receipt(coord, 1)) == SaveStage.COMMITTED
+    (tmp_path / "global_step_2").mkdir()
+    (tmp_path / "global_step_3").mkdir()  # no completion marker
+    tracker = tmp_path / lifecycle.TRACKER_FILENAME
+    tracker.write_text("2")
+    assert find_latest_ckpt_path(root) == str(tmp_path / "global_step_2")
+    with CheckpointCoordinator(root):
+        assert tracker.read_text() == "2"
+        assert find_latest_ckpt_path(root) == str(tmp_path / "global_step_2")
+
+
+@pytest.mark.parametrize("rejected", ["corrupt", "step", "kind", "roles", "contents"])
+def test_tracker_cannot_bypass_manifest_checks(tmp_path, rejected):
+    root = str(tmp_path)
+    with CheckpointCoordinator(root) as coord:
+        assert coord.record_receipt(_actor_receipt(coord, 1)) == SaveStage.COMMITTED
+    manifest = tmp_path / "global_step_1/COMMIT.json"
+    if rejected == "corrupt":
+        manifest.write_text("{")
+    elif rejected == "step":
+        manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), global_step=2)))
+    filters = {
+        "kind": {"required_artifact_kinds": ("resumable_train",)},
+        "roles": {"required_roles": ("actor", "critic", "driver")},
+        "contents": {"required_contents": ("model", "optimizer")},
+    }
+    assert find_latest_ckpt_path(root, **filters.get(rejected, {})) is None
+
+
+@pytest.mark.parametrize("failure", ["probe", "scan"])
+def test_constructor_releases_lock_on_failure(tmp_path, monkeypatch, failure):
+    def fail(*args):
+        raise OSError("initialization failure")
+
+    with monkeypatch.context() as patch:
+        if failure == "probe":
+            patch.setattr(lifecycle, "probe_local_posix_root", fail)
+        else:
+            patch.setattr(CheckpointCoordinator, "_startup_scan_and_cleanup", fail)
+        with pytest.raises(OSError, match="initialization failure"):
+            CheckpointCoordinator(str(tmp_path))
+    with CheckpointCoordinator(str(tmp_path)) as coord:
+        assert coord.committed_frontier_step == -1
+
+
+def test_failed_attempt_waits_for_last_writer_and_retries_gc(tmp_path, monkeypatch):
+    participants = tuple(ParticipantPlan(role, 0, 1, "fsdp2_pt", ("model",)) for role in ("actor", "critic"))
+    with CheckpointCoordinator(str(tmp_path), async_error_policy="log_and_keep_last") as coord:
+        for step in range(3):
+            plan, staging = coord.create_attempt(step, participants)
+            actor = _write_and_receipt(coord, plan, staging, "actor", 0, "actor/model.pt", b"partial")
+            frozen = dataclasses.replace(actor, role="critic", stage=SaveStage.SOURCE_FROZEN, files=())
+            coord.record_receipt(frozen)
+            failed = dataclasses.replace(actor, stage=SaveStage.FAILED, error_message="failed")
+            assert coord.record_receipt(failed) == SaveStage.FAILED
+            assert len(coord.check_errors()) == 1
+            coord.record_receipt(failed)
+            coord.record_receipt(frozen)
+            coord.run_gc()
+            assert os.path.isdir(staging)
+            assert coord.in_flight_attempt_ids() == [plan.attempt_id]
+            late = _write_and_receipt(coord, plan, staging, "critic", 0, "critic/model.pt", b"done")
+            with monkeypatch.context() as patch:
+                if step == 1:
+
+                    def busy(path):
+                        raise OSError(errno.EBUSY, "retry later")
+
+                    patch.setattr(lifecycle.shutil, "rmtree", busy)
+                assert coord.record_receipt(late) == SaveStage.FAILED
+            assert coord.check_errors() == []
+            assert coord.in_flight_attempt_ids() == []
+            coord.run_gc()
+            assert not os.path.exists(staging)
+            assert not (tmp_path / f"global_step_{step}").exists()
+
+
+def test_attempt_cleanup_is_confined_to_private_staging(tmp_path):
+    with CheckpointCoordinator(str(tmp_path)) as coord:
+        for name in (".", "..", "../global_step_1", str(tmp_path)):
+            with pytest.raises(ValueError, match="attempt_id"):
+                coord.create_attempt(1, (), attempt_id=name)
+        (tmp_path / ".staging/existing").mkdir()
+        with pytest.raises(FileExistsError):
+            coord.create_attempt(1, (), attempt_id="existing")

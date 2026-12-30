@@ -320,10 +320,9 @@ def find_latest_ckpt_path(
 ):
     """Return the most recent recoverable checkpoint directory.
 
-    Committed epochs containing a valid ``COMMIT.json`` take precedence over
-    ``latest_checkpointed_iteration.txt`` (compared numerically so step 10 > 9),
-    and stale or corrupted tracker files are repaired best-effort. When no
-    committed epoch exists, falls back to the legacy tracker file.
+    Compare valid committed epochs and the tracker-confirmed legacy checkpoint
+    by step. A tracker cannot override a rejected manifest. Stale or corrupted
+    tracker files are repaired best-effort.
     """
     import torch.distributed
 

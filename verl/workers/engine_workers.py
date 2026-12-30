@@ -502,9 +502,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
         return self.engine.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def probe_storage_visibility(self, root_path: str, driver_probe_relpath: str, expected_driver_token: str):
-        from verl.workers.engine.checkpoint_lifecycle import worker_probe_storage_visibility
+    def probe_storage_visibility(
+        self, root_path: str, driver_probe_relpath: str, expected_driver_token: str, use_async: bool = False
+    ):
+        from verl.workers.engine.checkpoint_lifecycle import require_checkpoint_api, worker_probe_storage_visibility
 
+        # A registered forwarding RPC alone does not imply engine support.
+        require_checkpoint_api(self.engine, use_async)
         role_label = getattr(self, "role", None) or getattr(self.config, "model_type", "worker")
         return worker_probe_storage_visibility(
             root_path=root_path,
@@ -897,9 +901,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def probe_storage_visibility(self, root_path: str, driver_probe_relpath: str, expected_driver_token: str):
+    def probe_storage_visibility(
+        self, root_path: str, driver_probe_relpath: str, expected_driver_token: str, use_async: bool = False
+    ):
         assert "actor" in self.role, "probe_storage_visibility only support actor role"
-        return self.actor.probe_storage_visibility(root_path, driver_probe_relpath, expected_driver_token)
+        return self.actor.probe_storage_visibility(root_path, driver_probe_relpath, expected_driver_token, use_async)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint_coordinated(

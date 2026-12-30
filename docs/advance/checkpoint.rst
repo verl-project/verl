@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 12/29/2026.
+Last updated: 12/30/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -470,17 +470,26 @@ a distributed accelerator environment is still required for conversion collectiv
 Two-Stage Async Checkpoint Lifecycle & Atomic Commit (Opt-In)
 -------------------------------------------------------------
 
-When training with high checkpoint frequency or multi-role PPO (Actor + Critic + DataLoader),
-enabling ``checkpoint.coordinated_commit=True`` or ``checkpoint.async_save=True`` activates the
-Driver-coordinated two-stage lifecycle (``SOURCE_FROZEN -> PERSISTED -> COMMITTED / FAILED``):
+For Megatron, set ``checkpoint.coordinated_commit=True`` to enable staging,
+``COMMIT.json``, and whole-epoch retention. With only ``checkpoint.async_save=True``,
+Megatron uses its legacy asynchronous save path. For FSDP and FSDP2, either
+option requests coordination. Each participating engine must implement the
+requested save mode. The trainer rejects missing adapters before staging an epoch.
+
+The Actor or Critic can opt in for the whole epoch. If both opt in, set the same
+``async_error_policy`` on both. The smaller ``max_in_flight_epochs`` and
+``drain_timeout_s`` limits apply. An epoch is resumable only if every model role
+saves ``model``, ``optimizer``, and ``extra``.
+
+The Driver coordinates the two stages (``SOURCE_FROZEN -> PERSISTED -> COMMITTED / FAILED``).
 
 - All participants write strictly into a private sibling staging directory ``.staging/<attempt_id>/``
   before the sole Driver publisher writes ``COMMIT.json`` and performs an atomic sibling
   ``os.rename`` to ``global_step_<N>``.
-- ``find_latest_ckpt_path()`` treats valid ``COMMIT.json`` manifests as the authoritative frontier
-  (compared numerically so ``global_step_10 > global_step_9``), repairs stale or corrupted
-  ``latest_checkpointed_iteration.txt`` files best-effort, and falls back cleanly to legacy
-  checkpoints without ``COMMIT.json``.
+- ``find_latest_ckpt_path()`` selects the highest numeric step among valid manifests
+  and the legacy checkpoint named by ``latest_checkpointed_iteration.txt``. A legacy
+  directory has no ``COMMIT.json``. A damaged or incompatible manifest disqualifies
+  the step even when the tracker points to it.
 - Retention GC retires expired committed steps atomically via ``.trash/`` only after the new
   epoch is committed and never removes the latest committed step or in-flight/remote-pinned steps.
 - Defaults remain ``async_save=False`` and ``coordinated_commit=False`` for 100% backward
