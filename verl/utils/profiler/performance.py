@@ -144,7 +144,9 @@ def _timer(name: str, timing_raw: dict[str, float]):
         name (str): The name/identifier for this timing measurement.
         timing_raw (Dict[str, float]): Dictionary to store timing information.
     """
-    with Timer(name=name, logger=None) as timer:
+    # Do not pass `name`: codetiming would append every duration to its
+    # class-level Timer.timers registry, which nothing here ever reads.
+    with Timer(logger=None) as timer:
         yield
     if name not in timing_raw:
         timing_raw[name] = 0
