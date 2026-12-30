@@ -354,7 +354,7 @@ def test_megatron_model_merger_rejects_non_bf16_without_optimizer_reconstruction
     Qwen2Config(
         architectures=["Qwen2ForCausalLM"], vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1
     ).save_pretrained(hf_dir)
-    with pytest.raises(NotImplementedError, match="currently exports model/dist_ckpt in bfloat16"):
+    with pytest.raises(FileNotFoundError, match="No Megatron optimizer distributed checkpoint metadata found"):
         MegatronModelMerger(
             ModelMergerConfig(
                 operation="merge",
@@ -398,13 +398,11 @@ def test_fsdp_model_merger_reverts_v5_moe_3d_weights_to_canonical_hf_keys(
 
     model = Qwen3MoeForCausalLM(cfg).to(torch.float32)
     full_sd = {k: v.detach().clone().to(torch.float32) for k, v in model.state_dict().items()}
-    # Confirm transformers v5 internal state_dict uses fused 3D expert tensors.
     fused_gu_key = "model.layers.0.mlp.experts.gate_up_proj"
     fused_down_key = "model.layers.0.mlp.experts.down_proj"
     assert fused_gu_key in full_sd and full_sd[fused_gu_key].ndim == 3
     assert fused_down_key in full_sd and full_sd[fused_down_key].ndim == 3
 
-    # Inject sub-BF16-ULP FP32 difference into expert 0 gate_proj slice.
     full_sd[fused_gu_key][0, 0, 0] = torch.tensor(0.046870, dtype=torch.float32)
     full_sd[fused_gu_key][0, 0, 1] = torch.tensor(0.046880, dtype=torch.float32)
     model.load_state_dict(full_sd)
@@ -459,7 +457,6 @@ def test_fsdp_model_merger_reverts_v5_moe_3d_weights_to_canonical_hf_keys(
         e0_gate = saved_tensors["model.layers.0.mlp.experts.0.gate_proj.weight"]
         assert e0_gate[0, 0] != e0_gate[0, 1]
 
-    # Verify operation="test" passes cleanly against the merged canonical HF directory.
     FSDPModelMerger(
         ModelMergerConfig(
             operation="test",
@@ -485,7 +482,6 @@ def test_iter_reverted_hf_tensors_buffers_multi_source_siblings_only():
         num_key_value_heads=2,
     )
     model = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32)
-    # Attach a forward 1->3 Chunk converter whose reverse is a 3->1 multi-source Concatenate converter.
     model._weight_conversions = [
         WeightConverter(
             source_patterns="self_attn.qkv_proj.weight",
@@ -512,7 +508,6 @@ def test_safetensors_shard_writer_cleans_stale_weights_and_unlinks_tmp_on_except
     out_dir = tmp_path / "writer_target"
     out_dir.mkdir()
 
-    # Seed stale single-file, PyTorch bin, and orphan safetensors shard artifacts alongside config.json.
     stale_files = [
         "model.safetensors",
         "pytorch_model.bin",
@@ -543,13 +538,12 @@ def test_safetensors_shard_writer_cleans_stale_weights_and_unlinks_tmp_on_except
     for active in set(weight_map.values()):
         assert (out_dir / active).is_file()
 
-    # Mid-stream exception must shut down executor and unlink all .safetensors.tmp shards.
     err_dir = tmp_path / "writer_abort"
     err_dir.mkdir()
     with pytest.raises(RuntimeError, match="mid-stream failure"):
         with SafetensorsShardWriter(str(err_dir), max_shard_bytes=16) as abort_writer:
             abort_writer.add("a.weight", torch.ones(4, dtype=torch.float32))
-            abort_writer.add("b.weight", torch.ones(4, dtype=torch.float32))  # flushes shard 1 (.tmp)
+            abort_writer.add("b.weight", torch.ones(4, dtype=torch.float32))
             raise RuntimeError("mid-stream failure")
     assert list(err_dir.glob("*.tmp")) == []
     assert list(err_dir.glob("*.safetensors")) == []
@@ -581,7 +575,6 @@ def test_fsdp_preserved_names_catch_strict_fp32_params_and_peft_prefixes(monkeyp
 
     def _from_config_with_fp32_param(config, **kwargs):
         m = orig_from_config(config, **kwargs)
-        # Simulate an explicit FP32 parameter (e.g. Mamba A_log / _keep_in_fp32_modules_strict).
         m.model.layers[0].self_attn.q_proj.weight = torch.nn.Parameter(
             m.model.layers[0].self_attn.q_proj.weight.to(torch.float32)
         )
@@ -591,7 +584,6 @@ def test_fsdp_preserved_names_catch_strict_fp32_params_and_peft_prefixes(monkeyp
     _, _, preserved = merger._build_meta_model_and_key_sets(set(full_sd.keys()))
     assert q_key in preserved
 
-    # Verify PEFT-prefixed shard keys also honor preserved_names in _iter_merged_shard_items.
     peft_key = "base_model.model.model.layers.0.self_attn.q_proj.base_layer.weight"
     peft_sd = [{peft_key: full_sd[q_key].clone()}]
     merged_peft = dict(
@@ -610,7 +602,6 @@ def test_fsdp_preserved_names_catch_strict_fp32_params_and_peft_prefixes(monkeyp
 def test_veomni_preserves_base_config_fields_and_avoids_fp32_double_cast(monkeypatch, tmp_path: Path):
     ckpt_dir = tmp_path / "veomni_base_preserve_ckpt"
     cfg, full_sd, q_key = _write_two_rank_fsdp_fp32_checkpoint(ckpt_dir, tie_word_embeddings=True)
-    # Training hf_model_config_path has num_nextn_predict_layers=0, whereas base_model_path has 1.
     train_cfg_path = ckpt_dir / "huggingface" / "config.json"
     train_cfg_json = json.loads(train_cfg_path.read_text(encoding="utf-8"))
     train_cfg_json["num_nextn_predict_layers"] = 0
@@ -624,7 +615,6 @@ def test_veomni_preserves_base_config_fields_and_avoids_fp32_double_cast(monkeyp
     base_cfg_json["num_nextn_predict_layers"] = 1
     base_cfg_path.write_text(json.dumps(base_cfg_json), encoding="utf-8")
 
-    # Store q_key in FP32 in the base checkpoint (not in preserved_names) and other weights in BF16.
     with SafetensorsShardWriter(str(base_dir)) as base_writer:
         for k, v in full_sd.items():
             if k == "lm_head.weight":
@@ -663,7 +653,6 @@ def test_veomni_preserves_base_config_fields_and_avoids_fp32_double_cast(monkeyp
         merger.cleanup()
 
     saved = _load_sharded_safetensors(out_dir)
-    # q_key was FP32 in base_model_path: must remain exact FP32 without fp32 -> bf16 -> fp32 truncation!
     assert saved[q_key].dtype == torch.float32
     assert torch.equal(saved[q_key], full_sd[q_key])
     assert saved[q_key][0, 0] != saved[q_key][0, 1]
