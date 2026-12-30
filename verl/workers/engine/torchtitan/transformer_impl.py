@@ -718,6 +718,8 @@ class TorchTitanEngine(BaseEngine):
             for name, param in dense.items():
                 if isinstance(param, DTensor):
                     yield name, param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
+                elif isinstance(param, torch.Tensor):
+                    yield name, param.to(device, non_blocking=True)
                 else:
                     yield name, param
             # One stack at a time: the gathered (num_experts, ...) tensor is the peak allocation here.

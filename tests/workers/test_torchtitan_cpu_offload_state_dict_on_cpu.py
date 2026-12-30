@@ -217,7 +217,22 @@ def test_get_per_tensor_param_skips_manual_moves_under_cpu_offload_policy(tmp_pa
         mesh = init_device_mesh("cpu", (1,))
         raw_weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
         dtensor_weight = distribute_tensor(raw_weight, mesh, [Replicate()])
-        module = _SpyModule({"model.embed_tokens.weight": dtensor_weight}, fail_if_loaded=True)
+
+        plain_to_calls: list[tuple[tuple, dict]] = []
+
+        class _RecordingTensor(torch.Tensor):
+            def to(self, *args, **kwargs):
+                plain_to_calls.append((args, kwargs))
+                return super().to(*args, **kwargs)
+
+        plain_weight = torch.tensor([1.0, 2.0], dtype=torch.float32).as_subclass(_RecordingTensor)
+        module = _SpyModule(
+            {
+                "model.embed_tokens.weight": dtensor_weight,
+                "model.norm.weight": plain_weight,
+            },
+            fail_if_loaded=True,
+        )
         engine = _make_bare_engine(module, uses_cpu_offload_policy=True, is_offload_param=is_offload_param)
 
         def _fake_load(mod):
@@ -234,9 +249,12 @@ def test_get_per_tensor_param_skips_manual_moves_under_cpu_offload_policy(tmp_pa
         assert peft_cfg is None
         load_mock.assert_not_called()
         offload_mock.assert_not_called()
-        assert set(exported.keys()) == {"model.embed_tokens.weight", "lm_head.weight"}
+        assert set(exported.keys()) == {"model.embed_tokens.weight", "lm_head.weight", "model.norm.weight"}
         assert exported["model.embed_tokens.weight"].dtype == torch.bfloat16
         assert torch.equal(exported["model.embed_tokens.weight"], raw_weight.to(torch.bfloat16))
+        assert plain_to_calls == [(("cpu",), {"non_blocking": True})]
+        assert exported["model.norm.weight"].dtype == torch.float32
+        assert torch.equal(exported["model.norm.weight"], torch.tensor([1.0, 2.0], dtype=torch.float32))
         assert isinstance(dtensor_weight, DTensor)
         assert dtensor_weight.device.type == "cpu"
         assert dtensor_weight.dtype == torch.float32
