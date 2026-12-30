@@ -835,8 +835,9 @@ class HixlEngine(P2PEngine):
                     if acl_dev is not None and hasattr(torch, "npu"):
                         torch.npu.set_device(acl_dev)
 
+                max_workers = max(int(os.environ.get("VERL_P2P_HIXL_CONNECT_WORKERS", "16")), 1)
                 self._executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=4, thread_name_prefix="verl-p2p-hixl", initializer=_init_worker
+                    max_workers=max_workers, thread_name_prefix="verl-p2p-hixl", initializer=_init_worker
                 )
             return self._executor
 
@@ -1092,6 +1093,29 @@ class HixlEngine(P2PEngine):
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(self._get_executor(), self._ensure_connected, region, registration)
 
+    def warmup_peers(self, regions: Sequence[RemoteRegion]) -> None:
+        """Pre-establish HIXL links to non-IPC remote ``regions`` in parallel on the worker pool."""
+        candidates: list[tuple[RemoteRegion, _PeerRegistration]] = []
+        seen: set[str] = set()
+        with self._state_lock:
+            for region in regions:
+                peer = region.peer
+                if peer in seen:
+                    continue
+                seen.add(peer)
+                reg = self._known_peers.get(peer)
+                if reg is None or self._connected.get(peer) is reg:
+                    continue
+                candidates.append((region, reg))
+        # Skip peers eligible for same-physical-NPU IPC so we never open same-EID UB loopback links.
+        to_connect = [(region, reg) for region, reg in candidates if self._same_npu_ipc_phy(region, reg) is None]
+        if not to_connect:
+            return
+        executor = self._get_executor()
+        futs = [executor.submit(self._ensure_connected, region, reg) for region, reg in to_connect]
+        for fut in futs:
+            fut.result()
+
     # -- orphan drain & transfer -------------------------------------------------------------
 
     def _reap_orphans(self, include_active: bool = False) -> None:
@@ -1261,6 +1285,43 @@ class HixlEngine(P2PEngine):
                 f"HIXL same-NPU IPC open for {region.peer} (phy_dev={local_phy}, addr={region.addr:#x}) failed: {exc}"
             ) from exc
 
+    def _same_npu_ipc_phy(
+        self,
+        region: RemoteRegion,
+        registration: _PeerRegistration,
+        *,
+        local_dev_id: Optional[int] = None,
+        mem_kind: Optional[str] = None,
+    ) -> Optional[int]:
+        """Return the shared physical NPU id when ``region`` is eligible for same-NPU IPC."""
+        if not self._same_npu_ipc or region.kind != "device":
+            return None
+        if mem_kind is not None and mem_kind != "device":
+            return None
+        if (
+            self._node_id is None
+            or registration.ipc_sock is None
+            or registration.node_id != self._node_id
+            or registration.pid is None
+            or registration.pid == self._pid
+        ):
+            return None
+        remote_phy = registration.ipc_phy_devs.get(region.dev_id)
+        if remote_phy is None:
+            return None
+        if local_dev_id is not None:
+            local_phy = self._resolve_phy_dev_id(local_dev_id)
+            return local_phy if (local_phy is not None and local_phy == remote_phy) else None
+        with self._state_lock:
+            local_devs = {m.dev_id for m in self.mems if m.kind == "device" and not m._unregistered}
+        if not local_devs and self._acl_device is not None and self.device == "npu":
+            local_devs = {self._acl_device}
+        for dev_id in local_devs:
+            local_phy = self._resolve_phy_dev_id(dev_id)
+            if local_phy is not None and local_phy == remote_phy:
+                return local_phy
+        return None
+
     async def _maybe_get_same_npu_ipc_view(
         self,
         mem: _HixlMem,
@@ -1277,21 +1338,8 @@ class HixlEngine(P2PEngine):
         setup overhead, and zero/multi-consumer ref-counter leaks while keeping cross-NPU and
         cross-node transfers on HIXL RDMA.
         """
-        if not self._same_npu_ipc or mem.kind != "device" or region.kind != "device":
-            return None
-        if (
-            self._node_id is None
-            or registration.ipc_sock is None
-            or registration.node_id != self._node_id
-            or registration.pid is None
-            or registration.pid == self._pid
-        ):
-            return None
-        remote_phy = registration.ipc_phy_devs.get(region.dev_id)
-        if remote_phy is None:
-            return None
-        local_phy = self._resolve_phy_dev_id(mem.dev_id)
-        if local_phy is None or local_phy != remote_phy:
+        local_phy = self._same_npu_ipc_phy(region, registration, local_dev_id=mem.dev_id, mem_kind=mem.kind)
+        if local_phy is None:
             return None
 
         with self._state_lock:

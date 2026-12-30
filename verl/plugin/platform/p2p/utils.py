@@ -96,6 +96,13 @@ def local_rdma_devices(root: str = IB_ROOT, dev_root: str = DEV_ROOT) -> list[st
     root_path = Path(root)
     mapped = _mapped_devices(root_path, Path(dev_root))
     for device in sorted(root_path.glob("*"), key=_natural) if root_path.is_dir() else []:
+        if device.name.startswith(("rxe", "siw")):
+            continue
+        try:
+            if device.is_symlink() and "/devices/virtual/" in str(device.resolve()):
+                continue
+        except OSError:
+            pass
         if mapped is not None and device.name not in mapped:
             continue
         ports = device / "ports"
@@ -692,13 +699,13 @@ def resolve_npu_roce_ip(
 
 def configure_ucx() -> None:
     """Point UCX at one usable NIC, or away from verbs entirely. Never overrides the user."""
-    if os.environ.get("UCX_NET_DEVICES") or os.environ.get("UCX_TLS"):
+    if os.environ.get("UCX_NET_DEVICES"):
         return
     device = select_rdma_device()
     if device is not None:
         os.environ["UCX_NET_DEVICES"] = device
         logger.info("P2P: bound to RDMA device %s", device)
-    elif Path(IB_ROOT).is_dir() and any(Path(IB_ROOT).iterdir()):
+    elif not os.environ.get("UCX_TLS") and Path(IB_ROOT).is_dir() and any(Path(IB_ROOT).iterdir()):
         # Devices are present but none is usable here: UCX would crash opening them.
         os.environ["UCX_TLS"] = "cuda_copy,cuda_ipc,sm,tcp"
         logger.warning(
