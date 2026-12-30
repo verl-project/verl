@@ -242,11 +242,14 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             return super()._compute_old_log_prob(batch, metrics)
         else:
             self.actor_rollout_wg.save_model_to_cpu(self.local_trigger_step)
-            self.actor_rollout_wg.restore_model_from_cpu(0)
-            result = super()._compute_old_log_prob(batch, metrics)
-            self.actor_rollout_wg.restore_model_from_cpu(self.local_trigger_step)
-            self.actor_rollout_wg.clear_cpu_model(self.local_trigger_step)
-            return result
+            try:
+                self.actor_rollout_wg.restore_model_from_cpu(0)
+                return super()._compute_old_log_prob(batch, metrics)
+            finally:
+                try:
+                    self.actor_rollout_wg.restore_model_from_cpu(self.local_trigger_step)
+                finally:
+                    self.actor_rollout_wg.clear_cpu_model(self.local_trigger_step)
 
     def get_llm_client(self):
         # The manager actor routes to the standalone pool and, while it is lent to generation, to the hybrid pool.
