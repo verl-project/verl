@@ -18,10 +18,14 @@ and because CUDA IPC requires distinct processes.
 """
 
 import asyncio
+import errno
 import multiprocessing as mp
+import os
 import time
 import uuid
+from multiprocessing import shared_memory
 from multiprocessing.connection import wait
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -74,9 +78,18 @@ class _FakeSocket:
     def recv(self):
         return b""
 
+    def close(self):
+        pass
+
 
 class _FakeTorchDevice:
+    def __init__(self):
+        self.synchronize_calls = 0
+
     def synchronize(self):
+        self.synchronize_calls += 1
+
+    def empty_cache(self):
         pass
 
 
@@ -123,6 +136,121 @@ def test_sender_accepts_strided_tensor(monkeypatch):
     assert buffer.dtype == torch.uint8
     assert buffer.numel() == weight.nbytes
     assert torch.equal(recovered, weight)
+
+
+@pytest.mark.parametrize("mode", ["supported", "unsupported", "missing"])
+def test_shm_reserves_only_payload(monkeypatch, mode):
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    calls = []
+
+    def reserve(fd, offset, length):
+        calls.append((offset, length))
+        if mode == "unsupported":
+            raise OSError(errno.EOPNOTSUPP, "unsupported on this filesystem")
+
+    if mode == "missing":
+        monkeypatch.delattr(os, "posix_fallocate", raising=False)
+    elif not hasattr(os, "posix_fallocate"):
+        pytest.skip("requires POSIX SHM reservation")
+    else:
+        monkeypatch.setattr(os, "posix_fallocate", reserve)
+
+    monkeypatch.setattr(transfer, "get_torch_device", _FakeTorchDevice)
+    sender = transfer.BucketedWeightSender(_unique_zmq_handle(), bucket_size_mb=1, use_shm=True)
+    socket = _FakeSocket()
+    monkeypatch.setattr(sender, "_init_socket", lambda: setattr(sender, "socket", socket))
+
+    weight = torch.arange(32, dtype=torch.int32)
+    whole = torch.ones(sender.bucket_size, dtype=torch.uint8)
+    snapshots = []
+
+    def weights():
+        yield "first", weight
+        yield "second", weight
+        snapshots.append(sender.buffer[: 2 * weight.nbytes].view(torch.int32).clone())
+        yield "whole", whole
+        yield "reuse", weight
+
+    asyncio.run(sender.async_send_weights(weights()))
+    torch.testing.assert_close(snapshots[0], weight.repeat(2))
+    expected = [
+        (0, weight.nbytes),
+        (weight.nbytes, weight.nbytes),
+        (2 * weight.nbytes, whole.nbytes - 2 * weight.nbytes),
+    ]
+    assert calls == {"supported": expected, "unsupported": expected[:1], "missing": []}[mode]
+    assert socket.messages[-1]["is_last"]
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=socket.messages[0]["name"])
+
+
+def test_shm_reservation_failure_notifies_receiver(monkeypatch):
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    fake_device = _FakeTorchDevice()
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: fake_device)
+    monkeypatch.setattr(os, "posix_fallocate", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+    sender = transfer.BucketedWeightSender(_unique_zmq_handle(), bucket_size_mb=1, use_shm=True)
+    socket = _FakeSocket()
+    monkeypatch.setattr(sender, "_init_socket", lambda: setattr(sender, "socket", socket))
+
+    with pytest.raises(OSError, match="full"):
+        asyncio.run(sender.async_send_weights(iter([("weight", torch.ones(4))])))
+
+    assert socket.messages[-1]["error"] == "OSError: [Errno 28] full"
+    assert fake_device.synchronize_calls == 1
+
+
+def test_receiver_defers_error_ack_until_cleanup(monkeypatch):
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    class _ErrorSocket:
+        def __init__(self):
+            self.sent = []
+            self.closed = False
+
+        def recv_pyobj(self):
+            return {"error": "sender failed"}
+
+        def send(self, payload):
+            self.sent.append(payload)
+
+        def close(self):
+            self.closed = True
+
+    socket = _ErrorSocket()
+    receiver = transfer.BucketedWeightReceiver(_unique_zmq_handle(), torch.device("cpu"), use_shm=True)
+    monkeypatch.setattr(receiver, "_init_socket", lambda: setattr(receiver, "socket", socket))
+    monkeypatch.setattr(receiver, "_init_buffer", lambda: None)
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: _FakeTorchDevice())
+
+    with pytest.raises(RuntimeError, match="sender failed"):
+        receiver.receive_weights(lambda _weights, _is_last: None)
+
+    assert socket.sent == [b""]
+    assert socket.closed
+
+
+@pytest.mark.parametrize("endpoint", ["sender", "receiver"])
+@pytest.mark.parametrize(("use_shm", "ipc_supported"), [(True, True), (False, True), (False, False)])
+def test_cleanup_collects_device_ipc_only_for_supported_ipc_transfers(monkeypatch, endpoint, use_shm, ipc_supported):
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    device = Mock()
+    probe = Mock(return_value=ipc_supported)
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: device)
+    monkeypatch.setattr(transfer, "is_support_ipc", probe)
+    if endpoint == "sender":
+        worker = transfer.BucketedWeightSender(_unique_zmq_handle(), use_shm=use_shm)
+    else:
+        worker = transfer.BucketedWeightReceiver(_unique_zmq_handle(), torch.device("cpu"), use_shm=use_shm)
+
+    worker._cleanup()
+
+    assert probe.call_count == int(not use_shm)
+    assert device.ipc_collect.call_count == int(not use_shm and ipc_supported)
+    device.empty_cache.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------
