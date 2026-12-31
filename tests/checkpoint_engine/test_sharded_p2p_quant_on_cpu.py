@@ -1654,3 +1654,150 @@ def test_fp4_cpu_reference_rtne_midpoints():
     for i, exp_code in enumerate(expected_even_codes):
         assert nibbles[1 + i] == exp_code
         assert nibbles[1 + len(mids) + i] == (0x8 | exp_code)
+
+
+def test_quantize_shard_stream_groups_veomni_ep_fsdp_and_megatron_ep_etp(monkeypatch):
+    """``quantize_shard_stream`` batches rank-local MoE experts across VeOmni EP+FSDP and Megatron EP+ETP."""
+    from verl.workers.qat import sharded_quant as sq
+
+    fp4_recipe = BlockQuantRecipe(
+        block_rows=1,
+        block_cols=32,
+        weight_dtype=torch.uint8,
+        scale_dtype=torch.uint8,
+        scale_fmt="ue8m0",
+        weight_key="weight",
+        scale_key="scale",
+        is_fp4=True,
+        pack_factor=2,
+    )
+    fp8_recipe = BlockQuantRecipe(
+        block_rows=32,
+        block_cols=32,
+        weight_dtype=torch.float8_e4m3fn,
+        scale_dtype=torch.float8_e8m0fnu,
+        scale_fmt="ue8m0",
+        weight_key="weight",
+        scale_key="scale",
+        is_fp4=False,
+        pack_factor=1,
+    )
+
+    def _recipe_fn(name: str, _shape: tuple[int, ...], _dtype: torch.dtype):
+        if not name.endswith(".weight"):
+            return None
+        if ".experts." in name:
+            return fp4_recipe
+        return fp8_recipe
+
+    g = torch.Generator().manual_seed(2026)
+
+    def _run_and_verify(stream, expected_group_calls: list[tuple[int, tuple[int, int]]]):
+        real_group = sq.quantize_2d_tensor_group
+        recorded: list[tuple[int, tuple[int, int]]] = []
+
+        def _spy(tensors, recipe):
+            recorded.append((len(tensors), tuple(tensors[0].shape)))
+            return real_group(tensors, recipe)
+
+        monkeypatch.setattr(sq, "quantize_2d_tensor_group", _spy)
+        grouped = list(sq.quantize_shard_stream(stream, _recipe_fn))
+        baseline = list(sq.quantize_shard_stream(stream, _recipe_fn, max_group_shards=1))
+
+        assert recorded == expected_group_calls
+        assert len(grouped) == len(baseline)
+        for (gn, gt, gs), (bn, bt, bs) in zip(grouped, baseline, strict=True):
+            assert gn == bn
+            assert gs.full_shape == bs.full_shape
+            assert gs.place == bs.place
+            assert gs.contributes == bs.contributes
+            _assert_bit_exact(gt, bt)
+
+    # 1. Megatron EP+ETP (TEGroupedMLP independent weight* parameters + interleaved other-EP empty slots)
+    mcore_stream = []
+    empty_buf = torch.empty(0, dtype=torch.bfloat16)
+    for local_i in range(4):
+        # Simulate EP=4: 3 empty other-rank experts + 1 owned expert per row, each with gate (w1) & up (w3).
+        for ep_r in range(4):
+            eid = ep_r * 4 + local_i
+            for proj in ("w1", "w3"):
+                name = f"layers.0.ffn.experts.{eid}.{proj}.weight"
+                if ep_r == 1:
+                    t = torch.randn(64, 128, generator=g, dtype=torch.bfloat16)
+                    place = BlockPlacement((64, 128), (64, 0), (128, 128))
+                    mcore_stream.append((name, t, ShardSpec(full_shape=(128, 128), place=place, contributes=True)))
+                else:
+                    place = BlockPlacement((0, 128), (0, 0), (128, 128))
+                    mcore_stream.append(
+                        (name, empty_buf, ShardSpec(full_shape=(128, 128), place=place, contributes=False))
+                    )
+    # Unquantized norm flushes open window cleanly
+    mcore_stream.append(
+        (
+            "layers.0.ffn_norm.bias",
+            torch.randn(16, generator=g, dtype=torch.float32),
+            ShardSpec(full_shape=(16,), place=0, contributes=True),
+        )
+    )
+    for local_i in range(4):
+        name = f"layers.0.ffn.experts.{4 + local_i}.w2.weight"
+        t = torch.randn(128, 64, generator=g, dtype=torch.bfloat16)
+        place = BlockPlacement((128, 64), (0, 0), (128, 64))
+        mcore_stream.append((name, t, ShardSpec(full_shape=(128, 64), place=place, contributes=True)))
+    _run_and_verify(mcore_stream, [(8, (64, 128)), (4, (128, 64))])
+
+    # 2. VeOmni EP+FSDP Shard(0) (contiguous 3D stack, gate+up interleaved, EP=2 owned=4..7)
+    stack_s0 = torch.randn(4, 128, 96, generator=g, dtype=torch.bfloat16)
+    veomni_s0 = []
+    for eid in range(8):
+        owns = 4 <= eid < 8
+        for proj, lo, hi in (("gate_proj", 0, 64), ("up_proj", 64, 128)):
+            name = f"model.layers.0.mlp.experts.{eid}.{proj}.weight"
+            if owns:
+                sub = stack_s0[eid - 4, lo:hi, :]
+                place = BlockPlacement((64, 96), (0, 0), (64, 96))
+                veomni_s0.append((name, sub, ShardSpec(full_shape=(64, 96), place=place, contributes=True)))
+            else:
+                place = BlockPlacement((0, 96), (0, 0), (64, 96))
+                veomni_s0.append((name, empty_buf, ShardSpec(full_shape=(64, 96), place=place, contributes=False)))
+    _run_and_verify(veomni_s0, [(8, (64, 96))])
+
+    # 3. VeOmni EP+FSDP Shard(1) even ep_fsdp=2 (rank owns gate [0:64], up is contributes=False)
+    stack_s1_even = torch.randn(4, 64, 96, generator=g, dtype=torch.bfloat16)
+    veomni_s1_even = []
+    for eid in range(4):
+        veomni_s1_even.append(
+            (
+                f"model.layers.0.mlp.experts.{eid}.gate_proj.weight",
+                stack_s1_even[eid],
+                ShardSpec(full_shape=(64, 96), place=BlockPlacement((64, 96), (0, 0), (64, 96)), contributes=True),
+            )
+        )
+        veomni_s1_even.append(
+            (
+                f"model.layers.0.mlp.experts.{eid}.up_proj.weight",
+                empty_buf,
+                ShardSpec(full_shape=(64, 96), place=BlockPlacement((0, 96), (0, 0), (64, 96)), contributes=False),
+            )
+        )
+    _run_and_verify(veomni_s1_even, [(4, (64, 96))])
+
+    # 4. VeOmni EP+FSDP Shard(1) odd cut straddling gate/up seam with unequal (lr_g=32, lr_u=64)
+    stack_s1_odd = torch.randn(4, 96, 96, generator=g, dtype=torch.bfloat16)
+    veomni_s1_odd = []
+    for eid in range(4):
+        veomni_s1_odd.append(
+            (
+                f"model.layers.0.mlp.experts.{eid}.gate_proj.weight",
+                stack_s1_odd[eid, :32, :],
+                ShardSpec(full_shape=(128, 96), place=BlockPlacement((32, 96), (96, 0), (128, 96)), contributes=True),
+            )
+        )
+        veomni_s1_odd.append(
+            (
+                f"model.layers.0.mlp.experts.{eid}.up_proj.weight",
+                stack_s1_odd[eid, 32:, :],
+                ShardSpec(full_shape=(128, 96), place=BlockPlacement((64, 96), (0, 0), (128, 96)), contributes=True),
+            )
+        )
+    _run_and_verify(veomni_s1_odd, [(4, (32, 96)), (4, (64, 96))])
