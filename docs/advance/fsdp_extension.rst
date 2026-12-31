@@ -71,6 +71,13 @@ Keep model-specific conversion code close to the boundary that requires it.
 Do not add a second full-state-dict loading path when the streaming interface
 can express the conversion.
 
+The ``hf_model`` checkpoint export and rollout weight stream preserve Ergo's
+packed, non-gated expert tensors. Applying Qwen's gated-expert conversion to
+Ergo splits only ``down_proj``, producing a checkpoint with missing and
+reinitialized expert weights on reload. Qwen's per-expert checkpoint layout
+remains unchanged. Preserving Ergo's tensors does not establish compatibility
+with a particular rollout backend.
+
 Extending Transformers behavior
 -------------------------------
 
