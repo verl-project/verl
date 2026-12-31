@@ -129,3 +129,43 @@ def test_resource_pool_manager_matches_the_pool_it_creates(monkeypatch, colocati
     manager = ResourcePoolManager(resource_pool_spec={"pool": [4]}, mapping={}, max_colocate_count=3)
 
     assert manager.max_colocate_count == expected
+
+
+@pytest.mark.parametrize(
+    ("resource", "assigned", "visible", "expected"),
+    [
+        ("NPU", "8", "8,9", 0),
+        ("NPU", "10", "8,10", 1),
+        ("NPU", "1", "0,1", 1),
+        ("NPU", "4", None, 4),
+        ("GPU", "4", "4,5", 4),
+        ("NPU", "4", "0,1", None),
+        ("NPU", "4", "4,4", None),
+    ],
+)
+def test_noset_local_rank(monkeypatch, resource, assigned, visible, expected):
+    import os
+    from unittest.mock import Mock
+
+    from verl.single_controller.base import worker
+
+    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES", "1")
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    if visible is None:
+        monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", visible)
+    context, device = Mock(), Mock()
+    context.get_accelerator_ids.return_value = {resource: [assigned]}
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: context)
+    monkeypatch.setattr(worker, "get_resource_name", lambda: resource)
+    monkeypatch.setattr(worker, "get_torch_device", lambda: device)
+    if expected is None:
+        with pytest.raises(ValueError):
+            worker.Worker._setup_env_cuda_visible_devices(None)
+        device.set_device.assert_not_called()
+    else:
+        worker.Worker._setup_env_cuda_visible_devices(None)
+        device.set_device.assert_called_once_with(expected)
+        assert os.environ["LOCAL_RANK"] == str(expected)
+    assert os.getenv("ASCEND_RT_VISIBLE_DEVICES") == visible

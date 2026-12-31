@@ -275,7 +275,14 @@ class Worker(WorkerHelper):
             # environment variable for each actor, unless
             # RAY_EXPERIMENTAL_NOSET_*_VISIBLE_DEVICES is set,
             # so we need to set local rank when the flag is set.
-            local_rank = ray.get_runtime_context().get_accelerator_ids()[get_resource_name()][0]
+            resource = get_resource_name()
+            local_rank = str(ray.get_runtime_context().get_accelerator_ids()[resource][0])
+            # Ray returns the original NPU ID, while torch_npu numbers the visible subset from zero.
+            if resource == "NPU" and "ASCEND_RT_VISIBLE_DEVICES" in os.environ:
+                ids = [item.strip() for item in os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")]
+                if local_rank not in ids or len(ids) != len(set(ids)) or not all(item.isdecimal() for item in ids):
+                    raise ValueError(f"Invalid visible NPU IDs {ids} for Ray device {local_rank}")
+                local_rank = str(ids.index(local_rank))
             os.environ["LOCAL_RANK"] = local_rank
             get_torch_device().set_device(int(local_rank))
 

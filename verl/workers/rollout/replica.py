@@ -401,7 +401,9 @@ class RolloutReplica(ABC):
             name_prefix = f"rollout_standalone_{self.replica_rank}{self.name_suffix}"
         pool = self.resource_pool
         if pool.pgs is None:
-            pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
+            multi_node_pd = self.nnodes > 1 and self.config.name == "vllm" and self.config.disaggregation.enabled
+            strategy = "STRICT_PACK" if multi_node_pd else "PACK"
+            pool.pgs = pool.request_placement_groups(strategy=strategy, device_name=get_device_name())
             await asyncio.gather(*(pg.ready() for pg in pool.pgs))
             pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
 

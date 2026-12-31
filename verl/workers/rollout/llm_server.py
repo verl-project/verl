@@ -985,7 +985,17 @@ class LLMServerManager:
             self._check_standalone_topology(rollout_config, self.rollout_config)
             assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
             replica_world_size = self.replica_world_size(rollout_config)
-            num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
+            total_devices = rollout_config.n_gpus_per_node * rollout_config.nnodes
+            if (
+                replica_world_size > rollout_config.n_gpus_per_node
+                and rollout_config.name == "vllm"
+                and getattr(getattr(rollout_config, "disaggregation", None), "enabled", False)
+                and total_devices % replica_world_size
+            ):
+                raise ValueError(
+                    f"Standalone multi-node PD needs a multiple of {replica_world_size} devices, got {total_devices}"
+                )
+            num_replicas = total_devices // replica_world_size
             if start_rank is None:
                 first_rank = max([self._next_replica_rank, *(ranks.stop for ranks in self._reserved_ranks.values())])
             else:

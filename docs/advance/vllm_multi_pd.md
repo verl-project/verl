@@ -1,8 +1,8 @@
-# Single-node vLLM multi-prefill / multi-decode rollout
+# vLLM multi-prefill / multi-decode rollout
 
-Last updated: 12/14/2026.
+Last updated: 12/31/2026.
 
-A PD replica contains `N` independent prefill engines and `M` independent decode engines. Every prefill can hand a request to any decode in its own replica. The complete group must fit on one physical node, with rollout DP=PP=1. The connectors remain GPU NIXL/Mooncake and Ascend MooncakeConnectorV2.
+A PD replica contains `N` independent prefill engines and `M` independent decode engines. Every prefill can hand a request to any decode in its own replica. Each engine runs on one node with rollout DP=PP=1. GPU NIXL and Mooncake groups fit on one node. Ascend MooncakeConnectorV2 groups can span multiple nodes.
 
 Ascend PD requires explicitly setting `rollout.disaggregation.transfer_backend: mooncake`. Configuring `nixl` raises an assertion before port reservation or engine creation; it does not automatically switch backends. GPU continues to support both NIXL and Mooncake.
 
@@ -35,7 +35,38 @@ Supply the model, training configuration and resource pool as usual. The footpri
 | 8–11 | D0 | 0–3 | 8 |
 | 12–15 | D1 | 0–3 | 12 |
 
-`vLLMPDReplica.launch_servers()` slices workers in this order and creates distinct engine IDs and side-channel ports. It checks that the group's workers share a node. Ascend MooncakeConnectorV2 reserves a contiguous range of `tp + 1` ports per engine, without an extra bootstrap range or bootstrap environment override. GPU Mooncake keeps each P's bootstrap endpoint on that P's assigned port. Reserved ports still have a release-to-bind race window; this is not a cross-job port lease. With `kv_cache_pool.enabled=true`, each engine wraps its P2P connector and a shared Store connector in a MultiConnector. See [KV cache offload](../perf/rollout_kv_offload.md).
+`vLLMPDReplica.launch_servers()` slices workers in this order and creates distinct engine IDs and side-channel ports. It verifies the placement of the workers assigned to each node. Ascend MooncakeConnectorV2 reserves a contiguous range of `tp + 1` ports per engine, without an extra bootstrap range or bootstrap environment override. GPU Mooncake keeps each P's bootstrap endpoint on that P's assigned port. A bind race remains between releasing the reserved ports and starting an engine. With `kv_cache_pool.enabled=true`, each engine wraps its P2P connector and a shared Store connector in a MultiConnector. See [KV cache offload](../perf/rollout_kv_offload.md).
+
+## Ascend across nodes
+
+A group larger than one node uses the same replica, router and weight adapters as a single-node group. For each role, TP must divide the per-node device count and the role must fill a whole number of nodes. Size the job for an integral number of groups. Worker ranks within each group run in prefill order followed by decode order.
+
+For 2P4D on two nodes with eight NPUs each, merge these fields into the training config.
+
+```yaml
+trainer:
+  nnodes: 2
+  n_gpus_per_node: 8
+actor_rollout_ref:
+  rollout:
+    name: vllm
+    tensor_model_parallel_size: 4
+    disaggregation:
+      enabled: true
+      transfer_backend: mooncake
+      prefill_replicas: 2
+      decode_replicas: 4
+      decode_tensor_model_parallel_size: 2
+```
+
+For standalone inference, set `rollout.nnodes=2` and `rollout.n_gpus_per_node=8`. Both nodes must advertise distinct reachable Ray IPs. Standalone placement strictly packs each node's workers. For hybrid training, pass workers in trainer rank order. Each server uses its node's IP and local device IDs. Each node's first worker allocates the local port ranges together. Mooncake V2 sends the producer's native `remote_host` and `remote_port` to the consumer.
+
+| Node | Engines | Group ranks | Weight IPC bases |
+| --- | --- | --- | --- |
+| First | P0, P1 | 0–7 | 0, 4 |
+| Second | D0, D1, D2, D3 | 8–15 | 8, 10, 12, 14 |
+
+KV lifetimes and read timeouts remain under the native connector’s control. Validate the connector’s behavior on link failure before deploying across nodes.
 
 ## Request path
 
@@ -82,4 +113,4 @@ Automatic monitoring includes all P/D. Multi-P RL-Insight labels are `0-prefill0
 
 ## Validation scope
 
-CPU contracts execute production Python methods with fake Ray boundaries: 1P3D, 2P2D, 3P1D, asymmetric TP, all-rank sender/receiver mapping across two groups, endpoint discovery, independent ports, role-config isolation and sleep ordering/failure. They do not start vLLM engines, transfer native KV, or establish GPU/Ascend correctness or performance. Complete an on-device smoke run, weight-update/sleep cycle and generation check with a compatible backend stack before relying on a deployment.
+CPU contracts execute production Python methods with fake Ray boundaries: 1P3D, 2P2D, 3P1D, two- and four-node 2P4D, asymmetric TP, all-rank sender/receiver mapping across two groups, endpoint discovery, independent ports, role-config isolation and sleep ordering/failure. They do not start vLLM engines, transfer native KV, or establish GPU/Ascend correctness or performance. Complete an on-device smoke run, weight-update/sleep cycle and generation check with a compatible backend stack before relying on a deployment.

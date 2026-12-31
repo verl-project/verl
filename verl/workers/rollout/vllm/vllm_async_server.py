@@ -1009,10 +1009,15 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                 "transfer_id": transfer_id,
             }
         if connector == "MooncakeConnectorV2":
+            # V2 transfers via the native remote_host/remote_port. Keep the compatibility
+            # address on the producing node as well, even when decode runs elsewhere.
+            host = self._server_address
+            if ":" in host:
+                host = f"[{host}]"
             return _build_mooncake_decode_kv_params(
                 prefill_kv_params,
                 remote_engine_id=self._pd_prefill_engine_id,
-                remote_bootstrap_addr=(f"http://127.0.0.1:{self._pd_prefill_side_channel_port}"),
+                remote_bootstrap_addr=f"http://{host}:{self._pd_prefill_side_channel_port}",
                 transfer_id=transfer_id,
             )
         if prefill_kv_params is None:

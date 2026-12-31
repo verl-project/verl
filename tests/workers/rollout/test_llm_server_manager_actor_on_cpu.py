@@ -587,7 +587,8 @@ def test_failed_standalone_replica_releases_only_its_own_placement_groups(monkey
     assert removed == ["pg-0", "pg-1"]
 
 
-def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
+@pytest.mark.parametrize("nodes,enabled,strategy", [(1, True, "PACK"), (2, False, "PACK"), (2, True, "STRICT_PACK")])
+def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch, nodes, enabled, strategy):
     """Ownership is decided from the argument prepare_standalone received: a
     replica that creates its own pool records ownership even though the
     argument is replaced inside the branch; a caller-supplied pool stays with
@@ -640,17 +641,21 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     replica.replica_rank = 0
     replica.name_suffix = ""
     replica.gpus_per_replica_node = 8
-    replica.nnodes = 1
+    replica.nnodes = nodes
+    replica.config = SimpleNamespace(name="vllm", disaggregation=SimpleNamespace(enabled=enabled))
 
     asyncio.run(replica.prepare_standalone(resource_pool=None))
     assert replica._owns_standalone_resource_pool is True
     assert replica.resource_pool.pgs == ["created-pg"]
     assert (worker_group_kwargs[0]["master_addr"], worker_group_kwargs[0]["master_port"]) == ("master", 29500)
 
-    supplied_pool = SimpleNamespace(pgs=["caller-pg"])
+    monkeypatch.setattr(replica_module, "sort_placement_group_by_node_ip", lambda pgs: pgs)
+    groups = [SimpleNamespace(ready=AsyncMock()) for _ in range(nodes)]
+    supplied_pool = SimpleNamespace(pgs=None, request_placement_groups=Mock(return_value=groups))
     asyncio.run(replica.prepare_standalone(resource_pool=supplied_pool))
     assert replica._owns_standalone_resource_pool is False
     assert replica.resource_pool is supplied_pool
+    supplied_pool.request_placement_groups.assert_called_once_with(strategy=strategy, device_name="cpu")
 
 
 @pytest.mark.parametrize("field", ["name", "disaggregation.enabled"])
@@ -1154,3 +1159,17 @@ def test_weight_transfer_targets_come_from_the_named_pool(in_process_manager):
     assert targets.wake_server_handles == [] and targets.requires_global_steps is False
     with pytest.raises(ValueError, match="Unknown rollout pool"):
         asyncio.run(manager.get_pool_weight_transfer_targets("no-such-pool"))
+
+
+@pytest.mark.parametrize("nodes", [1, 3])
+def test_standalone_multihost_pd_requires_complete_replicas(in_process_manager, nodes):
+    rollout = in_process_manager.rollout_config
+    rollout.nnodes = nodes
+    rollout.disaggregation = SimpleNamespace(
+        enabled=True, prefill_replicas=1, decode_replicas=2, decode_tensor_model_parallel_size=1
+    )
+    rollout.tensor_model_parallel_size = 2
+    with pytest.raises(ValueError, match="multiple of 4"):
+        asyncio.run(in_process_manager.init_standalone_pool())
+    assert not in_process_manager._pools
+    assert not in_process_manager._reserved_ranks

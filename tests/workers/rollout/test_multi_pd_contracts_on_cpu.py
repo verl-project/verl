@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Production-method contracts for single-node multi-PD; no device or Ray startup."""
+"""Production-method contracts for vLLM multi-PD; no device or Ray startup."""
 
 import asyncio
 import copy
@@ -100,8 +100,11 @@ class _ConfigOwner:
         self.config = config
 
 
-@pytest.mark.parametrize("shape", [(1, 3, 4, 4), (2, 2, 4, 4), (2, 3, 2, 4), (3, 1, 2, 2)])
-def test_trainer_actor_and_receiver_ipc_mapping_match_launch_for_every_rank(monkeypatch, shape):
+@pytest.mark.parametrize(
+    "shape,width",
+    [((1, 3, 4, 4), 16), ((2, 2, 4, 4), 16), ((2, 3, 2, 4), 16), ((3, 1, 2, 2), 8), ((2, 4, 4, 2), 8)],
+)
+def test_trainer_actor_and_receiver_ipc_mapping_match_launch_for_every_rank(monkeypatch, shape, width):
     np, nd, ptp, dtp = shape
     footprint = np * ptp + nd * dtp
     lookup = Mock(side_effect=lambda name: name)
@@ -132,10 +135,10 @@ def test_trainer_actor_and_receiver_ipc_mapping_match_launch_for_every_rank(monk
         ),
     )
     config.get = lambda key, default=None: getattr(config, key, default)
-    monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "16")
+    monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", str(width))
     monkeypatch.setenv("VERL_RAY_JOB_ID", "job")
     for replica_rank in range(2):
-        replica, spawned = _metrics_pd_replica(replica_rank, "npu", "mooncake", *shape)
+        replica, spawned = _metrics_pd_replica(replica_rank, "npu", "mooncake", *shape, width=width)
         asyncio.run(replica.launch_servers())
         for options, _ in spawned:
             offset = options["zmq_base_trainer_rank"]
@@ -178,7 +181,8 @@ def test_replica_initialization_counts_all_prefill_workers(np, nd, ptp, dtp, exp
     replica = cls(0, config, None, gpus_per_node=16)
     assert replica.world_size == expected
     assert replica.nnodes == 1
-    with pytest.raises(NotImplementedError, match="single-node only"):
+    cls._is_ascend_platform = staticmethod(lambda: True)
+    with pytest.raises(ValueError, match="whole nodes"):
         cls(0, config, None, gpus_per_node=expected - 1)
     config.data_parallel_size = 2
     with pytest.raises(NotImplementedError, match="data_parallel_size=1"):
@@ -445,7 +449,7 @@ class _RoleConfig:
     kv_cache_pool: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(enabled=False))
 
 
-def _spawn_role_configs(config, mooncake_bootstrap_port=40000, role_tps=(2, 2)):
+def _spawn_role_configs(config, mooncake_bootstrap_port=40000, role_tps=(2, 2), nnodes=1):
     """Capture both roles' actor configs without starting Ray or vLLM."""
     spawn = _load_functions(
         REPLICA,
@@ -468,6 +472,7 @@ def _spawn_role_configs(config, mooncake_bootstrap_port=40000, role_tps=(2, 2)):
         rollout_mode=None,
         replica_rank=0,
         gpus_per_replica_node=16,
+        nnodes=nnodes,
     )
     outputs = []
     for (role, offset), tp in zip((("prefill", 0), ("decode", 4)), role_tps, strict=True):
@@ -567,3 +572,65 @@ def test_explicit_role_memory_takes_priority_over_engine_kwargs(role, memory, ke
     assert other.gpu_memory_utilization == 0.5
     assert other.engine_kwargs["vllm"] == {key: 0.8, "max_num_seqs": 32}
     assert config.engine_kwargs == {"vllm": {key: 0.8, "max_num_seqs": 32}}
+
+
+@pytest.mark.parametrize("width", [8, 4])
+def test_multihost_2p4d_keeps_tp_local_and_connects_every_decode(width):
+    replica, spawned = _metrics_pd_replica(0, "npu", "mooncake", 2, 4, 4, 2, width=width)
+    asyncio.run(replica.launch_servers())
+    assert len(spawned) == 6
+    assert len(replica.reserve_on_worker.call_args_list) == 16 // width
+    for i, call in enumerate(replica.reserve_on_worker.call_args_list):
+        assert call.args[0] is replica.workers[i * width]
+        sizes = ([5] * (width // 4), []) if i * width < 8 else ([], [3] * (width // 2))
+        assert call.args[2:] == (f"10.0.0.{i + 1}", True, *sizes)
+    for (opts, server), start in zip(spawned, [0, 4, 8, 10, 12, 14], strict=True):
+        node, local = divmod(start, width)
+        assert opts["node_id"] == f"node-{node}"
+        assert opts["side_channel_host"] == f"10.0.0.{node + 1}"
+        assert opts["zmq_base_trainer_rank"] == start
+        tp = 4 if start < 8 else 2
+        assert opts["cuda_visible_devices"] == ",".join(str(j) for j in range(local, local + tp))
+        assert opts["workers"] == replica.workers[start : start + tp]
+        assert opts["kv_transfer_config"]["kv_port"] == 30000 + (local // tp) * (tp + 1)
+        assert opts["kv_transfer_config"]["kv_connector"] == "MooncakeConnectorV2"
+        if start < 8:
+            assert server.set_pd_peer.remote.await_args.kwargs["decode_peers"] == replica._decode_servers
+    assert [s for _, s in replica.get_request_server_endpoints()] == replica._prefill_servers
+    assert len(replica.get_metrics_server_endpoints()) == 6
+
+
+@pytest.mark.parametrize(
+    "host,ip,duplicate_device",
+    [
+        ("node-0", "10.0.0.2", False),
+        ("node-1", "10.0.0.1", False),
+        ("node-1", "127.0.0.1", False),
+        ("node-1", "10.0.0.2", True),
+    ],
+)
+def test_reject_invalid_multihost_placement_before_spawn(host, ip, duplicate_device):
+    replica, spawned = _metrics_pd_replica(0, "npu", "mooncake", 1, 2, 2, 1, width=2)
+    for i, worker in enumerate(replica.workers[2:]):
+        worker.__ray_call__ = _remote(lambda fn, i=i: (host, "0" if duplicate_device else str(i), ip))
+    with pytest.raises(ValueError, match="Multi-node PD"):
+        asyncio.run(replica.launch_servers())
+    assert not spawned
+
+
+def test_multihost_environment_pins_each_engine_to_its_own_host_and_devices():
+    cfg = _RoleConfig(
+        disaggregation=SimpleNamespace(
+            prefill_gpu_memory_utilization=None,
+            decode_gpu_memory_utilization=None,
+            prefill_engine_kwargs={},
+            decode_engine_kwargs={},
+        ),
+        engine_kwargs={},
+    )
+    _, actor = _spawn_role_configs(cfg, mooncake_bootstrap_port=None, nnodes=2)
+    for call in actor.options.call_args_list:
+        env = call.kwargs["runtime_env"]["env_vars"]
+        assert env["VLLM_HOST_IP"] == env["VLLM_NIXL_SIDE_CHANNEL_HOST"]
+        assert env["ASCEND_RT_VISIBLE_DEVICES"] == "0,1"
+        assert "VLLM_MOONCAKE_BOOTSTRAP_PORT" not in env
