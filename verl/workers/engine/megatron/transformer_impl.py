@@ -486,7 +486,10 @@ class MegatronEngine(BaseEngine):
 
         if self.engine_config.use_dist_checkpointing:
             load_mcore_dist_weights(
-                module, self.engine_config.dist_checkpointing_path, is_value_model=self.is_value_model
+                module,
+                self.engine_config.dist_checkpointing_path,
+                is_value_model=self.is_value_model,
+                prefix=self.engine_config.dist_checkpointing_prefix,
             )
         else:
             allowed_mismatched_params = ["output_layer.weight"] if self.is_value_model else []

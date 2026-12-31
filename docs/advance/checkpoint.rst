@@ -219,6 +219,10 @@ Megatron model weights are controlled by two booleans on
 - **``use_dist_checkpointing``** -- when ``True``, Megatron ``dist_checkpointing`` shards for the
   ``model`` slot are written/read under ``global_step_${i}/${role}/model/dist_ckpt/``.
 
+  If the keys in the checkpoint at ``dist_checkpointing_path`` carry a prefix, set
+  ``dist_checkpointing_prefix``, e.g. ``'module.'`` for NeMo 2 checkpoints. The prefix applies only to
+  loading the initial weights, not to the checkpoints verl saves and resumes from.
+
 The two flags are **independent**: both may be ``True`` to persist resume-friendly shards **and**
 an HF tree in the same step. Setting ``use_mbridge=False`` disables HF export/load via megatron-bridge;
 ``use_dist_checkpointing=False`` disables Megatron model shards for the ``model`` slot (unless
@@ -277,8 +281,9 @@ Recommended Configurations
   directly by HuggingFace Transformers without any further conversion step.
 - **HuggingFace-only export**: ``save_contents=['hf_model']`` (megatron-bridge required). Useful when
   you only need a deployable HF checkpoint and not a resumable training state.
-- **Pure Megatron sharded model**: ``use_mbridge=False`` and ``use_dist_checkpointing=True``
-  with ``save_contents=['model', 'optimizer', 'extra']``. The model goes into ``model/dist_ckpt/``.
+- **Megatron sharded model only**: ``use_dist_checkpointing=True`` with
+  ``save_contents=['model', 'optimizer', 'extra']``. The model goes into ``model/dist_ckpt/``.
+  Keep ``use_mbridge=True``: the Megatron engine needs the bridge to build the model.
   You can later run ``python -m verl.model_merger merge --backend megatron ...`` (see below) to
   produce an HF checkpoint.
 
