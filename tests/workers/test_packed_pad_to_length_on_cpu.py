@@ -38,6 +38,9 @@ import pytest
 import torch
 from tensordict import TensorDict
 
+# Stubbed only for the imports below: a stub left in sys.modules makes a later
+# pytest.importorskip("veomni...") think VeOmni is installed.
+_stubbed = []
 for _mod in (
     "veomni",
     "veomni.arguments",
@@ -52,13 +55,18 @@ for _mod in (
     "veomni.utils.moe_router_replay",
     "veomni.utils.seqlen_pos_transform_utils",
 ):
-    sys.modules.setdefault(_mod, MagicMock())
+    if _mod not in sys.modules:
+        sys.modules[_mod] = MagicMock()
+        _stubbed.append(_mod)
 
 
 from verl.utils.dataset.dataset_utils import DatasetPadMode  # noqa: E402
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead  # noqa: E402
 from verl.workers.engine.utils import pad_packed_inputs  # noqa: E402
 from verl.workers.engine.veomni.transformer_impl import VeOmniEngineWithLMHead  # noqa: E402
+
+for _mod in _stubbed:
+    del sys.modules[_mod]
 
 ENGINE_CLASSES = pytest.mark.parametrize(
     "engine_cls",

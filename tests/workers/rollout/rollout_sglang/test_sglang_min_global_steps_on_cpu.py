@@ -99,6 +99,7 @@ def _make_server(server_module, *, mode: str = "reset", on_generate=None):
     server = object.__new__(server_module.SGLangHttpServer)
     server.node_rank = 0
     server._disaggregation_role = "null"
+    server._deterministic_sampling = False
     server._default_stop_token_ids = ()
     server._topk_budget_warnings = set()
     server._topk_coverage_warnings = set()

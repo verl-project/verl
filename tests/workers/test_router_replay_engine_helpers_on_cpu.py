@@ -53,9 +53,11 @@ from tensordict import TensorDict
 # attribute on access, so a single stub per submodule is enough to let
 # the import succeed in environments without VeOmni installed (which is
 # the standard verl CPU-unit-tests image — VeOmni is only present in
-# the e2e_*.yml workflows). On environments where VeOmni IS installed,
-# ``setdefault`` is a no-op and the real package is used.
+# the e2e_*.yml workflows). The stubs are removed again after the imports
+# below: one left in sys.modules makes a later
+# ``pytest.importorskip("veomni...")`` think VeOmni is installed.
 
+_stubbed = []
 for _mod in (
     "veomni",
     "veomni.arguments",
@@ -70,12 +72,17 @@ for _mod in (
     "veomni.utils.moe_router_replay",
     "veomni.utils.seqlen_pos_transform_utils",
 ):
-    sys.modules.setdefault(_mod, MagicMock())
+    if _mod not in sys.modules:
+        sys.modules[_mod] = MagicMock()
+        _stubbed.append(_mod)
 
 
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead  # noqa: E402
 from verl.workers.engine.veomni.transformer_impl import VeOmniEngineWithLMHead  # noqa: E402
 from verl.workers.engine.veomni.utils.router_replay import VeOmniRouterReplay  # noqa: E402
+
+for _mod in _stubbed:
+    del sys.modules[_mod]
 
 # ----------------------------------------------------------------- helpers
 
