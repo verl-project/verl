@@ -47,7 +47,7 @@ from transformers import AutoProcessor, AutoTokenizer
 
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.protocol import DataProto
-from verl.trainer.distillation import is_distillation_enabled
+from verl.trainer.distillation import is_distillation_enabled, is_fused_teacher_enabled
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.distributed.ray_utils import auto_await, get_event_loop
 from verl.utils.logger.rollout_trace import (
@@ -598,8 +598,10 @@ class AgentLoopWorker:
         self.hf_model_type: str | None = hf_model_type if isinstance(hf_model_type, str) else None
         self.mm_processor_kwargs = config.data.get("mm_processor_kwargs", {})
 
-        # Online policy distillation
-        self.distillation_enabled = is_distillation_enabled(config.distillation)
+        # Trainer-colocated teachers score the completed batch in PPOTrainer.
+        self.distillation_enabled = is_distillation_enabled(config.distillation) and not is_fused_teacher_enabled(
+            config.distillation
+        )
         if self.distillation_enabled:
             from verl.experimental.teacher_loop.teacher_manager import AsyncTeacherLLMServerManager
 

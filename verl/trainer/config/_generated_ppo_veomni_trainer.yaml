@@ -979,6 +979,8 @@ algorithm:
 distillation:
   _target_: verl.workers.config.DistillationConfig
   enabled: false
+  teacher_execution: rollout
+  nonrouter: false
   distillation_loss:
     _target_: verl.workers.config.DistillationLossConfig
     loss_mode: k3
@@ -1025,6 +1027,7 @@ distillation:
         prompt_length: ${oc.select:actor_rollout_ref.rollout.prompt_length}
         response_length: ${oc.select:actor_rollout_ref.rollout.response_length}
         temperature: ${oc.select:actor_rollout_ref.rollout.temperature}
+      trainer_parallelism: null
   teacher_key: data_source
 transfer_queue:
   enable: false

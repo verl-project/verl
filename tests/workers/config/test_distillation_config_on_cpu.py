@@ -121,3 +121,61 @@ def test_policy_gradient_k1_aliases_use_signed_log_ratio(loss_mode, student_prob
     output = {"log_probs": torch.stack([student_log_prob, padding])}
     loss, _ = distillation_loss(actor, config, output, data)
     torch.testing.assert_close(loss, student_log_prob - teacher_log_prob)
+
+
+def test_trainer_teachers_use_independent_layouts_without_inference():
+    config = DistillationConfig(
+        enabled=True,
+        teacher_execution="trainer",
+        nonrouter=True,
+        teacher_models={
+            "teacher_model": DistillationTeacherModelConfig(),
+            "dense": {"key": "math", "model_path": "dense"},
+            "moe": {
+                "key": "code",
+                "model_path": "moe",
+                "trainer_parallelism": {"expert_model_parallel_size": 4},
+            },
+        },
+        distillation_loss=DistillationLossConfig(loss_mode="k1", use_policy_gradient=True),
+    )
+
+    assert set(config.teacher_models) == {"math", "code"}
+    assert all(t.num_replicas == 0 for t in config.teacher_models.values())
+    assert config.teacher_models["math"].trainer_parallelism is None
+    assert config.teacher_models["code"].trainer_parallelism.expert_model_parallel_size == 4
+
+
+def test_single_named_trainer_teacher_needs_no_route():
+    config = DistillationConfig(
+        enabled=True,
+        teacher_execution="trainer",
+        nonrouter=True,
+        teacher_models={"teacher_model": DistillationTeacherModelConfig(), "dense": {"model_path": "t"}},
+    )
+    assert config.teacher_models["default"].model_path == "t"
+
+
+def test_default_rollout_retains_inference_config():
+    teacher = DistillationTeacherModelConfig(model_path="t")
+    assert isinstance(teacher.inference, RolloutConfig)
+    assert teacher.per_replica_world_size == teacher.inference.tensor_model_parallel_size
+
+
+@pytest.mark.parametrize(
+    "nonrouter,loss_mode,message",
+    [
+        (False, "k3", "nonrouter=True"),
+        (True, "forward_kl_topk", "sampled-token"),
+        (True, "forward_kl_topk_tail", "sampled-token"),
+    ],
+)
+def test_trainer_rejects_unsupported_scoring(nonrouter, loss_mode, message):
+    with pytest.raises(NotImplementedError, match=message):
+        DistillationConfig(
+            enabled=True,
+            teacher_execution="trainer",
+            nonrouter=nonrouter,
+            teacher_models={"teacher_model": DistillationTeacherModelConfig(model_path="teacher")},
+            distillation_loss=DistillationLossConfig(loss_mode=loss_mode, log_prob_min_clamp=None),
+        )

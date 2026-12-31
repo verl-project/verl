@@ -623,3 +623,56 @@ def test_reserve_resource_pools_reserves_a_shared_pool_once():
     trainer._reserve_resource_pools()
 
     assert reservations == ["global_pool"]
+
+
+def test_fused_teachers_do_not_reserve_a_teacher_pool():
+    trainer, reservations = _trainer_with_pools(reward_model=False, teacher=True)
+    trainer.config.distillation = {"enabled": True, "teacher_execution": "trainer"}
+    trainer._reserve_resource_pools()
+    assert reservations == ["global_pool"]
+
+
+@pytest.mark.parametrize("single,omit_last", [(False, False), (True, False), (False, True)])
+def test_fused_teacher_scores_follow_original_keys(tq_init, partition_id, single, omit_last):
+    """Each role pads and reorders independently. Only real rows may reach the actor."""
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.tokenizer = SimpleNamespace(eos_token_id=1)
+    trainer.config = OmegaConf.create(
+        {"actor_rollout_ref": {"teacher": {"log_prob_use_dynamic_bsz": False, "log_prob_micro_batch_size_per_gpu": 1}}}
+    )
+    trainer.distillation_config = SimpleNamespace(teacher_key="source")
+    keys = ["s_0_0", "s_1_0", "s_2_0"]
+    tags = [{"seq_len": n} for n in (2, 7, 4)]
+    batch = KVBatchMeta(keys=keys, tags=tags, partition_id=partition_id, extra_info={"compute_loss": True})
+    samples = [{"input_ids": torch.arange(tag["seq_len"])} for tag in tags]
+    if not single:
+        for sample, source in zip(samples, ["b", "a", "b"], strict=True):
+            sample["source"] = source
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(samples), tags=tags)
+
+    def teacher(dp_size, offset):
+        def score(view):
+            assert len(view) == (4 if dp_size == 2 else 3)
+            assert view.extra_info["compute_loss"] is False and view.extra_info["temperature"] == 1.0
+            rows = []
+            for key, tag in zip(view.keys, view.tags, strict=True):
+                value = -1 if tag.get("is_padding") else offset + keys.index(key)
+                rows.append({"log_probs": torch.full((tag["seq_len"] - omit_last,), float(value))})
+            tq.kv_batch_put(keys=view.keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(rows))
+            return view
+
+        dispatch = [DispatchInfo(dp_rank=rank % dp_size, is_mp_src=rank < dp_size) for rank in range(2)]
+        return SimpleNamespace(_dispatch_info={"teacher": dispatch}, compute_teacher_log_prob=score)
+
+    trainer.teacher_roles = {"a": teacher(2, 10)}
+    if not single:
+        trainer.teacher_roles["b"] = teacher(1, 20)
+    trainer._compute_fused_teacher_log_probs(batch)
+    assert batch.keys == keys and batch.extra_info == {"compute_loss": True}
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["teacher_logprobs"])
+    expected = [10, 11, 12] if single else [20, 11, 22]
+    for score, tag, value in zip(data["teacher_logprobs"].unbind(), tags, expected, strict=True):
+        target = torch.full((tag["seq_len"], 1), float(value))
+        if omit_last:
+            target[-1] = 0
+        torch.testing.assert_close(score, target)

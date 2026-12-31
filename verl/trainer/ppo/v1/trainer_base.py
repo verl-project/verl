@@ -49,7 +49,7 @@ from verl.single_controller.ray import (
     ResourcePoolManager,
     create_colocated_worker_cls,
 )
-from verl.trainer.distillation import is_distillation_enabled
+from verl.trainer.distillation import is_distillation_enabled, is_fused_teacher_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
 from verl.trainer.ppo.core_algos import agg_loss
@@ -107,7 +107,12 @@ from verl.utils.tensor.seqlen_balancing import (
     log_seqlen_unbalance,
 )
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
-from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
+from verl.workers.engine_workers import (
+    ActorRolloutRefWorker,
+    FusedTeacherWorker,
+    TrainingWorker,
+    TrainingWorkerConfig,
+)
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
 
@@ -227,6 +232,10 @@ class PPOTrainer(ABC):
             if not initialized:
                 self.close_dataloaders()
 
+    @property
+    def _use_fused_teachers(self) -> bool:
+        return is_fused_teacher_enabled(self.config.get("distillation"))
+
     def _setup(self):
         self.init_tokenizer()
         self._init_dataloader()
@@ -299,6 +308,28 @@ class PPOTrainer(ABC):
             critic_cls = RayClassWithInitArgs(cls=self.role_worker_mapping[Role.Critic], config=worker_cfg)
             self.resource_pool_to_cls[resource_pool][str(Role.Critic)] = critic_cls
 
+        # Each teacher is a role in the actor's WorkerDict. Numeric prefixes keep
+        # arbitrary dataset keys out of Ray method names.
+        self.distillation_config: DistillationConfig | None = (
+            omega_conf_to_dataclass(self.config.distillation) if self.use_teacher_policy else None
+        )
+        teacher_roles = {}
+        if self._use_fused_teachers:
+            actor = self.config.actor_rollout_ref.actor
+            if actor.strategy != "megatron" or not actor.megatron.param_offload:
+                raise ValueError("Fused OPD requires a Megatron actor with param_offload=True.")
+            if self.config.actor_rollout_ref.get("teacher") is None:
+                raise ValueError("Fused OPD requires +ref@actor_rollout_ref.teacher=megatron_ref.")
+            teacher_cls = ray.remote(FusedTeacherWorker)
+            for i, (key, teacher) in enumerate(self.distillation_config.teacher_models.items()):
+                role = f"{Role.TeacherModel}:{i}"
+                teacher_roles[key] = role
+                self.resource_pool_to_cls[actor_rollout_resource_pool][role] = RayClassWithInitArgs(
+                    cls=teacher_cls,
+                    config=self.config.actor_rollout_ref,
+                    teacher_config=teacher,
+                )
+
         # 3. create worker group for actor rollout and critic
         all_wg = {}
         wg_kwargs = {}  # Setting up kwargs for RayWorkerGroup
@@ -350,6 +381,12 @@ class PPOTrainer(ABC):
         self.actor_rollout_wg.init_model()
         logger.info("actor and ref model engine initialized")
 
+        # Each role uses the same Ray handles and a separate dispatch cache.
+        # All ranks must create the Lite communication groups in the same order.
+        self.teacher_roles = {key: all_wg[role] for key, role in teacher_roles.items()}
+        for teacher in self.teacher_roles.values():
+            teacher.init_model()
+
         if self.use_reference_policy and not self.ref_in_actor:
             if actor_role == Role.Actor:
                 self.ref_policy_wg = all_wg[str(Role.RefPolicy)]
@@ -371,17 +408,13 @@ class PPOTrainer(ABC):
         )
         logger.info("reward loop manager initialized")
 
-        # 8. initialize teacher loop manager
-        if self.use_teacher_policy:
-            teacher_resource_pool = self.resource_pool_manager.get_resource_pool(Role.TeacherModel)
+        # 8. Only rollout-served teachers need an inference manager.
+        self.teacher_model_manager = None
+        if self.use_teacher_policy and not self._use_fused_teachers:
             self.teacher_model_manager = MultiTeacherModelManager(
                 config=self.config,
-                resource_pool=teacher_resource_pool,
+                resource_pool=self.resource_pool_manager.get_resource_pool(Role.TeacherModel),
             )
-            self.distillation_config: DistillationConfig = omega_conf_to_dataclass(self.config.distillation)
-        else:
-            self.teacher_model_manager = None
-            self.distillation_config = None
 
         # 9. start the pools that need neither the hybrid pool nor the checkpoint
         pending_pools += self._start_pools_before_checkpoint()
@@ -448,7 +481,7 @@ class PPOTrainer(ABC):
         in_use = {pool for pool, class_dict in self.resource_pool_to_cls.items() if class_dict}
         if self.config.reward.reward_model.enable:
             in_use.add(self.resource_pool_manager.get_resource_pool(Role.RewardModel))
-        if self.use_teacher_policy:
+        if self.use_teacher_policy and not self._use_fused_teachers:
             in_use.add(self.resource_pool_manager.get_resource_pool(Role.TeacherModel))
         return [pool for pool in self.resource_pool_manager.resource_pool_dict.values() if pool in in_use]
 
@@ -486,7 +519,7 @@ class PPOTrainer(ABC):
         Returns:
             dict[str, LLMServerClient]: The teacher server clients.
         """
-        return self.teacher_model_manager.get_client() if self.use_teacher_policy else None
+        return self.teacher_model_manager.get_client() if self.teacher_model_manager is not None else None
 
     def get_reward_handles(self) -> list[ray.actor.ActorHandle]:
         """Get the handles of reward loop workers."""
@@ -732,6 +765,10 @@ class PPOTrainer(ABC):
                 batch = self._compute_reward_colocate(batch, metrics=metrics)
 
         # Keep the real trajectory order throughout the step. Each RPC plans its own view.
+        if self._use_fused_teachers:
+            with marked_timer("teacher_scoring", timing_raw, color="purple"):
+                self._compute_fused_teacher_log_probs(batch)
+
         # 3. compute old_log_prob
         with marked_timer("old_log_prob", timing_raw, color="blue"):
             batch = self._compute_old_log_prob(batch, metrics=metrics)
@@ -1017,7 +1054,7 @@ class PPOTrainer(ABC):
             self.mapping[Role.RewardModel] = "global_pool"
 
         distillation_config = config.get("distillation")
-        if is_distillation_enabled(distillation_config):
+        if is_distillation_enabled(distillation_config) and not self._use_fused_teachers:
             if distillation_config.n_gpus_per_node <= 0:
                 raise ValueError("config.distillation.n_gpus_per_node must be greater than 0")
             if distillation_config.nnodes <= 0:
@@ -1667,13 +1704,14 @@ class PPOTrainer(ABC):
             dynamic = critic.use_dynamic_bsz
             size = _critic_infer_micro_batch_size(critic)
         else:
-            cfg = roles.rollout if mesh_name == "actor" else roles.ref
+            cfg = roles.rollout if mesh_name == "actor" else role_config
             dynamic = cfg.log_prob_use_dynamic_bsz
             size = cfg.get("log_prob_micro_batch_size_per_gpu")
         if not dynamic and (not size or size < 1):
             raise ValueError(f"Static batching on {mesh_name} requires a positive micro-batch size per GPU")
 
-        mesh = role_config.get("megatron")
+        # Lite teachers use their own layout and currently require VPP=1.
+        mesh = None if mesh_name == "teacher" else role_config.get("megatron")
         divisor = 1
         if (
             mesh
@@ -1841,6 +1879,59 @@ class PPOTrainer(ABC):
             for dispatch_batch in batches:
                 append_to_dict(output, train(dispatch_batch)["metrics"])
         return output
+
+    def _compute_fused_teacher_log_probs(self, batch: KVBatchMeta) -> None:
+        """Score the whole batch with each teacher and keep one log-prob row per trajectory."""
+        field = self.distillation_config.teacher_key
+        if len(self.teacher_roles) == 1:
+            routes = [next(iter(self.teacher_roles))] * len(batch)
+        else:
+            data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=[field])
+            routes = [tu.unwrap_non_tensor_data(value) for value in data[field]]
+            for key in routes:
+                if key not in self.teacher_roles:
+                    raise ValueError(f"No fused teacher matches {field}={key!r}.")
+
+        # Each RPC balances and pads against its own DP mesh. Read the selected
+        # rows in original key order before the next teacher overwrites log_probs.
+        metadata = {
+            "calculate_entropy": False,
+            "compute_loss": False,
+            "disable_auto_offload": False,
+            "temperature": 1.0,
+        }
+        selected = {}
+        for key, teacher in self.teacher_roles.items():
+            with closing(
+                self._balanced_batches(batch, worker_group=teacher, mesh_name="teacher", extra_info=metadata)
+            ) as batches:
+                dispatch = next(batches)
+                output = teacher.compute_teacher_log_prob(dispatch)
+                assert len(output) == len(dispatch)
+
+            indices = [i for i, route in enumerate(routes) if route == key]
+            if not indices:
+                continue
+            result = tq.kv_batch_get(
+                keys=[batch.keys[i] for i in indices], partition_id=batch.partition_id, select_fields=["log_probs"]
+            )
+            for i, row in zip(indices, result["log_probs"].unbind(), strict=True):
+                # Keep the candidate axis even for a response of length one.
+                if row.ndim == 1:
+                    row = row.unsqueeze(-1)
+                length = batch.tags[i]["seq_len"]
+                if row.shape == (length - 1, 1):
+                    row = torch.cat([row, row.new_zeros((1, 1))])
+                if row.shape != (length, 1):
+                    raise ValueError(f"Teacher {key!r} expected [{length}, 1] log-probs, got {tuple(row.shape)}.")
+                selected[i] = row.float().clone()
+
+        scores = torch.nested.as_nested_tensor([selected[i] for i in range(len(batch))], layout=torch.jagged)
+        tq.kv_batch_put(
+            keys=batch.keys,
+            partition_id=batch.partition_id,
+            fields=TensorDict({"teacher_logprobs": scores}, batch_size=len(batch)),
+        )
 
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the old log prob of the batch."""

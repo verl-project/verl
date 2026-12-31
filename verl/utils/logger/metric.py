@@ -80,6 +80,8 @@ class Metric:
         aggregation: The aggregation method to use. Can be a string ("mean", "sum", "min", "max")
             or an AggregationType enum value.
         value: Optional initial value(s) to add. Can be a single numeric value or a list of values.
+        allow_uneven: For descriptive statistics, pool available observations
+            across ranks even when some micro-batches have no valid tokens.
 
     Example:
         >>> metric = Metric(aggregation="mean", value=1.0)
@@ -89,13 +91,22 @@ class Metric:
         2.0
     """
 
-    def __init__(self, aggregation: str | AggregationType, value: Optional[Numeric | list[Numeric]] = None) -> None:
+    def __init__(
+        self,
+        aggregation: str | AggregationType,
+        value: Optional[Numeric | list[Numeric]] = None,
+        *,
+        allow_uneven: bool = False,
+    ) -> None:
         if isinstance(aggregation, str):
             self.aggregation = AggregationType(aggregation)
         else:
             self.aggregation = aggregation
         if not isinstance(self.aggregation, AggregationType):
             raise ValueError(f"Unsupported aggregation type: {aggregation}")
+        if allow_uneven and self.aggregation == AggregationType.SUM:
+            raise ValueError("SUM requires aligned micro-batches across DP ranks.")
+        self.allow_uneven = allow_uneven
         self.values = []
         if value is not None:
             self.append(value)
@@ -121,6 +132,8 @@ class Metric:
             self.append(value)
 
     def aggregate(self) -> float:
+        if self.allow_uneven and not self.values:
+            return 0.0
         return self._aggregate(self.values, self.aggregation)
 
     @classmethod
@@ -139,6 +152,11 @@ class Metric:
     def aggregate_dp(cls, metric_lists: list["Metric"]) -> float:
         if not metric_lists:
             raise ValueError("Cannot aggregate an empty list of metrics.")
+        if metric_lists[0].allow_uneven:
+            pooled = metric_lists[0].init_list()
+            for metric in metric_lists:
+                pooled.extend(metric)
+            return pooled.aggregate()
         value_lists = [ml.values for ml in metric_lists]
         if not all(len(ls) == len(value_lists[0]) for ls in value_lists):
             raise ValueError(
@@ -166,4 +184,4 @@ class Metric:
         }
 
     def init_list(self) -> "Metric":
-        return Metric(aggregation=self.aggregation)
+        return Metric(aggregation=self.aggregation, allow_uneven=self.allow_uneven)

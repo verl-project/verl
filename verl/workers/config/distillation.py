@@ -22,7 +22,12 @@ from verl.utils.misc.config import omega_conf_to_dataclass
 
 from .rollout import RolloutConfig
 
-__all__ = ["DistillationLossConfig", "DistillationTeacherModelConfig", "DistillationConfig"]
+__all__ = [
+    "DistillationLossConfig",
+    "DistillationTrainerParallelismConfig",
+    "DistillationTeacherModelConfig",
+    "DistillationConfig",
+]
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -148,6 +153,45 @@ class DistillationLossConfig(BaseConfig):
 
 
 @dataclass
+class DistillationTrainerParallelismConfig(BaseConfig):
+    """Static Lite teacher topology. Unset dimensions inherit the actor's Megatron layout."""
+
+    tensor_model_parallel_size: Optional[int] = None
+    pipeline_model_parallel_size: Optional[int] = None
+    context_parallel_size: Optional[int] = None
+    expert_model_parallel_size: Optional[int] = None
+    expert_tensor_parallel_size: Optional[int] = None
+    virtual_pipeline_model_parallel_size: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        for name, value in self.items():
+            if name.startswith("_") or value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer or None, got {value!r}.")
+
+    def resolve_lite(self, actor: BaseConfig, world_size: int) -> dict[str, int]:
+        """Validate both dense and expert rank layouts before creating any Lite groups."""
+
+        def dimension(name: str):
+            override = getattr(self, name)
+            return getattr(actor, name) if override is None else override
+
+        if dimension("virtual_pipeline_model_parallel_size") not in (None, 1):
+            raise ValueError("Trainer-colocated Lite teachers require VPP=1.")
+        tp = dimension("tensor_model_parallel_size")
+        pp = dimension("pipeline_model_parallel_size")
+        cp = dimension("context_parallel_size")
+        ep = dimension("expert_model_parallel_size")
+        etp = dimension("expert_tensor_parallel_size") or 1
+        if world_size % (tp * pp * cp):
+            raise ValueError(f"Teacher world size {world_size} must be divisible by TP*PP*CP ({tp}*{pp}*{cp}).")
+        if world_size % (etp * ep * pp):
+            raise ValueError(f"Teacher world size {world_size} must be divisible by ETP*EP*PP ({etp}*{ep}*{pp}).")
+        return dict(tp=tp, pp=pp, cp=cp, ep=ep, etp=etp, vpp=1)
+
+
+@dataclass
 class DistillationTeacherModelConfig(BaseConfig):
     """Configuration for on-policy distillation teacher.
 
@@ -155,14 +199,16 @@ class DistillationTeacherModelConfig(BaseConfig):
         Identifier to route examples to the teacher model in multi-teacher setting.
     model_path (str, optional):
         Model path for the teacher model. Can be a local path or a Hugging Face model
-    inference (RolloutConfig):
-        Rollout configuration for the teacher model inference during distillation.
+    inference (RolloutConfig, optional):
+        Inference settings required for rollout-served teachers.
     num_replicas (int):
         Number of inference replicas of this teacher to launch. Each replica occupies
         `per_replica_world_size` GPUs (= inference.data_parallel_size *
         inference.tensor_model_parallel_size * inference.pipeline_model_parallel_size),
         so the teacher's total GPU footprint is
         `num_replicas * per_replica_world_size`.
+    trainer_parallelism (DistillationTrainerParallelismConfig, optional):
+        Per-teacher overrides of the actor's Megatron layout in trainer mode.
     """
 
     _mutable_fields = BaseConfig._mutable_fields | {"num_replicas", "key"}
@@ -171,6 +217,13 @@ class DistillationTeacherModelConfig(BaseConfig):
     model_path: Optional[str] = None
     inference: RolloutConfig = field(default_factory=RolloutConfig)
     num_replicas: Optional[int] = 0
+    trainer_parallelism: Optional[DistillationTrainerParallelismConfig] = None
+
+    def __post_init__(self) -> None:
+        # Hydra can pass the optional nested config as a mapping.
+        layout = self.trainer_parallelism
+        if layout is not None and not isinstance(layout, DistillationTrainerParallelismConfig):
+            object.__setattr__(self, "trainer_parallelism", DistillationTrainerParallelismConfig(**layout))
 
     @property
     def per_replica_world_size(self) -> int:
@@ -257,7 +310,11 @@ class DistillationConfig(BaseConfig):
         Key to route examples to the appropriate teacher model in multi-teacher setups. Should correspond to a field in
         the data proto, e.g., data_source.
     distillation_loss (DistillationLossConfig):
-    Configuration for distillation loss settings.
+        Configuration for distillation loss settings.
+    teacher_execution (str):
+        Score on dedicated rollout servers or on the trainer ranks.
+    nonrouter (bool):
+        Have every trainer-colocated teacher score all rows before selecting by teacher_key.
 
     NOTE: The `teacher_model` entry is in the `teacher_models` dict by default.
     Since it is popped when other teacher entries are added, using `teacher_model` as
@@ -288,12 +345,24 @@ class DistillationConfig(BaseConfig):
     teacher_models: dict[str, DistillationTeacherModelConfig] = field(default_factory=dict)
     teacher_key: str = "data_source"
     distillation_loss: DistillationLossConfig = field(default_factory=DistillationLossConfig)
+    teacher_execution: str = "rollout"
+    nonrouter: bool = False
 
     def __post_init__(self):
         if not self.enabled:
             return
 
+        if self.teacher_execution not in {"rollout", "trainer"}:
+            raise ValueError(f"Expected teacher_execution='rollout' or 'trainer', got {self.teacher_execution!r}.")
+
         self.teacher_models = self._resolve_teacher_models()
+        if self.teacher_execution == "trainer":
+            if not self.nonrouter:
+                raise NotImplementedError("Trainer-colocated distillation requires distillation.nonrouter=True.")
+            if self.distillation_loss.loss_settings.use_topk:
+                raise NotImplementedError("Trainer-colocated distillation only supports sampled-token losses.")
+            return
+
         teacher_world_size_sum = 0
         for teacher_model in self.teacher_models.values():
             teacher_model.validate_and_prepare_for_distillation(
@@ -311,7 +380,10 @@ class DistillationConfig(BaseConfig):
 
     def _resolve_teacher_models(self) -> dict[str, DistillationTeacherModelConfig]:
         assert "teacher_model" in self.teacher_models
-        if len(self.teacher_models) == 1:
+        if len(self.teacher_models) > 1:
+            # Multiple teachers: remove default single teacher config
+            self.teacher_models.pop("teacher_model")
+        elif self.teacher_execution == "rollout":
             # Single teacher occupies the entire teacher resource pool.
             teacher_model = self.teacher_models["teacher_model"]
             inference = teacher_model.inference
@@ -328,14 +400,19 @@ class DistillationConfig(BaseConfig):
                 )
             teacher_model.num_replicas = pool_size // per_replica
             teacher_model.key = "default"
-        else:
-            # Multiple teachers: remove default single teacher config
-            self.teacher_models.pop("teacher_model")
 
         # Teacher models dict is keyed by teacher_key instead of YAML entry name
         teacher_models = {}
         for teacher_config in self.teacher_models.values():
-            teacher_config = omega_conf_to_dataclass(teacher_config, dataclass_type=DistillationTeacherModelConfig)
+            if self.teacher_execution == "trainer":
+                # Structured conversion would require the unused rollout inference.name.
+                if not isinstance(teacher_config, DistillationTeacherModelConfig):
+                    teacher_config = DistillationTeacherModelConfig(**teacher_config)
+                teacher_config.num_replicas = 0
+                if len(self.teacher_models) == 1 and teacher_config.key is None:
+                    teacher_config.key = "default"
+            else:
+                teacher_config = omega_conf_to_dataclass(teacher_config, dataclass_type=DistillationTeacherModelConfig)
             teacher_config.check_configured()
             if teacher_config.key in teacher_models:
                 raise ValueError(f"Duplicate teacher key {teacher_config.key} found in teacher models.")

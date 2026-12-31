@@ -170,9 +170,13 @@ Defaults below are the YAML defaults from
 
 Whether on-policy distillation is enabled. Default: `false`.
 
-When `true`, `main_ppo` allocates a separate teacher resource pool and spins up
-one or more teacher inference servers; the actor loss switches from `ppo_loss`
-to `distillation_ppo_loss`.
+When enabled, the actor uses `distillation_ppo_loss`.
+
+### `distillation.teacher_execution` (str)
+
+The default, `rollout`, runs teacher inference servers on a dedicated GPU pool.
+With `trainer`, [teachers share the actor's ranks](#trainer-colocated-teachers).
+This mode ignores the teacher pool size, `num_replicas`, and `inference` settings.
 
 ### `distillation.n_gpus_per_node` (int)
 
@@ -181,9 +185,9 @@ Number of GPUs per node in the teacher resource pool. Default: `8`.
 ### `distillation.nnodes` (int)
 
 Number of nodes in the teacher resource pool. Default: `0` (effectively
-disables the pool — must be set to `≥ 1` when `enabled=True`).
+disables the pool). Set it to at least `1` for rollout-served OPD.
 
-**Constraint:** the total teacher pool size (`n_gpus_per_node × nnodes`) must
+**Rollout constraint:** the total teacher pool size (`n_gpus_per_node × nnodes`) must
 exactly equal the sum of `(num_replicas × per_replica_world_size)` across all
 configured teachers, or `DistillationConfig.__post_init__` raises.
 
@@ -194,8 +198,7 @@ teacher in multi-teacher setups. Default: `"data_source"`.
 
 - **Single-teacher**: ignored (everything goes to the sole teacher).
 - **Multi-teacher**: the value of `sample[teacher_key]` must match the `key`
-  of one of the configured teachers, or
-  `AsyncTeacherLLMServerManager._resolve_teacher_key` raises.
+  of one of the configured teachers.
 
 ### `distillation.teacher_models` (dict)
 
@@ -385,7 +388,7 @@ Example scripts are available in `examples/on_policy_distillation_trainer`. This
 
 ### Quick start
 
-For single-teacher OPD, first enable distillation, allocate a teacher resource pool, and specify the teacher model and inference server settings:
+For rollout-served single-teacher OPD, first enable distillation, allocate a teacher resource pool, and specify the teacher model and inference server settings:
 
 ```yaml
 distillation:
@@ -553,7 +556,7 @@ When `use_task_rewards=false`, the PPO/GRPO task-reward loss is zeroed and the u
 
 ### Multi-teacher OPD
 
-Multiple teachers can be configured by adding one entry under `distillation.teacher_models` per teacher. Each teacher has a routing `key`, model path, replica count, and inference configuration.
+Multiple teachers can be configured by adding one entry under `distillation.teacher_models` per teacher. Each rollout-served teacher has a routing `key`, model path, replica count, and inference configuration.
 
 ```yaml
 distillation:
@@ -632,6 +635,67 @@ The `teacher_key` controls routing. It must name a top-level field on each sampl
 
 When routing by data source, enable data shuffling. Without shuffling, a dataset created by concatenating other datasets may activate only one teacher for long contiguous stretches. For example, if GSM8K examples are followed by Geo3K examples, then training will use only the GSM8K teacher for the first portion of the epoch and only the Geo3K teacher for the remaining portion.
 
+### Trainer-colocated teachers
+
+The V1 trainer can run frozen teachers in the actor's Ray worker processes.
+The actor keeps its Megatron-Core process groups. Each teacher has its own
+Megatron Lite `ParallelState` and can use a different architecture and parallel
+layout. Install the [Megatron Lite adapter](../advance/megatron_lite_backend.rst)
+on each trainer node. Check that Lite supports the teacher checkpoints and
+that all models share the same vocabulary, token IDs, and special token IDs.
+
+Use an adapter compatible with your verl checkout. The Lite preview pinned to
+verl `b9c513c4` uses older utility imports in `verl_mlite/engine/mlite_engine.py`.
+For that preview, update the imports before starting the trainer.
+
+| Old import | Current import |
+| --- | --- |
+| `from verl.utils import tensordict_utils` | `from verl.utils.tensor import tensordict_utils` |
+| `verl.utils.device` | `verl.utils.distributed.device` |
+| `verl.utils.memory_utils` | `verl.utils.profiler.memory_utils` |
+| `verl.utils.metric` | `verl.utils.logger.metric` |
+| `verl.workers.engine.utils` (for `enable_full_determinism`) | `verl.utils.distributed.determinism` |
+
+For a dense student on eight ranks, add these Hydra overrides to a V1
+`ppo_trainer` run. The dense teacher uses TP1/DP8 and the MoE teacher uses
+TP4/DP2 with four-way expert parallelism.
+
+```text
+model_engine=megatron
+transfer_queue.enable=true
++ref@actor_rollout_ref.teacher=megatron_ref
+actor_rollout_ref.actor.megatron.param_offload=true
+actor_rollout_ref.teacher.megatron.param_offload=true
+actor_rollout_ref.teacher.log_prob_use_dynamic_bsz=false
+actor_rollout_ref.teacher.log_prob_micro_batch_size_per_gpu=1
+distillation.enabled=true
+distillation.teacher_execution=trainer
+distillation.nonrouter=true
+distillation.distillation_loss.loss_mode=k1
+distillation.distillation_loss.use_policy_gradient=true
++distillation.teacher_models.dense.key=math
++distillation.teacher_models.dense.model_path=/checkpoints/dense
++distillation.teacher_models.dense.trainer_parallelism.tensor_model_parallel_size=1
++distillation.teacher_models.moe.key=code
++distillation.teacher_models.moe.model_path=/checkpoints/moe
++distillation.teacher_models.moe.trainer_parallelism.tensor_model_parallel_size=4
++distillation.teacher_models.moe.trainer_parallelism.expert_model_parallel_size=4
++distillation.teacher_models.moe.trainer_parallelism.expert_tensor_parallel_size=1
+```
+
+Each teacher inherits unspecified `trainer_parallelism` dimensions from
+`actor_rollout_ref.actor.megatron`. Unset expert tensor parallelism (ETP)
+defaults to 1 after inheritance. Use static context parallelism (CP) and
+VPP=1. Both `TP × PP × CP` and `ETP × EP × PP` must divide the trainer world
+size. The example assumes PP=CP=1.
+
+Trainer execution requires `nonrouter=true` and a sampled-token loss.
+Each teacher scores the full batch in turn and returns its weights to CPU.
+For each sample, the trainer selects the log-probabilities matching its
+`data_source` (`math` or `code` here) and writes them to TransferQueue.
+With one teacher, no selection field is needed. Use `rollout` for
+`forward_kl_topk` and `forward_kl_topk_tail`.
+
 ## Metrics
 
 OPD logs metrics under `actor/distillation/*`.
@@ -704,13 +768,13 @@ A useful technique for debugging modifications and additions to the distillation
 
 OPD has two components:
 
-1. **Teacher logprob computation** — runs on a dedicated teacher resource pool as part of the agent loop.
+1. **Teacher logprob computation** — runs in the agent loop or on the trainer ranks.
 2. **Student optimization** — runs on the train workers, the same actor workers
    that handle PPO/GRPO updates.
 
 ### Teacher logprob computation
 
-Teacher logprob computation is interleaved with rollouts inside the **Agent
+With `teacher_execution=rollout`, teacher scoring overlaps rollouts inside the **Agent
 Loop**. Each sample's teacher call fires as soon as its rollout finishes (no batch-wide barrier) so teacher work overlaps with the still-running
 rollouts on other samples.
 
@@ -784,8 +848,7 @@ rollouts on other samples.
 
 ### Student training
 
-Using the `DataProto` produced by the Agent Loop (rollouts + teacher logprobs in
-`teacher_logprobs`), the student step proceeds as follows.
+Both execution modes supply `teacher_logprobs` alongside the student rollouts.
 
 1. **Train entry.** `TrainingWorker.train_batch` invokes
    `self.engine.train_batch(data, loss_function=self.loss_fn)`. When
@@ -840,7 +903,7 @@ The returned scalar loss is what `engine.train_batch` backpropagates.
 - `verl/workers/engine_workers.py` — `ActorRolloutRefWorker.init_model`; binds `distillation_ppo_loss` as the actor's `loss_fn` when distillation is enabled
 - `verl/workers/engine/{fsdp,megatron}/transformer_impl.py` — training-engine forward steps; invoke `distillation_ppo_loss` first as a logits processor (top-$k$ modes) and again as the final loss
 - `verl/trainer/main_ppo.py` — passes the trainer’s teacher clients to `AgentLoopManagerTQ`
-- `verl/trainer/ppo/v1/trainer_base.py` — allocates `teacher_pool`, constructs `MultiTeacherModelManager`, and exposes teacher clients through `get_teacher_client()`
+- `verl/trainer/ppo/v1/trainer_base.py` — sets up rollout teacher clients or runs colocated teachers and selects their scores per sample
 - `verl/workers/rollout/llm_server.py` — `LLMServerClient` used for both student rollout and teacher logprob computation
 - `verl/workers/rollout/router.py` — pluggable router (`GlobalRequestLoadBalancer`, `get_router_handle`) selecting the backing server
 

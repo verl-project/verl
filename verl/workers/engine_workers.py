@@ -16,7 +16,7 @@ import functools
 import logging
 import os
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import partial
 from itertools import chain
@@ -49,13 +49,17 @@ from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config import (
     ActorConfig,
     DistillationConfig,
+    DistillationTeacherModelConfig,
+    DistillationTrainerParallelismConfig,
     HFModelConfig,
     McoreEngineConfig,
     MtpConfig,
+    OptimizerConfig,
     RolloutConfig,
     TrainingWorkerConfig,
 )
 from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.checkpoint_manager import BaseCheckpointManager
 from verl.workers.engine.fused_lm_head import resolve_and_validate_fused_backend
 from verl.workers.qat import dispatch_rollout_weight_quantizer
 from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
@@ -1027,3 +1031,128 @@ class DetachActorWorker(ActorRolloutRefWorker):
         """
         if hasattr(self, "cpu_saved_models") and n in self.cpu_saved_models:
             del self.cpu_saved_models[n]
+
+
+def _tokenizers_share_token_ids(student_tokenizer, teacher_tokenizer) -> bool:
+    """Return whether two tokenizers assign the same IDs to tokens and special roles."""
+    if student_tokenizer is None or teacher_tokenizer is None:
+        return False
+    special_id_fields = (
+        "bos_token_id",
+        "eos_token_id",
+        "unk_token_id",
+        "sep_token_id",
+        "pad_token_id",
+        "cls_token_id",
+        "mask_token_id",
+        "additional_special_tokens_ids",
+    )
+    return student_tokenizer.get_vocab() == teacher_tokenizer.get_vocab() and all(
+        getattr(student_tokenizer, field, None) == getattr(teacher_tokenizer, field, None)
+        for field in special_id_fields
+    )
+
+
+class FusedTeacherWorker(Worker):
+    """One frozen Lite teacher in the actor's WorkerDict, with a role-local dispatch mesh."""
+
+    def __init__(self, config: DictConfig, teacher_config: DistillationTeacherModelConfig):
+        super().__init__()
+        self.config = config
+        self.teacher_config = teacher_config
+
+    @staticmethod
+    @contextmanager
+    def _preserve_actor_state():
+        # Lite initialization and first forward can both consume RNG. The
+        # model constructor can also change process-wide attention settings.
+        actor_rng = BaseCheckpointManager.get_rng_state()
+        attention_keys = ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN")
+        actor_attention = {key: os.environ.get(key) for key in attention_keys}
+        try:
+            yield
+        finally:
+            for key, value in actor_attention.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            BaseCheckpointManager.load_rng_state(actor_rng)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def init_model(self):
+        with self._preserve_actor_state():
+            self.teacher = TrainingWorker(config=self._training_config())
+            self.teacher.reset()
+        self.set_dispatch_collect(mesh_name="teacher", **self.teacher.get_dispatch_collect())
+
+    def _training_config(self) -> TrainingWorkerConfig:
+        runtime = self.config.teacher
+        if runtime.strategy != "megatron" or not runtime.megatron.param_offload:
+            raise ValueError("Fused OPD requires a Megatron teacher with param_offload=True.")
+        if runtime.megatron.dynamic_context_parallel:
+            raise ValueError("Trainer-colocated Lite teachers require static context parallelism.")
+        limit_field = (
+            "log_prob_max_token_len_per_gpu"
+            if runtime.log_prob_use_dynamic_bsz
+            else "log_prob_micro_batch_size_per_gpu"
+        )
+        limit = runtime.get(limit_field)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"actor_rollout_ref.teacher.{limit_field} must be a positive integer.")
+
+        parallelism = self.teacher_config.trainer_parallelism or DistillationTrainerParallelismConfig()
+        layout = parallelism.resolve_lite(self.config.actor.megatron, self.world_size)
+
+        # Import only for fused OPD. Lite owns an explicit ParallelState per model
+        # and leaves the actor's process-global Megatron-Core groups intact.
+        try:
+            from verl_mlite.engine.config import MegatronLiteEngineConfig
+        except ModuleNotFoundError as exc:
+            if exc.name != "verl_mlite":
+                raise
+            raise ImportError(
+                "Trainer-colocated OPD requires the Megatron Lite adapter. "
+                "Install Megatron-LM/experimental/lite/examples/verl on each trainer node."
+            ) from exc
+
+        student = omega_conf_to_dataclass(self.config.model)
+        teacher = HFModelConfig(
+            path=self.teacher_config.model_path,
+            use_shm=student.use_shm,
+            trust_remote_code=student.trust_remote_code,
+            external_lib=student.external_lib,
+            enable_gradient_checkpointing=False,
+            use_remove_padding=True,  # Lite consumes packed THD inputs even for a padded actor.
+        )
+        student_text = getattr(student.hf_config, "text_config", student.hf_config)
+        teacher_text = getattr(teacher.hf_config, "text_config", teacher.hf_config)
+        if student_text.vocab_size != teacher_text.vocab_size or not _tokenizers_share_token_ids(
+            student.tokenizer, teacher.tokenizer
+        ):
+            raise ValueError(f"Teacher {self.teacher_config.key!r} must share the actor's vocabulary and special IDs.")
+
+        engine = MegatronLiteEngineConfig(
+            **layout,
+            forward_only=True,
+            param_offload=True,
+            use_dynamic_bsz=runtime.log_prob_use_dynamic_bsz,
+            infer_max_token_len_per_gpu=runtime.log_prob_max_token_len_per_gpu,
+            infer_micro_batch_size_per_gpu=runtime.log_prob_micro_batch_size_per_gpu,
+            seed=runtime.megatron.seed,
+            full_determinism=runtime.megatron.get("full_determinism", False),
+        )
+        logger.info("Fused teacher %s uses Lite layout %s", self.teacher_config.key, layout)
+        return TrainingWorkerConfig(
+            model_type=teacher.model_type,
+            model_config=teacher,
+            engine_config=engine,
+            # The adapter reads optimizer defaults even for a forward-only model.
+            optimizer_config=OptimizerConfig(),
+        )
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="teacher"))
+    def compute_teacher_log_prob(self, data: TensorDict) -> TensorDict | None:
+        """The engine's eval context loads and offloads this teacher for one batch."""
+        with self._preserve_actor_state():
+            return self.teacher.infer_batch(data=data)

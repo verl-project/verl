@@ -45,6 +45,11 @@ def is_distillation_enabled(config: Optional[DistillationConfig]) -> bool:
     return config.enabled
 
 
+def is_fused_teacher_enabled(config: Optional[DistillationConfig]) -> bool:
+    """Whether frozen teachers run on the actor ranks."""
+    return is_distillation_enabled(config) and getattr(config, "teacher_execution", "rollout") == "trainer"
+
+
 @dataclass
 class DistillationLossSettings(BaseConfig):
     """
@@ -113,12 +118,12 @@ def compute_distillation_loss_range(
 ) -> dict[str, Metric]:
     """Compute min and max distillation loss over valid response tokens."""
     if response_mask.is_nested:
-        distillation_losses_response = distillation_losses[response_mask.bool().to_padded_tensor(False)]
+        valid = distillation_losses[response_mask.bool().to_padded_tensor(False)]
     else:
-        distillation_losses_response = distillation_losses[response_mask.bool()]
+        valid = distillation_losses[response_mask.bool()]
     return {
-        "distillation/loss_min": Metric(AggregationType.MIN, distillation_losses_response.min()),
-        "distillation/loss_max": Metric(AggregationType.MAX, distillation_losses_response.max()),
+        "distillation/loss_min": Metric(AggregationType.MIN, valid.min() if valid.numel() else None, allow_uneven=True),
+        "distillation/loss_max": Metric(AggregationType.MAX, valid.max() if valid.numel() else None, allow_uneven=True),
     }
 
 
@@ -496,7 +501,7 @@ def compute_distillation_loss_reverse_kl_estimator(
         logprob=student_log_probs, ref_logprob=teacher_log_probs, kl_penalty=loss_config.loss_mode
     )
     # Since k1 can be negative, log the mean absolute loss.
-    metrics = {
-        "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
-    }
+    valid = distillation_losses[response_mask_bool]
+    abs_loss = valid.abs().mean() if valid.numel() else None
+    metrics = {"distillation/abs_loss": Metric(AggregationType.MEAN, abs_loss, allow_uneven=True)}
     return distillation_losses, metrics
