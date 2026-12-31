@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 from collections import defaultdict
 from types import SimpleNamespace
 
@@ -35,6 +36,8 @@ def _stub_methods(actor, **methods):
 
 def _async_stub():
     actor = object.__new__(StreamingDataloaderAsync)
+    actor.max_reward_failure_groups = 0
+    actor._reward_failures_since_batch = 0
     actor._validation_active = False
     return actor
 
@@ -391,7 +394,30 @@ def test_shutdown_cancels_running_coordinator_task():
     asyncio.run(run())
 
 
-def test_two_phase_init_reports_dataset_info_and_attaches_agent_loop_manager(monkeypatch):
+@pytest.mark.parametrize("limit", [0, 1])
+def test_custom_agent_loop_manager_requires_reward_failure_filtering_off(monkeypatch, limit):
+    class CustomManager(streaming_module.AgentLoopManagerTQ):
+        @classmethod
+        def create(cls, **kwargs):
+            return object.__new__(cls)
+
+    actor = _sync_stub()
+    agent = {"agent_loop_manager_class": "pkg.Custom"}
+    actor.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"agent": agent}}})
+    actor.max_reward_failure_groups = limit
+    actor.train_dataset_size = actor.steps_per_epoch = None
+    monkeypatch.setattr(streaming_module, "load_class_from_fqn", lambda *_args: CustomManager)
+
+    if limit:
+        with pytest.raises(ValueError, match="max_reward_failure_groups.*AgentLoopManagerTQ"):
+            actor.init_agent_loop_manager(llm_client="llm")
+    else:
+        actor.init_agent_loop_manager(llm_client="llm")
+        assert isinstance(actor.agent_loop_manager, CustomManager)
+
+
+@pytest.mark.parametrize("two_phase", [False, True])
+def test_init_reports_dataset_info_and_attaches_agent_loop_manager(monkeypatch, two_phase):
     config = OmegaConf.create(
         {
             "trainer": {
@@ -432,25 +458,23 @@ def test_two_phase_init_reports_dataset_info_and_attaches_agent_loop_manager(mon
     monkeypatch.setattr(streaming_module, "StatefulDataLoader", lambda **kwargs: kwargs)
     monkeypatch.setattr(streaming_module, "AgentLoopManagerTQ", _FakeManager)
 
-    actor = StreamingDataloader(config=config, tokenizer="tok", processor="proc")
-    assert actor.agent_loop_manager is None
-    assert actor.get_train_dataloader_info() == {"train_dataset_size": 14, "steps_per_epoch": 3}
-
-    info = actor.init_agent_loop_manager(
-        llm_client="llm",
-        teacher_client="teacher",
-        reward_loop_worker_handles=["rw"],
-    )
+    config.trainer.v1.sampler.max_reward_failure_groups = 1
+    config.trainer.v1.sampler.sync_refill_failed_groups = True
+    clients = {"llm_client": "llm", "teacher_client": "teacher", "reward_loop_worker_handles": ["rw"]}
+    if two_phase:
+        actor = StreamingDataloader(config=config, tokenizer="tok", processor="proc")
+        assert actor.agent_loop_manager is None
+        assert actor.get_train_dataloader_info() == {"train_dataset_size": 14, "steps_per_epoch": 3}
+        info = actor.init_agent_loop_manager(**clients)
+    else:
+        config.actor_rollout_ref.rollout.agent = {
+            "agent_loop_manager_class": "verl.trainer.ppo.v1.streaming_dataloader.AgentLoopManagerTQ"
+        }
+        actor = StreamingDataloader(config=config, tokenizer="tok", processor="proc", **clients)
+        info = actor.get_train_dataloader_info()
     assert info == {"train_dataset_size": 14, "steps_per_epoch": 3}
     assert isinstance(actor.agent_loop_manager, _FakeManager)
-    assert created_managers == [
-        {
-            "config": config,
-            "llm_client": "llm",
-            "teacher_client": "teacher",
-            "reward_loop_worker_handles": ["rw"],
-        }
-    ]
+    assert created_managers == [{"config": config, **clients}]
 
 
 def test_train_request_uses_one_poll_for_maintenance_and_fulfillment():
@@ -764,8 +788,11 @@ def test_async_checkpoint_saves_dataloader_and_transfer_queue(monkeypatch, tmp_p
     assert tq_saves == [(str(tmp_path / "transfer_queue"), {"global_steps": 7})]
 
 
-def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path, legacy):
     actor = _async_stub()
+    actor.max_reward_failure_groups = 2
+    actor._reward_failures_since_batch = 1
     loaded_states = []
     tq_loads = []
     actor.train_dataloader = SimpleNamespace(load_state_dict=loaded_states.append)
@@ -776,8 +803,14 @@ def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path
     actor._wakeup = SimpleNamespace(set=lambda: None)
     torch.save({"cursor": 5}, tmp_path / "data.pt")
     (tmp_path / "transfer_queue").mkdir()
+    metadata = {"global_steps": 4}
+    if not legacy:
+        metadata["reward_failures_since_batch"] = 2
+    (tmp_path / "transfer_queue" / "metadata.json").write_text(json.dumps({"user_metadata": metadata}))
 
     metrics = actor.load_checkpoint(str(tmp_path), global_steps=5)
+
+    assert actor._reward_failures_since_batch == (0 if legacy else 2)
 
     assert loaded_states == [{"cursor": 5}]
     assert tq_loads == [str(tmp_path / "transfer_queue")]
@@ -930,8 +963,10 @@ def test_load_checkpoint_clears_cached_replay_state(monkeypatch):
     actor._ensure_coordinator = lambda: None
     actor._wakeup = SimpleNamespace(set=lambda: None)
 
+    actor._reward_failures_since_batch = 1
     actor.load_checkpoint(None, global_steps=1)
 
+    assert actor._reward_failures_since_batch == 0
     assert actor.input_exhausted is False
     assert actor._dapo_classification_cache == {}
     assert actor._pending_metrics == {}

@@ -221,6 +221,14 @@ def test_filter_groups_discarded_surplus_samples_are_summed_across_iterations():
     assert agg.get_aggregated_metrics()["training/filter_groups/discarded_surplus_samples"] == pytest.approx(5.0)
 
 
+def test_reward_failure_evicted_samples_are_summed_across_iterations():
+    agg = MetricsAggregator()
+    key = "training/reward_failure/evicted_samples"
+    agg.add_step_metrics({key: 1}, sample_count=8)
+    agg.add_step_metrics({key: 3}, sample_count=8)
+    assert agg.get_aggregated_metrics()[key] == pytest.approx(4.0)
+
+
 def test_rollout_failure_evicted_samples_are_summed_across_iterations():
     agg = MetricsAggregator()
     agg.add_step_metrics({"training/rollout_failure/evicted_samples": 1})

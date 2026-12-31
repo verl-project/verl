@@ -444,7 +444,7 @@ class RateLimitedRewardManager(RewardManagerBase):
                     score = result
                     reward_extra_info["acc"] = score
 
-                reward = score
+                return {"reward_score": score, "reward_extra_info": reward_extra_info}
 
             except asyncio.TimeoutError:
                 logger.warning(
@@ -464,7 +464,8 @@ class RateLimitedRewardManager(RewardManagerBase):
                 reward_extra_info["error"] = str(e)
                 reward_extra_info["acc"] = 0.0
 
-        return {"reward_score": reward, "reward_extra_info": reward_extra_info}
+        # Keep transport failures separate from user-supplied metrics and legitimate zero scores.
+        return {"reward_score": reward, "reward_extra_info": reward_extra_info, "reward_failed": True}
 
     def __call__(self, data: DataProto, return_dict: bool = False):
         """Make the manager callable like traditional reward managers.
