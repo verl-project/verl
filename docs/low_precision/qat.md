@@ -195,6 +195,10 @@ Its `ignore_patterns` use Megatron module names and `fnmatch` syntax. Keep them 
 [NVFP4 training](nvfp4.md) uses, with the same requirements and expert tensor
 parallel size 1.
 
+On ROCm gfx942, the trainer's NVFP4 kernels use the native AMD reciprocal with
+flush-to-zero. This does not enable NVFP4 rollout on ROCm or guarantee bitwise
+agreement with CUDA. The FlashInfer comparison below applies to CUDA.
+
 - Weights: E2M1 values in groups of 16 with E4M3 scales and one global scale per expert matrix; `gate_proj`
   and `up_proj` share one. Fake quantization and the trainer-side export run the same kernel, so the rollout
   gets the weights training used.
