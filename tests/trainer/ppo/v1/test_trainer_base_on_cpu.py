@@ -642,6 +642,10 @@ def test_resolve_expected_acc_data_sources_uses_builtin_presets_and_observed_his
     )
     assert trainer._resolve_expected_acc_data_sources(expected) == {"math_dapo"}
 
+    # Empty custom_reward_function.path is treated as disabled (same as None) by get_custom_reward_fn.
+    trainer.config.reward.custom_reward_function.path = ""
+    assert trainer._resolve_expected_acc_data_sources(expected) == {"math_dapo"}
+
     # With a reward model enabled (discriminative RM), no sources are assumed to emit acc.
     trainer.config.reward.reward_model.enable = True
     assert trainer._resolve_expected_acc_data_sources(expected) == set()
@@ -671,3 +675,40 @@ def test_resolve_expected_acc_data_sources_uses_builtin_presets_and_observed_his
     assert custom_trainer._resolve_expected_acc_data_sources({("gsm8k", "g2"): 2, ("reward_only", "r2"): 2}) == {
         "gsm8k"
     }
+
+
+def test_validate_skips_empty_batch_and_logs_all_failed_acc_zero(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.global_steps = 0
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {"rollout": {"val_kwargs": {"n": 2}}},
+            "trainer": {"log_val_generations": 4, "logger": ["wandb"]},
+            "data": {},
+            "reward": {
+                "preset": None,
+                "custom_reward_function": {"path": ""},
+                "reward_model": {"enable": False},
+                "reward_manager": {"source": "register", "name": "naive"},
+            },
+        }
+    )
+    trainer.val_dataloader = [{"raw_prompt": ["q1"], "data_source": ["math_dapo"]}]
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=["worker"])
+    trainer.validation_generations_logger = MagicMock()
+    trainer._sample_replay = MagicMock(return_value=(SimpleNamespace(keys=[], partition_id="val"), {}, 0))
+
+    mock_tq = MagicMock()
+    mock_tq.kv_batch_get.side_effect = AssertionError("kv_batch_get must not be called for empty validation batches")
+    mock_tq.kv_clear.side_effect = AssertionError("kv_clear must not be called for empty validation batches")
+    monkeypatch.setattr(trainer_module, "tq", mock_tq)
+
+    metrics = trainer._validate()
+
+    assert metrics["val-core/math_dapo/acc/mean@2"] == pytest.approx(0.0)
+    trainer.validation_generations_logger.log.assert_not_called()
+
+    # Empty batch on colocated reward path also returns without reading TransferQueue.
+    empty_batch = SimpleNamespace(keys=[], partition_id="val")
+    assert trainer._compute_reward_colocate(empty_batch) is empty_batch

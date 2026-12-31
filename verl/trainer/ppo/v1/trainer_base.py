@@ -1179,6 +1179,8 @@ class PPOTrainer(ABC):
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.
             # Keep only the highest trajectory index per session.
+            if not batch.keys:
+                continue
             session_max: dict[str, tuple[int, int]] = {}  # session_key -> (max_index, position)
             for pos, key in enumerate(batch.keys):
                 parsed = tq_schema.parse_trajectory_key(key)
@@ -1297,7 +1299,7 @@ class PPOTrainer(ABC):
     def _maybe_log_val_generations(self, inputs, outputs, scores):
         """Log a table of validation samples to the configured logger (wandb or swanlab)"""
         generations_to_log = self.config.trainer.log_val_generations
-        if generations_to_log == 0:
+        if generations_to_log == 0 or not inputs:
             return
 
         # Create tuples of (input, output, score) and sort by input text
@@ -1434,7 +1436,7 @@ class PPOTrainer(ABC):
 
         custom_fn_path = OmegaConf.select(config, "reward.custom_reward_function.path")
         rm_enabled = bool(OmegaConf.select(config, "reward.reward_model.enable", default=False))
-        if custom_fn_path is not None or rm_enabled:
+        if custom_fn_path or rm_enabled:
             return acc_sources
 
         rm_source = OmegaConf.select(config, "reward.reward_manager.source")
@@ -1596,6 +1598,8 @@ class PPOTrainer(ABC):
     def _compute_reward_colocate(self, batch: KVBatchMeta, metrics: dict | None = None) -> KVBatchMeta:
         """Compute the reward score with a colocated reward model."""
         assert self.reward_loop_manager is not None, "RewardLoopManager is None"
+        if not batch.keys:
+            return batch
 
         # 1. read the fields required by the reward model from TransferQueue.
         fields = ["prompts", "responses", "raw_prompt"]
