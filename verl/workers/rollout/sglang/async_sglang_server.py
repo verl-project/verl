@@ -1049,10 +1049,16 @@ class SGLangHttpServer(BaseRolloutHttpServer):
             extra_fields = {"global_steps": self.global_steps}
             start_global_steps = self._dispatch_global_steps.pop(request_id, self.global_steps)
             versions = [step for step in (start_global_steps, self.global_steps) if step is not None]
+            min_v = min(versions) if versions else None
+            max_v = max(versions) if versions else None
             extra_fields.update(
-                min_global_steps=min(versions) if versions else None,
-                max_global_steps=max(versions) if versions else None,
+                min_global_steps=min_v,
+                max_global_steps=max_v,
             )
+            if min_v is not None and max_v is not None and min_v != max_v:
+                # Without per-token version attribution from SGLang, explicitly emit an empty
+                # span list so downstream clients do not attribute all tokens to max_global_steps.
+                extra_fields["token_version_spans"] = []
             cache_salt = self._dispatch_cache_salts.pop(request_id, None)
             if cache_salt is not None:
                 extra_fields["cache_salt"] = cache_salt

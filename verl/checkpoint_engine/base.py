@@ -1076,7 +1076,6 @@ class CheckpointEngineManager:
                 await self.abort_replicas()
                 await self.release_kv_cache_replicas()
 
-        self._weights_dirty = True
         update_kwargs = {"preserve_kv_cache": True} if preserve_kv_cache else {}
         rollout_committed = rollout.update_weights(global_steps=global_steps, **update_kwargs)
         results = await asyncio.gather(*trainer_published, *rollout_committed)

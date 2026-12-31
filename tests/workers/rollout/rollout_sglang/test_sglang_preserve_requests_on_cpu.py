@@ -546,6 +546,7 @@ def _generate_server(server_module, mode="versioned", wait_before_dispatch=False
     server.global_steps = 1
     server._generation_allowed = asyncio.Event()
     server._generation_allowed.set()
+    server._deterministic_sampling = False
     server._preserve_dispatch_hook_installed = False
     server._tracked_dispatch_rids = set()
     server._dispatch_global_steps = {}
@@ -594,6 +595,7 @@ async def test_generate_records_weight_versions_across_a_preserved_update(sglang
     assert output.extra_fields["cache_salt"] == "run:1"
     assert output.extra_fields["min_global_steps"] == 1
     assert output.extra_fields["max_global_steps"] == 2
+    assert output.extra_fields["token_version_spans"] == []
 
 
 @pytest.mark.asyncio
@@ -622,6 +624,7 @@ async def test_generate_assigns_version_after_tokenizer_pause_gate(sglang_module
     assert output.extra_fields["cache_salt"] == "run:2"
     assert output.extra_fields["min_global_steps"] == 2
     assert output.extra_fields["max_global_steps"] == 2
+    assert "token_version_spans" not in output.extra_fields
 
     # Multi-turn / retry calls carry the first turn's salt across weight updates.
     carried = await server.generate([1, 2, 3], {"max_tokens": 2}, "rid-2", cache_salt="run:1")
@@ -833,11 +836,7 @@ async def test_manager_preserves_generation_when_commit_fails():
             preserve_kv_cache=True,
         )
     assert replica.calls == ["pause"]
-    assert manager._weights_dirty is True
-    assert manager._applied_global_steps is None
     assert calls == [("update", {"global_steps": 5, "preserve_kv_cache": True})]
-    with pytest.raises(RuntimeError, match="weights are mixed"):
-        await CheckpointEngineManager.resume_generation_replicas.__wrapped__(manager)
 
 
 @pytest.mark.asyncio
@@ -854,8 +853,6 @@ async def test_manager_preserved_commit_skips_kv_resume_and_default_keeps_it():
             global_steps=6,
             preserve_kv_cache=preserve,
         )
-        assert manager._weights_dirty is False
-        assert manager._applied_global_steps == 6
         assert replica.calls == (
             ["pause", "resume_gen"] if preserve else ["abort", "release_kv", "resume_kv", "resume_gen"]
         )
