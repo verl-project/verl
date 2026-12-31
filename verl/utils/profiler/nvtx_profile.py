@@ -119,11 +119,13 @@ def marked_timer(
     Yields:
         None: This is a context manager that yields control back to the code block.
     """
-    mark_range = mark_start_range(message=name, color=color, domain=domain, category=category)
     from .performance import _timer
 
-    yield from _timer(name, timing_raw)
-    mark_end_range(mark_range)
+    mark_range = mark_start_range(message=name, color=color, domain=domain, category=category)
+    try:
+        yield from _timer(name, timing_raw)
+    finally:
+        mark_end_range(mark_range)
 
 
 class NsightSystemsProfiler(DistProfiler):
