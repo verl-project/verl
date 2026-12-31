@@ -213,6 +213,28 @@ trainer:
   # Number of GPUs per node
   n_gpus_per_node: 8
 
+  # Rack-aware placement search. When true, verl reads RACK_* custom resources from the Ray
+  # cluster (declared via `ray start --resources='{"RACK_A": 1}'`) and chooses nodes so that the
+  # widest parallelism group that fits -- TP first, then TPxCP, then TPxCPxPP -- stays inside one
+  # rack. Clusters that declare no RACK_* resource fall back to flat placement, so leaving this
+  # on is harmless. See verl/utils/placement.py.
+  enable_placement: False
+
+  # Also request the chosen rack as a custom resource on each placement-group bundle, so Ray
+  # itself enforces the rack rather than only being asked to prefer it. Requires the RACK_*
+  # resource names to exist on the cluster; verl validates them and fails with the available
+  # names rather than hanging in pg.ready(). Only meaningful with enable_placement.
+  placement_pin_rack_resources: False
+
+  # Optional {rack_id: ray_resource_name} remap, for when the rack ids used by the search differ
+  # from the resource names declared on the cluster.
+  placement_rack_bundle_resource_map: null
+
+  # Additionally pin each placement group to the specific Ray NodeID the search picked, via
+  # placement_group(_soft_target_node_id=...). This is a hint: Ray still schedules elsewhere if
+  # the node is unavailable. Only meaningful with enable_placement.
+  placement_pin_node_affinity: False
+
   # Save frequency (by iteration) for model checkpoints
   save_freq: -1
 
