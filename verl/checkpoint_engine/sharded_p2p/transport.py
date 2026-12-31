@@ -40,10 +40,22 @@ PUBLISH_MODES = ("stream", "snapshot")
 _LEGACY_WRITE_KWARGS = frozenset({"ownership", "rollout_dtype", "align", "ack_timeout_s", "notif_timeout_s"})
 
 
+def _as_uint8_view(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a zero-copy ``uint8`` view of a 1-byte tensor without invoking ``Tensor.view``.
+
+    Preserves arbitrary strides (including non-unit last-dim strides) and avoids monkey-patched
+    ``Tensor.view`` wrappers (e.g. MegatronAdaptor's ``ensure_contiguous_wrapper`` on Ascend)
+    that silently return a detached contiguous copy and discard writes to non-contiguous targets.
+    """
+    return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+        tensor.untyped_storage(), tensor.storage_offset(), tensor.shape, tensor.stride()
+    )
+
+
 def copy_tensor_bytes(dst: torch.Tensor, src: torch.Tensor, *, non_blocking: bool = False) -> None:
     """Copy ``src`` into ``dst`` safely for 1-byte dtypes (FP8 / E8M0) that lack strided copy kernels."""
     if src.dtype == dst.dtype and dst.element_size() == 1 and dst.dtype != torch.uint8:
-        dst.view(torch.uint8).copy_(src.view(torch.uint8), non_blocking=non_blocking)
+        _as_uint8_view(dst).copy_(_as_uint8_view(src), non_blocking=non_blocking)
     else:
         dst.copy_(src, non_blocking=non_blocking)
 

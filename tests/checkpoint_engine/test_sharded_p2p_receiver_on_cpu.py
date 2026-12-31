@@ -429,6 +429,109 @@ def test_installer_singleton_transpose_whole_no_aliasing_and_1byte_copy():
     assert torch.equal(received["scale_e8m0"].view(torch.uint8), e8m0_expected.view(torch.uint8))
     assert torch.equal(dst_fp8.view(torch.uint8), fp8_expected.view(torch.uint8))
 
+    # 2) Non-contiguous strided 1-byte destinations (including transposed stride(-1) != 1 and
+    # monkey-patched Tensor.view that materializes contiguous copies, e.g. Ascend MegatronAdaptor)
+    # must still write in place to the underlying target storage.
+    strided_buf = torch.zeros((4, 8), dtype=torch.float8_e4m3fn)
+    copy_tensor_bytes(strided_buf[:, 4:], fp8_expected)
+    assert torch.equal(strided_buf.view(torch.uint8)[:, 4:].contiguous(), fp8_expected.view(torch.uint8))
+
+    transposed_buf = torch.zeros((8, 4), dtype=torch.float8_e4m3fn).t()
+    copy_tensor_bytes(transposed_buf[:, 4:], fp8_expected)
+    assert torch.equal(transposed_buf.t().view(torch.uint8)[4:, :].t().contiguous(), fp8_expected.view(torch.uint8))
+
+    orig_view = torch.Tensor.view
+    try:
+
+        def _contiguizing_view(self, *args, **kwargs):
+            t = self.contiguous() if not self.is_contiguous() else self
+            return orig_view(t, *args, **kwargs)
+
+        torch.Tensor.view = _contiguizing_view
+        patched_buf = torch.zeros((4, 8), dtype=torch.float8_e4m3fn)
+        copy_tensor_bytes(patched_buf[:, 4:], fp8_expected)
+    finally:
+        torch.Tensor.view = orig_view
+    assert torch.equal(patched_buf.view(torch.uint8)[:, 4:].contiguous(), fp8_expected.view(torch.uint8))
+
+
+def test_plan_loads_source_normalizes_npu_mxfp4_weight_packed_names(monkeypatch):
+    """PlanLoadsSource normalizes ``.weight_packed`` -> ``.weight`` on NPU models with unpacked param names."""
+    from verl.workers.rollout.vllm.patch import npu_patch
+    from verl.workers.rollout.vllm.utils import box_source as bs_mod
+
+    class _FakeParamMeta:
+        def __init__(self, name, dtype, shape):
+            self.name = name
+            self.dtype = dtype
+            self.shape = shape
+
+    seen_meta_names: list[str] = []
+    marked_plan_names: list[str] = []
+    dst = torch.zeros(4, 4, dtype=torch.uint8)
+
+    class _FakeLoadPlan:
+        def get_boxes(self, name):
+            return (((0, 4), (0, 4)),) if name == "model.layers.0.mlp.w.weight" else None
+
+        def get_dest(self, name):
+            return [(((0, 4), (0, 4)), dst)] if name == "model.layers.0.mlp.w.weight" else []
+
+        def mark_loaded(self, names):
+            marked_plan_names.extend(names)
+
+    def _plan_loads(model, metas):
+        seen_meta_names.extend(m.name for m in metas)
+        return _FakeLoadPlan()
+
+    fake_reload = types.ModuleType("vllm.model_executor.model_loader.reload")
+    fake_reload.check_plannable = lambda model: None
+    fake_reload.plan_loads = _plan_loads
+
+    fake_direct = types.ModuleType("vllm.model_executor.model_loader.reload.direct")
+    fake_direct.direct_reload_active = lambda model: True
+
+    fake_wt_base = types.ModuleType("vllm.distributed.weight_transfer.base")
+    fake_wt_base.ParamMeta = _FakeParamMeta
+
+    for mod_name, mod in {
+        "vllm": types.ModuleType("vllm"),
+        "vllm.distributed": types.ModuleType("vllm.distributed"),
+        "vllm.distributed.weight_transfer": types.ModuleType("vllm.distributed.weight_transfer"),
+        "vllm.distributed.weight_transfer.base": fake_wt_base,
+        "vllm.model_executor": types.ModuleType("vllm.model_executor"),
+        "vllm.model_executor.model_loader": types.ModuleType("vllm.model_executor.model_loader"),
+        "vllm.model_executor.model_loader.reload": fake_reload,
+        "vllm.model_executor.model_loader.reload.direct": fake_direct,
+    }.items():
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+    sys.modules["vllm.model_executor.model_loader"].reload = fake_reload
+    monkeypatch.setattr(npu_patch, "is_torch_npu_available", lambda check_device=False: True)
+
+    class _UnpackedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(4, 4, dtype=torch.uint8), requires_grad=False)
+
+    model = _UnpackedModel()
+    src = bs_mod.PlanLoadsSource(
+        model,
+        {
+            "model.layers.0.mlp.w.weight_packed": (4, 4),
+            "model.layers.0.mlp.unowned.weight_packed": (4, 4),
+        },
+        dtypes={"model.layers.0.mlp.w.weight_packed": torch.uint8},
+    )
+    assert seen_meta_names == [
+        "model.layers.0.mlp.w.weight",
+        "model.layers.0.mlp.unowned.weight",
+    ]
+    assert isinstance(src.plans["model.layers.0.mlp.w.weight_packed"], Scatter)
+    assert src.plans["model.layers.0.mlp.unowned.weight_packed"] == SKIP_ACTION
+
+    src.mark_loaded(["model.layers.0.mlp.w.weight_packed"])
+    assert marked_plan_names == ["model.layers.0.mlp.w.weight"]
+
 
 def test_ownership_filter_box_source_and_explicit_prefer_guards():
     """OwnershipFilterBoxSource skips unowned PP/EP keys (weights+scales), keeps vision/buffers, and guards prefer."""

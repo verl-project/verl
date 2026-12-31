@@ -180,6 +180,10 @@ class StreamPuller:
         Returns ``True`` when the cached stream plan changed (callers should rebuild any
         cached :class:`BoxSource`).
         """
+        # Ensure local receive buffers are registered before peer registration/warmup:
+        # HIXL requires local registration before link warmup, and device="auto" fallback to
+        # "cpu" recreates `self._p2p` and clears `_peer_info_by_rank`.
+        self._ensure_recv_buffer()
         p2p = self._ensure_engine()
         assert self._flow is not None
         if reader_index is not None and int(reader_index) != self.reader_index:
@@ -202,8 +206,6 @@ class StreamPuller:
         if zmq_addrs:
             self._flow.connect(zmq_addrs)
 
-        # Ensure local receive buffers are registered before any peer link warmup (HIXL contract).
-        self._ensure_recv_buffer()
         if targets:
             n = len(targets)
             shift = self.reader_index % n

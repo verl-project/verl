@@ -710,3 +710,85 @@ def test_sharded_p2p_auto_device_fallback_returns_live_connect_info(monkeypatch)
         assert eng._publisher is not None and eng._publisher.device == "cpu"
     finally:
         eng.close()
+
+
+def test_stream_puller_connect_targets_auto_device_fallback(monkeypatch):
+    """StreamPuller.connect_targets() registers peers and warms up on the replacement CPU engine
+    when device='auto' falls back during receive-buffer registration."""
+    from verl.checkpoint_engine.sharded_p2p import puller as puller_mod
+    from verl.checkpoint_engine.sharded_p2p.wire import ShardedP2PTargetMeta
+    from verl.plugin.platform.p2p import MemHandle, RemoteRegion
+
+    created: list[object] = []
+
+    class _FakePullerP2P:
+        def __init__(self, *, is_host: bool):
+            self.is_host = is_host
+            self.closed = False
+            self.peers: list[bytes] = []
+            self.warmed: list[RemoteRegion] = []
+            created.append(self)
+
+        def register(self, tensor: torch.Tensor) -> MemHandle:
+            if not self.is_host:
+                raise RuntimeError("device RDMA register failed")
+            return MemHandle(
+                tensor=tensor,
+                region=RemoteRegion(
+                    peer="host-reader", addr=tensor.data_ptr(), nbytes=tensor.nbytes, kind="host", dev_id=0
+                ),
+            )
+
+        def unregister(self, mem: MemHandle) -> None:
+            pass
+
+        def add_peer(self, info: bytes) -> None:
+            assert not self.closed, "add_peer() called on closed pre-fallback engine"
+            self.peers.append(info)
+
+        def invalidate_peer(self, peer_id: str) -> None:
+            pass
+
+        def warmup_peers(self, regions) -> None:
+            assert not self.closed, "warmup_peers() called on closed pre-fallback engine"
+            assert self.peers, "warmup_peers() called before add_peer() on replacement engine"
+            self.warmed.extend(regions)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(
+        puller_mod,
+        "resolve_staging_device",
+        lambda device, publish_mode="stream": "cuda:0" if device == "auto" else device,
+    )
+    monkeypatch.setattr(puller_mod, "allocate_buffer", lambda nbytes, device: torch.empty(nbytes, dtype=torch.uint8))
+    monkeypatch.setattr(
+        puller_mod,
+        "create_p2p_engine",
+        lambda *, role, device, p2p_backend, **kwargs: _FakePullerP2P(is_host=(device == "cpu")),
+    )
+
+    puller = puller_mod.StreamPuller(bucket_size=256, device="auto", p2p_backend="loopback")
+    try:
+        target = ShardedP2PTargetMeta(
+            rank=0,
+            peer_id="trainer-0",
+            p2p_info=b"trainer-0-info",
+            zmq_addr="",
+            bucket_size=256,
+            num_buffers=2,
+            regions=(RemoteRegion(peer="trainer-0", addr=4096, nbytes=256, kind="host", dev_id=0),),
+        )
+        puller.connect_targets([target], [], plan_id="plan-0")
+        assert len(created) == 2
+        assert created[0].closed is True
+        assert created[0].peers == []
+        assert created[0].warmed == []
+        assert created[1].closed is False
+        assert created[1].peers == [b"trainer-0-info"]
+        assert len(created[1].warmed) == 1
+        assert puller.device == "cpu"
+        assert puller._peer_info_by_rank == {0: b"trainer-0-info"}
+    finally:
+        puller.close()

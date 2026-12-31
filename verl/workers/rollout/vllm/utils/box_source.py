@@ -168,6 +168,8 @@ class PlanLoadsSource(BoxSource):
         from vllm.model_executor.model_loader import reload
         from vllm.model_executor.model_loader.reload.direct import direct_reload_active
 
+        from verl.workers.rollout.vllm.patch.npu_patch import normalize_npu_mxfp4_weight_names
+
         super().__init__()
         reload.check_plannable(model)
         if not direct_reload_active(model):
@@ -178,8 +180,18 @@ class PlanLoadsSource(BoxSource):
 
         self.model = model
         default_dtype = _default_model_dtype(model, vllm_config)
+        # Mirror `_update_weights()` so Ascend W4A8_MXFP models that use unpacked `.weight`
+        # parameter names match `reload.plan_loads` instead of marking `.weight_packed` as SKIP.
+        self._model_name_by_source: dict[str, str] = {
+            src_name: model_name
+            for model_name, src_name in normalize_npu_mxfp4_weight_names(model, ((name, name) for name in shapes))
+        }
         metas = [
-            ParamMeta(name=name, dtype=(dtypes or {}).get(name, default_dtype), shape=tuple(int(d) for d in shape))
+            ParamMeta(
+                name=self._model_name_by_source[name],
+                dtype=(dtypes or {}).get(name, default_dtype),
+                shape=tuple(int(d) for d in shape),
+            )
             for name, shape in shapes.items()
         ]
         self.plan = reload.plan_loads(model, metas)
@@ -193,13 +205,14 @@ class PlanLoadsSource(BoxSource):
         plan_entries = getattr(self.plan, "entries", None)
 
         for name in shapes:
-            vllm_boxes = self.plan.get_boxes(name)
+            model_name = self._model_name_by_source[name]
+            vllm_boxes = self.plan.get_boxes(model_name)
             if vllm_boxes is None:
                 # Never skip a model buffer that `model.load_weights` doesn't handle directly.
-                self.plans[name] = WHOLE_ACTION if name in buffer_names else SKIP_ACTION
+                self.plans[name] = WHOLE_ACTION if (name in buffer_names or model_name in buffer_names) else SKIP_ACTION
                 continue
 
-            dests = self.plan.get_dest(name)
+            dests = self.plan.get_dest(model_name)
             if not dests:
                 self.plans[name] = WHOLE_ACTION
                 continue
@@ -217,7 +230,7 @@ class PlanLoadsSource(BoxSource):
             if all_viewable and scatter_targets:
                 self.plans[name] = Scatter(targets=tuple(scatter_targets))
                 written: list[str] = []
-                entry = plan_entries.get(name) if isinstance(plan_entries, Mapping) else None
+                entry = plan_entries.get(model_name) if isinstance(plan_entries, Mapping) else None
                 entry_writes = getattr(entry, "writes", None)
                 if entry_writes:
                     for w in entry_writes:
@@ -256,7 +269,7 @@ class PlanLoadsSource(BoxSource):
             return
         plan_mark = getattr(self.plan, "mark_loaded", None)
         if callable(plan_mark):
-            plan_mark(names)
+            plan_mark([self._model_name_by_source.get(n, n) for n in names])
             return
         try:
             from vllm.model_executor.model_loader.reload.direct import mark_loaded as vllm_mark_loaded
