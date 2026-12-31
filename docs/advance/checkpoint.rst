@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 08/24/2026.
+Last updated: 12/29/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -115,12 +115,16 @@ When the model is trained with LoRA adapters, set
 instead of the full model state dict. This reduces checkpoint size
 from ~54 GiB to ~150 MiB for a 27B model.
 
-- **Save**: Only parameter keys containing ``lora_`` or ``.adapter_`` are
-  kept; all base-model weights are excluded.
+- **Save**: FSDP saves LoRA adapter weights and, for PEFT adapters with
+  ``trainable_token_indices``, the learned token rows. The frozen embedding
+  table stays in the base model.
 - **Load**: The checkpoint manager detects LoRA-only checkpoints
   automatically by checking whether all keys are adapter keys.
   ``load_state_dict(strict=False)`` is used, followed by validation
-  that no unexpected keys exist.
+  that no unexpected keys exist. Resume with the same base model, adapter
+  configuration and token indices in the same order. Older LoRA-only
+  checkpoints that omitted learned rows cannot restore them. If the model
+  expects those rows, loading fails. Use a full checkpoint in that case.
 - **Backward compatibility**: Full checkpoints (all weights) are loaded
   with ``strict=True`` as before; the presence of ``save_lora_only``
   does not affect them.

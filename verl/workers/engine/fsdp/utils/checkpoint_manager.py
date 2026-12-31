@@ -334,6 +334,13 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                             f"Failed to load LoRA-only checkpoint: unexpected keys {result.unexpected_keys}. "
                             f"Ensure the model has the correct LoRA adapters configured."
                         )
+                    if result is not None:
+                        missing_rows = [k for k in result.missing_keys if self._is_lora_token_key(k)]
+                        if missing_rows:
+                            raise ValueError(
+                                f"LoRA-only checkpoint is missing trainable token rows: {missing_rows}. "
+                                "Resume from a full checkpoint or one saved with these rows."
+                            )
                     log_with_rank(
                         f"Loaded LoRA-only checkpoint ({len(model_state_dict)} keys) from {remote_model_path}",
                         rank=self.rank,
@@ -435,10 +442,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                     model_state_dict = self.model.state_dict()
                     if self.should_save_lora_only and self._has_lora():
                         n_total = len(model_state_dict)
-                        model_state_dict = {
-                            k: v for k, v in model_state_dict.items() if "lora_" in k or ".adapter_" in k
-                        }
-                        if not model_state_dict:
+                        model_state_dict = {k: v for k, v in model_state_dict.items() if self._is_lora_adapter_key(k)}
+                        if not self.is_lora_only_state_dict(model_state_dict):
                             raise ValueError(
                                 f"save_lora_only is True and the model has a peft_config, "
                                 f"but no LoRA/adapter parameters were found in the state dict. "
