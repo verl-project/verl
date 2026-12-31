@@ -17,6 +17,8 @@ The input is a parquet file that contains N generated sequences and (optional) t
 
 """
 
+import asyncio
+import inspect
 from collections import defaultdict
 
 import hydra
@@ -26,16 +28,40 @@ import ray
 from omegaconf import OmegaConf
 from tqdm import tqdm
 
-from verl.trainer.ppo.reward import get_custom_reward_fn
 from verl.utils.misc.fs import copy_to_local
 
 
-@ray.remote
-def process_item(config, data_source, response_lst, reward_data):
-    reward_fn = get_custom_reward_fn(config)
+def _score_value(result):
+    return result["score"] if isinstance(result, dict) else result
+
+
+async def _finish_async_row(first, remaining):
+    # Consume the lazy iterator in order, without re-invoking the scorer or creating a loop per response.
+    scores = [_score_value(await first)]
+    for result in remaining:
+        scores.append(_score_value(await result if inspect.isawaitable(result) else result))
+    return scores
+
+
+def score_responses(config, data_source, response_lst, reward_data):
+    """Score one dataset row using its custom scorer or the built-in data-source route."""
+    # Resolve scorers on the worker, not while Ray deserializes the task's globals.
+    from verl.experimental.reward_loop.reward_score import default_compute_score
+    from verl.trainer.ppo.reward import get_custom_reward_fn
+
+    reward_fn = get_custom_reward_fn(config) or default_compute_score
     ground_truth = reward_data["ground_truth"]
-    score_lst = [reward_fn(data_source, r, ground_truth) for r in response_lst]
-    return data_source, np.mean(score_lst)
+    results = (reward_fn(data_source, response, ground_truth) for response in response_lst)
+    scores = []
+    for result in results:
+        if inspect.isawaitable(result):
+            scores.extend(asyncio.run(_finish_async_row(result, results)))
+            break
+        scores.append(_score_value(result))
+    return data_source, np.mean(scores)
+
+
+process_item = ray.remote(score_responses)
 
 
 @hydra.main(config_path="config", config_name="evaluation", version_base=None)

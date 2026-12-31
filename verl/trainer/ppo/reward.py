@@ -53,8 +53,8 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
     it with additional keyword arguments from the configuration.
 
     Args:
-        config (dict): Configuration dictionary containing custom_reward_function
-                      settings with 'path', 'name', and 'reward_kwargs' fields.
+        config (DictConfig): PPO stores custom_reward_function under reward;
+            offline evaluation stores it at the root of evaluation.yaml.
 
     Returns:
         callable or None: Wrapped reward function with merged kwargs, or None
@@ -66,7 +66,8 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
         AttributeError: If the specified function name isn't found in the module.
     """
 
-    reward_fn_config = config.reward.get("custom_reward_function") or {}
+    reward_config = config.get("reward", config)
+    reward_fn_config = reward_config.get("custom_reward_function") or {}
     module_path = reward_fn_config.get("path")
     if not module_path:
         return None
