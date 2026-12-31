@@ -227,6 +227,27 @@ class TestPrepareRouterReplayInputs:
             assert t.shape == (real_nnz + pad_size, _TOPK)
             assert (t[real_nnz:] == 0).all(), "pad tail must be zero so the duplicate fallback fires"
 
+    @pytest.mark.parametrize("rank", [0, 1])
+    def test_replay_only_retains_local_int64_indices(self, controller, rank):
+        """A contiguous row slice can still keep the full sequence's storage alive."""
+        controller.begin_replay()
+        engine = _make_engine(controller)
+        engine.use_ulysses_sp = True
+        values = torch.arange(5 * _L * _TOPK, dtype=torch.int16).reshape(5, _L, _TOPK)
+        routed = torch.nested.nested_tensor_from_jagged(values, offsets=torch.tensor([0, 2, 5]))
+        td = TensorDict({"routed_experts": routed}, batch_size=[2])
+
+        with (
+            patch("torch.distributed.get_world_size", return_value=2),
+            patch("verl.workers.engine.fsdp.utils.ulysses.get_ulysses_sequence_parallel_rank", return_value=rank),
+        ):
+            engine._prepare_router_replay_inputs(td, {"pad_size": 1})
+
+        padded = torch.cat([values, values.new_zeros((1, _L, _TOPK))])
+        expected = padded.chunk(2)[rank].long()
+        torch.testing.assert_close(torch.stack(controller._targets, dim=1), expected)
+        assert controller._targets[0].untyped_storage().nbytes() == expected.nbytes
+
     def test_replay_is_uniform_across_r2_and_r3(self, controller):
         """R3 records at the rollout backend, which reports routing for every
         token it forwarded — prompt included. So R3 needs no response-only

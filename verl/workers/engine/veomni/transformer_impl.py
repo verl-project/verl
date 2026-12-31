@@ -1073,14 +1073,16 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
             )
 
         # Nested-jagged [bs, seq, L, topk] -> rmpad [total_nnz, L, topk].
-        targets = (routed.values() if routed.is_nested else routed).to(torch.int64)
+        targets = routed.values() if routed.is_nested else routed
         pad_size = int(output_args.get("pad_size", 0))
         if pad_size:
             targets = torch.cat([targets, targets.new_zeros((pad_size, *targets.shape[1:]))])
         if self.use_ulysses_sp:
             targets = slice_input_tensor(targets, dim=0, padding=False)
 
-        rr.begin_microbatch(targets=list(targets.unbind(dim=1)))
+        # A contiguous SP slice can still share storage with the full sequence.
+        # Widen only the local rows before keeping per-layer views for replay.
+        rr.begin_microbatch(targets=list(targets.to(torch.int64).unbind(dim=1)))
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
         """Attach this micro-batch's recorded MoE routing to the model output.
