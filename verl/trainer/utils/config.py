@@ -29,13 +29,20 @@ _LEGACY_REWARD_EXACT_REPLACEMENTS = {
     "reward_model.reward_manager": "reward.reward_manager.name",
     "reward_model.reward_loop_source": "reward.reward_manager.source",
     "reward_model.reward_loop_module_path": "reward.reward_manager.module.path",
-    "reward_model.reward_loop_class_name": "reward.reward_manager.module.name",
+    "reward_model.reward_loop_class_name": "reward.reward_manager.name",
     "reward_model.model.path": "reward.reward_model.model_path",
 }
 
+_LEGACY_REWARD_UNSUPPORTED_KEYS = {
+    "reward_model.model.external_lib": "no V1 equivalent in 'reward.reward_model'; remove this legacy override",
+    "reward_model.model.trust_remote_code": "no V1 equivalent in 'reward.reward_model'; remove this legacy override",
+}
 
-def _legacy_reward_replacement(key_path: str) -> str:
-    """Return the V1 ``reward.*`` replacement key for a legacy top-level reward key."""
+
+def _legacy_reward_replacement(key_path: str) -> str | None:
+    """Return the V1 ``reward.*`` replacement key, or ``None`` if unsupported in V1."""
+    if key_path in _LEGACY_REWARD_UNSUPPORTED_KEYS:
+        return None
     if key_path in _LEGACY_REWARD_EXACT_REPLACEMENTS:
         return _LEGACY_REWARD_EXACT_REPLACEMENTS[key_path]
     if key_path == "reward_model.reward_kwargs" or key_path.startswith("reward_model.reward_kwargs."):
@@ -75,7 +82,10 @@ def _validate_no_legacy_reward_config(config: DictConfig) -> None:
         section = config.get(root_key)
         for key_path in _collect_non_null_leaf_paths(section, root_key):
             replacement = _legacy_reward_replacement(key_path)
-            violations.append(f"  - '{key_path}' -> use '{replacement}'")
+            if replacement is None:
+                violations.append(f"  - '{key_path}' -> {_LEGACY_REWARD_UNSUPPORTED_KEYS[key_path]}")
+            else:
+                violations.append(f"  - '{key_path}' -> use '{replacement}'")
     if violations:
         details = "\n".join(violations)
         raise ValueError(

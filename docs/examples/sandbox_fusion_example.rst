@@ -39,12 +39,6 @@ To integrate Sandbox Fusion into your training script, configure the following p
 - ``reward.sandbox_fusion.max_concurrent=256``: Set the maximum number of concurrent API requests to the Sandbox Fusion service.
 - ``reward.sandbox_fusion.memory_limit_mb=1024``: Set the memory limit (in MB) for each sandbox instance. Defaults to 1024MB if not specified.
 
-**Additional Optimization**
-
-To further reduce code verification time, enable parallel processing with:  
-
-- ``reward.reward_manager.name=prime``: The Prime reward manager verifies code across multiple subprocesses concurrently.
-
 **Example Notebook**
 
 For a practical implementation, refer to the example notebook:  

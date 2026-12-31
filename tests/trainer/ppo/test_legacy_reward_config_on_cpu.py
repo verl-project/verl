@@ -112,6 +112,11 @@ def test_minimal_config_without_legacy_sections_passes():
             "reward.reward_manager.module.path",
         ),
         (
+            ["reward_model.reward_loop_class_name=CustomRM"],
+            "reward_model.reward_loop_class_name",
+            "reward.reward_manager.name",
+        ),
+        (
             ["+reward_model.sandbox_fusion.url=http://localhost:8080/run_code"],
             "reward_model.sandbox_fusion.url",
             "reward.sandbox_fusion.url",
@@ -131,6 +136,26 @@ def test_legacy_reward_overrides_fail_fast_with_replacement(
     message = str(exc_info.value)
     assert expected_legacy_key in message
     assert expected_replacement in message
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "reward_model.model.external_lib=my_custom_pkg",
+        "reward_model.model.trust_remote_code=True",
+    ],
+)
+def test_unsupported_legacy_reward_model_fields_do_not_suggest_nonexistent_v1_keys(override: str):
+    """Unsupported legacy reward_model.model fields fail fast without suggesting nonexistent V1 paths."""
+    config = _compose_ppo_config([override])
+    with pytest.raises(ValueError) as exc_info:
+        validate_config(config, use_reference_policy=False, use_critic=False)
+
+    message = str(exc_info.value)
+    key_path = override.split("=", 1)[0]
+    assert key_path in message
+    assert "no V1 equivalent" in message
+    assert f"reward.{key_path}" not in message
 
 
 def test_main_ppo_entrypoint_rejects_legacy_reward_overrides():
