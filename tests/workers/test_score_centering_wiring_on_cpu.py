@@ -118,9 +118,12 @@ def test_megatron_logits_processor_runs_score_centering_hook_and_log_probs(score
     engine.tf_config = SimpleNamespace(fp8=None)
     calls = []
 
-    def logits_processor(student_logits, data, data_format, **packing):
+    labels = torch.randint(0, vocab_size, (1, total_nnz))
+
+    def logits_processor(student_logits, data, data_format, sampled_token_ids, **packing):
         calls.append((data_format, packing))
-        return {"sc_correction": torch.zeros(student_logits.shape[:2])}
+        assert sampled_token_ids is labels
+        return {"sc_correction": torch.zeros_like(labels), "log_probs": torch.ones_like(labels)}
 
     with patch(
         "verl.workers.engine.megatron.transformer_impl.vocab_parallel_log_probs_from_logits",
@@ -128,7 +131,7 @@ def test_megatron_logits_processor_runs_score_centering_hook_and_log_probs(score
     ) as mock_log_probs:
         ret = engine._lm_head_logits_processor(
             torch.randn(1, total_nnz, vocab_size),
-            torch.randint(0, vocab_size, (1, total_nnz)),
+            labels,
             torch.ones(1, total_nnz),
             calculate_sum_pi_squared=False,
             calculate_entropy=False,
@@ -141,8 +144,12 @@ def test_megatron_logits_processor_runs_score_centering_hook_and_log_probs(score
             pad_to_length_bucket=512,
         )
 
-    mock_log_probs.assert_called_once()
-    assert "log_probs" in ret
+    if score_centering:
+        mock_log_probs.assert_not_called()
+        assert ret["log_probs"].eq(1).all()
+    else:
+        mock_log_probs.assert_called_once()
+        assert "log_probs" in ret
     expected_packing = {
         "quant_align_size": None,
         "pad_to_length_bucket": 512,
@@ -222,6 +229,10 @@ def test_megatron_log_probs_do_not_touch_the_logits_score_centering_saved():
     engine.engine_config = SimpleNamespace(entropy_from_logits_with_chunking=False, entropy_from_logits_chunk_size=1024)
     engine.tf_config = SimpleNamespace(fp8=None)
     seen = {}
+    # A single packed batch is a view of Megatron's sequence-first projection.
+    projection = torch.randn(total_nnz, 1, vocab_size, requires_grad=True)
+    logits = (projection * 1.0).transpose(0, 1)
+    temperature = torch.linspace(0.75, 1.25, total_nnz).unsqueeze(0)
 
     def logits_processor(student_logits, data, data_format, **packing):
         seen["logits"] = student_logits
@@ -237,9 +248,9 @@ def test_megatron_log_probs_do_not_touch_the_logits_score_centering_saved():
         side_effect=shifting_log_probs,
     ):
         engine._lm_head_logits_processor(
-            torch.randn(1, total_nnz, vocab_size, dtype=torch.float32),
+            logits,
             torch.randint(0, vocab_size, (1, total_nnz)),
-            torch.ones(1, total_nnz),
+            temperature,
             calculate_sum_pi_squared=False,
             calculate_entropy=False,
             distillation_use_topk=False,
@@ -250,4 +261,8 @@ def test_megatron_log_probs_do_not_touch_the_logits_score_centering_saved():
             data_format="thd",
         )
 
+    torch.testing.assert_close(logits, projection.transpose(0, 1))
     torch.testing.assert_close(seen["logits"], seen["snapshot"])
+    torch.testing.assert_close(seen["logits"], logits / temperature.unsqueeze(-1))
+    seen["logits"].sum().backward()
+    torch.testing.assert_close(projection.grad, temperature.T.unsqueeze(-1).reciprocal().expand_as(projection))

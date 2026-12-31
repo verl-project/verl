@@ -104,20 +104,24 @@ def _local_ids(token_ids: torch.Tensor, vocab_start: int, vocab_size: int) -> tu
 class _TopKLogProbsFromLogits(torch.autograd.Function):
     """log_softmax(logits).gather(ids) with a bounded fp32 workspace in forward and backward.
 
-    Only the original logits, the ids and two scalars per row are saved; the softmax is
-    recomputed per chunk in backward. Under vocab parallelism each rank holds a contiguous
+    Backward saves the logits, ids and a few scalars per row, and reconstructs the softmax
+    per chunk. Under vocab parallelism each rank holds a contiguous
     vocab shard: the row maximum and normalizer are all-reduced across the group and ids
     outside the local shard contribute zero to the summed gather.
     """
 
     @staticmethod
-    def forward(ctx, logits, token_ids, chunk_size, process_group):
+    def forward(ctx, logits, token_ids, chunk_size, process_group, has_sampled_token):
         n, vocab_size = logits.shape
         vocab_start = _vocab_start(vocab_size, process_group)
         chunk_size = chunk_size if chunk_size > 0 else max(n, 1)
         output = torch.empty(token_ids.shape, device=logits.device, dtype=torch.float32)
         maxima = torch.empty((n, 1), device=logits.device, dtype=torch.float32)
         denominators = torch.empty_like(maxima)
+        # A different all-reduce size can change the fp32 summation order across TP ranks.
+        # Preserve Megatron CE's full-row reduction for the sample with one scalar per row.
+        separate_sum = has_sampled_token and process_group is not None and n > chunk_size
+        sampled_denominators = torch.empty_like(maxima) if separate_sum else None
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
             work = logits[start:end].to(dtype=torch.float32, copy=True)
@@ -128,34 +132,56 @@ class _TopKLogProbsFromLogits(torch.autograd.Function):
             _all_reduce(targets, torch.distributed.ReduceOp.SUM, process_group)
             work.sub_(maximum).exp_()
             denominator = work.sum(dim=-1, keepdim=True)
+            if separate_sum:
+                sampled_denominators[start:end] = denominator
             _all_reduce(denominator, torch.distributed.ReduceOp.SUM, process_group)
-            output[start:end] = (targets - maximum) - denominator.log()
+            output[start:end] = targets - maximum
+            head = output[start:end, :-1] if separate_sum else output[start:end]
+            head.sub_(denominator.log())
             maxima[start:end] = maximum
             denominators[start:end] = denominator
             del work
-        ctx.save_for_backward(logits, token_ids, maxima, denominators)
-        ctx.chunk_size = chunk_size
+        if separate_sum:
+            _all_reduce(sampled_denominators, torch.distributed.ReduceOp.SUM, process_group)
+            output[:, -1:].sub_(sampled_denominators.log())
+        ctx.save_for_backward(logits, token_ids, maxima, denominators, sampled_denominators)
+        # The joint backward needs two fp32 tiles. Keep their combined size
+        # within the same row budget as the head-only backward.
+        ctx.chunk_size = max(1, min(n, chunk_size) // 2) if has_sampled_token else chunk_size
         ctx.vocab_start = vocab_start
+        ctx.has_sampled_token = has_sampled_token
         return output
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_output):
-        logits, token_ids, maxima, denominators = ctx.saved_tensors
+        logits, token_ids, maxima, denominators, sampled_denominators = ctx.saved_tensors
         n, vocab_size = logits.shape
         grad_input = torch.empty_like(logits)
         for start in range(0, n, ctx.chunk_size):
             end = min(start + ctx.chunk_size, n)
             work = logits[start:end].to(dtype=torch.float32, copy=True)
-            work.sub_(maxima[start:end]).exp_().div_(denominators[start:end])
+            work.sub_(maxima[start:end]).exp_()
             grad = grad_output[start:end].float()
-            work.mul_(-grad.sum(dim=-1, keepdim=True))
             local_ids, local_mask = _local_ids(token_ids[start:end], ctx.vocab_start, vocab_size)
+            if ctx.has_sampled_token:
+                # Match Megatron's separate cross-entropy VJP. Round each branch to the
+                # logits dtype *before* adding, including when the sampled id is in the head.
+                normalizer = sampled_denominators if sampled_denominators is not None else denominators
+                sampled = work.div(normalizer[start:end])
+                sampled.scatter_add_(-1, local_ids[:, -1:], -local_mask[:, -1:].float())
+                grad_input[start:end] = sampled.mul_(-grad[:, -1:])
+                del sampled
+                grad, local_ids, local_mask = grad[:, :-1].contiguous(), local_ids[:, :-1], local_mask[:, :-1]
+            work.div_(denominators[start:end]).mul_(-grad.sum(dim=-1, keepdim=True))
             work.scatter_add_(-1, local_ids, grad.masked_fill(~local_mask, 0.0))
-            grad_input[start:end] = work
+            if ctx.has_sampled_token:
+                grad_input[start:end].add_(work.to(logits.dtype))
+            else:
+                grad_input[start:end] = work
             del work
         # every rank differentiates the same replicated output, so no all-reduce here
-        return grad_input, None, None, None
+        return grad_input, None, None, None, None
 
 
 def topk_log_probs_from_logits(
@@ -163,6 +189,8 @@ def topk_log_probs_from_logits(
     token_ids: torch.Tensor,
     chunk_size: int = TOPK_LOG_PROB_CHUNK_SIZE,
     process_group: Optional[torch.distributed.ProcessGroup] = None,
+    *,
+    sampled_token_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute full-vocab-normalized log-probs of ``logits`` at ``token_ids``, chunked for memory.
 
@@ -173,15 +201,20 @@ def topk_log_probs_from_logits(
     Args:
         logits: Trainer logits, shape (N, V), any float dtype. With ``process_group``, the
             local vocab shard of rank r covers global ids ``[r * V, (r + 1) * V)``.
+        sampled_token_ids: Optional (N,) global ids. Append their log-probs as a separate last column.
         token_ids: Global token ids to gather, shape (N, k), any integer dtype.
         chunk_size: Number of rows processed per chunk. Default: 4096.
         process_group: Vocab-parallel group the logits are sharded over, default None (full vocab).
 
     Returns:
-        Log-probs of ``token_ids`` under the full-vocab softmax of ``logits``, shape (N, k),
+        Log-probs under the full-vocab softmax, shape (N, k) or (N, k + 1) with sampled ids,
         dtype float32, with gradient to ``logits``, identical on every rank of the group.
     """
-    return _TopKLogProbsFromLogits.apply(logits, token_ids.long(), chunk_size, process_group)
+    if sampled_token_ids is not None:
+        token_ids = torch.cat((token_ids, sampled_token_ids.unsqueeze(-1)), dim=-1)
+    return _TopKLogProbsFromLogits.apply(
+        logits, token_ids.long(), chunk_size, process_group, sampled_token_ids is not None
+    )
 
 
 def score_centering_weight_fn(
@@ -424,12 +457,14 @@ def score_centering_logits_processor(
     cp_layout: str = "zigzag",
     local_cp_size: Optional[int] = None,
     pad_to_length_bucket: Optional[int] = None,
+    sampled_token_ids: Optional[torch.Tensor] = None,
 ) -> dict[str, torch.Tensor]:
     """Per-token centering term from the trainer logits, in the engine's logits-processor slot.
 
     Args:
         student_logits: Trainer logits, already temperature-scaled, shape (1, nnz/sp, V); under the
             megatron strategy the local vocab-parallel shard, shape (1, nnz/cp, V/tp).
+        sampled_token_ids: Optional packed, already shifted labels matching the rows of ``student_logits``.
         data: Micro input batch, holding the nested ``rollout_topk_ids``/``rollout_topk_log_probs``
             sampler heads of shape [B, j, k] and the optional ``rollout_support_complete`` receipts.
             With ``loss_type="ppo_clip"`` also the per-response-token ``advantages``.
@@ -440,6 +475,7 @@ def score_centering_logits_processor(
 
     Returns:
         Dict with, each of shape (1, nnz/sp):
+            log_probs: Sampled log-probabilities, only when ``sampled_token_ids`` is supplied.
             sc_correction: Centering term, with gradient to ``student_logits``.
             sc_sampler_head_mass: Sampler's head probability mass, detached.
             sc_train_head_mass: Trainer's head probability mass, detached.
@@ -519,13 +555,22 @@ def score_centering_logits_processor(
         weight_fn = score_centering_weight_fn(
             rollout_correction.get("rollout_is", None), rollout_correction.get("rollout_is_threshold", 2.0)
         )
+    outputs = {}
     if student_topk_log_probs is None:
         if student_logits is None:
             raise ValueError("Either student_logits or student_topk_log_probs must be provided")
         train_head_log_probs = topk_log_probs_from_logits(
-            student_logits.squeeze(0), topk_ids.squeeze(0), process_group=process_group
+            student_logits.squeeze(0),
+            topk_ids.squeeze(0),
+            process_group=process_group,
+            sampled_token_ids=sampled_token_ids.squeeze(0) if sampled_token_ids is not None else None,
         )
+        if sampled_token_ids is not None:
+            outputs["log_probs"] = train_head_log_probs[:, -1].unsqueeze(0)
+            train_head_log_probs = train_head_log_probs[:, :-1]
     else:
+        if sampled_token_ids is not None:
+            raise ValueError("sampled_token_ids requires student_logits")
         if student_logits is not None:
             raise ValueError("Provide either student_logits or student_topk_log_probs, not both")
         if student_topk_log_probs.shape != topk_ids.shape:
@@ -537,6 +582,7 @@ def score_centering_logits_processor(
     )
     tail_mass = (1 - sampler_head_mass).clamp(min=0)
     return {
+        **outputs,
         "sc_correction": correction.unsqueeze(0),
         "sc_sampler_head_mass": sampler_head_mass.unsqueeze(0),
         "sc_train_head_mass": train_head_mass.unsqueeze(0),
@@ -560,6 +606,7 @@ def score_centering_ppo_loss(
     cp_layout: str = "zigzag",
     local_cp_size: Optional[int] = None,
     pad_to_length_bucket: Optional[int] = None,
+    sampled_token_ids: Optional[torch.Tensor] = None,
 ):
     """Actor loss function used both for the logits processor and the final policy loss.
     - student_logits is not None, compute the centering term in the logits processor.
@@ -571,6 +618,7 @@ def score_centering_ppo_loss(
         data: Micro input batch, contains the nested rollout top-k head.
         dp_group: Data parallel group for ``ppo_loss``.
         student_logits: (1, nnz/sp, V).
+        sampled_token_ids: Packed labels for the non-fused Megatron logits processor.
         data_format: "thd" or "bshd". Only "thd" is supported.
         quant_align_size, pad_to_length_bucket, cp_layout, local_cp_size: how the Megatron engine packed
             the student inputs, see ``score_centering_logits_processor``.
@@ -586,6 +634,7 @@ def score_centering_ppo_loss(
             config,
             data_format,
             student_topk_log_probs=student_topk_log_probs,
+            sampled_token_ids=sampled_token_ids,
             quant_align_size=quant_align_size,
             min_local_rows=min_local_rows,
             pad_to_length_bucket=pad_to_length_bucket,
