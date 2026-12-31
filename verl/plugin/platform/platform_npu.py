@@ -176,7 +176,12 @@ class PlatformNPU(PlatformBase):
     # IPC support
     # ------------------------------------------------------------------
 
+    _ipc_supported: Optional[bool] = None
+
     def is_ipc_supported(self) -> bool:
+        if self._ipc_supported is not None:
+            return self._ipc_supported
+
         import subprocess
 
         from verl.utils.distributed.device import AscendHardwareVersion, check_ipc_version_support, get_npu_versions
@@ -188,9 +193,13 @@ class PlatformNPU(PlatformBase):
         except Exception as e:
             raise RuntimeError(f"Error checking IPC support: {e}") from e
 
-        if hardware_version == AscendHardwareVersion.A5:
-            return True
-        return check_ipc_version_support(software_version, cann_version)
+        supported = hardware_version == AscendHardwareVersion.A5 or check_ipc_version_support(
+            software_version, cann_version
+        )
+        # Device discovery can fail before torch_npu initializes. Retry the version-only fallback next time.
+        if hardware_version != AscendHardwareVersion.NONE:
+            self._ipc_supported = supported
+        return supported
 
     # ------------------------------------------------------------------
     # Point-to-point RDMA
