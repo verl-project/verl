@@ -36,6 +36,7 @@ def _stub_methods(actor, **methods):
 def _async_stub():
     actor = object.__new__(StreamingDataloaderAsync)
     actor._validation_active = False
+    actor._abandoned_prompt_uids = defaultdict(set)
     return actor
 
 
@@ -848,6 +849,89 @@ def test_cancelled_validation_sample_drops_leftovers_and_waits_for_new_uids(poll
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("train_ready", [False, True])
+def test_idle_validation_cleans_late_groups_without_train_refill(monkeypatch, train_ready):
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=None, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=60
+    )
+    actor._train_state_ready = train_ready
+    actor._validation_active = True
+    actor._abandoned_prompt_uids["val"].update({"A", "B"})
+    actor._refill_to_watermark = lambda: pytest.fail("validation must not refill train")
+    tags = {
+        "A": streaming_module.tq_schema.prompt_tag("finished", 4),
+        "A_0": streaming_module.tq_schema.session_tag("finished", 0),
+        "A_0_0": {"status": "success"},
+        "B": streaming_module.tq_schema.prompt_tag("running", 4),
+    }
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda: {"val": tags})
+
+    def clear(partition_id, keys):
+        assert partition_id == "val"
+        for key in keys:
+            del tags[key]
+
+    monkeypatch.setattr(streaming_module.tq, "kv_clear", clear)
+    actor._coordinator_step()
+    assert set(tags) == {"B"}
+    tags["B"] = streaming_module.tq_schema.prompt_tag("failure", 4)
+    actor._coordinator_step()
+    assert not tags
+    assert not actor._abandoned_prompt_uids
+
+
+def test_wait_strategy_ignores_only_abandoned_inflight_prompts():
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=2, max_off_policy_strategy="wait", sampler_kwargs={}, poll_interval=60
+    )
+    actor.running_keys["val"].add("old")
+    actor.prompt_global_steps["val"]["old"] = 4
+    assert not actor._has_enough_samples(6, "val", 1, {"fresh"})
+    actor._abandoned_prompt_uids["val"].add("old")
+    assert actor._has_enough_samples(6, "val", 1, {"fresh"})
+
+
+@pytest.mark.parametrize("kind", [streaming_module._RequestKind.SAMPLE, streaming_module._RequestKind.WAIT])
+def test_abandoned_group_cannot_satisfy_train_request(kind):
+    async def run():
+        ready = {"abandoned"}
+        actor = _async_rpc_stub(lambda *_: (ready.copy(), {}, True))
+        actor._abandoned_prompt_uids["train"].add("abandoned")
+        actor._clear_groups = lambda _pid, uids: ready.difference_update(uids)
+        actor.materialize_sampleable = lambda _step, _pid, uids, _size: list(uids)
+        future = asyncio.get_running_loop().create_future()
+        actor._pending_sample = streaming_module._SampleRequest(
+            kind=kind, global_steps=4, partition_id="train", future=future, batch_size=1, target_count=1
+        )
+
+        actor._coordinator_step()
+        assert not ready
+        assert not future.done()
+        ready.add("fresh")
+        actor._coordinator_step()
+        assert future.result() == (["fresh"] if kind is streaming_module._RequestKind.SAMPLE else None, {}, 1)
+
+    asyncio.run(run())
+
+
+def test_explicit_train_request_accepts_replacement_after_eviction():
+    async def run():
+        eviction = {"training/filter_groups/evicted_samples": 1}
+        polls = iter([(set(), eviction, False), ({"replacement"}, {}, True)])
+        actor = _async_rpc_stub(lambda *_: next(polls))
+        actor._submit_batch_to_rollout = lambda batch, _pid: len(batch["uid"])
+        actor.materialize_sampleable = lambda _step, _pid, uids, _size: list(uids)
+        try:
+            result = await asyncio.wait_for(actor.sample(4, 1, prompts={"uid": ["filtered"]}), timeout=1)
+            assert result == (["replacement"], eviction, 1)
+        finally:
+            actor.shutdown()
+
+    asyncio.run(run())
+
+
 def test_count_sampleable_keeps_eviction_metrics_for_next_request():
     async def run():
         eviction = {"training/rollout_failure/evicted_samples": 1}
@@ -898,6 +982,7 @@ def test_async_checkpoint_saves_dataloader_and_transfer_queue(monkeypatch, tmp_p
 
 def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path):
     actor = _async_stub()
+    actor._abandoned_prompt_uids["val"].add("old")
     loaded_states = []
     tq_loads = []
     actor.train_dataloader = SimpleNamespace(load_state_dict=loaded_states.append)
@@ -913,6 +998,7 @@ def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path
 
     assert loaded_states == [{"cursor": 5}]
     assert tq_loads == [str(tmp_path / "transfer_queue")]
+    assert not actor._abandoned_prompt_uids
     assert actor.global_steps == 5
     assert actor._train_state_ready is True
     assert metrics == {"streaming_dataloader/reissued_groups": 0.0}
@@ -1058,6 +1144,7 @@ def test_load_checkpoint_clears_cached_replay_state(monkeypatch):
     actor.input_exhausted = True
     actor._dapo_classification_cache["train"]["old"] = 0.0
     actor._pending_metrics["training/off_policy/evicted_samples"] = 3
+    actor._abandoned_prompt_uids["val"].add("pending")
     actor._reissue_inflight_prompts = lambda: 0
     actor._ensure_coordinator = lambda: None
     actor._wakeup = SimpleNamespace(set=lambda: None)
@@ -1067,6 +1154,7 @@ def test_load_checkpoint_clears_cached_replay_state(monkeypatch):
     assert actor.input_exhausted is False
     assert actor._dapo_classification_cache == {}
     assert actor._pending_metrics == {}
+    assert actor._abandoned_prompt_uids == {"val": {"pending"}}
 
 
 def test_reissue_rejects_completed_sessions_exceeding_rollout_n(monkeypatch):

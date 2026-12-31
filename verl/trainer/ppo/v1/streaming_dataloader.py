@@ -886,6 +886,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
             tq_path = os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue")
             if os.path.exists(tq_path):
                 tq.load_checkpoint(tq_path)
+                # Only a restored queue replaces the groups we were tracking.
+                self._abandoned_prompt_uids.clear()
             else:
                 logger.warning(
                     f"Skipping TransferQueue restore because {tq_path} does not exist; "
@@ -897,8 +899,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
             self._dapo_classification_cache.clear()
         if hasattr(self, "_pending_metrics"):
             self._pending_metrics.clear()
-        if hasattr(self, "_abandoned_prompt_uids"):
-            self._abandoned_prompt_uids.clear()
 
         skip = SkipManager.skip_instances.get("rollout_tq")
         replay_cached_prefix = False
@@ -1073,6 +1073,10 @@ class StreamingDataloaderAsync(StreamingDataloader):
             _accumulate_eviction_metrics(self._pending_metrics, metrics)
             self._cleanup_abandoned_groups()
         else:
+            # Validation pauses training, but cancelled rollouts can still finish.
+            if self._abandoned_prompt_uids:
+                self._sync_metadata_from_transfer_queue()
+                self._cleanup_abandoned_groups()
             return
         self._refill_to_watermark()
 
@@ -1092,12 +1096,11 @@ class StreamingDataloaderAsync(StreamingDataloader):
         }[request.kind]
         sampleable, metrics, ready = self.poll_once(request.global_steps, request.partition_id, target)
         sampleable = self._drop_abandoned_prompt_uids(request.partition_id, sampleable, request.prompt_uids)
-        if request.prompt_uids is not None:
+        # Validation consumes exactly the submitted UIDs. Training draws from the
+        # replay pool, including replacements for filtered or failed prompts.
+        if request.partition_id == "val" and request.prompt_uids is not None:
             sampleable = sampleable & request.prompt_uids
-            if request.partition_id == "val":
-                ready = len(sampleable) >= target
-            else:
-                ready = ready and len(sampleable) >= target
+        ready = ready and len(sampleable) >= target
         if request.partition_id == "train":
             _accumulate_eviction_metrics(self._pending_metrics, metrics)
 
@@ -1190,7 +1193,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
         self, global_steps: int, partition_id: str, batch_size: int, sampleable_keys: set[str]
     ) -> bool:
         if self.max_off_policy_threshold is not None and self.max_off_policy_strategy == "wait":
-            for key in self.pending_keys[partition_id] | self.running_keys[partition_id]:
+            inflight = self.pending_keys[partition_id] | self.running_keys[partition_id]
+            inflight.difference_update(self._abandoned_prompt_uids.get(partition_id, ()))
+            for key in inflight:
                 if (global_steps - self.prompt_global_steps[partition_id][key] + 1) >= self.max_off_policy_threshold:
                     return False
         return len(sampleable_keys) >= batch_size
