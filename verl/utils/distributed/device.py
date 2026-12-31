@@ -136,6 +136,38 @@ def get_nccl_backend() -> str:
 # ---------------------------------------------------------------------------
 
 
+def get_expandable_segments_config() -> bool:
+    """Read the configured restore value, defaulting to verl's historical True.
+
+    This reads configuration, not live allocator state. Programmatic allocator
+    overrides outside verl are not observable here. NPU uses its own variable;
+    CUDA follows PyTorch's CUDA, HIP, then unified configuration precedence.
+    """
+    if get_device_name() == "npu":
+        config = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "")
+    elif get_device_name() == "cuda":
+        config = next(
+            (
+                os.environ[name]
+                for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+                if name in os.environ
+            ),
+            "",
+        )
+    else:
+        return True
+
+    enabled = True
+    for option in config.split(","):
+        key, separator, value = option.partition(":")
+        if separator and key.strip() == "expandable_segments":
+            value = value.strip().lower()
+            if value not in ("true", "false"):
+                raise ValueError(f"Invalid expandable_segments value: {value!r}")
+            enabled = value == "true"
+    return enabled
+
+
 def set_expandable_segments(enable: bool) -> None:
     """Configure memory allocator expandable segments setting.
 
