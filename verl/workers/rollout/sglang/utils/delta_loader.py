@@ -87,10 +87,9 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
 
     encoding = spec["encoding"]
     if encoding == "gap_xor_zstd":
-        from verl.checkpoint_engine.delta_sync.gap_xor_zstd import apply_piece
+        from verl.checkpoint_engine.delta_sync.gap_xor_zstd import apply_flush
 
-        for p in spec["params"]:
-            apply_piece(model, positions, values, p)
+        apply_flush(model, positions, values, spec["params"])
         return
 
     with _masked_copy():

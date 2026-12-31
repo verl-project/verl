@@ -181,3 +181,54 @@ def test_reject_transformed_copy_and_wrong_frame_length():
     flush.params[0].pos_raw_bytes += 1
     with pytest.raises(ValueError, match="frame length"):
         apply_delta(model, _wire(flush))
+
+
+@pytest.mark.parametrize("via_view", [False, True])
+@torch.inference_mode()
+def test_reject_in_place_norm_transform_before_copy(via_view):
+    # Gemma v1 stores the HF norm plus one in its live weights.
+    norm = torch.zeros(1024, dtype=torch.bfloat16)
+    live = torch.ones_like(norm)
+    flush = _seed(norm=norm)._assemble_flush([_piece("norm", norm + 0.25, torch.arange(norm.numel()))])
+    assert flush.params[0].encoding == "gap_xor_zstd"
+
+    def load_weights(chunk):
+        patch = chunk[0][1]
+        target = patch[::2] if via_view else patch
+        target += 1.0
+        live.copy_(patch)
+
+    with pytest.raises(ValueError, match="in-place"):
+        apply_delta(Mock(load_weights=load_weights), _wire(flush))
+    assert torch.equal(live, torch.ones_like(norm))
+
+
+@pytest.mark.parametrize("cache_halves", [False, True])
+def test_fused_destination_rejects_entire_flush_before_live_writes(cache_halves):
+    left, right = "model.layers.0.attn.wq_a.weight", "model.layers.0.attn.wkv.weight"
+    old = torch.zeros(1024, dtype=torch.bfloat16)
+    plain, fused = old.clone(), torch.cat([old, old])
+    engine = _seed(**{"plain": old, left: old, right: old})
+    flush = engine._assemble_flush(
+        [_piece(name, old + 1, torch.arange(old.numel())) for name in ("plain", left, right)]
+    )
+
+    halves = {}
+
+    def load_weights(chunk):
+        weights = dict(chunk)
+        if "plain" in weights:
+            plain.copy_(weights.pop("plain"))
+        if not weights:
+            return
+        halves.update(weights)
+        if left not in halves or right not in halves:
+            if cache_halves:
+                return
+            raise ValueError("fused destination requires both halves in one call")
+        fused.copy_(torch.cat([halves[left], halves[right]]))
+
+    with pytest.raises(ValueError, match="patch view" if cache_halves else "fused destination"):
+        apply_delta(Mock(load_weights=load_weights), _wire(flush))
+    assert torch.equal(plain, old)
+    assert not fused.count_nonzero()

@@ -19,6 +19,7 @@ import math
 
 import numpy as np
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from .encode import ByteStreamParam, DeltaFlush, checksum
 
@@ -172,9 +173,47 @@ def decode_piece(positions: torch.Tensor, values: torch.Tensor, p: dict) -> tupl
     return idx.to(values.device), rows.to(values.device)
 
 
-@torch.no_grad()
-def apply_piece(model, positions, values, p):
-    """Let SGLang route HF tensors to live destinations, including narrowed TP views.
+class _PlanCopy(TorchDispatchMode):
+    """Record sparse edits from a loader's view copies without retaining dense patches."""
+
+    def __init__(self, patch, bits, mask):
+        super().__init__()
+        self.patch_ptr = patch.untyped_storage().data_ptr()
+        self.dtype = patch.dtype
+        self.bits = bits
+        self.mask = mask
+        self.updates = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is not torch.ops.aten.copy_.default:
+            # A view shares storage with the patch. Reject writes at dispatch
+            # even under inference_mode, where version counters are unavailable.
+            if func._schema.is_mutable:
+                raise ValueError(f"gap_xor_zstd cannot apply an in-place loader transform: {func}")
+            return func(*args, **(kwargs or {}))
+
+        dst, src = args[:2]
+        if (
+            src.untyped_storage().data_ptr() != self.patch_ptr
+            or dst.untyped_storage().data_ptr() == self.patch_ptr
+            or dst.dtype != self.dtype
+            or src.dtype != self.dtype
+            or dst.shape != src.shape
+            or dst.device != src.device
+        ):
+            raise ValueError("gap_xor_zstd requires a shape- and dtype-preserving copy from a patch view")
+
+        # Keep only sparse edits across the flush. Raw fallback can write
+        # zeros, so it needs the presence mask even for all-zero values.
+        source = torch.atleast_1d(src.view(self.bits))
+        present = source if self.mask is None else self.mask.as_strided(src.shape, src.stride(), src.storage_offset())
+        index = torch.atleast_1d(present).nonzero(as_tuple=True)
+        self.updates.append((torch.atleast_1d(dst.view(self.bits)), index, source[index], self.mask is None))
+        return dst
+
+
+def _plan_piece(model, positions, values, p):
+    """Resolve SGLang's destination views without modifying live weights.
 
     Zero XOR bytes preserve unchanged elements, including arbitrary NaN payloads.
     Absolute fallback values need a separate presence mask. No floating-point
@@ -190,27 +229,21 @@ def apply_piece(model, positions, values, p):
         mask = torch.zeros_like(patch, dtype=torch.bool)
         mask.reshape(-1)[idx] = True
 
-    class ApplyCopy(torch.overrides.TorchFunctionMode):
-        # Thread-local, scoped to this load. A transformed source cannot safely
-        # be interpreted as an XOR mask or an absolute fallback patch.
-        def __torch_function__(self, func, types, args=(), kwargs=None):
-            if func is not torch.Tensor.copy_:
-                return func(*args, **(kwargs or {}))
-            dst = args[0]
-            src = args[1] if len(args) > 1 else kwargs["src"]
-            if (
-                src.untyped_storage().data_ptr() != patch.untyped_storage().data_ptr()
-                or dst.dtype != dtype
-                or src.dtype != dtype
-                or dst.shape != src.shape
-            ):
-                raise ValueError("gap_xor_zstd requires a shape- and dtype-preserving copy from a patch view")
-            if mask is None:
-                dst.view(bits).bitwise_xor_(src.view(bits))
-            else:
-                present = mask.as_strided(src.shape, src.stride(), src.storage_offset())
-                dst.view(bits).copy_(torch.where(present, src.view(bits), dst.view(bits)))
-            return dst
+    patch = patch.view(dtype)
+    with _PlanCopy(patch, bits, mask) as plan:
+        model.load_weights([(p["name"], patch)])
+    return plan.updates
 
-    with ApplyCopy():
-        model.load_weights([(p["name"], patch.view(dtype))])
+
+@torch.no_grad()
+def apply_flush(model, positions, values, params):
+    """Preflight every decode and loader call before committing any sparse edits."""
+    pending = []
+    for p in params:
+        pending.extend(_plan_piece(model, positions, values, p))
+
+    for dst, index, update, xor in pending:
+        if xor:
+            dst[index] ^= update
+        else:
+            dst[index] = update
