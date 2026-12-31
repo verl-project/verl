@@ -158,6 +158,11 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
 class VeOmniEngine(FSDPEngine):
     _veomni_handles_position_ids = True
 
+    def _skip_external_input_ids_slice(self, is_vlm_model: bool) -> bool:
+        # CP shards inside the model. Under Ulysses the collator shards registered VL inputs after mask creation.
+        ps = parallel_state.get_parallel_state()
+        return is_vlm_model or ps.cp_enabled or getattr(self.module.config, "model_type", None) in VL_TYPE2INDEX
+
     def _apply_veomni_input_transforms(self, model_inputs: dict, micro_batch: TensorDict):
         """Apply VeOmni-specific input transforms shared by LM and value heads.
 
