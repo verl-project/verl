@@ -7,10 +7,10 @@
 # (DEVICE is auto-detected from torch_npu; export DEVICE=gpu|npu only to override.)
 #
 # TensorRT-LLM is GPU-only.
-# `MACHINE=gb200` (Blackwell SM100) bundles: enforce_eager=True, FSDP
-# model_dtype=bfloat16, SGLang attention_backend=flashinfer (FA3 unsupported on
-# SM>90), and ray_init.num_gpus pinned (Docker --privileged bypasses GPU
-# autodetect). Unknown MACHINE values are accepted and only affect experiment_name.
+# `MACHINE=gb200` (Blackwell SM100) bundles: enforce_eager=True, SGLang
+# attention_backend=flashinfer (FA3 unsupported on SM>90), and ray_init.num_gpus
+# pinned (Docker --privileged bypasses GPU autodetect). Unknown MACHINE values are
+# accepted and only affect experiment_name.
 
 set -xeuo pipefail
 
@@ -79,7 +79,6 @@ case "${DEVICE}" in
                 EXTRA+=(
                     actor_rollout_ref.rollout.enforce_eager=True
                     actor_rollout_ref.rollout.free_cache_engine=True
-                    actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16
                     "+ray_kwargs.ray_init.num_gpus=${NGPUS_PER_NODE}"
                 )
                 if [ "${INFER_BACKEND}" = sglang ]; then
