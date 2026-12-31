@@ -287,8 +287,10 @@ class FSDPEngine(BaseEngine):
 
         torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
+        # FSDP2 broadcasts the full state from global rank 0 across all shard groups.
         init_context = get_init_weight_context_manager(
-            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
+            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings,
+            mesh=None if self.engine_config.strategy == "fsdp2" else self.device_mesh,
         )
 
         with init_context(), warnings.catch_warnings():
