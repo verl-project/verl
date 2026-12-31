@@ -114,6 +114,8 @@ class RayResourcePool(ResourcePool):
         max_colocate_count: int = 10,
         detached=False,
         accelerator_type: Optional[str] = None,
+        node_rack_resources: Optional[list[str]] = None,
+        placement_group_target_node_ids: Optional[list[str]] = None,
     ) -> None:
         # TPU claims a chip exclusively per process, so colocating more than one
         # WorkerGroup builds a placement group that can never be satisfied.
@@ -126,6 +128,11 @@ class RayResourcePool(ResourcePool):
         self.pgs = None
         self.detached = detached
         self.accelerator_type = accelerator_type
+        # One Ray custom-resource key per placement group, in the same order as process_on_nodes.
+        # Must match what `ray start --resources` declared, e.g. "RACK_A". See verl.utils.placement.
+        self.node_rack_resources = node_rack_resources
+        # One Ray NodeID per placement group, same ordering again.
+        self.placement_group_target_node_ids = placement_group_target_node_ids
 
     def request_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
         """Create the placement groups of this pool without waiting for them.
@@ -155,12 +162,77 @@ class RayResourcePool(ResourcePool):
                 bundle[self.accelerator_type] = 1e-4
         pg_scheme = [[bundle.copy() for _ in range(process_count)] for process_count in self._store]
 
+        rack_resources = self._aligned_per_pg_option(self.node_rack_resources, "node_rack_resources")
+        if rack_resources:
+            for pg_idx, bundles in enumerate(pg_scheme):
+                rack_key = rack_resources[pg_idx]
+                if not rack_key:
+                    continue
+                # A tiny fraction, like accelerator_type above: enough to constrain scheduling
+                # without consuming the resource that other pools also need to match on.
+                for b in bundles:
+                    b[rack_key] = 1e-4
+            logger.info("Placement groups request rack resources per node slot: %s", rack_resources)
+
+        target_node_ids = self._aligned_per_pg_option(
+            self.placement_group_target_node_ids, "placement_group_target_node_ids"
+        )
+
         lifetime = "detached" if self.detached else None
 
-        return [
-            placement_group(bundles=bundles, strategy=strategy, name=pg_name_prefix + str(idx), lifetime=lifetime)
-            for idx, bundles in enumerate(pg_scheme)
-        ]
+        pgs = []
+        for idx, bundles in enumerate(pg_scheme):
+            pg_name = pg_name_prefix + str(idx)
+            kwargs = {"bundles": bundles, "strategy": strategy, "name": pg_name, "lifetime": lifetime}
+
+            target_nid = target_node_ids[idx] if target_node_ids else None
+            if target_nid:
+                if strategy != "STRICT_PACK":
+                    logger.warning(
+                        "placement_group node target for %s ignored: _soft_target_node_id requires STRICT_PACK, got %s",
+                        pg_name,
+                        strategy,
+                    )
+                else:
+                    # _soft_target_node_id is a private Ray argument and the only way to express
+                    # "prefer this node" for a placement group. It is a hint, so Ray still
+                    # schedules the group elsewhere rather than failing if the node is full;
+                    # the except below covers Ray versions that do not accept it at all.
+                    kwargs["_soft_target_node_id"] = target_nid
+
+            try:
+                pgs.append(placement_group(**kwargs))
+            except TypeError as e:
+                if "_soft_target_node_id" not in kwargs or "unexpected keyword" not in str(e).lower():
+                    raise
+                kwargs.pop("_soft_target_node_id")
+                logger.warning(
+                    "placement_group rejected _soft_target_node_id (%s); retrying without node pin for %s",
+                    e,
+                    pg_name,
+                )
+                pgs.append(placement_group(**kwargs))
+
+        return pgs
+
+    def _aligned_per_pg_option(self, values: Optional[list[str]], option_name: str) -> Optional[list[str]]:
+        """Return ``values`` only when it has one entry per placement group, else ``None``.
+
+        A length mismatch would silently shift rack labels or node ids onto the wrong groups, so
+        drop the option entirely and say so rather than placing some of them wrongly.
+        """
+        if values is None:
+            return None
+        if len(values) != len(self._store):
+            logger.warning(
+                "%s length (%d) != process_on_nodes length (%d); ignoring it for pool %s",
+                option_name,
+                len(values),
+                len(self._store),
+                self.name_prefix,
+            )
+            return None
+        return values if any(values) else None
 
     def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
         if self.pgs is not None:
@@ -201,6 +273,10 @@ class ResourcePoolManager:
     resource_pool_spec: dict[str, list[int]]
     mapping: dict[int, str]
     max_colocate_count: int = 3
+    # Optional rack-aware placement, keyed by pool name; see verl.utils.placement.
+    # Each list has one entry per entry of resource_pool_spec[pool_name].
+    pool_rack_labels: Optional[dict[str, list[str]]] = None
+    pool_placement_group_target_node_ids: Optional[dict[str, list[str]]] = None
     resource_pool_dict: dict[str, RayResourcePool] = field(default_factory=dict)
 
     def __post_init__(self):
@@ -226,6 +302,10 @@ class ResourcePoolManager:
                 use_gpu=True,
                 max_colocate_count=self.max_colocate_count,
                 name_prefix=resource_pool_name,
+                node_rack_resources=(self.pool_rack_labels or {}).get(resource_pool_name),
+                placement_group_target_node_ids=(self.pool_placement_group_target_node_ids or {}).get(
+                    resource_pool_name
+                ),
             )
             self.resource_pool_dict[resource_pool_name] = resource_pool
 

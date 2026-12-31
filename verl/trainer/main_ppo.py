@@ -174,6 +174,14 @@ class TaskRunnerV1:
         trainer_cls = get_trainer_cls(config.trainer.v1.trainer_mode)
 
         config.transfer_queue.enable = True
+
+        # Choose Megatron parallelism degrees before anything reads them: the resource pool,
+        # the placement search and every worker are built from these values. No-op unless
+        # trainer.auto_parallel.enabled is set.
+        from verl.utils.auto_parallelization import apply_analytical_auto_parallel_degrees
+
+        apply_analytical_auto_parallel_degrees(config)
+
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
         self.config = config

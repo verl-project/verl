@@ -213,6 +213,59 @@ trainer:
   # Number of GPUs per node
   n_gpus_per_node: 8
 
+  # Rack-aware placement search. When true, verl reads RACK_* custom resources from the Ray
+  # cluster (declared via `ray start --resources='{"RACK_A": 1}'`) and chooses nodes so that the
+  # widest parallelism group that fits -- TP first, then TPxCP, then TPxCPxPP -- stays inside one
+  # rack. Clusters that declare no RACK_* resource fall back to flat placement, so leaving this
+  # on is harmless. See verl/utils/placement.py.
+  enable_placement: False
+
+  # Also request the chosen rack as a custom resource on each placement-group bundle, so Ray
+  # itself enforces the rack rather than only being asked to prefer it. Requires the RACK_*
+  # resource names to exist on the cluster; verl validates them and fails with the available
+  # names rather than hanging in pg.ready(). Only meaningful with enable_placement.
+  placement_pin_rack_resources: False
+
+  # Optional {rack_id: ray_resource_name} remap, for when the rack ids used by the search differ
+  # from the resource names declared on the cluster.
+  placement_rack_bundle_resource_map: null
+
+  # Additionally pin each placement group to the specific Ray NodeID the search picked, via
+  # placement_group(_soft_target_node_id=...). This is a hint: Ray still schedules elsewhere if
+  # the node is unavailable. Only meaningful with enable_placement.
+  placement_pin_node_affinity: False
+
+  # Analytical auto-parallel: pick Megatron parallelism degrees from closed-form memory and
+  # divisibility constraints instead of hand-tuning them. No model is loaded and no probe run is
+  # launched, so this costs milliseconds. See verl/utils/auto_parallelization.py.
+  auto_parallel:
+
+    # Enable degree search. When false nothing in this section has any effect.
+    enabled: False
+
+    # Fraction of device memory the chosen configuration may use.
+    target_utilization: 0.9
+
+    # Extra headroom multiplier applied on top of the analytical estimate, covering fragmentation
+    # and the terms the formulas do not model.
+    safety_margin: 1.10
+
+    # "analytical" is the only mode that never loads weights; kept as a key so that a
+    # subprocess-probing mode can be added without a config break.
+    memory_check_mode: analytical
+
+    # "max_mp" prefers the largest TPxPPxCP that fits, which suits Megatron with a colocated
+    # vLLM rollout and is the safer choice when the estimate is imperfect. "max_dp" maximises
+    # data parallelism for throughput instead.
+    objective: max_mp
+
+    # Keep the parallelism degrees already in the config and only fill in what is unset.
+    respect_config_parallelism: False
+
+    # Megatron Core's DotProductAttention asserts CP==1; only enable this on stacks using
+    # TEDotProductAttention, or ref/actor init will fail.
+    allow_context_parallel: False
+
   # Save frequency (by iteration) for model checkpoints
   save_freq: -1
 
