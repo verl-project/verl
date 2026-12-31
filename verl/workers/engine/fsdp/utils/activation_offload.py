@@ -33,7 +33,12 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 def _get_unique_tensor_key(tensor):
-    key = (tensor.untyped_storage().data_ptr() + tensor.storage_offset(), tensor.dtype)
+    # Offload copies each view in logical order into a contiguous CPU tensor.
+    # Views with the same starting address can have different shapes or strides,
+    # so reshaping one saved copy cannot reconstruct all of them correctly.
+    # Contiguous reshapes with the same number of elements can still share a copy.
+    layout = (tensor.numel(),) if tensor.is_contiguous() else (tensor.shape, tensor.stride())
+    key = (tensor.data_ptr(), tensor.dtype, layout)
     return key
 
 
