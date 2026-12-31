@@ -89,6 +89,23 @@ class TestMetric(unittest.TestCase):
         metric = Metric(aggregation="mean", value=5.0)
         self.assertEqual(metric.values, [5.0])
 
+    def test_init_with_list(self):
+        metric = Metric(aggregation="mean", value=[1.0, 2.0])
+        self.assertEqual(metric.values, [1.0, 2.0])
+        self.assertEqual(metric.aggregate(), 1.5)
+
+        sum_metric = Metric(aggregation="sum", value=[1, torch.tensor(2.0), 3.0])
+        self.assertEqual(sum_metric.values, [1, 2.0, 3.0])
+        self.assertEqual(sum_metric.aggregate(), 6.0)
+
+    def test_init_with_empty_list(self):
+        metric = Metric(aggregation="mean", value=[])
+        self.assertEqual(metric.values, [])
+
+    def test_init_with_invalid_list_element_raises(self):
+        with self.assertRaises(ValueError):
+            Metric(aggregation="mean", value=[1.0, "invalid"])
+
     def test_init_with_invalid_aggregation(self):
         """Test Metric initialization with invalid aggregation type."""
         with self.assertRaises(ValueError):
