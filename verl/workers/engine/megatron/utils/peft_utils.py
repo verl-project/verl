@@ -55,6 +55,46 @@ def print_adapter_info(model):
     print(f"{'=' * 60}\n")
 
 
+def check_lora_parallelism(model):
+    """Megatron-Bridge pre-wrap hook: reject adapters that Bridge would silently train or export wrongly.
+
+    Megatron-Bridge was archived before its fixes were merged: pull requests 5635 and 7091 for the tensor-parallel
+    conditions, 7093 for sequential experts. Drop a condition once the Megatron-LM that verl uses has the fix.
+    """
+    from megatron.core import parallel_state
+
+    # Ask the process groups, not the config: null means the TP size, and colocated engines share the first engine's.
+    tp_size = parallel_state.get_tensor_model_parallel_world_size()
+    ep_size = parallel_state.get_expert_model_parallel_world_size()
+    expert_tp_size = parallel_state.get_expert_tensor_parallel_world_size()
+    for chunk in model:
+        for name, module in chunk.named_modules():
+            if not hasattr(module, "adapter"):
+                continue
+            if ".experts." in name and expert_tp_size > 1:
+                setting, issue = (
+                    f"expert_tensor_parallel_size=1 on every Megatron engine (it is {expert_tp_size}; null means "
+                    "tensor_model_parallel_size). A larger expert_model_parallel_size keeps the expert memory per GPU",
+                    5634,
+                )
+            elif ".experts.local_experts." in name and ep_size > 1:
+                setting, issue = "override_transformer_config.moe_grouped_gemm=True", 7092
+            elif (
+                name.endswith(".shared_experts.linear_fc2")
+                and tp_size > 1
+                and module.to_wrap.config.moe_shared_expert_overlap
+            ):
+                setting, issue = "override_transformer_config.moe_shared_expert_overlap=False", 5634
+            else:
+                continue
+            raise NotImplementedError(
+                f"LoRA on {name} needs {setting}. Megatron-Bridge would otherwise train or export a wrong adapter "
+                f"without an error, see https://github.com/NVIDIA-NeMo/Megatron-Bridge/issues/{issue}. Please change "
+                "the setting, or leave this layer out of lora.target_modules."
+            )
+    return model
+
+
 def build_peft_config_for_vllm(lora_config: dict) -> dict:
     """Build the ``peft_config`` every rollout backend receives, from megatron's LoRA config.
 
@@ -124,6 +164,7 @@ def is_3d_moe_vllm_model(hf_config) -> bool:
 __all__ = [
     "count_adapter_parameters",
     "print_adapter_info",
+    "check_lora_parallelism",
     "build_peft_config_for_vllm",
     "is_3d_moe_vllm_model",
 ]

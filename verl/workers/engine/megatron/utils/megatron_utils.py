@@ -282,9 +282,10 @@ def make_megatron_module(
     if peft_cls is not None:
         from megatron.bridge.peft.utils import create_peft_hook, load_peft_adapter_checkpoint
 
-        from verl.workers.engine.megatron.utils.peft_utils import print_adapter_info
+        from verl.workers.engine.megatron.utils.peft_utils import check_lora_parallelism, print_adapter_info
 
         provider.register_pre_wrap_hook(create_peft_hook(peft_cls, training=True))
+        provider.register_pre_wrap_hook(check_lora_parallelism)
 
         adapter_path = peft_config.get("adapter_path", None)
         if adapter_path:
