@@ -613,11 +613,66 @@ class TestProcessValidationMetrics(unittest.TestCase):
                 ("gsm8k", "g1"): 2,
                 ("math_dapo", "m1"): 4,
                 ("math_dapo", "m2"): 2,
+                ("reward_only", "r1"): 2,
             },
+            acc_data_sources={"gsm8k", "math_dapo"},
         )
 
+        self.assertIn("gsm8k", result)
+        self.assertIn("acc", result["gsm8k"])
+        self.assertIn("mean@2", result["gsm8k"]["acc"])
         self.assertAlmostEqual(result["gsm8k"]["acc"]["mean@2"], 0.5)
         self.assertIn("math_dapo", result)
+        self.assertIn("acc", result["math_dapo"])
+        self.assertIn("mean@4", result["math_dapo"]["acc"])
+        self.assertIn("mean@2", result["math_dapo"]["acc"])
+        self.assertAlmostEqual(result["math_dapo"]["acc"]["mean@4"], 0.0)
+        self.assertAlmostEqual(result["math_dapo"]["acc"]["mean@2"], 0.0)
+        self.assertNotIn("acc_success_only", result["math_dapo"])
+        self.assertNotIn("reward_only", result)
+
+    def test_process_validation_metrics_does_not_add_acc_to_unobserved_reward_only_source(self):
+        for explicit_sources in (None, {"gsm8k"}):
+            result = process_validation_metrics(
+                data_sources=["gsm8k"],
+                sample_uids=["p1"],
+                infos_dict={"reward": [1.0], "acc": [1.0]},
+                expected_acc_counts={
+                    ("gsm8k", "p1"): 2,
+                    ("reward_only", "r1"): 2,
+                },
+                acc_data_sources=explicit_sources,
+            )
+
+            self.assertIn("gsm8k", result)
+            self.assertIn("acc", result["gsm8k"])
+            self.assertIn("mean@2", result["gsm8k"]["acc"])
+            self.assertAlmostEqual(result["gsm8k"]["acc"]["mean@2"], 0.5)
+            self.assertNotIn("reward_only", result)
+
+    def test_process_validation_metrics_includes_all_failed_acc_source_when_only_reward_only_observed(self):
+        result = process_validation_metrics(
+            data_sources=["reward_only"],
+            sample_uids=["r1"],
+            infos_dict={"reward": [0.5], "acc": [None]},
+            expected_acc_counts={
+                ("reward_only", "r1"): 2,
+                ("math_dapo", "m1"): 4,
+                ("math_dapo", "m2"): 2,
+            },
+            acc_data_sources={"math_dapo"},
+        )
+
+        self.assertIn("reward_only", result)
+        self.assertIn("reward", result["reward_only"])
+        self.assertIn("mean@1", result["reward_only"]["reward"])
+        self.assertAlmostEqual(result["reward_only"]["reward"]["mean@1"], 0.5)
+        self.assertNotIn("acc", result["reward_only"])
+        self.assertNotIn("acc_success_only", result["reward_only"])
+        self.assertIn("math_dapo", result)
+        self.assertIn("acc", result["math_dapo"])
+        self.assertIn("mean@4", result["math_dapo"]["acc"])
+        self.assertIn("mean@2", result["math_dapo"]["acc"])
         self.assertAlmostEqual(result["math_dapo"]["acc"]["mean@4"], 0.0)
         self.assertAlmostEqual(result["math_dapo"]["acc"]["mean@2"], 0.0)
         self.assertNotIn("acc_success_only", result["math_dapo"])
@@ -630,12 +685,17 @@ class TestProcessValidationMetrics(unittest.TestCase):
             expected_acc_counts={
                 ("math_dapo", "m1"): 4,
                 ("math_dapo", "m2"): 4,
+                ("reward_only", "r1"): 2,
             },
+            acc_data_sources={"math_dapo"},
         )
 
         self.assertIn("math_dapo", result)
+        self.assertIn("acc", result["math_dapo"])
+        self.assertIn("mean@4", result["math_dapo"]["acc"])
         self.assertAlmostEqual(result["math_dapo"]["acc"]["mean@4"], 0.0)
         self.assertNotIn("acc_success_only", result["math_dapo"])
+        self.assertNotIn("reward_only", result)
 
     def test_process_validation_metrics_skips_unobserved_source_for_reward_only_run(self):
         result = process_validation_metrics(
@@ -651,6 +711,27 @@ class TestProcessValidationMetrics(unittest.TestCase):
         self.assertNotIn("acc", result["reward_a"])
         self.assertNotIn("reward_b", result)
 
+        empty_result = process_validation_metrics(
+            data_sources=[],
+            sample_uids=[],
+            infos_dict={"reward": []},
+            expected_acc_counts={("reward_b", "p2"): 2},
+        )
+        self.assertEqual(dict(empty_result), {})
+
+    def test_process_validation_metrics_skips_observed_reward_only_source_even_if_in_acc_data_sources(self):
+        result = process_validation_metrics(
+            data_sources=["reward_only"],
+            sample_uids=["r1"],
+            infos_dict={"reward": [0.5], "acc": [None]},
+            expected_acc_counts={("reward_only", "r1"): 2},
+            acc_data_sources={"reward_only"},
+        )
+
+        self.assertIn("reward_only", result)
+        self.assertNotIn("acc", result["reward_only"])
+        self.assertNotIn("acc_success_only", result["reward_only"])
+
     def test_process_validation_metrics_skips_zero_expected_count_unobserved_source(self):
         result = process_validation_metrics(
             data_sources=["gsm8k", "gsm8k"],
@@ -660,6 +741,7 @@ class TestProcessValidationMetrics(unittest.TestCase):
                 ("gsm8k", "g1"): 2,
                 ("empty_source", "e1"): 0,
             },
+            acc_data_sources={"gsm8k", "empty_source"},
         )
 
         self.assertAlmostEqual(result["gsm8k"]["acc"]["mean@2"], 1.0)

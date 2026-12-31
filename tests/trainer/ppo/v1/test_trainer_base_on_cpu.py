@@ -594,3 +594,80 @@ def test_reserve_resource_pools_reserves_a_shared_pool_once():
     trainer._reserve_resource_pools()
 
     assert reservations == ["global_pool"]
+
+
+def test_val_metrics_update_gates_unobserved_sources_per_source():
+    trainer = _StubTrainer.__new__(_StubTrainer)
+
+    # Unobserved reward-only source must stay acc-free even when another source emits acc.
+    metrics = trainer._val_metrics_update(
+        data_sources=["gsm8k"],
+        sample_uids=["p1"],
+        reward_extra_infos_dict={"reward": [1.0], "acc": [1.0]},
+        sample_turns=[],
+        expected_acc_counts={("gsm8k", "p1"): 2, ("reward_only", "r1"): 2},
+        acc_data_sources={"gsm8k"},
+    )
+    assert metrics["val-core/gsm8k/acc/mean@2"] == pytest.approx(0.5)
+    assert not any("reward_only" in key for key in metrics)
+
+    # Conversely, when only reward-only rows materialize, an all-failed acc source is retained.
+    mixed_metrics = trainer._val_metrics_update(
+        data_sources=["reward_only"],
+        sample_uids=["r1"],
+        reward_extra_infos_dict={"reward": [0.5], "acc": [None]},
+        sample_turns=[],
+        expected_acc_counts={("reward_only", "r1"): 2, ("math_dapo", "m1"): 4},
+        acc_data_sources={"math_dapo"},
+    )
+    assert mixed_metrics["val-core/math_dapo/acc/mean@4"] == pytest.approx(0.0)
+    assert mixed_metrics["val-core/reward_only/reward/mean@1"] == pytest.approx(0.5)
+    assert not any(key.startswith(("val-core/reward_only/acc/", "val-aux/reward_only/acc/")) for key in mixed_metrics)
+
+
+def test_resolve_expected_acc_data_sources_uses_builtin_presets_and_observed_history():
+    expected = {("math_dapo", "m1"): 4, ("reward_only", "r1"): 2}
+
+    # Built-in rule-based reward path resolves built-in acc presets without including unknown sources.
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "reward": {
+                "preset": None,
+                "custom_reward_function": {"path": None},
+                "reward_model": {"enable": False},
+                "reward_manager": {"source": "register", "name": "naive"},
+            }
+        }
+    )
+    assert trainer._resolve_expected_acc_data_sources(expected) == {"math_dapo"}
+
+    # With a reward model enabled (discriminative RM), no sources are assumed to emit acc.
+    trainer.config.reward.reward_model.enable = True
+    assert trainer._resolve_expected_acc_data_sources(expected) == set()
+
+    # With a custom reward function, previously observed acc sources are remembered per source.
+    custom_trainer = _StubTrainer.__new__(_StubTrainer)
+    custom_trainer.config = OmegaConf.create(
+        {
+            "reward": {
+                "preset": None,
+                "custom_reward_function": {"path": "/tmp/custom_reward.py"},
+                "reward_model": {"enable": False},
+                "reward_manager": {"source": "register", "name": "naive"},
+            }
+        }
+    )
+    assert custom_trainer._resolve_expected_acc_data_sources(expected) == set()
+
+    custom_trainer._val_metrics_update(
+        data_sources=["gsm8k", "reward_only"],
+        sample_uids=["g1", "r1"],
+        reward_extra_infos_dict={"reward": [1.0, 0.5], "acc": [1.0, None]},
+        sample_turns=[],
+        expected_acc_counts={("gsm8k", "g1"): 2, ("reward_only", "r1"): 2},
+        acc_data_sources=set(),
+    )
+    assert custom_trainer._resolve_expected_acc_data_sources({("gsm8k", "g2"): 2, ("reward_only", "r2"): 2}) == {
+        "gsm8k"
+    }

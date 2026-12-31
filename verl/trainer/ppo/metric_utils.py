@@ -17,6 +17,7 @@ Metrics related to the PPO trainer.
 
 import logging
 from collections import defaultdict
+from collections.abc import Collection
 from functools import partial
 from typing import Any, Callable
 
@@ -901,6 +902,7 @@ def process_validation_metrics(
     infos_dict: dict[str, list[Any]],
     seed: int = 42,
     expected_acc_counts: dict[tuple[str, str], int] | None = None,
+    acc_data_sources: Collection[str] | None = None,
 ) -> dict[str, dict[str, dict[str, float]]]:
     """
     Process validation metrics into a structured format with statistical analysis.
@@ -916,10 +918,14 @@ def process_validation_metrics(
         infos_dict: Dictionary mapping variable names to lists of values for each sample.
         seed: Random seed for bootstrap sampling. Defaults to 42.
         expected_acc_counts: Expected session count keyed by ``(data_source, uid)``. For data
-            sources that emit ``acc``—and for sources in ``expected_acc_counts`` with zero
-            materialized rows when either another source emits ``acc`` or no rows materialized
-            at all—failure sessions are included with ``acc=0`` while ``acc_success_only``
-            preserves the metric over materialized sessions.
+            sources that emit ``acc``—either observed with non-``None`` ``acc`` values or
+            unobserved sources explicitly listed in ``acc_data_sources``—failure sessions are
+            included with ``acc=0`` while ``acc_success_only`` preserves the metric over
+            materialized sessions.
+        acc_data_sources: Optional collection of data source names known to emit ``acc``. Used
+            to gate zero-filling per source when every planned session for a source in
+            ``expected_acc_counts`` failed to materialize (zero observed rows). Observed sources
+            still opt in strictly based on whether they emitted any non-``None`` ``acc`` value.
 
     Returns:
         A nested dictionary with the structure:
@@ -961,19 +967,18 @@ def process_validation_metrics(
         observed_data_sources = set(data_src2uid2var2vals.keys())
         # Observed sources opt in only if they actually define acc; reward-only evaluators must not
         # acquire a synthetic accuracy metric merely because another source emits one.
-        acc_data_sources = {
+        observed_acc_sources = {
             data_source
             for data_source, uid2var2vals in data_src2uid2var2vals.items()
             if any(value is not None for var2vals in uid2var2vals.values() for value in var2vals.get("acc", []))
         }
-        # If every planned session for a source failed (zero observed rows), keep it in the
-        # denominator as acc=0 whenever the validation run reports acc or materialized no rows at all.
-        include_unobserved_sources = bool(acc_data_sources) or not observed_data_sources
+        # Unobserved (all-failed) sources opt in only when explicitly designated as acc-emitting.
+        explicit_acc_sources = set(acc_data_sources) if acc_data_sources is not None else set()
         for (data_source, uid), expected_count in expected_acc_counts.items():
             if data_source in observed_data_sources:
-                if data_source not in acc_data_sources:
+                if data_source not in observed_acc_sources:
                     continue
-            elif not include_unobserved_sources or expected_count <= 0:
+            elif data_source not in explicit_acc_sources or expected_count <= 0:
                 continue
 
             var2vals = data_src2uid2var2vals[data_source][uid]
