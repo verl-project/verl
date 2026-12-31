@@ -80,6 +80,17 @@ script using our FSDP SFT Trainer.
 
 We also provide various training scripts for SFT on GSM8K dataset in `gsm8k sft directory <https://github.com/verl-project/verl/blob/main/examples/sft/gsm8k/>`_.
 
+Each global SFT batch must contain at least one supervised token after
+tokenization and truncation. A batch with no supervised tokens raises
+``ValueError`` before the SFT trainer dispatches model work.
+The same check aborts validation on a batch with no supervised tokens.
+In SPMD training, every model-parallel rank checks the global count with
+one data-parallel reduction before entering the forward/backward schedule.
+The Ray driver checks the complete batch before distributing it to workers.
+Check the assistant responses,
+loss masks, and ``data.max_length`` if this occurs. An individual rank or
+microbatch may have no targets when the global batch still has supervision.
+
 .. code:: shell
 
    set -x
