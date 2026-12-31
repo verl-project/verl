@@ -35,6 +35,7 @@ except ImportError:
     from verl.utils.misc.transferqueue_utils import KVBatchMeta, tq
 
 from verl.trainer.ppo.score_centering import dummy_rollout_topk
+from verl.utils.aux_output import ROLLOUT_AUX_SLOT, TEACHER_AUX_SLOT
 from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict, unwrap_non_tensor_data
 
@@ -170,8 +171,6 @@ def append_padding_samples(
     batch: KVBatchMeta,
     pad_size: int,
     eos_token_id: int,
-    *,
-    use_aux_refs: bool = False,
 ) -> KVBatchMeta:
     """Append exactly ``pad_size`` synthetic no-op rows to ``batch``."""
     if pad_size == 0:
@@ -184,17 +183,14 @@ def append_padding_samples(
     # Take the first trajectory as the metadata template for padding data.
     source_idx = 0
     source_key = batch.keys[source_idx]
-    get_kwargs = {"resolve_aux": False} if use_aux_refs else {}
-    source_td = tq.kv_batch_get(keys=[source_key], partition_id=batch.partition_id, **get_kwargs)[0]
+    source_td = tq.kv_batch_get(keys=[source_key], partition_id=batch.partition_id)[0]
 
     # Construct the aligned padding template
     template_sample, template_tag = construct_minimal_padding_template(source_td, batch.tags[source_idx], eos_token_id)
-    if use_aux_refs:
-        # Keep padding and real rows in the same reference format without fetching payloads.
-        for key, value in template_sample.items():
-            ref = unwrap_non_tensor_data(value)
-            if isinstance(ref, tq.AuxRef):
-                template_sample[key] = ref.zero_like(SYNTHETIC_PADDING_SEQ_LEN)
+    # Keep padding and real rows in the same reference format without fetching payloads.
+    for slot in (ROLLOUT_AUX_SLOT, TEACHER_AUX_SLOT):
+        if slot in template_sample:
+            template_sample[slot] = unwrap_non_tensor_data(template_sample[slot]).zero_like(SYNTHETIC_PADDING_SEQ_LEN)
 
     # All padding data use the same uid (also the same trajectory_id 0 but with ascending session_ids)
     # This uid is not identical to any of the actual data, so it won't affect the grpo advantage value.

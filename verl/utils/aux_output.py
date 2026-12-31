@@ -15,7 +15,10 @@
 # (object_key, start_token, end_token)
 AuxSpan = tuple[str, int, int]
 
-__all__ = ["AuxSpan", "clip_aux_spans", "stitch_aux_spans"]
+ROLLOUT_AUX_SLOT = "__aux_rollout__"
+TEACHER_AUX_SLOT = "__aux_teacher__"
+
+__all__ = ["AuxSpan", "ROLLOUT_AUX_SLOT", "TEACHER_AUX_SLOT", "clip_aux_spans", "stitch_aux_spans"]
 
 
 def clip_aux_spans(spans: list[AuxSpan], end: int, start: int = 0) -> list[AuxSpan]:

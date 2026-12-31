@@ -1283,7 +1283,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
             self.agent_loop_manager.generate_sequences(batch)
         return len(reissued_uids)
 
-    def _pack_finished_sessions(self, partition_id, uid, completed_ids, rollout_n, child_keys, items) -> None:
+    @staticmethod
+    def _pack_finished_sessions(partition_id, uid, completed_ids, rollout_n, child_keys, items) -> None:
         """Move retained sessions to ``[rollout_n - len(completed_ids), rollout_n)`` to free ``[0, missing)``."""
         missing_count = rollout_n - len(completed_ids)
         remap = {old: missing_count + i for i, old in enumerate(completed_ids)}
@@ -1310,12 +1311,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
         # kv_batch_get returns only fields shared by every key in the request.
         trajectory_puts: list[tuple[list[str], TensorDict | None, list[dict]]] = []
         if retained_trajectories:
-            use_aux_refs = self.config.transfer_queue.aux_object_store.enable
-            aux_get_kwargs = {"resolve_aux": False} if use_aux_refs else {}
             ready_fields_by_key = tq.kv_exists(
                 keys=[old_key for old_key, _, _, _ in retained_trajectories],
                 partition_id=partition_id,
-                **aux_get_kwargs,
             )
             groups_by_fields: dict[tuple[str, ...], list[tuple[str, str, int, dict]]] = defaultdict(list)
             for entry in retained_trajectories:
@@ -1333,7 +1331,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
                         keys=old_keys,
                         partition_id=partition_id,
                         select_fields=list(field_names),
-                        **aux_get_kwargs,
                     )
                     if "session_id" in fields:
                         value = fields["session_id"]

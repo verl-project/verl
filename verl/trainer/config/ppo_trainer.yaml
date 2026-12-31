@@ -180,7 +180,7 @@ algorithm:
 # Share selected vLLM outputs with training through object references in TransferQueue.
 aux_output:
 
-  # Storage does not enable collection. Routing replay selects the rollout outputs.
+  # Storage does not enable collection. Routing replay and topk_log_probs select the rollout outputs.
   rollout:
 
     # External rollout outputs require salt-based cache invalidation.

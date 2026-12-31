@@ -83,6 +83,7 @@ from verl.trainer.ppo.v1.tq_aux_output import AuxTrainerState
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
 from verl.trainer.utils.debug.metrics import calculate_debug_metrics
 from verl.trainer.utils.skip import SkipManager
+from verl.utils.aux_output import ROLLOUT_AUX_SLOT
 from verl.utils.dataset.dataloader import (
     DataLoaderExhausted,
     close_dataloaders,
@@ -1828,11 +1829,7 @@ class PPOTrainer(ABC):
                 )
 
             order = list(chain.from_iterable(partitions))
-            padded = batch
-            if pad_count:
-                padded = append_padding_samples(
-                    batch, pad_count, self.tokenizer.eos_token_id, use_aux_refs=self.aux_state is not None
-                )
+            padded = append_padding_samples(batch, pad_count, self.tokenizer.eos_token_id) if pad_count else batch
             try:
                 yield KVBatchMeta(
                     keys=[padded.keys[i] for i in order],
@@ -2141,15 +2138,28 @@ class PPOTrainer(ABC):
         if self.use_critic:
             fields.append("values")
         moe_lb_metrics_interval = self.config.actor_rollout_ref.rollout.get("moe_load_balance_metrics_interval", 0)
-        data = get_metric_data_with_optional_routed_experts(
-            keys=batch.keys,
-            partition_id=batch.partition_id,
-            fields=fields,
-            moe_lb_metrics_interval=moe_lb_metrics_interval,
-            global_steps=self.global_steps,
-            accumulator=self._rollout_moe_lb_metrics_accumulator,
-            kv_batch_get=tq.kv_batch_get,
-        )
+        if (
+            moe_lb_metrics_interval > 0
+            and self.aux_state is not None
+            and self.aux_state.rollout_uses_object_store
+            and self.config.actor_rollout_ref.rollout.enable_rollout_routing_replay
+        ):
+            data = tq.kv_batch_get(
+                keys=batch.keys,
+                partition_id=batch.partition_id,
+                select_fields=[*fields, ROLLOUT_AUX_SLOT],
+            )
+            tq.resolve_aux_fields(data, fields=["routed_experts"])
+        else:
+            data = get_metric_data_with_optional_routed_experts(
+                keys=batch.keys,
+                partition_id=batch.partition_id,
+                fields=fields,
+                moe_lb_metrics_interval=moe_lb_metrics_interval,
+                global_steps=self.global_steps,
+                accumulator=self._rollout_moe_lb_metrics_accumulator,
+                kv_batch_get=tq.kv_batch_get,
+            )
 
         # Only fetch speculative decoding stats when rollout writes them.
         spec_drafts = spec_accepts = spec_verifies = None

@@ -101,7 +101,7 @@ class AgentLoopOutput(BaseModel):
     routed_experts: Optional[Any] = None
     """Routed experts for the total tokens."""
     aux_objects: Optional[list[AuxSpan]] = Field(default=None, exclude=True)
-    """Auxiliary object-store spans for routed experts."""
+    """Auxiliary object-store spans for rollout outputs."""
     teacher_aux_objects: Optional[list[AuxSpan]] = Field(default=None, exclude=True)
     """Auxiliary object-store spans for teacher top-k predictions."""
     multi_modal_data: Optional[dict[str, Any]] = None

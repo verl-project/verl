@@ -49,6 +49,7 @@ def aux_config(monkeypatch):
 
         monkeypatch.setattr(tq, "AuxRef", SimpleNamespace(from_spans=from_spans), raising=False)
         monkeypatch.setattr(tq, "get_aux_store", object(), raising=False)
+        monkeypatch.setattr(tq, "resolve_aux_fields", lambda data, *, fields=None: data, raising=False)
 
     with initialize_config_module(config_module="verl.trainer.config", version_base=None):
         return compose(
@@ -67,7 +68,7 @@ def aux_config(monkeypatch):
 
 
 @pytest.mark.parametrize("role", ["rollout", "teacher"])
-def test_configure_aux_object_store(aux_config, role):
+def test_configure_aux_object_store(aux_config, role, monkeypatch):
     rollout = aux_config.actor_rollout_ref.rollout
     teacher = aux_config.distillation.teacher_models.teacher_model.inference
     if role == "rollout":
@@ -75,12 +76,21 @@ def test_configure_aux_object_store(aux_config, role):
         with pytest.raises(ValueError, match="salt"):
             configure_aux_object_store(aux_config)
         rollout.external_kv_cache_invalidation = "salt"
+        rollout.moe_load_balance_metrics_interval = 1
+        with monkeypatch.context() as patch:
+            patch.setattr(tq, "resolve_aux_fields", lambda data: data)
+            with pytest.raises(RuntimeError, match="support 'fields'"):
+                configure_aux_object_store(aux_config)
         active, inactive = rollout, teacher
     else:
-        # Opting into teacher storage alone must not enable distillation.
-        assert configure_aux_object_store(aux_config) is None
-        assert not aux_config.transfer_queue.aux_object_store.enable
-        aux_config.distillation.enabled = True
+        with monkeypatch.context() as patch:
+            patch.delattr(tq, "resolve_aux_fields")
+            # Opting into teacher storage alone must not enable distillation or require AuxOutput APIs.
+            assert configure_aux_object_store(aux_config) is None
+            assert not aux_config.transfer_queue.aux_object_store.enable
+            aux_config.distillation.enabled = True
+            with pytest.raises(RuntimeError, match="resolve_aux_fields"):
+                configure_aux_object_store(aux_config)
         active, inactive = teacher, rollout
 
     state = configure_aux_object_store(aux_config)

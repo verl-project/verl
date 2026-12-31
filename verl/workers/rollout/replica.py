@@ -95,7 +95,7 @@ class TokenOutput(BaseModel):
     routed_experts: Optional[Any] = None
     """routed experts of response token ids"""
     aux_objects: Optional[list[AuxSpan]] = Field(default=None, exclude=True)
-    """auxiliary object-store spans for routed experts"""
+    """auxiliary object-store spans for auxiliary outputs"""
     stop_reason: Optional[str] = None
     """stop reason: 'completed', 'length', 'aborted', or None for unknown"""
     num_preempted: Optional[int] = None

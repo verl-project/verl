@@ -25,37 +25,54 @@ import ray
 from omegaconf import DictConfig, OmegaConf
 
 from verl.trainer.ppo.v1 import tq_schema
-from verl.utils.aux_output import clip_aux_spans
+from verl.utils.aux_output import ROLLOUT_AUX_SLOT, TEACHER_AUX_SLOT
 from verl.workers.rollout.llm_server import LLMServerManager
 
 if TYPE_CHECKING:
-    from verl.experimental.agent_loop import AgentLoopOutput
     from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
-ROLLOUT_AUX_SLOT = "__aux_rollout__"
-TEACHER_AUX_SLOT = "__aux_teacher__"
+# Backend -> verl TensorDict column name -> object-store array name (extend with "sglang" when supported).
+AUX_BACKEND_FIELDS: dict[str, dict[str, str]] = {
+    "vllm": {
+        "routed_experts": "routed_experts",
+        "rollout_topk_ids": "topk_token_ids",
+        "rollout_topk_log_probs": "topk_logprobs",
+        "teacher_ids": "topk_token_ids",
+        "teacher_logprobs": "topk_logprobs",
+    },
+}
 
 
-def _validate_inference(inference: DictConfig, role: str) -> None:
-    if inference.name != "vllm":
-        raise ValueError(f"aux_output requires {role}.name='vllm'.")
-    vllm_kwargs = OmegaConf.select(inference, "engine_kwargs.vllm") or {}
-    if any(vllm_kwargs.get(key) is not None for key in ("aux_output_config", "aux-output-config")):
-        raise ValueError(f"{role}.engine_kwargs.vllm.aux_output_config conflicts with aux_output")
+def _validate_inference(inference: DictConfig, role: str) -> dict[str, str]:
+    backend_fields = AUX_BACKEND_FIELDS.get(inference.name)
+    if backend_fields is None:
+        supported = ", ".join(repr(name) for name in AUX_BACKEND_FIELDS)
+        raise ValueError(f"aux_output requires {role}.name in ({supported}), got {inference.name!r}.")
+    if inference.name == "vllm":
+        vllm_kwargs = OmegaConf.select(inference, "engine_kwargs.vllm") or {}
+        if any(vllm_kwargs.get(key) is not None for key in ("aux_output_config", "aux-output-config")):
+            raise ValueError(f"{role}.engine_kwargs.vllm.aux_output_config conflicts with aux_output")
+    return backend_fields
 
 
 def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
-    """Configure vLLM writers and TransferQueue's aux_object_store in place, returning trainer state."""
+    """Configure external AuxOutput writers and TransferQueue's aux_object_store in place."""
     aux_output = config.aux_output
     rollout = config.actor_rollout_ref.rollout
-    slots: dict[str, dict[str, str]] = {}
     # A storage preference alone must not start a writer or change what the model computes.
-    if aux_output.rollout.use_object_store and rollout.enable_rollout_routing_replay:
-        slots[ROLLOUT_AUX_SLOT] = {"routed_experts": "routed_experts"}
+    rollout_columns: list[str] = []
+    rollout_fields: dict[str, Any] = {}
+    if aux_output.rollout.use_object_store:
+        if rollout.enable_rollout_routing_replay:
+            rollout_columns.append("routed_experts")
+        if rollout.topk_log_probs:
+            rollout_fields["return_topk_logprobs"] = rollout.topk_log_probs
+            rollout_columns.extend(("rollout_topk_ids", "rollout_topk_log_probs"))
 
+    teacher_columns: list[str] = []
     teacher_fields: dict[str, Any] = {}
     if aux_output.teacher.use_object_store and config.distillation.enabled:
         from verl.trainer.distillation.losses import get_distillation_loss_settings
@@ -63,14 +80,11 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
         loss = config.distillation.distillation_loss
         if get_distillation_loss_settings(loss.loss_mode).use_topk:
             teacher_fields["return_topk_logprobs"] = loss.topk
-            slots[TEACHER_AUX_SLOT] = {
-                "teacher_ids": "topk_token_ids",
-                "teacher_logprobs": "topk_logprobs",
-            }
+            teacher_columns.extend(("teacher_ids", "teacher_logprobs"))
 
-    rollout_uses_object_store = ROLLOUT_AUX_SLOT in slots
-    teacher_uses_object_store = TEACHER_AUX_SLOT in slots
-    enabled = bool(slots)
+    rollout_uses_object_store = bool(rollout_columns)
+    teacher_uses_object_store = bool(teacher_columns)
+    enabled = rollout_uses_object_store or teacher_uses_object_store
     shared_store = {
         "object_store": aux_output.object_store,
         "object_store_extra_config": OmegaConf.to_container(aux_output.object_store_extra_config, resolve=True),
@@ -78,24 +92,29 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
     OmegaConf.update(
         config.transfer_queue,
         "aux_object_store",
-        {**shared_store, "enable": enabled, "restore_key_prefix": None, "slots": slots},
+        {**shared_store, "enable": enabled, "restore_key_prefix": None, "slots": {}},
         merge=False,
         force_add=True,
     )
     if not enabled:
         return None
 
-    # Fail before rollout starts. A missing API in a worker would cause every prompt to be retried.
-    from transfer_queue import AuxRef, get_aux_store  # noqa: F401
+    import transfer_queue as tq
+
+    missing_apis = {"AuxRef", "get_aux_store", "resolve_aux_fields"}.difference(vars(tq))
+    if missing_apis:
+        raise RuntimeError(f"aux_output requires TransferQueue support for {', '.join(sorted(missing_apis))}.")
 
     namespace = rollout.get("prefix_cache_namespace") or uuid.uuid4().hex
-    writers: list[tuple[DictConfig, str, dict]] = []
+    slots: dict[str, dict[str, str]] = {}
+    writers: list[tuple[DictConfig, str, dict[str, Any]]] = []
     if rollout_uses_object_store:
-        _validate_inference(rollout, "rollout")
+        backend_fields = _validate_inference(rollout, "rollout")
         if rollout.external_kv_cache_invalidation != "salt":
             raise ValueError("aux_output.rollout.use_object_store=True requires external_kv_cache_invalidation='salt'")
+        slots[ROLLOUT_AUX_SLOT] = {column: backend_fields[column] for column in rollout_columns}
         # Rollout already passes the routing replay flag to vLLM.
-        writers.append((rollout, f"verl-{namespace}", {}))
+        writers.append((rollout, f"verl-{namespace}", rollout_fields))
 
     if teacher_uses_object_store:
         models = config.distillation.teacher_models
@@ -104,7 +123,8 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
             if len(models) > 1 and name == "teacher_model":
                 continue
             key = "default" if len(models) == 1 else teacher.key
-            _validate_inference(teacher.inference, f"teacher {key!r} inference")
+            backend_fields = _validate_inference(teacher.inference, f"teacher {key!r} inference")
+            slots[TEACHER_AUX_SLOT] = {column: backend_fields[column] for column in teacher_columns}
             OmegaConf.update(teacher.inference, "prefix_cache_namespace", namespace, force_add=True)
             prefix = f"verl-opd-{quote(str(key), safe='')}-{namespace}"
             writers.append((teacher.inference, prefix, teacher_fields))
@@ -119,6 +139,7 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
         object_key_prefixes.append(prefix)
 
     restore_prefix = f"{object_key_prefixes[0]}/{quote(f'{namespace}:ckpt:', safe='')}"
+    config.transfer_queue.aux_object_store.slots = slots
     config.transfer_queue.aux_object_store.restore_key_prefix = restore_prefix
     return AuxTrainerState(
         rollout_uses_object_store=rollout_uses_object_store,
@@ -127,21 +148,6 @@ def configure_aux_object_store(config: DictConfig) -> AuxTrainerState | None:
         object_key_prefixes=object_key_prefixes,
         restore_key_prefix=restore_prefix,
     )
-
-
-def pack_agent_aux_refs(field: dict[str, Any], output: AgentLoopOutput) -> None:
-    """Pack the auxiliary spans belonging to this trajectory into TransferQueue references."""
-    import transfer_queue as tq
-
-    prompt_len = len(output.prompt_ids)
-    seq_len = prompt_len + len(output.response_ids)
-    if output.aux_objects is not None:
-        spans = clip_aux_spans(output.aux_objects, seq_len)
-        field[ROLLOUT_AUX_SLOT] = tq.AuxRef.from_spans(spans, seq_len=seq_len)
-    if output.teacher_aux_objects is not None:
-        # Each response token is predicted by the preceding input row.
-        spans = clip_aux_spans(output.teacher_aux_objects, end=seq_len - 1, start=max(prompt_len - 1, 0))
-        field[TEACHER_AUX_SLOT] = tq.AuxRef.from_spans(spans, seq_len=seq_len)
 
 
 def reclaim_aux_prefixes(prefixes: list[str]) -> None:
