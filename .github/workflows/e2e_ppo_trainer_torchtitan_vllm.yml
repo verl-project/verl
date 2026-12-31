@@ -41,6 +41,7 @@ on:
     paths:
       - "verl/workers/engine/torchtitan/**"
       - "verl/workers/config/engine.py"
+      - "tests/special_distributed/test_torchtitan_logprobs.py"
       # Validate changes to the environment consumed by uv run --frozen.
       - "pyproject.toml"
       - "uv.lock"
@@ -56,6 +57,7 @@ on:
       # Entrypoints
       - ".github/workflows/e2e_ppo_trainer_torchtitan_vllm.yml"
       - "tests/special_e2e/run_ppo_trainer_torchtitan.sh"
+      - "tests/special_distributed/test_torchtitan_logprobs.py"
       - "verl/workers/engine/torchtitan/**"
       - "verl/workers/config/engine.py"
       - "pyproject.toml"
@@ -113,6 +115,10 @@ jobs:
       - name: Check final pip list
         run: |
           $UV_RUN uv pip list
+      - name: Check TorchTitan tensor-parallel log-probabilities
+        run: |
+          $UV_RUN torchrun --standalone --nproc-per-node=2 -m pytest -q tests/special_distributed/test_torchtitan_logprobs.py
+          VERL_DISABLE_FLASH_ATTN_CE=1 $UV_RUN torchrun --standalone --nproc-per-node=2 -m pytest -q tests/special_distributed/test_torchtitan_logprobs.py -k logprobs_and_gradients
       - name: Prepare GSM8K dataset
         run: |
           $UV_RUN ray stop --force
