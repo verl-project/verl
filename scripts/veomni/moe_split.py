@@ -70,7 +70,14 @@ def main(merge_hf_path, split_hf_path):
         for name, tensor in state_dict_iterator:
             new_state_dict[name] = tensor.cpu()
 
-    num_experts = config.num_experts
+    if hasattr(config, "num_experts"):
+        # qwen3moe
+        num_experts = config.num_experts
+    elif hasattr(config, "n_routed_experts"):
+        # deepseek
+        num_experts = config.n_routed_experts
+    else:
+        raise RuntimeError("could not find how many experts to assign")
     num_hidden_layers = config.num_hidden_layers
     for i in range(num_hidden_layers):
         print(f"Converting layer {i}")
