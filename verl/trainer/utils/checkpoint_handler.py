@@ -44,6 +44,21 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_SFT_LOGGING_LEVEL", "WARN"))
 
 
+def _batches_yielded(state: dict) -> int | None:
+    """Read completed batches from torchdata's single- or multi-worker iterator state."""
+    if "_num_yielded" in state:
+        return state["_num_yielded"]
+    # Workers can prefetch beyond the last batch seen by the trainer. Use
+    # snapshot progress plus its replay offset, never the sampler cursor.
+    snapshot = state.get("_snapshot")
+    if isinstance(snapshot, dict):
+        step = snapshot.get("_snapshot_step")
+        offset = state.get("_steps_since_snapshot")
+        if isinstance(step, int) and isinstance(offset, int):
+            return step + offset
+    return None
+
+
 class OrchestrationMode(Enum):
     SPMD = 0
     RAY = 1
@@ -122,7 +137,10 @@ class CheckpointHandler:
             dataloader_local_path = os.path.join(local_global_step_folder, f"data_{dp_rank}.pt")
 
             # Use StatefulDataLoader's built-in state dict functionality
-            dataloader_state_dict = self.train_dataloader.state_dict()
+            dataloader_state_dict = dict(self.train_dataloader.state_dict())
+            # Keep the saved epoch length with the state it describes. A resumed
+            # loader may have a different length after a batch-size/DP change.
+            dataloader_state_dict["_verl_steps_per_epoch"] = len(self.train_dataloader)
             torch.save(dataloader_state_dict, dataloader_local_path)
             print(f"Saved dataloader state to: {dataloader_local_path}")
 
@@ -165,19 +183,46 @@ class CheckpointHandler:
 
         # Use checkpoint manager to load model state
         self.engine.load_checkpoint(checkpoint_path)
-        # Always load dataloader state for StatefulDataLoader
-        self._load_dataloader_state(checkpoint_path)
+        # Restore the dataloader position unless the trainer starts a new epoch.
+        self._load_dataloader_state(checkpoint_path, resume_step)
 
         return resume_step
 
-    def _load_dataloader_state(self, checkpoint_path: str):
+    def _load_dataloader_state(self, checkpoint_path: str, resume_step: int):
         """Load dataloader state from checkpoint"""
         dp_rank = self.dp_rank
         dataloader_path = os.path.join(checkpoint_path, f"data_{dp_rank}.pt")
 
         if os.path.exists(dataloader_path):
-            # Use StatefulDataLoader's built-in state dict functionality
             dataloader_state_dict = torch.load(dataloader_path, map_location="cpu", weights_only=False)
+            saved_steps_per_epoch = dataloader_state_dict.pop("_verl_steps_per_epoch", None)
+            steps_per_epoch = len(self.train_dataloader)
+            if saved_steps_per_epoch == steps_per_epoch and steps_per_epoch > 0:
+                # A model-only recovery can leave global_step ahead of a fresh
+                # iterator. Only skip a position known to exhaust the epoch.
+                if (
+                    resume_step > 0
+                    and resume_step % steps_per_epoch == 0
+                    and _batches_yielded(dataloader_state_dict) == steps_per_epoch
+                ):
+                    return
+            else:
+                reason = (
+                    "No saved batches per epoch in the dataloader checkpoint"
+                    if saved_steps_per_epoch is None
+                    else f"The number of batches per epoch changed ({saved_steps_per_epoch} -> {steps_per_epoch})"
+                )
+                log_with_rank(
+                    f"{reason}; cannot infer an epoch boundary safely. Restoring the saved dataloader state "
+                    "with the existing loader semantics. Exact resumption with changed data or topology "
+                    "is not guaranteed.",
+                    logger=logger,
+                    rank=self.rank,
+                    level=logging.WARNING,
+                    log_only_rank_0=True,
+                )
+
+            # Use StatefulDataLoader's built-in state dict functionality
             self.train_dataloader.load_state_dict(dataloader_state_dict)
 
             log_with_rank(
