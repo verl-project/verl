@@ -18,6 +18,7 @@ The concrete Engine implementation using PyTorch FullyShardedDataParallel (FSDP)
 import logging
 import os
 import warnings
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, ContextManager, Optional
 
@@ -90,6 +91,41 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
+
+
+def _fsdp2_lora_merge_targets(module):
+    """Map base weights to plain LoRA projections, or defer the entire merge to PEFT."""
+    if not isinstance(module, FSDPModule):
+        return {}
+
+    from peft.tuners.lora.layer import Linear, LoraLayer
+
+    # An in-place merge updates every alias. A per-tensor merge is only equivalent
+    # when no other key shares the targeted weight (e.g. tied embeddings).
+    uses = Counter(id(p) for _, p in module.named_parameters(remove_duplicate=False))
+    targets = {}
+    for name, layer in module.named_modules():
+        if not isinstance(layer, LoraLayer):
+            continue
+        if (
+            type(layer) is not Linear
+            or type(layer.base_layer) is not torch.nn.Linear
+            or not isinstance(layer.base_layer.weight, DTensor)
+            or uses[id(layer.base_layer.weight)] != 1
+            or layer.merged
+            or layer.disable_adapters
+            or len(layer.active_adapters) != 1
+            # Older PEFT releases track DoRA separately and have no lora_variant.
+            or getattr(layer, "lora_variant", None)
+            or any(getattr(layer, "use_dora", {}).values())
+            or any(getattr(layer, "lora_bias", {}).values())
+        ):
+            return {}
+        adapter = layer.active_adapters[0]
+        if adapter not in layer.lora_A:
+            return {}
+        targets[f"{name}.base_layer.weight"] = (layer, adapter)
+    return targets
 
 
 def _is_scalar_unit_temperature(temperature) -> bool:
@@ -1044,22 +1080,32 @@ class FSDPEngine(BaseEngine):
         return per_tensor_param, peft_config_dict
 
     def _merged_lora_per_tensor_param(self):
-        """Stream merged (base + LoRA) weights for rollout weight sync.
-
-        ``state_dict()`` returns tensors that alias the live FSDP parameter
-        storage, and ``merged_lora_context`` restores the un-merged base
-        weights when it exits. The context therefore must stay open until the
-        consumer has materialized every tensor: ``DTensor.full_tensor()``
-        produces a copy, so yielded tensors remain valid after the restore.
-        Consuming a state_dict captured inside the context after the context
-        has exited would silently send base weights without the adapters.
-        """
+        """Stream merged weights without changing live FSDP2 linear LoRA parameters."""
         device = get_device_id()
         try:
-            with merged_lora_context(self.module, backup_adapters=True):
-                params = normalize_peft_param_name(self.module.state_dict())
-                params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+            targets = _fsdp2_lora_merge_targets(self.module)
+            params = self.module.state_dict() if targets else {}
+            # Wrappers can rewrite state_dict keys. Never silently skip an adapter.
+            if not targets.keys() <= params.keys():
+                targets = {}
+
+            # The fallback mutates live parameters. Its state_dict aliases those
+            # parameters, so materialize every tensor before the context restores them.
+            merge_ctx = nullcontext() if targets else merged_lora_context(self.module, backup_adapters=True)
+            with merge_ctx:
+                model = getattr(self.module, "_fsdp_wrapped_module", self.module)
+                if targets:
+                    targets = convert_weight_keys(normalize_peft_param_name(targets), model)
+                else:
+                    params = self.module.state_dict()
+                params = convert_weight_keys(normalize_peft_param_name(params), model)
                 for name, param in params.items():
+                    if name in targets:
+                        layer, adapter = targets[name]
+                        # Match PEFT's in-place add (including dtype rounding), but only
+                        # on a temporary shard. Never back up the model to host memory.
+                        with torch.no_grad():
+                            param = param.clone().add_(layer.get_delta_weight(adapter))
                     yield (
                         name,
                         param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
