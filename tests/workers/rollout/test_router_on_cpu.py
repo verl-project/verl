@@ -159,10 +159,12 @@ class TestLeastLoaded:
         monkeypatch.setattr("verl.workers.rollout.router.random.choice", check_candidates)
         first, handle = balancer.acquire_server("sticky")
         assert handle == int(first)
-        assert balancer.acquire_server("sticky") == (first, handle)
         for i in range(size - 1):
             balancer.acquire_server(f"fresh-{i}")
+        # All servers now have load one and the first server's entry is clean.
+        assert balancer.acquire_server("sticky") == (first, handle)
         assert balancer.get_inflight_count(first) == 2
+        assert balancer.acquire_server("after-sticky")[0] != first
 
         balancer.release_server(first)
         balancer.release_server(first)
