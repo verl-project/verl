@@ -20,10 +20,18 @@ import pytest
 import torch
 
 import verl.trainer.ppo.core_algos
+from verl.trainer.config import AlgoConfig
 from verl.trainer.ppo.core_algos import (
     compute_gae_advantage_return,
+    compute_gdpo_outcome_advantage,
+    compute_gpg_outcome_advantage,
     compute_grpo_outcome_advantage,
+    compute_grpo_passk_outcome_advantage,
     compute_grpo_vectorized_outcome_advantage,
+    compute_multi_turn_optimal_token_baseline_advantage,
+    compute_opo_outcome_advantage,
+    compute_optimal_token_baseline_advantage,
+    compute_reinforce_plus_plus_baseline_outcome_advantage,
     compute_rloo_outcome_advantage,
     compute_rloo_vectorized_outcome_advantage,
     get_adv_estimator_fn,
@@ -379,6 +387,176 @@ def test_kl_penalty_k3_plus_uses_k2_gradient():
     (grad_k2,) = torch.autograd.grad(out_k2, logprob_k2)
 
     assert torch.allclose(grad_plus, grad_k2)
+
+
+OUTCOME_GROUP_ESTIMATORS = [
+    ("grpo", compute_grpo_outcome_advantage),
+    ("grpo_vectorized", compute_grpo_vectorized_outcome_advantage),
+    ("gdpo", compute_gdpo_outcome_advantage),
+    ("grpo_passk", compute_grpo_passk_outcome_advantage),
+    ("reinforce_plus_plus_baseline", compute_reinforce_plus_plus_baseline_outcome_advantage),
+    ("rloo", compute_rloo_outcome_advantage),
+    ("rloo_vectorized", compute_rloo_vectorized_outcome_advantage),
+    ("opo", compute_opo_outcome_advantage),
+    ("gpg", compute_gpg_outcome_advantage),
+]
+
+OTB_GROUP_ESTIMATORS = [
+    ("optimal_token_baseline", compute_optimal_token_baseline_advantage),
+    ("tir_optimal_token_baseline", compute_multi_turn_optimal_token_baseline_advantage),
+]
+
+
+def _build_index_variants() -> tuple[np.ndarray, dict[str, object]]:
+    ref_index = np.array([0, 0, 1, 1, 0, 1], dtype=np.int64)
+    non_contig = torch.tensor([0, 99, 0, 99, 1, 99, 1, 99, 0, 99, 1, 99], dtype=torch.int64)[::2]
+    assert not non_contig.is_contiguous()
+    variants: dict[str, object] = {
+        "np_str": np.array(["g0", "g0", "g1", "g1", "g0", "g1"], dtype=object),
+        "list_int": [0, 0, 1, 1, 0, 1],
+        "tensor_int64": torch.tensor([0, 0, 1, 1, 0, 1], dtype=torch.int64),
+        "tensor_int32": torch.tensor([0, 0, 1, 1, 0, 1], dtype=torch.int32),
+        "tensor_non_contig": non_contig,
+        "tensor_2d_col": torch.tensor([[0], [0], [1], [1], [0], [1]], dtype=torch.int64),
+    }
+    return ref_index, variants
+
+
+@pytest.mark.parametrize("name,estimator_fn", OUTCOME_GROUP_ESTIMATORS)
+def test_outcome_advantage_estimators_tensor_index_parity(name: str, estimator_fn):
+    """All outcome group advantage estimators must produce identical results across
+    numpy, Python list, and torch.Tensor group index representations.
+    """
+    response_mask = torch.tensor(
+        [
+            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    # Non-zero group means and distinct rewards per group so RLOO baseline subtraction
+    # and Pass@k top-2 selection are non-trivial.
+    token_level_rewards = torch.tensor(
+        [
+            [0.0, 1.5, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 3.5],
+            [0.0, 0.0, 2.0, 0.0],
+            [5.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0, 0.0],
+            [0.0, 8.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    raw_unbaselined = token_level_rewards.sum(dim=-1, keepdim=True) * response_mask
+    config = AlgoConfig()
+
+    ref_index, variants = _build_index_variants()
+    if name in ("grpo", "rloo_vectorized"):
+        variants["tensor_bfloat16"] = torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 1.0], dtype=torch.bfloat16)
+
+    adv_ref, ret_ref = estimator_fn(
+        token_level_rewards=token_level_rewards,
+        response_mask=response_mask,
+        index=ref_index,
+        config=config,
+    )
+    if name == "rloo":
+        assert not torch.allclose(adv_ref, raw_unbaselined)
+
+    for variant_name, idx in variants.items():
+        adv, ret = estimator_fn(
+            token_level_rewards=token_level_rewards,
+            response_mask=response_mask,
+            index=idx,
+            config=config,
+        )
+        if name == "rloo":
+            assert not torch.allclose(adv, raw_unbaselined), (
+                f"RLOO silently skipped baseline subtraction for index variant {variant_name}"
+            )
+        assert torch.allclose(adv, adv_ref, rtol=1e-5, atol=1e-6), f"{name} adv mismatch for {variant_name}"
+        assert torch.allclose(ret, ret_ref, rtol=1e-5, atol=1e-6), f"{name} ret mismatch for {variant_name}"
+
+
+@pytest.mark.parametrize("name,estimator_fn", OTB_GROUP_ESTIMATORS)
+def test_optimal_token_baseline_estimators_tensor_index_parity(name: str, estimator_fn):
+    """OTB and multi-turn TIR-OTB estimators must subtract group baselines and match
+    reference outputs when given torch.Tensor group indices.
+    """
+    torch.manual_seed(42)
+    bsz, seq_len, vocab_size = 6, 6, 16
+    response_mask = torch.tensor(
+        [
+            [1.0, 1.0, 0.0, 1.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 1.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    token_level_rewards = (torch.rand(bsz, seq_len, dtype=torch.float32) + 0.5) * response_mask
+    logits = torch.randn(bsz, seq_len, vocab_size, dtype=torch.float32)
+    probs = torch.softmax(logits, dim=-1)
+    actions = torch.randint(0, vocab_size, (bsz, seq_len))
+    old_log_probs = probs.gather(-1, actions.unsqueeze(-1)).squeeze(-1).log()
+    sum_pi_squared = (probs**2).sum(dim=-1)
+
+    ref_index, variants = _build_index_variants()
+    adv_ref, ret_ref = estimator_fn(
+        token_level_rewards=token_level_rewards,
+        response_mask=response_mask,
+        index=ref_index,
+        old_log_probs=old_log_probs,
+        sum_pi_squared=sum_pi_squared,
+    )
+    assert not torch.allclose(adv_ref, ret_ref * response_mask)
+
+    for variant_name, idx in variants.items():
+        adv, ret = estimator_fn(
+            token_level_rewards=token_level_rewards,
+            response_mask=response_mask,
+            index=idx,
+            old_log_probs=old_log_probs,
+            sum_pi_squared=sum_pi_squared,
+        )
+        assert not torch.allclose(adv, ret * response_mask), (
+            f"{name} silently skipped baseline subtraction for index variant {variant_name}"
+        )
+        assert torch.allclose(adv, adv_ref, rtol=1e-5, atol=1e-6), f"{name} adv mismatch for {variant_name}"
+        assert torch.allclose(ret, ret_ref, rtol=1e-5, atol=1e-6), f"{name} ret mismatch for {variant_name}"
+
+
+@pytest.mark.parametrize(
+    "invalid_index",
+    [
+        pytest.param(torch.zeros((4, 2), dtype=torch.int64), id="2d_non_singleton"),
+        pytest.param(torch.tensor(0, dtype=torch.int64), id="0d_scalar"),
+    ],
+)
+@pytest.mark.parametrize("name,estimator_fn", OUTCOME_GROUP_ESTIMATORS + OTB_GROUP_ESTIMATORS)
+def test_group_advantage_rejects_invalid_tensor_index_shape(name: str, estimator_fn, invalid_index: torch.Tensor):
+    """Non-1D tensor group indices (except trailing singleton dims) must raise ValueError."""
+    bsz, seq_len = 4, 3
+    response_mask = torch.ones((bsz, seq_len), dtype=torch.float32)
+    token_level_rewards = torch.ones((bsz, seq_len), dtype=torch.float32)
+    kwargs: dict[str, object] = {
+        "token_level_rewards": token_level_rewards,
+        "response_mask": response_mask,
+        "index": invalid_index,
+        "config": AlgoConfig(),
+    }
+    if name in ("optimal_token_baseline", "tir_optimal_token_baseline"):
+        kwargs["old_log_probs"] = torch.full((bsz, seq_len), -1.0, dtype=torch.float32)
+        kwargs["sum_pi_squared"] = torch.full((bsz, seq_len), 0.25, dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="Expected 1D group index tensor"):
+        estimator_fn(**kwargs)
 
 
 if __name__ == "__main__":

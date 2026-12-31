@@ -295,12 +295,28 @@ def compute_gae_advantage_return(
     return advantages, returns
 
 
+def _squeeze_tensor_group_index(index: torch.Tensor) -> torch.Tensor:
+    """Validate that a tensor group index is 1D (allowing trailing singleton dims)."""
+    if index.ndim > 1 and all(dim == 1 for dim in index.shape[1:]):
+        return index.reshape(-1)
+    if index.ndim != 1:
+        raise ValueError(f"Expected 1D group index tensor, got shape {tuple(index.shape)}")
+    return index
+
+
+def _normalize_group_index(index: Any) -> Any:
+    """Convert tensor group indices to a 1D Python list so elements hash by value."""
+    if isinstance(index, torch.Tensor):
+        return _squeeze_tensor_group_index(index).detach().cpu().tolist()
+    return index
+
+
 # NOTE(sgm): this implementation only consider outcome supervision, where the reward is a scalar.
 @register_adv_est(AdvantageEstimator.GRPO)  # or simply: @register_adv_est("grpo")
 def compute_grpo_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     epsilon: float = 1e-6,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
@@ -333,6 +349,7 @@ def compute_grpo_outcome_advantage(
         Returns: `(torch.Tensor)`
             shape is (bs, response_length)
     """
+    index = _normalize_group_index(index)
     scores = token_level_rewards.sum(dim=-1)
 
     id2score = defaultdict(list)
@@ -367,7 +384,7 @@ def compute_grpo_outcome_advantage(
 def compute_grpo_vectorized_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     epsilon: float = 1e-6,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
@@ -378,6 +395,8 @@ def compute_grpo_vectorized_outcome_advantage(
       a_i = \\frac{r_i - \\mu_g}{\\sigma_g} (or without dividing by \\sigma_g),
       then broadcast the scalar across the token dimension (multiplied by response_mask).。
     """
+    if isinstance(index, torch.Tensor):
+        index = _squeeze_tensor_group_index(index)
     with torch.no_grad():
         scores = token_level_rewards.sum(dim=-1)
         g = as_torch_index(index, device=scores.device)
@@ -394,7 +413,7 @@ def compute_grpo_vectorized_outcome_advantage(
 def compute_gdpo_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     epsilon: float = 1e-6,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
@@ -438,6 +457,7 @@ def compute_gdpo_outcome_advantage(
         advantages: (bs, response_length)
         returns: (bs, response_length) – same as advantages (outcome-only).
     """
+    index = _normalize_group_index(index)
     score_list = None
     reward_weights = None
 
@@ -504,7 +524,7 @@ def compute_gdpo_outcome_advantage(
 def compute_grpo_passk_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     epsilon: float = 1e-6,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
@@ -528,6 +548,7 @@ def compute_grpo_passk_outcome_advantage(
         returns: (bs, response_length)
     """
     assert config is not None
+    index = _normalize_group_index(index)
     # if True, normalize advantage by std within group
     norm_adv_by_std_in_grpo = config.get("norm_adv_by_std_in_grpo", True)
     scores = token_level_rewards.sum(dim=-1)  # (bs,)
@@ -568,7 +589,7 @@ def compute_grpo_passk_outcome_advantage(
 def compute_reinforce_plus_plus_baseline_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: torch.Tensor,
+    index: np.ndarray | torch.Tensor,
     epsilon: float = 1e-6,
     config: Optional[AlgoConfig] = None,
     **kwargs,
@@ -590,6 +611,7 @@ def compute_reinforce_plus_plus_baseline_outcome_advantage(
         Returns: `(torch.Tensor)`
             shape: (bs, response_length)
     """
+    index = _normalize_group_index(index)
     response_length = token_level_rewards.shape[-1]
     scores = token_level_rewards.sum(dim=-1)
 
@@ -620,7 +642,7 @@ def compute_reinforce_plus_plus_baseline_outcome_advantage(
 def compute_rloo_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     epsilon: float = 1e-6,
     config: Optional[AlgoConfig] = None,
     **kwargs,
@@ -641,6 +663,7 @@ def compute_rloo_outcome_advantage(
         Returns: `(torch.Tensor)`
             shape: (bs, response_length)
     """
+    index = _normalize_group_index(index)
     scores = token_level_rewards.sum(dim=-1)
 
     id2score = defaultdict(list)
@@ -672,7 +695,7 @@ def compute_rloo_outcome_advantage(
 def compute_opo_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     epsilon: float = 1e-6,
     config: Optional[AlgoConfig] = None,
     **kwargs,
@@ -693,6 +716,7 @@ def compute_opo_outcome_advantage(
         Returns: `(torch.Tensor)`
             shape: (bs, response_length)
     """
+    index = _normalize_group_index(index)
     response_length = response_mask.sum(dim=-1)
     scores = token_level_rewards.sum(dim=-1)
 
@@ -803,7 +827,7 @@ def compute_remax_outcome_advantage(
 def compute_gpg_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     epsilon: float = 1e-6,
     f_norm: float = 1.0,
     alpha: float = 1.0,
@@ -831,6 +855,7 @@ def compute_gpg_outcome_advantage(
         Returns: `(torch.Tensor)`
             shape: (bs, response_length)
     """
+    index = _normalize_group_index(index)
     scores = token_level_rewards.sum(dim=-1)
 
     id2score = defaultdict(list)
@@ -866,7 +891,7 @@ def compute_gpg_outcome_advantage(
 def compute_rloo_vectorized_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     epsilon: float = 1e-6,
     config: Optional[AlgoConfig] = None,
     **kwargs,
@@ -890,7 +915,7 @@ def compute_rloo_vectorized_outcome_advantage(
     scores = token_level_rewards.sum(dim=-1)
 
     with torch.no_grad():
-        inv = torch.from_numpy(np.unique(index, return_inverse=True)[1]).to(scores.device)
+        inv = torch.from_numpy(np.unique(_normalize_group_index(index), return_inverse=True)[1]).to(scores.device)
 
         c = torch.bincount(inv)[inv].to(scores.dtype)
         adv = ((c * scores - torch.bincount(inv, weights=scores)[inv]) / (c - 1).clamp_min(1)) * (c > 1)
@@ -904,7 +929,7 @@ def compute_rloo_vectorized_outcome_advantage(
 def compute_optimal_token_baseline_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     old_log_probs: torch.Tensor,
     sum_pi_squared: torch.Tensor,
     rollout_is_weights: torch.Tensor = None,
@@ -948,6 +973,7 @@ def compute_optimal_token_baseline_advantage(
         When rollout_is_weights is provided, W_t is scaled by ρ̄²(t) to minimize MSE under truncated IS:
             B_t* = Σ[G_t × ρ̄²(t) × W_t] / Σ[ρ̄²(t) × W_t]
     """
+    index = _normalize_group_index(index)
     with torch.no_grad():
         batch_size, seq_len = token_level_rewards.shape
         device = token_level_rewards.device
@@ -1023,7 +1049,7 @@ def compute_optimal_token_baseline_advantage(
 def compute_multi_turn_optimal_token_baseline_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
-    index: np.ndarray,
+    index: np.ndarray | torch.Tensor,
     old_log_probs: torch.Tensor,
     sum_pi_squared: torch.Tensor,
     rollout_is_weights: torch.Tensor = None,
@@ -1067,6 +1093,7 @@ def compute_multi_turn_optimal_token_baseline_advantage(
         When rollout_is_weights is provided, W_t is scaled by ρ̄²(t) to minimize MSE under truncated IS:
             B_t* = Σ[G_t × ρ̄²(t) × W_t] / Σ[ρ̄²(t) × W_t]
     """
+    index = _normalize_group_index(index)
     with torch.no_grad():
         # Compute returns (reward-to-go) for each timestep
         token_returns = (token_level_rewards * response_mask).flip(dims=[-1]).cumsum(dim=-1).flip(dims=[-1])
