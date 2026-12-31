@@ -437,6 +437,77 @@ class _DeepSeekToolOutputTokenizer(_DeepSeekBoundaryTokenizer):
         return rendered
 
 
+class _DeepSeekR1ToolOutputTokenizer(_DeepSeekToolOutputTokenizer):
+    """R1-style template: one ``is_output_first`` flag for the whole conversation, so only the
+    first tool output opens the outputs block and later ones start with a newline."""
+
+    def apply_chat_template(
+        self,
+        messages,
+        tokenize=True,
+        add_generation_prompt=True,
+        tools=None,
+        return_dict=False,
+        **kwargs,
+    ):
+        del tools, return_dict, kwargs
+        rendered = ""
+        is_tool = False
+        is_output_first = True
+        for message in messages:
+            role = message["role"]
+            content = message.get("content", "")
+            if role == "tool":
+                if is_output_first:
+                    rendered += self._TOOL_OUTPUTS_BEGIN
+                    is_output_first = False
+                else:
+                    rendered += "\n"
+                rendered += f"{self._TOOL_OUTPUT_BEGIN}{content}{self._TOOL_OUTPUT_END}"
+                is_tool = True
+                continue
+            if is_tool and role == "assistant":
+                rendered += self._TOOL_OUTPUTS_END
+            is_tool = False
+            if role == "assistant":
+                rendered += f"{DeepSeekContinuousTokenBuilder._ASSISTANT_TOKEN}{content}"
+                rendered += DeepSeekContinuousTokenBuilder._EOS_TOKEN
+            elif role == "user":
+                rendered += f"{DeepSeekContinuousTokenBuilder._USER_TOKEN}{content}"
+            else:
+                rendered += f"<{role}>{content}"
+        if is_tool:
+            rendered += self._TOOL_OUTPUTS_END
+        if add_generation_prompt:
+            rendered += f"{DeepSeekContinuousTokenBuilder._ASSISTANT_TOKEN}<think>\n"
+        if tokenize:
+            return self.encode(rendered, add_special_tokens=False)
+        return rendered
+
+
+class _MergingDeepSeekToolOutputTokenizer(_DeepSeekToolOutputTokenizer):
+    """Spells ``<｜tool▁outputs▁end｜>`` with ordinary pieces whose ``<`` merges with the ``>`` that
+    closes ``<｜tool▁output▁end｜>``, the way a BPE vocabulary without DeepSeek's tool tokens (the R1
+    distills on Qwen) does."""
+
+    _MERGED = "><"
+    _MERGED_ID = 1_000_000
+
+    def encode(self, text, add_special_tokens=False):
+        ids, index = [], 0
+        while index < len(text):
+            if text[: index + 1].endswith(self._TOOL_OUTPUT_END) and text.startswith(self._TOOL_OUTPUTS_END, index + 1):
+                ids.append(self._MERGED_ID)
+                index += len(self._MERGED)
+            else:
+                ids.append(ord(text[index]))
+                index += 1
+        return ids
+
+    def decode(self, token_ids, clean_up_tokenization_spaces=False):
+        return "".join(self._MERGED if token_id == self._MERGED_ID else chr(token_id) for token_id in token_ids)
+
+
 _ROLLBACK_TEMPLATE_EQUIVALENCE_FAMILIES = (
     "default",
     "qwen",
@@ -617,6 +688,76 @@ def test_qwen2_auto_uses_qwen_builder_and_newline_boundary_logic():
     assert isinstance(builder, QwenContinuousTokenBuilder)
     assert result.token_ids == [1, tokenizer.im_end_id, tokenizer.newline_id, 2]
     assert result.inserted_token_ids == [tokenizer.newline_id]
+
+
+@pytest.mark.parametrize("model_type", ["qwen2", "qwen3"])
+def test_qwen_model_type_with_deepseek_chat_tokens_uses_deepseek_builder(model_type, caplog):
+    # The DeepSeek-R1 distills keep Qwen model_type values but ship DeepSeek's tokenizer.
+    with caplog.at_level(logging.INFO, logger="verl.utils.tokenizer.continuous_token_wiring"):
+        builder = create_continuous_token_builder(_DeepSeekBoundaryTokenizer(), hf_model_type=model_type)
+
+    assert isinstance(builder, DeepSeekContinuousTokenBuilder)
+    assert "uses DeepSeek chat tokens" in caplog.text
+
+
+def test_deepseek_chat_tokens_are_found_when_missing_qwen_tokens_map_to_a_singleton_unk():
+    class UnkListTokenizer(_DeepSeekBoundaryTokenizer):
+        unk_token = "<unk>"
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, token):
+            token_id = super().convert_tokens_to_ids(token)
+            return [self.unk_token_id] if token_id is None else token_id
+
+    builder = create_continuous_token_builder(UnkListTokenizer(), hf_model_type="qwen2")
+    assert isinstance(builder, DeepSeekContinuousTokenBuilder)
+
+
+def test_deepseek_builder_unwraps_singleton_token_ids():
+    class ListTokenizer(_DeepSeekBoundaryTokenizer):
+        unk_token = "<unk>"
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, token):
+            token_id = super().convert_tokens_to_ids(token)
+            return [self.unk_token_id if token_id is None else token_id]
+
+    plain = DeepSeekContinuousTokenBuilder(_DeepSeekBoundaryTokenizer())
+    builder = DeepSeekContinuousTokenBuilder(ListTokenizer())
+    assert (builder._bos_id, builder._user_id, builder._assistant_id) == (
+        plain._bos_id,
+        plain._user_id,
+        plain._assistant_id,
+    )
+
+
+def test_explicit_qwen_family_with_deepseek_chat_tokens_still_raises():
+    with pytest.raises(ValueError, match="required token '<\\|im_end\\|>'"):
+        create_continuous_token_builder(_DeepSeekBoundaryTokenizer(), model_family="qwen", hf_model_type="qwen2")
+
+
+def test_qwen_model_type_with_partial_deepseek_tokens_keeps_the_qwen_builder():
+    class EosOnlyTokenizer(_TemplateTokenizer):
+        def convert_tokens_to_ids(self, token):
+            return 200 if token == DeepSeekContinuousTokenBuilder._EOS_TOKEN else None
+
+    with pytest.raises(ValueError, match="required token '<\\|im_end\\|>'"):
+        create_continuous_token_builder(EosOnlyTokenizer(), hf_model_type="qwen2")
+
+
+@pytest.mark.parametrize("unk_id", [0, [0]])
+def test_required_token_mapped_to_unk_counts_as_missing(unk_id):
+    class UnkTokenizer(_TemplateTokenizer):
+        unk_token = "<unk>"
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, token):
+            return unk_id
+
+    with pytest.raises(ValueError, match="does not define required token '<\\|im_end\\|>'"):
+        QwenContinuousTokenBuilder(UnkTokenizer())
+    with pytest.raises(ValueError, match="required token '<\\|im_end\\|>'"):
+        create_continuous_token_builder(UnkTokenizer(), hf_model_type="qwen2")
 
 
 def test_unknown_model_with_non_multimodal_processor_uses_default_text_builder(caplog):
@@ -1117,6 +1258,63 @@ def test_deepseek_builder_trims_runtime_tool_outputs_end_before_later_user_conte
     assert result.kind == "context"
     assert aligned_mask[:2] == [1, 1]
     assert aligned_logprobs[:2] == [-0.1, -0.1]
+
+
+def _deepseek_tool_turn() -> dict:
+    return {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "function": {"name": "lookup"}}]}
+
+
+def _deepseek_tool_output(index: int) -> dict:
+    return {"role": "tool", "content": f"answer {index}", "tool_call_id": f"call_{index}", "name": "lookup"}
+
+
+def _deepseek_runtime_ids(tokenizer, messages: list[dict]) -> list[int]:
+    # The model stops at the end-of-sentence marker that closes its assistant turn.
+    rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+    return tokenizer.encode(rendered)
+
+
+@pytest.mark.parametrize("turn", [1, 2, 3])
+def test_deepseek_builder_renders_later_tool_turns_like_the_template(turn):
+    tokenizer = _DeepSeekR1ToolOutputTokenizer()
+    builder = DeepSeekContinuousTokenBuilder(tokenizer)
+    previous_messages = [{"role": "user", "content": "question"}]
+    for index in range(turn):
+        previous_messages += [_deepseek_tool_turn()]
+        if index < turn - 1:
+            previous_messages += [_deepseek_tool_output(index)]
+    updated_messages = previous_messages + [_deepseek_tool_output(turn - 1)]
+
+    result = builder.merge_context_tokens(
+        previous_messages, updated_messages, _deepseek_runtime_ids(tokenizer, previous_messages)
+    )
+
+    assert result.token_ids == tokenizer.apply_chat_template(updated_messages, add_generation_prompt=True)
+
+
+def test_deepseek_builder_strips_merged_tool_outputs_end_before_user():
+    tokenizer = _MergingDeepSeekToolOutputTokenizer()
+    builder = DeepSeekContinuousTokenBuilder(tokenizer)
+    previous_messages = [{"role": "user", "content": "question"}, _deepseek_tool_turn()]
+    tool_messages = previous_messages + [_deepseek_tool_output(0)]
+    updated_messages = tool_messages + [{"role": "user", "content": "continue"}]
+    expected = tokenizer.apply_chat_template(updated_messages, add_generation_prompt=True)
+
+    # Tool output and user message appended together.
+    result = builder.merge_context_tokens(
+        previous_messages, updated_messages, _deepseek_runtime_ids(tokenizer, previous_messages)
+    )
+    assert result.token_ids == expected
+
+    # The user message appended after the tool output was already merged into the runtime stream.
+    runtime_ids = tokenizer.apply_chat_template(tool_messages, add_generation_prompt=False)
+    assert tokenizer.decode(runtime_ids).endswith(_DeepSeekToolOutputTokenizer._TOOL_OUTPUTS_END)
+    assert tokenizer._MERGED_ID in runtime_ids
+    result = builder.merge_context_tokens(tool_messages, updated_messages, runtime_ids)
+    aligned_mask, _ = builder.align_response_metadata(result, [0] * len(runtime_ids))
+    assert result.token_ids == expected
+    assert result.inserted_token_ids == [ord(">")]
+    assert len(aligned_mask) == len(result.token_ids)
 
 
 def test_default_builder_merges_append_only_context_messages():
