@@ -38,7 +38,7 @@ on both P2P WRITE (``_build_layout``) and RDMA READ paths.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Optional
 
@@ -60,11 +60,15 @@ __all__ = [
     "FP8_SHIFTED_SCALE_DIVISOR",
     "index_runs_1d",
     "quantize_2d_tensor",
+    "quantize_2d_tensor_group",
     "quantize_param_shard",
     "quantize_shard_stream",
     "resolve_fp4_scale_divisor",
     "resolve_fp8_scale_divisor",
 ]
+
+_DEFAULT_MAX_GROUP_SHARDS = 64
+_DEFAULT_MAX_GROUP_BYTES = 256 * 1024 * 1024
 
 _FP8_E4M3_MAX = 448.0
 _FP8_MIN_AMAX = 1e-4
@@ -216,6 +220,72 @@ def quantize_2d_tensor(tensor_2d: torch.Tensor, recipe: BlockQuantRecipe) -> tup
         scale_dtype=kernel_scale_dtype,
         scale_fmt=recipe.scale_fmt,
         scale_divisor=resolve_fp8_scale_divisor(tensor_2d.dtype, recipe.scale_fmt),
+    )
+    if recipe.scale_dtype == torch.uint8 and s.dtype == torch.float8_e8m0fnu:
+        s_out = s.view(torch.uint8)
+    elif s.dtype != recipe.scale_dtype:
+        s_out = s.to(recipe.scale_dtype)
+    else:
+        s_out = s
+    return q, s_out
+
+
+def quantize_2d_tensor_group(
+    tensors_2d: Sequence[torch.Tensor],
+    recipe: BlockQuantRecipe,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a group of same-shape 2D tensors with ``recipe`` in a single grouped kernel launch.
+
+    Returns ``(q_group, s_group)`` with leading batch dimension ``len(tensors_2d)``.
+    Bitwise identical to calling :func:`quantize_2d_tensor` on each tensor individually.
+    """
+    if not tensors_2d:
+        raise ValueError("quantize_2d_tensor_group expects at least one 2D tensor")
+    first = tensors_2d[0]
+    if len(tensors_2d) == 1:
+        q, s = quantize_2d_tensor(first, recipe)
+        return q.unsqueeze(0), s.unsqueeze(0)
+    if first.ndim != 2:
+        raise ValueError(f"Expected 2D tensors for block quantization, got shape {tuple(first.shape)}")
+    rows, cols = first.shape
+    if rows % recipe.block_rows or cols % recipe.block_cols:
+        raise ValueError(
+            f"Tensor shape {(rows, cols)} is not divisible by block_shape {(recipe.block_rows, recipe.block_cols)}"
+        )
+    if any(t.shape != first.shape or t.dtype != first.dtype or t.device != first.device for t in tensors_2d):
+        raise ValueError("quantize_2d_tensor_group requires tensors with identical shapes, dtypes, and devices")
+
+    if first.device.type not in ("cuda", "npu"):
+        pairs = [_quantize_2d_cpu_reference(t, recipe) for t in tensors_2d]
+        return torch.stack([p[0] for p in pairs], dim=0), torch.stack([p[1] for p in pairs], dim=0)
+
+    contig = [t if t.is_contiguous() else t.contiguous() for t in tensors_2d]
+    if recipe.is_fp4:
+        from verl.workers.qat.kernel.fp4 import fp4_grouped_quant
+
+        q, s = fp4_grouped_quant(contig, scale_divisor=resolve_fp4_scale_divisor(first.dtype))
+        q_out = q.view(recipe.weight_dtype) if q.dtype != recipe.weight_dtype else q
+        if recipe.scale_dtype == torch.uint8 and s.dtype == torch.float8_e8m0fnu:
+            s_out = s.view(torch.uint8)
+        elif s.dtype != recipe.scale_dtype:
+            s_out = s.to(recipe.scale_dtype)
+        else:
+            s_out = s
+        return q_out, s_out
+
+    from verl.workers.qat.kernel.fp8 import fp8_grouped_quant
+
+    kernel_scale_dtype = (
+        torch.float32
+        if recipe.scale_dtype == torch.float32 or recipe.scale_fmt not in ("e8m0", "ue8m0")
+        else torch.float8_e8m0fnu
+    )
+    q, s = fp8_grouped_quant(
+        contig,
+        (recipe.block_rows, recipe.block_cols),
+        scale_dtype=kernel_scale_dtype,
+        scale_fmt=recipe.scale_fmt,
+        scale_divisor=resolve_fp8_scale_divisor(first.dtype, recipe.scale_fmt),
     )
     if recipe.scale_dtype == torch.uint8 and s.dtype == torch.float8_e8m0fnu:
         s_out = s.view(torch.uint8)
@@ -450,23 +520,27 @@ def _quantize_row_cross_boundary(
     ]
 
 
-def quantize_param_shard(
+@dataclass(frozen=True, slots=True)
+class _PendingLocalBlockShard:
+    """Validated Stage-1 rank-local 2D shard queued for grouped quantization."""
+
+    w_name: str
+    s_name: str
+    tensor_2d: torch.Tensor
+    w_spec: ShardSpec
+    s_spec: ShardSpec
+    recipe: BlockQuantRecipe
+
+
+def _resolve_param_shard(
     name: str,
     local: torch.Tensor,
     spec: ShardSpec,
     recipe: BlockQuantRecipe,
     *,
     meta_only: bool = False,
-) -> list[tuple[str, torch.Tensor, ShardSpec]]:
-    """Quantize one HF-mapped 2D parameter shard into ``[(weight_shard), (scale_shard)]``.
-
-    Supports:
-    - Stage 1 (all backends): strict local-rank alignment to ``(block_rows, block_cols)``.
-    - Stage 2 (VeOmni / FSDP2 dense DTensor ``Shard(0)`` / HSDP): cross-boundary 2D FP8
-      row cuts via ``all_reduce(MAX)`` over the shard group with single-owner scale emission.
-    - ``meta_only=True``: validates shapes/alignment and emits exact placements with zero-byte
-      ``meta`` tensors (no quantization kernels or collectives).
-    """
+):
+    """Validate and classify one HF-mapped 2D parameter shard without running kernels or collectives."""
     if len(spec.full_shape) != 2:
         raise ValueError(f"Block quantization expects 2D full_shape for {name!r}, got {spec.full_shape}")
     full_rows, full_cols = int(spec.full_shape[0]), int(spec.full_shape[1])
@@ -488,7 +562,7 @@ def quantize_param_shard(
 
     empty_dev: torch.device | str = "meta" if meta_only else local.device
     if not contributes:
-        return _empty_shard_pair(w_name, s_name, w_full, s_full, place, pg, recipe, empty_dev)
+        return "empty", _empty_shard_pair(w_name, s_name, w_full, s_full, place, pg, recipe, empty_dev)
 
     # Stage 2: VeOmni / FSDP2 dense DTensor Shard(0) (including HSDP) with 2D FP8 block_rows > 1.
     # Evaluated BEFORE checking local.numel() == 0 so nr == 0 tail ranks (when full_rows < shard_size)
@@ -507,22 +581,24 @@ def quantize_param_shard(
     ):
         chunk = (full_rows + row_shard_size - 1) // row_shard_size
         if chunk % br != 0:
-            return _quantize_row_cross_boundary(
-                w_name,
-                s_name,
-                local,
-                (full_rows, full_cols),
-                w_full,
-                s_full,
-                int(place.global_offset[0]),
-                int(place.local_shape[0]),
-                pg,
-                recipe,
-                meta_only=meta_only,
+            return (
+                "cross_boundary",
+                (
+                    w_name,
+                    s_name,
+                    local,
+                    (full_rows, full_cols),
+                    w_full,
+                    s_full,
+                    int(place.global_offset[0]),
+                    int(place.local_shape[0]),
+                    pg,
+                    recipe,
+                ),
             )
 
     if local.numel() == 0:
-        return _empty_shard_pair(w_name, s_name, w_full, s_full, place, pg, recipe, empty_dev)
+        return "empty", _empty_shard_pair(w_name, s_name, w_full, s_full, place, pg, recipe, empty_dev)
 
     # Normalize int (replicated / whole tensor) -> BlockPlacement.
     if isinstance(place, int):
@@ -540,18 +616,20 @@ def quantize_param_shard(
         if promoted is not None:
             place = promoted
         else:
-            return _quantize_indexed_shard(
-                name,
-                w_name,
-                s_name,
-                local,
-                (full_rows, full_cols),
-                w_full,
-                s_full,
-                runs,
-                pg,
-                recipe,
-                meta_only=meta_only,
+            return (
+                "indexed",
+                (
+                    name,
+                    w_name,
+                    s_name,
+                    local,
+                    (full_rows, full_cols),
+                    w_full,
+                    s_full,
+                    runs,
+                    pg,
+                    recipe,
+                ),
             )
 
     assert isinstance(place, BlockPlacement), type(place)
@@ -563,24 +641,55 @@ def quantize_param_shard(
     r0, c0 = global_offset
     w_place = BlockPlacement((nr, nc // pack), (r0, c0 // pack), w_full)
     s_place = BlockPlacement((nr // br, nc // bc), (r0 // br, c0 // bc), s_full)
+    w_spec = ShardSpec(full_shape=w_full, place=w_place, gather_group=pg, contributes=True, preserve_dtype=True)
+    s_spec = ShardSpec(full_shape=s_full, place=s_place, gather_group=pg, contributes=True, preserve_dtype=True)
     if meta_only:
         q_flat = torch.empty((nr * (nc // pack),), dtype=recipe.weight_dtype, device="meta")
         s_flat = torch.empty(((nr // br) * (nc // bc),), dtype=recipe.scale_dtype, device="meta")
-    else:
-        q_2d, s_2d = quantize_2d_tensor(local.detach().reshape(nr, nc), recipe)
-        q_flat = q_2d.reshape(-1)
-        s_flat = s_2d.reshape(-1)
+        return "ready", [(w_name, q_flat, w_spec), (s_name, s_flat, s_spec)]
+
+    tensor_2d = local.detach().reshape(nr, nc)
+    if not tensor_2d.is_contiguous():
+        tensor_2d = tensor_2d.contiguous()
+    return "local_block", _PendingLocalBlockShard(
+        w_name=w_name,
+        s_name=s_name,
+        tensor_2d=tensor_2d,
+        w_spec=w_spec,
+        s_spec=s_spec,
+        recipe=recipe,
+    )
+
+
+def quantize_param_shard(
+    name: str,
+    local: torch.Tensor,
+    spec: ShardSpec,
+    recipe: BlockQuantRecipe,
+    *,
+    meta_only: bool = False,
+) -> list[tuple[str, torch.Tensor, ShardSpec]]:
+    """Quantize one HF-mapped 2D parameter shard into ``[(weight_shard), (scale_shard)]``.
+
+    Supports:
+    - Stage 1 (all backends): strict local-rank alignment to ``(block_rows, block_cols)``.
+    - Stage 2 (VeOmni / FSDP2 dense DTensor ``Shard(0)`` / HSDP): cross-boundary 2D FP8
+      row cuts via ``all_reduce(MAX)`` over the shard group with single-owner scale emission.
+    - ``meta_only=True``: validates shapes/alignment and emits exact placements with zero-byte
+      ``meta`` tensors (no quantization kernels or collectives).
+    """
+    kind, payload = _resolve_param_shard(name, local, spec, recipe, meta_only=meta_only)
+    if kind in ("empty", "ready"):
+        return payload
+    if kind == "cross_boundary":
+        return _quantize_row_cross_boundary(*payload, meta_only=meta_only)
+    if kind == "indexed":
+        return _quantize_indexed_shard(*payload, meta_only=meta_only)
+    assert kind == "local_block" and isinstance(payload, _PendingLocalBlockShard)
+    q_2d, s_2d = quantize_2d_tensor(payload.tensor_2d, payload.recipe)
     return [
-        (
-            w_name,
-            q_flat,
-            ShardSpec(full_shape=w_full, place=w_place, gather_group=pg, contributes=True, preserve_dtype=True),
-        ),
-        (
-            s_name,
-            s_flat,
-            ShardSpec(full_shape=s_full, place=s_place, gather_group=pg, contributes=True, preserve_dtype=True),
-        ),
+        (payload.w_name, q_2d.reshape(-1), payload.w_spec),
+        (payload.s_name, s_2d.reshape(-1), payload.s_spec),
     ]
 
 
@@ -667,11 +776,110 @@ def quantize_shard_stream(
     recipe_fn: Callable[[str, tuple[int, ...], torch.dtype], Optional[BlockQuantRecipe]],
     *,
     meta_only: bool = False,
+    max_group_shards: int = _DEFAULT_MAX_GROUP_SHARDS,
+    max_group_bytes: int = _DEFAULT_MAX_GROUP_BYTES,
 ) -> Iterator[tuple[str, torch.Tensor, ShardSpec]]:
-    """Apply Stage-1/2 block quantization to an HF-mapped ``(name, local, ShardSpec)`` stream."""
+    """Apply Stage-1/2 block quantization to an HF-mapped ``(name, local, ShardSpec)`` stream.
+
+    Rank-local Stage-1 ``BlockPlacement`` shards (including VeOmni ``EP + FSDP`` and Megatron
+    ``EP + ETP`` MoE experts, which are guaranteed local-rank aligned) are batched by
+    ``(recipe, local_shape, dtype, device)`` into bounded FIFO-preserving windows so each bucket
+    executes in a single grouped kernel launch while preserving exact original stream order.
+    Empty ``contributes=False`` shards do not break an open batch; any cross-boundary dense
+    Stage-2 shard flushes the pending window before entering its collective.
+    """
+    if meta_only or max_group_shards <= 1:
+        for name, local, spec in shards:
+            recipe = recipe_fn(name, tuple(int(d) for d in spec.full_shape), local.dtype)
+            if recipe is None:
+                yield name, local, spec
+                continue
+            yield from quantize_param_shard(name, local, spec, recipe, meta_only=meta_only)
+        return
+
+    pending: list[Optional[list[tuple[str, torch.Tensor, ShardSpec]]]] = []
+    buckets: dict[
+        tuple[BlockQuantRecipe, int, int, torch.dtype, torch.device],
+        list[tuple[int, _PendingLocalBlockShard]],
+    ] = {}
+    pending_quant_shards = 0
+    pending_quant_bytes = 0
+    # Empty (contributes=False) EP placeholders carry 0 device bytes; allow enough
+    # slots so high-EP MoE streams (e.g. EP=64) still batch a full window of active experts.
+    max_pending_slots = max(max_group_shards * 64, 4096)
+
+    def _flush() -> Iterator[tuple[str, torch.Tensor, ShardSpec]]:
+        nonlocal pending_quant_shards, pending_quant_bytes
+        if not pending:
+            return
+        for key, entries in buckets.items():
+            bucket_recipe = key[0]
+            q_group, s_group = quantize_2d_tensor_group([item.tensor_2d for _, item in entries], bucket_recipe)
+            for idx, (slot_idx, item) in enumerate(entries):
+                pending[slot_idx] = [
+                    (item.w_name, q_group[idx].reshape(-1), item.w_spec),
+                    (item.s_name, s_group[idx].reshape(-1), item.s_spec),
+                ]
+        for pair in pending:
+            assert pair is not None
+            yield from pair
+        pending.clear()
+        buckets.clear()
+        pending_quant_shards = 0
+        pending_quant_bytes = 0
+
     for name, local, spec in shards:
         recipe = recipe_fn(name, tuple(int(d) for d in spec.full_shape), local.dtype)
         if recipe is None:
+            if pending:
+                yield from _flush()
             yield name, local, spec
             continue
-        yield from quantize_param_shard(name, local, spec, recipe, meta_only=meta_only)
+
+        kind, payload = _resolve_param_shard(name, local, spec, recipe, meta_only=False)
+        if kind == "empty":
+            if not pending:
+                yield from payload
+                continue
+            if len(pending) >= max_pending_slots:
+                yield from _flush()
+                yield from payload
+                continue
+            pending.append(payload)
+            continue
+
+        if kind == "cross_boundary":
+            if pending:
+                yield from _flush()
+            yield from _quantize_row_cross_boundary(*payload, meta_only=False)
+            continue
+
+        if kind == "indexed":
+            if pending:
+                yield from _flush()
+            yield from _quantize_indexed_shard(*payload, meta_only=False)
+            continue
+
+        if kind == "ready":
+            if pending:
+                yield from _flush()
+            yield from payload
+            continue
+
+        assert kind == "local_block" and isinstance(payload, _PendingLocalBlockShard)
+        nr, nc = payload.tensor_2d.shape
+        nbytes = payload.tensor_2d.numel() * payload.tensor_2d.element_size()
+        if pending_quant_shards >= max_group_shards or (
+            pending_quant_shards > 0 and pending_quant_bytes + nbytes > max_group_bytes
+        ):
+            yield from _flush()
+
+        slot_idx = len(pending)
+        pending.append(None)
+        key = (payload.recipe, nr, nc, payload.tensor_2d.dtype, payload.tensor_2d.device)
+        buckets.setdefault(key, []).append((slot_idx, payload))
+        pending_quant_shards += 1
+        pending_quant_bytes += nbytes
+
+    if pending:
+        yield from _flush()

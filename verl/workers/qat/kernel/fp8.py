@@ -19,7 +19,7 @@ from typing import Literal
 
 import torch
 
-__all__ = ["fp8_grouped_fake_quant", "fp8_quant"]
+__all__ = ["fp8_grouped_fake_quant", "fp8_grouped_quant", "fp8_quant"]
 
 _E8M0 = "float8_e8m0fnu"
 _FP32 = "float32"
@@ -119,6 +119,92 @@ def fp8_grouped_fake_quant(
         )
     kernel(pointer_table, output)
     return output
+
+
+def fp8_grouped_quant(
+    tensors: Sequence[torch.Tensor],
+    block_shape: Sequence[int] = (128, 128),
+    *,
+    scale_dtype: torch.dtype = torch.float32,
+    scale_fmt: ScaleFormat | None = None,
+    dequant: bool = False,
+    scale_divisor: float | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a group of same-shape 2D tensors in one pointer-table kernel launch without stacking inputs."""
+    if not tensors:
+        raise ValueError("fp8_grouped_quant expects at least one tensor")
+    first = tensors[0]
+    if first.ndim != 2:
+        raise ValueError(f"fp8_grouped_quant expects 2D tensors, got shape {tuple(first.shape)}")
+    if first.device.type not in ("cuda", "npu"):
+        raise ValueError("fp8_grouped_quant expects CUDA or NPU tensors")
+    if first.dtype not in _TORCH_TO_TILELANG_DTYPE:
+        raise TypeError(f"fp8_grouped_quant supports BF16, FP16, and FP32 inputs, got {first.dtype}")
+    if first.shape[0] == 0 or first.shape[1] == 0:
+        raise ValueError(f"fp8_grouped_quant does not support empty matrix dimensions, got shape {tuple(first.shape)}")
+    if scale_fmt not in (None, "e8m0", "ue8m0"):
+        raise ValueError(f"scale_fmt must be None, 'e8m0', or 'ue8m0', got {scale_fmt!r}")
+    if scale_dtype not in (torch.float32, torch.float8_e8m0fnu):
+        raise TypeError(f"scale_dtype must be torch.float32 or torch.float8_e8m0fnu, got {scale_dtype}")
+    if scale_dtype == torch.float8_e8m0fnu and scale_fmt is None:
+        raise ValueError("E8M0 scale storage requires scale_fmt='e8m0' or 'ue8m0'")
+    if any(
+        tensor.shape != first.shape or tensor.dtype != first.dtype or tensor.device != first.device
+        for tensor in tensors
+    ):
+        raise ValueError("fp8_grouped_quant requires tensors with identical shapes, dtypes, and devices")
+    if any(not tensor.is_contiguous() for tensor in tensors):
+        raise ValueError("fp8_grouped_quant requires contiguous tensors")
+
+    block_rows, block_cols = _normalize_block_shape(block_shape)
+    rows, cols = first.shape
+    if rows % block_rows or cols % block_cols:
+        raise ValueError(f"matrix shape {(rows, cols)} is not divisible by block_shape {(block_rows, block_cols)}")
+
+    num_groups = len(tensors)
+    scale_rows = rows // block_rows
+    scale_cols = cols // block_cols
+    pointer_table = torch.tensor(
+        [tensor.data_ptr() for tensor in tensors],
+        dtype=torch.int64,
+        device=first.device,
+    )
+    out_dtype = first.dtype if dequant else torch.float8_e4m3fn
+    output = torch.empty((num_groups, rows, cols), dtype=out_dtype, device=first.device)
+    e8m0_on_hip = scale_dtype == torch.float8_e8m0fnu and first.device.type == "cuda" and torch.version.hip is not None
+    kernel_scale_dtype = torch.float32 if e8m0_on_hip else scale_dtype
+    scales = torch.empty((num_groups, scale_rows, scale_cols), dtype=kernel_scale_dtype, device=first.device)
+    in_dtype = _TORCH_TO_TILELANG_DTYPE[first.dtype]
+    tl_scale_dtype = _E8M0 if kernel_scale_dtype == torch.float8_e8m0fnu else _FP32
+
+    backend_kernels = _get_backend_kernels(first.device.type)
+    div = 448.0 if scale_divisor is None else float(scale_divisor)
+    if block_rows == 1:
+        kernel = backend_kernels.grouped_row_quant_kernel(
+            cols,
+            block_cols,
+            in_dtype,
+            tl_scale_dtype,
+            scale_fmt,
+            dequant,
+            scale_divisor=div,
+        )
+    else:
+        kernel = backend_kernels.grouped_block_quant_kernel(
+            cols,
+            block_rows,
+            block_cols,
+            in_dtype,
+            tl_scale_dtype,
+            scale_fmt,
+            dequant,
+            scale_divisor=div,
+        )
+    kernel(pointer_table, output, scales)
+
+    if dequant:
+        return output
+    return output, scales.to(torch.float8_e8m0fnu) if e8m0_on_hip else scales
 
 
 def fp8_quant(

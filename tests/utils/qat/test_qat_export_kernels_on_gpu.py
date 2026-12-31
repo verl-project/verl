@@ -232,3 +232,122 @@ def test_fp8_export_rejects_unaligned_weight_shape():
 
     with pytest.raises(ValueError, match="not divisible by block_shape"):
         _compress_weight(weight, scheme)
+
+
+@pytest.mark.parametrize(
+    ("block_shape", "scale_dtype", "scale_fmt", "shapes"),
+    [
+        ((1, 32), torch.float8_e8m0fnu, "ue8m0", [(4, 64, 256), (3, 17, 256)]),
+        ((32, 32), torch.float8_e8m0fnu, "ue8m0", [(4, 64, 128), (3, 96, 128)]),
+        ((128, 128), torch.float32, None, [(3, 256, 256), (2, 128, 256)]),
+    ],
+)
+def test_fp8_grouped_quant_matches_single_bitwise(block_shape, scale_dtype, scale_fmt, shapes):
+    from verl.workers.qat.kernel.fp8 import fp8_grouped_quant, fp8_quant
+
+    generator = torch.Generator(device=DEVICE_NAME).manual_seed(4321)
+    for num_groups, rows, cols in shapes:
+        # Independent non-contiguous allocations (Megatron TEGroupedMLP layout)
+        xs = [
+            torch.randn((rows, cols), device=DEVICE_NAME, dtype=torch.bfloat16, generator=generator)
+            for _ in range(num_groups)
+        ]
+        xs[0][0].zero_()
+        qg, sg = fp8_grouped_quant(xs, block_shape, scale_dtype=scale_dtype, scale_fmt=scale_fmt)
+        for i, x in enumerate(xs):
+            q1, s1 = fp8_quant(x, block_shape, scale_dtype=scale_dtype, scale_fmt=scale_fmt)
+            assert torch.equal(qg[i].view(torch.uint8), q1.view(torch.uint8))
+            assert torch.equal(sg[i].view(torch.uint8), s1.view(torch.uint8))
+
+    # Contiguous 3D stack views (VeOmni EP+FSDP layout via the same pointer-table grouped kernel)
+    stack = torch.randn((4, shapes[0][1], shapes[0][2]), device=DEVICE_NAME, dtype=torch.bfloat16, generator=generator)
+    views = [stack[i] for i in range(4)]
+    qg, sg = fp8_grouped_quant(views, block_shape, scale_dtype=scale_dtype, scale_fmt=scale_fmt)
+    for i, v in enumerate(views):
+        q1, s1 = fp8_quant(v, block_shape, scale_dtype=scale_dtype, scale_fmt=scale_fmt)
+        assert torch.equal(qg[i].view(torch.uint8), q1.view(torch.uint8))
+        assert torch.equal(sg[i].view(torch.uint8), s1.view(torch.uint8))
+
+
+@pytest.mark.parametrize(("dtype", "scale_divisor"), [(torch.bfloat16, 6.0), (torch.float32, 7.0)])
+def test_fp4_grouped_quant_matches_single_bitwise(dtype, scale_divisor):
+    from verl.workers.qat.kernel.fp4 import fp4_grouped_quant, fp4_quant
+
+    generator = torch.Generator(device=DEVICE_NAME).manual_seed(9876)
+    for num_groups, rows, cols in [(4, 64, 256), (3, 17, 256)]:
+        xs = [
+            torch.randn((rows, cols), device=DEVICE_NAME, dtype=dtype, generator=generator) for _ in range(num_groups)
+        ]
+        xs[0][0].zero_()
+        qg, sg = fp4_grouped_quant(xs, scale_divisor=scale_divisor)
+        for i, x in enumerate(xs):
+            q1, s1 = fp4_quant(x, scale_divisor=scale_divisor)
+            assert torch.equal(qg[i].view(torch.uint8), q1.view(torch.uint8))
+            assert torch.equal(sg[i].view(torch.uint8), s1.view(torch.uint8))
+
+    stack = torch.randn((4, 128, 256), device=DEVICE_NAME, dtype=dtype, generator=generator)
+    views = [stack[e, lo:hi, :] for e in range(4) for (lo, hi) in ((0, 64), (64, 128))]
+    qg, sg = fp4_grouped_quant(views, scale_divisor=scale_divisor)
+    for i, v in enumerate(views):
+        q1, s1 = fp4_quant(v, scale_divisor=scale_divisor)
+        assert torch.equal(qg[i].view(torch.uint8), q1.view(torch.uint8))
+        assert torch.equal(sg[i].view(torch.uint8), s1.view(torch.uint8))
+
+
+@pytest.mark.parametrize("is_fp4", [True, False])
+def test_quantize_shard_stream_grouped_on_accelerator(monkeypatch, is_fp4):
+    from verl.workers.engine.spec import BlockPlacement, ShardSpec
+    from verl.workers.qat import sharded_quant as sq
+    from verl.workers.qat.sharded_quant import BlockQuantRecipe, quantize_shard_stream
+
+    recipe = (
+        BlockQuantRecipe(
+            block_rows=1,
+            block_cols=32,
+            pack_factor=2,
+            weight_dtype=torch.uint8,
+            scale_dtype=torch.uint8,
+            scale_fmt="ue8m0",
+            weight_key="weight",
+            scale_key="scale",
+            is_fp4=True,
+        )
+        if is_fp4
+        else BlockQuantRecipe(
+            block_rows=32,
+            block_cols=32,
+            pack_factor=1,
+            weight_dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.float8_e8m0fnu,
+            scale_fmt="ue8m0",
+            weight_key="weight",
+            scale_key="scale",
+            is_fp4=False,
+        )
+    )
+    generator = torch.Generator(device=DEVICE_NAME).manual_seed(555)
+    stream = [
+        (
+            f"layers.0.ffn.experts.{i}.w1.weight",
+            torch.randn((64, 256), device=DEVICE_NAME, dtype=torch.bfloat16, generator=generator),
+            ShardSpec(full_shape=(64, 256), place=BlockPlacement((64, 256), (0, 0), (64, 256)), contributes=True),
+        )
+        for i in range(6)
+    ]
+
+    calls = []
+    real_group = sq.quantize_2d_tensor_group
+
+    def _spy(tensors, rec):
+        calls.append(len(tensors))
+        return real_group(tensors, rec)
+
+    monkeypatch.setattr(sq, "quantize_2d_tensor_group", _spy)
+    grouped = list(quantize_shard_stream(stream, lambda _n, _s, _d: recipe))
+    baseline = list(quantize_shard_stream(stream, lambda _n, _s, _d: recipe, max_group_shards=1))
+
+    assert calls == [6]
+    assert len(grouped) == len(baseline)
+    for (gn, gt, _gs), (bn, bt, _bs) in zip(grouped, baseline, strict=True):
+        assert gn == bn
+        assert torch.equal(gt.view(torch.uint8), bt.view(torch.uint8))

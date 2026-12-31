@@ -27,7 +27,9 @@ pass_configs = {
 __all__ = [
     "block_quant_kernel",
     "grouped_block_fake_quant_kernel",
+    "grouped_block_quant_kernel",
     "grouped_row_fake_quant_kernel",
+    "grouped_row_quant_kernel",
     "row_quant_kernel",
 ]
 
@@ -308,4 +310,154 @@ def grouped_block_fake_quant_kernel(
     """Return a callable executing grouped 2D block QDQ on CUDA."""
     return _build_grouped_block_fake_quant_kernel(
         num_groups, rows, cols, block_rows, block_cols, in_dtype, scale_fmt is not None
+    )
+
+
+@tilelang.jit(pass_configs=pass_configs)
+def _build_grouped_row_quant_kernel(
+    cols: int,
+    block_cols: int,
+    in_dtype: str,
+    scale_dtype: str,
+    use_e8m0_scale: bool,
+    dequant: bool,
+    scale_divisor: float = 448.0,
+):
+    """Compile and cache grouped row-wise FP8 quantization over independent 2D tensors."""
+    num_groups = T.dynamic("num_groups")
+    rows = T.dynamic("rows")
+    scale_cols = cols // block_cols
+    cta_rows = 32
+    fp8_max = 448.0
+    out_dtype = in_dtype if dequant else _FP8
+
+    @T.prim_func
+    def grouped_row_quant(
+        X_ptrs: T.Tensor[(num_groups,), T.ptr],
+        Y: T.Tensor[(num_groups, rows, cols), out_dtype],
+        S: T.Tensor[(num_groups, rows, scale_cols), scale_dtype],
+    ):
+        with T.Kernel(scale_cols, num_groups, T.ceildiv(rows, cta_rows), threads=128) as (
+            pid_n,
+            pid_g,
+            pid_m,
+        ):
+            X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
+            x_shared = T.alloc_shared((cta_rows, block_cols), in_dtype)
+            y_shared = T.alloc_shared((cta_rows, block_cols), out_dtype)
+            amax_rows = T.alloc_fragment((cta_rows,), _FP32)
+            scale_local = T.alloc_fragment((cta_rows,), _FP32)
+            scale_shared = T.alloc_shared((cta_rows,), _FP32)
+
+            T.copy(X[pid_m * cta_rows, pid_n * block_cols], x_shared, disable_tma=True)
+            T.reduce_absmax(x_shared, amax_rows, dim=1)
+            for i in T.Parallel(cta_rows):
+                scale_local[i] = _fp8_scale(amax_rows[i], use_e8m0_scale, scale_divisor)
+            T.copy(scale_local, scale_shared, disable_tma=True)
+
+            for i, j in T.Parallel(cta_rows, block_cols):
+                quantized = T.Cast(_FP8, T.clamp(T.Cast(_FP32, x_shared[i, j]) / scale_shared[i], -fp8_max, fp8_max))
+                if dequant:
+                    y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[i])
+                else:
+                    y_shared[i, j] = quantized
+
+            T.copy(
+                y_shared,
+                Y[pid_g, pid_m * cta_rows, pid_n * block_cols],
+                disable_tma=True,
+            )
+            for i in T.Parallel(cta_rows):
+                row = pid_m * cta_rows + i
+                if row < rows:
+                    S[pid_g, row, pid_n] = T.Cast(scale_dtype, scale_shared[i])
+
+    return grouped_row_quant
+
+
+def grouped_row_quant_kernel(
+    cols: int,
+    block_cols: int,
+    in_dtype: str,
+    scale_dtype: str,
+    scale_fmt: ScaleFormat | None,
+    dequant: bool,
+    scale_divisor: float = 448.0,
+):
+    """Return a callable executing grouped CUDA row-wise FP8 quantization."""
+    return _build_grouped_row_quant_kernel(
+        cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, scale_divisor
+    )
+
+
+@tilelang.jit(pass_configs=pass_configs)
+def _build_grouped_block_quant_kernel(
+    cols: int,
+    block_rows: int,
+    block_cols: int,
+    in_dtype: str,
+    scale_dtype: str,
+    use_e8m0_scale: bool,
+    dequant: bool,
+    scale_divisor: float = 448.0,
+):
+    """Compile and cache grouped 2D block FP8 quantization over independent 2D tensors."""
+    num_groups = T.dynamic("num_groups")
+    rows = T.dynamic("rows")
+    scale_rows = rows // block_rows
+    scale_cols = cols // block_cols
+    fp8_max = 448.0
+    out_dtype = in_dtype if dequant else _FP8
+
+    @T.prim_func
+    def grouped_block_quant(
+        X_ptrs: T.Tensor[(num_groups,), T.ptr],
+        Y: T.Tensor[(num_groups, rows, cols), out_dtype],
+        S: T.Tensor[(num_groups, scale_rows, scale_cols), scale_dtype],
+    ):
+        with T.Kernel(scale_cols, num_groups, scale_rows, threads=128) as (pid_n, pid_g, pid_m):
+            X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
+            x_shared = T.alloc_shared((block_rows, block_cols), in_dtype)
+            y_shared = T.alloc_shared((block_rows, block_cols), out_dtype)
+            amax_rows = T.alloc_fragment((block_rows,), _FP32)
+            scale_local = T.alloc_fragment((1,), _FP32)
+            scale_shared = T.alloc_shared((1,), _FP32)
+
+            T.copy(X[pid_m * block_rows, pid_n * block_cols], x_shared, disable_tma=True)
+            T.reduce_absmax(x_shared, amax_rows, dim=1)
+            T.reduce_absmax(amax_rows, scale_local, dim=0)
+            scale_local[0] = _fp8_scale(scale_local[0], use_e8m0_scale, scale_divisor)
+            T.copy(scale_local, scale_shared, disable_tma=True)
+
+            for i, j in T.Parallel(block_rows, block_cols):
+                quantized = T.Cast(_FP8, T.clamp(T.Cast(_FP32, x_shared[i, j]) / scale_shared[0], -fp8_max, fp8_max))
+                if dequant:
+                    y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[0])
+                else:
+                    y_shared[i, j] = quantized
+
+            T.copy(
+                y_shared,
+                Y[pid_g, pid_m * block_rows, pid_n * block_cols],
+                disable_tma=True,
+            )
+            if T.get_thread_binding(0) == 0:
+                S[pid_g, pid_m, pid_n] = T.Cast(scale_dtype, scale_shared[0])
+
+    return grouped_block_quant
+
+
+def grouped_block_quant_kernel(
+    cols: int,
+    block_rows: int,
+    block_cols: int,
+    in_dtype: str,
+    scale_dtype: str,
+    scale_fmt: ScaleFormat | None,
+    dequant: bool,
+    scale_divisor: float = 448.0,
+):
+    """Return a callable executing grouped CUDA 2D block FP8 quantization."""
+    return _build_grouped_block_quant_kernel(
+        cols, block_rows, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, scale_divisor
     )

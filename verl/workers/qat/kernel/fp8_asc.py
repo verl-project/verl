@@ -26,7 +26,9 @@ tilelang.set_log_level("WARNING")
 __all__ = [
     "block_quant_kernel",
     "grouped_block_fake_quant_kernel",
+    "grouped_block_quant_kernel",
     "grouped_row_fake_quant_kernel",
+    "grouped_row_quant_kernel",
     "row_quant_kernel",
 ]
 
@@ -552,4 +554,288 @@ def grouped_block_fake_quant_kernel(
     """Return a callable executing grouped 2D block QDQ on Ascend."""
     return _build_grouped_block_fake_quant_kernel(
         num_groups, rows, cols, block_rows, block_cols, in_dtype, scale_fmt is not None, _num_vector_cores()
+    )
+
+
+@tilelang.jit(target="ascend")
+def _build_grouped_row_quant_kernel(
+    cols: int,
+    block_cols: int,
+    in_dtype: str,
+    scale_dtype: str,
+    use_e8m0_scale: bool,
+    dequant: bool,
+    num_cores: int,
+    scale_divisor: float = _FP8_MAX,
+):
+    """Compile and cache grouped row-wise FP8 quantization over independent 2D tensors on Ascend."""
+    num_groups = T.dynamic("num_groups")
+    rows = T.dynamic("rows")
+    scale_cols = cols // block_cols
+    is_e8m0 = scale_dtype == _E8M0
+    out_dtype = in_dtype if dequant else _FP8
+    y_buf_dtype = in_dtype if dequant else _UINT8
+    s_buf_dtype = _UINT8 if is_e8m0 else _FP32
+    in_bytes = _dtype_bytes(in_dtype)
+    out_bytes = _dtype_bytes(out_dtype)
+    s_bytes = 1 if is_e8m0 else 4
+    block_groups, use_fast_dma = _select_row_tile_groups(block_cols, in_bytes, out_bytes, in_place=dequant)
+    s_dma_aligned = use_fast_dma and ((block_groups * s_bytes) % 32 == 0)
+    threads = max(32, block_groups)
+
+    @T.prim_func
+    def grouped_row_quant(
+        X_ptrs: T.Tensor[(num_groups,), T.ptr],
+        Y: T.Tensor[(num_groups, rows, cols), out_dtype],
+        S: T.Tensor[(num_groups, rows, scale_cols), scale_dtype],
+    ):
+        groups_per_expert = rows * scale_cols
+        num_tiles = T.ceildiv(groups_per_expert, block_groups)
+        with T.Kernel(num_cores) as core_id:
+            if not dequant:
+                y_u8 = T.view(Y, (num_groups, rows, cols), dtype=_UINT8)
+            if is_e8m0:
+                s_u8 = T.view(S, (num_groups, rows, scale_cols), dtype=_UINT8)
+            if use_fast_dma:
+                y_2d = T.view(Y, (num_groups, groups_per_expert * block_cols), dtype=y_buf_dtype)
+                s_2d = T.view(S, (num_groups, groups_per_expert), dtype=s_buf_dtype)
+                x_ub = T.alloc_shared((block_groups, block_cols), in_dtype)
+                x_ub_1d = T.view(x_ub, (block_groups * block_cols,), dtype=in_dtype)
+                if not dequant:
+                    y_ub = T.alloc_shared((block_groups, block_cols), y_buf_dtype)
+                    y_ub_1d = T.view(y_ub, (block_groups * block_cols,), dtype=y_buf_dtype)
+                if s_dma_aligned:
+                    s_ub = T.alloc_shared((block_groups,), s_buf_dtype)
+
+            for pid_g, tile_idx in T.Persistent([num_groups, num_tiles], num_cores, core_id):
+                g_base = tile_idx * block_groups
+                if use_fast_dma and (g_base + block_groups <= groups_per_expert):
+                    X_1d = T.make_tensor(X_ptrs[pid_g], (groups_per_expert * block_cols,), in_dtype)
+                    elem_off = g_base * block_cols
+                    T.copy(X_1d[elem_off : elem_off + block_groups * block_cols], x_ub_1d)
+                    with T.SimtVF(threads=threads):
+                        for i in T.Parallel(threads):
+                            if i < block_groups:
+                                amax = T.alloc_var(_FP32, init=0.0)
+                                for j in range(block_cols):
+                                    amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
+                                scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale, scale_divisor)
+                                s_val = e8m0 if is_e8m0 else scale
+                                if s_dma_aligned:
+                                    s_ub[i] = s_val
+                                else:
+                                    s_2d[pid_g, g_base + i] = s_val
+                                for j in range(block_cols):
+                                    q = T.Cast(
+                                        _FP8,
+                                        T.clamp(T.Cast(_FP32, x_ub[i, j]) / scale, -_FP8_MAX, _FP8_MAX),
+                                    )
+                                    if dequant:
+                                        x_ub[i, j] = T.Cast(out_dtype, T.Cast(_FP32, q) * scale)
+                                    else:
+                                        y_ub[i, j] = T.reinterpret(q, _UINT8)
+                    if dequant:
+                        T.copy(x_ub_1d, y_2d[pid_g, elem_off : elem_off + block_groups * block_cols])
+                    else:
+                        T.copy(y_ub_1d, y_2d[pid_g, elem_off : elem_off + block_groups * block_cols])
+                    if s_dma_aligned:
+                        T.copy(s_ub, s_2d[pid_g, g_base : g_base + block_groups])
+                else:
+                    X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
+                    with T.SimtVF(threads=threads):
+                        for i in T.Parallel(threads):
+                            if i < block_groups:
+                                g = g_base + i
+                                if g < groups_per_expert:
+                                    row = g // scale_cols
+                                    col_group = g % scale_cols
+                                    col_base = col_group * block_cols
+                                    amax = T.alloc_var(_FP32, init=0.0)
+                                    for j in range(block_cols):
+                                        amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
+                                    scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale, scale_divisor)
+                                    if is_e8m0:
+                                        s_u8[pid_g, row, col_group] = e8m0
+                                    else:
+                                        S[pid_g, row, col_group] = scale
+                                    for j in range(block_cols):
+                                        q = T.Cast(
+                                            _FP8,
+                                            T.clamp(
+                                                T.Cast(_FP32, X[row, col_base + j]) / scale,
+                                                -_FP8_MAX,
+                                                _FP8_MAX,
+                                            ),
+                                        )
+                                        if dequant:
+                                            Y[pid_g, row, col_base + j] = T.Cast(out_dtype, T.Cast(_FP32, q) * scale)
+                                        else:
+                                            y_u8[pid_g, row, col_base + j] = T.reinterpret(q, _UINT8)
+
+    return grouped_row_quant
+
+
+def grouped_row_quant_kernel(
+    cols: int,
+    block_cols: int,
+    in_dtype: str,
+    scale_dtype: str,
+    scale_fmt: ScaleFormat | None,
+    dequant: bool,
+    scale_divisor: float = _FP8_MAX,
+):
+    """Return a callable executing grouped Ascend row-wise FP8 quantization."""
+    return _build_grouped_row_quant_kernel(
+        cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, _num_vector_cores(), scale_divisor
+    )
+
+
+@tilelang.jit(target="ascend")
+def _build_grouped_block_quant_kernel(
+    cols: int,
+    block_rows: int,
+    block_cols: int,
+    in_dtype: str,
+    scale_dtype: str,
+    use_e8m0_scale: bool,
+    dequant: bool,
+    num_cores: int,
+    scale_divisor: float = _FP8_MAX,
+):
+    """Compile and cache grouped 2D block FP8 quantization over independent 2D tensors on Ascend."""
+    num_groups = T.dynamic("num_groups")
+    rows = T.dynamic("rows")
+    scale_rows = rows // block_rows
+    scale_cols = cols // block_cols
+    is_e8m0 = scale_dtype == _E8M0
+    out_dtype = in_dtype if dequant else _FP8
+    in_bytes = _dtype_bytes(in_dtype)
+    out_bytes = _dtype_bytes(out_dtype)
+    ub_bytes = block_rows * block_cols * (in_bytes if dequant else (in_bytes + out_bytes))
+    use_ub = (
+        (ub_bytes <= _BLOCK_UB_BUDGET_BYTES)
+        and ((block_cols * in_bytes) % 32 == 0)
+        and ((block_cols * out_bytes) % 32 == 0)
+    )
+    threads = 128
+    block_elems = block_rows * block_cols
+
+    @T.prim_func
+    def grouped_block_quant(
+        X_ptrs: T.Tensor[(num_groups,), T.ptr],
+        Y: T.Tensor[(num_groups, rows, cols), out_dtype],
+        S: T.Tensor[(num_groups, scale_rows, scale_cols), scale_dtype],
+    ):
+        with T.Kernel(num_cores) as core_id:
+            if use_ub:
+                x_ub = T.alloc_shared((block_rows, block_cols), in_dtype)
+                if not dequant:
+                    y_ub = T.alloc_shared((block_rows, block_cols), out_dtype)
+            elif not dequant:
+                y_u8 = T.view(Y, (num_groups, rows, cols), dtype=_UINT8)
+            scale_ub = T.alloc_shared((1,), _FP32)
+            if is_e8m0:
+                s_u8 = T.view(S, (num_groups, scale_rows, scale_cols), dtype=_UINT8)
+                e8m0_ub = T.alloc_shared((1,), _UINT8)
+
+            for pid_g, pid_m, pid_n in T.Persistent([num_groups, scale_rows, scale_cols], num_cores, core_id):
+                X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
+                row_base = pid_m * block_rows
+                col_base = pid_n * block_cols
+                if use_ub:
+                    T.copy(
+                        X[row_base : row_base + block_rows, col_base : col_base + block_cols],
+                        x_ub,
+                    )
+                    with T.SimtVF(threads=threads):
+                        acc = T.alloc_reducer((1,), _FP32, op="max")
+                        T.reducer_init(acc)
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            T.reducer_update(acc[0], T.abs(T.Cast(_FP32, x_ub[i, j])))
+                        amax_frag = T.alloc_fragment((1,), _FP32)
+                        T.finalize_reducer(acc, amax_frag)
+                        if T.get_thread_binding() == 0:
+                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale, scale_divisor)
+                            scale_ub[0] = scale
+                            if is_e8m0:
+                                e8m0_ub[0] = e8m0
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            sc = scale_ub[0]
+                            q = T.Cast(_FP8, T.clamp(T.Cast(_FP32, x_ub[i, j]) / sc, -_FP8_MAX, _FP8_MAX))
+                            if dequant:
+                                x_ub[i, j] = T.Cast(out_dtype, T.Cast(_FP32, q) * sc)
+                            else:
+                                y_ub[i, j] = q
+                    if dequant:
+                        T.copy(
+                            x_ub,
+                            Y[pid_g, row_base : row_base + block_rows, col_base : col_base + block_cols],
+                        )
+                    else:
+                        T.copy(
+                            y_ub,
+                            Y[pid_g, row_base : row_base + block_rows, col_base : col_base + block_cols],
+                        )
+                else:
+                    with T.SimtVF(threads=threads):
+                        acc = T.alloc_reducer((1,), _FP32, op="max")
+                        T.reducer_init(acc)
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            T.reducer_update(acc[0], T.abs(T.Cast(_FP32, X[row_base + i, col_base + j])))
+                        amax_frag = T.alloc_fragment((1,), _FP32)
+                        T.finalize_reducer(acc, amax_frag)
+                        if T.get_thread_binding() == 0:
+                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale, scale_divisor)
+                            scale_ub[0] = scale
+                            if is_e8m0:
+                                e8m0_ub[0] = e8m0
+                        for tid in T.Parallel(threads):
+                            sc = scale_ub[0]
+                            for step in range((block_elems + threads - 1) // threads):
+                                idx = tid + step * threads
+                                if idx < block_elems:
+                                    i = idx // block_cols
+                                    j = idx % block_cols
+                                    q = T.Cast(
+                                        _FP8,
+                                        T.clamp(
+                                            T.Cast(_FP32, X[row_base + i, col_base + j]) / sc,
+                                            -_FP8_MAX,
+                                            _FP8_MAX,
+                                        ),
+                                    )
+                                    if dequant:
+                                        Y[pid_g, row_base + i, col_base + j] = T.Cast(out_dtype, T.Cast(_FP32, q) * sc)
+                                    else:
+                                        y_u8[pid_g, row_base + i, col_base + j] = T.reinterpret(q, _UINT8)
+
+                if is_e8m0:
+                    s_u8[pid_g, pid_m, pid_n] = e8m0_ub[0]
+                else:
+                    S[pid_g, pid_m, pid_n] = scale_ub[0]
+
+    return grouped_block_quant
+
+
+def grouped_block_quant_kernel(
+    cols: int,
+    block_rows: int,
+    block_cols: int,
+    in_dtype: str,
+    scale_dtype: str,
+    scale_fmt: ScaleFormat | None,
+    dequant: bool,
+    scale_divisor: float = _FP8_MAX,
+):
+    """Return a callable executing grouped Ascend 2D block FP8 quantization."""
+    return _build_grouped_block_quant_kernel(
+        cols,
+        block_rows,
+        block_cols,
+        in_dtype,
+        scale_dtype,
+        scale_fmt is not None,
+        dequant,
+        _num_vector_cores(),
+        scale_divisor,
     )

@@ -14,9 +14,11 @@
 
 """MXFP4 E2M1 row-wise quantization shared by QAT and weight export."""
 
+from collections.abc import Sequence
+
 import torch
 
-__all__ = ["MXFP4_GROUP_SIZE", "fp4_grouped_fake_quant", "fp4_quant"]
+__all__ = ["MXFP4_GROUP_SIZE", "fp4_grouped_fake_quant", "fp4_grouped_quant", "fp4_quant"]
 
 MXFP4_GROUP_SIZE = 32
 
@@ -88,6 +90,71 @@ def fp4_grouped_fake_quant(tensors: tuple[torch.Tensor, ...]) -> torch.Tensor:
     )
     kernel(pointer_table, output)
     return output
+
+
+def fp4_grouped_quant(
+    tensors: Sequence[torch.Tensor],
+    *,
+    dequant: bool = False,
+    scale_divisor: float | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a group of same-shape 2D tensors with MXFP4 in one pointer-table kernel launch."""
+    if not tensors:
+        raise ValueError("fp4_grouped_quant expects at least one tensor")
+    first = tensors[0]
+    if first.ndim != 2:
+        raise ValueError(f"fp4_grouped_quant expects 2D tensors, got shape {tuple(first.shape)}")
+    if first.device.type not in ("cuda", "npu"):
+        raise ValueError("fp4_grouped_quant expects CUDA or NPU tensors")
+    if first.dtype not in _TORCH_TO_TILELANG_DTYPE:
+        raise TypeError(f"fp4_grouped_quant supports BF16, FP16, and FP32 inputs, got {first.dtype}")
+    if first.shape[0] == 0:
+        raise ValueError(f"fp4_grouped_quant does not support empty matrix dimensions, got shape {tuple(first.shape)}")
+    if any(
+        tensor.shape != first.shape or tensor.dtype != first.dtype or tensor.device != first.device
+        for tensor in tensors
+    ):
+        raise ValueError("fp4_grouped_quant requires tensors with identical shapes, dtypes, and devices")
+    if any(not tensor.is_contiguous() for tensor in tensors):
+        raise ValueError("fp4_grouped_quant requires contiguous tensors")
+
+    rows, cols = first.shape
+    if cols == 0 or cols % MXFP4_GROUP_SIZE:
+        raise ValueError(f"the last dimension must be a nonzero multiple of {MXFP4_GROUP_SIZE}, got {cols}")
+
+    num_groups = len(tensors)
+    pointer_table = torch.tensor(
+        [tensor.data_ptr() for tensor in tensors],
+        dtype=torch.int64,
+        device=first.device,
+    )
+    scales = torch.empty(
+        (num_groups, rows, cols // MXFP4_GROUP_SIZE),
+        dtype=torch.float8_e8m0fnu,
+        device=first.device,
+    )
+    if dequant:
+        output = torch.empty((num_groups, rows, cols), dtype=first.dtype, device=first.device)
+    else:
+        output = torch.empty(
+            (num_groups, rows, cols // 2),
+            dtype=torch.float4_e2m1fn_x2,
+            device=first.device,
+        )
+
+    backend_kernels = _get_backend_kernels(first.device.type)
+    div = 6.0 if scale_divisor is None else float(scale_divisor)
+    kernel = backend_kernels.fp4_grouped_quant_kernel(
+        cols,
+        _TORCH_TO_TILELANG_DTYPE[first.dtype],
+        dequant,
+        scale_divisor=div,
+    )
+    kernel(pointer_table, output, scales)
+
+    if dequant:
+        return output
+    return output, scales
 
 
 def fp4_quant(

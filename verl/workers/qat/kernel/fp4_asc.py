@@ -22,7 +22,7 @@ import torch
 
 tilelang.set_log_level("WARNING")
 
-__all__ = ["fp4_grouped_fake_quant_kernel", "fp4_quant_kernel"]
+__all__ = ["fp4_grouped_fake_quant_kernel", "fp4_grouped_quant_kernel", "fp4_quant_kernel"]
 
 MXFP4_GROUP_SIZE = 32
 
@@ -295,3 +295,119 @@ def fp4_grouped_fake_quant_kernel(
 ):
     """Return a callable executing grouped MXFP4 QDQ on Ascend."""
     return _build_fp4_grouped_fake_quant_kernel(num_groups, rows, cols, in_dtype, _num_vector_cores())
+
+
+@tilelang.jit(target="ascend")
+def _build_fp4_grouped_quant_kernel(
+    cols: int,
+    in_dtype: str,
+    dequant: bool,
+    num_cores: int,
+    scale_divisor: float = _FP4_MAX,
+):
+    """Compile and cache grouped MXFP4 quantization over independent 2D tensors on Ascend."""
+    num_groups = T.dynamic("num_groups")
+    rows = T.dynamic("rows")
+    num_col_groups = cols // MXFP4_GROUP_SIZE
+    block_groups = 128
+    packed_cols = cols // 2
+    out_cols = cols if dequant else packed_cols
+    out_group_cols = MXFP4_GROUP_SIZE if dequant else MXFP4_GROUP_SIZE // 2
+    out_dtype = in_dtype if dequant else _FP4X2
+    y_buf_dtype = in_dtype if dequant else _UINT8
+
+    @T.prim_func
+    def fp4_grouped_quant(
+        X_ptrs: T.Tensor[(num_groups,), T.ptr],
+        Y: T.Tensor[(num_groups, rows, out_cols), out_dtype],
+        S: T.Tensor[(num_groups, rows, num_col_groups), _E8M0],
+    ):
+        groups_per_expert = rows * num_col_groups
+        num_tiles = T.ceildiv(groups_per_expert, block_groups)
+        with T.Kernel(num_cores) as core_id:
+            if not dequant:
+                y_u8 = T.view(Y, (num_groups, rows, out_cols), dtype=_UINT8)
+            s_u8 = T.view(S, (num_groups, rows, num_col_groups), dtype=_UINT8)
+
+            y_2d = T.view(Y, (num_groups, groups_per_expert * out_group_cols), dtype=y_buf_dtype)
+            s_2d = T.view(S, (num_groups, groups_per_expert), dtype=_UINT8)
+
+            x_ub = T.alloc_shared((block_groups, MXFP4_GROUP_SIZE), in_dtype)
+            x_ub_1d = T.view(x_ub, (block_groups * MXFP4_GROUP_SIZE,), dtype=in_dtype)
+            y_ub = T.alloc_shared((block_groups, out_group_cols), y_buf_dtype)
+            y_ub_1d = T.view(y_ub, (block_groups * out_group_cols,), dtype=y_buf_dtype)
+            s_ub = T.alloc_shared((block_groups,), _UINT8)
+
+            for pid_g, tile_idx in T.Persistent([num_groups, num_tiles], num_cores, core_id):
+                g_base = tile_idx * block_groups
+                if g_base + block_groups <= groups_per_expert:
+                    X_1d = T.make_tensor(X_ptrs[pid_g], (groups_per_expert * MXFP4_GROUP_SIZE,), in_dtype)
+                    x_off = g_base * MXFP4_GROUP_SIZE
+                    y_off = g_base * out_group_cols
+                    T.copy(X_1d[x_off : x_off + block_groups * MXFP4_GROUP_SIZE], x_ub_1d)
+                    with T.SimtVF(threads=block_groups):
+                        for i in T.Parallel(block_groups):
+                            amax = T.alloc_var(_FP32, init=0.0)
+                            for j in range(MXFP4_GROUP_SIZE):
+                                amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
+                            scale, e8m0 = _mxfp4_scale_and_e8m0(amax, scale_divisor)
+                            s_ub[i] = e8m0
+                            if dequant:
+                                for j in range(MXFP4_GROUP_SIZE):
+                                    v = T.clamp(T.Cast(_FP32, x_ub[i, j]) / scale, -_FP4_MAX, _FP4_MAX)
+                                    y_ub[i, j] = T.Cast(out_dtype, _quant_dequant_e2m1(v) * scale)
+                            else:
+                                for p in range(MXFP4_GROUP_SIZE // 2):
+                                    v0 = T.clamp(T.Cast(_FP32, x_ub[i, 2 * p]) / scale, -_FP4_MAX, _FP4_MAX)
+                                    v1 = T.clamp(T.Cast(_FP32, x_ub[i, 2 * p + 1]) / scale, -_FP4_MAX, _FP4_MAX)
+                                    c0 = _encode_e2m1_code(v0)
+                                    c1 = _encode_e2m1_code(v1)
+                                    y_ub[i, p] = T.Cast(_UINT8, c0 | (c1 << 4))
+                    T.copy(y_ub_1d, y_2d[pid_g, y_off : y_off + block_groups * out_group_cols])
+                    T.copy(s_ub, s_2d[pid_g, g_base : g_base + block_groups])
+                else:
+                    X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
+                    with T.SimtVF(threads=block_groups):
+                        for i in T.Parallel(block_groups):
+                            g = g_base + i
+                            if g < groups_per_expert:
+                                row = g // num_col_groups
+                                col_group = g % num_col_groups
+                                col_base = col_group * MXFP4_GROUP_SIZE
+                                amax = T.alloc_var(_FP32, init=0.0)
+                                for j in range(MXFP4_GROUP_SIZE):
+                                    amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
+                                scale, e8m0 = _mxfp4_scale_and_e8m0(amax, scale_divisor)
+                                s_u8[pid_g, row, col_group] = e8m0
+                                if dequant:
+                                    for j in range(MXFP4_GROUP_SIZE):
+                                        v = T.clamp(T.Cast(_FP32, X[row, col_base + j]) / scale, -_FP4_MAX, _FP4_MAX)
+                                        Y[pid_g, row, col_base + j] = T.Cast(out_dtype, _quant_dequant_e2m1(v) * scale)
+                                else:
+                                    pack_base = col_group * (MXFP4_GROUP_SIZE // 2)
+                                    for p in range(MXFP4_GROUP_SIZE // 2):
+                                        v0 = T.clamp(
+                                            T.Cast(_FP32, X[row, col_base + 2 * p]) / scale,
+                                            -_FP4_MAX,
+                                            _FP4_MAX,
+                                        )
+                                        v1 = T.clamp(
+                                            T.Cast(_FP32, X[row, col_base + 2 * p + 1]) / scale,
+                                            -_FP4_MAX,
+                                            _FP4_MAX,
+                                        )
+                                        c0 = _encode_e2m1_code(v0)
+                                        c1 = _encode_e2m1_code(v1)
+                                        y_u8[pid_g, row, pack_base + p] = T.Cast(_UINT8, c0 | (c1 << 4))
+
+    return fp4_grouped_quant
+
+
+def fp4_grouped_quant_kernel(
+    cols: int,
+    in_dtype: str,
+    dequant: bool,
+    scale_divisor: float = _FP4_MAX,
+):
+    """Return a callable executing grouped Ascend row-wise MXFP4 quantization."""
+    return _build_fp4_grouped_quant_kernel(cols, in_dtype, dequant, _num_vector_cores(), scale_divisor)
