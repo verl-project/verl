@@ -13,17 +13,20 @@
 # limitations under the License.
 """What the VeOmni engine hands to VeOmni's ``build_optimizer`` and ``build_lr_scheduler``.
 
-The two VeOmni builders are patched, so only verl's argument mapping is under test; the
-optimizers themselves are covered by VeOmni. ``veomni.*`` is stubbed as in
+The VeOmni builders are patched to test argument mapping. LoGRA uses verl's
+optimizer directly. ``veomni.*`` is stubbed as in
 ``test_router_replay_engine_helpers_on_cpu.py`` when VeOmni is not installed.
 """
 
+import math
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
+from torch import nn
 
 for _mod in (
     "veomni",
@@ -41,8 +44,9 @@ for _mod in (
 ):
     sys.modules.setdefault(_mod, MagicMock())
 
-from verl.workers.config.optimizer import VeOmniOptimizerConfig  # noqa: E402
+from verl.workers.config import LoGRAConfig, VeOmniEngineConfig, VeOmniOptimizerConfig  # noqa: E402
 from verl.workers.engine.veomni import transformer_impl  # noqa: E402
+from verl.workers.engine.veomni.logra import LoGRALinear  # noqa: E402
 from verl.workers.engine.veomni.transformer_impl import VeOmniEngine  # noqa: E402
 
 
@@ -83,6 +87,7 @@ def _build_optimizer_kwargs(engine, veomni_arguments=_VeOmniOptimizerArguments):
 
 def test_adamw_is_fused_by_default():
     kwargs = _build_optimizer_kwargs(_engine(VeOmniOptimizerConfig(lr=1e-5)))
+    assert kwargs["optimizer_type"] == "adamw"
     assert kwargs["fused"] is True
     assert "optimizer_config" not in kwargs
 
@@ -168,3 +173,41 @@ def test_lr_warmup_steps_become_the_same_number_of_veomni_steps(warmup, total):
 @pytest.mark.parametrize("warmup", [None, -1, 0])
 def test_ratio_is_used_without_lr_warmup_steps(warmup):
     assert _warmup_ratio(warmup, 100, lr_warmup_steps_ratio=0.1) == 0.1
+
+
+@pytest.mark.parametrize("optimizer,forward_only", [("adamw", False), ("logra", True)])
+def test_logra_skipped_for_default_optimizer_and_inference(optimizer, forward_only):
+    engine = _engine(VeOmniOptimizerConfig(optimizer=optimizer))
+    engine.engine_config = VeOmniEngineConfig(forward_only=forward_only)
+    model = nn.Sequential(nn.Linear(8, 6))
+    engine._prepare_logra(model)
+    assert type(model[0]) is nn.Linear
+
+
+def test_logra_optimizer_step_skips_nonfinite_gradients():
+    engine = _engine(VeOmniOptimizerConfig(optimizer="logra", logra=LoGRAConfig(rank=2), weight_decay=0.0))
+    engine.engine_config = VeOmniEngineConfig(mixed_precision=True)
+    engine.model_config = SimpleNamespace(lora_rank=0, model_type="language_model")
+    engine.rank = 0
+    model = nn.Sequential(nn.Linear(8, 6, bias=False))
+    model.config = SimpleNamespace()
+    engine.module = model
+    hook = MagicMock(return_value=None)
+    model.get_optimizer_pre_hook = MagicMock(return_value=hook)
+    engine._prepare_logra(model)
+    assert isinstance(model[0], LoGRALinear)
+    with patch.object(engine, "get_data_parallel_group", return_value=None):
+        engine.optimizer = engine._build_optimizer(model)
+
+    weight = model[0].weight
+    before = weight.detach().clone()
+    model(torch.ones(2, 8)).sum().backward()
+    assert weight.grad is None
+    assert engine.optimizer_step() > 0
+    assert not torch.equal(weight, before)
+    engine.optimizer_zero_grad()
+    before = weight.detach().clone()
+    model(torch.full((2, 8), float("inf"))).sum().backward()
+    assert not math.isfinite(engine.optimizer_step())
+    torch.testing.assert_close(weight, before, rtol=0, atol=0)
+    hook.assert_called_once()

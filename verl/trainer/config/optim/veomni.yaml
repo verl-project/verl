@@ -3,6 +3,13 @@ _target_: verl.workers.config.VeOmniOptimizerConfig
 
 optimizer: adamw
 
+# Only used with optimizer=logra on a dense actor. Null selects eligible Linear weights.
+logra:
+  _target_: verl.workers.config.LoGRAConfig
+  rank: 128
+  update_rule: rowadam
+  target_modules: null
+
 # Learning rate
 lr: 1e-3
 

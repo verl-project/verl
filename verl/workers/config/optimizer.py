@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from omegaconf import MISSING
@@ -24,6 +24,7 @@ __all__ = [
     "FSDPOptimizerConfig",
     "McoreOptimizerConfig",
     "build_optimizer",
+    "LoGRAConfig",
     "VeOmniOptimizerConfig",
     "TorchtitanOptimizerConfig",
     "AutomodelOptimizerConfig",
@@ -62,11 +63,29 @@ class OptimizerConfig(BaseConfig):
 
 
 @dataclass
+class LoGRAConfig(BaseConfig):
+    """Direct gradient sketches for selected VeOmni actor projections."""
+
+    rank: int = 128
+    update_rule: str = "rowadam"
+    target_modules: Optional[list[str]] = None
+
+    def __post_init__(self):
+        if self.rank < 1:
+            raise ValueError("LoGRA rank must be positive")
+        if self.update_rule != "rowadam":
+            raise ValueError("LoGRA only supports update_rule='rowadam'")
+        if self.target_modules is not None and not self.target_modules:
+            raise ValueError("LoGRA target_modules must be a non-empty list or null")
+
+
+@dataclass
 class VeOmniOptimizerConfig(OptimizerConfig):
     """VeOmni optimizer configuration extending base OptimizerConfig.
 
     Args:
         optimizer (str): Optimizer name; default is "adamw".
+        logra (LoGRAConfig): Sketch settings used only with ``optimizer="logra"``.
         lr (float): Learning rate.
         lr_min (float): Minimum learning rate.
         lr_start (float): Starting learning rate for warmup.
@@ -87,6 +106,7 @@ class VeOmniOptimizerConfig(OptimizerConfig):
     _mutable_fields = OptimizerConfig._mutable_fields.copy()
 
     optimizer: str = "adamw"
+    logra: LoGRAConfig = field(default_factory=LoGRAConfig)
     lr_min: float = 0.0
     lr_start: float = 0.0
     lr_decay_ratio: float = 1.0
