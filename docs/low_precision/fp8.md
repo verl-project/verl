@@ -1,6 +1,6 @@
 # FP8 RL in verl
 
-Last updated: 11/02/2026
+Last updated: 12/22/2026
 
 verl supports two FP8 modes for accelerating RL training:
 
@@ -28,7 +28,8 @@ The rollout engine starts from a compressed-tensors `quantization_config` with d
   - Used in Deepseek, which is 1x128 quantization for activations and 128x128 quantization for model weights
 - Dense models and MoE models
 - Async rollout interfaces
-- vLLM or SGLang rollout (SGLang validated on Hopper only) with the Megatron training backend; TRT-LLM and FSDP are not supported
+- vLLM or SGLang rollout (SGLang validated on Hopper only) with the Megatron, FSDP (#8861), and VeOmni (#8369) training backends; TRT-LLM is not supported
+  - With FSDP + LoRA, quantized rollout requires `actor_rollout_ref.model.lora.merge=True` (unmerged adapter sync raises `NotImplementedError`).
 
 ### Usage
 
