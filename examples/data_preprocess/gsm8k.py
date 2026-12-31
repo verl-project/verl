@@ -54,6 +54,10 @@ if __name__ == "__main__":
     train_dataset = dataset["train"]
     test_dataset = dataset["test"]
 
+    # The "#### <answer>" instruction is intentional: the default GSM8K reward
+    # (verl/experimental/reward_loop/reward_score/gsm8k.py) uses method="strict",
+    # which measures format following as well as answer correctness. For
+    # format-independent evaluation, use a custom reward function.
     instruction_following = 'Let\'s think step by step and output the final answer after "####".'
 
     # add a row to each data item that represents a unique id

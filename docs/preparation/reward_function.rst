@@ -51,6 +51,17 @@ We already pre-implemented some reward functions in `reward_score directory <htt
   the implementation in `lm-evaluation-harness repository <https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/hendrycks_math/utils.py>`_.
 - Additional built-in presets include ``math_dapo``, ``math_verify``, and ``geo3k``.
 
+.. note::
+
+   The built-in GSM8K metric requires the ``#### <answer>`` format, so it
+   measures format following as well as answer correctness and should not be
+   interpreted as a format-independent base-model GSM8K accuracy. To evaluate
+   format-independent correctness, use a custom reward function (for example,
+   one using Math-Verify) via ``reward.custom_reward_function.path`` and
+   ``reward.custom_reward_function.name``. Setting ``reward.preset=math_verify``
+   alone does not override the built-in ``openai/gsm8k`` mapping; the fallback
+   preset only applies to unmapped ``data_source`` values.
+
 Selecting a Fallback Preset via CLI without Modifying Parquet Files
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

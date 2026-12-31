@@ -123,6 +123,13 @@ answer from both the solution and model's output using regular
 expression matching. We compare them and assign a reward of 1 to correct
 answer, 0.1 to incorrect answer and 0 to no answer.
 
+.. note::
+
+   The default GSM8K reward requires the ``####`` answer format, so the metric
+   also reflects format following. It is not a format-independent base-model
+   GSM8K accuracy. For format-independent evaluation, use a custom reward
+   function; see :doc:`../preparation/reward_function`.
+
 **Training Script**
 
 The training script example for FSDP and Megatron-LM backend are stored in examples/ppo_trainer directory.
