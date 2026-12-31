@@ -14,10 +14,13 @@
 
 """CPU tests for the REINFORCE-K policy loss and V1 rollout bypass."""
 
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 
@@ -167,3 +170,42 @@ def test_reinforce_k_v1_worker_uses_rollout_ratio_once(loss_mode):
     loss.backward()
     torch.testing.assert_close(current.grad, expected_grad)
     assert metrics["actor/reinforce_k_quad_kl"].aggregate() == pytest.approx(1.25)
+
+
+def _reinforce_k_padding_worker(rank, rendezvous_file, rollout_is):
+    dist.init_process_group(
+        backend="gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        correction = RolloutCorrectionConfig(
+            bypass_mode=True, loss_type="reinforce_k", rollout_is=rollout_is, rollout_is_batch_normalize=True
+        )
+        config = _actor(PolicyLossConfig(loss_mode="bypass_mode", reinforce_k_beta=0.25, rollout_correction=correction))
+        config.global_batch_info.update(dp_size=2, batch_num_tokens=2)
+        old = torch.tensor([[-3.0, -1.0]])
+        current = torch.tensor([[-1.0, -2.0]], requires_grad=True)
+        adv = torch.tensor([[1.0, -2.0]])
+        mask = torch.full_like(old, rank == 0, dtype=torch.bool)
+        loss, metrics = get_policy_loss_fn("bypass_mode")(old, current, adv, mask, config=config)
+        loss.backward()
+
+        # This must be the next collective on both ranks, including the padding-only rank.
+        dist.barrier()
+        if rank == 1:
+            assert loss.item() == 0.0
+            assert torch.equal(current.grad, torch.zeros_like(current))
+        else:
+            # dp_size / batch_num_tokens is one. The IS diagnostics must not reweight the loss.
+            log_w = current.detach() - old
+            reward = -log_w.exp() * adv
+            torch.testing.assert_close(loss, (reward + 0.125 * log_w.square()).sum())
+            torch.testing.assert_close(current.grad, reward + 0.25 * log_w)
+            assert "rollout_corr/rollout_is_mean" in metrics
+            assert "rollout_corr/rollout_is_batch_norm_factor" not in metrics
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("rollout_is", ["token", "sequence"])
+def test_reinforce_k_bypass_with_padding_only_rank(tmp_path, rollout_is):
+    mp.spawn(_reinforce_k_padding_worker, args=(str(tmp_path / "rdzv"), rollout_is), nprocs=2)

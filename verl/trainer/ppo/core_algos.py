@@ -2666,11 +2666,14 @@ def compute_policy_loss_bypass_mode(
     # In bypass mode: old_log_prob IS rollout_log_prob
     rollout_log_prob = old_log_prob
 
-    # The correction helper requires a nonempty mask. REINFORCE-K also accepts fully padded batches.
-    if loss_type == "reinforce_k" and not response_mask.any():
-        return compute_policy_loss_reinforce_k(
-            rollout_log_prob, log_prob, advantages, response_mask, loss_agg_mode, config
-        )
+    if loss_type == "reinforce_k":
+        # These IS weights are only used for diagnostics. Skip normalization on every rank
+        # so padding-only ranks can return without leaving peers in an all-reduce.
+        rollout_is_batch_normalize = False
+        if not response_mask.any():
+            return compute_policy_loss_reinforce_k(
+                rollout_log_prob, log_prob, advantages, response_mask, loss_agg_mode, config
+            )
 
     # Compute IS weights and rejection mask
     # Note: For PPO-clip, we still compute IS weights for metrics, but don't apply them
