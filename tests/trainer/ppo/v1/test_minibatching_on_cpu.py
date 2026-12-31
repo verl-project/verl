@@ -29,10 +29,11 @@ from verl.trainer.ppo.utils import validate_minibatching_config
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.utils.config import validate_config
 from verl.utils.logger.metric import Metric
+from verl.utils.misc import transferqueue_utils as tqu
 from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.seqlen_balancing import build_mini_batch_windows, calculate_workload, get_window_balanced_layout
-from verl.workers.engine_workers import TrainingWorker
+from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker
 
 
 class _StubTrainer(PPOTrainer):
@@ -616,6 +617,91 @@ def test_step_keeps_only_real_keys_across_metadata_rebuilds(stub_padding):
 
     assert result.keys == ["p0_0_0", "p0_0_1", "p1_0_0"]
     assert result.extra_info == {}
+
+
+@pytest.mark.parametrize("failed_phase", ["old_log_prob", "advantage", "critic", "actor", None])
+def test_step_releases_abandoned_r3_routes(monkeypatch, failed_phase):
+    config = _minibatching_config()
+    config.actor_rollout_ref.actor.strategy = "megatron"
+    config.actor_rollout_ref.actor.megatron = {"router_replay": {"mode": "R3"}}
+    config.actor_rollout_ref.rollout.temperature = 1.0
+    trainer = _trainer(config)
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
+    batch = _batch(["p0_0_0"])
+    trainer._sample_replay = lambda **kwargs: (batch, {}, None)
+    monkeypatch.setenv("VERL_TQ_R3_HANDOFF_MAX_BYTES", "1024")
+
+    worker = SimpleNamespace()
+    other_worker = SimpleNamespace()
+    other_cache = (("other-token", (), ()), torch.ones(1))
+    setattr(other_worker, tqu._R3_CACHE_ATTR, other_cache)
+    token = None
+
+    def anchor(batch, metrics):
+        nonlocal token
+        token, _ = batch.extra_info[tqu._R3_HANDOFF_KEY]
+        setattr(worker, tqu._R3_CACHE_ATTR, ((token, (), ()), torch.ones(1)))
+        return phase("old_log_prob", batch)
+
+    def phase(name, batch):
+        if failed_phase == name:
+            raise RuntimeError(name)
+        return batch
+
+    def update_actor(batch, metrics):
+        assert batch.extra_info[tqu._R3_HANDOFF_KEY][0] == token
+        assert getattr(worker, tqu._R3_CACHE_ATTR) is not None
+        result = phase("actor", batch)
+        setattr(worker, tqu._R3_CACHE_ATTR, None)
+        return result
+
+    def clear(token):
+        for rank in (worker, other_worker):
+            ActorRolloutRefWorker.clear_r3_route_handoff(rank, token)
+        return []
+
+    trainer._compute_old_log_prob = anchor
+    trainer._compute_values = lambda batch, metrics: batch
+    trainer._compute_advantage = lambda batch, metrics: phase("advantage", batch)
+    trainer._update_critic = lambda batch, metrics: phase("critic", batch)
+    trainer._update_actor = update_actor
+    trainer.actor_rollout_wg.clear_r3_route_handoff = MagicMock(side_effect=clear)
+    get = MagicMock()
+    monkeypatch.setattr("verl.trainer.ppo.v1.trainer_base.ray.get", get)
+
+    if failed_phase is None:
+        assert trainer._step_once({}, {}, 1) is batch
+        trainer.actor_rollout_wg.clear_r3_route_handoff.assert_not_called()
+        get.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match=failed_phase):
+            trainer._step_once({}, {}, 1)
+        trainer.actor_rollout_wg.clear_r3_route_handoff.assert_called_once_with(token)
+        get.assert_called_once_with([], timeout=5)
+
+    assert getattr(worker, tqu._R3_CACHE_ATTR) is None
+    assert getattr(other_worker, tqu._R3_CACHE_ATTR) is other_cache
+    assert tqu._R3_HANDOFF_KEY not in batch.extra_info
+
+
+def test_r3_cleanup_failure_preserves_original_error(monkeypatch):
+    config = _minibatching_config()
+    config.actor_rollout_ref.actor.strategy = "megatron"
+    config.actor_rollout_ref.actor.megatron = {"router_replay": {"mode": "R3"}}
+    config.actor_rollout_ref.rollout.temperature = 1.0
+    trainer = _trainer(config, use_critic=False)
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
+    batch = _batch(["p0_0_0"])
+    trainer._sample_replay = lambda **kwargs: (batch, {}, None)
+    trainer._compute_old_log_prob = lambda batch, metrics: batch
+    trainer._compute_advantage = MagicMock(side_effect=RuntimeError("advantage failed"))
+    trainer.actor_rollout_wg.clear_r3_route_handoff = MagicMock(side_effect=RuntimeError("worker failed"))
+    monkeypatch.setenv("VERL_TQ_R3_HANDOFF_MAX_BYTES", "1024")
+
+    with pytest.raises(RuntimeError, match="advantage failed"):
+        trainer._step_once({}, {}, 1)
+    trainer.actor_rollout_wg.clear_r3_route_handoff.assert_called_once()
+    assert tqu._R3_HANDOFF_KEY not in batch.extra_info
 
 
 def test_window_helpers_preserve_boundaries_and_order_ends():
