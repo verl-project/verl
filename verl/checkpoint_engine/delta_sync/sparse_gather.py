@@ -48,13 +48,19 @@ def shard_delta_indices(
     Positions are int64 indices into the *full flattened parameter* (offset + local index).
     Dtype-agnostic, bytewise (view-as-int), no arithmetic -- matches ``bytewise_diff_mask``.
     """
+    if local_new.shape != local_snap.shape:
+        raise ValueError(f"shard shape mismatch: {tuple(local_new.shape)} vs {tuple(local_snap.shape)}")
+    if local_new.dtype != local_snap.dtype:
+        raise ValueError(f"shard dtype mismatch: {local_new.dtype} vs {local_snap.dtype}")
     es = local_new.element_size()
     int_dtype = _DTYPE_INT.get(es)
     if int_dtype is None:
         raise ValueError(f"unsupported element size {es}")
-    mask = local_new.view(int_dtype) != local_snap.view(int_dtype)
+    local_new_flat = local_new.contiguous().reshape(-1)
+    local_snap_flat = local_snap.contiguous().reshape(-1)
+    mask = local_new_flat.view(int_dtype) != local_snap_flat.view(int_dtype)
     local_idx = mask.nonzero(as_tuple=False).view(-1)
-    values = local_new[local_idx]
+    values = local_new_flat[local_idx]
     global_idx = local_idx.to(torch.int64) + offset
     return global_idx, values
 
