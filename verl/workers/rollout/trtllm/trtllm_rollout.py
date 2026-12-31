@@ -322,6 +322,7 @@ class ServerAdapter(BaseRollout):
         else:
             rank = int(os.environ["RANK"])
             self.replica_rank = replica_rank
+            # Gloo is initialized later. The CPU mesh will identify each replica's leader.
             self.is_leader_rank = rank == 0
             # Required for CUDA IPC handle creation during weight sync for Async RL.
             # Reward/ref models skip weight sync so this can be None.
@@ -334,7 +335,7 @@ class ServerAdapter(BaseRollout):
         self.node_ip = ray.util.get_node_ip_address().strip("[]")
 
     async def get_supports_partial_loading(self) -> bool:
-        """Query and cache whether the model supports partial weight loading."""
+        """Query and cache partial weight loading support on the replica leader."""
         if self._supports_partial_loading is not None:
             return self._supports_partial_loading
 
@@ -348,24 +349,31 @@ class ServerAdapter(BaseRollout):
         logger.info(f"Model supports partial loading: {self._supports_partial_loading}")
         return self._supports_partial_loading
 
+    def _init_hybrid_device_mesh(self):
+        """Build the standalone CPU mesh collectively before branching on the replica leader."""
+        if self.hybrid_device_mesh is not None:
+            return
+
+        # Keep this lazy for reward/ref models that never sync weights or manage the cache.
+        assert dist.is_initialized(), "gloo process group must be initialized before building device mesh"
+        infer_tp = self.config.tensor_model_parallel_size
+        infer_pp = getattr(self.config, "pipeline_model_parallel_size", 1)
+        world_size = dist.get_world_size()
+        assert infer_tp > 0 and infer_pp > 0, f"Expected positive parallel sizes, got {infer_tp=}, {infer_pp=}"
+        dp, remainder = divmod(world_size, infer_tp * infer_pp)
+        assert remainder == 0, (
+            f"world_size ({world_size}) must be divisible by infer_tp ({infer_tp}) * infer_pp ({infer_pp})"
+        )
+        mesh = init_device_mesh(
+            "cpu", mesh_shape=(dp, infer_tp, infer_pp), mesh_dim_names=("dp", "infer_tp", "infer_pp")
+        )
+        mesh[mesh.mesh_dim_names[1:]]._flatten(mesh_dim_name="exclude_dp")
+        self.is_leader_rank = mesh["exclude_dp"].get_local_rank() == 0
+        self.hybrid_device_mesh = mesh
+
     async def _init_server_adapter(self):
         if self._adapter is not None:
             return
-
-        # Standalone mode: lazily build the CPU device mesh from the gloo process group
-        # (initialized by initialize_global_process_group_ray before ServerAdapter construction).
-        # Reward/ref models that never call resume(), release(), or update_weights() will never build the mesh.
-        if self.hybrid_device_mesh is None and self.device_mesh is None:
-            assert dist.is_initialized(), "gloo process group must be initialized before building device mesh"
-            infer_tp = self.config.tensor_model_parallel_size
-            infer_pp = getattr(self.config, "pipeline_model_parallel_size", 1)
-            world_size = dist.get_world_size()
-            dp = world_size // (infer_tp * infer_pp)
-            self.hybrid_device_mesh = init_device_mesh(
-                "cpu", mesh_shape=(dp, infer_tp, infer_pp), mesh_dim_names=["dp", "infer_tp", "infer_pp"]
-            )
-            self.hybrid_device_mesh[self.hybrid_device_mesh.mesh_dim_names[1:]]._flatten(mesh_dim_name="exclude_dp")
-            self.is_leader_rank = self.hybrid_device_mesh["exclude_dp"].get_local_rank() == 0
 
         # Lazy init http server adapter because http server is launched after hybrid engine.
         self.server_actor = ray.get_actor(f"trtllm_server_{self.replica_rank}")
@@ -384,17 +392,20 @@ class ServerAdapter(BaseRollout):
         )
 
     async def resume(self, tags: list[str]):
-        """Resume rollout weights or kv cache in GPU memory.
+        """Resume rollout weights or kv cache in GPU memory. Call on all ranks.
 
         Args:
-            tag: weights or kv_cache.
+            tags: weights or kv_cache.
         """
+        if not self.config.free_cache_engine:
+            return
+        self._init_hybrid_device_mesh()
         # Synchronize all ranks before resuming KV cache to ensure non-leader ranks
         # have completed actor offloading to CPU, preventing OOM issue.
-        if "kv_cache" in tags and self.config.free_cache_engine:
-            group = self.hybrid_device_mesh["exclude_dp"].get_group() if self.hybrid_device_mesh is not None else None
+        if "kv_cache" in tags:
+            group = self.hybrid_device_mesh["exclude_dp"].get_group()
             await asyncio.to_thread(dist.barrier, group=group)
-        if self.is_leader_rank and self.config.free_cache_engine:
+        if self.is_leader_rank:
             if "weights" in tags:
                 tags = self._WEIGHTS_TAGS
             elif "kv_cache" in tags:
@@ -405,20 +416,19 @@ class ServerAdapter(BaseRollout):
             await self._adapter.resume_memory_occupation(tags=tags)
 
     async def release(self):
-        """Release weights and kv cache in GPU memory."""
-        if self.is_leader_rank and self.config.free_cache_engine:
+        """Release weights and kv cache in GPU memory. Call on all ranks."""
+        if not self.config.free_cache_engine:
+            return
+        self._init_hybrid_device_mesh()
+        if self.is_leader_rank:
             await self._init_server_adapter()
             tags = self._WEIGHTS_TAGS + ["kv_cache"]
             await self._adapter.release_memory_occupation(tags=tags)
 
     async def update_weights_from_ipc_handles(self, device_handles):
         """Update weights from IPC handles."""
-        if self.hybrid_device_mesh is not None:
-            world_size = self.hybrid_device_mesh["exclude_dp"].size()
-            group = self.hybrid_device_mesh["exclude_dp"].get_group()
-        else:
-            world_size = dist.get_world_size()
-            group = None
+        world_size = self.hybrid_device_mesh["exclude_dp"].size()
+        group = self.hybrid_device_mesh["exclude_dp"].get_group()
 
         if self.is_leader_rank:
             gathered_handles = [None for _ in range(world_size)]
@@ -454,6 +464,7 @@ class ServerAdapter(BaseRollout):
         assert wire_format == "named_tensors", (
             f"TensorRT-LLM rollout only consumes full named tensors; got wire_format={wire_format!r}"
         )
+        self._init_hybrid_device_mesh()
         if self.is_leader_rank:
             await self._init_server_adapter()
 
@@ -480,11 +491,11 @@ class ServerAdapter(BaseRollout):
 
         # For non-VLM, always use partial loading. For VLM, leader queries and broadcasts to all
         # ranks in the DP replica; use get_global_rank(group, 0) since each replica has a different leader.
+        exclude_dp_group = self.hybrid_device_mesh["exclude_dp"].get_group()
         is_vlm = self.model_config.hf_config is not None and hasattr(self.model_config.hf_config, "vision_config")
         if not is_vlm:
             supports_partial_loading = True
         else:
-            exclude_dp_group = self.hybrid_device_mesh["exclude_dp"].get_group()
             spl_tensor = torch.zeros(1, dtype=torch.int32)
             if self.is_leader_rank:
                 supports_partial_loading = await self.get_supports_partial_loading()
@@ -516,8 +527,7 @@ class ServerAdapter(BaseRollout):
             await self._adapter.update_weights(None)
             if global_steps is not None:
                 await self.server_actor.set_global_steps.remote(global_steps)
-        group = self.hybrid_device_mesh["exclude_dp"].get_group() if self.hybrid_device_mesh is not None else None
-        await asyncio.to_thread(dist.barrier, group=group)
+        await asyncio.to_thread(dist.barrier, group=exclude_dp_group)
 
         del weights
         gc.collect()
