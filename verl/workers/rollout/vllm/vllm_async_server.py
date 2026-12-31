@@ -83,6 +83,7 @@ from verl.workers.rollout.vllm.kv_cache_pool import (
     materialize_mooncake_config,
     mooncake_json_path_for_pool,
 )
+from verl.workers.rollout.vllm.patch.common_patch import apply_common_vllm_patches
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     extract_sampled_logprobs,
@@ -633,6 +634,7 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             cmds[server_args.subparser].validate(server_args)
 
         # 3. launch server
+        apply_common_vllm_patches()
         if self.node_rank == 0:
             await self.run_server(server_args)
         else:

@@ -17,6 +17,9 @@ Files in this subpackage work around upstream gaps or version-specific bugs and
 should be removed once the corresponding upstream releases support them natively.
 
 Modules:
+- ``common_patch.py``: Common (platform-agnostic) upstream vLLM runtime and
+  engine patches (e.g. IPv6 multi-DP coordination ``TCPStore`` workaround for
+  ``ParallelConfig._pick_stateless_dp_port`` hardcoding ``socket.AF_INET``).
 - ``npu_patch.py``: Ascend NPU (``vllm-ascend``) startup patches (ARM
   ``sched_yield``, DeepSeek-V4 weight-name normalization, rotary embedding,
   optional GLM-5.2 RMSNorm) and quantized weight-reload hooks
