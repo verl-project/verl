@@ -16,6 +16,7 @@ Metrics related to the PPO trainer.
 """
 
 import logging
+import math
 from collections import defaultdict
 from functools import partial
 from typing import Any, Callable
@@ -79,16 +80,20 @@ def _compute_response_info(batch: DataProto) -> dict[str, Any]:
         )
 
     response_length = batch.batch["responses"].shape[-1]
+    attention_mask = batch.batch["attention_mask"]
 
-    prompt_mask = batch.batch["attention_mask"][:, :-response_length]
-    response_mask = batch.batch["attention_mask"][:, -response_length:]
-
-    prompt_length = prompt_mask.sum(-1).float()
-    response_length = response_mask.sum(-1).float()  # (batch_size,)
+    if response_length == 0:
+        prompt_length = attention_mask.sum(-1).float()
+        response_length_tensor = torch.zeros_like(prompt_length)
+    else:
+        prompt_mask = attention_mask[:, :-response_length]
+        response_mask = attention_mask[:, -response_length:]
+        prompt_length = prompt_mask.sum(-1).float()
+        response_length_tensor = response_mask.sum(-1).float()  # (batch_size,)
 
     return dict(
         prompt_length=prompt_length,
-        response_length=response_length,
+        response_length=response_length_tensor,
     )
 
 
@@ -678,15 +683,19 @@ def compute_throughout_metrics(batch: DataProto, timing_raw: dict[str, float], n
         The throughput is calculated as total_tokens / (time * n_gpus) to normalize
         across different GPU counts.
     """
+    if isinstance(n_gpus, bool) or not isinstance(n_gpus, int) or n_gpus <= 0:
+        raise ValueError(f"n_gpus must be a positive integer, got {n_gpus!r}")
     total_num_tokens = sum(batch.meta_info["global_token_num"])
     time = timing_raw["step"]
+    if isinstance(time, bool) or not isinstance(time, int | float) or not math.isfinite(time) or time < 0:
+        raise ValueError(f"timing_raw['step'] must be a finite non-negative number, got {time!r}")
     # estimated_flops, promised_flops = flops_function.estimate_flops(num_tokens, time)
     # f'Actual TFLOPs/s/GPU​': estimated_flops/(n_gpus),
     # f'Theoretical TFLOPs/s/GPU​': promised_flops,
     return {
         "perf/total_num_tokens": total_num_tokens,
         "perf/time_per_step": time,
-        "perf/throughput": total_num_tokens / (time * n_gpus),
+        "perf/throughput": total_num_tokens / (time * n_gpus) if time > 0 else 0.0,
     }
 
 
