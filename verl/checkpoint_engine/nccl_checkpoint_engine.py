@@ -20,6 +20,7 @@ import asyncio
 import logging
 import os
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import AsyncGenerator, Generator
 
@@ -164,6 +165,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # start zeromq server for broadcasting bucket tensor metadata
         self.is_master = is_master
         self.topic = "bucket_metadata"
+        self._zmq_context: zmq.Context | None = None
+        self.socket: zmq.Socket | None = None
+        self._zmq_endpoint: tuple[str, int] | None = None
         if self.is_master:
             self._start_zmq_server()
 
@@ -196,7 +200,11 @@ class NCCLCheckpointEngine(CheckpointEngine):
     def finalize(self):
         """Destroy the NCCL process group if rebuild_group is True."""
         if self.rebuild_group:
-            if self.rank >= 0:
+            # The master advertises the same bound publisher in the next prepare().
+            if not self.is_master:
+                self._close_zmq()
+            rank = getattr(self, "rank", None)
+            if rank is not None and rank >= 0:
                 collective.destroy_collective_group(self.group_name)
             self.rank = None
             self.world_size = None
@@ -263,32 +271,69 @@ class NCCLCheckpointEngine(CheckpointEngine):
         }
         return actor_wg_kwargs, rollout_kwargs
 
+    @staticmethod
+    def _release_zmq(sock: zmq.Socket | None, context: zmq.Context | None) -> None:
+        if sock is not None:
+            with suppress(Exception):
+                sock.close(linger=0)
+        if context is not None:
+            with suppress(Exception):
+                context.term()
+
+    def _close_zmq(self) -> None:
+        sock = getattr(self, "socket", None)
+        context = getattr(self, "_zmq_context", None)
+        self.socket = None
+        self._zmq_context = None
+        self._zmq_endpoint = None
+        self._release_zmq(sock, context)
+
+    def close(self) -> None:
+        """Release the metadata socket and its context when the engine shuts down."""
+        self._close_zmq()
+
+    def _open_zmq(self, endpoint: tuple[str, int]) -> None:
+        ip, port = endpoint
+        context = zmq.Context()
+        sock = None
+        try:
+            sock = context.socket(zmq.PUB if self.is_master else zmq.SUB)
+            sock.setsockopt(zmq.LINGER, 0)
+            if is_valid_ipv6_address(ip):
+                sock.setsockopt(zmq.IPV6, 1)
+                address = f"tcp://[{ip}]:{port}"
+            else:
+                address = f"tcp://{ip}:{port}"
+
+            if self.is_master:
+                sock.bind(address)
+            else:
+                sock.connect(address)
+                sock.setsockopt_string(zmq.SUBSCRIBE, self.topic)
+        except Exception:
+            self._release_zmq(sock, context)
+            raise
+
+        self._zmq_context = context
+        self.socket = sock
+        self._zmq_endpoint = endpoint
+
     def _start_zmq_server(self):
+        self._close_zmq()
         self.ip = ray.util.get_node_ip_address().strip("[]")
         self.listen_port, _ = get_free_port(self.ip)
-
-        context = zmq.Context()
-        self.socket = context.socket(zmq.PUB)
-        if is_valid_ipv6_address(self.ip):
-            address = f"tcp://[{self.ip}]:{self.listen_port}"
-            self.socket.setsockopt(zmq.IPV6, 1)
-        else:
-            address = f"tcp://{self.ip}:{self.listen_port}"
-
-        self.socket.bind(address)
+        self._open_zmq((self.ip, self.listen_port))
 
     def _connect_zmq_client(self, metadata: MasterMetadata):
         assert not self.is_master, "Master process should not connect to other processes."
-        context = zmq.Context()
-        self.socket = context.socket(zmq.SUB)
-        if is_valid_ipv6_address(metadata.zmq_ip):
-            address = f"tcp://[{metadata.zmq_ip}]:{metadata.zmq_port}"
-            self.socket.setsockopt(zmq.IPV6, 1)
-        else:
-            address = f"tcp://{metadata.zmq_ip}:{metadata.zmq_port}"
+        endpoint = (metadata.zmq_ip, metadata.zmq_port)
+        sock = getattr(self, "socket", None)
+        # Reconnecting would reopen the slow-joiner window before every weight sync.
+        if sock is not None and not sock.closed and getattr(self, "_zmq_endpoint", None) == endpoint:
+            return
 
-        self.socket.connect(address)
-        self.socket.setsockopt_string(zmq.SUBSCRIBE, self.topic)
+        self._close_zmq()
+        self._open_zmq(endpoint)
 
     def init_process_group(self, rank: int, world_size: int, master_metadata: MasterMetadata, num_senders: int):
         """Initialize the NCCL process group.
@@ -304,6 +349,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
 
         # Actor workers left out of the group are given rank -1.
         if rank < 0:
+            if not self.is_master:
+                self._close_zmq()
             self.rank = rank
             self.world_size = world_size
             return
@@ -321,6 +368,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # Only consumers read the bucket metadata stream; relays never touch the payload.
         if self.rank >= num_senders:
             self._connect_zmq_client(master_metadata)
+        elif self.rank > 0 and not self.is_master:
+            self._close_zmq()
         collective.barrier(self.group_name)
 
         logger.info(f"init_process_group rank: {self.rank}, world_size: {self.world_size}")
