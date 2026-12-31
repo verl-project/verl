@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/19/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -661,6 +661,7 @@ Trainer
      n_gpus_per_node: 8
      save_freq: -1
      val_before_train: True
+     val_only: False
      test_freq: 2
      critic_warmup: 0
      default_hdfs_dir: null # hdfs checkpoint path
@@ -682,6 +683,8 @@ Trainer
 - ``trainer.save_freq``: The frequency (by iteration) to save checkpoint
   of the actor and critic model.
 - ``trainer.val_before_train``: Whether to run validation before training.
+- ``trainer.val_only`` runs validation once and exits without training when set to ``True``,
+  even if ``trainer.val_before_train`` is ``False``.
 - ``trainer.test_freq``: The validation frequency (by iteration).
 - ``trainer.critic_warmup``: The number of iteration to train the critic
   model before actual policy learning.
