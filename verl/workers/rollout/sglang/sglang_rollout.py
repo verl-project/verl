@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterable
 from typing import Generator
 
 import ray
@@ -26,8 +27,9 @@ from sglang.srt.weight_sync.utils import _preprocess_tensor_for_update_weights
 from sglang.srt.weight_sync.utils import update_weights as sgl_update_weights
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
-from verl.utils.distributed.device import get_device_id
+from verl.utils.distributed.device import get_device_id, get_torch_device
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
+from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter
@@ -120,6 +122,7 @@ class ServerAdapter(BaseRollout):
         self._pd_role = None
         self._pd_server_index = None
         self._pd_tp_local_rank = None
+        self._pd_tp_size = None
         if disagg is not None and getattr(disagg, "enabled", False):
             decode_tp = (
                 disagg.decode_tensor_model_parallel_size
@@ -134,11 +137,13 @@ class ServerAdapter(BaseRollout):
                 self._pd_role = "prefill"
                 self._pd_server_index = 0
                 self._pd_tp_local_rank = local
+                self._pd_tp_size = prefill_tp
             else:
                 off = local - prefill_tp
                 self._pd_role = "decode"
                 self._pd_server_index = off // decode_tp
                 self._pd_tp_local_rank = off % decode_tp
+                self._pd_tp_size = decode_tp
         self._has_server = (disagg is None or not getattr(disagg, "enabled", False)) or (self._pd_role is not None)
 
         # sleep_level controls what gets released during sleep/release:
@@ -217,6 +222,12 @@ class ServerAdapter(BaseRollout):
             return self._pd_tp_local_rank == 0
         return self.device_mesh["infer_tp"].get_local_rank() == 0
 
+    def _server_tp_size(self) -> int:
+        """TP size of this rank's colocated SGLang server."""
+        if self._pd_role is not None and self._pd_tp_size is not None:
+            return self._pd_tp_size
+        return self.device_mesh["infer_tp"].mesh.size()[0]
+
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.
 
@@ -287,7 +298,16 @@ class ServerAdapter(BaseRollout):
 
         peft_config, base_sync_done = kwargs.get("peft_config", None), kwargs.get("base_sync_done", False)
         if peft_config and base_sync_done:
-            if self.device_mesh["infer_tp"].get_local_rank() == 0:
+            is_leader = self._engine is not None and self._is_server_tp_leader()
+            # Drain weights on every rank before any leader-only HTTP RPC: lazy
+            # exporters (e.g. Megatron export_adapter_weights) run collectives as
+            # they yield, so skipping non-leader ranks deadlocks the sync.
+            lora_weights: list[tuple[str, torch.Tensor]] = []
+            async for name, tensor in ensure_async_iterator(weights):
+                if is_leader:
+                    lora_weights.append((name, tensor))
+
+            if is_leader:
                 # unload lora
                 models_result = await self._engine.available_models()
                 exists = any(item["id"] == SGLANG_LORA_NAME for item in models_result["data"])
@@ -295,7 +315,7 @@ class ServerAdapter(BaseRollout):
                     await self._engine.unload_lora_adapter(SGLANG_LORA_NAME)
 
                 # load lora by tensor
-                serialize_peft_config, serialize_named_tensors = self.wrap_lora_params(peft_config, weights)
+                serialize_peft_config, serialize_named_tensors = self.wrap_lora_params(peft_config, lora_weights)
                 from sglang.srt.managers.io_struct import LoadLoRAAdapterFromTensorsReqInput
 
                 req = LoadLoRAAdapterFromTensorsReqInput(
@@ -406,7 +426,7 @@ class ServerAdapter(BaseRollout):
         )
         await self._engine.update_weights_from_tensor(req)
 
-    def wrap_lora_params(self, peft_config: dict, weights: Generator[tuple[str, torch.Tensor]]):
+    def wrap_lora_params(self, peft_config: dict, weights: Iterable[tuple[str, torch.Tensor]]):
         # peft config
         peft_config_json = normalize_peft_config_for_sglang(peft_config)
 
@@ -414,9 +434,13 @@ class ServerAdapter(BaseRollout):
         processed_weights: dict[str, torch.Tensor] = {
             name: _to_ipc_device(_preprocess_tensor_for_update_weights(tensor.detach())) for name, tensor in weights
         }
+        # Complete async H2D copies (_to_ipc_device uses non_blocking=True) and any
+        # contiguous kernels before exporting CUDA IPC handles to SGLang.
+        if processed_weights:
+            get_torch_device().synchronize()
 
         # One serialized copy per TP rank, same field and shape as the weight sync above.
-        tp_size = self.device_mesh["infer_tp"].mesh.size()[0]
+        tp_size = self._server_tp_size()
         serialized_named_tensors = [MultiprocessingSerializer.serialize(processed_weights) for _ in range(tp_size)]
 
         return peft_config_json, serialized_named_tensors
