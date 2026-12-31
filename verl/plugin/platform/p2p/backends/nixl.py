@@ -85,6 +85,7 @@ class NixlEngine(P2PEngine):
         self.peers: set[str] = set()
         self.mems: list[_NixlMem] = []
         self._active_handles: set[Any] = set()
+        self._active_outcomes: dict[Any, list[tuple[str, Any]]] = {}
         self._orphans: list[Any] = []
 
     def register(self, tensor: torch.Tensor) -> _NixlMem:
@@ -128,26 +129,36 @@ class NixlEngine(P2PEngine):
 
     def _release_handle(self, handle: Any) -> None:
         self._active_handles.discard(handle)
+        self._active_outcomes.pop(handle, None)
         try:
             self.agent.release_xfer_handle(handle)
         except Exception as e:
             logger.warning("NIXL release_xfer_handle failed, continuing: %s", e)
 
     def _reap_orphans(self, include_active: bool = False) -> None:
-        candidates = list(self._orphans)
-        if include_active:
+        if self._orphans:
+            still_orphans: list[Any] = []
+            for h in self._orphans:
+                if self._is_proc(h):
+                    still_orphans.append(h)
+                else:
+                    self._release_handle(h)
+            self._orphans = still_orphans
+        if include_active and self._active_handles:
             for h in list(self._active_handles):
-                if h not in self._orphans:
-                    candidates.append(h)
-        if not candidates:
-            return
-        still_running: list[Any] = []
-        for h in candidates:
-            if self._is_proc(h):
-                still_running.append(h)
-            else:
-                self._release_handle(h)
-        self._orphans = still_running
+                try:
+                    state = self.agent.check_xfer_state(h)
+                except Exception as exc:
+                    outcome = self._active_outcomes.pop(h, None)
+                    if outcome is not None:
+                        outcome.append(("EXCEPTION", str(exc)))
+                    self._release_handle(h)
+                    continue
+                if state != "PROC":
+                    outcome = self._active_outcomes.pop(h, None)
+                    if outcome is not None:
+                        outcome.append(("STATE", state))
+                    self._release_handle(h)
 
     def quiesce(self, timeout: float = 60.0) -> None:
         """Wait for cancelled/abandoned UCX transfers to leave ``PROC`` before reusing buffers."""
@@ -182,7 +193,9 @@ class NixlEngine(P2PEngine):
             "DRAM" if region.kind == "host" else "VRAM",
         )
         handle = self.agent.initialize_xfer(op, local, remote, region.peer, b"")
+        reaped: list[tuple[str, Any]] = []
         self._active_handles.add(handle)
+        self._active_outcomes[handle] = reaped
         deadline = time.monotonic() + self.xfer_timeout if self.xfer_timeout > 0 else None
         state = "PROC"
         try:
@@ -194,20 +207,31 @@ class NixlEngine(P2PEngine):
                     self.invalidate_peer(region.peer)
                     raise TimeoutError(f"NIXL {op} against {region.peer} took longer than {self.xfer_timeout}s")
                 await asyncio.sleep(0)
-                if handle not in self._active_handles:
-                    # Already drained and released by a synchronous quiesce() after cancellation.
-                    return
+                if reaped or handle not in self._active_handles or self._active_outcomes.get(handle) is not reaped:
+                    # Already drained and released by a synchronous quiesce().
+                    if not reaped:
+                        raise RuntimeError(f"NIXL {op} against {region.peer} was aborted before DONE")
+                    kind, detail = reaped[0]
+                    if kind == "STATE":
+                        if detail == "DONE":
+                            return
+                        if detail == "ERR":
+                            raise RuntimeError(f"NIXL {op} against {region.peer} failed")
+                        raise RuntimeError(f"NIXL {op} against {region.peer} returned unexpected state={detail!r}")
+                    raise RuntimeError(f"NIXL check_xfer_state({region.peer}) raised: {detail}")
                 state = self.agent.check_xfer_state(handle)
         finally:
-            if handle in self._active_handles:
-                # Releasing a still-running UCX handle only requests cancellation while DMA may
-                # still touch the registered buffer; park it until quiesce() observes it leave PROC.
-                if state == "PROC" and self._is_proc(handle):
-                    self._active_handles.discard(handle)
-                    if handle not in self._orphans:
-                        self._orphans.append(handle)
-                else:
-                    self._release_handle(handle)
+            if self._active_outcomes.get(handle) is reaped:
+                self._active_outcomes.pop(handle, None)
+                if handle in self._active_handles:
+                    # Releasing a still-running UCX handle only requests cancellation while DMA may
+                    # still touch the registered buffer; park it until quiesce() observes it leave PROC.
+                    if state == "PROC" and self._is_proc(handle):
+                        self._active_handles.discard(handle)
+                        if handle not in self._orphans:
+                            self._orphans.append(handle)
+                    else:
+                        self._release_handle(handle)
 
     async def read_ranges(self, mem: _NixlMem, region: RemoteRegion, ranges: Sequence[ReadRange]) -> None:
         await self._xfer_ranges("READ", mem, region, ranges)
