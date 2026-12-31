@@ -25,32 +25,22 @@ from verl.workers.engine.megatron.models.util import preprocess_thd_engine
 def vocab_parallel_log_softmax(
     vp_logits: torch.Tensor,
 ) -> torch.Tensor:
-    """
-    1. Converts logits to float (in calculate_logits_max)
-    2. Finds max logit across all partitions
-    3. Shifts logits by the max for stability
-    4. Exponentiates the shifted logits
-    5. Computes the sum of exponentiated shifted logits across all partitions
-    """
-    from megatron.core.fusions.fused_cross_entropy import calculate_logits_max
+    """Compute FP32 log probabilities without overlapping full-shard temporaries."""
     from megatron.core.parallel_state import get_tensor_model_parallel_group
 
-    # seq_len, batch_size, top_k = target_topk_logps.size()
-    vp_logits, logits_max = calculate_logits_max(vp_logits)
+    group = get_tensor_model_parallel_group()
+    if vp_logits.dtype == torch.float64:
+        vp_logits = vp_logits.float()
+    # The maximum is an input value. Promote just the row maxima so the
+    # subtraction and all subsequent operations run in FP32.
+    logits_max = vp_logits.amax(dim=-1, keepdim=True).float()
+    torch.distributed.all_reduce(logits_max, op=torch.distributed.ReduceOp.MAX, group=group)
 
-    torch.distributed.all_reduce(logits_max, op=torch.distributed.ReduceOp.MAX, group=get_tensor_model_parallel_group())
-
-    vp_logits = vp_logits - logits_max.unsqueeze(dim=-1)
-    exp_logits = vp_logits.exp()
-    sum_exp_logits = exp_logits.sum(dim=-1)
-
-    torch.distributed.all_reduce(
-        sum_exp_logits,
-        op=torch.distributed.ReduceOp.SUM,
-        group=get_tensor_model_parallel_group(),
-    )
-    log_sum_exp_logits = sum_exp_logits.log()
-    return vp_logits - log_sum_exp_logits.unsqueeze(dim=-1)
+    # Release the exponential workspace before forming the result. Repeating
+    # the shift preserves very small log probabilities even if exp underflows.
+    sum_exp = (vp_logits - logits_max).exp_().sum(dim=-1, keepdim=True)
+    torch.distributed.all_reduce(sum_exp, op=torch.distributed.ReduceOp.SUM, group=group)
+    return (vp_logits - logits_max).sub_(sum_exp.log())
 
 
 class _VocabParallelKLDivergence(torch.autograd.Function):
@@ -83,8 +73,7 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         from megatron.core.tensor_parallel.utils import VocabUtility
 
         # Compute softmax over vocab-parallel logits
-        vp_source_logps = vocab_parallel_log_softmax(vp_logits).float()
-        vp_source_probs = torch.exp(vp_source_logps)
+        vp_source_logps = vocab_parallel_log_softmax(vp_logits)
 
         # Find the vocab range owned by this partition
         rank = get_tensor_model_parallel_rank()
@@ -94,7 +83,7 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
             partition_vocab_size, rank, world_size
         )
 
-        target_topk_indices_global = target_topk_indices.clone()
+        target_topk_indices_global = target_topk_indices
 
         # Which target top-k indices fall into this partition's vocab range?
         topk_indices_in_vocab_mask = (target_topk_indices >= vocab_start_index) & (
@@ -103,9 +92,8 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
 
         # Convert global indices -> local indices for this shard.
         # For indices not on this shard, set index=0 as a dummy (and mask them out later).
-        target_topk_indices = target_topk_indices.clone()
         target_topk_logps = target_topk_logps.clone()
-        target_topk_indices = target_topk_indices - vocab_start_index
+        target_topk_indices = (target_topk_indices - vocab_start_index).long()
         target_topk_indices[~topk_indices_in_vocab_mask] = 0
 
         # Target probs/logps (teacher distribution restricted to top-k), masked to this shard.
@@ -121,12 +109,7 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
 
         # Gather source log probabilities at the target top-k indices (local indices)
         topk = target_topk_indices.size(-1)
-        vp_source_logps_2d = vp_source_logps.view(-1, partition_vocab_size)  # (b*s, vocab_shard)
-        arange_1d = torch.arange(start=0, end=vp_source_logps_2d.size(0), device=vp_source_logps_2d.device)  # (b*s,)
-        vp_source_topk_logps_2d = vp_source_logps_2d[
-            arange_1d.unsqueeze(-1), target_topk_indices.view(-1, topk)
-        ]  # (b*s, topk)
-        vp_source_topk_logps = vp_source_topk_logps_2d.view(target_topk_indices.shape)  # (b, s, topk)
+        vp_source_topk_logps = vp_source_logps.gather(-1, target_topk_indices)
 
         if include_tail and log_prob_min_clamp is not None:
             raise ValueError(
@@ -187,18 +170,6 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
             )
             per_token_kl_loss = per_token_kl_loss + tail_loss
 
-        ctx.include_tail = include_tail
-        ctx.tail_mass_eps = tail_mass_eps
-        ctx.save_for_backward(
-            vp_source_probs,
-            target_topk_probs,
-            target_topk_indices,
-            active_mask,
-            target_active_mass,
-            per_token_topk_mass,
-            target_topk_mass,
-        )
-
         # Compute the student's global top-k ids from per-rank vocab-shard candidates.
         local_topk = min(topk, partition_vocab_size)
         local_student_topk_logps, local_student_topk_ids = torch.topk(vp_source_logps, k=local_topk, dim=-1)
@@ -233,6 +204,29 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
             overlap_count > 0, overlap_token_advantage, torch.zeros_like(overlap_token_advantage)
         )
 
+        # Both gather and topk have copied the selected values. Reuse the
+        # private log-probability buffer for the per-token derivative; never
+        # write to the model's logits, which may also feed the policy loss.
+        ctx.logits_dtype = vp_logits.dtype
+        if ctx.needs_input_grad[0]:
+            probs = vp_source_logps.exp_()
+            if include_tail:
+                derivative = compute_tail_aware_logit_gradient(
+                    student_probs=probs,
+                    teacher_topk_probs=target_topk_probs,
+                    teacher_topk_indices=target_topk_indices,
+                    teacher_topk_mask=active_mask,
+                    student_topk_mass=per_token_topk_mass,
+                    teacher_topk_mass=target_topk_mass,
+                    tail_mass_eps=tail_mass_eps,
+                )
+            else:
+                # dKL/dz_j = p_j * sum(active q) - active q_j. Repeated ids
+                # add, including a real token zero next to masked placeholders.
+                derivative = probs.mul_(target_active_mass.unsqueeze(-1))
+                derivative.scatter_add_(-1, target_topk_indices, -target_topk_probs * active_mask)
+            ctx.save_for_backward(derivative)
+
         per_token_topk_mass = per_token_topk_mass.detach()
         target_topk_mass = target_topk_mass.detach()
         overlap_count = overlap_count.detach()
@@ -261,60 +255,16 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         grad_overlap_token_advantage: torch.Tensor,
         grad_tail_loss: torch.Tensor,
     ):
-        """
-        Backprop for the per-token loss:
-            L = sum_{i in S} q_i * (log q_i - clamp(log p_i))
-
-        where:
-          - S are the provided target top-k indices (global top-k, then masked per shard)
-          - q_i are target (teacher) probabilities at those indices
-          - p_i are source (student) probabilities at those indices
-          - clamp(log p_i) is applied when `log_prob_min_clamp` is set
-
-        Let A be the subset of S that are (1) on this shard and (2) not clamped
-        (i.e., log p_i > log_prob_min_clamp when clamping is enabled).
-        Define m_A = sum_{i in A} q_i (aggregated across TP ranks).
-
-        Then for any vocab index j on this shard (with p = softmax(logits)):
-            dL/dz_j = m_A * p_j - q_j * 1[j in A]
-        """
-        (
-            vp_source_probs,
-            target_topk_probs,
-            target_topk_indices,
-            active_mask,
-            target_active_mass,
-            student_topk_mass,
-            teacher_topk_mass,
-        ) = ctx.saved_tensors
-
-        if ctx.include_tail:
-            grad_input = compute_tail_aware_logit_gradient(
-                student_probs=vp_source_probs,
-                teacher_topk_probs=target_topk_probs,
-                teacher_topk_indices=target_topk_indices,
-                teacher_topk_mask=active_mask,
-                student_topk_mass=student_topk_mass,
-                teacher_topk_mass=teacher_topk_mass,
-                tail_mass_eps=ctx.tail_mass_eps,
-            )
+        if not ctx.needs_input_grad[0]:
+            return (None,) * 6
+        (derivative,) = ctx.saved_tensors
+        # Apply arbitrary upstream weights in FP32. Write the result directly
+        # in the input dtype, keeping the saved derivative intact for reuse.
+        if torch.is_grad_enabled():
+            grad_input = (derivative * grad_loss.unsqueeze(-1)).to(ctx.logits_dtype)
         else:
-            # Scale by m_A: grad starts as m_A * p_j for all j on this shard.
-            outside_scale = target_active_mass
-            grad_input = vp_source_probs * outside_scale.unsqueeze(-1)  # [b, s, vocab_shard]
-
-        topk = target_topk_indices.size(-1)
-        grad_input_2d = grad_input.view(-1, grad_input.size(-1))
-        target_topk_indices_flat = target_topk_indices.view(-1, topk)  # (b*s, topk)
-
-        # Subtract q_j for active entries (i.e., j in A), accumulating repeats via scatter_add_.
-        # Index 0 is used as a dummy for top-k entries not on this shard (their q is zeroed by mask),
-        # but index 0 may also be a real token index; scatter_add_ correctly accumulates duplicates.
-        if not ctx.include_tail:
-            correction = -target_topk_probs * active_mask.to(vp_source_probs.dtype)
-            grad_input_2d.scatter_add_(dim=1, index=target_topk_indices_flat, src=correction.view(-1, topk))
-
-        grad_input.mul_(grad_loss.unsqueeze(dim=-1))
+            grad_input = torch.empty_like(derivative, dtype=ctx.logits_dtype)
+            torch.mul(derivative, grad_loss.unsqueeze(-1), out=grad_input)
         return grad_input, None, None, None, None, None
 
 
