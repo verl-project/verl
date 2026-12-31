@@ -171,7 +171,11 @@ class RayResourcePool(ResourcePool):
         ray.get([pg.ready() for pg in pgs])
 
         self.pgs = sort_placement_group_by_node_ip(pgs)
-        return pgs
+        # Return the node-sorted list on every call: consumers of the return value
+        # (split_resource_pool, merge_resource_pool, _init_with_subresource_pool) must
+        # observe the same stable rank-to-node mapping as callers that re-sort or touch
+        # the pool later, which is what sort_placement_group_by_node_ip exists for.
+        return self.pgs
 
 
 class SubRayResourcePool(RayResourcePool):
