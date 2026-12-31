@@ -925,7 +925,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 2. determine if we need a base weight sync (adapter path only)
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
+            layered_summon=self.layered_summon,
+            base_sync_done=True,
+            # Only the direct SGLang loader can consume packed experts here.
+            # Checkpoint engines (including the delta seed) need stable per-expert keys.
+            keep_packed_moe=(
+                is_sglang
+                and self.config.rollout.get("expert_parallel_size", 1) == 1
+                and not getattr(self.config.rollout.get("quantization"), "enabled", False)
+            ),
         )
 
         do_lora_base_sync = (
