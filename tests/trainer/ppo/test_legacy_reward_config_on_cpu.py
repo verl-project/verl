@@ -121,6 +121,11 @@ def test_minimal_config_without_legacy_sections_passes():
             "reward_model.sandbox_fusion.url",
             "reward.sandbox_fusion.url",
         ),
+        (
+            ["+reward_model.overlong_buffer.enable=True"],
+            "reward_model.overlong_buffer.enable",
+            "reward.reward_kwargs.overlong_buffer_cfg.enable",
+        ),
     ],
 )
 def test_legacy_reward_overrides_fail_fast_with_replacement(
@@ -139,22 +144,24 @@ def test_legacy_reward_overrides_fail_fast_with_replacement(
 
 
 @pytest.mark.parametrize(
-    "override",
+    ("override", "expected_phrase"),
     [
-        "reward_model.model.external_lib=my_custom_pkg",
-        "reward_model.model.trust_remote_code=True",
+        ("reward_model.model.external_lib=my_custom_pkg", "no V1 equivalent"),
+        ("reward_model.model.trust_remote_code=True", "no V1 equivalent"),
+        ("+reward_model.micro_batch_size_per_gpu=4", "no known V1 equivalent"),
+        ("+reward_model.profiler.enable=True", "no known V1 equivalent"),
     ],
 )
-def test_unsupported_legacy_reward_model_fields_do_not_suggest_nonexistent_v1_keys(override: str):
-    """Unsupported legacy reward_model.model fields fail fast without suggesting nonexistent V1 paths."""
+def test_unsupported_legacy_reward_model_fields_do_not_suggest_nonexistent_v1_keys(override: str, expected_phrase: str):
+    """Unsupported legacy reward_model fields fail fast without suggesting nonexistent V1 paths."""
     config = _compose_ppo_config([override])
     with pytest.raises(ValueError) as exc_info:
         validate_config(config, use_reference_policy=False, use_critic=False)
 
     message = str(exc_info.value)
-    key_path = override.split("=", 1)[0]
+    key_path = override.lstrip("+").split("=", 1)[0]
     assert key_path in message
-    assert "no V1 equivalent" in message
+    assert expected_phrase in message
     assert f"reward.{key_path}" not in message
 
 

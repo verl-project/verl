@@ -141,11 +141,16 @@ An example configuration:
 ```yaml
 data:
   max_response_length: 20480 # 16384 + 4096
-reward_model:
-  overlong_buffer:
-    enable: True
-    len: 4096
-    penalty_factor: 1.0
+reward:
+  reward_manager:
+    name: dapo
+  reward_kwargs:
+    max_resp_len: 20480 # same as data.max_response_length
+    overlong_buffer_cfg:
+      enable: True
+      len: 4096
+      penalty_factor: 1.0
+      log: False
 ```
 
 Setting `overlong_buffer.enable` to `True` will penalize the outputs whose lengths are overlong but still within the hard context limit.

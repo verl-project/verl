@@ -38,6 +38,18 @@ _LEGACY_REWARD_UNSUPPORTED_KEYS = {
     "reward_model.model.trust_remote_code": "no V1 equivalent in 'reward.reward_model'; remove this legacy override",
 }
 
+_V1_REWARD_MODEL_FIELDS = frozenset(
+    {
+        "enable",
+        "enable_resource_pool",
+        "n_gpus_per_node",
+        "nnodes",
+        "model_path",
+    }
+)
+
+_DEFAULT_LEGACY_REWARD_UNSUPPORTED_MSG = "no known V1 equivalent in 'reward.*'; remove or migrate this legacy override"
+
 
 def _legacy_reward_replacement(key_path: str) -> str | None:
     """Return the V1 ``reward.*`` replacement key, or ``None`` if unsupported in V1."""
@@ -45,17 +57,24 @@ def _legacy_reward_replacement(key_path: str) -> str | None:
         return None
     if key_path in _LEGACY_REWARD_EXACT_REPLACEMENTS:
         return _LEGACY_REWARD_EXACT_REPLACEMENTS[key_path]
+    if key_path == "reward_model.overlong_buffer":
+        return "reward.reward_kwargs.overlong_buffer_cfg"
+    if key_path.startswith("reward_model.overlong_buffer."):
+        return "reward.reward_kwargs.overlong_buffer_cfg." + key_path[len("reward_model.overlong_buffer.") :]
     if key_path == "reward_model.reward_kwargs" or key_path.startswith("reward_model.reward_kwargs."):
         return "reward." + key_path[len("reward_model.") :]
     if key_path == "reward_model.sandbox_fusion" or key_path.startswith("reward_model.sandbox_fusion."):
         return "reward." + key_path[len("reward_model.") :]
-    if key_path == "reward_model" or key_path.startswith("reward_model."):
-        return f"reward.{key_path}"
+    if key_path.startswith("reward_model."):
+        suffix = key_path[len("reward_model.") :]
+        if suffix in _V1_REWARD_MODEL_FIELDS or suffix == "rollout" or suffix.startswith("rollout."):
+            return f"reward.{key_path}"
+        return None
     if key_path == "custom_reward_function" or key_path.startswith("custom_reward_function."):
         return f"reward.{key_path}"
     if key_path == "sandbox_fusion" or key_path.startswith("sandbox_fusion."):
         return f"reward.{key_path}"
-    return f"reward.{key_path}"
+    return None
 
 
 def _collect_non_null_leaf_paths(value: Any, prefix: str) -> list[str]:
@@ -83,7 +102,8 @@ def _validate_no_legacy_reward_config(config: DictConfig) -> None:
         for key_path in _collect_non_null_leaf_paths(section, root_key):
             replacement = _legacy_reward_replacement(key_path)
             if replacement is None:
-                violations.append(f"  - '{key_path}' -> {_LEGACY_REWARD_UNSUPPORTED_KEYS[key_path]}")
+                reason = _LEGACY_REWARD_UNSUPPORTED_KEYS.get(key_path, _DEFAULT_LEGACY_REWARD_UNSUPPORTED_MSG)
+                violations.append(f"  - '{key_path}' -> {reason}")
             else:
                 violations.append(f"  - '{key_path}' -> use '{replacement}'")
     if violations:
