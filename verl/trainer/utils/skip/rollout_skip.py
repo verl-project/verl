@@ -160,6 +160,8 @@ class RolloutTqSkip(BaseSkip):
         cache steps must therefore be a contiguous prefix from ``start_step``, and that
         prefix must be either fully cached (replay) or entirely uncached (capture).
         """
+        self._load_request_step = None
+        self._next_load_inner_idx = 0
         steps = sorted({step for step in self.steps if step >= start_step})
         if not steps:
             self._async_run_mode = "disabled"
