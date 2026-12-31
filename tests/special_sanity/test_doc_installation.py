@@ -18,13 +18,13 @@ import pytest
 from packaging.specifiers import SpecifierSet
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DOCTEST_PATH = Path("tests/e2e/doctests")
+DOC_E2E_PATH = Path("tests/e2e/doc_installation")
 CASES = ("fsdp2_vllm", "megatron_vllm", "fsdp2_sglang", "megatron_sglang")
 
 
 def load_module(name):
     """Import a standalone tool without importing verl or its NPU dependencies."""
-    path = REPO_ROOT / DOCTEST_PATH / "scripts" / f"{name}.py"
+    path = REPO_ROOT / DOC_E2E_PATH / "scripts" / f"{name}.py"
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -34,7 +34,7 @@ def load_module(name):
 @pytest.fixture(scope="module")
 def helper():
     """Use the actual helper used by the shell workers."""
-    return load_module("doctest_helper")
+    return load_module("doc_commands")
 
 
 @pytest.mark.parametrize(
@@ -64,7 +64,7 @@ def test_extract_rst(helper, text, expected):
 )
 def test_reject_malformed_rst(helper, text, message):
     """Malformed code blocks must fail instead of silently selecting no test."""
-    with pytest.raises(helper.DoctestError, match=message):
+    with pytest.raises(helper.DocCommandError, match=message):
         helper.extract_rst_blocks(text)
 
 
@@ -73,7 +73,7 @@ def test_repository_documents(helper):
     helper.validate_documents()
     for case in CASES:
         script = f"tests/special_npu/quick_start/run_qwen3_0_6b_{case}_ascend.sh"
-        assert script in helper.require_doctest_block(f"quickstart-{case}")
+        assert script in helper.require_doc_block(f"quickstart-{case}")
         assert (REPO_ROOT / script).is_file()
 
 
@@ -128,15 +128,15 @@ def test_documented_versions_match_installer(helper, backend):
 @pytest.mark.parametrize("name", ["installation-vllm", "quickstart-fsdp2_vllm"])
 def test_document_selection_rejects_duplicates(helper, name):
     """Repeated commands must not cause the harness to execute an arbitrary match."""
-    command = helper.require_doctest_block(name)
+    command = helper.require_doc_block(name)
     document = (
         ".. code:: bash\n\n" + "".join(f"   {line}\n" for line in command.splitlines())
         if name.startswith("installation-")
         else f".. list-table::\n\n   * - FSDP2\n     - {command}"
     )
-    with pytest.raises(helper.DoctestError, match="Ambiguous"):
-        helper.extract_doctest_block(document + "\n" + document, name)
-    assert helper.extract_doctest_block("Only prose remains", name) is None
+    with pytest.raises(helper.DocCommandError, match="Ambiguous"):
+        helper.extract_doc_block(document + "\n" + document, name)
+    assert helper.extract_doc_block("Only prose remains", name) is None
 
 
 def test_runtime_paths_preserve_other_arguments(helper, monkeypatch):
@@ -162,7 +162,7 @@ def test_runtime_paths_preserve_other_arguments(helper, monkeypatch):
 @pytest.fixture
 def run_worker(tmp_path):
     """Run the real entry point from outside the repository, without NPU packages."""
-    bash = os.environ.get("DOCTEST_TEST_BASH") or shutil.which("bash")
+    bash = os.environ.get("DOC_E2E_TEST_BASH") or shutil.which("bash")
     if not bash:
         pytest.skip("Bash is required for worker integration tests")
 
@@ -174,8 +174,8 @@ def run_worker(tmp_path):
             "DRY_RUN",
             "INSTALL_CASE",
             "INSTALL_BACKEND",
-            "DOCTEST_REPO_ROOT",
-            "DOCTEST_QUICKSTART_LOG",
+            "DOC_E2E_REPO_ROOT",
+            "DOC_E2E_QUICKSTART_LOG",
             "TRAIN_FILE",
             "TEST_FILE",
             "VERL_REPOSITORY",
@@ -183,9 +183,9 @@ def run_worker(tmp_path):
             "IMAGE",
         ):
             env.pop(key, None)
-        env.update(DOCTEST_PYTHON=Path(sys.executable).as_posix(), **overrides)
+        env.update(DOC_E2E_PYTHON=Path(sys.executable).as_posix(), **overrides)
         return subprocess.run(
-            [bash, (repo / DOCTEST_PATH / "scripts/run_doctests.sh").as_posix(), *args],
+            [bash, (repo / DOC_E2E_PATH / "scripts/run_tests.sh").as_posix(), *args],
             cwd=tmp_path,
             env=env,
             text=True,
@@ -249,7 +249,7 @@ def test_source_dry_run(run_worker, backend):
 @pytest.fixture
 def run_git_retry(tmp_path):
     """Inject clone failures without network access, using the real timeout command."""
-    bash = os.environ.get("DOCTEST_TEST_BASH") or shutil.which("bash")
+    bash = os.environ.get("DOC_E2E_TEST_BASH") or shutil.which("bash")
     if not bash:
         pytest.skip("Bash is required for Git retry tests")
     binary_dir = tmp_path / "bin"
@@ -284,14 +284,14 @@ def run_git_retry(tmp_path):
             GIT_TEST_FAILURES="1",
             GIT_TEST_EXIT="128",
             GIT_TEST_MODE="fail",
-            DOCTEST_GIT_RETRY_DELAY="0",
-            DOCTEST_GIT_TIMEOUT="1",
-            DOCTEST_GIT_ATTEMPTS="3",
+            DOC_E2E_GIT_RETRY_DELAY="0",
+            DOC_E2E_GIT_TIMEOUT="1",
+            DOC_E2E_GIT_ATTEMPTS="3",
             GIT_HTTP_LOW_SPEED_LIMIT="10240",
             GIT_HTTP_LOW_SPEED_TIME="120",
         )
         env.update(overrides)
-        helper = REPO_ROOT / DOCTEST_PATH / "scripts/git_retry.sh"
+        helper = REPO_ROOT / DOC_E2E_PATH / "scripts/git_retry.sh"
         # A child Bash process matches the original backend installer's execution.
         script = (
             f'export PATH="$(cd {shlex.quote(binary_dir.as_posix())} && pwd):$PATH"\n'
@@ -311,7 +311,7 @@ def test_git_clone_retries_failure_or_timeout(run_git_retry, tmp_path, mode):
     assert len(trace.read_text().splitlines()) == 2
     assert "|10240|120" in trace.read_text()
     assert (tmp_path / "repo/complete").read_text() == "complete"
-    assert not list(tmp_path.glob(".doctest-clone.*"))
+    assert not list(tmp_path.glob(".doc-e2e-clone.*"))
     if mode == "hang":
         assert "exit 124" in result.stderr
 
@@ -328,7 +328,7 @@ def test_git_retry_exhaustion_and_cancellation(run_git_retry, tmp_path, exit_cod
     assert result.returncode == exit_code, result.stdout + result.stderr
     assert len(trace.read_text().splitlines()) == attempts
     assert not (tmp_path / "custom checkout").exists()
-    assert not list(tmp_path.glob(".doctest-clone.*"))
+    assert not list(tmp_path.glob(".doc-e2e-clone.*"))
 
 
 def test_git_retry_preserves_existing_destination(run_git_retry, tmp_path):
@@ -358,9 +358,9 @@ def test_git_submodule_retry_and_other_commands(run_git_retry):
 
 @pytest.fixture
 def isolated_repo(tmp_path):
-    """Copy only doctest inputs so failure injection cannot modify the user's checkout."""
+    """Copy only the test inputs so failure injection cannot modify the user's checkout."""
     repo = tmp_path / "checkout"
-    for relative in (DOCTEST_PATH, Path("docs/ascend_tutorial/zh/get_start"), Path("tests/special_npu/quick_start")):
+    for relative in (DOC_E2E_PATH, Path("docs/ascend_tutorial/zh/get_start"), Path("tests/special_npu/quick_start")):
         shutil.copytree(REPO_ROOT / relative, repo / relative)
     return repo
 
@@ -369,10 +369,10 @@ def test_matrix_follows_public_image_changes(helper, isolated_repo):
     """Changing a public image must update both training-engine cases without a Dockerfile."""
     guide = isolated_repo / helper.CONTAINER_DOC
     original = helper.container_image("vllm")
-    replacement = original.rsplit(":", 1)[0] + ":doctest-example"
+    replacement = original.rsplit(":", 1)[0] + ":doc-e2e-example"
     guide.write_text(guide.read_text(encoding="utf-8").replace(original, replacement), encoding="utf-8")
     result = subprocess.run(
-        [sys.executable, str(isolated_repo / DOCTEST_PATH / "scripts/doctest_helper.py"), "matrix"],
+        [sys.executable, str(isolated_repo / DOC_E2E_PATH / "scripts/doc_commands.py"), "matrix"],
         check=True,
         capture_output=True,
         text=True,
@@ -386,7 +386,7 @@ def test_matrix_follows_public_image_changes(helper, isolated_repo):
 
 def test_prebuilt_matrix_follows_document_and_case_selection(helper, monkeypatch):
     """Image tests must track the guide and must not schedule SGLang source cases."""
-    monkeypatch.setattr(helper, "require_doctest_block", lambda name: "export IMAGE=registry.example/verl:test\n")
+    monkeypatch.setattr(helper, "require_doc_block", lambda name: "export IMAGE=registry.example/verl:test\n")
     entries = helper.installation_matrix(method="prebuilt")["include"]
     assert entries == [
         {"case": case, "image": "registry.example/verl:test"} for case in ("fsdp2_vllm", "megatron_vllm")
@@ -398,8 +398,8 @@ def test_prebuilt_matrix_follows_document_and_case_selection(helper, monkeypatch
 @pytest.mark.parametrize("block", ["export IMAGE=$(false)\n", "export IMAGE='unterminated\n", "docker pull image\n"])
 def test_prebuilt_matrix_rejects_invalid_image(helper, monkeypatch, block):
     """Invalid image declarations must fail before allocating an NPU runner."""
-    monkeypatch.setattr(helper, "require_doctest_block", lambda name: block)
-    with pytest.raises(helper.DoctestError):
+    monkeypatch.setattr(helper, "require_doc_block", lambda name: block)
+    with pytest.raises(helper.DocCommandError):
         helper.installation_matrix(method="prebuilt")
 
 
@@ -423,8 +423,8 @@ def test_manual_matrix_selects_one_case(helper, case):
 )
 def test_matrix_rejects_unusable_image(helper, monkeypatch, block):
     """Missing, ambiguous, dynamic, or unversioned images must fail planning on CPU."""
-    monkeypatch.setattr(helper, "require_doctest_block", lambda name: block)
-    with pytest.raises(helper.DoctestError):
+    monkeypatch.setattr(helper, "require_doc_block", lambda name: block)
+    with pytest.raises(helper.DocCommandError):
         helper.installation_matrix()
 
 
@@ -432,8 +432,8 @@ def test_matrix_rejects_unusable_image(helper, monkeypatch, block):
 def test_named_container_block_rejects_duplicates(helper, name):
     """A duplicate RST block name must not silently select one installation path."""
     block = f".. code-block:: bash\n   :name: {name}\n\n   export IMAGE=cann:example\n"
-    with pytest.raises(helper.DoctestError, match="Ambiguous"):
-        helper.extract_doctest_block(block + "\n" + block, name)
+    with pytest.raises(helper.DocCommandError, match="Ambiguous"):
+        helper.extract_doc_block(block + "\n" + block, name)
 
 
 def test_docker_requires_opt_in_and_supports_dry_run(run_worker):
@@ -456,7 +456,7 @@ def test_docker_build_uses_checkout_and_propagates_failures(
     trace = tmp_path / "docker-trace"
     docker = binary_dir / "docker"
     docker.write_text(
-        '#!/bin/bash\nprintf "%s:%s\\n" "${PWD##*/}" "$*" >> "$DOCTEST_TRACE"\n'
+        '#!/bin/bash\nprintf "%s:%s\\n" "${PWD##*/}" "$*" >> "$DOC_E2E_TRACE"\n'
         f'if [[ "$1" == "{failed_step}" ]]; then exit {exit_code}; fi\n',
         encoding="utf-8",
     )
@@ -467,14 +467,14 @@ def test_docker_build_uses_checkout_and_propagates_failures(
         repo=isolated_repo,
         ALLOW_INSTALL="1",
         PATH=str(binary_dir) + os.pathsep + os.environ["PATH"],
-        DOCTEST_TRACE=trace.as_posix(),
-        IMAGE="verl-doctest:test",
+        DOC_E2E_TRACE=trace.as_posix(),
+        IMAGE="verl-doc-e2e:test",
         PIP_INDEX_URL="https://mirror.example/simple",
     )
     assert result.returncode == exit_code, result.stdout + result.stderr
     commands = trace.read_text(encoding="utf-8")
     assert "checkout:build -f docker/ascend/Dockerfile.ascend_9.2.1_a3" in commands
-    assert "--build-arg PIP_INDEX_URL=https://mirror.example/simple -t verl-doctest:test ." in commands
+    assert "--build-arg PIP_INDEX_URL=https://mirror.example/simple -t verl-doc-e2e:test ." in commands
     assert ("checkout:run --rm --network none" in commands) is (failed_step != "build")
 
 
@@ -536,7 +536,7 @@ def test_source_install_requires_installed_verl(tmp_path, import_from_checkout, 
         info.mkdir()
         (info / "METADATA").write_text("Metadata-Version: 2.1\nName: verl\nVersion: 1.0\n", encoding="utf-8")
 
-    verifier = REPO_ROOT / DOCTEST_PATH / "scripts/verify_runtime.py"
+    verifier = REPO_ROOT / DOC_E2E_PATH / "scripts/verify_runtime.py"
     result = subprocess.run(
         [sys.executable, "-S", str(verifier), "--check-imports"],
         env={**os.environ, "PYTHONPATH": str(import_root)},
@@ -571,7 +571,7 @@ def fake_training_runtime(isolated_repo, tmp_path):
     """Exercise real worker orchestration with local stand-ins for data and training."""
     trace = tmp_path / "trace.txt"
     env_script = tmp_path / "set_env.sh"
-    env_script.write_text('printf "environment\\n" >> "$DOCTEST_TRACE"\n', encoding="utf-8")
+    env_script.write_text('printf "environment\\n" >> "$DOC_E2E_TRACE"\n', encoding="utf-8")
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text("{}", encoding="utf-8")
@@ -582,7 +582,7 @@ def fake_training_runtime(isolated_repo, tmp_path):
     python.write_text(
         "#!/bin/bash\n"
         'if [[ "$1" == examples/data_preprocess/gsm8k.py ]]; then\n'
-        '  printf "preprocess\\n" >> "$DOCTEST_TRACE"\n'
+        '  printf "preprocess\\n" >> "$DOC_E2E_TRACE"\n'
         "  while [[ $# -gt 0 ]]; do\n"
         '    if [[ "$1" == --local_save_dir ]]; then output="$2"; shift; fi\n'
         "    shift\n"
@@ -592,7 +592,7 @@ def fake_training_runtime(isolated_repo, tmp_path):
         '  printf data > "$output/test.parquet"\n'
         'elif [[ "${STUB_BACKEND_IMPORTS:-}" == 1 && "$1" == */verify_runtime.py'
         ' && " $* " == *" --check-imports "* ]]; then\n'
-        '  printf "imports\\n" >> "$DOCTEST_TRACE"\n'
+        '  printf "imports\\n" >> "$DOC_E2E_TRACE"\n'
         "else\n"
         f'  exec {shlex.quote(Path(sys.executable).as_posix())} "$@"\n'
         "fi\n",
@@ -603,7 +603,7 @@ def fake_training_runtime(isolated_repo, tmp_path):
         script = isolated_repo / f"tests/special_npu/quick_start/run_qwen3_0_6b_{case}_ascend.sh"
         script.write_text(
             "#!/bin/bash\n"
-            'printf "train:%s:%s:%s\\n" "$TOTAL_TRAINING_STEPS" "$TRAIN_FILE" "$TEST_FILE" >> "$DOCTEST_TRACE"\n'
+            'printf "train:%s:%s:%s\\n" "$TOTAL_TRAINING_STEPS" "$TRAIN_FILE" "$TEST_FILE" >> "$DOC_E2E_TRACE"\n'
             'printf "%s\\n" "${TRAIN_OUTPUT-step:1 - actor/pg_loss:-2.5e-4}"\n'
             'exit "${TRAIN_EXIT_CODE:-0}"\n',
             encoding="utf-8",
@@ -613,8 +613,8 @@ def fake_training_runtime(isolated_repo, tmp_path):
         "ATB_ENV_SCRIPT": env_script.as_posix(),
         "MODEL_PATH": model.as_posix(),
         "NDEVICES_PER_NODE": "0",
-        "DOCTEST_TRACE": trace.as_posix(),
-        "DOCTEST_QUICKSTART_LOG": (tmp_path / "training log.txt").as_posix(),
+        "DOC_E2E_TRACE": trace.as_posix(),
+        "DOC_E2E_QUICKSTART_LOG": (tmp_path / "training log.txt").as_posix(),
         "GSM8K_OUTPUT_DIR": (tmp_path / "generated data").as_posix(),
         "PATH": str(binary_dir) + os.pathsep + os.environ["PATH"],
     }
@@ -650,7 +650,7 @@ def test_training_requires_step_and_finite_loss(run_worker, isolated_repo, fake_
     result = run_worker("quickstart", "fsdp2_vllm", repo=isolated_repo, TRAIN_OUTPUT=output, **env)
     assert result.returncode == 1, result.stdout + result.stderr
     assert message in result.stderr
-    assert Path(env["DOCTEST_QUICKSTART_LOG"]).read_text(encoding="utf-8").splitlines() == output.splitlines()
+    assert Path(env["DOC_E2E_QUICKSTART_LOG"]).read_text(encoding="utf-8").splitlines() == output.splitlines()
 
 
 def test_cached_data_and_training_exit_code(run_worker, isolated_repo, fake_training_runtime, tmp_path):
@@ -671,7 +671,7 @@ def test_cached_data_and_training_exit_code(run_worker, isolated_repo, fake_trai
     )
     assert result.returncode == 7, result.stdout + result.stderr
     assert "preprocess" not in trace.read_text(encoding="utf-8")
-    assert "step:1 - actor/pg_loss:" in Path(env["DOCTEST_QUICKSTART_LOG"]).read_text(encoding="utf-8")
+    assert "step:1 - actor/pg_loss:" in Path(env["DOC_E2E_QUICKSTART_LOG"]).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("case", ["fsdp2_vllm", "megatron_vllm"])
@@ -682,15 +682,15 @@ def test_image_quickstart_uses_installed_source(run_worker, isolated_repo, fake_
     script = image_repo / f"tests/special_npu/quick_start/run_qwen3_0_6b_{case}_ascend.sh"
     script.parent.mkdir(parents=True)
     script.write_text(
-        '#!/bin/bash\nprintf "image-source\\n" >> "$DOCTEST_TRACE"\n'
+        '#!/bin/bash\nprintf "image-source\\n" >> "$DOC_E2E_TRACE"\n'
         'printf "\\033[36m(TaskRunner pid=42)\\033[0m step:1 - actor/entropy:0.2 - actor/pg_loss:np.float64(0.0)\\n"\n',
         encoding="utf-8",
     )
-    result = run_worker("quickstart", case, repo=isolated_repo, DOCTEST_REPO_ROOT=image_repo.as_posix(), **env)
+    result = run_worker("quickstart", case, repo=isolated_repo, DOC_E2E_REPO_ROOT=image_repo.as_posix(), **env)
     assert result.returncode == 0, result.stdout + result.stderr
     assert trace.read_text(encoding="utf-8").splitlines()[-1] == "image-source"
     script.unlink()
-    result = run_worker("quickstart", case, repo=isolated_repo, DOCTEST_REPO_ROOT=image_repo.as_posix(), **env)
+    result = run_worker("quickstart", case, repo=isolated_repo, DOC_E2E_REPO_ROOT=image_repo.as_posix(), **env)
     assert result.returncode != 0
     assert "Quick Start script not found" in result.stderr
 
@@ -699,7 +699,7 @@ def test_environment_failure_stops_remaining_blocks(run_worker, isolated_repo, f
     """Sourcing a block must preserve fail-fast behavior even inside a shared function."""
     trace, env = fake_training_runtime
     Path(env["CANN_ENV_SCRIPT"]).write_text(
-        'false\nprintf "should-not-run\\n" >> "$DOCTEST_TRACE"\n',
+        'false\nprintf "should-not-run\\n" >> "$DOC_E2E_TRACE"\n',
         encoding="utf-8",
     )
     result = run_worker("quickstart", "fsdp2_vllm", repo=isolated_repo, **env)
@@ -723,22 +723,22 @@ def test_source_installation_flow(run_worker, isolated_repo, fake_training_runti
     )
     for name, command in {
         "conda": f"printf '%s\\n' {shlex.quote(conda_base.as_posix())}",
-        "apt-get": 'printf "prerequisites\\n" >> "$DOCTEST_TRACE"',
-        "pip": 'printf "pip:%s\\n" "$*" >> "$DOCTEST_TRACE"',
+        "apt-get": 'printf "prerequisites\\n" >> "$DOC_E2E_TRACE"',
+        "pip": 'printf "pip:%s\\n" "$*" >> "$DOC_E2E_TRACE"',
     }.items():
         executable = binary_dir / name
         executable.write_text(f"#!/bin/bash\n{command}\n", encoding="utf-8")
         executable.chmod(0o755)
     os_release = tmp_path / "os-release"
     os_release.write_text("ID=ubuntu\n", encoding="utf-8")
-    worker = isolated_repo / DOCTEST_PATH / "002-installation-test.sh"
+    worker = isolated_repo / DOC_E2E_PATH / "002-installation-test.sh"
     worker.write_text(
         worker.read_text(encoding="utf-8").replace("/etc/os-release", os_release.as_posix()), encoding="utf-8"
     )
     (isolated_repo / "scripts").mkdir()
     installer = isolated_repo / f"scripts/install_{backend}_mcore_npu.sh"
     installer.write_text(
-        f'#!/bin/bash\nprintf "install:%s\\n" "$(git -C verl rev-parse HEAD)" >> "$DOCTEST_TRACE"\nexit {exit_code}\n',
+        f'#!/bin/bash\nprintf "install:%s\\n" "$(git -C verl rev-parse HEAD)" >> "$DOC_E2E_TRACE"\nexit {exit_code}\n',
         encoding="utf-8",
     )
 
@@ -749,7 +749,7 @@ def test_source_installation_flow(run_worker, isolated_repo, fake_training_runti
 
     git("init", "-q")
     git("add", ".")
-    identity = ("-c", "user.name=Doctest", "-c", "user.email=doctest@example.invalid")
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.invalid")
     git(*identity, "commit", "-qm", "fixture")
     revision = git("rev-parse", "HEAD")
     git(*identity, "commit", "--allow-empty", "-qm", "new head")

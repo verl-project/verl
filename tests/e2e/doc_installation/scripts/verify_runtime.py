@@ -17,7 +17,7 @@
 # limitations under the License.
 
 
-"""Check Ascend doctest prerequisites and Quick Start training results."""
+"""Check Ascend installation prerequisites and Quick Start training results."""
 
 import argparse
 import importlib
@@ -143,7 +143,7 @@ def check_training_log(path: Path) -> bool:
 
 def parse_args() -> argparse.Namespace:
     """Parse the optional runtime checks requested by the caller."""
-    parser = argparse.ArgumentParser(description="Verify Ascend doctest runtime inputs and training results.")
+    parser = argparse.ArgumentParser(description="Verify Ascend runtime inputs and training results.")
     parser.add_argument("--model-path", default="")
     parser.add_argument("--train-file", default="")
     parser.add_argument("--test-file", default="")

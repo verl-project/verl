@@ -63,7 +63,7 @@ BLOCK_ANCHORS = {
 DIRECTIVE_RE = re.compile(r"^( *)\.\. (?:code|code-block):: (bash|python)[ \t]*$")
 
 
-class DoctestError(ValueError):
+class DocCommandError(ValueError):
     """Missing, ambiguous or malformed documented commands."""
 
 
@@ -85,14 +85,14 @@ def extract_rst_blocks(text, source="input", *, name=None):
                 block_name = option.removeprefix(":name:").strip()
             index += 1
         if index >= len(lines) or lines[index].strip():
-            raise DoctestError(f"Missing blank line after directive in {source}")
+            raise DocCommandError(f"Missing blank line after directive in {source}")
         while index < len(lines) and not lines[index].strip():
             index += 1
         if index >= len(lines):
-            raise DoctestError(f"Empty code block in {source}")
+            raise DocCommandError(f"Empty code block in {source}")
         indent = len(lines[index]) - len(lines[index].lstrip(" "))
         if indent <= base_indent:
-            raise DoctestError(f"Unindented code block in {source}")
+            raise DocCommandError(f"Unindented code block in {source}")
         body = []
         while index < len(lines):
             line = lines[index]
@@ -101,7 +101,7 @@ def extract_rst_blocks(text, source="input", *, name=None):
                 if line_indent <= base_indent:
                     break
                 if line_indent < indent:
-                    raise DoctestError(f"Inconsistent code indentation in {source}")
+                    raise DocCommandError(f"Inconsistent code indentation in {source}")
             body.append(line[indent:])
             index += 1
         if name is None or name == block_name:
@@ -109,7 +109,7 @@ def extract_rst_blocks(text, source="input", *, name=None):
     return blocks
 
 
-def extract_doctest_block(text, name, source="input"):
+def extract_doc_block(text, name, source="input"):
     """Select exactly one existing code block or Quick Start table command."""
     if FILE_BY_BLOCK.get(name) in (CONTAINER_DOC, DOCKER_DOC):
         matches = extract_rst_blocks(text, source, name=name)
@@ -125,9 +125,9 @@ def extract_doctest_block(text, name, source="input"):
             for match in re.findall(rf"^[ \t]+- (bash {script}(?:[ \t]+[^\n]*)?)[ \t]*$", text, re.MULTILINE)
         ]
     else:
-        raise DoctestError(f"Unknown documentation block: {name}")
+        raise DocCommandError(f"Unknown documentation block: {name}")
     if len(matches) > 1:
-        raise DoctestError(f"Ambiguous documentation block {name!r} in {source}")
+        raise DocCommandError(f"Ambiguous documentation block {name!r} in {source}")
     return matches[0] if matches else None
 
 
@@ -144,9 +144,9 @@ def adapt_data_command(line):
         if replaced:
             continue
         if option in line:
-            raise DoctestError(f"Missing value for {option}")
+            raise DocCommandError(f"Missing value for {option}")
         if option != "--local_save_dir":
-            raise DoctestError(f"Documented preprocessing command is missing {option}")
+            raise DocCommandError(f"Documented preprocessing command is missing {option}")
         line += f" {option} {quoted}"
     return line
 
@@ -173,22 +173,22 @@ def adapt_runtime_block(block, name):
     return block
 
 
-def require_doctest_block(name):
+def require_doc_block(name):
     """Resolve a test-side selector and require exactly one documented command."""
     if name not in FILE_BY_BLOCK:
-        raise DoctestError(f"Unknown documentation block: {name}")
+        raise DocCommandError(f"Unknown documentation block: {name}")
     path = FILE_BY_BLOCK[name]
     text = (REPO_ROOT / path).read_text(encoding="utf-8")
-    block = extract_doctest_block(text, name, path)
+    block = extract_doc_block(text, name, path)
     if block is None:
-        raise DoctestError(f"Missing documentation block {name!r} in {path}")
+        raise DocCommandError(f"Missing documentation block {name!r} in {path}")
     return block
 
 
 def validate_documents():
     """Require all installation and Quick Start commands without executing them."""
     for name in FILE_BY_BLOCK:
-        require_doctest_block(name)
+        require_doc_block(name)
     for backend in ("vllm", "sglang"):
         container_image(backend)
     prebuilt_image()
@@ -196,42 +196,42 @@ def validate_documents():
 
 def container_image(backend):
     """Read one literal CANN image from a user-visible command without executing it."""
-    block = require_doctest_block(f"container-image-{backend}")
+    block = require_doc_block(f"container-image-{backend}")
     values = re.findall(r"^export IMAGE=(.+)$", block, re.MULTILINE)
     if len(values) != 1:
-        raise DoctestError(f"Expected one export IMAGE assignment for {backend}")
+        raise DocCommandError(f"Expected one export IMAGE assignment for {backend}")
     try:
         words = shlex.split(values[0])
     except ValueError as error:
-        raise DoctestError(f"Invalid image assignment for {backend}: {error}") from error
+        raise DocCommandError(f"Invalid image assignment for {backend}: {error}") from error
     if len(words) != 1 or not re.fullmatch(
         r"swr\.cn-south-1\.myhuaweicloud\.com/ascendhub/cann:[A-Za-z0-9_.-]+", words[0]
     ):
-        raise DoctestError(f"Expected a literal tagged CANN image for {backend}")
+        raise DocCommandError(f"Expected a literal tagged CANN image for {backend}")
     if words[0].endswith(":latest"):
-        raise DoctestError(f"Specify a versioned CANN image for {backend}")
+        raise DocCommandError(f"Specify a versioned CANN image for {backend}")
     return words[0]
 
 
 def prebuilt_image():
     """Read the published A3 vLLM image without evaluating shell expressions."""
-    block = require_doctest_block("docker-image-vllm-a3")
+    block = require_doc_block("docker-image-vllm-a3")
     values = re.findall(r"^export IMAGE=(.+)$", block, re.MULTILINE)
     if len(values) != 1:
-        raise DoctestError("Expected one published A3 vLLM image assignment")
+        raise DocCommandError("Expected one published A3 vLLM image assignment")
     try:
         words = shlex.split(values[0])
     except ValueError as error:
-        raise DoctestError(f"Invalid published image assignment: {error}") from error
+        raise DocCommandError(f"Invalid published image assignment: {error}") from error
     if len(words) != 1 or not re.fullmatch(r"[a-z0-9][a-z0-9./_-]*:[A-Za-z0-9_.-]+", words[0]):
-        raise DoctestError("Expected a literal tagged A3 vLLM image")
+        raise DocCommandError("Expected a literal tagged A3 vLLM image")
     return words[0]
 
 
 def installation_matrix(case_name="all", method="source"):
     """Select runtime cases and obtain each backend's image from the public guide."""
     if case_name != "all" and case_name not in CASES:
-        raise DoctestError(f"Unknown installation case: {case_name}")
+        raise DocCommandError(f"Unknown installation case: {case_name}")
     cases = CASES if case_name == "all" else (case_name,)
     if method == "prebuilt":
         return {"include": [{"case": case, "image": prebuilt_image()} for case in cases if case.endswith("_vllm")]}
@@ -251,7 +251,7 @@ def main():
     matrix.add_argument("--method", choices=("source", "prebuilt"), default="source")
     args = parser.parse_args()
     if args.command == "extract":
-        block = require_doctest_block(args.name)
+        block = require_doc_block(args.name)
         if args.runtime:
             block = adapt_runtime_block(block, args.name)
         sys.stdout.write(block)
@@ -266,6 +266,6 @@ def main():
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (DoctestError, OSError) as error:
+    except (DocCommandError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         raise SystemExit(2) from error

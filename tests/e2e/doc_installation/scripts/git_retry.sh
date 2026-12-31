@@ -6,8 +6,8 @@
 function git() (
   local original=("$@") args=("$@") options=() repository destination staging=""
   local attempt status=0
-  local attempts="${DOCTEST_GIT_ATTEMPTS:-3}" limit="${DOCTEST_GIT_TIMEOUT:-1200}"
-  local delay="${DOCTEST_GIT_RETRY_DELAY:-30}"
+  local attempts="${DOC_E2E_GIT_ATTEMPTS:-3}" limit="${DOC_E2E_GIT_TIMEOUT:-1200}"
+  local delay="${DOC_E2E_GIT_RETRY_DELAY:-30}"
   case "${1:-}" in
     clone)
       shift
@@ -33,7 +33,7 @@ function git() (
         printf 'Error: refusing to overwrite clone destination: %s\n' "${destination}" >&2
         return 128
       fi
-      staging="$(mktemp -d "$(dirname -- "${destination}")/.doctest-clone.XXXXXX")" || return $?
+      staging="$(mktemp -d "$(dirname -- "${destination}")/.doc-e2e-clone.XXXXXX")" || return $?
       # Only this invocation's temporary directory is ever removed.
       trap 'rm -rf -- "${staging}"' EXIT
       args=(clone "${options[@]}" "${repository}" "${staging}/checkout")

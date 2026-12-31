@@ -11,9 +11,9 @@
 # limitations under the License.
 # This file is a part of the verl project.
 set -Eeuo pipefail
-DOCTEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${DOCTEST_DIR}/scripts/common.sh"
-REPO_ROOT="$(cd "${DOCTEST_DIR}/../../.." && pwd)"
+DOC_E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${DOC_E2E_DIR}/scripts/common.sh"
+REPO_ROOT="$(cd "${DOC_E2E_DIR}/../../.." && pwd)"
 WORK_DIR=""
 OWN_WORK_DIR=0
 function detect_os() {
@@ -29,7 +29,7 @@ function detect_os() {
 function run_installation_check() {
   local block
   log_info "Validating documented commands (read-only)..."
-  doctest_helper validate
+  doc_commands validate
   for block in installation-vllm installation-sglang docker-image-vllm-a3 docker-build-vllm-a3 \
       container-image-vllm container-image-sglang container-prerequisites-ubuntu container-conda; do
     check_shell_block "${block}"
@@ -45,7 +45,7 @@ function run_installation_docker() {
     return 0
   fi
   require_command docker
-  export IMAGE="${IMAGE:-verl-doctest:a3-vllm}"
+  export IMAGE="${IMAGE:-verl-doc-e2e:a3-vllm}"
   docker info >/dev/null
   pushd "${REPO_ROOT}" >/dev/null
   run_shell_block docker-build-vllm-a3
@@ -83,7 +83,7 @@ function run_installation_source() {
   esac
   run_installation_check
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    bash "${DOCTEST_DIR}/001-quickstart-test.sh" "${case_name}"
+    bash "${DOC_E2E_DIR}/001-quickstart-test.sh" "${case_name}"
     log_info "DRY_RUN=1: source installation plan validated; no packages installed."
     return 0
   fi
@@ -114,7 +114,7 @@ function run_installation_source() {
   fi
   install_system_tools "${os_name}"
   # Retry individual clones in this shell and the original Bash installers.
-  source "${DOCTEST_DIR}/scripts/git_retry.sh"
+  source "${DOC_E2E_DIR}/scripts/git_retry.sh"
   if [[ -r /usr/local/Ascend/ascend-toolkit/latest/version.cfg ]]; then
     log_info "CANN version information:"
     cat /usr/local/Ascend/ascend-toolkit/latest/version.cfg
@@ -122,7 +122,7 @@ function run_installation_source() {
   pushd "${WORK_DIR}" >/dev/null
   run_shell_block "installation-${backend}"
   python3 "${VERIFY_RUNTIME_PATH}" --check-imports --backend "${backend}"
-  DOCTEST_REPO_ROOT="${WORK_DIR}/verl" bash "${DOCTEST_DIR}/001-quickstart-test.sh" "${case_name}"
+  DOC_E2E_REPO_ROOT="${WORK_DIR}/verl" bash "${DOC_E2E_DIR}/001-quickstart-test.sh" "${case_name}"
   set +u
   conda deactivate
   set -u
