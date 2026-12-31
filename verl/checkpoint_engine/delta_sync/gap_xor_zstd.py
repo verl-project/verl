@@ -185,6 +185,13 @@ class _PlanCopy(TorchDispatchMode):
         self.updates = []
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        # VocabParallelEmbedding fills the padding tail even when it is empty.
+        # Only skip a no-op on storage already validated as a copy destination.
+        if func is torch.ops.aten.fill_.Scalar and args[1] == 0 and args[0].numel() == 0:
+            tail = args[0]
+            if any(tail.untyped_storage() is dst.untyped_storage() for dst, *_ in self.updates):
+                return tail
+
         if func is not torch.ops.aten.copy_.default:
             # A view shares storage with the patch. Reject writes at dispatch
             # even under inference_mode, where version counters are unavailable.

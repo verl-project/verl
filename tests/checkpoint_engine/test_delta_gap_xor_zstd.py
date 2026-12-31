@@ -232,3 +232,47 @@ def test_fused_destination_rejects_entire_flush_before_live_writes(cache_halves)
         apply_delta(Mock(load_weights=load_weights), _wire(flush))
     assert torch.equal(plain, old)
     assert not fused.count_nonzero()
+
+
+@pytest.mark.parametrize("padding", [None, 0, 1], ids=["empty", "zero-row", "nonzero-row"])
+@torch.inference_mode()
+def test_vocab_embedding_destination_padding(padding):
+    old = torch.zeros(64, 16, dtype=torch.bfloat16)
+    new = old + 1
+    flush = _seed(w=old)._assemble_flush([_piece("w", new, torch.arange(old.numel()))])
+    live = old[32:].clone()
+    if padding is not None:
+        live = torch.cat([live, torch.full_like(live[:1], padding)])
+    before = live.clone()
+
+    def load_weights(chunk):
+        # VocabParallelEmbedding and ParallelLMHead unconditionally fill the tail.
+        shard = chunk[0][1].narrow(0, 32, 32)
+        live[: shard.shape[0]].data.copy_(shard)
+        live[shard.shape[0] :].data.fill_(0)
+
+    model = Mock(load_weights=load_weights)
+    if padding is None:
+        apply_delta(model, _wire(flush))
+        assert torch.equal(live, new[32:])
+    else:
+        with pytest.raises(ValueError, match="in-place"):
+            apply_delta(model, _wire(flush))
+        assert torch.equal(live, before)
+
+
+@pytest.mark.parametrize("target", ["patch", "empty-patch-view", "unrelated-empty"])
+def test_reject_fill_outside_recorded_destination(target):
+    old = torch.zeros(1024)
+    live = old.clone()
+    flush = _seed(w=old)._assemble_flush([_piece("w", old + 1, torch.arange(old.numel()))])
+
+    def load_weights(chunk):
+        patch = chunk[0][1]
+        live.copy_(patch)
+        tails = {"patch": patch[::2], "empty-patch-view": patch[1024:], "unrelated-empty": old[1024:]}
+        tails[target].fill_(0)
+
+    with pytest.raises(ValueError, match="in-place"):
+        apply_delta(Mock(load_weights=load_weights), _wire(flush))
+    assert torch.equal(live, old)
