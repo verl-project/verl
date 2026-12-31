@@ -89,9 +89,7 @@ def _query_ray_actor_states() -> dict[str, str]:
     if not isinstance(actors, dict):
         return {}
     return {
-        actor_id: info["State"]
-        for actor_id, info in actors.items()
-        if isinstance(info, dict) and info.get("State")
+        actor_id: info["State"] for actor_id, info in actors.items() if isinstance(info, dict) and info.get("State")
     }
 
 
