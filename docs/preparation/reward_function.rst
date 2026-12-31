@@ -1,7 +1,7 @@
 Implement Reward Function for Dataset
 ======================================
 
-Last updated: 11/12/2026.
+Last updated: 12/15/2026.
 
 For each dataset, we need to implement a reward function or utilize a reward model to compute the rewards for the generated responses.
 We already pre-implemented some reward functions in `reward_score directory <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score>`_.
@@ -77,6 +77,17 @@ For example:
     return len(solution_str)/100
 
 If you are testing only a single customized reward function, you can simply name it 'compute_score' and leave ``reward.custom_reward_function.name`` unset.
+
+For DAPO math prompts that request an ``Answer:`` label, add this override from the repository root.
+
+.. code:: bash
+
+  reward.custom_reward_function.path=examples/rewards/custome_reward_fn/strict_math_dapo.py
+
+The example uses the last case-insensitive ``Answer:`` match in the final 300 characters, even inside
+a line, and applies Minerva normalization. For a target of ``12``, both ``Answer: 12`` and
+``Answer: \boxed{12}`` earn +1. Both ``\boxed{12}`` alone and ``**Answer:** 12`` earn −1.
+The override applies to every training and validation source, so use it only when all prompts request this format.
 
 To run multiple tests with different customized reward functions, you can modify both ``reward.custom_reward_function.path`` and ``reward.custom_reward_function.name`` for each trial. 
 For instance, you might create a single `my_reward.py` file and implement multiple reward functions within it. This way, for different trials, you only need to adjust ``reward.custom_reward_function.name``, making it more convenient to conduct multiple tests within scripts.

@@ -96,3 +96,21 @@ def test_hydra_cli_reward_preset_wires_into_load_reward_manager():
     assert manager.compute_score("dapo_filter", r"\boxed{12}", "12")["score"] == 1.0
     assert manager.compute_score("MATH##Aops", r"\boxed{12}", "12")["score"] == 1.0
     assert manager.compute_score("openai/gsm8k", "#### 12", "12") == 1.0
+
+
+def test_strict_dapo_example_requires_answer_label():
+    """Use the same plain-label rule for every source routed to the custom scorer."""
+    root = Path(__file__).resolve().parents[3]
+    scorer = root / "examples/rewards/custome_reward_fn/strict_math_dapo.py"
+    with initialize_config_dir(config_dir=str(root / "verl/trainer/config"), version_base=None):
+        cfg = compose(
+            config_name="ppo_trainer",
+            overrides=["reward.reward_manager.name=dapo", f"reward.custom_reward_function.path={scorer}"],
+        )
+
+    score = load_reward_manager(cfg, tokenizer=None).compute_score
+    assert score("math_dapo", "answer: 12", "12") == {"score": 1.0, "acc": True, "pred": "12"}
+    assert score("math_dapo", "Answer: 10\nAnswer: \\boxed{12}", "12") == {"score": 1.0, "acc": True, "pred": "12"}
+    assert score("aime2024", r"\boxed{12}", "12") == {"score": -1.0, "acc": False, "pred": "[INVALID]"}
+    assert score("math_dapo", "**Answer:** 12", "12")["score"] == -1.0
+    assert score("math_dapo", "Answer: 12\n" + "x" * 300, "12")["score"] == -1.0
