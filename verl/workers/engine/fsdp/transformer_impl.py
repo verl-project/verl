@@ -264,8 +264,19 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
-    def _build_module(self):
-        from verl.utils.tensor.model import get_hf_auto_model_class
+    def _init_language_model(self, model_cls, torch_dtype):
+        if model_cls is None:
+            from verl.utils.tensor.model import get_hf_auto_model_class
+
+            model_cls = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+        return model_cls.from_pretrained(
+            pretrained_model_name_or_path=self.model_config.local_path,
+            torch_dtype=torch_dtype,
+            config=self.model_config.hf_config,
+            trust_remote_code=self.model_config.trust_remote_code,
+        )
+
+    def _build_module(self, model_cls=None):
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
@@ -284,14 +295,7 @@ class FSDPEngine(BaseEngine):
             warnings.simplefilter("ignore")
 
             if self.model_config.model_type == "language_model":
-                auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
-
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+                module = self._init_language_model(model_cls, torch_dtype)
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
                 # talker / code2wav for Qwen3-Omni Thinker-only training).

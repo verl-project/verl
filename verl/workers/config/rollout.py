@@ -23,8 +23,10 @@ from omegaconf import MISSING, DictConfig, OmegaConf
 
 from verl.base_config import BaseConfig
 from verl.utils.profiler import ProfilerConfig
+from verl.utils.tensor.torch_dtypes import PrecisionType
 from verl.workers.config.disaggregation import DisaggregationConfig
-from verl.workers.config.model import MtpConfig
+from verl.workers.config.kv_cache_pool import KVCachePoolConfig
+from verl.workers.config.model import MtpConfig, get_hf_head_dtype
 
 __all__ = [
     "SamplingConfig",
@@ -35,6 +37,7 @@ __all__ = [
     "ServerConfig",
     "PrometheusConfig",
     "RolloutConfig",
+    "PrefixCacheSaltConfig",
     "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
 ]
@@ -112,6 +115,34 @@ class ServerConfig(BaseConfig):
 
 
 @dataclass
+class PrefixCacheSaltConfig(BaseConfig):
+    """Prefix-cache salting and salt lifetime policy, decoupled from ``external_kv_cache_invalidation``.
+
+    Both external KV invalidation (``external_kv_cache_invalidation="salt"``) and local keep-mode
+    prefix isolation (e.g. ``pause_generation(mode="keep", clear_cache=False)``) share the same
+    underlying salt mechanism. Enabling this sub-config turns on versioned prefix-cache salting
+    (``"<run>:<version>"``) without altering ``external_kv_cache_invalidation`` (leaving external KV
+    connector resets and connector compatibility checks untouched).
+    """
+
+    # Enable versioned prefix-cache salting independently of external_kv_cache_invalidation.
+    enable: bool = False
+
+    # Maximum weight-version age a session's initial salt may be carried across weight updates before
+    # re-pinning to the current version (0 = strict per-version salt, no cross-version carry).
+    # Requires enable=True and cannot be combined with external_kv_cache_invalidation="salt".
+    carried_max_age: int = 0
+
+    def __post_init__(self) -> None:
+        if self.carried_max_age < 0:
+            raise ValueError(f"rollout.prefix_cache_salt.carried_max_age must be >= 0, got {self.carried_max_age}")
+        if self.carried_max_age > 0 and not self.enable:
+            raise ValueError(
+                "rollout.prefix_cache_salt.carried_max_age > 0 requires rollout.prefix_cache_salt.enable=True"
+            )
+
+
+@dataclass
 class PrometheusConfig(BaseConfig):
     """
     Configuration for Prometheus server
@@ -186,10 +217,70 @@ class RolloutQuantizationConfig(BaseConfig):
         )
 
 
+def validate_vllm_head_dtype(hf_config: Any, vllm_model_config: Any) -> None:
+    """Check the actor's configured LM head precision against vLLM's resolved projection dtype."""
+    requested = get_hf_head_dtype(hf_config)
+    if requested is None:
+        return
+
+    expected = vllm_model_config.dtype if requested == "model" else PrecisionType.to_dtype(requested)
+    actual = getattr(vllm_model_config, "head_dtype", None)
+    if actual != expected:
+        raise RuntimeError(
+            f"Actor head_dtype resolves to {expected}, but vLLM resolved {actual}. "
+            "Check rollout.engine_kwargs.vllm.hf_overrides.head_dtype."
+        )
+
+
 # vLLM KV connectors that key their store by vLLM's prefix block hashes, which carry the cache_salt.
 # Whether or not they implement reset_cache(), old-version entries are never matched under "salt".
 # Others (e.g. LMCacheConnectorV1, which looks up by raw token ids) would serve old-version KV.
-_SALTED_VLLM_KV_CONNECTORS = ("MooncakeStoreConnector", "OffloadingConnector", "LMCacheMPConnector", "HF3FSKVConnector")
+# AscendStoreConnector keys its store by vLLM block hashes, same as MooncakeStoreConnector.
+# kv_cache_pool emits one of those two, chosen by platform at engine start.
+_SALTED_VLLM_KV_CONNECTORS = (
+    "MooncakeStoreConnector",
+    "AscendStoreConnector",
+    "OffloadingConnector",
+    "LMCacheMPConnector",
+    "HF3FSKVConnector",
+)
+
+
+def _last_cli_bool(mapping, name: str) -> bool | None:
+    """Return the boolean CLI value for ``name``, preferring the hyphen key over the underscore key."""
+    if not mapping:
+        return None
+    underscore_value = None
+    hyphen_value = None
+    for key, value in mapping.items():
+        if isinstance(value, bool) and str(key).replace("-", "_") == name:
+            if "-" in str(key):
+                hyphen_value = value
+            else:
+                underscore_value = value
+    return hyphen_value if hyphen_value is not None else underscore_value
+
+
+def _has_kv_transfer_payload(mapping) -> bool:
+    """True when either CLI spelling carries a non-empty kv transfer payload."""
+    if not mapping:
+        return False
+    return any(mapping.get(key) for key in ("kv_transfer_config", "kv-transfer-config"))
+
+
+def _pool_prefix_caching_disabled(vllm_kwargs, disaggregation) -> bool:
+    """True when the flag vLLM receives would turn prefix caching off."""
+    shared = _last_cli_bool(vllm_kwargs, "enable_prefix_caching")
+    if not disaggregation.enabled:
+        return shared is False
+    for role_kwargs in (disaggregation.prefill_engine_kwargs, disaggregation.decode_engine_kwargs):
+        effective = shared
+        role_value = _last_cli_bool(role_kwargs, "enable_prefix_caching")
+        if role_value is not None:
+            effective = role_value
+        if effective is False:
+            return True
+    return False
 
 
 def _check_salted_kv_connectors(engine_kwargs) -> None:
@@ -296,7 +387,8 @@ class RolloutConfig(BaseConfig):
     full_determinism: bool = False
 
     # Random seed for rollout. Used as the seed for vLLM sampling and
-    # enable_full_determinism() when full_determinism is True.
+    # enable_full_determinism() when full_determinism is True. With SGLang
+    # deterministic inference, per-request sampling seeds are derived from it.
     seed: int = 42
 
     # Early termination threshold for multi-turn rollout in sglang.
@@ -380,7 +472,10 @@ class RolloutConfig(BaseConfig):
     # "reset" or "salt"; see rollout.yaml.
     external_kv_cache_invalidation: str = "reset"
 
-    # Run-unique part of the cache salt under "salt", filled in by RolloutReplica. Internal.
+    # Local prefix-cache salting and salt lifetime policy, decoupled from external_kv_cache_invalidation.
+    prefix_cache_salt: PrefixCacheSaltConfig = field(default_factory=PrefixCacheSaltConfig)
+
+    # Run-unique part of the cache salt when prefix-cache salting is active, filled in by RolloutReplica. Internal.
     prefix_cache_namespace: Optional[str] = None
 
     load_format: str = "dummy"
@@ -405,6 +500,8 @@ class RolloutConfig(BaseConfig):
     mtp: MtpConfig = field(default_factory=MtpConfig)
 
     disaggregation: DisaggregationConfig = field(default_factory=DisaggregationConfig)
+
+    kv_cache_pool: KVCachePoolConfig = field(default_factory=KVCachePoolConfig)
 
     router_config_path: Optional[str] = None
 
@@ -457,6 +554,33 @@ class RolloutConfig(BaseConfig):
                 f"rollout.external_kv_cache_invalidation must be 'reset' or 'salt', "
                 f"got {self.external_kv_cache_invalidation!r}"
             )
+        if self.prefix_cache_salt is None:
+            object.__setattr__(self, "prefix_cache_salt", PrefixCacheSaltConfig())
+        elif isinstance(self.prefix_cache_salt, Mapping) and not isinstance(
+            self.prefix_cache_salt, PrefixCacheSaltConfig
+        ):
+            object.__setattr__(
+                self,
+                "prefix_cache_salt",
+                PrefixCacheSaltConfig(**{k: v for k, v in self.prefix_cache_salt.items() if k != "_target_"}),
+            )
+        if self.prefix_cache_salt.carried_max_age > 0:
+            if self.external_kv_cache_invalidation == "salt":
+                raise ValueError(
+                    "rollout.prefix_cache_salt.carried_max_age > 0 cannot be combined with "
+                    "external_kv_cache_invalidation='salt' (carrying a salt across weight updates would "
+                    "relax external KV cache invalidation)"
+                )
+            if self.name != "vllm":
+                raise ValueError(
+                    f"rollout.prefix_cache_salt.carried_max_age > 0 is only supported for rollout.name='vllm', "
+                    f"got {self.name!r}"
+                )
+            if self.full_determinism:
+                raise ValueError(
+                    "rollout.prefix_cache_salt.carried_max_age > 0 is not supported with full_determinism=True "
+                    "(deterministic runs reuse det-{priority} session IDs across batches)"
+                )
 
         if self.pipeline_model_parallel_size > 1:
             if self.name == "vllm" or self.name == "sglang" or self.name == "trtllm":
@@ -485,12 +609,56 @@ class RolloutConfig(BaseConfig):
                 f"rollout.disaggregation.enabled=True requires rollout.name in ('sglang', 'vllm'); got {self.name!r}."
             )
 
+        if isinstance(self.kv_cache_pool, dict):
+            object.__setattr__(self, "kv_cache_pool", KVCachePoolConfig(**self.kv_cache_pool))
+        elif not isinstance(self.kv_cache_pool, KVCachePoolConfig):
+            if not isinstance(self.kv_cache_pool, DictConfig):
+                raise TypeError(
+                    f"rollout.kv_cache_pool must be dict, DictConfig, or KVCachePoolConfig; "
+                    f"got {type(self.kv_cache_pool).__name__}."
+                )
+            object.__setattr__(
+                self,
+                "kv_cache_pool",
+                KVCachePoolConfig(**OmegaConf.to_container(self.kv_cache_pool, resolve=True)),
+            )
+
+        if self.kv_cache_pool.enabled:
+            if self.name != "vllm":
+                raise ValueError(f"rollout.kv_cache_pool.enabled=True requires rollout.name='vllm'; got {self.name!r}.")
+            if not self.enable_prefix_caching:
+                raise ValueError("rollout.kv_cache_pool.enabled=True requires enable_prefix_caching=True.")
+            if self.disaggregation.enabled and self.disaggregation.transfer_backend != "mooncake":
+                raise ValueError(
+                    "rollout.kv_cache_pool.enabled=True requires disaggregation.transfer_backend='mooncake'; "
+                    f"got {self.disaggregation.transfer_backend!r}."
+                )
+            extra_save_decode_cache = (self.kv_cache_pool.extra_config or {}).get("save_decode_cache")
+            if extra_save_decode_cache and not self.kv_cache_pool.kv_connector.save_decode_cache:
+                raise ValueError(
+                    "kv_cache_pool.extra_config cannot set save_decode_cache; "
+                    "set kv_cache_pool.kv_connector.save_decode_cache"
+                )
+            # The pool builds kv_transfer_config itself and would silently overwrite a user payload.
+            vllm_kwargs = (self.engine_kwargs or {}).get("vllm") or {}
+            if _has_kv_transfer_payload(vllm_kwargs):
+                raise ValueError("engine_kwargs.vllm.kv_transfer_config conflicts with kv_cache_pool.enabled=True")
+            if _pool_prefix_caching_disabled(vllm_kwargs, self.disaggregation):
+                raise ValueError(
+                    "kv_cache_pool.enabled=True requires enable_prefix_caching=True. "
+                    "engine_kwargs.vllm.enable_prefix_caching and PD prefill_engine_kwargs / "
+                    "decode_engine_kwargs cannot set it to false."
+                )
+
         if self.external_kv_cache_invalidation == "salt":
             # PD dispatch runs before the server's pause gate and salts prefill and decode apart.
             if self.disaggregation.enabled:
                 raise ValueError("external_kv_cache_invalidation='salt' does not support PD disaggregation yet")
-            if self.name == "vllm":
+            # The pool's own connector is not in engine_kwargs.
+            if self.name == "vllm" and not self.kv_cache_pool.enabled:
                 _check_salted_kv_connectors(self.engine_kwargs)
+        elif self.prefix_cache_salt.enable and self.disaggregation.enabled:
+            raise ValueError("rollout.prefix_cache_salt.enable=True does not support PD disaggregation yet")
 
         if self.topk_log_probs < 0:
             raise ValueError("rollout.topk_log_probs must be non-negative.")

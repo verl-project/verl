@@ -166,6 +166,10 @@ class PlatformNPU(PlatformBase):
             # use VLLM_ASCEND_TASK_QUEUE_ENABLE to support different TASK_QUEUE_ENABLE mode for
             # train and rollout on Ascend NPU
             env_vars["TASK_QUEUE_ENABLE"] = os.environ["VLLM_ASCEND_TASK_QUEUE_ENABLE"]
+        if os.environ.get("VLLM_ASCEND_HCCL_BUFFSIZE", None):
+            # use VLLM_ASCEND_HCCL_BUFFSIZE to allow a larger HCCL buffer on rollout (e.g. MC2
+            # dispatch window) without inflating every training communicator's resident HBM.
+            env_vars["HCCL_BUFFSIZE"] = os.environ["VLLM_ASCEND_HCCL_BUFFSIZE"]
         return env_vars
 
     # ------------------------------------------------------------------

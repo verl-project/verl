@@ -150,7 +150,7 @@ mention alone. Two consequences worth knowing:
 
 Prefer the lock over `uv pip install`: add the package to an extra in
 `pyproject.toml`, run `python manage_envs.py lock`, and name that extra in the
-job's `UV_RUN`. Add-on extras (`math`, `ci`, `torchtitan`) are conflict-free, so
+job's `UV_RUN`. Add-on extras (`math`, `ci`, `torchtitan`, `mooncake`) are conflict-free, so
 they compose with any backend combo and are pre-warmed into the image's uv cache
 by `manage_envs.py prefetch`.
 

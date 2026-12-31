@@ -24,6 +24,7 @@ import ray
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
+from verl.utils.distributed.device import is_torch_npu_available
 from verl.utils.distributed.net_utils import get_free_port
 
 try:
@@ -34,7 +35,7 @@ except ImportError:
     _vllm_dtensor_layout = None
 
 VLLM_NATIVE_BACKENDS: dict[str, str] = {
-    "vllm_ipc": "ipc",
+    "vllm_ipc": "npu_ipc" if is_torch_npu_available(check_device=False) else "ipc",
     "vllm_nccl": "nccl",
     "vllm_sparse_nccl": "sparse_nccl",
     "vllm_sharded_rdt": "sharded_rdt",
@@ -246,6 +247,9 @@ class VerlEngineWeightSource(_WeightSourceBase):
                 metas.append(ParamMeta(name, p.dtype, tuple(p.shape), **extra))
         return metas
 
+    def __iter__(self):
+        return self.iter_full()
+
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         return _iter_engine_params(self._engine, layered_summon=self._layered_summon)
 
@@ -287,6 +291,12 @@ def _build_trainer_init_info(
     trainer_kwargs: dict[str, Any],
 ) -> Any:
     kw = dict(trainer_kwargs)
+    if backend == "npu_ipc":
+        from vllm.plugins import load_general_plugins
+        from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
+
+        load_general_plugins()
+        return NPUIPCTrainerInitInfo(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
     if backend == "ipc":
         from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 
@@ -555,6 +565,6 @@ for _ce_name, _wt_name in VLLM_NATIVE_BACKENDS.items():
         type(
             f"VLLM{_wt_name.upper()}CheckpointEngine",
             (VLLMWeightTransferCheckpointEngine,),
-            {"vllm_backend": _wt_name, "is_colocated": _wt_name == "ipc"},
+            {"vllm_backend": _wt_name, "is_colocated": _wt_name in ("ipc", "npu_ipc")},
         )
     )

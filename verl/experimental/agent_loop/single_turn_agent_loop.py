@@ -66,7 +66,10 @@ class SingleTurnAgentLoop(AgentLoopBase):
         # 3. generate sequences
         metrics = {}
         with simple_timer("generate_sequences", metrics):
-            request_id = f"det-{priority}" if getattr(self.rollout_config, "full_determinism", False) else uuid4().hex
+            if getattr(self.rollout_config, "full_determinism", False):
+                request_id = kwargs.get("__request_id__", f"det-{priority}")
+            else:
+                request_id = uuid4().hex
             output: TokenOutput = await self.server_manager.generate(
                 request_id=request_id,
                 prompt_ids=prompt_ids,

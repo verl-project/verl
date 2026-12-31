@@ -252,11 +252,21 @@ def _config_group(targets: list[str], preset: str, moe_activation: Optional[str]
 
 
 def _load_config_file(config_file: str) -> dict[str, Any]:
-    """Read a compressed-tensors ``quantization_config`` (bare, or inside an HF ``config.json``)."""
+    """Read a ``quantization_config`` (compressed-tensors or dynamic blockwise FP8)."""
     with open(config_file) as f:
         config = json.load(f)
     config = config.get("quantization_config", config)
-    if config.get("quant_method") != "compressed-tensors" or not config.get("config_groups"):
+    quant_method = str(config.get("quant_method", "")).lower()
+    if quant_method == "fp8":
+        activation_scheme = config.get("activation_scheme")
+        block_size = config.get("weight_block_size")
+        if activation_scheme != "dynamic" or not isinstance(block_size, list | tuple) or len(block_size) != 2:
+            raise ValueError(
+                f"{config_file}: native fp8 quantization_config requires "
+                "activation_scheme='dynamic' and a 2-element weight_block_size"
+            )
+        return config
+    if quant_method != "compressed-tensors" or not config.get("config_groups"):
         raise ValueError(f"{config_file} is not a compressed-tensors quantization_config with config_groups")
     for name, scheme in zip(config["config_groups"], _group_schemes(config), strict=True):
         if _preset_of(scheme) is None:

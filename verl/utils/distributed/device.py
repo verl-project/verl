@@ -83,6 +83,8 @@ def get_vendor() -> str:
 # Device info helpers
 # ---------------------------------------------------------------------------
 
+CUDA_DEVICE_TYPE = "cuda"
+
 
 def get_visible_devices_keyword() -> str:
     """Get the environment variable name for visible device selection.

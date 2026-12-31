@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import ctypes
 import math
 import tempfile
 from unittest.mock import patch
@@ -48,6 +49,40 @@ def _require_backend(impl_backend: str):
             pytest.skip("tilelang linear_cross_entropy backend is only supported on NVIDIA CUDA and Ascend 950")
     elif impl_backend == "triton":
         pytest.importorskip("triton")
+    elif impl_backend == "rocm_gluon":
+        _require_rocm_gluon()
+
+
+def _require_rocm_gluon():
+    """Skip unless impl_backend="triton" dispatches to the Gluon implementation (ROCm gfx950)."""
+    pytest.importorskip("triton.experimental.gluon")
+    if DEVICE_NAME != "cuda" or torch.version.hip is None:
+        pytest.skip("the Gluon linear_cross_entropy implementation is only used on ROCm GPUs")
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950"):
+        pytest.skip("the Gluon linear_cross_entropy implementation is only used on AMD gfx950 GPUs")
+
+
+@pytest.fixture(autouse=True)
+def _triton_kernels_for_triton_tests(request, monkeypatch):
+    """``test_triton_*`` cover the Triton kernels (lce_cuda); on gfx950 keep them off the Gluon dispatch."""
+    if request.node.name.startswith("test_triton_"):
+        monkeypatch.setenv("VERL_LCE_TRITON_ROCM_GLUON", "0")
+
+
+@pytest.fixture
+def rocm_gluon_calls(monkeypatch):
+    """Count calls into the Gluon implementation made by impl_backend="triton"."""
+    from verl.workers.kernel.linear_cross_entropy.triton import lce_rocm_kernel_gfx950
+
+    calls = []
+    original = lce_rocm_kernel_gfx950.linear_cross_entropy
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lce_rocm_kernel_gfx950, "linear_cross_entropy", spy)
+    return calls
 
 
 @pytest.fixture
@@ -107,7 +142,7 @@ def test_liger_selected_queries_match_pytorch(monkeypatch, ieee_matmul, dtype, s
         assert relative_error < (0.03 if dtype == torch.bfloat16 else 1e-4)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "rocm_gluon"])
 @pytest.mark.parametrize("num_splits", [1, 5, 31, 32, 33, 297])
 def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
     _require_backend(impl_backend)
@@ -127,6 +162,10 @@ def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
 
     if impl_backend == "tilelang":
         from verl.workers.kernel.linear_cross_entropy.tilelang import _get_backend_kernels
+
+        backend_kernels = _get_backend_kernels(DEVICE_NAME)
+    elif impl_backend == "rocm_gluon":
+        from verl.workers.kernel.linear_cross_entropy.triton.lce_rocm_kernel_gfx950 import _get_backend_kernels
 
         backend_kernels = _get_backend_kernels(DEVICE_NAME)
     else:
@@ -151,10 +190,18 @@ def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
         expected_max = shifted_partial_max.max(dim=-1).values
         coefficients = torch.exp(shifted_partial_max - expected_max[:, None])
         expected_sum = torch.sum(coefficients * partial_sum, dim=-1)
-        expected_weighted_sum = torch.sum(
-            coefficients * partial_weighted_sum,
-            dim=-1,
-        )
+        if impl_backend == "rocm_gluon":
+            # Gluon keeps every weighted sum relative to its own max (sum p * (z - max)), so merging
+            # re-bases each split onto the merged max.
+            expected_weighted_sum = torch.sum(
+                coefficients * (partial_weighted_sum + (shifted_partial_max - expected_max[:, None]) * partial_sum),
+                dim=-1,
+            )
+        else:
+            expected_weighted_sum = torch.sum(
+                coefficients * partial_weighted_sum,
+                dim=-1,
+            )
         torch.testing.assert_close(actual_max, expected_max)
         torch.testing.assert_close(actual_sum, expected_sum, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(
@@ -828,8 +875,20 @@ def test_linear_cross_entropy_strongly_negative_logits_no_nan(impl_backend: str)
     torch.testing.assert_close(gb_a, gb_r, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.parametrize("backward_mode", ["split_n", "separate", "fuse_mn"])
-def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str):
+@pytest.mark.parametrize(
+    "backward_mode, vocab_size",
+    [
+        ("split_n", 2048),
+        pytest.param(
+            "split_n",
+            2 * 9504 + 7,
+            marks=pytest.mark.skipif(DEVICE_NAME != "cuda", reason="CUDA split-N workspace"),
+        ),
+        ("separate", 2048),
+        ("fuse_mn", 2048),
+    ],
+)
+def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str, vocab_size: int):
     _require_backend("triton")
 
     from verl.workers.kernel.linear_cross_entropy.triton import _get_backend_kernels
@@ -845,12 +904,15 @@ def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str):
     lce_backend.set_backward_method(mode_map[backward_mode])
     try:
         torch.manual_seed(17)
-        num_tokens, vocab_size, hidden_size, topk = 67, 2048, 256, 3
+        num_tokens, hidden_size, topk = 67, 256, 3
         temperature, softcap = 0.8, 25.0
         hidden_base = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.7
         weight_base = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.7
         bias_base = torch.randn(vocab_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 1.2
         labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+        if vocab_size > 2 * 9504:
+            # Exercise both sides of the final split boundary and the last column.
+            labels[0] = torch.tensor([2 * 9504 - 1, 2 * 9504, vocab_size - 1], device=DEVICE_NAME)
         g_lp = torch.randn(num_tokens, topk, device=DEVICE_NAME)
         g_ent = torch.randn(num_tokens, device=DEVICE_NAME)
 
@@ -1073,6 +1135,34 @@ def test_linear_cross_entropy_tp_bias_and_softcap(impl_backend: str):
         )
 
 
+@pytest.mark.parametrize("topk", [33, 34, 129])
+def test_triton_wide_query_gradients(ieee_matmul, topk):
+    """Check repeated actions, incomplete query groups and the last token/vocab tiles."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton multi-label backward test")
+
+    torch.manual_seed(42)
+    num_tokens, hidden_size, vocab_size = 129, 256, 9505
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) / math.sqrt(hidden_size)
+    bias = torch.randn(vocab_size, device=DEVICE_NAME)
+    labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+    labels[0] = vocab_size - 1
+    labels[1, :4] = torch.tensor([0, 255, 256, 0], device=DEVICE_NAME)
+    labels[1, -2:] = 0
+    labels[-1, -1] = vocab_size - 1
+
+    inputs = tuple(t.requires_grad_() for t in (hidden, weight, bias))
+    actual = linear_cross_entropy(hidden, weight, labels, 1.3, bias=bias, softcap=30.0, impl_backend="triton")
+    expected = _reference_linear_cross_entropy(hidden, weight, labels, 1.3, bias=bias, softcap=30.0)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    grads = tuple(torch.randn_like(t) / math.sqrt(num_tokens) for t in expected)
+    actual_grads = torch.autograd.grad(actual, inputs, grads)
+    expected_grads = torch.autograd.grad(expected, inputs, grads)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=1e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("bias_shift", [-120.0, 120.0])
 @pytest.mark.parametrize("backward_mode", ["fuse_mn", "separate", "split_n"])
 def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: float, backward_mode: str):
@@ -1122,6 +1212,105 @@ def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: flo
         torch.testing.assert_close(gb.float(), gb_ref.float(), atol=2e-2, rtol=3e-2)
     finally:
         lce_cuda.set_backward_method(prev_mode)
+
+
+@pytest.mark.parametrize(
+    ("topk", "dtype", "softcap", "entropy_only"),
+    [(9, torch.float16, None, False), (33, torch.bfloat16, 10.0, True), (129, torch.bfloat16, 10.0, False)],
+)
+def test_tilelang_generic_multilabel_tiles(topk, dtype, softcap, entropy_only, ieee_matmul):
+    """Queries may repeat, cross vocabulary chunks and leave a partial last row block."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("Requires the generic CUDA kernel")
+    import verl.workers.kernel.linear_cross_entropy.tilelang.lce_kernel as lce_kernel
+
+    torch.manual_seed(57)
+    rows, vocab, width = 67, 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 127
+    ids[-1, :6] = ids.new_tensor([0, 127, 128, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+    with patch.object(lce_kernel, "_cuda_arch_tier", return_value="generic"):
+        actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+        expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+        outputs = slice(1, None) if entropy_only else slice(None)
+        upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+        actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+        expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+        torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("rows", "topk", "dtype", "softcap", "entropy_only"),
+    [
+        (67, 9, torch.float16, None, False),
+        (129, 33, torch.bfloat16, 10.0, True),
+        (257, 129, torch.bfloat16, 10.0, False),
+    ],
+)
+def test_tilelang_sm100_multilabel_tiles(rows, topk, dtype, softcap, entropy_only, ieee_matmul):
+    """SM100 2-CTA fwd/bwd handle odd row blocks, repeated queries, and partial tail chunks."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda" or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100 tcgen05 kernel requires compute capability 10.x")
+
+    torch.manual_seed(73)
+    vocab, width = 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 255
+    ids[-1, :6] = ids.new_tensor([0, 255, 256, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+
+    actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+    expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    outputs = slice(1, None) if entropy_only else slice(None)
+    upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+    actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+    expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("rows", "topk", "dtype", "softcap", "entropy_only"),
+    [
+        (67, 9, torch.float16, None, False),
+        (129, 33, torch.bfloat16, 10.0, True),
+        (257, 129, torch.bfloat16, 10.0, False),
+    ],
+)
+def test_tilelang_sm90_multilabel_tiles(rows, topk, dtype, softcap, entropy_only, ieee_matmul):
+    """SM90 3-WG ping-pong fwd/bwd handle odd row blocks, repeated queries, and partial tail chunks."""
+    _require_backend("tilelang")
+    if DEVICE_NAME != "cuda" or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("SM90 WGMMA kernel requires compute capability 9.x")
+
+    torch.manual_seed(79)
+    vocab, width = 33025, 128
+    h = torch.randn(rows, width, device=DEVICE_NAME, dtype=dtype).requires_grad_()
+    w = (torch.randn(vocab, width, device=DEVICE_NAME, dtype=dtype) / math.sqrt(width)).requires_grad_()
+    bias = torch.randn(vocab, device=DEVICE_NAME, requires_grad=True)
+    ids = torch.randint(vocab, (rows, topk), device=DEVICE_NAME, dtype=torch.int32)
+    ids[:3] = 511
+    ids[-1, :6] = ids.new_tensor([0, 127, 128, 16383, 16384, vocab - 1])
+    ids[:, -1] = ids[:, 0]
+
+    actual = linear_cross_entropy(h, w, ids, 0.8, bias=bias, softcap=softcap, impl_backend="tilelang")
+    expected = _reference_linear_cross_entropy(h, w, ids, 0.8, bias, softcap)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-4)
+    outputs = slice(1, None) if entropy_only else slice(None)
+    upstream = tuple(torch.randn_like(t) / math.sqrt(topk) for t in expected[outputs])
+    actual_grads = torch.autograd.grad(actual[outputs], (h, w, bias), upstream)
+    expected_grads = torch.autograd.grad(expected[outputs], (h, w, bias), upstream)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=3e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize("arch_tier", ["sm100", "sm90", "generic"])
@@ -1448,3 +1637,347 @@ def test_triton_tp_confident_labels_non_positive_logprobs():
             nprocs=world_size,
             join=True,
         )
+
+
+def test_triton_does_not_grow_cuda_stack_limit():
+    """Triton LCE kernels must stay within the default 1024 B CUDA per-thread stack limit."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda" or torch.version.hip:
+        pytest.skip("CUDA driver stack limit check requires NVIDIA CUDA")
+
+    try:
+        libcuda = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        pytest.skip("libcuda.so.1 is not available")
+
+    cu_limit_stack_size = 0
+    default_stack_limit = 1024
+
+    def _get_stack_limit() -> int:
+        val = ctypes.c_size_t()
+        rc = libcuda.cuCtxGetLimit(ctypes.byref(val), cu_limit_stack_size)
+        assert rc == 0, f"cuCtxGetLimit failed with error code {rc}"
+        return val.value
+
+    # Ensure the primary CUDA context is active before querying or setting limits.
+    torch.empty(1, device="cuda")
+    torch.cuda.synchronize()
+    prev_limit = _get_stack_limit()
+    if prev_limit != default_stack_limit:
+        rc = libcuda.cuCtxSetLimit(cu_limit_stack_size, ctypes.c_size_t(default_stack_limit))
+        assert rc == 0, f"cuCtxSetLimit failed with error code {rc}"
+
+    try:
+        torch.manual_seed(0)
+        num_tokens, vocab_size, hidden_size = 512, 4096, 512
+        cases = [
+            (torch.bfloat16, 1, False, None),
+            (torch.bfloat16, 1, True, 30.0),
+            (torch.bfloat16, 32, True, 30.0),
+            (torch.float32, 1, True, 30.0),
+        ]
+        for dtype, topk, use_bias, softcap in cases:
+            hidden = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype, requires_grad=True)
+            weight = (
+                torch.randn(vocab_size, hidden_size, device="cuda", dtype=dtype) / math.sqrt(hidden_size)
+            ).requires_grad_()
+            bias = torch.randn(vocab_size, device="cuda", dtype=dtype, requires_grad=True) if use_bias else None
+            labels = (
+                torch.randint(vocab_size, (num_tokens,), device="cuda")
+                if topk == 1
+                else torch.randint(vocab_size, (num_tokens, topk), device="cuda")
+            )
+
+            logprobs, entropy = linear_cross_entropy(
+                hidden,
+                weight,
+                labels,
+                temperature=1.0,
+                bias=bias,
+                softcap=softcap,
+                impl_backend="triton",
+            )
+            (logprobs.sum() + entropy.sum()).backward()
+            torch.cuda.synchronize()
+
+            after_limit = _get_stack_limit()
+            assert after_limit <= default_stack_limit, (
+                f"CUDA stack limit grew to {after_limit} B (> {default_stack_limit} B) "
+                f"for dtype={dtype}, topk={topk}, use_bias={use_bias}, softcap={softcap}"
+            )
+    finally:
+        if prev_limit > default_stack_limit:
+            torch.cuda.synchronize()
+            libcuda.cuCtxSetLimit(cu_limit_stack_size, ctypes.c_size_t(prev_limit))
+
+
+@pytest.mark.parametrize(
+    "num_tokens,hidden_size,topk",
+    [(300, 64, 1), (300, 96, 3), (257, 200, 1), (512, 1000, 12), (40000, 2880, 1)],
+)
+def test_gluon_unaligned_hidden_size_matches_pytorch(rocm_gluon_calls, num_tokens: int, hidden_size: int, topk: int):
+    """Gluon zero-pads an unaligned H to its 128-wide K slices; results and grads must match PyTorch.
+
+    M=40000 > 32768 also covers the large-M backward plan (7168-wide vocab chunks).
+    """
+    _require_rocm_gluon()
+    torch.manual_seed(0)
+    vocab_size, temperature = 4000, 0.9
+    hidden = (torch.randn(num_tokens, hidden_size, device=DEVICE_NAME) / hidden_size**0.25).to(torch.bfloat16)
+    weight = (torch.randn(vocab_size, hidden_size, device=DEVICE_NAME) / hidden_size**0.25).to(torch.bfloat16)
+    bias = (torch.randn(vocab_size, device=DEVICE_NAME) * 0.5).to(torch.bfloat16)
+    labels = torch.randint(vocab_size, (num_tokens, topk) if topk > 1 else (num_tokens,), device=DEVICE_NAME)
+    g_lp = torch.randn(labels.shape, device=DEVICE_NAME) * 0.1
+    g_ent = torch.randn(num_tokens, device=DEVICE_NAME) * 0.1
+
+    def run(fn):
+        x, w, b = (t.detach().clone().requires_grad_(True) for t in (hidden, weight, bias))
+        lp, ent = fn(x, w, b)
+        dx, dw, db = torch.autograd.grad((lp.float(), ent.float()), (x, w, b), (g_lp, g_ent))
+        return lp.float(), ent.float(), dx.float(), dw.float(), db.float()
+
+    out = run(
+        lambda x, w, b: linear_cross_entropy(x, w, labels, temperature, bias=b, softcap=30.0, impl_backend="triton")
+    )
+    ref = run(lambda x, w, b: _reference_linear_cross_entropy(x, w, labels, temperature, bias=b, softcap=30.0))
+    assert rocm_gluon_calls, "impl_backend='triton' did not dispatch to the Gluon implementation on gfx950"
+    assert out[2].shape == hidden.shape and out[3].shape == weight.shape
+    for name, a, r, tol in zip(("lp", "ent", "dX", "dW", "db"), out, ref, (1e-5, 1e-5, 5e-3, 5e-3, 5e-3), strict=True):
+        rel = ((a - r).norm() / r.norm().clamp_min(1e-30)).item()
+        assert torch.isfinite(a).all() and rel <= tol, f"{name}: RelL2 {rel:.3e} > {tol:.0e}"
+
+
+def test_rocm_gluon_dispatch_selection(monkeypatch):
+    """impl_backend="triton" uses Gluon on gfx950 for bf16 + reduction="none" only; everything else -> Triton."""
+    _require_rocm_gluon()
+    from verl.workers.kernel.linear_cross_entropy.triton import lce_rocm_kernel_gfx950
+
+    bf16 = torch.empty(4, 128, device=DEVICE_NAME, dtype=torch.bfloat16)
+    assert lce_rocm_kernel_gfx950.use_rocm_gluon(bf16, bf16, "none")
+    assert lce_rocm_kernel_gfx950.use_rocm_gluon(bf16, bf16, None)
+    assert not lce_rocm_kernel_gfx950.use_rocm_gluon(bf16, bf16, "mean")
+    assert not lce_rocm_kernel_gfx950.use_rocm_gluon(bf16, bf16, "sum")
+    assert not lce_rocm_kernel_gfx950.use_rocm_gluon(bf16.float(), bf16.float(), "none")
+    assert not lce_rocm_kernel_gfx950.use_rocm_gluon(bf16.half(), bf16.half(), "none")
+    with monkeypatch.context() as m:
+        m.setenv(lce_rocm_kernel_gfx950.GLUON_ENV, "0")
+        assert not lce_rocm_kernel_gfx950.use_rocm_gluon(bf16, bf16, "none")
+    with monkeypatch.context() as m:
+        m.setattr(lce_rocm_kernel_gfx950, "_arch", lambda device: "gfx942:sramecc+:xnack-")
+        assert not lce_rocm_kernel_gfx950.use_rocm_gluon(bf16, bf16, "none")
+
+
+@pytest.mark.parametrize(
+    ("dtype", "reduction", "env"),
+    [
+        (torch.float32, "none", None),
+        (torch.bfloat16, "mean", None),
+        (torch.bfloat16, "sum", None),
+        (torch.bfloat16, "none", "0"),
+    ],
+)
+def test_rocm_gluon_unsupported_inputs_fall_back_to_triton(rocm_gluon_calls, monkeypatch, dtype, reduction, env):
+    """On gfx950, inputs the Gluon implementation does not support (or the opt-out) run the Triton kernels."""
+    _require_rocm_gluon()
+    if env is not None:
+        monkeypatch.setenv("VERL_LCE_TRITON_ROCM_GLUON", env)
+    torch.manual_seed(0)
+    hidden = (torch.randn(64, 256, device=DEVICE_NAME) / 4).to(dtype)
+    weight = (torch.randn(512, 256, device=DEVICE_NAME) / 4).to(dtype)
+    labels = torch.randint(512, (64,), device=DEVICE_NAME)
+    logprobs, entropy = linear_cross_entropy(hidden, weight, labels, 1.0, reduction, impl_backend="triton")
+    assert not rocm_gluon_calls
+    expected_lp, expected_ent = _reference_linear_cross_entropy(hidden, weight, labels, 1.0)
+    if reduction == "sum":
+        expected_lp = expected_lp.sum()
+    elif reduction == "mean":
+        expected_lp = expected_lp.mean()
+    torch.testing.assert_close(logprobs.float(), expected_lp.float(), atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(entropy.float(), expected_ent.float(), atol=2e-3, rtol=2e-3)
+
+
+def test_rocm_gluon_direct_call_guards(monkeypatch):
+    """The Gluon implementation itself rejects non-bf16 inputs and non-gfx950 devices before any launch."""
+    _require_rocm_gluon()
+    from verl.workers.kernel.linear_cross_entropy.triton import lce_rocm_kernel_gfx950
+
+    hidden = torch.randn(64, 256, device=DEVICE_NAME, dtype=torch.bfloat16)
+    weight = torch.randn(512, 256, device=DEVICE_NAME, dtype=torch.bfloat16)
+    labels = torch.randint(512, (64,), device=DEVICE_NAME)
+    with pytest.raises(ValueError, match="requires bfloat16"):
+        lce_rocm_kernel_gfx950.linear_cross_entropy(hidden.float(), weight.float(), labels, 1.0, None, None, None)
+    monkeypatch.setattr(lce_rocm_kernel_gfx950, "_arch", lambda device: "gfx942:sramecc+:xnack-")
+    with pytest.raises(RuntimeError, match="requires an AMD gfx950 GPU"):
+        lce_rocm_kernel_gfx950.linear_cross_entropy(hidden, weight, labels, 1.0, None, None, None)
+
+
+@pytest.mark.parametrize("chunk", [7000, 0])
+def test_gluon_rejects_misaligned_large_m_bwd_chunk(rocm_gluon_calls, monkeypatch, chunk: int):
+    """VERL_LCE_GLUON_BWD_CHUNK must be a positive multiple of the backward vocab tile (large-M plan)."""
+    _require_rocm_gluon()
+    from verl.workers.kernel.linear_cross_entropy.triton import lce_rocm_kernel_gfx950 as lce_kernel
+
+    monkeypatch.setattr(lce_kernel, "_LARGE_M_VOCAB_CHUNK", chunk)
+    num_tokens = 32769  # > 32768 selects the large-M backward plan
+    hidden = torch.randn(num_tokens, 128, device=DEVICE_NAME, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(1024, 128, device=DEVICE_NAME, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(1024, (num_tokens,), device=DEVICE_NAME)
+    logprobs, entropy = linear_cross_entropy(hidden, weight, labels, 1.0, impl_backend="triton")
+    assert rocm_gluon_calls
+    with pytest.raises(ValueError, match="VERL_LCE_GLUON_BWD_CHUNK must be a positive multiple"):
+        (logprobs.sum() + entropy.sum()).backward()
+
+
+@pytest.mark.parametrize("topk", [1, 12])
+def test_gluon_confident_labels_non_positive_logprobs(rocm_gluon_calls, topk: int):
+    """Gluon captures target logits from the same fp32 GEMM tile as max/sum, keeping log-probs <= 0."""
+    _require_rocm_gluon()
+
+    torch.manual_seed(0)
+    num_tokens, vocab_size, hidden_size = 512, 4096, 1024
+    temperature = 1.3
+
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) / math.sqrt(hidden_size)
+    confident = torch.arange(0, num_tokens, 2, device=DEVICE_NAME)
+    weight[confident] = hidden[confident] * 0.04
+
+    if topk == 1:
+        labels = torch.randint(vocab_size, (num_tokens,), device=DEVICE_NAME)
+        labels[confident] = confident
+    else:
+        labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+        labels[confident, 0] = confident
+        labels[0, :] = labels[0, 0]
+
+    actual_logprobs, actual_entropy = linear_cross_entropy(
+        hidden,
+        weight,
+        labels,
+        temperature,
+        impl_backend="triton",
+    )
+
+    assert rocm_gluon_calls, "impl_backend='triton' did not dispatch to the Gluon implementation on gfx950"
+    assert (actual_logprobs <= 0).all(), f"Found positive logprobs: max={actual_logprobs.max().item():.3e}"
+    if topk > 1:
+        torch.testing.assert_close(actual_logprobs[0], actual_logprobs[0, 0].expand(topk), atol=0, rtol=0)
+
+    expected_logprobs, expected_entropy = _reference_linear_cross_entropy(hidden, weight, labels, temperature)
+    torch.testing.assert_close(actual_logprobs, expected_logprobs, atol=2e-3, rtol=2e-4)
+    torch.testing.assert_close(actual_entropy, expected_entropy, atol=2e-3, rtol=2e-4)
+
+
+def _run_gluon_tp_confident_labels_test(rank: int, world_size: int, init_file: str):
+    get_torch_device().set_device(rank)
+    dist.init_process_group(
+        backend=get_nccl_backend(),
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    tp_group = dist.group.WORLD
+    device = torch.device(f"{get_device_name()}:{rank}")
+    try:
+        num_tokens, global_vocab_size, hidden_size = 512, 8192, 1024
+        local_vocab_size = global_vocab_size // world_size
+        temperature = 1.3
+
+        torch.manual_seed(42)
+        hidden = torch.randn(num_tokens, hidden_size, device=device, dtype=torch.bfloat16)
+        weight_full = torch.randn(global_vocab_size, hidden_size, device=device, dtype=torch.bfloat16) / math.sqrt(
+            hidden_size
+        )
+        bias_full = torch.randn(global_vocab_size, device=device, dtype=torch.bfloat16) * 0.5
+        labels_1d = torch.randint(global_vocab_size, (num_tokens,), device=device)
+
+        conf0 = torch.arange(0, num_tokens // 2, 2, device=device)
+        conf1 = torch.arange(num_tokens // 2, num_tokens, 2, device=device)
+        labels_1d[conf0] = conf0
+        weight_full[conf0] = hidden[conf0] * 0.04
+        labels_1d[conf1] = local_vocab_size + conf1
+        weight_full[local_vocab_size + conf1] = hidden[conf1] * 0.04
+
+        weight_local = weight_full[rank * local_vocab_size : (rank + 1) * local_vocab_size].contiguous()
+        bias_local = bias_full[rank * local_vocab_size : (rank + 1) * local_vocab_size].contiguous()
+
+        for topk, use_bias, softcap in ((1, False, None), (12, True, 30.0)):
+            if topk == 1:
+                labels = labels_1d
+            else:
+                torch.manual_seed(100 + topk)
+                labels = torch.randint(global_vocab_size, (num_tokens, topk), device=device)
+                labels[:, 0] = labels_1d
+                labels[0, :] = labels[0, 0]
+                labels[1, :] = local_vocab_size + 7
+
+            actual_lp, actual_ent = linear_cross_entropy(
+                hidden,
+                weight_local,
+                labels,
+                temperature,
+                dist_process_group=tp_group,
+                bias=bias_local if use_bias else None,
+                softcap=softcap,
+                impl_backend="triton",
+            )
+            assert (actual_lp <= 0).all(), f"rank={rank} topk={topk} max={actual_lp.max().item():.3e}"
+            expected_lp, expected_ent = _reference_linear_cross_entropy(
+                hidden,
+                weight_full,
+                labels,
+                temperature,
+                bias=bias_full if use_bias else None,
+                softcap=softcap,
+            )
+            torch.testing.assert_close(actual_lp, expected_lp, atol=2e-3, rtol=2e-4)
+            torch.testing.assert_close(actual_ent, expected_ent, atol=2e-3, rtol=2e-4)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gluon_tp_confident_labels_non_positive_logprobs():
+    """TP Gluon forward captures target logits from the GEMM tile (global labels) and avoids LSE cancellation."""
+    _require_rocm_gluon()
+    world_size = 2
+    if get_torch_device().device_count() < world_size:
+        pytest.skip(f"TP test requires at least {world_size} accelerator devices")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        init_file = f"{temp_dir}/distributed_init"
+        mp.spawn(
+            _run_gluon_tp_confident_labels_test,
+            args=(world_size, init_file),
+            nprocs=world_size,
+            join=True,
+        )
+
+
+def test_gluon_tp_finalize_avoids_large_max_cancellation():
+    """Gluon TP finalize keeps (global_max, sum_exp) separate so tiny negative log-probs are preserved."""
+    _require_rocm_gluon()
+
+    from verl.workers.kernel.linear_cross_entropy.triton.lce_rocm_kernel_gfx950 import _get_backend_kernels
+
+    num_tokens, topk = 64, 2
+    global_max = torch.full((num_tokens,), 40.0, device=DEVICE_NAME, dtype=torch.float32)
+    eps = 1e-6
+    reduced_sum = torch.full((num_tokens, 1), 1.0 + eps, device=DEVICE_NAME, dtype=torch.float32)
+    # Gluon's weighted sum is relative to the max: sum p * (z - max) (all mass at z = max here).
+    reduced_wsum = torch.zeros_like(reduced_sum)
+    target_logits = global_max[:, None].expand(num_tokens, topk).contiguous()
+    reduced = torch.cat([reduced_sum, reduced_wsum, target_logits], dim=-1).contiguous()
+
+    logprobs = torch.empty((num_tokens, topk), device=DEVICE_NAME, dtype=torch.float32)
+    entropy = torch.empty((num_tokens,), device=DEVICE_NAME, dtype=torch.float32)
+    sum_exp = torch.empty_like(entropy)
+    mean_shift = torch.empty_like(entropy)
+
+    kernels = _get_backend_kernels(DEVICE_NAME)
+    kernels.linear_cross_entropy_fwd_finalize(topk)(global_max, reduced, logprobs, entropy, sum_exp, mean_shift)
+
+    expected = -torch.log(reduced_sum).expand(num_tokens, topk)
+    assert (logprobs < 0).all()
+    torch.testing.assert_close(logprobs, expected, atol=1e-7, rtol=1e-5)
+    torch.testing.assert_close(sum_exp, reduced_sum.squeeze(-1), atol=0, rtol=0)
+    torch.testing.assert_close(entropy, torch.log(reduced_sum).squeeze(-1), atol=1e-7, rtol=1e-5)
