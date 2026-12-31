@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from functools import wraps
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -25,6 +27,18 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
+
+
+def _has_safetensors(path):
+    # An index can reference shards stored in subdirectories.
+    return any(
+        p.is_file() and p.name.endswith((".safetensors", ".safetensors.index.json"))
+        for p in Path(path).glob("*.safetensors*")
+    )
+
+
+def _streaming_enabled():
+    return os.getenv("VERL_FSDP_TURBO_STREAMING_LOAD", "1").strip().lower() in ("1", "true", "yes", "on")
 
 
 class _Float32Projection(torch.overrides.TorchFunctionMode):
@@ -72,6 +86,7 @@ def _enable_fp32_projection(module):
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     _fp32_head = False
     _freeze_vocab = False
+    _streaming_loader = None
 
     def _init_device_mesh(self):
         super()._init_device_mesh()
@@ -131,6 +146,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._process_cp_config()
 
     def _init_language_model(self, model_cls, torch_dtype):
+        if self._streaming_loader is not None:
+            from accelerate import init_empty_weights
+
+            config = self.model_config.hf_config
+            with init_empty_weights():
+                if hasattr(model_cls, "from_config"):
+                    return model_cls.from_config(
+                        config=config, torch_dtype=torch_dtype, trust_remote_code=self.model_config.trust_remote_code
+                    )
+                return model_cls._from_config(config=config, torch_dtype=torch_dtype)
         if not self._freeze_vocab:
             return super()._init_language_model(model_cls, torch_dtype)
 
@@ -154,6 +179,15 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if model_cls is None:
             model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
 
+        # Resolve once so meta initialization and post-sharding loading use the same model class.
+        self._streaming_loader = None
+        if not self._freeze_vocab and not self._is_lora and _streaming_enabled():
+            candidate = model_cls or get_model_by_name(self.model_config.hf_config.model_type)
+            loader = getattr(candidate, "load_checkpoint_to_local_shards", None)
+            if callable(loader) and _has_safetensors(self.model_config.local_path):
+                model_cls = candidate
+                self._streaming_loader = loader
+
         # FSDP-Turbo performs the CP split after fusion.
         cp_size = self.ulysses_sequence_parallel_size
         self.ulysses_sequence_parallel_size = 1
@@ -173,7 +207,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             # FSDP wraps both the head and the root; preserve native output dtypes.
             self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
 
-        full_state = module.state_dict()
+        full_state = None if self._streaming_loader is not None else module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -185,7 +219,19 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if self._streaming_loader is not None:
+            from verl.utils.distributed.device import get_device_id
+
+            materialize_device = "cpu" if offload_policy else get_device_id()
+            self._streaming_loader(module, self.model_config.local_path, materialize_device=materialize_device)
+            if offload_policy:
+                for buffer in module.buffers():
+                    buffer.data = buffer.data.to(get_device_id())
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.barrier()
+        else:
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+
         return module
 
     def prepare_model_inputs(self, micro_batch):
