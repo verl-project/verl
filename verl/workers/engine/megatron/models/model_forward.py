@@ -21,7 +21,9 @@ from torch.nested._internal.nested_tensor import NestedTensor
 from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 
 from .util import (
+    get_thd_padding_mask,
     get_thd_quant_align_size,
+    needs_thd_router_padding_mask,
     postprocess_thd_engine,
     preprocess_thd_engine,
     preprocess_vlm_thd_engine,
@@ -135,7 +137,8 @@ def gptmodel_forward_model_engine(
         raise ValueError(f"Only data_format='thd' is supported, got {data_format!r}")
     post_process = unwrap_model(model).post_process
 
-    quant_align_size = get_thd_quant_align_size(unwrap_model(model).config)
+    config = unwrap_model(model).config
+    quant_align_size = get_thd_quant_align_size(config)
 
     model_kwargs = {}
     if "pixel_values" in multi_modal_inputs:
@@ -163,6 +166,19 @@ def gptmodel_forward_model_engine(
     if vision_model:
         input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(
             model, input_ids, input_ids_rmpad, packed_seq_params, position_ids, pad_token_id, **thd_kwargs
+        )
+
+    if (
+        router_padding_mask is None
+        and torch.is_grad_enabled()
+        and not vision_model
+        and needs_thd_router_padding_mask(config)
+    ):
+        router_padding_mask = get_thd_padding_mask(
+            input_ids,
+            pre_process=getattr(unwrap_model(model), "pre_process", True),
+            sequence_parallel=getattr(config, "sequence_parallel", False),
+            **thd_kwargs,
         )
 
     if mtp_loss_normalization_factor is not None:
