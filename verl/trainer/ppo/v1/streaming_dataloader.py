@@ -888,8 +888,12 @@ class StreamingDataloaderAsync(StreamingDataloader):
             tq_path = os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue")
             if os.path.exists(tq_path):
                 tq.load_checkpoint(tq_path)
-                # Only a restored queue replaces the groups we were tracking.
                 self._abandoned_prompt_uids.clear()
+                # Only train prompts are reissued. A restored validation group has no caller or writer.
+                items = (tq.kv_list(partition_id="val") or {}).get("val", {})
+                uids = {key for key, tag in items.items() if tq_schema.is_prompt_tag(tag)}
+                if uids:
+                    tq.kv_clear(partition_id="val", keys=[key for key in items if tq_schema.uid_of(key) in uids])
             else:
                 logger.warning(
                     f"Skipping TransferQueue restore because {tq_path} does not exist; "
@@ -957,7 +961,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
             self._submit_batch_to_rollout(prompts, partition_id)
 
         future = asyncio.get_running_loop().create_future()
-        self._pending_sample = _SampleRequest(
+        request = _SampleRequest(
             kind=kind,
             global_steps=global_steps,
             partition_id=partition_id,
@@ -966,8 +970,33 @@ class StreamingDataloaderAsync(StreamingDataloader):
             target_count=target_count,
             prompt_uids=prompt_uids,
         )
+        self._pending_sample = request
         self._wakeup.set()
-        return await future
+        try:
+            sampleable, metrics = await future
+        except asyncio.CancelledError:
+            # The caller can be cancelled after readiness is signalled but before it resumes.
+            if not future.cancelled() and self._pending_sample is request:
+                self._abandon_cancelled_request(request)
+                self._pending_sample = None
+            raise
+
+        # Consume markers and metrics only in the waiting task, with no await before delivery.
+        self._pending_sample = None
+        if kind is _RequestKind.COUNT:
+            return None, {}, len(sampleable)
+        if kind is _RequestKind.SAMPLE:
+            batch = self.materialize_sampleable(global_steps, partition_id, sampleable, batch_size)
+            count = len(batch)
+            if partition_id == "train" and getattr(self, "max_outstanding_groups", None) is not None:
+                # Consuming the batch may have freed slots under the outstanding-group cap.
+                self._wakeup.set()
+        else:
+            batch, count = None, len(sampleable)
+        if partition_id == "train":
+            metrics = dict(self._pending_metrics)
+            self._pending_metrics.clear()
+        return batch, metrics, count
 
     def _ensure_coordinator(self) -> None:
         coordinator_error = getattr(self, "_coordinator_error", None)
@@ -1065,6 +1094,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 self._abandon_cancelled_request(request)
                 self._pending_sample = None
                 return
+            if request.future.done():
+                return  # Keep the polled snapshot stable until the waiting task resumes.
             self._serve_request(request)
             if not self._train_state_ready or request.partition_id != "train":
                 return
@@ -1079,14 +1110,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 self._cleanup_abandoned_groups()
             return
         self._refill_to_watermark()
-
-    def _finish_request(self, request: _SampleRequest, *, result=None, error: BaseException | None = None) -> None:
-        self._pending_sample = None
-        if not request.future.done():
-            if error is not None:
-                request.future.set_exception(error)
-            else:
-                request.future.set_result(result)
 
     def _serve_request(self, request: _SampleRequest) -> None:
         target = {
@@ -1104,6 +1127,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
         if request.partition_id == "train":
             _accumulate_eviction_metrics(self._pending_metrics, metrics)
 
+        if request.future.cancelled():
+            return
         if request.kind is not _RequestKind.COUNT and not ready:
             if (
                 request.partition_id == "train"
@@ -1116,31 +1141,11 @@ class StreamingDataloaderAsync(StreamingDataloader):
                     target,
                 )
                 self._clear_groups("train", sampleable)
-                self._finish_request(request, error=DataLoaderExhausted())
+                self._pending_sample = None
+                request.future.set_exception(DataLoaderExhausted())
             return
 
-        try:
-            if request.kind is _RequestKind.SAMPLE:
-                batch = self.materialize_sampleable(
-                    request.global_steps, request.partition_id, sampleable, request.batch_size
-                )
-                count = len(batch)
-            else:
-                batch, count = None, len(sampleable)
-
-            if request.kind is _RequestKind.COUNT:
-                # Counts carry no metrics; keep accrued evictions for the next sample/wait request.
-                out_metrics = {}
-            elif request.partition_id == "train":
-                out_metrics = dict(self._pending_metrics)
-                self._pending_metrics.clear()
-            else:
-                out_metrics = metrics
-        except BaseException as error:
-            self._finish_request(request, error=error)
-            return
-
-        self._finish_request(request, result=(batch, out_metrics, count))
+        request.future.set_result((sampleable, metrics))
 
     # ------------------------------------------------------------------ #
     # Async sampling hooks & watermark refill

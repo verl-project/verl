@@ -36,12 +36,28 @@ def _stub_methods(actor, **methods):
 def _async_stub():
     actor = object.__new__(StreamingDataloaderAsync)
     actor._validation_active = False
+    actor._pending_sample = None
     actor._abandoned_prompt_uids = defaultdict(set)
     return actor
 
 
-async def _advance_and_maintain_watermark(actor):
-    actor._coordinator_step()
+def _mock_partition(monkeypatch, partition, tags):
+    def clear(partition_id, keys):
+        assert partition_id == partition
+        for key in keys:
+            del tags[key]
+
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda partition_id=None: {partition: tags})
+    monkeypatch.setattr(streaming_module.tq, "kv_clear", clear)
+
+
+async def _start_request(actor, call):
+    # Drive polling explicitly so the test controls when the waiting task can resume.
+    actor._ensure_coordinator = lambda: None
+    actor._wakeup = asyncio.Event()
+    task = asyncio.create_task(call)
+    await asyncio.wait_for(actor._wakeup.wait(), timeout=1)
+    return task
 
 
 def _replay_state(*, pending=(), running=(), finished=(), failure=()):
@@ -476,19 +492,12 @@ def test_train_request_uses_one_poll_for_maintenance_and_fulfillment():
             materialize_sampleable=lambda *_args: ["trajectory-0", "trajectory-1"],
         )
         actor._refill_to_watermark = lambda: refills.append("after") or 0
-        future = asyncio.get_running_loop().create_future()
-        actor._pending_sample = streaming_module._SampleRequest(
-            kind=streaming_module._RequestKind.SAMPLE,
-            global_steps=3,
-            batch_size=2,
-            partition_id="train",
-            future=future,
-        )
+        task = await _start_request(actor, actor.sample(3, 2))
 
-        await _advance_and_maintain_watermark(actor)
+        actor._coordinator_step()
 
         assert polls == [(3, "train", 2)]
-        assert await future == (["trajectory-0", "trajectory-1"], eviction, 2)
+        assert await task == (["trajectory-0", "trajectory-1"], eviction, 2)
         assert refills == ["after"]
         assert actor._pending_sample is None
 
@@ -524,7 +533,7 @@ def test_train_eviction_refills_without_fulfilling_unready_request():
         )
         actor._pending_sample = request
 
-        await _advance_and_maintain_watermark(actor)
+        actor._coordinator_step()
 
         assert polls == [(3, "train", 1)]
         assert refills == [True]
@@ -555,20 +564,13 @@ def test_validation_request_pauses_train_inventory_maintenance():
             materialize_sampleable=lambda *_args: ["validation-trajectory"],
         )
         actor._refill_to_watermark = lambda: refills.append(True) or 0
-        future = asyncio.get_running_loop().create_future()
-        actor._pending_sample = streaming_module._SampleRequest(
-            kind=streaming_module._RequestKind.SAMPLE,
-            global_steps=5,
-            batch_size=1,
-            partition_id="val",
-            future=future,
-        )
+        task = await _start_request(actor, actor.sample(5, 1, "val"))
 
-        await _advance_and_maintain_watermark(actor)
+        actor._coordinator_step()
 
         assert polls == [(5, "val", 1)]
         assert refills == []
-        assert await future == (["validation-trajectory"], {}, 1)
+        assert await task == (["validation-trajectory"], {}, 1)
 
     asyncio.run(run())
 
@@ -591,24 +593,17 @@ def test_validation_before_load_does_not_maintain_train_inventory():
             materialize_sampleable=lambda *_args: ["validation-trajectory"],
         )
         actor._refill_to_watermark = lambda: pytest.fail("train refill must remain gated before load")
-        future = asyncio.get_running_loop().create_future()
-        actor._pending_sample = streaming_module._SampleRequest(
-            kind=streaming_module._RequestKind.SAMPLE,
-            global_steps=0,
-            batch_size=1,
-            partition_id="val",
-            future=future,
-        )
+        task = await _start_request(actor, actor.sample(0, 1, "val"))
 
-        await _advance_and_maintain_watermark(actor)
+        actor._coordinator_step()
 
         assert polls == [(0, "val", 1)]
-        assert await future == (["validation-trajectory"], {}, 1)
+        assert await task == (["validation-trajectory"], {}, 1)
 
     asyncio.run(run())
 
 
-def test_materialize_failure_completes_sample_future_with_exception():
+def test_materialize_failure_reaches_sample_caller():
     async def run():
         actor = _async_stub()
         actor._pending_sample = None
@@ -620,19 +615,12 @@ def test_materialize_failure_completes_sample_future_with_exception():
             materialize_sampleable=lambda *_args: (_ for _ in ()).throw(RuntimeError("materialize failed")),
         )
         actor._refill_to_watermark = lambda: 0
-        future = asyncio.get_running_loop().create_future()
-        actor._pending_sample = streaming_module._SampleRequest(
-            kind=streaming_module._RequestKind.SAMPLE,
-            global_steps=1,
-            batch_size=1,
-            partition_id="train",
-            future=future,
-        )
+        task = await _start_request(actor, actor.sample(1, 1))
 
-        await _advance_and_maintain_watermark(actor)
+        actor._coordinator_step()
 
         with pytest.raises(RuntimeError, match="materialize failed"):
-            await future
+            await task
         assert actor._pending_sample is None
 
     asyncio.run(run())
@@ -652,19 +640,12 @@ def test_non_consuming_count_request_uses_watermark_coordinator():
 
         _stub_methods(actor, poll_once=poll_once)
         actor._refill_to_watermark = lambda: refills.append("after") or 0
-        future = asyncio.get_running_loop().create_future()
-        actor._pending_sample = streaming_module._SampleRequest(
-            kind=streaming_module._RequestKind.COUNT,
-            global_steps=1,
-            batch_size=0,
-            partition_id="train",
-            future=future,
-        )
+        task = await _start_request(actor, actor._submit_request(streaming_module._RequestKind.COUNT, 1, "train"))
 
-        await _advance_and_maintain_watermark(actor)
+        actor._coordinator_step()
 
         assert targets == [0]
-        assert await future == (None, {}, 2)
+        assert await task == (None, {}, 2)
         assert refills == ["after"]
 
     asyncio.run(run())
@@ -693,7 +674,7 @@ def test_non_consuming_wait_request_refills_while_below_target():
             future=future,
         )
 
-        await _advance_and_maintain_watermark(actor)
+        actor._coordinator_step()
 
         assert targets == [2]
         assert refills == [True]
@@ -715,6 +696,46 @@ def _async_rpc_stub(poll_once):
     actor.poll_once = poll_once
     actor._refill_to_watermark = lambda: 0
     return actor
+
+
+@pytest.mark.parametrize("partition", ["train", "val"])
+def test_cancel_after_readiness_before_sample_resumes(monkeypatch, partition):
+    async def run():
+        actor = _async_stub()
+        actor._init_replay_state(
+            max_off_policy_threshold=None, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=60
+        )
+        eviction = {"training/off_policy/evicted_samples": 1}
+        actor._pending_metrics.update(eviction)
+        actor._submit_batch_to_rollout = lambda *_: 1
+        tags = {
+            "A": streaming_module.tq_schema.prompt_tag("finished", 4),
+            "A_0": streaming_module.tq_schema.session_tag("finished", 0),
+            "A_0_0": {"status": "success"},
+        }
+        _mock_partition(monkeypatch, partition, tags)
+        prompts = {"uid": ["A"]} if partition == "val" else None
+        task = await _start_request(actor, actor.sample(4, 1, partition, prompts))
+        ready = actor._pending_sample.future
+        actor._coordinator_step()
+        assert ready.done() and not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert actor._pending_metrics == eviction
+        if partition == "train":
+            assert set(tags) == {"A", "A_0", "A_0_0"}
+            retry = await _start_request(actor, actor.sample(4, 1))
+            actor._coordinator_step()
+            batch, metrics, count = await retry
+            assert list(batch.keys) == ["A_0_0"] and count == 1
+            assert metrics == eviction and not actor._pending_metrics
+            assert set(tags) == {"A_0_0"}
+        else:
+            actor._coordinator_step()
+            assert not tags and not actor._abandoned_prompt_uids
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("poll_before_retry", [False, True])
@@ -917,14 +938,7 @@ def test_idle_validation_cleans_late_groups_without_train_refill(monkeypatch, tr
         "A_0_0": {"status": "success"},
         "B": streaming_module.tq_schema.prompt_tag("running", 4),
     }
-    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda: {"val": tags})
-
-    def clear(partition_id, keys):
-        assert partition_id == "val"
-        for key in keys:
-            del tags[key]
-
-    monkeypatch.setattr(streaming_module.tq, "kv_clear", clear)
+    _mock_partition(monkeypatch, "val", tags)
     actor._coordinator_step()
     assert set(tags) == {"B"}
     tags["B"] = streaming_module.tq_schema.prompt_tag("failure", 4)
@@ -953,17 +967,14 @@ def test_abandoned_group_cannot_satisfy_train_request(kind):
         actor._abandoned_prompt_uids["train"].add("abandoned")
         actor._clear_groups = lambda _pid, uids: ready.difference_update(uids)
         actor.materialize_sampleable = lambda _step, _pid, uids, _size: list(uids)
-        future = asyncio.get_running_loop().create_future()
-        actor._pending_sample = streaming_module._SampleRequest(
-            kind=kind, global_steps=4, partition_id="train", future=future, batch_size=1, target_count=1
-        )
+        task = await _start_request(actor, actor._submit_request(kind, 4, "train", batch_size=1, target_count=1))
 
         actor._coordinator_step()
         assert not ready
-        assert not future.done()
+        assert not task.done()
         ready.add("fresh")
         actor._coordinator_step()
-        assert future.result() == (["fresh"] if kind is streaming_module._RequestKind.SAMPLE else None, {}, 1)
+        assert await task == (["fresh"] if kind is streaming_module._RequestKind.SAMPLE else None, {}, 1)
 
     asyncio.run(run())
 
@@ -1039,6 +1050,7 @@ def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path
     tq_loads = []
     actor.train_dataloader = SimpleNamespace(load_state_dict=loaded_states.append)
     monkeypatch.setattr(streaming_module.tq, "load_checkpoint", tq_loads.append)
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda partition_id: {})
     actor._reissue_inflight_prompts = lambda: 0
     actor._refill_to_watermark = lambda: pytest.fail("restore must leave watermark refill to the coordinator")
     actor._ensure_coordinator = lambda: None
@@ -1054,6 +1066,37 @@ def test_async_restore_loads_dataloader_and_transfer_queue(monkeypatch, tmp_path
     assert actor.global_steps == 5
     assert actor._train_state_ready is True
     assert metrics == {"streaming_dataloader/reissued_groups": 0.0}
+
+
+def test_restored_validation_groups_do_not_block_wait(monkeypatch, tmp_path):
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=2, max_off_policy_strategy="wait", sampler_kwargs={}, poll_interval=60
+    )
+    actor._load_dataloader_state = lambda *_a, **_kw: None
+    actor._ensure_coordinator = lambda: None
+    actor._reissue_inflight_prompts = lambda: 0
+    (tmp_path / "transfer_queue").mkdir()
+    tags = {}
+
+    def restore(_path):
+        tags.update(
+            {
+                "A": streaming_module.tq_schema.prompt_tag("running", 4),
+                "A_0": streaming_module.tq_schema.session_tag("running", 0),
+                "A_0_0": {"status": "success"},
+                "B": streaming_module.tq_schema.prompt_tag("pending", 4),
+                "consumed_0_0": {"status": "success"},
+            }
+        )
+
+    monkeypatch.setattr(streaming_module.tq, "load_checkpoint", restore)
+    _mock_partition(monkeypatch, "val", tags)
+    actor.load_checkpoint(str(tmp_path), global_steps=6)
+    tags["C"] = streaming_module.tq_schema.prompt_tag("finished", 6)
+    sampleable, _, ready = actor.poll_once(6, "val", 1)
+    assert ready and sampleable == {"C"}
+    assert set(tags) == {"consumed_0_0", "C"}
 
 
 def test_async_restore_skips_missing_transfer_queue_snapshot(monkeypatch, tmp_path):
