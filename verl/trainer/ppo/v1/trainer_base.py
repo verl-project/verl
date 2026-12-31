@@ -1082,6 +1082,10 @@ class PPOTrainer(ABC):
                 del_local_after_load=self.config.trainer.del_local_ckpt_after_load,
             )
 
+        kl_ctrl = getattr(self, "kl_ctrl_in_reward", None)
+        if isinstance(kl_ctrl, core_algos.AdaptiveKLController):
+            kl_ctrl.load(global_step_folder)
+
         self._resume_checkpoint_dir = global_step_folder
 
     def _save_checkpoint(self):
@@ -1139,6 +1143,10 @@ class PPOTrainer(ABC):
                 self.global_steps,
             )
         )
+
+        kl_ctrl = getattr(self, "kl_ctrl_in_reward", None)
+        if isinstance(kl_ctrl, core_algos.AdaptiveKLController):
+            kl_ctrl.save(local_global_step_folder)
 
         # write latest checkpointed iteration tracker for atomic resume
         actor_ckpt_cfg = self.config.actor_rollout_ref.actor.get("checkpoint", {})
