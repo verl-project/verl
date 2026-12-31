@@ -276,6 +276,138 @@ def test_barrier_times_out_instead_of_hanging(monkeypatch):
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+def test_abort_request_only_targets_the_external_id(parallel):
+    server = _make_server()
+    processor = server.engine.output_processor
+    parent = SimpleNamespace(request_id="target-random") if parallel else None
+    ids = ["0_target-random", "1_target-random"] if parallel else ["target-random"]
+    processor.external_req_ids = {"target": ids, "neighbor": ["target"]}
+    processor.request_states = {rid: SimpleNamespace(parent_req=parent) for rid in ids}
+    processor.request_states["target"] = SimpleNamespace(parent_req=None)
+    server.engine.abort = AsyncMock()
+    server.clear_kv_cache = AsyncMock()
+
+    result = asyncio.run(server.abort_request("target", reset_prefix_cache=False))
+
+    assert result == {"aborted": True, "request_id": "target"}
+    expected = [*ids, parent.request_id] if parallel else ids
+    server.engine.abort.assert_awaited_once_with(expected, internal=True)
+    server.clear_kv_cache.assert_not_awaited()
+    assert not server._submission_paused
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_abort_request_finishes_generate_and_releases_parent(monkeypatch, n):
+    """Use vLLM's real abort path and collector; no scheduler or model is needed."""
+    from copy import copy
+    from functools import partial
+    from inspect import signature
+
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
+    from vllm.v1.engine.parallel_sampling import ParentRequest
+
+    async def main():
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [])
+        # vLLM 0.35 renamed log_stats to collect_stats.
+        stats = "collect_stats" if "collect_stats" in signature(OutputProcessor).parameters else "log_stats"
+        processor = OutputProcessor(tokenizer=None, **{stats: False})
+        admitted = asyncio.Event()
+
+        async def add_request(request_id, prompt, params, **kwargs):
+            req = EngineCoreRequest(
+                request_id="internal",
+                external_req_id=request_id,
+                prompt_token_ids=prompt["prompt_token_ids"],
+                mm_features=None,
+                sampling_params=params,
+                pooling_params=None,
+                arrival_time=0.0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            )
+            queue = RequestOutputCollector(params.output_kind, req.request_id)
+            parent = ParentRequest(req) if params.n > 1 else None
+            for index in range(params.n):
+                child = copy(req)
+                if parent is not None:
+                    child.request_id, child.sampling_params = parent.get_child_info(index)
+                processor.add_request(child, None, parent, index, queue)
+            admitted.set()
+            return queue
+
+        engine = server.engine
+        engine.add_request = add_request
+        engine.output_processor = processor
+        engine.engine_core = SimpleNamespace(abort_requests_async=AsyncMock())
+        engine.log_requests = False
+        engine.abort = partial(vllm_async_server.AsyncLLM.abort, engine)
+        task = asyncio.create_task(server.generate([1, 2, 3], {"n": n}, "target"))
+        await asyncio.wait_for(admitted.wait(), timeout=2)
+        assert not task.done()
+        ids = list(processor.external_req_ids["target"])
+        assert len(ids) == n
+        assert set(processor.parent_requests) == ({"internal"} if n > 1 else set())
+
+        result = await server.abort_request("target", reset_prefix_cache=False)
+        assert result["aborted"]
+        output = await asyncio.wait_for(task, timeout=2)
+        assert output.stop_reason == "aborted"
+        assert not processor.parent_requests
+        assert not processor.request_states and not processor.external_req_ids
+        engine.engine_core.abort_requests_async.assert_awaited_once_with(ids)
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("failure", [None, "abort", "reset"])
+def test_abort_request_reports_cache_failure_separately(failure):
+    server = _make_server()
+    processor = server.engine.output_processor
+    processor.external_req_ids = {"r": ["r-1", "r-2"]}
+    processor.request_states = {rid: SimpleNamespace(parent_req=None) for rid in processor.external_req_ids["r"]}
+    server.engine.abort = AsyncMock(side_effect=RuntimeError("engine failed") if failure == "abort" else None)
+    server.clear_kv_cache = AsyncMock(side_effect=RuntimeError("cache failed") if failure == "reset" else None)
+
+    result = asyncio.run(server.abort_request("r"))
+
+    server.engine.abort.assert_awaited_once_with(["r-1", "r-2"], internal=True)
+    assert server.clear_kv_cache.await_count == int(failure != "abort")
+    assert result["aborted"] == (failure != "abort")
+    if failure == "reset":
+        assert result["cache_reset_error"] == "cache failed"
+    elif failure == "abort":
+        assert result["error"] == "engine failed"
+    else:
+        assert result == {"aborted": True, "request_id": "r"}
+
+
+@pytest.mark.parametrize("node_rank", [0, 1])
+def test_abort_request_unknown_or_headless_is_a_noop(node_rank):
+    server = _make_server(node_rank=node_rank)
+    server.engine.output_processor.external_req_ids = {}
+    server.engine.abort = AsyncMock()
+    server.clear_kv_cache = AsyncMock()
+    if node_rank:
+        del server.engine
+    assert not asyncio.run(server.abort_request("gone"))["aborted"]
+    server.clear_kv_cache.assert_not_awaited()
+    if not node_rank:
+        server.engine.abort.assert_not_awaited()
+
+
+def test_replica_abort_request_preserves_engine_error():
+    replica = object.__new__(vllm_async_server.vLLMReplica)
+    failure = {"aborted": False, "request_id": "r", "error": "engine failed"}
+    replica.servers = [
+        SimpleNamespace(abort_request=SimpleNamespace(remote=AsyncMock(return_value=result)))
+        for result in [{"aborted": False, "request_id": "r"}, failure]
+    ]
+    assert asyncio.run(replica.abort_request("r")) == failure
+
+
 def test_abort_all_requests_abort_only_leaves_admission_open():
     async def main():
         server = _make_server()
