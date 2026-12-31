@@ -133,13 +133,42 @@ def _worker(rank, world_size, init_method, max_token_len, use_same_dp, min_mb):
     dist.destroy_process_group()
 
 
-def _constraint_error_worker(rank, world_size, init_method, scenario):
+def _constraint_error_worker(rank, world_size, init_method):
     import verl.utils.tensor.seqlen_balancing as seqlen_balancing
 
     dist.init_process_group(backend="gloo", init_method=init_method, world_size=world_size, rank=rank)
     seqlen_balancing.get_device_name = lambda: "cpu"
 
-    if scenario == "oversized_group":
+    try:
+        scenarios = (
+            "long_sequence",
+            "incomplete_group",
+            "empty_batch",
+            "oversized_group",
+            "padded_group",
+            "insufficient_groups",
+        )
+        for scenario in scenarios:
+            _check_constraint_error(rank, scenario)
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _check_constraint_error(rank, scenario):
+    if scenario == "long_sequence":
+        seq_lens = [11, 1] if rank == 0 else [4, 1]
+        force_group_size = 1
+        expected_error = "sequence length"
+    elif scenario == "incomplete_group":
+        seq_lens = [2, 1] if rank == 0 else [2, 1, 1]
+        force_group_size = 2
+        expected_error = "divisible by force_group_size"
+    elif scenario == "empty_batch":
+        seq_lens = [] if rank == 0 else [4, 1]
+        force_group_size = 1
+        expected_error = "Batch size 0"
+    elif scenario == "oversized_group":
         seq_lens = [6, 6, 1, 1] if rank == 0 else [4, 4, 1, 1]
         force_group_size = 2
         expected_error = "forced group exceeds max_token_len"
@@ -152,7 +181,7 @@ def _constraint_error_worker(rank, world_size, init_method, scenario):
         force_group_size = 1
         expected_error = "same micro-batch count across DP ranks"
 
-    max_seq_len = max(seq_lens)
+    max_seq_len = max(seq_lens, default=0)
     attention_mask = torch.zeros((len(seq_lens), max_seq_len), dtype=torch.long)
     for i, seq_len in enumerate(seq_lens):
         attention_mask[i, :seq_len] = 1
@@ -161,7 +190,7 @@ def _constraint_error_worker(rank, world_size, init_method, scenario):
     ).batch
 
     try:
-        seqlen_balancing.rearrange_micro_batches(
+        rearrange_micro_batches(
             batch,
             max_token_len=10,
             dp_group=dist.group.WORLD,
@@ -173,9 +202,6 @@ def _constraint_error_worker(rank, world_size, init_method, scenario):
         assert expected_error in str(error)
     else:
         raise AssertionError("Expected a synchronized ValueError")
-
-    dist.barrier()
-    dist.destroy_process_group()
 
 
 def test_dataproto_split_uneven():
@@ -257,15 +283,8 @@ def test_seqlen_balancing_distributed_params(tmp_path):
 
 def test_seqlen_balancing_distributed_constraint_errors(tmp_path):
     world_size = 2
-    for scenario in ("oversized_group", "padded_group", "insufficient_groups"):
-        init_file = tmp_path / f"dist_init_{scenario}"
-        init_file.write_text("")
-        mp.spawn(
-            _constraint_error_worker,
-            args=(world_size, f"file://{init_file}", scenario),
-            nprocs=world_size,
-            join=True,
-        )
+    init_file = tmp_path / "dist_init_constraints"
+    mp.spawn(_constraint_error_worker, args=(world_size, f"file://{init_file}"), nprocs=world_size, join=True)
 
 
 def test_group_balanced_partitions():

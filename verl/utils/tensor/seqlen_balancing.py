@@ -433,14 +433,13 @@ def rearrange_micro_batches(
     input_ids = batch["input_ids"]
     if input_ids.is_nested:
         seq_len_effective: torch.Tensor = input_ids.offsets().diff()
-        max_seq_len = max(seq_len_effective)
+        max_seq_len = seq_len_effective.max().item() if len(seq_len_effective) else 0
     else:
         max_seq_len = batch["attention_mask"].shape[-1]
         seq_len_effective: torch.Tensor = batch["attention_mask"].sum(dim=1)
 
-    assert max_token_len >= max_seq_len, (
-        f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
-    )
+    # Validate the unaligned sequence width against the original budget.
+    sequence_budget = max_token_len
     if sequence_length_alignment <= 0 or batch_length_alignment <= 0:
         raise ValueError("Token alignments must be positive")
     if sequence_length_alignment != 1:
@@ -450,11 +449,8 @@ def rearrange_micro_batches(
     if max_token_len == 0:
         raise ValueError("max_token_len must accommodate at least one batch_length_alignment")
 
-    # Validate force_group_size
     batch_size = len(seq_len_effective)
-    assert batch_size % force_group_size == 0, (
-        f"Batch size {batch_size} must be divisible by force_group_size {force_group_size}"
-    )
+    invalid_batch_size = batch_size if batch_size == 0 or batch_size % force_group_size else -1
 
     total_seqlen = seq_len_effective.sum().item()
     # NOTE: num_microbatches <= batch_size, so take the min of this two.
@@ -466,9 +462,19 @@ def rearrange_micro_batches(
         num_micro_batches = max(min_num_micro_batch, num_micro_batches)
     sync_micro_batch_count = dist.is_initialized() and same_micro_num_in_dp and dp_group is not None
     if sync_micro_batch_count:
-        num_micro_batches = torch.tensor([num_micro_batches], device=get_device_name())
-        dist.all_reduce(num_micro_batches, op=dist.ReduceOp.MAX, group=dp_group)
-        num_micro_batches = num_micro_batches.cpu().item()
+        # A rank-local error before this collective would strand peers. Agree on
+        # invalid inputs along with the count, before reshaping any forced groups.
+        summary = torch.tensor(
+            [num_micro_batches, max_seq_len, invalid_batch_size], dtype=torch.long, device=get_device_name()
+        )
+        dist.all_reduce(summary, op=dist.ReduceOp.MAX, group=dp_group)
+        num_micro_batches, max_seq_len, invalid_batch_size = summary.tolist()
+    if max_seq_len > sequence_budget:
+        raise ValueError(f"Maximum sequence length {max_seq_len} exceeds max_token_len {sequence_budget}")
+    if invalid_batch_size >= 0:
+        raise ValueError(
+            f"Batch size {invalid_batch_size} must be positive and divisible by force_group_size {force_group_size}"
+        )
     if num_batches_divided_by is not None:
         num_micro_batches = roundup_divisible(num_micro_batches, num_batches_divided_by)
 
