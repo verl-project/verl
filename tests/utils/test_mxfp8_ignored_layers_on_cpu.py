@@ -138,4 +138,3 @@ def test_sglang_keeps_dense_mxfp8_when_linear_group_is_present(monkeypatch):
     config = build_compressed_tensors_config(linear="MXFP8", moe="MXFP8", ignore=[], config_file=None)
     native = prepare_sglang_quantization(config, [], {})
     assert native["quant_method"] == "mxfp8"
-
