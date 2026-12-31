@@ -54,7 +54,7 @@ class DAPORewardManager(RewardManagerBase):
         data_item = data[0]
         response_ids = data_item.batch["responses"]
         response_length = response_ids.shape[-1]
-        valid_response_length = data_item.batch["attention_mask"][-response_length:].sum()
+        valid_response_length = int(data_item.batch["attention_mask"][-response_length:].sum().item())
         valid_response_ids = response_ids[:valid_response_length]
 
         data_source = data_item.non_tensor_batch["data_source"]
@@ -110,7 +110,8 @@ class DAPORewardManager(RewardManagerBase):
             expected_len = self.max_resp_len - overlong_buffer_len
             exceed_len = valid_response_length - expected_len
             overlong_penalty_factor = self.overlong_buffer_cfg.penalty_factor
-            overlong_reward = min(-exceed_len / overlong_buffer_len * overlong_penalty_factor, 0)
+            raw_overlong_reward = -exceed_len / overlong_buffer_len * overlong_penalty_factor
+            overlong_reward = float(raw_overlong_reward) if raw_overlong_reward < 0 else 0.0
             reward += overlong_reward
             if self.overlong_buffer_cfg.log:
                 reward_extra_info["overlong_reward"] = overlong_reward
