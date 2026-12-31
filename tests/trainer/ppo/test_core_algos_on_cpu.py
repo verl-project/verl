@@ -388,16 +388,16 @@ class TestAdaptiveKLController(unittest.TestCase):
         # multiplier used to go negative and reverse the KL penalty.
         ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
         ctrl.update(current_kl=0.0, n_steps=4096)
-        self.assertAlmostEqual(ctrl.value, 0.0008)
+        self.assertAlmostEqual(ctrl.value, 0.00001)
 
     def test_large_n_steps_does_not_zero_coefficient(self):
         # n_steps == 5 * horizon used to zero the coefficient, after
         # which it could never recover.
         ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
         ctrl.update(current_kl=0.0, n_steps=2560)
-        self.assertAlmostEqual(ctrl.value, 0.0008)
+        self.assertAlmostEqual(ctrl.value, 0.00001)
         ctrl.update(current_kl=0.2, n_steps=2560)
-        self.assertGreater(ctrl.value, 0.0008)
+        self.assertGreater(ctrl.value, 0.00001)
 
     def test_large_n_steps_high_kl_unchanged(self):
         # A positive multiplier is preserved exactly, including growth
@@ -413,13 +413,25 @@ class TestAdaptiveKLController(unittest.TestCase):
         ctrl.update(current_kl=0.0, n_steps=2048)
         self.assertAlmostEqual(ctrl.value, 0.0002)
 
-    def test_smaller_error_crossing_zero_falls_back(self):
+    def test_smaller_error_crossing_zero_is_clamped(self):
         # proportional_error is -0.1 here, so the original multiplier
-        # at n_steps == 12 * horizon is -0.2. The fallback is one
-        # horizon worth of adjustment, a multiplier of 0.9.
+        # at n_steps == 12 * horizon is -0.2. It is clamped to the
+        # 0.01 floor.
         ctrl = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
         ctrl.update(current_kl=0.09, n_steps=6144)
-        self.assertAlmostEqual(ctrl.value, 0.0009)
+        self.assertAlmostEqual(ctrl.value, 0.00001)
+
+    def test_coefficient_monotonic_in_n_steps_at_low_kl(self):
+        # More steps at low KL must not increase the coefficient.
+        # n_steps=2500 gives a multiplier of about 0.023, and
+        # n_steps=2560 would give zero without the clamp, so the
+        # clamped result must be no larger, with no jump back up.
+        before = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        before.update(current_kl=0.0, n_steps=2500)
+        after = AdaptiveKLController(init_kl_coef=0.001, target_kl=0.1, horizon=512)
+        after.update(current_kl=0.0, n_steps=2560)
+        self.assertLessEqual(after.value, before.value)
+        self.assertGreater(after.value, 0.0)
 
     def test_n_steps_within_horizon_unchanged(self):
         # Behavior is identical to the original formula when
