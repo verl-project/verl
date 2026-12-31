@@ -363,6 +363,37 @@ def compute_grpo_outcome_advantage(
     return scores, scores
 
 
+@torch.no_grad()
+def apply_hadw_reweighting(
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    p_hist: torch.Tensor,
+    p_curr: torch.Tensor,
+    *,
+    alpha: float = 0.9,
+    w_min: float = 0.5,
+    w_max: float = 2.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply HA-DW (arXiv:2601.08521, eqs. 17–19) with a clipped, per-prompt EMA anchor.
+
+    Pass rates are vectors with one entry per sequence. The weight uses the *prior*
+    anchor. Return a fresh tensor and the proposed next anchors so callers can
+    update history once per prompt and exclude replayed observations.
+    """
+    if not 0 <= alpha <= 1 or not 0 < w_min <= w_max or not np.isfinite(w_max):
+        raise ValueError("HA-DW requires 0 <= alpha <= 1 and finite 0 < w_min <= w_max")
+    if response_mask.shape != advantages.shape or p_hist.shape != p_curr.shape or p_hist.shape != advantages.shape[:1]:
+        raise ValueError("HA-DW requires aligned advantages and masks and one pair of pass rates per sequence")
+    prior = p_hist.to(device=advantages.device, dtype=torch.float32)
+    current = p_curr.to(device=advantages.device, dtype=torch.float32)
+    if not ((prior >= 0) & (prior <= 1) & (current >= 0) & (current <= 1)).all():
+        raise ValueError("HA-DW pass rates must be in [0, 1]")
+    delta = (prior - current).view(-1, *([1] * (advantages.ndim - 1)))
+    weights = (advantages.sign() * delta).exp().clamp(min=w_min, max=w_max)
+    weighted = (advantages * weights.to(advantages.dtype)).masked_fill(~response_mask.bool(), 0.0)
+    return weighted, torch.lerp(prior, current, 1 - alpha)
+
+
 @register_adv_est(AdvantageEstimator.GRPO_VECTORIZED)
 def compute_grpo_vectorized_outcome_advantage(
     token_level_rewards: torch.Tensor,

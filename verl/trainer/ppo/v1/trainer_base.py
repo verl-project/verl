@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import collections.abc
+import hashlib
 import json
 import logging
 import math
@@ -64,6 +65,7 @@ from verl.trainer.ppo.metric_utils import (
     process_validation_metrics,
 )
 from verl.trainer.ppo.padding_utils import SYNTHETIC_PADDING_SEQ_LEN, append_padding_samples
+from verl.trainer.ppo.popo_buffer import POPOBuffer
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
 from verl.trainer.ppo.trainer_utils import apply_kl_penalty, compute_spec_decode_metrics
 from verl.trainer.ppo.utils import (
@@ -112,6 +114,19 @@ from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
 
 
+def _group_outcomes(keys: list[str], rm_scores: torch.Tensor):
+    """Keep every trajectory, but count only the final outcome of each GRPO session."""
+    groups = defaultdict(list)
+    for row, key in enumerate(keys):
+        uid, session, index = tq_schema.parse_trajectory_key(key)
+        groups[uid].append((session, index, row))
+    scores = rm_scores.unbind()
+    for uid, entries in groups.items():
+        entries.sort()
+        final = {session: row for session, _, row in entries}
+        yield uid, [row for _, _, row in entries], [scores[row].sum().item() for row in final.values()]
+
+
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
     params.pop("topk_log_probs", None)
     params["top_p"] = 1.0
@@ -139,6 +154,9 @@ class PPOTrainer(ABC):
         config: DictConfig from yaml config file.
     """
 
+    popo_buffer: POPOBuffer | None = None
+    hadw_history: dict[bytes, float] | None = None
+
     def __init__(self, config: DictConfig):
         self.config = config
         self.checkpoint_callback = build_checkpoint_callback(config)
@@ -147,6 +165,17 @@ class PPOTrainer(ABC):
         self.use_teacher_policy = need_teacher_policy(self.config)
         if self.config.algorithm.use_kl_in_reward:
             self.kl_ctrl_in_reward = core_algos.get_kl_controller(self.config.algorithm.kl_ctrl)
+
+        popo = config.trainer.v1.get("popo", {})
+        hadw = config.trainer.v1.get("hadw", {})
+        if popo.get("enable", False) or hadw.get("enable", False):
+            if config.algorithm.adv_estimator != core_algos.AdvantageEstimator.GRPO:
+                raise ValueError("V1 POPO and HA-DW require algorithm.adv_estimator=grpo")
+        if popo.get("enable", False):
+            self.popo_buffer = POPOBuffer(popo.capacity, popo.max_staleness)
+            self.popo_rng = np.random.default_rng(popo.seed)
+        if hadw.get("enable", False):
+            self.hadw_history = {}
 
         self.trainer_mode = self.config.trainer.v1.trainer_mode
         self.parameter_sync_step = self.config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
@@ -730,6 +759,9 @@ class PPOTrainer(ABC):
         if self.reward_loop_manager.reward_loop_worker_handles is None:
             with marked_timer("reward", timing_raw, color="yellow"):
                 batch = self._compute_reward_colocate(batch, metrics=metrics)
+
+        if self.popo_buffer is not None:
+            batch = self._replay_popo(batch, metrics)
 
         # Keep the real trajectory order throughout the step. Each RPC plans its own view.
         # 3. compute old_log_prob
@@ -1842,6 +1874,51 @@ class PPOTrainer(ABC):
                 append_to_dict(output, train(dispatch_batch)["metrics"])
         return output
 
+    def _replay_popo(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
+        """Replace ineffective groups before scoring, without changing the rollout sampler."""
+        version = self.global_steps - 1
+        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id)
+        groups = list(_group_outcomes(batch.keys, data["rm_scores"]))
+        ineffective = [rows for _, rows, rewards in groups if min(rewards) == max(rewards)]
+        replay = self.popo_buffer.sample_groups(len(ineffective), version, self.popo_rng)
+
+        # Snapshot fresh rollouts before old/ref log-probs, advantages or rejection masks are written.
+        for uid, rows, rewards in groups:
+            if min(rewards) == max(rewards):
+                continue
+            tags = [batch.tags[row].copy() for row in rows]
+            oldest = min(tag["min_global_steps"] for tag in tags)
+            if version - oldest > self.popo_buffer.max_staleness:
+                continue
+            keys = [batch.keys[row] for row in rows]
+            fields = tu.index_select_tensor_dict(data, rows)
+            self.popo_buffer.add_group(uid, (keys, tags, fields), rewards, oldest)
+
+        metrics.update({f"popo/{name}": value for name, value in self.popo_buffer.stats(version).items()})
+        metrics["popo/replayed_groups"] = len(replay)
+        metrics["popo/batch_effective_group_ratio"] = (len(groups) - len(ineffective) + len(replay)) / len(groups)
+        if not replay:
+            return batch
+
+        # Separate local triggers can reuse the same snapshot before the trainer clears this step.
+        dropped = {row for rows in ineffective[: len(replay)] for row in rows}
+        keys = [key for row, key in enumerate(batch.keys) if row not in dropped]
+        tags = [tag for row, tag in enumerate(batch.tags) if row not in dropped]
+        for rows, group in zip(ineffective, replay, strict=False):
+            uid = "popo-" + tq_schema.uid_of(batch.keys[rows[0]])
+            source_keys, source_tags, snapshot = group.trajectories
+            replay_keys = [
+                tq_schema.trajectory_key(uid, *tq_schema.parse_trajectory_key(key)[1:]) for key in source_keys
+            ]
+            replay_tags = [dict(tag, popo_replay=True) for tag in source_tags]
+            fields = snapshot.copy()
+            tu.assign_non_tensor_stack(fields, "uid", [uid] * len(replay_keys))
+            tq.kv_batch_put(keys=replay_keys, partition_id=batch.partition_id, fields=fields, tags=replay_tags)
+            keys.extend(replay_keys)
+            tags.extend(replay_tags)
+        tq.kv_clear(keys=[batch.keys[row] for row in dropped], partition_id=batch.partition_id)
+        return KVBatchMeta(keys=keys, tags=tags, partition_id=batch.partition_id, extra_info=batch.extra_info)
+
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the old log prob of the batch."""
         # Operating Mode Selection:
@@ -1974,9 +2051,37 @@ class PPOTrainer(ABC):
 
         return batch
 
+    def _apply_hadw(self, batch: KVBatchMeta, data: DataProto, prompts: torch.Tensor) -> None:
+        """Anchor on the initial prompt tokens because V1 assigns new UUIDs on every visit."""
+        config = self.config.trainer.v1.hadw
+        prior = torch.empty(len(batch))
+        current = torch.empty_like(prior)
+        fresh = defaultdict(list)
+        prompt_rows = prompts.unbind()
+        for _, rows, rewards in _group_outcomes(batch.keys, data.batch["rm_scores"]):
+            key = hashlib.sha256(prompt_rows[rows[0]].numpy().tobytes()).digest()
+            prior[rows] = self.hadw_history.get(key, 0.5)
+            current[rows] = sum(reward > 0 for reward in rewards) / len(rewards)
+            if not batch.tags[rows[0]].get("popo_replay", False):
+                fresh[key].append(rows[0])
+
+        data.batch["advantages"], updated = core_algos.apply_hadw_reweighting(
+            data.batch["advantages"],
+            data.batch["response_mask"],
+            prior,
+            current,
+            alpha=config.alpha,
+            w_min=config.w_min,
+            w_max=config.w_max,
+        )
+        for key, rows in fresh.items():
+            self.hadw_history[key] = updated[rows].mean().item()
+
     def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the advantage of the batch."""
         fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob"]
+        if self.hadw_history is not None:
+            fields.append("prompts")
         if self.use_critic:
             fields.append("values")
         extra_fields = self.config.algorithm.get("adv_extra_fields", [])
@@ -1993,6 +2098,8 @@ class PPOTrainer(ABC):
             non_tensor_batch[name] = np.fromiter(values, dtype=object)
 
         response_mask = data["response_mask"]
+        if self.hadw_history is not None:
+            prompts = data.pop("prompts")
         data = DataProto(batch=data.to_padded_tensor(), non_tensor_batch=non_tensor_batch)
         data.batch["token_level_scores"] = data.batch["rm_scores"]
         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
@@ -2029,6 +2136,9 @@ class PPOTrainer(ABC):
             norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
             config=self.config.algorithm,
         )
+
+        if self.hadw_history is not None:
+            self._apply_hadw(batch, data, prompts)
 
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]

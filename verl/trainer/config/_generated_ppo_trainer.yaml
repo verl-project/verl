@@ -1020,6 +1020,16 @@ trainer:
   v1:
     mini_batch_mode: fixed_trajectory
     trainer_mode: sync
+    popo:
+      enable: false
+      capacity: 128
+      max_staleness: 2
+      seed: 0
+    hadw:
+      enable: false
+      alpha: 0.9
+      w_min: 0.5
+      w_max: 2.0
     sync: {}
     colocate_async:
       watermark_batches: 2

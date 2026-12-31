@@ -285,6 +285,20 @@ trainer:
     # Trainer mode: "sync", "colocate_async", "separate_async"
     trainer_mode: sync
 
+    # Replace zero-variance GRPO groups with complete, previously scored rollouts.
+    popo:
+      enable: false
+      capacity: 128
+      max_staleness: 2
+      seed: 0
+
+    # Reweight GRPO advantages using a per-prompt EMA of binary pass rates.
+    hadw:
+      enable: false
+      alpha: 0.9
+      w_min: 0.5
+      w_max: 2.0
+
     # Synchronous PPO trainer
     sync: {}
 
