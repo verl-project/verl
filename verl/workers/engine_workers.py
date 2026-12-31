@@ -20,6 +20,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
 from itertools import chain
+from numbers import Real
 from typing import Optional
 
 import psutil
@@ -377,12 +378,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 metrics = {}
                 for output_metrics in update_metrics:
                     for key, value in output_metrics.items():
-                        if isinstance(value, list):
-                            output_metrics[key] = (
-                                Metric.aggregate_dp(value)
-                                if isinstance(value[0], Metric)
-                                else list(chain.from_iterable(value))
-                            )
+                        if not isinstance(value, list) or not value:
+                            continue
+                        if isinstance(value[0], Metric):
+                            output_metrics[key] = Metric.aggregate_dp(value)
+                        elif not all(isinstance(x, Real) or (torch.is_tensor(x) and x.ndim == 0) for x in value):
+                            # Gathered singletons are already flat; only flatten per-rank micro-batches.
+                            output_metrics[key] = list(chain.from_iterable(value))
                     append_to_dict(metrics, output_metrics)
 
                 output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
