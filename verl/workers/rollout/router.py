@@ -27,6 +27,8 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 DEFAULT_ROUTING_CACHE_SIZE = 10000
+# A direct scan is cheaper for small pools, particularly with frequent sticky hits.
+_LOAD_INDEX_MIN_SERVERS = 128
 
 
 class RequestLoadBalancer(Protocol):
@@ -130,6 +132,40 @@ class RequestLoadBalancer(Protocol):
         ...
 
 
+class _LoadBuckets:
+    """Group servers by load and reconcile changed counts only on a non-sticky pick."""
+
+    def __init__(self, counts: dict[str, int]):
+        self.by_load: dict[int, list[str]] = {}
+        self.positions: dict[str, tuple[int, int]] = {}
+        self.changed: set[str] = set()
+        for sid, count in counts.items():
+            self._insert(sid, count)
+
+    def _insert(self, sid: str, count: int) -> None:
+        bucket = self.by_load.setdefault(count, [])
+        self.positions[sid] = count, len(bucket)
+        bucket.append(sid)
+
+    def choose(self, counts: dict[str, int]) -> str:
+        """Sample uniformly from the lowest nonempty load level."""
+        while self.changed:
+            sid = self.changed.pop()
+            old, slot = self.positions[sid]
+            if old == counts[sid]:
+                continue
+            # Fill the hole with the last ID to keep removal constant time.
+            bucket = self.by_load[old]
+            last = bucket.pop()
+            if slot < len(bucket):
+                bucket[slot] = last
+                self.positions[last] = old, slot
+            if not bucket:
+                del self.by_load[old]
+            self._insert(sid, counts[sid])
+        return random.choice(self.by_load[min(self.by_load)])
+
+
 class GlobalRequestLoadBalancer:
     """Global sticky-session + in-flight load balancer shared by all AgentLoopWorkers.
 
@@ -146,7 +182,9 @@ class GlobalRequestLoadBalancer:
     - **Sticky Session**: Uses LRUCache to map request_id → server_id, ensuring
       multi-turn conversations route to the same server.
     - **Least-loaded Selection**: When no sticky session exists, selects the
-      server with the fewest in-flight requests.
+      server with the fewest in-flight requests. Large pools group servers
+      by load and refresh only changed entries before a non-sticky pick.
+      Ties remain uniform, but their order can change as servers move.
     - **Deterministic Routing**: When ``full_determinism=True``, routes every
       request by ``hash(request_id) % len(servers)`` over the full pool so the
       same request always routes to the same replica across runs.
@@ -167,6 +205,7 @@ class GlobalRequestLoadBalancer:
         self._inflight_requests: dict[str, int] = {sid: 0 for sid in servers}
         self._request_id_to_server: LRUCache = LRUCache(maxsize=max_cache_size)
         self._full_determinism = full_determinism
+        self._load_buckets: _LoadBuckets | None = None
 
     def acquire_server(self, request_id: str) -> tuple[str, ray.actor.ActorHandle]:
         """Acquire a server for the given request (sticky + least-loaded).
@@ -183,6 +222,8 @@ class GlobalRequestLoadBalancer:
             # Check if server is still in the active pool
             if server_id in self._inflight_requests:
                 self._inflight_requests[server_id] += 1
+                if self._load_buckets is not None:
+                    self._load_buckets.changed.add(server_id)
                 return server_id, self._servers[server_id]
             # Server was removed, clear stale cache entry and re-select
             del self._request_id_to_server[request_id]
@@ -196,12 +237,18 @@ class GlobalRequestLoadBalancer:
             # across runs. Least-loaded selection depends on async arrival timing,
             # which varies run-to-run, so it is bypassed entirely here.
             server_id = list(self._servers)[hash(request_id) % len(self._servers)]
-        else:
+        elif len(self._inflight_requests) < _LOAD_INDEX_MIN_SERVERS:
             min_count = min(self._inflight_requests.values())
             candidates = [sid for sid, count in self._inflight_requests.items() if count == min_count]
             server_id = random.choice(candidates)
+        else:
+            if self._load_buckets is None:
+                self._load_buckets = _LoadBuckets(self._inflight_requests)
+            server_id = self._load_buckets.choose(self._inflight_requests)
         self._request_id_to_server[request_id] = server_id
         self._inflight_requests[server_id] += 1
+        if self._load_buckets is not None:
+            self._load_buckets.changed.add(server_id)
         return server_id, self._servers[server_id]
 
     def release_server(self, server_id: str, request_id: str | None = None) -> None:
@@ -216,6 +263,8 @@ class GlobalRequestLoadBalancer:
             return
         if self._inflight_requests[server_id] > 0:
             self._inflight_requests[server_id] -= 1
+            if self._load_buckets is not None:
+                self._load_buckets.changed.add(server_id)
 
     def require_acquire_fields(self) -> list[str]:
         """Sticky + least-inflight routing keys on ``request_id`` alone."""
@@ -235,6 +284,7 @@ class GlobalRequestLoadBalancer:
             servers: Dict mapping server_id → actor_handle for all servers
                 to register.
         """
+        self._load_buckets = None
         for sid, handle in servers.items():
             self._inflight_requests[sid] = 0
             self._servers[sid] = handle
@@ -248,6 +298,7 @@ class GlobalRequestLoadBalancer:
         Args:
             server_ids: List of server identifiers to remove.
         """
+        self._load_buckets = None
         for sid in server_ids:
             self._inflight_requests.pop(sid, None)
             self._servers.pop(sid, None)
