@@ -475,6 +475,7 @@ class TestHttpServerEngineAdapter:
                 serialized_named_tensors=[b"tensor1", b"tensor2"],
                 load_format="safetensors",
                 flush_cache=True,
+                abort_all_requests=True,
             )
             result = adapter.update_weights_from_tensor(req)
 
@@ -489,6 +490,7 @@ class TestHttpServerEngineAdapter:
                     "serialized_named_tensors": [expected_b64_1, expected_b64_2],
                     "load_format": "safetensors",
                     "flush_cache": True,
+                    "abort_all_requests": True,
                 },
             )
 
@@ -518,6 +520,7 @@ class TestHttpServerEngineAdapter:
                     "serialized_named_tensors": [],
                     "load_format": "safetensors",
                     "flush_cache": True,
+                    "abort_all_requests": False,
                 },
             )
 
@@ -547,6 +550,7 @@ class TestHttpServerEngineAdapter:
                     "serialized_named_tensors": [],
                     "load_format": "safetensors",
                     "flush_cache": True,
+                    "abort_all_requests": False,
                 },
             )
 

@@ -60,11 +60,17 @@ def prefix_cache_salting_enabled(config: Any) -> bool:
 def prefix_cache_salt(config: RolloutConfig, global_steps: Optional[int]) -> Optional[str]:
     """Engine cache_salt for a request served by weights of ``global_steps``.
 
-    None unless prefix-cache salting is active (via ``external_kv_cache_invalidation="salt"``
-    or ``prefix_cache_salt.enable=True``). The server computes the salt after its pause gate, so a
-    request parked across a weight update is salted with the weights it actually runs on.
+    None unless prefix-cache salting is active (via ``external_kv_cache_invalidation="salt"``,
+    ``prefix_cache_salt.enable=True``, or ``preserve_kv_cache=True`` with ``prefix_cache_mode="versioned"``).
+    The server computes the salt after its pause gate, so a request parked across a weight update
+    is salted with the weights it actually runs on.
     """
-    if not prefix_cache_salting_enabled(config):
+    versioned = bool(
+        getattr(config, "preserve_kv_cache", False)
+        and getattr(config, "enable_prefix_caching", True)
+        and getattr(config, "prefix_cache_mode", "versioned") == "versioned"
+    )
+    if not prefix_cache_salting_enabled(config) and not versioned:
         return None
     # Set by RolloutReplica; without it, salts from different runs would collide in a shared store.
     assert config.prefix_cache_namespace, "prefix_cache_namespace is unset; servers must be launched by RolloutReplica"
@@ -557,6 +563,15 @@ class RolloutReplica(ABC):
             *[server.abort_all_requests.remote(reject_request=reject_request) for server in self.servers]
         )
 
+    @property
+    def supports_preserved_weight_updates(self) -> bool:
+        """Whether this replica can pause in place and keep KV across weight updates."""
+        return False
+
+    async def pause_generation(self):
+        """Pause generation in place without aborting requests or releasing KV cache."""
+        await asyncio.gather(*[server.pause_generation.remote() for server in self.servers])
+
     async def resume_generation(self):
         """Resume generation on all servers after abort_all_requests."""
         await asyncio.gather(*[server.resume_generation.remote() for server in self.servers])
@@ -615,6 +630,9 @@ class RolloutPoolTargets:
     supports_direct_sharded_p2p: bool = False
     """Whether every replica in the pool supports direct server-driven sharded_p2p weight sync."""
 
+    preserve_kv_cache: bool = False
+    """Whether every replica can keep in-flight requests and KV alive during a full weight update."""
+
     async def wake_up(self, *, tags: list[str] | None = None) -> None:
         """Wake engines that release memory between updates (e.g. vLLM native IPC tags)."""
         if self.wake_server_handles:
@@ -660,6 +678,7 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
     wake_server_handles: list[ActorHandle] = []
     requires_global_steps = False
     supports_direct_sharded_p2p = bool(replicas)
+    preserve_kv_cache = bool(replicas)
     for replica in replicas:
         worker_handles.extend(replica.workers)
         # Ordinary replicas expose one transfer target (their first server); backends with
@@ -675,9 +694,21 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
             replica_world_sizes.append(world_size)
             if free_cache_engine:
                 wake_server_handles.append(handle)
-        requires_global_steps |= prefix_cache_salting_enabled(replica.config)
+        config = replica.config
+        versioned = bool(
+            getattr(config, "preserve_kv_cache", False)
+            and getattr(config, "prefix_cache_mode", "versioned") == "versioned"
+            and getattr(config, "enable_prefix_caching", True)
+        )
+        requires_global_steps |= prefix_cache_salting_enabled(config) or versioned
         supports_direct_sharded_p2p &= bool(
             replica.supports_direct_sharded_p2p() if hasattr(replica, "supports_direct_sharded_p2p") else False
+        )
+        preserve_kv_cache &= (
+            getattr(config, "preserve_kv_cache", False)
+            and getattr(replica, "rollout_mode", None) == RolloutMode.STANDALONE
+            and not getattr(getattr(config, "disaggregation", None), "enabled", False)
+            and bool(getattr(replica, "supports_preserved_weight_updates", False))
         )
     return RolloutPoolTargets(
         worker_handles=worker_handles,
@@ -686,6 +717,7 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
         wake_server_handles=wake_server_handles,
         requires_global_steps=requires_global_steps,
         supports_direct_sharded_p2p=supports_direct_sharded_p2p,
+        preserve_kv_cache=preserve_kv_cache,
     )
 
 
