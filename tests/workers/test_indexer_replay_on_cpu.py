@@ -15,6 +15,7 @@
 """CPU tests for the AuxOutput wire format and the V1 actor call boundary."""
 
 import json
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -124,6 +125,9 @@ def test_companion_codec_golden_vector(replay, algo, checksum):
     np.testing.assert_array_equal(
         replay.decode_indexer_topk(memoryview(payload), token_slice=slice(1, 2)), expected[:, 1:2]
     )
+    consumer = replay.IndexerTopkReplayConsumer([payload], lengths=[3], token_slice=slice(1, 3))
+    for i in (4, 3, 2, 1, 0, 2, 4, 3):
+        np.testing.assert_array_equal(consumer.get_layer_topk(i)[0].numpy(), expected[i, 1:], strict=True)
     for corrupt in (
         payload.replace(b"delta_bitpack", b"Delta_bitpack"),
         save({**fields, "token_ids": fields["token_ids"] + 1}, metadata=meta),
@@ -235,6 +239,56 @@ def test_dense_padding_and_lazy_slicing(replay, dtype, monkeypatch):
     for i in (-1, 3):
         with pytest.raises(IndexError, match="layer"):
             consumer.get_layer_topk(i)
+
+
+def test_reverse_replay_uses_bounded_slice_checkpoints(replay, monkeypatch):
+    # All 60 deltas depend on their predecessor. A seek to an independent
+    # plain/gap frame alone would still replay every prefix in this case.
+    layers, tokens, topk = 61, 7, 5
+    stride = math.ceil(math.sqrt(layers))
+    a = np.arange(layers * tokens * topk, dtype=np.int32).reshape(layers, tokens, topk)
+    a[1:, :, 1::2] = a[0, :, 1::2]
+    a[::3, :, -1] = -1
+    b = a[:, ::-1].copy()
+    raw = a + 100
+    consumer = replay.IndexerTopkReplayConsumer(
+        [_encode(a), _encode(b, axis=1), raw], torch.ones(3, tokens), token_slice=slice(2, 6)
+    )
+    calls = 0
+    unpack = replay._Frame.unpack
+
+    def counted(*args):
+        nonlocal calls
+        calls += 1
+        return unpack(*args)
+
+    def check(i):
+        expected = np.stack([row[i, 2:6] for row in (a, b, raw)])
+        np.testing.assert_array_equal(consumer.get_layer_topk(i).numpy(), expected, strict=True)
+
+    monkeypatch.setattr(replay._Frame, "unpack", counted)
+    for i in range(layers):
+        check(i)
+    check(layers - 1)
+    assert calls == 2 * layers
+    assert not getattr(consumer, "_checkpoints", None)
+
+    calls = 0
+    for i in reversed(range(layers)):
+        before = calls
+        check(i)
+        if i < layers - 2:  # the first rewind seeds the checkpoints
+            assert calls - before <= 2 * (stride - 1)
+    assert calls < 2 * layers * stride
+    assert len(consumer._checkpoints) == 2  # raw arrays need no decoded checkpoints
+    for cache in consumer._checkpoints.values():
+        assert 0 < len(cache) <= stride
+        assert sum(layer.nbytes for layer in cache.values()) <= stride * a[0, 2:6].nbytes
+
+    # Alternating forward jumps and rewinds must neither mutate nor grow the cache.
+    for i in (60, 8, 9, 56, 55, 0, 1, 60):
+        check(i)
+    assert all(len(cache) <= stride for cache in consumer._checkpoints.values())
 
 
 def _batch(lengths, payloads=None):

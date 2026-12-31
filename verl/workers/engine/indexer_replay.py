@@ -218,9 +218,12 @@ class _Indexer:
             self.shape = self.data.shape
             self.frames = []
 
-    def layers(self, start: int, stop: int) -> Iterator[np.ndarray]:
+    def layers(
+        self, start: int, stop: int, *, seek: int = 0, checkpoints: dict[int, np.ndarray] | None = None
+    ) -> Iterator[np.ndarray]:
+        """Stream from seek, using checkpoints scoped to this sequence and query slice."""
         if not self.frames:
-            for layer in self.data[:, start:stop]:
+            for layer in self.data[seek:, start:stop]:
                 if np.any(layer < -1):
                     raise ValueError("invalid negative indexer_topk index")
                 yield layer
@@ -228,8 +231,21 @@ class _Indexer:
 
         topk = self.shape[2]
         first, size = start * topk, (stop - start) * topk
+        # A plain/gap frame is independently decodable. For a chain of
+        # copy/set deltas, resume from the closest retained predecessor.
+        begin = seek
+        while self.frames[begin].mask is not None and (checkpoints is None or begin not in checkpoints):
+            begin -= 1
         previous = None
-        for frame in self.frames:
+        if checkpoints is not None and begin in checkpoints:
+            previous = checkpoints[begin]
+            if begin == seek:
+                yield previous
+            begin += 1
+
+        stride = math.isqrt(len(self.frames) - 1) + 1
+        for idx in range(begin, len(self.frames)):
+            frame = self.frames[idx]
             offset, count = first, size
             if frame.mask is not None:
                 # Reuse bits address slots in the previous layer. Skip the
@@ -257,7 +273,12 @@ class _Indexer:
                 if frame.mode == "set":
                     # Reused keys can move ranks. Unsigned order keeps -1 last.
                     previous.view("<u4").sort(axis=1)
-            yield previous
+            # The next delta copies previous before writing, so a checkpoint
+            # owns the decoded slice without an extra copy or a device tensor.
+            if checkpoints is not None and idx % stride == 0:
+                checkpoints[idx] = previous
+            if idx >= seek:
+                yield previous
 
 
 def decode_indexer_topk(payload: Payload, *, token_slice: slice = _ALL_TOKENS) -> np.ndarray:
@@ -281,7 +302,9 @@ class IndexerTopkReplayConsumer:
     input query, in prompt-then-response order. Given response lengths, the
     final sampled token may lack a query. Response loss masks never remove
     context tokens. A None object denotes a synthetic padding sample.
-    Only one decoded layer per sequence is retained between model calls.
+    Forward-only access retains just the current layer. The first backward
+    seek enables at most ceil(sqrt(layers)) CPU int32 checkpoints per compressed
+    sequence, each of shape [selected queries, topk]. Raw arrays seek directly.
     """
 
     def __init__(
@@ -331,6 +354,7 @@ class IndexerTopkReplayConsumer:
             self._rows.append((payload, len(pos), response, lo, hi, batch_idx, pos[lo:hi] - start))
         self._current = -1
         self._streams = []
+        self._checkpoints: dict[_Indexer, dict[int, np.ndarray]] = {}
 
     @classmethod
     def from_micro_batch(cls, data: TensorDict, *, pad_size: int, rank: int, local_length: int):
@@ -384,18 +408,29 @@ class IndexerTopkReplayConsumer:
         """Return [batch, seq, topk] for a zero-based layer, with -1 at padding positions."""
         if type(layer_idx) is not int or layer_idx < 0:
             raise IndexError(f"invalid indexer_topk layer {layer_idx!r}")
-        # Rewind for non-monotonic access, e.g. activation checkpoint recomputation.
-        if not self._streams or layer_idx < self._current:
-            self._streams = [(src.layers(lo, hi), b, pos) for src, lo, hi, b, pos in self._sources]
-            self._current = -1
+        if layer_idx == self._current:
+            return self._result
+        sources = self._sources
         if layer_idx >= self._layers:
             raise IndexError(f"indexer_topk layer {layer_idx} outside [0, {self._layers})")
-        if layer_idx != self._current:
-            output = np.full((*self._shape, self._topk), -1, np.int32)
-            for stream, batch, positions in self._streams:
-                for _ in range(layer_idx - self._current):
-                    layer = next(stream)
-                output[batch, positions] = layer
-            self._result = torch.from_numpy(output).to(device=self._device, dtype=self._dtype)
-            self._current = layer_idx
+        if not self._streams or layer_idx < self._current:
+            # Populate checkpoints only on an actual rewind. This also works
+            # with reentrant checkpointing, where forward runs under no_grad.
+            if self._streams and not self._checkpoints:
+                self._checkpoints = {src: {} for src, *_ in sources if src.frames}
+            self._streams = [
+                (src.layers(lo, hi, seek=layer_idx, checkpoints=self._checkpoints.get(src)), b, pos)
+                for src, lo, hi, b, pos in sources
+            ]
+            steps = 1  # the new streams yield the requested layer first
+        else:
+            steps = layer_idx - self._current
+
+        output = np.full((*self._shape, self._topk), -1, np.int32)
+        for stream, batch, positions in self._streams:
+            for _ in range(steps):
+                layer = next(stream)
+            output[batch, positions] = layer
+        self._result = torch.from_numpy(output).to(device=self._device, dtype=self._dtype)
+        self._current = layer_idx
         return self._result
