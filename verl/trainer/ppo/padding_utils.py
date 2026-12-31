@@ -120,6 +120,9 @@ def construct_minimal_padding_template(
             template_sample[key] = template_sample[key].new_zeros(responses.shape)
     if "log_probs" in template_sample:
         template_sample["log_probs"] = template_sample["log_probs"].new_zeros(input_ids.shape)
+    if "indexer_topk" in template_sample:
+        # A synthetic row has no sparse queries. Never replay the template trajectory.
+        template_sample["indexer_topk"] = None
     teacher_ids = template_sample.get("teacher_ids")
     if teacher_ids is not None:
         template_sample["teacher_ids"] = teacher_ids.new_full((sequence_length, *teacher_ids.shape[1:]), eos_token_id)
