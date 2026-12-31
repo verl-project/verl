@@ -84,6 +84,7 @@ class ModelMergerConfig:
     tie_word_embedding: bool = False
     is_value_model: bool = False
     hf_model_path: Optional[str] = None
+    lora_alpha: Optional[int] = None
     hf_upload: bool = field(init=False)
 
     def __post_init__(self):
@@ -157,6 +158,18 @@ class BaseModelMerger(ABC):
                 )
         return model
 
+    def _validate_lora_alpha(self):
+        """LoRA adapters are scaled by lora_alpha / r; a missing or non-positive alpha
+        would silently make the exported adapter a no-op."""
+        if self.config.lora_alpha is None or self.config.lora_alpha <= 0:
+            raise ValueError(
+                "LoRA parameters found in the checkpoint, but no positive lora_alpha was provided "
+                f"(got {self.config.lora_alpha!r}). The training-time lora_alpha is not stored in verl "
+                "checkpoints; pass the value used during training with --lora_alpha. The adapter is "
+                "scaled by lora_alpha / r, so exporting it with a zero or negative alpha would "
+                "silently make the adapter a no-op."
+            )
+
     def save_lora_adapter(self, state_dict: dict[str, torch.Tensor]):
         """
         Save lora adapter to safetensors.
@@ -171,6 +184,11 @@ class BaseModelMerger(ABC):
 
         if len(lora_params_names) == 0:
             return None
+
+        # validate before mutating the caller's state_dict: the loop below removes the
+        # LoRA tensors, and a rejected export would otherwise be unretryable (a retry
+        # with the same in-memory dict would find no LoRA keys and silently skip)
+        self._validate_lora_alpha()
 
         import json
         from typing import OrderedDict
@@ -190,7 +208,7 @@ class BaseModelMerger(ABC):
         lora_rank = min(lora_params[lora_key].shape[0], lora_params[lora_key].shape[1])
         peft_dict = {
             "r": lora_rank,
-            "lora_alpha": 0,  # lora_alpha is not set. An error should be raised to inform the user to set it manually.
+            "lora_alpha": self.config.lora_alpha,
             "target_modules": list(target_modules),
         }
         peft_config = peft.LoraConfig(**peft_dict).to_dict()
@@ -386,6 +404,13 @@ class FSDPModelMerger(BaseModelMerger):
     def merge_and_save(self):
         world_size = self._get_world_size()
         rank_zero_state_dict = self._load_rank_zero_state_dict(world_size)
+
+        # fail before the (expensive) shard merge; every shard carries the same LoRA key
+        # set, so rank 0 is representative. Only the merge operation needs the alpha (it
+        # exports adapter_config.json); the test operation only compares tensors and its
+        # parser has no --lora_alpha flag.
+        if self.config.operation == "merge" and any("lora_" in key for key in rank_zero_state_dict):
+            self._validate_lora_alpha()
 
         mesh, mesh_dim_names = self._extract_device_mesh_info(rank_zero_state_dict, world_size)
         print(f"Got device mesh {mesh}, mesh_dim_names {mesh_dim_names}")
@@ -670,6 +695,20 @@ class MegatronModelMerger(BaseModelMerger):
         print(f"sharded_dirs: {sharded_dirs}, tp_size: {tp_size}, pp_size: {pp_size}, mp_size: {len(sharded_dirs)}")
 
         model_state_dict_lst = self._load_state_dicts(model_ckpt_path, sharded_dirs, tp_size, pp_size)
+        # fail before the (expensive) merge. LoRA keys do NOT necessarily exist on every
+        # tp/pp/vpp rank: selective targets (e.g. the documented '*.layers.1.*.linear_qkv'
+        # wildcard) can put adapters only on later PP stages / VPP chunks, so scan every
+        # loaded shard. Only the merge operation needs the alpha (it exports
+        # adapter_config.json); the test operation only compares tensors and its parser
+        # has no --lora_alpha flag.
+        if self.config.operation == "merge" and any(
+            "lora_" in key
+            for pp_shards in model_state_dict_lst
+            for tp_shards in pp_shards
+            for vpp_state in tp_shards
+            for key in vpp_state
+        ):
+            self._validate_lora_alpha()
         merged_state_dict = self._merge_state_dicts(model_state_dict_lst, tp_size, pp_size)
         del model_state_dict_lst
 
@@ -753,6 +792,16 @@ def main():
     merge_parser.add_argument(
         "--private", action="store_true", help="Whether to upload the model to a private Hugging Face repository"
     )
+    merge_parser.add_argument(
+        "--lora_alpha",
+        default=None,
+        type=int,
+        help=(
+            "LoRA alpha used during training; required (and must be positive) when the checkpoint "
+            "contains LoRA parameters (the exported adapter is scaled by lora_alpha / r). It is not "
+            "stored in verl checkpoints."
+        ),
+    )
 
     test_parser = subparsers.add_parser(
         "test", parents=[base_op_parser], help="Test merged model against a reference Hugging Face model"
@@ -779,6 +828,7 @@ def main():
             target_dir=args.target_dir,
             hf_upload_path=args.hf_upload_path,
             private=args.private,
+            lora_alpha=args.lora_alpha,
             test_hf_dir=None,
         )
         os.makedirs(config.target_dir, exist_ok=True)
