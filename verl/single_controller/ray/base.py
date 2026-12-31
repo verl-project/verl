@@ -11,10 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib
 import inspect
 import logging
 import os
 import socket
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -39,6 +41,14 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 # OMP_NUM_THREADS for the workers of a RayWorkerGroup. Every other Ray worker keeps Ray's own default.
 TRAINING_WORKER_OMP_NUM_THREADS_ENV = "VERL_TRAINING_WORKER_OMP_NUM_THREADS"
 
+# Optional comma-separated Ray node label keys prepended to NodeManagerAddress when sorting placement
+# groups (e.g. "topology.kubernetes.io/zone,topology.kubernetes.io/rack") to preserve topology locality.
+PG_SORT_NODE_LABELS_ENV = "VERL_RAY_PG_SORT_LABELS"
+
+# Optional "module.path:callable_name" accepting a ray.nodes() dict and returning a custom sort key
+# (with NodeManagerAddress appended as deterministic tie-breaker). Takes precedence over PG_SORT_NODE_LABELS_ENV.
+PG_SORT_KEY_FN_ENV = "VERL_RAY_PG_SORT_KEY_FN"
+
 
 def get_random_string(length: int) -> str:
     import random
@@ -62,24 +72,65 @@ def func_generator(self, method_name, dispatch_fn, collect_fn, execute_fn, block
     return type(method_name, (Functor,), {})()
 
 
+def _load_pg_sort_key_fn(spec: str) -> Callable[[dict[str, Any]], Any]:
+    """Load a custom node sort-key callable from a ``module.path:callable`` spec."""
+    module_name, sep, attr_name = spec.partition(":")
+    module_name = module_name.strip()
+    attr_name = attr_name.strip()
+    if not sep or not module_name or not attr_name:
+        raise ValueError(f"{PG_SORT_KEY_FN_ENV} must have format 'module.path:callable_name', got {spec!r}")
+    module = importlib.import_module(module_name)
+    fn = getattr(module, attr_name)
+    if not callable(fn):
+        raise ValueError(f"{PG_SORT_KEY_FN_ENV}={spec!r} resolved to non-callable {type(fn).__name__}")
+    return fn
+
+
+def _build_node_sort_key_fn() -> Callable[[dict[str, Any]], Any]:
+    """Build the node sort-key function for ``sort_placement_group_by_node_ip`` from env vars."""
+    key_fn_spec = os.getenv(PG_SORT_KEY_FN_ENV, "").strip()
+    if key_fn_spec:
+        custom_fn = _load_pg_sort_key_fn(key_fn_spec)
+        return lambda node: (custom_fn(node), node["NodeManagerAddress"])
+
+    labels_spec = os.getenv(PG_SORT_NODE_LABELS_ENV, "").strip()
+    if labels_spec:
+        label_keys = tuple(k.strip() for k in labels_spec.split(",") if k.strip())
+        if label_keys:
+            return lambda node: (
+                *(str((node.get("Labels") or {}).get(k, "")) for k in label_keys),
+                node["NodeManagerAddress"],
+            )
+
+    return lambda node: node["NodeManagerAddress"]
+
+
 def sort_placement_group_by_node_ip(pgs: list[PlacementGroup]) -> list[PlacementGroup]:
     """
-    Sort the placement groups by node ip, all bundles in a single placement group should be on the same node.
+    Sort placement groups deterministically by node topology / IP; all bundles in a single placement
+    group should be on the same node.
 
     FSDPCheckpointManager saves sharded model states and optimizer states in local storage, which requires RANK
     to be consistent across nodes when resume from checkpoint.
 
     With this function, if there's only one resource pool and there's no node change, RANK should be consistent
     across nodes in multiple ray jobs, even if the whole ray cluster is restarted.
+
+    Extensible via environment variables (both keep ``NodeManagerAddress`` as a deterministic tie-breaker):
+    - ``VERL_RAY_PG_SORT_LABELS``: comma-separated Ray node label keys (from ``ray.nodes()[i]["Labels"]``),
+      e.g. ``topology.kubernetes.io/zone,topology.kubernetes.io/rack``.
+    - ``VERL_RAY_PG_SORT_KEY_FN``: ``module.path:callable_name`` taking a ``ray.nodes()`` node dict and
+      returning a sortable key. Takes precedence over ``VERL_RAY_PG_SORT_LABELS`` when set.
     """
-    node_ip = {node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes()}
-    pg_ip = {}
+    key_fn = _build_node_sort_key_fn()
+    node_sort_key = {node["NodeID"]: key_fn(node) for node in ray.nodes()}
+    pg_key = {}
     for pg in pgs:
         specs = ray._private.state.state.placement_group_table(pg.id)
-        # all bunles should be on the same node
+        # all bundles should be on the same node
         node_id = specs["bundles_to_node_id"][0]
-        pg_ip[pg.id] = node_ip[node_id]
-    return sorted(pgs, key=lambda pg: pg_ip[pg.id])
+        pg_key[pg.id] = node_sort_key[node_id]
+    return sorted(pgs, key=lambda pg: pg_key[pg.id])
 
 
 @ray.remote
@@ -171,7 +222,7 @@ class RayResourcePool(ResourcePool):
         ray.get([pg.ready() for pg in pgs])
 
         self.pgs = sort_placement_group_by_node_ip(pgs)
-        return pgs
+        return self.pgs
 
 
 class SubRayResourcePool(RayResourcePool):
