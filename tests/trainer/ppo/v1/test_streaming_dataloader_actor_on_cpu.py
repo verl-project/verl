@@ -849,6 +849,58 @@ def test_cancelled_validation_sample_drops_leftovers_and_waits_for_new_uids(poll
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("poll_before_retry", [False, True])
+@pytest.mark.parametrize("retry_uids", [["A"], ["A", "B"]])
+def test_cancelled_validation_rejects_overlapping_uids(poll_before_retry, retry_uids):
+    async def run():
+        polled = asyncio.Event()
+
+        def poll(*_):
+            polled.set()
+            return set(), {}, False
+
+        actor = _async_rpc_stub(poll)
+        actor.poll_interval = 60
+        dispatched = []
+        actor._submit_batch_to_rollout = lambda batch, pid: dispatched.extend(batch["uid"])
+        try:
+            first = asyncio.create_task(actor.sample(4, 1, "val", prompts={"uid": ["A"]}))
+            await asyncio.wait_for(polled.wait(), timeout=1)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            if poll_before_retry:
+                actor._coordinator_step()
+
+            with pytest.raises(RuntimeError, match="fresh UIDs"):
+                await asyncio.wait_for(actor.sample(5, len(retry_uids), "val", prompts={"uid": retry_uids}), timeout=1)
+            assert dispatched == ["A"]
+            assert actor._abandoned_prompt_uids == {"val": {"A"}}
+            assert actor._pending_sample is None
+            assert actor.global_steps == 4
+        finally:
+            actor.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("size,uids", [(1, ["A", "B"]), (2, ["A"]), (2, ["A", "A"]), (1, ["A", "A"]), (0, [])])
+def test_validation_requires_one_distinct_uid_per_group(size, uids):
+    async def run():
+        actor = _async_rpc_stub(lambda *_: pytest.fail("invalid validation batch was polled"))
+        actor._submit_batch_to_rollout = lambda *_: pytest.fail("invalid validation batch was dispatched")
+        try:
+            with pytest.raises(ValueError, match="batch_size.*distinct UIDs"):
+                await actor.sample(4, size, "val", prompts={"uid": uids})
+            assert actor._pending_sample is None
+            assert not actor._validation_active
+            assert actor.global_steps == 0
+        finally:
+            actor.shutdown()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("train_ready", [False, True])
 def test_idle_validation_cleans_late_groups_without_train_refill(monkeypatch, train_ready):
     actor = _async_stub()

@@ -309,6 +309,8 @@ class StreamingDataloader:
         """Consume ``batch_size`` prompt groups, returning ``(batch, eviction_metrics, len(batch))``.
 
         ``prompts`` are dispatched before waiting, e.g. for a validation batch.
+        Async validation requires one distinct UID per prompt and exactly ``batch_size`` prompts.
+        Use fresh UIDs when retrying before cancelled groups have been cleaned up.
         """
         return await self._execute_sample(global_steps, batch_size, partition_id, prompts)
 
@@ -937,17 +939,21 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 raise RuntimeError("Concurrent sample requests are not supported")
             self._abandon_cancelled_request(self._pending_sample)
             self._pending_sample = None
+
+        prompt_uids: frozenset[str] | None = None
+        if prompts is not None:
+            uids = prompts["uid"]
+            prompt_uids = frozenset(uids)
+            if partition_id == "val" and (not prompt_uids or len(uids) != batch_size or len(prompt_uids) != batch_size):
+                raise ValueError("Validation requires a nonempty batch of batch_size prompts with distinct UIDs")
+            # A cancelled waiter does not stop the rollout writing to these queue keys.
+            if not prompt_uids.isdisjoint(self._abandoned_prompt_uids.get(partition_id, ())):
+                raise RuntimeError("Cancelled prompts still await cleanup. Retry with fresh UIDs.")
+
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
         self._validation_active = partition_id == "val"
-        prompt_uids: frozenset[str] | None = None
         if prompts is not None:
-            prompt_uids = frozenset(prompts["uid"])
-            abandoned = getattr(self, "_abandoned_prompt_uids", None)
-            if abandoned and partition_id in abandoned:
-                abandoned[partition_id].difference_update(prompt_uids)
-                if not abandoned[partition_id]:
-                    abandoned.pop(partition_id, None)
             self._submit_batch_to_rollout(prompts, partition_id)
 
         future = asyncio.get_running_loop().create_future()
@@ -1019,20 +1025,14 @@ class StreamingDataloaderAsync(StreamingDataloader):
             self._abandoned_prompt_uids = abandoned
         abandoned[request.partition_id].update(request.prompt_uids)
 
-    def _drop_abandoned_prompt_uids(
-        self,
-        partition_id: str,
-        sampleable: set[str],
-        keep_uids: frozenset[str] | None = None,
-    ) -> set[str]:
+    def _drop_abandoned_prompt_uids(self, partition_id: str, sampleable: set[str]) -> set[str]:
         abandoned_by_partition = getattr(self, "_abandoned_prompt_uids", None)
         if not abandoned_by_partition:
             return sampleable
         abandoned = abandoned_by_partition.get(partition_id)
         if not abandoned:
             return sampleable
-        candidates = abandoned - keep_uids if keep_uids else set(abandoned)
-        terminal = candidates & sampleable
+        terminal = abandoned & sampleable
         if terminal:
             self._clear_groups(partition_id, terminal)
             abandoned.difference_update(terminal)
@@ -1095,7 +1095,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
             _RequestKind.COUNT: 0,
         }[request.kind]
         sampleable, metrics, ready = self.poll_once(request.global_steps, request.partition_id, target)
-        sampleable = self._drop_abandoned_prompt_uids(request.partition_id, sampleable, request.prompt_uids)
+        sampleable = self._drop_abandoned_prompt_uids(request.partition_id, sampleable)
         # Validation consumes exactly the submitted UIDs. Training draws from the
         # replay pool, including replacements for filtered or failed prompts.
         if request.partition_id == "val" and request.prompt_uids is not None:
