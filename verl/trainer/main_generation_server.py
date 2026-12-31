@@ -31,19 +31,27 @@ from pprint import pprint
 
 import pandas as pd
 from omegaconf import OmegaConf
-from openai.types.chat import ChatCompletion
 
 from verl.utils.misc.hdfs_io import makedirs
 from verl.workers.rollout.replica import get_rollout_replica_class
 
 
 async def start_server(config):
-    tp_size = config.actor_rollout_ref.rollout.tensor_model_parallel_size
-    num_replicas = (config.trainer.n_gpus_per_node * config.trainer.nnodes) // tp_size
     rollout_config = config.actor_rollout_ref.rollout
+    replica_world_size = (
+        rollout_config.tensor_model_parallel_size
+        * rollout_config.get("data_parallel_size", 1)
+        * rollout_config.get("pipeline_model_parallel_size", 1)
+    )
+    total_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
+    num_replicas = total_gpus // replica_world_size
+    if num_replicas == 0:
+        raise ValueError(
+            f"One rollout replica requires {replica_world_size} GPUs, but only {total_gpus} are configured."
+        )
     model_config = config.actor_rollout_ref.model
     # create standalone rollout server
-    rollout_server_class = get_rollout_replica_class(config.actor_rollout_ref.rollout.name)
+    rollout_server_class = get_rollout_replica_class(rollout_config.name)
     rollout_servers = [
         rollout_server_class(
             replica_rank=replica_rank,
@@ -64,6 +72,8 @@ async def start_server(config):
 
 
 async def submit_request(server_address, **chat_complete_request):
+    from openai.types.chat import ChatCompletion
+
     try:
         extra_headers = chat_complete_request.pop("extra_headers", {})
         timeout = aiohttp.ClientTimeout(total=None)
