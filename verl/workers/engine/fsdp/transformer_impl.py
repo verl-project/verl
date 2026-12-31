@@ -60,6 +60,7 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     get_fsdp_wrap_policy,
     get_init_weight_context_manager,
     init_fn,
+    iter_fsdp2_batched_params,
     load_fsdp_model_to_gpu,
     load_fsdp_optimizer,
     merged_lora_context,
@@ -962,12 +963,28 @@ class FSDPEngine(BaseEngine):
         )
         if self._rollout_weight_quantizer is not None:
             if peft_config is not None:
+                if hasattr(per_tensor_param, "close"):
+                    per_tensor_param.close()
                 # vLLM applies the adapter on top of the base weights, so they would have to stay unquantized.
                 raise NotImplementedError(
                     "A quantized rollout needs full weights: set actor_rollout_ref.model.lora.merge=True "
                     "to sync merged LoRA weights"
                 )
-            per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
+            raw_param_stream = per_tensor_param
+            quantized_stream = self._rollout_weight_quantizer(raw_param_stream)
+
+            def _cascade_close(outer, inner):
+                try:
+                    yield from outer
+                finally:
+                    try:
+                        if hasattr(outer, "close"):
+                            outer.close()
+                    finally:
+                        if hasattr(inner, "close"):
+                            inner.close()
+
+            per_tensor_param = _cascade_close(quantized_stream, raw_param_stream)
         return per_tensor_param, peft_config
 
     def set_rollout_weight_quantizer(self, quantizer) -> None:
@@ -1018,7 +1035,9 @@ class FSDPEngine(BaseEngine):
                 # Materializing after exit silently sends base weights without adapters.
                 return self._merged_lora_per_tensor_param(), None
         else:
-            params = self.module.state_dict()
+            params = (
+                self.module.state_dict(keep_vars=True) if fsdp_version(self.module) == 2 else self.module.state_dict()
+            )
 
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 
@@ -1031,13 +1050,16 @@ class FSDPEngine(BaseEngine):
             per_tensor_param = params.items()
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-            per_tensor_param = (
-                (
-                    name,
-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
+            if fsdp_version(self.module) == 2:
+                per_tensor_param = iter_fsdp2_batched_params(self.module, params, device=device)
+            else:
+                per_tensor_param = (
+                    (
+                        name,
+                        param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
+                    )
+                    for name, param in params.items()
                 )
-                for name, param in params.items()
-            )
             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
