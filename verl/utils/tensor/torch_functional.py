@@ -477,7 +477,7 @@ def broadcast_dict_tensor(tensors: dict[str, torch.Tensor] | TensorDict, src: in
         This implementation broadcasts tensors one at a time. Could be optimized
         to use a single broadcast with packed tensors.
     """
-    for key in tensors.sorted_keys:
+    for key in sorted(tensors.keys()):
         torch.distributed.broadcast(tensors[key], src=src, group=group, async_op=False)
 
 
