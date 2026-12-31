@@ -362,11 +362,20 @@ class RewardLoopManager:
         rm_scores = self.reward_manager_cls.assemble_rm_scores(data, scores)
         batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
 
-        reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
-        reward_extra_keys = list(reward_extra_infos[0].keys())
+        reward_extra_infos = [output.get("reward_extra_info") or {} for output in outputs_flat]
+        # Discover keys after removing padding, preserving first-seen order across workers.
+        reward_extra_keys = list(dict.fromkeys(key for info in reward_extra_infos for key in info))
         non_tensor_batch = {}
         for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+            values = [info.get(key) for info in reward_extra_infos]
+            if all(value is not None for value in values):
+                try:
+                    non_tensor_batch[key] = np.array(values)
+                    continue
+                except ValueError:
+                    pass  # Ragged values cannot form a rectangular array.
+            # Preserve one object per sample for both sparse and ragged details.
+            non_tensor_batch[key] = np.fromiter(values, dtype=object, count=len(values))
 
         if self.reward_model_manager is not None:
             self.reward_model_manager.sleep()

@@ -171,7 +171,8 @@ def test_update_actor_passes_score_centering_flag(score_centering):
     assert batch.extra_info == {}
 
 
-def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):
+@pytest.mark.parametrize("with_hook", [False, True])
+def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch, with_hook):
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.trainer_mode = "sync"
     trainer.config = OmegaConf.create(
@@ -208,6 +209,8 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
     batch = KVBatchMeta(partition_id="train", keys=["prompt_0_0"], tags=[{}])
     trainer.step = lambda _metrics, _timing: events.append(("step",)) or batch
     trainer._fetch_metric_data = lambda value: events.append(("fetch_metrics", value.keys)) or {}
+    trainer.custom_rollout_log_function = MagicMock() if with_hook else None
+    trainer._log_rollout_data = lambda batch, timing, directory: events.append(("log", directory))
     trainer._save_checkpoint = lambda: events.append(("save",))
     trainer.on_step_end = lambda: events.append(("step_end",))
     trainer._consume_sync_metrics = lambda: {}
@@ -234,6 +237,9 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
 
     assert events.index(("load", "/resume/global_step_0", 1)) < events.index(("step",))
     assert events.index(("fetch_metrics", ["prompt_0_0"])) < events.index(("clear", ["prompt_0_0"], "train"))
+    assert events.count(("log", None)) == int(with_hook)
+    if with_hook:
+        assert events.index(("log", None)) < events.index(("clear", ["prompt_0_0"], "train"))
     assert events.index(("clear", ["prompt_0_0"], "train")) < events.index(("save",))
 
 

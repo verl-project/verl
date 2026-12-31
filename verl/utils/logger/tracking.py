@@ -781,6 +781,7 @@ def _flatten_dict(raw: dict[str, Any], *, sep: str) -> dict[str, Any]:
 class ValidationGenerationsLogger:
     project_name: str = None
     experiment_name: str = None
+    wandb_sample_slots: int = 0
 
     def log(self, loggers, samples, step):
         if "wandb" in loggers:
@@ -813,25 +814,21 @@ class ValidationGenerationsLogger:
     def _log_generations_to_wandb(self, samples, step, wandb):
         """Log samples to wandb as a table"""
 
-        # Create column names for all samples
-        columns = ["step"] + sum(
-            [[f"input_{i + 1}", f"output_{i + 1}", f"score_{i + 1}"] for i in range(len(samples))], []
-        )
+        # A hook can leave fewer samples for the default table on any validation step.
+        previous = getattr(self, "validation_table", None)
+        history = [] if previous is None else previous.data
+        slots = max(self.wandb_sample_slots, len(samples))
+        if previous is not None and len(previous.columns) >= 1 + 3 * slots:
+            columns = previous.columns
+        else:
+            columns = ["step"] + [f"{field}_{i + 1}" for i in range(slots) for field in ("input", "output", "score")]
+            # Standalone callers without a configured limit may need to widen older rows.
+            history = [row + [None] * (len(columns) - len(row)) for row in history]
 
-        if not hasattr(self, "validation_table"):
-            # Initialize the table on first call
-            self.validation_table = wandb.Table(columns=columns)
-
-        # Create a new table with same columns and existing data
         # Workaround for https://github.com/wandb/wandb/issues/2981#issuecomment-1997445737
-        new_table = wandb.Table(columns=columns, data=self.validation_table.data)
-
-        # Add new row with all data
-        row_data = []
-        row_data.append(step)
-        for sample in samples:
-            row_data.extend(sample)
-
+        new_table = wandb.Table(columns=columns, data=history)
+        row_data = [step] + [value for sample in samples for value in sample]
+        row_data.extend([None] * (len(columns) - len(row_data)))
         new_table.add_data(*row_data)
 
         # Update reference and log
