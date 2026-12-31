@@ -284,18 +284,28 @@ def score_centering_correction(
             train_head_mass: Trainer's head probability mass, shape (N,), dtype float32.
     """
     train_head_log_probs = train_head_log_probs.float()
+    sampler_head_log_probs = sampler_head_log_probs.float()
     with torch.no_grad():
         p = train_head_log_probs.exp()
-        q = sampler_head_log_probs.float().exp()
+        q = sampler_head_log_probs.exp()
         p_mass, q_mass = p.sum(-1), q.sum(-1)
         rho = (1 - q_mass).clamp_min(eps) / (1 - p_mass).clamp_min(eps)
         alpha = rho * weight_fn(1.0 / rho, advantages)
+        in_support = sampler_head_log_probs.isfinite()
+        ratio = torch.where(
+            in_support,
+            (train_head_log_probs - sampler_head_log_probs).exp(),
+            torch.ones_like(q),
+        )
         head_weights = weight_fn(
-            (train_head_log_probs - sampler_head_log_probs.float()).exp(),
+            ratio,
             None if advantages is None else advantages.unsqueeze(-1),
         )
-        residual = q * head_weights - alpha.unsqueeze(-1) * p
-    correction = (residual * train_head_log_probs).sum(-1)
+        residual = torch.where(in_support, q * head_weights, torch.zeros_like(q)) - alpha.unsqueeze(-1) * p
+    safe_train = torch.where(
+        train_head_log_probs.isfinite(), train_head_log_probs, torch.zeros_like(train_head_log_probs)
+    )
+    correction = (residual * safe_train).sum(-1)
     return correction, q_mass, p_mass
 
 
@@ -369,23 +379,23 @@ def score_centering_auto_correction(
         Correction, sampled-score log-normalizer shift (zero for approximate rows), sampler
         head mass, and trainer's full-vocabulary probability mass on the recorded support/head.
     """
-    correction, sampler_mass, train_mass = score_centering_correction(
-        train_head_log_probs, sampler_head_log_probs, weight_fn, advantages=advantages
+    uniform_head = torch.full_like(sampler_head_log_probs, -math.log(sampler_head_log_probs.shape[-1]))
+    # Unselected branches must also be finite: -inf slots on complete-support rows or a
+    # malformed/empty support on approximate rows may otherwise propagate NaN gradients
+    # through torch.where's unselected branch.
+    approx_sampler = torch.where(support_complete.unsqueeze(-1), uniform_head, sampler_head_log_probs)
+    approx_train = torch.where(support_complete.unsqueeze(-1), uniform_head, train_head_log_probs)
+    correction, sampler_mass_approx, train_mass = score_centering_correction(
+        approx_train, approx_sampler, weight_fn, advantages=advantages
     )
-    # Unselected support calculations must also be finite: a malformed/empty support may
-    # otherwise propagate NaN gradients through torch.where's unselected branch.
-    safe_sampler = torch.where(
-        support_complete.unsqueeze(-1),
-        sampler_head_log_probs,
-        torch.full_like(sampler_head_log_probs, -math.log(sampler_head_log_probs.shape[-1])),
-    )
-    support_correction, log_support_mass, _ = score_centering_support_correction(
+    safe_sampler = torch.where(support_complete.unsqueeze(-1), sampler_head_log_probs, uniform_head)
+    support_correction, log_support_mass, sampler_mass_support = score_centering_support_correction(
         train_head_log_probs, safe_sampler, weight_fn, advantages
     )
     return (
         torch.where(support_complete, support_correction, correction),
         torch.where(support_complete, log_support_mass, torch.zeros_like(log_support_mass)),
-        sampler_mass,
+        torch.where(support_complete, sampler_mass_support, sampler_mass_approx),
         torch.where(support_complete, log_support_mass.detach().exp(), train_mass),
     )
 
