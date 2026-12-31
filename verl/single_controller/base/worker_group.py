@@ -166,9 +166,14 @@ class WorkerGroup:
     def start_worker_aliveness_check(self, every_n_seconds=1) -> None:
         """Starts a background thread to monitor worker aliveness.
 
+        Repeated calls leave a running monitor and its interval unchanged.
+
         Args:
             every_n_seconds (int): Interval between aliveness checks
         """
+        if self._checker_thread is not None and self._checker_thread.is_alive():
+            return
+
         # before starting checking worker aliveness, make sure all workers are already alive
         self._block_until_all_workers_alive()
 
