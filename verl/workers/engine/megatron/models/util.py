@@ -330,18 +330,20 @@ def preprocess_thd_engine(
 
     preprocess_for_mindspeed(input_ids, cu_seqlens_padded, seqlens_in_batch_padded, batch_size)
 
+    if min_local_rows is not None:
+        if min_local_rows <= 0:
+            raise ValueError(f"min_local_rows must be positive, got {min_local_rows}")
+        min_total_rows = math.ceil((cp_size * min_local_rows) / align_size) * align_size
+        if cu_seqlens_padded[-1] < min_total_rows:
+            pad_size_last = min_total_rows - cu_seqlens_padded[-1]
+            cu_seqlens_padded[-1] += pad_size_last
+            seqlens_in_batch_padded[-1] += pad_size_last
+
     if quant_align_size is not None:
         # Pad the last sequence so total length is divisible by total_align for TE
         pad_size_last = (total_align - cu_seqlens_padded[-1] % total_align) % total_align
         cu_seqlens_padded[-1] += pad_size_last
         seqlens_in_batch_padded[-1] += pad_size_last
-
-    if min_local_rows is not None:
-        min_total_rows = cp_size * min_local_rows
-        if cu_seqlens_padded[-1] < min_total_rows:
-            pad_size_last = min_total_rows - cu_seqlens_padded[-1]
-            cu_seqlens_padded[-1] += pad_size_last
-            seqlens_in_batch_padded[-1] += pad_size_last
 
     if pad_to_length_bucket is not None:
         _, total_alignment = get_thd_padding_alignment(

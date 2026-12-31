@@ -121,6 +121,64 @@ def test_preprocess_thd_engine_pads_to_minimum_rows(monkeypatch):
     torch.testing.assert_close(local_positions[0, 100:], torch.zeros(28, dtype=torch.long))
 
 
+@pytest.mark.parametrize(
+    ("seqlens", "cp_size", "tp_size", "cp_layout", "min_local_rows"),
+    [
+        ([4], 2, 1, "zigzag", 3),
+        ([3, 4], 4, 2, "zigzag", 9),
+        ([4], 2, 4, "contiguous", 5),
+    ],
+)
+def test_preprocess_and_postprocess_thd_engine_align_min_local_rows(
+    monkeypatch, seqlens, cp_size, tp_size, cp_layout, min_local_rows
+):
+    rows = [torch.arange(1, length + 1, dtype=torch.long) for length in seqlens]
+    input_ids = _nested_tensor(rows)
+
+    rank_locals = []
+    packed_seq_params = None
+    for cp_rank in range(cp_size):
+        mcore_util = _load_mcore_util_with_stubbed_megatron(
+            monkeypatch, tp_size=tp_size, cp_size=cp_size, cp_rank=cp_rank
+        )
+        local_ids, packed_seq_params, _ = mcore_util.preprocess_thd_engine(
+            input_ids,
+            cp_layout=cp_layout,
+            min_local_rows=min_local_rows,
+        )
+        rank_locals.append(local_ids)
+
+    align_size, _ = mcore_util.get_thd_padding_alignment(tp_size, cp_size, cp_layout=cp_layout)
+    padded_seqlens = packed_seq_params.cu_seqlens_q_padded.diff()
+    assert (padded_seqlens % align_size == 0).all()
+    assert all(local.shape[1] >= min_local_rows for local in rank_locals)
+    assert all(local.shape[1] % tp_size == 0 for local in rank_locals)
+
+    def fake_all_gather(outputs, local_output, group):
+        del group
+        for destination, source in zip(outputs, rank_locals, strict=True):
+            destination.copy_(source)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
+    restored = mcore_util.postprocess_thd_engine(
+        rank_locals[-1],
+        packed_seq_params,
+        input_ids,
+        batch_size=len(rows),
+        cp_layout=cp_layout,
+    )
+    for actual, expected in zip(restored.unbind(), rows, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
+def test_preprocess_thd_engine_rejects_non_positive_min_local_rows(monkeypatch):
+    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1, cp_size=2)
+    input_ids = _nested_tensor([torch.arange(1, 5, dtype=torch.long)])
+
+    with pytest.raises(ValueError, match="min_local_rows must be positive"):
+        mcore_util.preprocess_thd_engine(input_ids, min_local_rows=0)
+
+
 def test_thd_router_replay_drops_record_padding_and_restores_expert_zero(monkeypatch):
     mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=2, cp_size=1)
     input_ids = _nested_tensor([torch.arange(7, dtype=torch.long)])

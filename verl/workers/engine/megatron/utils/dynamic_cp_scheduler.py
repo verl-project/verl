@@ -60,7 +60,7 @@ def _local_padding_mask(
     if min_local_rows is not None:
         if min_local_rows <= 0:
             raise ValueError(f"min_local_rows must be positive, got {min_local_rows}")
-        min_total_rows = cp_size * min_local_rows
+        min_total_rows = math.ceil((cp_size * min_local_rows) / align_size) * align_size
         padded_total_rows = sum(padded_lens)
         if padded_total_rows < min_total_rows:
             padded_lens[-1] += min_total_rows - padded_total_rows
