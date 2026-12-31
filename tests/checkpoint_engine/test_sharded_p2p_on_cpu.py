@@ -792,3 +792,36 @@ def test_stream_puller_connect_targets_auto_device_fallback(monkeypatch):
         assert puller._peer_info_by_rank == {0: b"trainer-0-info"}
     finally:
         puller.close()
+
+
+def test_stream_flow_ipv6_loopback():
+    """StreamTargetFlow + StreamInitiatorFlow must enable ZMQ_IPV6 for tcp://[<ipv6>]:<port>."""
+    import asyncio
+    import socket
+
+    from verl.checkpoint_engine.sharded_p2p.flow import StreamInitiatorFlow, StreamTargetFlow
+
+    # Skip cleanly on hosts without IPv6 loopback enabled.
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        pytest.skip("IPv6 loopback ::1 unavailable")
+
+    async def _run():
+        target = StreamTargetFlow(bind_ip="::1", timeout=5.0)
+        initiator = StreamInitiatorFlow("reader-v6", timeout=5.0)
+        try:
+            assert target.addr.startswith("tcp://[::1]:")
+            initiator.connect({0: target.addr})
+            await initiator.send_join(1)
+            readers = await target.wait_join(1, num_readers=1)
+            await target.broadcast_ready(1, 0, readers)
+            await initiator.wait_ready(1, 0, [0])
+            await initiator.send_consumed(1, 0, [0])
+            await target.wait_consumed(1, 0, num_readers=1)
+        finally:
+            initiator.close()
+            target.close()
+
+    asyncio.run(_run())

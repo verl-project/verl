@@ -316,7 +316,7 @@ def bake(
     Runs on the real parameters: a loader may still write before it reaches the weight (e.g. zeroing
     the vocab padding rows), which is harmless because the trainer sends every weight right after.
     """
-    from verl.workers.engine.hf_moe import expand_fused_moe_entry
+    from verl.workers.utils.hf_moe import expand_fused_moe_entry
 
     resolved_model_type = _resolve_model_type(model, manifest_or_path, model_type)
     manifest = read_manifest(manifest_or_path) if isinstance(manifest_or_path, str) else manifest_or_path

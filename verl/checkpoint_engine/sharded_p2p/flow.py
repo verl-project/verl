@@ -190,7 +190,7 @@ class StreamInitiatorFlow:
             sock.setsockopt(zmq.RCVHWM, 0)
             sock.setsockopt(zmq.SNDHWM, 0)
             sock.setsockopt(zmq.LINGER, 0)
-            if ":[" in addr:
+            if "://[" in addr:
                 sock.setsockopt(zmq.IPV6, 1)
             sock.connect(addr)
             self._sockets[rank] = sock

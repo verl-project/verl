@@ -35,6 +35,8 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
+from verl.plugin.platform import get_platform
+
 from .hf_moe import expand_fused_moe_shard
 from .spec import (
     BlockPlacement,
@@ -614,8 +616,8 @@ def _agree_bool_flags(flags: list[bool]) -> list[bool]:
     """Agree per-entry boolean flags across WORLD with ``MIN`` so gather fallback stays in lockstep."""
     if not flags or not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
         return flags
-    backend = dist.get_backend()
-    dev = "cuda" if backend == "nccl" else ("npu" if backend == "hccl" else "cpu")
+    platform = get_platform()
+    dev = "cpu" if dist.get_backend() == "gloo" or not platform.is_available() else platform.device_name
     t = torch.tensor([1 if f else 0 for f in flags], dtype=torch.int32, device=dev)
     dist.all_reduce(t, op=dist.ReduceOp.MIN)
     return [bool(x) for x in t.cpu().tolist()]
