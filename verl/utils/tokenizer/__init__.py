@@ -16,6 +16,7 @@ from .tokenizer import (
     build_multimodal_processor_inputs,
     collapse_vision_tokens,
     get_processor_token_id,
+    get_vision_placeholder_token_ids,
     hf_processor,
     hf_tokenizer,
     normalize_token_ids,
@@ -28,6 +29,7 @@ __all__ = [
     "normalize_token_ids",
     "build_multimodal_processor_inputs",
     "get_processor_token_id",
+    "get_vision_placeholder_token_ids",
     "collapse_vision_tokens",
     "uses_vision_token_expansion",
 ]

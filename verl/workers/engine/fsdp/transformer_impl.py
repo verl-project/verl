@@ -106,6 +106,42 @@ def _scale_logits_by_temperature(logits, temperature, *, is_unit_temperature: bo
     return logits / temperature.clamp(min=1e-8).to(logits.dtype)
 
 
+def _truncation_model_outputs(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    micro_batch: TensorDict,
+    truncation: dict,
+    *,
+    temperature: torch.Tensor | None,
+    valid_vocab_size: int | None,
+    banned_token_ids: list[int] | None,
+) -> dict[str, torch.Tensor]:
+    """Score support on the same packed prediction rows as the full-policy log-probs."""
+    from verl.utils.tensor.trunc_support import compute_vllm_truncation_mask_and_log_mass
+
+    input_ids = micro_batch["input_ids"]
+    offsets = input_ids.offsets()
+    # Static padding is a suffix outside the actual sequences. Leave the vocab
+    # in its native dtype so the support helpers can upcast one chunk at a time.
+    num_rows = input_ids.values().size(0)
+    logits = logits[:num_rows]
+    labels = labels[:num_rows]
+    log_mass, in_support, conditional = compute_vllm_truncation_mask_and_log_mass(
+        logits,
+        labels,
+        **truncation,
+        return_log_probs=True,
+        temperature=None if temperature is None else temperature[:num_rows],
+        valid_vocab_size=valid_vocab_size,
+        banned_token_ids=banned_token_ids,
+    )
+    return {
+        "truncated_log_probs": torch.nested.nested_tensor_from_jagged(conditional, offsets),
+        "log_support_mass": torch.nested.nested_tensor_from_jagged(log_mass, offsets),
+        "in_support": torch.nested.nested_tensor_from_jagged(in_support, offsets),
+    }
+
+
 def _slice_topk_labels_for_ulysses(topk_labels: torch.Tensor, pad_size: int) -> torch.Tensor:
     """Apply the token stream's Ulysses suffix padding and sequence slice."""
     if pad_size:
@@ -1287,6 +1323,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         return model_inputs, output_args
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
+        """Compute token scores and requested statistics on causally aligned prediction rows."""
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:
             raise ValueError("FSDPEngineWithLMHead only supports `use_remove_padding=True`.")
@@ -1317,6 +1354,31 @@ class FSDPEngineWithLMHead(FSDPEngine):
         # back to the original out-of-place scaling path.
         temperature_is_one = output_args.get("temperature_is_one", False)
         batch_invariant = self.engine_config.batch_invariant
+        truncation = tu.get_non_tensor_data(data=micro_batch, key="truncation", default=None)
+        # Use the same untruncated scores for actor and reference KL, including
+        # a separate reference worker whose batch_invariant setting may differ.
+        sampler_precision = truncation is not None or tu.get_non_tensor_data(micro_batch, "sampler_precision", False)
+        if sampler_precision:
+            raw_logits = getattr(output, "logits", None)
+            if (
+                use_fused_kernels
+                or not isinstance(raw_logits, torch.Tensor)
+                or isinstance(raw_logits, DTensor)
+                or raw_logits.layout != torch.strided
+            ):
+                raise ValueError("FSDP truncation requires dense vocabulary logits with use_fused_kernels=False")
+            if distillation_use_topk or score_centering or distillation_only:
+                raise ValueError("FSDP truncation cannot be combined with distillation or score centering.")
+        if truncation is not None:
+            from verl.utils.tokenizer import get_vision_placeholder_token_ids
+
+            if self.use_ulysses_sp:
+                raise NotImplementedError("FSDP truncation requires ulysses_sequence_parallel_size=1")
+            model_config = getattr(self, "model_config", None)
+            tokenizer = getattr(model_config, "tokenizer", None)
+            processor = getattr(model_config, "processor", None)
+            valid_vocab_size = len(tokenizer) if tokenizer is not None else None
+            banned_token_ids = get_vision_placeholder_token_ids(processor) if processor is not None else None
 
         input_ids = micro_batch["input_ids"]
         input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
@@ -1345,6 +1407,21 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     )
                     v = self._gather_and_unpad_packed(v, output_args["pad_size"])
                     model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+        elif sampler_precision:
+            from verl.utils.tensor.trunc_support import compute_full_policy_scores
+
+            unscaled_logits_rmpad = output.logits.squeeze(0)
+            trunc_temperature = None if temperature_is_one else temperature_rmpad
+            scores = compute_full_policy_scores(
+                unscaled_logits_rmpad,
+                input_ids_rmpad_rolled,
+                trunc_temperature,
+                calculate_entropy=calculate_entropy,
+                calculate_sum_pi_squared=calculate_sum_pi_squared,
+            )
+            log_probs = scores["log_probs"]
+            entropy_rmpad = scores.get("entropy")
+            sum_pi_squared_rmpad = scores.get("sum_pi_squared")
         else:
             logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
             # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
@@ -1417,6 +1494,18 @@ class FSDPEngineWithLMHead(FSDPEngine):
         if calculate_sum_pi_squared:
             sum_pi_squared = torch.nested.nested_tensor_from_jagged(sum_pi_squared_rmpad, cu_seqlens)
 
+        if truncation is not None:
+            model_output.update(
+                _truncation_model_outputs(
+                    unscaled_logits_rmpad,
+                    input_ids_rmpad_rolled,
+                    micro_batch,
+                    truncation,
+                    temperature=trunc_temperature,
+                    valid_vocab_size=valid_vocab_size,
+                    banned_token_ids=banned_token_ids,
+                )
+            )
         if not distillation_only:
             model_output["log_probs"] = log_probs
         if calculate_entropy:

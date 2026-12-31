@@ -36,6 +36,7 @@ from verl.trainer.ppo.rollout_corr_helper import (
     compute_is_metrics,
     compute_offpolicy_metrics,
     compute_rollout_correction_and_rejection_mask,
+    has_sequence_level_rollout_rs,
 )
 from verl.utils.distributed.device import get_device_name, is_device_available
 
@@ -145,6 +146,7 @@ def test_basic_rollout_correction():
 def test_each_supported_rollout_rs_option(option: str, threshold):
     """Ensure every supported RS option produces metrics without error."""
     assert option in SUPPORTED_ROLLOUT_RS_OPTIONS
+    assert has_sequence_level_rollout_rs(option) == option.startswith("seq_")
 
     batch_size, seq_length = 3, 7
     device = get_device_name() if is_device_available() else "cpu"
@@ -191,6 +193,29 @@ def test_rollout_rs_multiple_options():
     for option in rollout_rs.split(","):
         key = f"rollout_corr/rollout_rs_{option}_mean"
         assert key in metrics, f"Metrics missing for chained option {option}"
+
+
+def test_batch_acceptance_counts_final_support_veto_without_rollout_rs():
+    from verl.protocol import DataProto
+    from verl.trainer.config.algorithm import RolloutCorrectionConfig
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+
+    cfg = RolloutCorrectionConfig(support_mode="recompute", rollout_is=None, rollout_rs=None)
+    sampled = torch.tensor([[True], [True], [False]])
+    scores = torch.zeros(3, 1)
+    batch = DataProto.from_dict(
+        tensors=dict(
+            old_log_probs=scores,
+            old_log_support_mass=scores,
+            old_truncated_log_probs=torch.tensor([[-torch.inf], [0.0], [-torch.inf]]),
+            rollout_log_probs=scores,
+            old_in_support=torch.tensor([[False], [True], [False]]),
+            response_mask=sampled,
+        )
+    )
+    batch, metrics = compute_rollout_correction_and_add_to_batch(batch, cfg)
+    assert batch.batch["response_mask"].tolist() == [[False], [True], [False]]
+    assert metrics["trunc_pg/rs_acceptance"] == 0.5
 
 
 def test_metrics_completeness():
@@ -244,13 +269,10 @@ def test_metrics_completeness():
     expected_metrics = expected_is_metrics + expected_offpolicy_metrics
 
     missing_metrics = [m for m in expected_metrics if m not in metrics]
-    if missing_metrics:
-        print(f"   ✗ Missing metrics: {missing_metrics}")
-        return False
+    assert not missing_metrics, f"Missing metrics: {missing_metrics}"
 
     print(f"   ✓ All {len(expected_metrics)} expected metrics present")
     print(f"   Total metrics returned: {len(metrics)}")
-    return True
 
 
 def test_offpolicy_metrics():

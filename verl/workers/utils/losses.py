@@ -20,10 +20,12 @@ from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import (
     agg_loss,
+    compute_policy_loss_bypass_with_mask,
     compute_value_loss,
     get_policy_loss_fn,
     get_policy_loss_spec,
     kl_penalty,
+    policy_support_mask,
 )
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.logger.metric import AggregationType, Metric
@@ -124,6 +126,13 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
 
     # select fields and convert to padded tensor
     fields = ["response_mask", "old_log_probs", "advantages"]
+    rc = config.policy_loss.get("rollout_correction") or {}
+    recompute = rc.get("support_mode") == "recompute"
+    if recompute:
+        mass = no_padding_2_padding(model_output["log_support_mass"], data)
+        membership = no_padding_2_padding(model_output["in_support"], data).bool()
+        conditional = no_padding_2_padding(model_output["truncated_log_probs"], data)
+        fields.extend(k for k in ("old_truncated_log_probs", "old_in_support", "rollout_response_mask") if k in data)
     if "rollout_is_weights" in data:
         fields.append("rollout_is_weights")
     fields.extend(key for key in spec.extra_tensor_fields if key in data)
@@ -141,23 +150,61 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
 
     loss_agg_mode = config.loss_agg_mode
 
-    pg_loss, pg_metrics = policy_loss_fn(
+    metrics = {}
+    pg_log_prob = log_prob
+    bypass = loss_mode == "bypass_mode"
+    if recompute:
+        sampled = data.get("rollout_response_mask", response_mask).bool()
+        sequences = sampled.any(-1)
+        # A finite conditional score already accounts for include_sampled. It
+        # can never restore an invalid vocabulary slot or a nonfinite logit.
+        valid = conditional.isfinite()
+        pg_log_prob = conditional.masked_fill(~valid, 0)
+        if not bypass:
+            old_conditional = data["old_truncated_log_probs"]
+            old_valid = old_conditional.isfinite()
+            old_log_prob = old_conditional.masked_fill(~old_valid, 0)
+            response_mask = response_mask & policy_support_mask(valid & old_valid, sampled, rc)
+
+        with torch.no_grad():
+            missed = sampled & ~membership
+            old_in = data.get("old_in_support", torch.ones_like(membership))
+            # Sum numerators and denominators independently across uneven microbatches and DP ranks.
+            metrics.update(
+                Metric.from_dict(
+                    {
+                        "trunc_pg/_tokens": sampled.sum(),
+                        "trunc_pg/_sequences": sequences.sum(),
+                        "trunc_pg/_out_of_support_token_frac": missed.sum(),
+                        "trunc_pg/_out_of_support_seq_frac": missed.any(-1).sum(),
+                        "trunc_pg/_full_tail_mass": masked_sum(-mass.expm1(), sampled),
+                        "trunc_pg/_support_change_rate": ((old_in != membership) & sampled).sum(),
+                    },
+                    aggregation=AggregationType.SUM,
+                )
+            )
+
+    loss_kwargs = dict(
         old_log_prob=old_log_prob,
-        log_prob=log_prob,
+        log_prob=pg_log_prob,
         advantages=advantages,
         response_mask=response_mask,
         loss_agg_mode=loss_agg_mode,
         config=config,
-        rollout_is_weights=rollout_is_weights,
-        **policy_loss_kwargs,
     )
+    if recompute and bypass:
+        pg_loss, pg_metrics, response_mask = compute_policy_loss_bypass_with_mask(**loss_kwargs, in_support=valid)
+        accepted_seq = (~sampled | response_mask.bool()).all(-1) & sequences
+        metrics["trunc_pg/_rs_acceptance"] = Metric(AggregationType.SUM, accepted_seq.sum())
+    else:
+        pg_loss, pg_metrics = policy_loss_fn(**loss_kwargs, rollout_is_weights=rollout_is_weights, **policy_loss_kwargs)
 
     # Plain policy metrics are local means. A loss can provide its own aggregation via Metric.
-    metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
+    metrics.update(Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN))
     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
-    old_logprobs_mismatch = ((log_prob.float() != old_log_prob.float()) & response_mask).sum()
+    old_logprobs_mismatch = ((pg_log_prob.float() != old_log_prob.float()) & response_mask).sum()
     metrics["actor/old_logprobs_mismatch_count"] = Metric(
         value=old_logprobs_mismatch * config.global_batch_info["dp_size"], aggregation=AggregationType.SUM
     )
@@ -201,6 +248,10 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     # add kl loss
     if config.use_kl_loss:
         ref_log_prob = data["ref_log_prob"]
+        if recompute:
+            # Avoid infinities inside nonlinear KL penalties on vetoed actions.
+            kl_log_prob = kl_log_prob.masked_fill(~response_mask, 0)
+            ref_log_prob = ref_log_prob.masked_fill(~response_mask, 0)
         # compute kl loss
         kld = kl_penalty(logprob=kl_log_prob, ref_logprob=ref_log_prob, kl_penalty=config.kl_loss_type)
         kl_loss = agg_loss(

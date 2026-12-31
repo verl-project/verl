@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 12/08/2026.
+Last updated: 12/29/2026.
 
 ---
 
@@ -125,6 +125,85 @@ This separation ensures:
 - ✅ Rejection sampling provides hard filtering (remove extreme outliers)
 - ✅ Both mechanisms can be enabled independently or together
 - ✅ Safety bounds prevent numerical overflow in all cases
+
+## Recompute the actor's truncated sampling support
+
+With `processed_logprobs`, vLLM reports the sampled token's probability conditional on the tokens it kept. The default actor score (`support_mode=full`) uses the whole vocabulary. For example, if top-p retains mass 0.82, an unchanged actor's full probability divided by the processed probability is 0.82 at that position. A trajectory with that ratio at every position fails Geo-RS's 0.999–1.001 band, even before the first update. GuoCheng24 reported this denominator mismatch in [#8020](https://github.com/verl-project/verl/issues/8020).
+
+`support_mode=recompute` targets the actor policy conditional on its retained set $S$ (`support_target=truncated`). For sampled token $a$ and temperature-scaled logits $z$, the learner scores $a$ directly on the retained logits.
+
+$$
+\log \pi(a \mid S) = (z_a - m) - \log\sum_{i \in S} \exp(z_i - m),
+\qquad m = \max_{i \in S} z_i.
+$$
+
+Centering at the retained maximum preserves differences even when an excluded logit is very large. The learner records the retained mass separately for diagnostics. It only needs the sampled token's processed rollout log-probability, even with unbounded top-k.
+
+The learner follows the [vLLM 0.35.0 sampling order](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/worker/gpu/sample/sampler.py#L260-L271). It promotes logits to FP32 (FP64 for double inputs) before temperature scaling. Tokenizer vocabulary limits, banned image and video placeholders and nonfinite sampled logits are hard exclusions. Both actor and reference compute untruncated scores at the same precision for KL. Entropy and the sum of squared probabilities also use the full policy.
+
+1. Min-p keeps logits at or above the largest eligible logit plus `log(min_p)` when `min_p > 0`.
+2. Top-k ranks eligible tokens by descending score, breaking ties by ascending token ID. It keeps at most k tokens. Both `-1` and `0` disable the limit.
+3. Top-p normalizes within those survivors, keeping the shortest ranked prefix that reaches the requested cumulative probability.
+
+The tie rule follows the native vLLM Triton kernels. With logits `[2, 1, 1, 0]`, [top-k of 2](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/sample/ops/topk_topp_triton.py#L398-L444) keeps IDs 0 and 1. With `[1, 1, 0]` and no top-k limit, [top-p of 0.4](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/sample/ops/topk_topp_triton.py#L1478-L1511) keeps only ID 0. The [PyTorch fallback](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/sample/ops/topk_topp_sampler.py#L253-L257) can keep extra top-k ties. Other kernels and rounding near cutoffs can change the selected set.
+
+Decoupled Geo-RS compares the frozen old actor's conditional score with the processed rollout score, before masking. PPO then compares current and old conditional scores. For example, these overrides select synchronous V1 training with FSDP2 and a top-p nucleus.
+
+```yaml
+trainer:
+  use_v1: true
+  v1:
+    trainer_mode: sync
+actor_rollout_ref:
+  model:
+    use_fused_kernels: false
+    use_remove_padding: true
+  actor:
+    strategy: fsdp2
+    fsdp_config:
+      ulysses_sequence_parallel_size: 1
+  rollout:
+    name: vllm
+    calculate_log_probs: true
+    logprobs_mode: processed_logprobs
+    temperature: 1.0
+    min_p: 0.0
+    top_p: 0.8
+    top_k: -1
+algorithm:
+  rollout_correction:
+    support_mode: recompute
+    support_target: truncated
+    rollout_is: null
+    rollout_rs: seq_mean_k1
+    rollout_rs_threshold: "0.999_1.001"
+```
+
+For bypass PPO, keep the rollout and trainer settings above and use the following correction block. Each update compares the current actor's conditional score directly with the processed rollout score. The trainer skips the old-actor forward.
+
+```yaml
+algorithm:
+  rollout_correction:
+    bypass_mode: true
+    loss_type: ppo_clip
+    support_mode: recompute
+    support_target: truncated
+    rollout_is: null
+    rollout_rs: seq_mean_k1
+    rollout_rs_threshold: "0.999_1.001"
+```
+
+By default, a sampled action outside the recomputed support has zero importance weight and is excluded from the policy loss. Sequence-level IS or any sequence-level RS criterion vetoes the entire response on a sampled support miss, including a miss first seen in the actor update. `trunc_pg/rs_acceptance` is the fraction of nonempty responses that retain **every** originally sampled token after the final veto. Decoupled training reports acceptance for the frozen old actor at rollout correction time. Bypass training reports it for the current actor at update time. `trunc_pg/out_of_support_token_frac` measures misses over sampled tokens.
+
+Three properties determine what the policy gradient estimates.
+
+- **M1. Singleton nucleus.** While the support contains just one token, its conditional probability is one. Its conditional log-probability and policy-gradient contribution are zero. Entropy and actor-side reference KL still use full-policy scores on the effective loss mask and can contribute gradients.
+- **M2. Coverage.** Unbiased importance sampling of **values** for arbitrary rewards requires $\operatorname{supp}(\pi) \subseteq \operatorname{supp}(q)$, where $\pi$ is the truncated learner and $q$ is the behavior policy. For **policy gradients** at locally fixed support with detached, unclipped weights, coverage is needed for actions with nonzero $\nabla \pi(a)$. A fixed singleton has zero gradient even if the rollout never samples it. If the target gains an action the rollout could never sample, the update omits that action's reward and can reverse the direction of ascent. For example, at `top_p=0.75`, full probabilities $(49,15)/64$ for the rollout and $(47,17)/64$ for the learner yield supports $\{0\}$ and $\{0,1\}$. With rewards $(1,2)$ the sampled IS gradient on the first logit is $+799/4096$, while the truncated objective's gradient is $-799/4096$. Sampler alignment alone therefore gives no unconditional unbiased full-policy gradient guarantee.
+- **M3. Sample-dependent surrogate.** `recompute_include_sampled=true` adds an eligible action removed by min-p, top-k or top-p to its own normalizer. Banned, out-of-vocabulary and `-inf` actions still receive zero weight. This option is off by default. For probabilities $(0.5,0.3,0.2)$ and `top_k=2`, the three separately scored actions sum to $0.5/0.8 + 0.3/0.8 + 0.2 = 1.2$. The resulting scores do not define a normalized categorical distribution, and their PPO ratio is a surrogate. Membership metrics continue to use the original support.
+
+Use the built-in `single_turn_agent` loop, synchronous V1 PPO and FSDP or FSDP2 with packed sequences, dense vocabulary logits and `ulysses_sequence_parallel_size=1`. The learner supports variable-length and statically padded packed batches. Recompute requires stochastic training at `temperature >= 0.01`. Smaller positive temperatures are [raised to 0.01 by vLLM](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/sampling_params.py#L568-L576). Additional logit processors, forced-token replay and score centering are incompatible. In bypass mode, set `algorithm.use_kl_in_reward=false` because the trainer skips the old-actor forward.
+
+Validation uses its own `val_kwargs.min_p`. For greedy vLLM validation, keep it at zero. To sample with a positive threshold, set `val_kwargs.temperature` to a positive value. For speculative decoding with min-p, use the pinned vLLM 0.35.0 [speculative sampler](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py#L276). Earlier 0.34.0 servers reject this combination at request admission.
 
 ## Quick Start: Using Verified Presets
 
