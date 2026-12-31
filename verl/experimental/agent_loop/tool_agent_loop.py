@@ -165,8 +165,8 @@ class ToolAgentLoop(AgentLoopBase):
         # Per-sample tool selection: filter global tools by extra_info.tool_selection
         extra_info = kwargs.get("extra_info", {}) or {}
         tool_selection = extra_info.get("tool_selection")
-        if tool_selection and self.tools:
-            selected = {name: self.tools[name] for name in tool_selection if name in self.tools}
+        if tool_selection is not None:
+            selected = {str(name): self.tools[str(name)] for name in tool_selection if str(name) in self.tools}
             agent_data._active_tools = selected
             agent_data._active_tool_schemas = [
                 t.tool_schema.model_dump(exclude_unset=True, exclude_none=True) for t in selected.values()
@@ -230,7 +230,7 @@ class ToolAgentLoop(AgentLoopBase):
         mm_inputs = {}
         prompt_ids = await self.ct_build_initial_tokens(
             agent_data.messages,
-            tools=schemas,
+            tools=schemas or None,
             images=agent_data.image_data,
             videos=agent_data.video_data,
             audios=agent_data.audio_data,
@@ -406,7 +406,7 @@ class ToolAgentLoop(AgentLoopBase):
             agent_data.prompt_ids,
             agent_data.response_mask,
             agent_data.response_logprobs if agent_data.response_logprobs else None,
-            tools=schemas,
+            tools=schemas or None,
         )
         if len(response_mask) >= self.response_length:
             return AgentState.TERMINATED
