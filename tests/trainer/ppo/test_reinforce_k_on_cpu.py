@@ -14,6 +14,7 @@
 
 """CPU tests for the REINFORCE-K policy loss and V1 rollout bypass."""
 
+import math
 from datetime import timedelta
 from pathlib import Path
 
@@ -25,11 +26,14 @@ from hydra import compose, initialize_config_dir
 from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import compute_policy_loss_vanilla, get_policy_loss_fn
+from verl.utils.logger.metric import Metric
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import left_right_2_no_padding
+from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig
 from verl.workers.config.rollout_correction import RolloutCorrectionConfig
+from verl.workers.engine.utils import postprocess_batch_func
 from verl.workers.utils.losses import ppo_loss
 
 
@@ -123,6 +127,25 @@ def test_reinforce_k_empty_mask(shape, dtype, mode, loss_mode):
     assert all(value == 0.0 for value in metrics.values())
 
 
+def _worker_loss(config, old, current, adv, mask, *, dp_size=1, batch_num_tokens=2, global_batch_size=1):
+    data = TensorDict(
+        {
+            "prompts": torch.zeros(1, 2, dtype=torch.long),
+            "responses": torch.zeros(1, 2, dtype=torch.long),
+            "input_ids": torch.zeros(1, 4, dtype=torch.long),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+            "position_ids": torch.arange(4).unsqueeze(0),
+            "response_mask": mask,
+            "old_log_probs": old,
+            "advantages": adv,
+        },
+        batch_size=[1],
+    )
+    tu.assign_non_tensor(data, dp_size=dp_size, batch_num_tokens=batch_num_tokens, global_batch_size=global_batch_size)
+    output = {"log_probs": torch.nested.as_nested_tensor([current], layout=torch.jagged)}
+    return ppo_loss(config, output, left_right_2_no_padding(data))
+
+
 @pytest.mark.parametrize("loss_mode", ["reinforce_k", "bypass_mode"])
 def test_reinforce_k_v1_worker_uses_rollout_ratio_once(loss_mode):
     config_dir = Path(__file__).resolve().parents[3] / "verl" / "trainer" / "config"
@@ -143,23 +166,8 @@ def test_reinforce_k_v1_worker_uses_rollout_ratio_once(loss_mode):
     policy = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor.policy_loss)
     old = torch.tensor([[-3.0, -1.0]])
     adv = torch.tensor([[1.0, -2.0]])
-    data = TensorDict(
-        {
-            "prompts": torch.zeros(1, 2, dtype=torch.long),
-            "responses": torch.zeros(1, 2, dtype=torch.long),
-            "input_ids": torch.zeros(1, 4, dtype=torch.long),
-            "attention_mask": torch.ones(1, 4, dtype=torch.long),
-            "position_ids": torch.arange(4).unsqueeze(0),
-            "response_mask": torch.ones_like(old, dtype=torch.bool),
-            "old_log_probs": old,
-            "advantages": adv,
-        },
-        batch_size=[1],
-    )
-    tu.assign_non_tensor(data, dp_size=1, batch_num_tokens=2, global_batch_size=1)
     current = torch.tensor([-9.0, -1.0, -2.0, -9.0], requires_grad=True)
-    output = {"log_probs": torch.nested.as_nested_tensor([current], layout=torch.jagged)}
-    loss, metrics = ppo_loss(_actor(policy), output, left_right_2_no_padding(data))
+    loss, metrics = _worker_loss(_actor(policy), old, current, adv, torch.ones_like(old, dtype=torch.bool))
 
     # Only positions 1 and 2 predict response tokens. The first ratio exceeds the default IS cap.
     log_w = current[1:3] - old
@@ -181,27 +189,41 @@ def _reinforce_k_padding_worker(rank, rendezvous_file, rollout_is):
             bypass_mode=True, loss_type="reinforce_k", rollout_is=rollout_is, rollout_is_batch_normalize=True
         )
         config = _actor(PolicyLossConfig(loss_mode="bypass_mode", reinforce_k_beta=0.25, rollout_correction=correction))
-        config.global_batch_info.update(dp_size=2, batch_num_tokens=2)
         old = torch.tensor([[-3.0, -1.0]])
-        current = torch.tensor([[-1.0, -2.0]], requires_grad=True)
         adv = torch.tensor([[1.0, -2.0]])
-        mask = torch.full_like(old, rank == 0, dtype=torch.bool)
-        loss, metrics = get_policy_loss_fn("bypass_mode")(old, current, adv, mask, config=config)
-        loss.backward()
+        outputs = []
+        # Three real rows, padded to two one-row micro-batches per rank.
+        for shift in ((0.0, 0.25), (-0.5, None))[rank]:
+            mask = torch.full_like(old, shift is not None, dtype=torch.bool)
+            current = torch.tensor([-9.0, -3.0, -1.0, -9.0])
+            if shift is not None:
+                current[1:3] += shift
+            current.requires_grad_()
+            loss, metrics = _worker_loss(
+                config, old, current, adv, mask, dp_size=2, batch_num_tokens=6, global_batch_size=3
+            )
+            loss.backward()
+            outputs.append({"metrics": metrics})
 
-        # This must be the next collective on both ranks, including the padding-only rank.
+            if shift is None:
+                assert loss.item() == 0.0
+                assert torch.equal(current.grad, torch.zeros_like(current))
+            else:
+                log_w = current.detach()[1:3] - old
+                reward = -log_w.exp() * adv
+                torch.testing.assert_close(loss, (reward + 0.125 * log_w.square()).sum() / 3)
+                torch.testing.assert_close(current.grad[1:3], ((reward + 0.25 * log_w) / 3).squeeze(0))
+                assert "rollout_corr/rollout_is_batch_norm_factor" not in metrics
+
+        # After backward both ranks must reach the same collective, then reduce the worker's accumulated metrics.
         dist.barrier()
-        if rank == 1:
-            assert loss.item() == 0.0
-            assert torch.equal(current.grad, torch.zeros_like(current))
-        else:
-            # dp_size / batch_num_tokens is one. The IS diagnostics must not reweight the loss.
-            log_w = current.detach() - old
-            reward = -log_w.exp() * adv
-            torch.testing.assert_close(loss, (reward + 0.125 * log_w.square()).sum())
-            torch.testing.assert_close(current.grad, reward + 0.25 * log_w)
-            assert "rollout_corr/rollout_is_mean" in metrics
-            assert "rollout_corr/rollout_is_batch_norm_factor" not in metrics
+        local = postprocess_batch_func(outputs, indices=None, data=TensorDict({}, batch_size=[2]))
+        gathered = allgather_dict_into_dict(local["metrics"], group=dist.group.WORLD)
+        combined = {key: Metric.aggregate_dp(values) for key, values in gathered.items()}
+        # Sequence IS multiplies both token ratios. Only the three observed micro-batches count.
+        exponent = 2 if rollout_is == "sequence" else 1
+        expected = sum(math.exp(exponent * shift) for shift in (0.0, 0.25, -0.5)) / 3
+        assert combined["rollout_corr/rollout_is_mean"] == pytest.approx(expected)
     finally:
         dist.destroy_process_group()
 

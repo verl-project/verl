@@ -2747,7 +2747,10 @@ def compute_policy_loss_bypass_mode(
     else:
         raise ValueError(f"Invalid loss_type: {loss_type}. Must be 'reinforce', 'reinforce_k' or 'ppo_clip'.")
 
-    # Merge rollout correction metrics
-    pg_metrics.update(rollout_metrics)
+    # Padding-only REINFORCE-K micro-batches omit rollout diagnostics. Average only reported observations.
+    if loss_type == "reinforce_k":
+        pg_metrics.update(Metric.from_dict(rollout_metrics, aggregation=AggregationType.POOLED_MEAN))
+    else:
+        pg_metrics.update(rollout_metrics)
 
     return pg_loss, pg_metrics
