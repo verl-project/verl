@@ -403,7 +403,7 @@ def linear_cross_entropy_fwd_mainloop_sm90(
                     if begin < end:
                         for i, j in T.Parallel(BLOCK_M, BLOCK_N):
                             raw_val = logits[i, j] + bias_s[j] if HAS_BIAS else logits[i, j]
-                            val = T.alloc_var(
+                            val_hit = T.alloc_var(
                                 T.float32,
                                 init=(
                                     T.tanh(raw_val * inv_softcap) * (softcap * inv_temperature)
@@ -415,7 +415,7 @@ def linear_cross_entropy_fwd_mainloop_sm90(
                                 T.float32,
                                 init=T.if_then_else(
                                     (bx * BLOCK_M + i < M) & (vocab_offset + j < N),
-                                    val,
+                                    val_hit,
                                     -T.infinity(T.float32),
                                 ),
                             )
@@ -434,14 +434,14 @@ def linear_cross_entropy_fwd_mainloop_sm90(
                     else:
                         for i, j in T.Parallel(BLOCK_M, BLOCK_N):
                             raw_val = logits[i, j] + bias_s[j] if HAS_BIAS else logits[i, j]
-                            val = (
+                            val_nohit = (
                                 T.tanh(raw_val * inv_softcap) * (softcap * inv_temperature)
                                 if HAS_SOFTCAP
                                 else raw_val * inv_temperature
                             )
                             logits[i, j] = T.if_then_else(
                                 (bx * BLOCK_M + i < M) & (vocab_offset + j < N),
-                                val,
+                                val_nohit,
                                 -T.infinity(T.float32),
                             )
                 else:
@@ -449,7 +449,7 @@ def linear_cross_entropy_fwd_mainloop_sm90(
                         row = bx * BLOCK_M + i
                         is_valid = (row < M) & (vocab_offset + j < N)
                         raw_val = logits[i, j] + bias_s[j] if HAS_BIAS else logits[i, j]
-                        val = T.alloc_var(
+                        val_small = T.alloc_var(
                             T.float32,
                             init=(
                                 T.tanh(raw_val * inv_softcap) * (softcap * inv_temperature)
@@ -459,7 +459,7 @@ def linear_cross_entropy_fwd_mainloop_sm90(
                         )
                         scaled = T.alloc_var(
                             T.float32,
-                            init=T.if_then_else(is_valid, val, -T.infinity(T.float32)),
+                            init=T.if_then_else(is_valid, val_small, -T.infinity(T.float32)),
                         )
                         logits[i, j] = scaled
                         if any_hit_s[0] != 0:
@@ -472,10 +472,10 @@ def linear_cross_entropy_fwd_mainloop_sm90(
                 T.reduce_max(logits, tile_max, dim=-1)
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
                     is_valid = (bx * BLOCK_M + i < M) & (vocab_offset + j < N)
-                    val = logits[i, j]
-                    e = T.if_then_else(is_valid, T.exp(val - tile_max[i]), 0.0)
+                    logit_v = logits[i, j]
+                    e = T.if_then_else(is_valid, T.exp(logit_v - tile_max[i]), 0.0)
                     probs[i, j] = e
-                    logits[i, j] = T.if_then_else(is_valid, e * val, 0.0)
+                    logits[i, j] = T.if_then_else(is_valid, e * logit_v, 0.0)
                 T.reduce_sum(probs, tile_sum, dim=-1)
                 T.reduce_sum(logits, tile_wsum, dim=-1)
 

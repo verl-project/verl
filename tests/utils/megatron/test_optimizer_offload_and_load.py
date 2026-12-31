@@ -171,6 +171,8 @@ def init_hdo_optimizer(model, fraction):
         weight_decay=0.0,
         use_distributed_optimizer=True,
         optimizer_cpu_offload=True,
+        # megatron-core >= 0.21 asserts that CPU offload is used with the precision-aware optimizer.
+        use_precision_aware_optimizer=True,
         optimizer_offload_fraction=fraction,
         overlap_cpu_optimizer_d2h_h2d=True,
         bf16=True,

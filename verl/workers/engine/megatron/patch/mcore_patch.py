@@ -626,20 +626,55 @@ def apply_mtp_inference_patch():
 # input tensors and their grads will stay in gpu memory after forward_backward completes.
 # see https://github.com/NVIDIA/Megatron-LM/pull/3267
 def apply_patch_megatron_recomputation_backward():
-    import megatron.core.tensor_parallel.random as rd
+    """Patch ``CheckpointFunction.backward`` to release saved tensors (MoE residual-memory leak).
+
+    Works across megatron-core layouts:
+      * <= 0.20.x: ``CheckpointFunction`` and its helpers live in ``tensor_parallel.random``.
+      * >= 0.21:   they moved to ``megatron.core.activation_policy.recompute.checkpointing``, and
+        ``backward`` additionally restores the autocast context, toggles the "checkpointing" flag,
+        suspends tensor observation and tolerates CUDA-graph capture. Those steps are preserved here.
+    """
     import torch
+    from torch.utils.checkpoint import detach_variable
+
+    import megatron.core.tensor_parallel.random as rd
+    from megatron.core.tensor_parallel.utils import gather_split_1d_tensor
+    from megatron.core.utils import safely_set_viewless_tensor_data
+
+    try:
+        import megatron.core.activation_policy.recompute.checkpointing as ckpt_mod
+    except ImportError:  # megatron-core <= 0.20.x
+        ckpt_mod = None
 
     _fork_rng = rd._fork_rng
     _set_all_rng_states = rd._set_all_rng_states
-    detach_variable = rd.detach_variable
-    gather_split_1d_tensor = rd.gather_split_1d_tensor
-    safely_set_viewless_tensor_data = rd.safely_set_viewless_tensor_data
+    checkpoint_function_cls = ckpt_mod.CheckpointFunction if ckpt_mod is not None else rd.CheckpointFunction
+
+    if ckpt_mod is not None:
+        from megatron.core.tensor_observation import suspend_tensor_observations
+
+        _set_checkpointing = ckpt_mod._set_checkpointing
+        _unset_checkpointing = ckpt_mod._unset_checkpointing
+    else:
+        suspend_tensor_observations = None
+        _set_checkpointing = _unset_checkpointing = None
+
+    def _is_graph_capturing():
+        try:
+            from megatron.core.transformer.cuda_graphs import is_graph_capturing
+        except ImportError:
+            return False
+        return is_graph_capturing()
 
     @staticmethod
     def patch_backward(ctx, *args):
         """Backward pass."""
-        if not torch.autograd._is_checkpoint_valid():
+        new_layout = ckpt_mod is not None
+        if not torch.autograd._is_checkpoint_valid() and not (new_layout and _is_graph_capturing()):
             raise RuntimeError("Checkpointing is not compatible with .grad(), please use .backward() if possible")
+        if new_layout:
+            _set_checkpointing()
+
         inputs = ctx.saved_tensors
         if ctx.distribute_saved_activations:
             safely_set_viewless_tensor_data(inputs[0], gather_split_1d_tensor(inputs[0].data).view(ctx.input_0_shape))
@@ -651,8 +686,18 @@ def apply_patch_megatron_recomputation_backward():
             # Compute the forward pass.
             detached_inputs = detach_variable(inputs)
 
-            with torch.enable_grad():
-                outputs = ctx.run_function(*detached_inputs)
+            if new_layout:
+                autocast_context = torch.autocast(
+                    device_type="cuda",
+                    dtype=ctx.autocast_dtype,
+                    enabled=ctx.autocast_enabled,
+                    cache_enabled=ctx.autocast_cache_enabled,
+                )
+                with torch.enable_grad(), autocast_context, suspend_tensor_observations():
+                    outputs = ctx.run_function(*detached_inputs)
+            else:
+                with torch.enable_grad():
+                    outputs = ctx.run_function(*detached_inputs)
 
         if isinstance(outputs, torch.Tensor):
             outputs = (outputs,)
@@ -697,6 +742,9 @@ def apply_patch_megatron_recomputation_backward():
                         t.grad.record_stream(cur_stream)
                         t.grad.untyped_storage().resize_(0)
         # ctx.saved_tensors = None
+        if new_layout:
+            _unset_checkpointing()
         return (None, None) + grads
 
-    rd.CheckpointFunction.backward = patch_backward
+    # In >= 0.21, ``rd.CheckpointFunction`` is the same class re-exported from ckpt_mod.
+    checkpoint_function_cls.backward = patch_backward
