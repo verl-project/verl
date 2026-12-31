@@ -104,12 +104,12 @@ ALGORITHM=(
 )
 
 REWARD=(
-    reward_model.reward_manager=dapo
-    +reward_model.reward_kwargs.overlong_buffer_cfg.enable=True
-    +reward_model.reward_kwargs.overlong_buffer_cfg.len=4096
-    +reward_model.reward_kwargs.overlong_buffer_cfg.penalty_factor=1.0
-    +reward_model.reward_kwargs.overlong_buffer_cfg.log=False
-    +reward_model.reward_kwargs.max_resp_len=${max_response_length}
+    reward.reward_manager.name=dapo
+    +reward.reward_kwargs.overlong_buffer_cfg.enable=True
+    +reward.reward_kwargs.overlong_buffer_cfg.len=4096
+    +reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=1.0
+    +reward.reward_kwargs.overlong_buffer_cfg.log=False
+    +reward.reward_kwargs.max_resp_len=${max_response_length}
 )
 
 DATA=(

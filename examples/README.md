@@ -89,8 +89,10 @@ All run scripts follow the same shape:
    - `ppo_micro_batch_size` / `log_prob_micro_batch_size` → use the
      `_per_gpu` suffix.
    - `data.val_batch_size` → removed.
-   - Top-level `reward_model.*` → use `reward_model.reward_model.*` /
-     `reward.reward_model.*` as applicable.
+   - Top-level `reward_model.*`, `custom_reward_function.*`, and
+     `sandbox_fusion.*` → use `reward.reward_model.*`,
+     `reward.reward_manager.name`, `reward.reward_kwargs.*`,
+     `reward.custom_reward_function.*`, and `reward.sandbox_fusion.*`.
    - `actor.ulysses_sequence_parallel_size` → use
      `actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size`.
 
