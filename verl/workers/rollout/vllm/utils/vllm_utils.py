@@ -22,8 +22,8 @@ import re
 import signal
 import threading
 import traceback
-from collections.abc import Callable, Mapping
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
 
 import torch
@@ -190,6 +190,83 @@ def _checkpoint_layout_for_bake(model: torch.nn.Module):
             t.data = orig
 
 
+class QuantizedReloadCache:
+    """Keep checkpoint-layout siblings together when vLLM repacks a touched quantized module.
+
+    The first full reload discovers the fields of each packed projection or expert layer.
+    Later reloads can supply just the changed fields. IPC storage is reused after each bucket.
+    """
+
+    def __init__(self, packed_modules_mapping: Mapping[str, Sequence[str]]):
+        self.fused = {piece: fused for fused, pieces in packed_modules_mapping.items() for piece in (*pieces, fused)}
+        self.groups: dict[str, dict[str, torch.Tensor]] = {}
+        self.singletons: set[str] = set()
+        self.seeded = False
+
+    def _group(self, name: str) -> str | None:
+        module = name.rpartition(".")[0].removesuffix(".base_layer")
+        if ".experts." in module:
+            return module.split(".experts.", 1)[0] + ".experts"
+        parent, sep, leaf = module.rpartition(".")
+        if leaf in self.fused:
+            return parent + sep + self.fused[leaf]
+        return None
+
+    def batches(
+        self,
+        weights: list[tuple[str, torch.Tensor]],
+        pending: dict[str, dict[str, torch.Tensor]],
+        device: torch.device,
+        is_last: bool,
+        *,
+        copy_views: bool = True,
+    ) -> Iterator[list[tuple[str, torch.Tensor]]]:
+        """Yield complete loader groups. Each reload stages its own pending fields until they are loaded."""
+        buffered = pending if self.seeded else self.groups
+        current = {}
+        ready = []
+        for name, tensor in weights:
+            group = self._group(name)
+            if group is None or group in self.singletons:
+                # Layerwise loaders may retain even a streamed input after the IPC acknowledgement.
+                ready.append((name, tensor.clone() if copy_views else tensor))
+                continue
+            buffered.setdefault(group, {})[name] = tensor.detach().to("cpu", copy=True)
+            current.setdefault(group, {})[name] = tensor
+
+        if ready:
+            yield ready
+            del ready
+        if not self.seeded and not is_last:
+            return  # The full seed defines the sibling set, including scales.
+
+        for group in list(buffered) if is_last else current:
+            updates = buffered[group]
+            cached = self.groups.get(group, {})
+            if not is_last and (not cached or not cached.keys() <= updates.keys()):
+                continue
+            fields = cached | updates if self.seeded else updates
+            fresh = current.get(group, {})
+            # Only siblings from earlier buckets/reloads need a trip back from the CPU.
+            yield [
+                (
+                    name,
+                    (fresh[name].clone() if copy_views else fresh[name])
+                    if name in fresh
+                    else tensor.to(device, copy=True),
+                )
+                for name, tensor in fields.items()
+            ]
+            if len(fields) == 1:
+                self.singletons.add(group)
+                self.groups.pop(group, None)
+            else:
+                self.groups[group] = fields
+            pending.pop(group, None)
+        if is_last:
+            self.seeded = True
+
+
 class vLLMColocateWorkerExtension:
     """
     The class for vLLM's worker to inherit from, in the colocate setting.
@@ -208,6 +285,7 @@ class vLLMColocateWorkerExtension:
     _nvfp4_per_token_config = None
     _is_engram_model: bool = False
     _engram_weights_loaded: bool = False
+    _quantized_reload_cache: Optional[QuantizedReloadCache] = None
 
     def __new__(cls, **kwargs):
         set_death_signal()
@@ -270,6 +348,7 @@ class vLLMColocateWorkerExtension:
         instance._nvfp4_per_token_config = nvfp4_per_token_config
         instance._is_engram_model = any(arch in ENGRAM_MODEL_ARCHITECTURES for arch in architectures)
         instance._engram_weights_loaded = load_format != "dummy"
+        instance._quantized_reload_cache = None
         return instance
 
     def _get_drafter_model(self):
@@ -395,10 +474,19 @@ class vLLMColocateWorkerExtension:
             self.remove_lora(VLLM_LORA_INT_ID)
             logger.info("LoRA adapter sync: remove old lora and prepare new lora")
 
+        cache: QuantizedReloadCache | None = None
+        pending: dict[str, dict[str, torch.Tensor]] = {}
+        if not lora_sync and is_quantized_model(self.model_runner.vllm_config):
+            cache = self._quantized_reload_cache
+            if cache is None:
+                get_model = getattr(self.model_runner, "get_model", None)
+                model = get_model() if callable(get_model) else self.model_runner.model
+                cache = QuantizedReloadCache(getattr(model, "packed_modules_mapping", None) or {})
+
         # =========================== step 2: receive weights and update ===========================
         # LoRA adapters need a single complete tensor dict per ``add_lora``, but
         # the bucketed transport may split one across buckets. Accumulate and
-        # apply only after ``is_last``; standard base weights load per bucket.
+        # apply only after ``is_last``.
         lora_weights: dict[str, torch.Tensor] | None = {} if lora_sync else None
         lora_config = getattr(getattr(self.model_runner, "lora_manager", None), "lora_config", None)
         lora_dtype = getattr(lora_config, "lora_dtype", None)
@@ -409,47 +497,70 @@ class vLLMColocateWorkerExtension:
             pin_memory = is_pin_memory_available()
 
         received_engram_from_ipc = False
+        post_reload_engram = None
+        with ExitStack() as reload_stack:
+            if cache is None:
+                copy_bucket_views = reload_stack.enter_context(
+                    nullcontext(False) if lora_sync else self._weight_reload_context()
+                )
+                reload_started = True
+                reload_copy_views = bool(copy_bucket_views)
+            else:
+                copy_bucket_views = False
+                reload_started = False
+                reload_copy_views = False
 
-        def on_bucket_received(weights: list[tuple[str, torch.Tensor]], is_last: bool) -> None:
-            nonlocal received_engram_from_ipc
-            if lora_weights is not None:
-                # Copy: add_lora keeps these past the callback (reused IPC buffer, #6454). One CPU block per
-                # bucket in vLLM's LoRA dtype turns vLLM's per-tensor cast and pin_memory into no-ops.
-                if isinstance(lora_dtype, torch.dtype) and weights:
-                    sizes = [tensor.numel() for _, tensor in weights]
-                    block = torch.empty(sum(sizes), dtype=lora_dtype, device="cpu", pin_memory=pin_memory)
-                    parts = block.split(sizes)
-                    for part, (_, tensor) in zip(parts, weights, strict=True):
-                        part.copy_(tensor.reshape(-1))
-                    lora_weights.update(
-                        (name, part.view(tensor.shape)) for (name, tensor), part in zip(weights, parts, strict=True)
+            def start_model_reload() -> None:
+                nonlocal reload_started, reload_copy_views
+                if not reload_started:
+                    reload_copy_views = bool(reload_stack.enter_context(self._weight_reload_context()))
+                    reload_started = True
+
+            def on_bucket_received(weights: list[tuple[str, torch.Tensor]], is_last: bool) -> None:
+                nonlocal received_engram_from_ipc
+                if lora_weights is not None:
+                    # Copy: add_lora keeps these past the callback (reused IPC buffer, #6454). One CPU block per
+                    # bucket in vLLM's LoRA dtype turns vLLM's per-tensor cast and pin_memory into no-ops.
+                    if isinstance(lora_dtype, torch.dtype) and weights:
+                        sizes = [tensor.numel() for _, tensor in weights]
+                        block = torch.empty(sum(sizes), dtype=lora_dtype, device="cpu", pin_memory=pin_memory)
+                        parts = block.split(sizes)
+                        for part, (_, tensor) in zip(parts, weights, strict=True):
+                            part.copy_(tensor.reshape(-1))
+                        lora_weights.update(
+                            (name, part.view(tensor.shape)) for (name, tensor), part in zip(weights, parts, strict=True)
+                        )
+                    else:
+                        lora_weights.update((name, tensor.clone()) for name, tensor in weights)
+                    if not is_last:
+                        return
+                    self._update_weights(
+                        list(lora_weights.items()),
+                        peft_config=peft_config,
+                        base_sync_done=base_sync_done,
                     )
-                else:
-                    lora_weights.update((name, tensor.clone()) for name, tensor in weights)
-                if not is_last:
+                    lora_weights.clear()
+                    return
+                if (
+                    self._is_engram_model
+                    and not received_engram_from_ipc
+                    and any(is_engram_table_param(name) for name, _ in weights)
+                ):
+                    received_engram_from_ipc = True
+                if cache is not None:
+                    if not reload_started:
+                        if not weights:
+                            return
+                        start_model_reload()
+                    for batch in cache.batches(weights, pending, device, is_last, copy_views=reload_copy_views):
+                        self._update_weights(batch, peft_config=peft_config, base_sync_done=base_sync_done)
                     return
                 self._update_weights(
-                    list(lora_weights.items()),
+                    weights,
                     peft_config=peft_config,
                     base_sync_done=base_sync_done,
                 )
-                lora_weights.clear()
-                return
-            if (
-                self._is_engram_model
-                and not received_engram_from_ipc
-                and any(is_engram_table_param(name) for name, _ in weights)
-            ):
-                received_engram_from_ipc = True
-            self._update_weights(
-                weights,
-                peft_config=peft_config,
-                base_sync_done=base_sync_done,
-            )
 
-        reload_context = nullcontext(False) if lora_sync else self._weight_reload_context()
-        post_reload_engram = None
-        with reload_context as copy_bucket_views:
             receiver = BucketedWeightReceiver(
                 zmq_handle=self._get_zmq_handle(),
                 device=device,
@@ -457,10 +568,18 @@ class vLLMColocateWorkerExtension:
                 copy_bucket_views=copy_bucket_views,
             )
             receiver.receive_weights(on_bucket_received=on_bucket_received)
+            if cache is not None and not reload_started:
+                # An empty IPC stream is a no-op unless Engram tables still need loading from disk.
+                if not self._is_engram_model or self._engram_weights_loaded:
+                    return
+                start_model_reload()
             if lora_weights is None:
                 post_reload_engram = self._sync_engram_weights_if_needed(
                     received_engram_from_ipc=received_engram_from_ipc
                 )
+
+        if cache is not None and cache.seeded:
+            self._quantized_reload_cache = cache
 
         if post_reload_engram is not None:
             post_reload_engram()
