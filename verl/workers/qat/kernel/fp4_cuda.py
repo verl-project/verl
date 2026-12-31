@@ -40,9 +40,10 @@ def _round_up_to_power_of_two(value):
     return T.reinterpret((ceil_exponent + 127) << 23, "float32")
 
 
-def _mxfp4_scale(amax):
+def _mxfp4_scale(amax, scale_divisor: float = 6.0):
     """Match DeepSeek-V4's FP4 UE8M0 scale recipe."""
-    scale = T.max(amax, 6.0 * (2.0**-126)) * (1.0 / 6.0)
+    min_amax = max(6.0, scale_divisor) * (2.0**-126)
+    scale = T.max(amax, min_amax) * (1.0 / scale_divisor)
     return _round_up_to_power_of_two(scale)
 
 
@@ -51,6 +52,7 @@ def fp4_quant_kernel(
     cols: int,
     in_dtype: str,
     dequant: bool,
+    scale_divisor: float = 6.0,
 ):
     """Compile and cache row-wise MXFP4 quantization with 32 rows per CTA."""
     rows = T.dynamic("rows")
@@ -74,13 +76,13 @@ def fp4_quant_kernel(
             T.copy(X[pid_m * tile_rows, pid_n * MXFP4_GROUP_SIZE], x_shared, disable_tma=True)
             T.reduce_absmax(x_shared, amax_local, dim=1)
             for i in T.Parallel(tile_rows):
-                scale_local[i] = _mxfp4_scale(amax_local[i])
+                scale_local[i] = _mxfp4_scale(amax_local[i], scale_divisor)
             T.copy(scale_local, scale_shared, disable_tma=True)
 
             for i, j in T.Parallel(tile_rows, MXFP4_GROUP_SIZE):
                 quantized = T.Cast(
                     _FP4,
-                    T.clamp(x_shared[i, j] / scale_shared[i], -fp4_max, fp4_max),
+                    T.clamp(T.Cast(_FP32, x_shared[i, j]) / scale_shared[i], -fp4_max, fp4_max),
                 )
                 if dequant:
                     y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[i])

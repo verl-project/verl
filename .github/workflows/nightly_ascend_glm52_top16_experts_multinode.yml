@@ -11,6 +11,7 @@ on:
       - 'tests/special_npu/nightly_ci_ascend/multinode/submit_and_wait_rayjob.sh'
       - 'tests/special_npu/nightly_ci_ascend/run_grpo_glm52_top16_megatron_npu_multinode.sh'
       - 'tests/special_npu/nightly_ci_ascend/glm52_top16_megatron_multinode_patches.json'
+      - 'tests/special_npu/nightly_ci_ascend/glm52_tnd_rope.patch'
   schedule:
     - cron: "0 17 * * *"
 
@@ -90,7 +91,11 @@ jobs:
         shell: bash
         env:
           RAYJOB_ENV: >-
-            {"HCCL_INTER_HCCS_DISABLE":"TRUE","TOTAL_TRAINING_STEPS":"${{ github.event_name == 'pull_request' && '1' || '10' }}"}
+            {
+              "HCCL_INTER_HCCS_DISABLE": "TRUE",
+              "VERL_CI_PATCH_GLM52_TND_ROPE": "1",
+              "TOTAL_TRAINING_STEPS": "${{ github.event_name == 'pull_request' && '1' || '10' }}"
+            }
         run: |
           set -euo pipefail
           LOG_DIR=/root/.cache/temp

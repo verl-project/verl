@@ -215,7 +215,7 @@ def test_rollout_stops_before_the_first_training_stage():
     trainer._sample_replay = MagicMock(return_value=(batch, {}, 1))
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
 
-    for name in ("_balance_batch", "_compute_old_log_prob", "_compute_advantage", "_update_actor"):
+    for name in ("_compute_old_log_prob", "_compute_advantage", "_update_actor"):
         stage = MagicMock(return_value=batch)
         setattr(trainer, name, stage)
         calls.attach_mock(stage, name.removeprefix("_"))
@@ -226,7 +226,6 @@ def test_rollout_stops_before_the_first_training_stage():
     assert [item[0] for item in calls.mock_calls] == [
         "rollout_start",
         "rollout_stop",
-        "balance_batch",
         "compute_old_log_prob",
         "compute_advantage",
         "update_actor",

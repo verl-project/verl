@@ -45,9 +45,10 @@ def _num_vector_cores() -> int:
     return _device_vector_cores(torch.npu.current_device())
 
 
-def _mxfp4_scale_and_e8m0(amax):
+def _mxfp4_scale_and_e8m0(amax, scale_divisor: float = _FP4_MAX):
     """Match DeepSeek-V4's FP4 UE8M0 scale recipe and return (fp32_scale, e8m0_byte)."""
-    raw_scale = T.max(amax, _MIN_AMAX) * (1.0 / _FP4_MAX)
+    min_amax = max(_FP4_MAX, scale_divisor) * (2.0**-126)
+    raw_scale = T.max(amax, min_amax) * (1.0 / scale_divisor)
     bits = T.reinterpret(raw_scale, _UINT32)
     exponent = (bits >> 23) & 0xFF
     mantissa = bits & ((1 << 23) - 1)
@@ -120,6 +121,7 @@ def _build_fp4_quant_kernel(
     in_dtype: str,
     dequant: bool,
     num_cores: int,
+    scale_divisor: float = _FP4_MAX,
 ):
     """Compile and cache row-wise MXFP4 quantization on Ascend vector cores."""
     rows = T.dynamic("rows")
@@ -164,7 +166,7 @@ def _build_fp4_quant_kernel(
                             amax = T.alloc_var(_FP32, init=0.0)
                             for j in range(MXFP4_GROUP_SIZE):
                                 amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
-                            scale, e8m0 = _mxfp4_scale_and_e8m0(amax)
+                            scale, e8m0 = _mxfp4_scale_and_e8m0(amax, scale_divisor)
                             s_ub[i] = e8m0
                             if dequant:
                                 for j in range(MXFP4_GROUP_SIZE):
@@ -190,7 +192,7 @@ def _build_fp4_quant_kernel(
                                 amax = T.alloc_var(_FP32, init=0.0)
                                 for j in range(MXFP4_GROUP_SIZE):
                                     amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
-                                scale, e8m0 = _mxfp4_scale_and_e8m0(amax)
+                                scale, e8m0 = _mxfp4_scale_and_e8m0(amax, scale_divisor)
                                 s_u8[row, col_group] = e8m0
                                 if dequant:
                                     for j in range(MXFP4_GROUP_SIZE):
@@ -220,9 +222,10 @@ def fp4_quant_kernel(
     cols: int,
     in_dtype: str,
     dequant: bool,
+    scale_divisor: float = _FP4_MAX,
 ):
     """Return a callable executing Ascend row-wise MXFP4 quantization."""
-    return _build_fp4_quant_kernel(cols, in_dtype, dequant, _num_vector_cores())
+    return _build_fp4_quant_kernel(cols, in_dtype, dequant, _num_vector_cores(), scale_divisor)
 
 
 @tilelang.jit(target="ascend")

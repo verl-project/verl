@@ -94,6 +94,20 @@ def _client() -> FullyAsyncLLMServerClient:
 
 
 @pytest.mark.asyncio
+async def test_resume_sums_reported_spec_decode_counters(monkeypatch):
+    counts = {"spec_num_draft_tokens": 3, "spec_num_accepted_tokens": 1, "spec_num_verify_steps": 1}
+    segments = [
+        TokenOutput(token_ids=[], stop_reason="aborted"),
+        TokenOutput(token_ids=[1, 2], stop_reason="aborted", extra_fields=counts),
+        TokenOutput(token_ids=[3, 4], stop_reason="completed", extra_fields=counts),
+    ]
+    _install_segments(monkeypatch, segments)
+    output = await _client().generate(request_id="r", prompt_ids=[0], sampling_params={"max_tokens": 4})
+    for key, value in counts.items():
+        assert output.extra_fields[key] == 2 * value
+
+
+@pytest.mark.asyncio
 async def test_async_client_always_retries_aborted_even_with_legacy_partial_rollout_false(monkeypatch):
     segments = [
         TokenOutput(token_ids=[], stop_reason="aborted", extra_fields={"global_steps": 6}),

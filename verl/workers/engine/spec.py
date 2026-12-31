@@ -52,7 +52,15 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
     from torch.distributed.device_mesh import DeviceMesh
 
-__all__ = ["BlockPlacement", "ShardSpec", "derive_dtensor_placement", "translate_flat_indices"]
+__all__ = [
+    "BlockPlacement",
+    "IndexedPlacement",
+    "ShardSpec",
+    "derive_dtensor_placement",
+    "index_runs_1d",
+    "runs_to_block_placement",
+    "translate_flat_indices",
+]
 
 
 @dataclass
@@ -65,15 +73,20 @@ class ShardSpec:
     mesh: Optional[DeviceMesh] = None
     placements: Optional[tuple] = None
     # Explicit placement override for trainers whose sharding is not fully captured
-    # by DTensor placements (e.g. veomni's manual expert-dim split): ``place`` is an
-    # int flat offset or a BlockPlacement in a *virtual* full tensor, and
+    # by DTensor placements (e.g. veomni's manual expert-dim split or Megatron's
+    # HF-coordinate indexed runs): ``place`` is an int flat offset, a
+    # BlockPlacement, or an IndexedPlacement in the HF full tensor, and
     # ``gather_group`` is the ProcessGroup covering every rank that holds a block
     # (pass a real group object -- the engine treats ``None`` as "unsharded").
     # ``contributes=False`` marks a rank whose block is a replica owned by a
     # peer (e.g. HSDP replicate dims): it keeps lockstep with an empty delta.
-    place: Optional[int | BlockPlacement] = None
+    place: Optional[int | BlockPlacement | IndexedPlacement] = None
     gather_group: Optional[ProcessGroup] = None
     contributes: bool = True
+    # When True, the local shard already carries its exact wire dtype (e.g.
+    # quantized weights/scales or FP32 buffers like DeepSeek-V4.1 attn_sink /
+    # gate.bias / hc_*) and must not be cast to ``rollout_dtype``.
+    preserve_dtype: bool = False
     # Optional dim-0-separable converter: ``to_hf_chunk(dim0_start, segment)`` converts a
     # contiguous dim-0 segment ``full[dim0_start : dim0_start + segment.shape[0]]`` of the
     # logical tensor to ``[(hf_name, hf_tensor)]``. Consumed by the SENDER-side NaN row
@@ -149,6 +162,83 @@ class BlockPlacement:
         return int(self.global_offset[0]) * _prod(self.full_shape[1:]) if self.full_shape else 0
 
 
+@dataclass(frozen=True)
+class IndexedPlacement:
+    """This rank's local shard occupies explicit flat HF runs in ``full_shape``.
+
+    ``runs`` is a tuple of contiguous ``(hf_elem, val_elem, n)`` intervals mapping ``n`` elements
+    starting at ``val_elem`` in the flat local shard to ``hf_elem`` in the flattened full tensor.
+    ``indices`` optionally carries the raw flat HF index tensor (present on step-1 /
+    ``with_indices=True`` exports and ``None`` on steady-state replays).
+    """
+
+    full_shape: tuple[int, ...]
+    runs: Optional[tuple[tuple[int, int, int], ...]] = None
+    indices: Optional[torch.Tensor] = None
+
+
+def index_runs_1d(indices: Optional[torch.Tensor]) -> tuple[tuple[int, int, int], ...]:
+    """Compress a 1D flat HF index tensor into contiguous ``(hf_elem, val_elem, n)`` runs."""
+    if indices is None or indices.numel() == 0:
+        return ()
+    idx = indices.reshape(-1)
+    n = idx.numel()
+    if n == 1:
+        return ((int(idx[0].item()), 0, 1),)
+    breaks = (idx[1:] != idx[:-1] + 1).nonzero(as_tuple=False).view(-1).cpu().tolist()
+    starts = [0, *(b + 1 for b in breaks)]
+    ends = [*(b + 1 for b in breaks), n]
+    firsts = idx[starts].cpu().tolist()
+    return tuple((int(h), int(s), int(e - s)) for h, s, e in zip(firsts, starts, ends, strict=True))
+
+
+def runs_to_block_placement(
+    runs: list[tuple[int, int, int]] | tuple[tuple[int, int, int], ...],
+    full_shape: tuple[int, ...],
+) -> Optional[BlockPlacement]:
+    """Promote contiguous HF ``(hf_elem, val_elem, n)`` runs to a :class:`BlockPlacement` when rectangular."""
+    if not runs:
+        return None
+    shape = tuple(int(d) for d in full_shape)
+    if len(runs) == 1:
+        hf0, val0, n = runs[0]
+        if val0 != 0 or n <= 0:
+            return None
+        if len(shape) == 0:
+            return BlockPlacement((), (), ()) if hf0 == 0 and n == 1 else None
+        if len(shape) == 1:
+            return BlockPlacement((n,), (hf0,), shape)
+        trailing = _prod(shape[1:])
+        if trailing > 0 and hf0 % trailing == 0 and n % trailing == 0:
+            return BlockPlacement(
+                (n // trailing, *shape[1:]),
+                (hf0 // trailing, *([0] * (len(shape) - 1))),
+                shape,
+            )
+        if len(shape) == 2:
+            _m, cols = shape
+            if cols > 0 and hf0 // cols == (hf0 + n - 1) // cols:
+                return BlockPlacement((1, n), (hf0 // cols, hf0 % cols), shape)
+        return None
+
+    if len(shape) == 2:
+        _m, cols = shape
+        if cols <= 0:
+            return None
+        hf0, val0, w = runs[0]
+        if val0 != 0 or w <= 0:
+            return None
+        r0, c0 = divmod(hf0, cols)
+        if c0 + w > cols:
+            return None
+        for k, (hf, val, n) in enumerate(runs):
+            if n != w or val != k * w or hf != (r0 + k) * cols + c0:
+                return None
+        return BlockPlacement((len(runs), w), (r0, c0), shape)
+
+    return None
+
+
 def _shard_dim(p) -> Optional[int]:
     """Which tensor dim this placement cuts, or None. ``is_shard()`` misses ``_StridedShard`` on torch 2.13."""
     if p.is_shard():
@@ -174,19 +264,29 @@ def _assert_even_strided(spec: ShardSpec, placements: tuple) -> None:
             )
 
 
-def translate_flat_indices(lidx: torch.Tensor, place: int | BlockPlacement) -> torch.Tensor:
+def translate_flat_indices(lidx: torch.Tensor, place: int | BlockPlacement | IndexedPlacement) -> torch.Tensor:
     """Map shard-local flat positions to full-tensor flat positions.
 
     ``place`` is what the caller's dispatch produced (``spec.place`` or
     :func:`derive_dtensor_placement`): an ``int`` for the
     identity cases (unsharded / replicated / explicit exporter overrides, translate
-    = add), or a :class:`BlockPlacement`. A flat-contiguous block (only dim 0 cut,
-    e.g. FSDP2 ``Shard(0)``) keeps the single-add fast path; any other block does a
-    mixed-radix decompose by the local shape, adds the per-dim offset, and recomposes
-    with the full-tensor strides -- a few divmods on the nnz tensor, no collectives.
+    = add), a :class:`BlockPlacement`, or an :class:`IndexedPlacement`. A
+    flat-contiguous block (only dim 0 cut, e.g. FSDP2 ``Shard(0)``) keeps the
+    single-add fast path; any other block does a mixed-radix decompose by the
+    local shape, adds the per-dim offset, and recomposes with the full-tensor
+    strides -- a few divmods on the nnz tensor, no collectives.
     """
     if isinstance(place, int):
         return lidx + place if place else lidx
+    if isinstance(place, IndexedPlacement):
+        if place.indices is not None:
+            return place.indices.to(device=lidx.device)[lidx]
+        if not place.runs or lidx.numel() == 0:
+            return lidx
+        val_starts = torch.tensor([v for _h, v, _n in place.runs], dtype=torch.int64, device=lidx.device)
+        hf_deltas = torch.tensor([h - v for h, v, _n in place.runs], dtype=torch.int64, device=lidx.device)
+        bucket = torch.bucketize(lidx.to(torch.int64), val_starts, right=True) - 1
+        return lidx.to(torch.int64) + hf_deltas[bucket]
     if place.is_flat_contiguous:
         off = place.flat_offset
         return lidx + off if off else lidx

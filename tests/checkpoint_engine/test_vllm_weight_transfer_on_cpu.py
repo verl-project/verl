@@ -955,8 +955,10 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
 
     fp8_cfg = {"quant_method": "fp8", "weight_block_size": [128, 128]}
     monkeypatch.setattr(vllm_quant_utils, "_is_hopper", lambda: False)
+    monkeypatch.setattr(vllm_quant_utils, "is_torch_npu_available", lambda **_: False)
+    monkeypatch.setattr(torch.version, "hip", None)
 
-    # Normal models default to deep_gemm.
+    # Normal NVIDIA GPU models default to deep_gemm.
     monkeypatch.setattr(vllm_quant_utils, "_should_auto_disable_deep_gemm", lambda hf_config: False)
     ek: dict = {}
     vllm_quant_utils.set_default_vllm_quantization_backends(fp8_cfg, ek, hf_config=SimpleNamespace(model_type="qwen3"))
@@ -969,3 +971,52 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
         fp8_cfg, ek_excluded, hf_config=SimpleNamespace(text_config=SimpleNamespace(model_type="qwen3_5_moe_text"))
     )
     assert ek_excluded == {}
+
+    # Ascend NPU and AMD ROCm never select NVIDIA-only DeepGEMM defaults.
+    monkeypatch.setattr(vllm_quant_utils, "_should_auto_disable_deep_gemm", lambda hf_config: False)
+    monkeypatch.setattr(vllm_quant_utils, "is_torch_npu_available", lambda **_: True)
+    ek_npu: dict = {}
+    vllm_quant_utils.set_default_vllm_quantization_backends(
+        fp8_cfg, ek_npu, hf_config=SimpleNamespace(model_type="qwen3")
+    )
+    assert ek_npu == {}
+
+    monkeypatch.setattr(vllm_quant_utils, "is_torch_npu_available", lambda **_: False)
+    monkeypatch.setattr(torch.version, "hip", "6.2.0")
+    ek_rocm: dict = {}
+    vllm_quant_utils.set_default_vllm_quantization_backends(
+        fp8_cfg, ek_rocm, hf_config=SimpleNamespace(model_type="qwen3")
+    )
+    assert ek_rocm == {}
+
+
+@pytest.mark.parametrize(
+    ("is_npu", "hip_version", "expected"),
+    [
+        (False, None, ["mxfp4", "nvfp4", "kv_scale"]),
+        (False, "6.2.0", ["kv_scale"]),
+        (True, None, []),
+    ],
+)
+def test_apply_vllm_quant_patches_respects_platform(monkeypatch, is_npu, hip_version, expected):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "verl" / "workers" / "rollout" / "vllm" / "patch" / "quant_patch.py"
+    spec = importlib.util.spec_from_file_location("_test_vllm_quant_patch_platform", path)
+    quant_patch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(quant_patch)
+
+    called = []
+    monkeypatch.setattr(quant_patch, "is_torch_npu_available", lambda **_: is_npu)
+    monkeypatch.setattr(torch.version, "hip", hip_version)
+    monkeypatch.setattr(quant_patch, "install_mxfp4_mxfp8_compressed_tensors_patch", lambda: called.append("mxfp4"))
+    monkeypatch.setattr(quant_patch, "install_nvfp4_per_token_compressed_tensors_patch", lambda: called.append("nvfp4"))
+
+    class _FakePatcher:
+        def start(self):
+            called.append("kv_scale")
+
+    monkeypatch.setattr(quant_patch, "_build_compressed_tensors_kv_cache_scale_patcher", lambda: _FakePatcher())
+    quant_patch.apply_vllm_quant_patches()
+    assert called == expected

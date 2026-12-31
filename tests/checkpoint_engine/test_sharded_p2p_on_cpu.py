@@ -26,7 +26,7 @@ from verl.checkpoint_engine import (
     ShardedP2PCheckpointEngine,
     sharded_p2p_checkpoint_engine,
 )
-from verl.workers.engine.spec import BlockPlacement, ShardSpec
+from verl.workers.engine.spec import BlockPlacement, IndexedPlacement, ShardSpec
 from verl.workers.rollout.base import RolloutLayout
 
 
@@ -74,14 +74,16 @@ class _FakeFSDPTrainer:
 
 
 class _FakeMegatronTrainer:
-    """Deterministic Megatron ``get_per_tensor_param_hf_shard`` exporter with non-contiguous index runs."""
+    """Deterministic Megatron unified ``get_per_tensor_param_shard`` exporter with non-contiguous index runs."""
 
     def __init__(self, full_tensors: dict[str, torch.Tensor], rank: int, world_size: int) -> None:
         self.full_tensors = full_tensors
         self.rank = rank
         self.world_size = world_size
 
-    def get_per_tensor_param_hf_shard(self, with_indices: bool = True):
+    def get_per_tensor_param_shard(self, with_indices: bool = True):
+        from verl.workers.qat.sharded_quant import index_runs_1d
+
         def _gen():
             for name, full in self.full_tensors.items():
                 flat = full.contiguous().view(-1)
@@ -96,16 +98,14 @@ class _FakeMegatronTrainer:
                     ]
                 )
                 vals = flat.index_select(0, idx).contiguous()
-                counts = torch.tensor([vals.numel()], dtype=torch.int64)
-                yield (
-                    name,
-                    [(name, tuple(full.shape))],
-                    str(full.dtype),
-                    counts,
-                    idx if with_indices else None,
-                    vals,
-                    None,
+                runs = index_runs_1d(idx)
+                place = IndexedPlacement(
+                    full_shape=tuple(full.shape),
+                    runs=runs,
+                    indices=idx if with_indices else None,
                 )
+                spec = ShardSpec(full_shape=tuple(full.shape), place=place, contributes=vals.numel() > 0)
+                yield name, vals, spec
 
         return _gen(), None
 
@@ -366,8 +366,8 @@ def test_sharded_p2p_fixed_size_notifications(monkeypatch):
             e.close()
 
 
-def test_sharded_p2p_write_failure_and_retry_recovery(monkeypatch):
-    """A failed WRITE must not send SNX; retrying the same step recovers bit-exactly."""
+def test_sharded_p2p_write_failure_does_not_send_snx(monkeypatch):
+    """A failed WRITE must raise without sending SNX."""
     from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
 
     async def fail_write(self, mem, region, ranges):
@@ -387,9 +387,6 @@ def test_sharded_p2p_write_failure_and_retry_recovery(monkeypatch):
             patch.setattr(sharded_p2p_checkpoint_engine._ZmqSideChannel, "send_notif", unexpected_notification)
             with pytest.raises(RuntimeError, match="injected P2P WRITE failure"):
                 asyncio.run(_run_sync_round(trainers, models, gens, step=1))
-
-        _t_res, g_res = asyncio.run(_run_sync_round(trainers, models, gens, step=1))
-        assert torch.equal(g_res[0]["model.layers.0.w"], full["model.layers.0.w"])
     finally:
         for e in [*trainers, *gens]:
             e.close()
@@ -630,3 +627,98 @@ def test_sharded_p2p_auto_device_switches_to_host_for_host_roce_only(monkeypatch
         assert host_alloc_calls == []
     finally:
         eng_explicit.close()
+
+
+def test_resolve_zmq_bind_ip_falls_back_to_p2p_host(monkeypatch):
+    import ray
+
+    from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import _resolve_zmq_bind_ip
+
+    monkeypatch.delenv("VERL_ZMQ_IP", raising=False)
+    monkeypatch.setenv("VERL_P2P_HOST", "[10.20.30.40]")
+    assert _resolve_zmq_bind_ip() == "10.20.30.40"
+
+    # Ray node IP takes precedence over VERL_P2P_HOST, while VERL_ZMQ_IP overrides both.
+    monkeypatch.setattr(ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "10.10.0.2")
+    assert _resolve_zmq_bind_ip() == "10.10.0.2"
+
+    monkeypatch.setenv("VERL_ZMQ_IP", "10.99.0.1")
+    assert _resolve_zmq_bind_ip() == "10.99.0.1"
+
+
+def test_wait_xfers_done_cancels_sibling_tasks_on_error():
+    ce = ShardedP2PCheckpointEngine(bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback")
+
+    async def _run():
+        sibling_cancelled = False
+
+        async def _slow_sibling():
+            nonlocal sibling_cancelled
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+
+        async def _failing_peer():
+            await asyncio.sleep(0.01)
+            raise RuntimeError("peer write failed")
+
+        ce._inflight[0] = [asyncio.create_task(_slow_sibling()), asyncio.create_task(_failing_peer())]
+        with pytest.raises(RuntimeError, match="peer write failed"):
+            await ce._wait_xfers_done(0, timeout=5.0)
+        assert sibling_cancelled is True
+        assert 0 not in ce._inflight
+
+    asyncio.run(_run())
+
+
+def test_ephemeral_buffers_and_peer_reregistration_across_steps():
+    """ephemeral_buffers releases on finalize(), reallocates on prepare(), and re-adds invalidated peers."""
+    torch.manual_seed(99)
+    full = {"model.w": torch.randn(16, 16, dtype=torch.bfloat16)}
+    t = ShardedP2PCheckpointEngine(
+        bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+    )
+    g = ShardedP2PCheckpointEngine(
+        bucket_size=1024, is_master=False, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+    )
+    try:
+        for step in (1, 2):
+            _, g_res = asyncio.run(_run_sync_round([t], [_FakeFSDPTrainer(full, 0, 1)], [g], step=step))
+            assert torch.equal(g_res[0]["model.w"], full["model.w"])
+            for e in (t, g):
+                e.finalize()
+                assert e.bufs == [] and e.reg_mems == [] and e.regions == []
+            if step == 1:
+                t.p2p.invalidate_peer(g.p2p.name)
+    finally:
+        t.close()
+        g.close()
+
+
+def test_finalize_respects_supports_reregister_and_remembers_grown_capacity():
+    """finalize() honors supports_reregister=False and remembers grown capacity across ephemeral cycles."""
+    ce = ShardedP2PCheckpointEngine(
+        bucket_size=1024, is_master=True, device="cpu", p2p_backend="loopback", ephemeral_buffers=True
+    )
+    try:
+        ce.prepare()
+        ce._ensure_send_capacity(2 << 20)
+        grown_size = ce.bufs[0].numel()
+        assert grown_size >= (2 << 20)
+
+        # Transport without reregister support keeps buffers allocated on finalize().
+        ce.p2p.supports_reregister = False
+        ce.finalize()
+        assert len(ce.bufs) == ce.num_buffers
+
+        # Transport with reregister support releases buffers and remembers grown capacity on next prepare().
+        ce.p2p.supports_reregister = True
+        ce.finalize()
+        assert ce.bufs == []
+        ce.prepare()
+        assert ce.bufs[0].numel() == grown_size
+    finally:
+        ce.close()

@@ -758,7 +758,7 @@ def test_hixl_unknown_peer_and_restarted_peer_same_port(hixl_env):
         target1.close()
 
 
-def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
+def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env, monkeypatch):
     fake, HixlEngine = hixl_env
     target = HixlEngine(role="target", host="127.0.0.1")
     initiator = HixlEngine(role="initiator", host="127.0.0.1", xfer_timeout=0.02, orphan_drain_timeout=0.05)
@@ -773,9 +773,6 @@ def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
         assert region.peer in initiator.engine.disconnect_calls
         assert not initiator._orphan_handles
 
-        # Re-register peer, then cancel an in-flight write and verify quiesce() drains it.
-        initiator.add_peer(target.connect_info())
-
         async def _start_and_cancel():
             task = asyncio.create_task(initiator.write_ranges(buf_mem, region, [(0, 0, 256)]))
             while not initiator._active_handles:
@@ -784,11 +781,25 @@ def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
             with pytest.raises(asyncio.CancelledError):
                 await task
 
+        # Cancelled orphan disconnects the stalled peer during quiesce() and drains cleanly.
+        initiator.add_peer(target.connect_info())
+        disconnects_before = len(initiator.engine.disconnect_calls)
         asyncio.run(_start_and_cancel())
         assert len(initiator._orphan_handles) == 1
+        initiator.quiesce(timeout=0.5)
+        assert not initiator._orphan_handles
+        assert len(initiator.engine.disconnect_calls) == disconnects_before + 1
+
+        # If a handle still remains WAITING even after disconnect(), quiesce() fails until terminal.
+        initiator.add_peer(target.connect_info())
+        asyncio.run(_start_and_cancel())
+        assert len(initiator._orphan_handles) == 1
+        orig_disconnect = initiator.engine.disconnect
+        monkeypatch.setattr(initiator.engine, "disconnect", lambda peer, timeout_in_millis=1000: fake.SUCCESS)
         with pytest.raises(RuntimeError, match="still running"):
             initiator.quiesce(timeout=0.01)
 
+        monkeypatch.setattr(initiator.engine, "disconnect", orig_disconnect)
         req = next(iter(initiator._orphan_handles))
         initiator.engine._requests[req] = [fake.TransferStatus.COMPLETED]
         initiator.quiesce(timeout=0.5)
@@ -1549,3 +1560,464 @@ def test_hixl_isolated_visible_devices_keeps_acl_logical_and_selects_physical_ni
         ]
     finally:
         eng.close()
+
+
+def test_hixl_auto_port_retries_on_503900_port_conflict(hixl_env, monkeypatch):
+    """Auto-selected HIXL ports retry 503900 conflicts and fall back to Host RoCE on 103900/503900."""
+    fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    monkeypatch.setattr(hixl_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda: ("xscale_0", "28.42.1.5"))
+    orig_init = fake.Hixl.initialize
+
+    def _init_with(ports, fail_pred, **kw):
+        seen: list[str] = []
+        it = iter(ports)
+        monkeypatch.setattr(hixl_mod, "_pick_free_port", lambda _h: next(it))
+
+        def _hook(self, eid, opts):
+            seen.append(eid)
+            err = fail_pred(seen, opts)
+            return err if err is not None else orig_init(self, eid, opts)
+
+        monkeypatch.setattr(fake.Hixl, "initialize", _hook)
+        return seen, HixlEngine(role="target", device="cpu", host="127.0.0.1", **kw)
+
+    # 1. Primary auto_port retries 503900 with fresh ephemeral ports.
+    seen, eng = _init_with([41001, 41002, 41003], lambda s, _: 503900 if len(s) < 3 else None, port=0)
+    try:
+        assert seen == ["127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003"] and eng.port == 41003
+    finally:
+        eng.close()
+
+    # 2. Explicit port remains single-shot on 503900.
+    seen_exp: list[str] = []
+    monkeypatch.setattr(fake.Hixl, "initialize", lambda self, eid, opts: (seen_exp.append(eid), 503900)[1])
+    with pytest.raises(RuntimeError, match="code=503900"):
+        HixlEngine(role="target", device="cpu", host="127.0.0.1", port=42000, comm_mode="comm")
+    assert seen_exp == ["127.0.0.1:42000"]
+
+    # 3. Host-RoCE fallback (103900 -> 503900 -> SUCCESS) also retries auto_port.
+    seen, eng = _init_with(
+        [43001, 43002, 43003],
+        lambda s, o: fake.PARAM_INVALID
+        if "endpoint_list" not in o.get("LocalCommRes", "")
+        else (503900 if len(s) == 2 else None),
+        port=0,
+    )
+    try:
+        assert seen == ["127.0.0.1:43001", "127.0.0.1:43002", "127.0.0.1:43003"]
+        assert eng._host_roce_only is True and eng.port == 43003
+    finally:
+        eng.close()
+
+    # 4. CANN 9.2.1 Ascend 950DT returns 503900 on auto LocalCommRes -> exhaust retries then Host-RoCE fallback.
+    seen, eng = _init_with(
+        range(44001, 44007),
+        lambda _s, o: 503900 if "endpoint_list" not in o.get("LocalCommRes", "") else None,
+        port=0,
+    )
+    try:
+        assert seen == [f"127.0.0.1:{p}" for p in range(44001, 44007)]
+        assert eng._host_roce_only is True and eng.port == 44006
+    finally:
+        eng.close()
+
+
+def _install_fake_npu_ipc(monkeypatch, hixl_mod):
+    """Install in-memory fake ``_share_npu_`` / ``_new_shared_npu`` modeling 1-shot ref-counters."""
+    import weakref
+
+    exported: dict[bytes, tuple[torch.UntypedStorage, dict[str, int]]] = {}
+    share_calls: list[int] = []
+    open_calls: list[tuple[int, bytes]] = []
+    refcounts: dict[bytes, dict[str, int]] = {}
+    collect_calls: list[int] = []
+
+    def _share(self):
+        key = f"handle-{len(exported)}-{self.data_ptr()}".encode("ascii")
+        rc = {"count": 1, "underflow": 0}
+        exported[key] = (self, rc)
+        refcounts[key] = rc
+        share_calls.append(self.data_ptr())
+        return (0, key, int(self.nbytes()), 0, key, 0, b"evt", False)
+
+    @classmethod
+    def _new_shared(
+        cls,
+        dev_id,
+        handle,
+        storage_size_bytes,
+        storage_offset_bytes,
+        ref_counter_handle,
+        ref_counter_offset,
+        event_handle,
+        event_sync_required,
+    ):
+        key = bytes(handle)
+        open_calls.append((int(dev_id), key))
+        orig_storage, rc = exported[key]
+        # Return a distinct storage view backed by the same CPU buffer so each import has its own finalizer.
+        t_view = torch.empty(0, dtype=torch.uint8).set_(orig_storage, 0, (orig_storage.nbytes(),), (1,))
+        cloned_wrapper = torch.frombuffer(memoryview(t_view.numpy()), dtype=torch.uint8).untyped_storage()
+
+        def _dec():
+            rc["count"] -= 1
+            if rc["count"] < 0:
+                rc["underflow"] += 1
+
+        weakref.finalize(cloned_wrapper, _dec)
+        return cloned_wrapper
+
+    monkeypatch.setattr(torch.UntypedStorage, "_share_npu_", _share, raising=False)
+    monkeypatch.setattr(torch.UntypedStorage, "_new_shared_npu", _new_shared, raising=False)
+    if hasattr(torch, "npu"):
+        monkeypatch.setattr(torch.npu, "is_available", lambda: False, raising=False)
+    monkeypatch.setattr(hixl_mod, "_ipc_collect_npu", lambda: collect_calls.append(1))
+    return share_calls, open_calls, refcounts, collect_calls
+
+
+def _mark_device_mem(mem, dev_id: int) -> None:
+    mem.kind = "device"
+    mem.dev_id = dev_id
+    if mem._region is not None:
+        mem._region = RemoteRegion(mem._region.peer, mem._region.addr, mem._region.nbytes, "device", dev_id)
+
+
+def _make_ipc_engine(HixlEngine, role: str, *, node: str | None, pid: int, phy: dict[int, int], **kwargs):
+    eng = HixlEngine(role=role, device="npu", host="127.0.0.1", **kwargs)
+    eng._node_id = node
+    eng._pid = pid
+    eng._phy_dev_ids = dict(phy)
+    return eng
+
+
+def _register_device(engine, tensor: torch.Tensor, dev_id: int = 0):
+    mem = engine.register(tensor)
+    _mark_device_mem(mem, dev_id=dev_id)
+    return mem
+
+
+def test_hixl_same_physical_npu_ipc_read_write_reuses_cached_view(hixl_env, monkeypatch):
+    """Same-node, same-physical-NPU, cross-process transfers export on demand, reuse cached view, and skip HIXL."""
+    import gc
+    import json
+
+    _fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    share_calls, open_calls, refcounts, collect_calls = _install_fake_npu_ipc(monkeypatch, hixl_mod)
+
+    # Target logical dev 1 and initiator logical dev 0 both map to physical NPU 3.
+    target = _make_ipc_engine(HixlEngine, "target", node="node-boot-uuid-1", pid=1001, phy={1: 3})
+    initiator = _make_ipc_engine(HixlEngine, "initiator", node="node-boot-uuid-1", pid=2002, phy={0: 3})
+    try:
+        base_slab = torch.arange(2048, dtype=torch.int32).view(torch.uint8).clone()
+        # Non-zero tensor storage offset to verify tensor_offset slicing.
+        slab = base_slab[256 : 256 + 4096]
+        t_mem = _register_device(target, slab, dev_id=1)
+        region = t_mem.remote_region
+
+        # connect_info() must NOT eagerly call _share_npu_() and must stay stable UTF-8 JSON.
+        info1 = target.connect_info()
+        assert info1 == target.connect_info() and share_calls == []
+        decoded = json.loads(info1.decode("utf-8"))
+        assert decoded["node_id"] == "node-boot-uuid-1" and decoded["pid"] == 1001
+        assert decoded["ipc_phy_devs"] == {"1": 3} and isinstance(decoded["ipc_sock"], str) and decoded["ipc_sock"]
+
+        dst = torch.zeros(4096, dtype=torch.uint8)
+        src = (slab ^ 0xA5).clone()
+        dst_mem = _register_device(initiator, dst, dev_id=0)
+        src_mem = _register_device(initiator, src, dev_id=0)
+        initiator.add_peer(info1)
+
+        xfer_spy = Mock(wraps=initiator.engine.transfer_async)
+        monkeypatch.setattr(initiator.engine, "transfer_async", xfer_spy)
+
+        # Multiple READ and WRITE rounds (including adjacent ranges that coalesce).
+        for _ in range(3):
+            dst.zero_()
+            _read(initiator, dst_mem, region, [(0, 0, 512), (512, 512, 512), (2048, 1024, 1024)])
+            assert torch.equal(dst[:1024], slab[:1024]) and torch.equal(dst[2048:3072], slab[1024:2048])
+            _write(initiator, src_mem, region, [(0, 1024, 512), (512, 1536, 512)])
+            assert torch.equal(slab[1024:2048], src[:1024])
+
+        assert initiator.engine.connect_calls == [] and xfer_spy.call_count == 0
+        assert len(share_calls) == 1 and len(open_calls) == 1 and open_calls[0][0] == 0
+    finally:
+        initiator.close()
+        gc.collect()
+        # Importer close must NOT call global ipc_collect(); ref-counter is released cleanly.
+        assert collect_calls == []
+        target.close()
+    assert len(collect_calls) == 1
+    assert all(rc["count"] == 0 and rc["underflow"] == 0 for rc in refcounts.values())
+
+
+def test_hixl_same_npu_ipc_on_demand_refcount_zero_multi_and_reopen(hixl_env, monkeypatch):
+    """Zero consumers export nothing; multi-consumer and invalidate+reopen each get a balanced 1-shot token."""
+    import gc
+
+    _fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    share_calls, open_calls, refcounts, collect_calls = _install_fake_npu_ipc(monkeypatch, hixl_mod)
+
+    # 1. Zero-consumer target never calls _share_npu_() or ipc_collect().
+    unused = _make_ipc_engine(HixlEngine, "target", node="node-r", pid=900, phy={0: 0})
+    _register_device(unused, torch.full((128,), 5, dtype=torch.uint8))
+    unused.connect_info()
+    unused.close()
+    assert share_calls == [] and collect_calls == []
+
+    # 2. Target advertises connect_info() BEFORE register() (via _acl_device), then serves 2 concurrent
+    #    initiators AND invalidate+reopen with the exact same connect_info bytes.
+    target = _make_ipc_engine(HixlEngine, "target", node="node-r", pid=1001, phy={0: 1})
+    init_a = _make_ipc_engine(HixlEngine, "initiator", node="node-r", pid=2002, phy={0: 1})
+    init_b = _make_ipc_engine(HixlEngine, "initiator", node="node-r", pid=3003, phy={0: 1})
+    try:
+        target._acl_device = 0
+        info = target.connect_info()
+        slab = torch.full((256,), 37, dtype=torch.uint8)
+        t_mem = _register_device(target, slab)
+
+        dst_a, dst_b = torch.zeros(256, dtype=torch.uint8), torch.zeros(256, dtype=torch.uint8)
+        ma, mb = _register_device(init_a, dst_a), _register_device(init_b, dst_b)
+        init_a.add_peer(info)
+        init_b.add_peer(info)
+
+        _read(init_a, ma, t_mem.remote_region, [(0, 0, 256)])
+        _read(init_b, mb, t_mem.remote_region, [(0, 0, 256)])
+        assert torch.all(dst_a == 37) and torch.all(dst_b == 37)
+        assert len(share_calls) == 2 and open_calls[0][1] != open_calls[1][1]
+
+        # Close init_a; init_b continues reading cleanly on its own independent export token.
+        init_a.close()
+        gc.collect()
+        slab.fill_(88)
+        dst_b.zero_()
+        _read(init_b, mb, t_mem.remote_region, [(0, 0, 256)])
+        assert torch.all(dst_b == 88)
+
+        # Invalidate drops cached view; re-adding the exact same connect_info opens a fresh 3rd token cleanly.
+        reg_before = init_b._known_peers[t_mem.remote_region.peer]
+        init_b.invalidate_peer(t_mem.remote_region.peer)
+        assert reg_before.ipc_views == {}
+        gc.collect()
+        init_b.add_peer(info)
+        dst_b.zero_()
+        _read(init_b, mb, t_mem.remote_region, [(0, 0, 256)])
+        assert torch.all(dst_b == 88) and len(share_calls) == 3
+    finally:
+        init_a.close()
+        init_b.close()
+        gc.collect()
+        target.close()
+    assert len(refcounts) == 3
+    assert all(rc["count"] == 0 and rc["underflow"] == 0 for rc in refcounts.values())
+
+
+def test_hixl_same_npu_ipc_bypasses_cross_device_cross_node_same_pid_host_and_opt_out(hixl_env, monkeypatch):
+    """Cross-NPU, cross-node, missing boot_id, same-PID, host memory, and opt-out (arg/env) stay on HIXL."""
+    _fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    share_calls, open_calls, _refcounts, _collect_calls = _install_fake_npu_ipc(monkeypatch, hixl_mod)
+
+    cases = [
+        ("cross_phy_npu", "node-a", 1001, 0, "node-a", 2002, 1, True, None, "device"),
+        ("cross_node", "node-a", 1001, 0, "node-b", 2002, 0, True, None, "device"),
+        ("no_node_id", None, 1001, 0, None, 2002, 0, True, None, "device"),
+        ("same_pid", "node-a", 1001, 0, "node-a", 1001, 0, True, None, "device"),
+        ("host_mem", "node-a", 1001, 0, "node-a", 2002, 0, True, None, "host"),
+        ("opt_out_arg", "node-a", 1001, 0, "node-a", 2002, 0, False, None, "device"),
+        ("opt_out_env", "node-a", 1001, 0, "node-a", 2002, 0, None, "0", "device"),
+    ]
+    for _label, t_node, t_pid, t_phy, i_node, i_pid, i_phy, enable_ipc, env_val, mem_kind in cases:
+        if env_val is None:
+            monkeypatch.delenv("VERL_P2P_HIXL_SAME_NPU_IPC", raising=False)
+        else:
+            monkeypatch.setenv("VERL_P2P_HIXL_SAME_NPU_IPC", env_val)
+        target = _make_ipc_engine(HixlEngine, "target", node=t_node, pid=t_pid, phy={0: t_phy}, same_npu_ipc=enable_ipc)
+        initiator = _make_ipc_engine(
+            HixlEngine, "initiator", node=i_node, pid=i_pid, phy={0: i_phy}, same_npu_ipc=enable_ipc
+        )
+        try:
+            slab, dst = torch.full((256,), 7, dtype=torch.uint8), torch.zeros(256, dtype=torch.uint8)
+            reg_fn = _register_device if mem_kind == "device" else lambda e, t: e.register(t)
+            t_mem, d_mem = reg_fn(target, slab), reg_fn(initiator, dst)
+            initiator.add_peer(target.connect_info())
+            _read(initiator, d_mem, t_mem.remote_region, [(0, 0, 256)])
+            assert torch.all(dst == 7) and len(initiator.engine.connect_calls) == 1
+        finally:
+            initiator.close()
+            target.close()
+    assert share_calls == [] and open_calls == []
+
+
+def test_hixl_same_npu_ipc_timeout_cancel_quiesce_and_close_retry(hixl_env, monkeypatch):
+    """IPC transfers enforce xfer_timeout, track pending events across cancel, and drain in quiesce()/close()."""
+    _fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    _install_fake_npu_ipc(monkeypatch, hixl_mod)
+
+    class _FakeEvent:
+        def __init__(self) -> None:
+            self.ready = False
+
+        def query(self) -> bool:
+            return self.ready
+
+    events: list[_FakeEvent] = []
+    monkeypatch.setattr(hixl_mod, "_record_ipc_event", lambda _t: (events.append(_FakeEvent()) or events[-1]))
+
+    target = _make_ipc_engine(HixlEngine, "target", node="node-q", pid=1001, phy={0: 0})
+    initiator = _make_ipc_engine(
+        HixlEngine, "initiator", node="node-q", pid=2002, phy={0: 0}, xfer_timeout=0.02, orphan_drain_timeout=0.02
+    )
+    try:
+        t_mem = _register_device(target, torch.full((128,), 19, dtype=torch.uint8))
+        d_mem = _register_device(initiator, torch.zeros(128, dtype=torch.uint8))
+        initiator.add_peer(target.connect_info())
+
+        # 1. Timeout raises TimeoutError (not RuntimeError) and keeps pending event for quiesce().
+        with pytest.raises(TimeoutError, match="same-NPU IPC READ"):
+            _read(initiator, d_mem, t_mem.remote_region, [(0, 0, 128)])
+        assert len(initiator._pending_ipc) == 1
+        with pytest.raises(RuntimeError, match="IPC event"):
+            initiator.quiesce(timeout=0.01)
+        events[-1].ready = True
+        initiator.quiesce(timeout=0.5)
+        assert len(initiator._pending_ipc) == 0
+
+        # 2. Cancellation parks pending event; close() refuses to unregister until event finishes, then retry succeeds.
+        async def _cancel_inflight():
+            task = asyncio.create_task(initiator.read_ranges(d_mem, t_mem.remote_region, [(0, 0, 128)]))
+            await asyncio.sleep(0.005)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_cancel_inflight())
+        assert len(initiator._pending_ipc) == 1
+        with pytest.raises(RuntimeError, match="IPC event"):
+            initiator.close()
+        assert not initiator._closed and d_mem in initiator.mems
+        events[-1].ready = True
+        initiator.close()
+        assert initiator._closed and initiator.mems == []
+    finally:
+        for ev in events:
+            ev.ready = True
+        initiator.close()
+        target.close()
+
+
+def test_hixl_same_npu_ipc_restart_open_error_and_validation(hixl_env, monkeypatch):
+    """Peer restart, open errors, malformed IPC JSON/descriptors, and Linux namespace node_id."""
+    import gc
+    import io
+
+    _fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    _share_calls, open_calls, refcounts, _collect_calls = _install_fake_npu_ipc(monkeypatch, hixl_mod)
+
+    target1 = _make_ipc_engine(HixlEngine, "target", node="node-x", pid=1001, phy={0: 2})
+    port = target1.port
+    target2 = None
+    initiator = _make_ipc_engine(HixlEngine, "initiator", node="node-x", pid=2002, phy={0: 2})
+    try:
+        m1 = _register_device(target1, torch.full((128,), 11, dtype=torch.uint8))
+        dst = torch.zeros(128, dtype=torch.uint8)
+        d_mem = _register_device(initiator, dst)
+
+        initiator.add_peer(target1.connect_info())
+        _read(initiator, d_mem, m1.remote_region, [(0, 0, 128)])
+        assert torch.all(dst == 11) and len(open_calls) == 1
+
+        # Restart peer on the same ip:port -> old IPC view is released and new one is opened cleanly.
+        target1.close()
+        target2 = _make_ipc_engine(HixlEngine, "target", node="node-x", pid=1002, phy={0: 2}, port=port)
+        m2 = _register_device(target2, torch.full((128,), 42, dtype=torch.uint8))
+
+        initiator.add_peer(target2.connect_info())
+        _read(initiator, d_mem, m2.remote_region, [(0, 0, 128)])
+        assert torch.all(dst == 42) and len(open_calls) == 2
+
+        # Open failure must invalidate registration without deadlocking on _peer_lock.
+        initiator.invalidate_peer(m2.remote_region.peer)
+        initiator.add_peer(target2.connect_info())
+        monkeypatch.setattr(hixl_mod, "_open_npu_ipc_view", Mock(side_effect=RuntimeError("boom-ipc")))
+        with pytest.raises(RuntimeError, match="same-NPU IPC open.*boom-ipc"):
+            _read(initiator, d_mem, m2.remote_region, [(0, 0, 128)])
+        assert m2.remote_region.peer not in initiator._known_peers
+
+        # Malformed optional IPC fields in connect_info are rejected.
+        for bad in (
+            b'{"endpoint":"127.0.0.1:1","instance_id":"a","node_id":""}',
+            b'{"endpoint":"127.0.0.1:1","instance_id":"a","pid":true}',
+            b'{"endpoint":"127.0.0.1:1","instance_id":"a","pid":0}',
+            b'{"endpoint":"127.0.0.1:1","instance_id":"a","ipc_sock":""}',
+            b'{"endpoint":"127.0.0.1:1","instance_id":"a","ipc_phy_devs":[]}',
+            b'{"endpoint":"127.0.0.1:1","instance_id":"a","ipc_phy_devs":{"notint":0}}',
+            b'{"endpoint":"127.0.0.1:1","instance_id":"a","ipc_phy_devs":{"0":true}}',
+            b'{"endpoint":"127.0.0.1:1","instance_id":"a","ipc_phy_devs":{"0":-1}}',
+        ):
+            with pytest.raises(ValueError, match="connect_info"):
+                initiator.add_peer(bad)
+
+        # Empty IPC handle in descriptor is rejected while empty event_handle remains valid.
+        base_desc = {
+            "tensor_offset": 0,
+            "handle_b64": "aGRs",
+            "storage_size_bytes": 128,
+            "storage_offset_bytes": 0,
+            "ref_counter_handle_b64": "cmVm",
+            "ref_counter_offset": 0,
+            "event_handle_b64": "",
+            "event_sync_required": False,
+        }
+        with pytest.raises(ValueError, match="empty handle"):
+            hixl_mod._parse_ipc_descriptor({**base_desc, "handle_b64": ""}, expected_nbytes=128)
+        parsed = hixl_mod._parse_ipc_descriptor(base_desc, expected_nbytes=128)
+        assert parsed.handle == b"hdl" and parsed.event_handle == b""
+
+        # _local_node_id combines boot_id with Linux ipc/net namespaces when readable.
+        hixl_mod._local_node_id.cache_clear()
+        try:
+            monkeypatch.setattr("builtins.open", lambda *_a, **_kw: io.StringIO("boot-123\n"))
+            monkeypatch.setattr(
+                hixl_mod.os,
+                "readlink",
+                lambda p: {"/proc/self/ns/ipc": "ipc:[111]", "/proc/self/ns/net": "net:[222]"}[p],
+            )
+            assert hixl_mod._local_node_id() == "boot-123:ipc:[111]:net:[222]"
+        finally:
+            hixl_mod._local_node_id.cache_clear()
+    finally:
+        initiator.close()
+        gc.collect()
+        target1.close()
+        if target2 is not None:
+            target2.close()
+    assert refcounts[open_calls[0][1]]["count"] == 0 and refcounts[open_calls[1][1]]["count"] == 0
+
+
+def test_hixl_default_host_uses_ray_and_env_ip(hixl_env, monkeypatch):
+    """_default_host resolves IPv4/IPv6 from VERL_P2P_HOST, Ray node IP, or VERL_ZMQ_IP without socket probing."""
+    import ray
+
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    monkeypatch.delenv("VERL_P2P_HOST", raising=False)
+    monkeypatch.delenv("VERL_ZMQ_IP", raising=False)
+    monkeypatch.setattr(ray, "is_initialized", lambda: False)
+    assert hixl_mod._default_host() == "127.0.0.1"
+
+    monkeypatch.setenv("VERL_ZMQ_IP", "[fdbd:dc61:23:1::42]")
+    assert hixl_mod._default_host() == "fdbd:dc61:23:1::42"
+
+    monkeypatch.setattr(ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(ray.util, "get_node_ip_address", lambda: "[fdbd:dc61:23:1::77]")
+    assert hixl_mod._default_host() == "fdbd:dc61:23:1::77"
+    assert hixl_mod._format_endpoint("fdbd:dc61:23:1::77", 12345) == "[fdbd:dc61:23:1::77]:12345"
+    assert hixl_mod._format_endpoint("10.10.0.2", 12345) == "10.10.0.2:12345"
+
+    monkeypatch.setenv("VERL_P2P_HOST", "[fdbd:dc61:23:1::99]")
+    assert hixl_mod._default_host() == "fdbd:dc61:23:1::99"
