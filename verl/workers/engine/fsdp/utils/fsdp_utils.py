@@ -189,6 +189,10 @@ def offload_fsdp_model_to_cpu(model: FSDP, empty_cache: bool = True):
         # the following still keeps id(._local_shard) != id(.data)
         flat_param._local_shard = flat_param.data
         assert id(flat_param._local_shard) != id(flat_param.data)
+        # Re-point plain-tensor module views to the moved unsharded flat_param so the old
+        # device storage is released when use_orig_params=False (e.g. single-rank FSDP1).
+        if not handle._use_orig_params and not handle.is_sharded(flat_param):
+            handle._use_unsharded_views(as_params=False)
     if empty_cache:
         get_torch_device().empty_cache()
 
@@ -221,6 +225,8 @@ def load_fsdp_model_to_gpu(model: FSDP):
         handle.flat_param_to(torch.device(f"{get_device_name()}:{device_id}"), non_blocking=True)
         # the following still keeps id(._local_shard) != id(.data)
         flat_param._local_shard = flat_param.data
+        if not handle._use_orig_params and not handle.is_sharded(flat_param):
+            handle._use_unsharded_views(as_params=False)
 
 
 @torch.no_grad()
