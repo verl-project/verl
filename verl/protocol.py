@@ -99,7 +99,7 @@ def union_tensor_dict(tensor_dict1: TensorDict, tensor_dict2: TensorDict) -> Ten
     return tensor_dict1
 
 
-def _array_equal(array1: np.ndarray, array2: np.ndarray, visited: set[int]) -> bool:
+def _array_equal(array1: np.ndarray, array2: np.ndarray, visited: set[tuple[int, int]]) -> bool:
     """
     Recursively compares two NumPy arrays for strict equality, with special
     handling for object-dtype arrays, NaN values, and circular references.
@@ -126,40 +126,54 @@ def _array_equal(array1: np.ndarray, array2: np.ndarray, visited: set[int]) -> b
     return all(_deep_equal(x, y, visited) for x, y in zip(array1.flat, array2.flat, strict=False))
 
 
-def _deep_equal(a: Any, b: Any, visited: set[int]) -> bool:
+def _deep_equal(a: Any, b: Any, visited: set[tuple[int, int]]) -> bool:
     """
     Recursively performs a deep comparison between two Python objects.
     - Handles NaN values correctly (NaN == NaN evaluates to True).
-    - Handling circular references.
-    - Dispatches to _array_equal if both objects are NumPy arrays.
+    - Handles circular references.
+    - Dispatches to _array_equal for NumPy arrays and recurses into dicts, lists, and tuples.
     - Otherwise, uses standard '==' comparison.
     """
     if type(a) is not type(b):
         return False
 
-    # If we have seen this object ID before on this path, it's a cycle.
-    # Since we already know the types match, we can safely assume this part
-    # of the structure is equal.
-    obj_id = id(a)
-    if obj_id in visited:
+    pair = (id(a), id(b))
+    if pair in visited:
         return True
 
-    visited.add(obj_id)
+    if isinstance(a, float | np.floating):
+        return bool((math.isnan(a) and math.isnan(b)) or a == b)
+    if isinstance(a, complex | np.complexfloating):
+        return bool(
+            (math.isnan(a.real) and math.isnan(b.real) or a.real == b.real)
+            and (math.isnan(a.imag) and math.isnan(b.imag) or a.imag == b.imag)
+        )
+    if isinstance(a, np.ndarray):
+        visited.add(pair)
+        try:
+            return _array_equal(a, b, visited)
+        finally:
+            visited.remove(pair)
 
-    # Perform the specific comparison based on type
-    result = False
-    if isinstance(a, float) and math.isnan(a) and math.isnan(b):
-        result = True
-    elif isinstance(a, np.ndarray):
-        # We know b is also an ndarray due to the initial type check
-        result = _array_equal(a, b, visited)
-    else:
-        # Standard equality for all other types
-        result = a == b
+    if isinstance(a, list | tuple):
+        if len(a) != len(b):
+            return False
+        visited.add(pair)
+        try:
+            return all(_deep_equal(x, y, visited) for x, y in zip(a, b, strict=True))
+        finally:
+            visited.remove(pair)
 
-    # Clean up the visited set on the way out of the recursion
-    visited.remove(obj_id)
-    return result
+    if isinstance(a, dict):
+        if len(a) != len(b) or a.keys() != b.keys():
+            return False
+        visited.add(pair)
+        try:
+            return all(_deep_equal(a[k], b[k], visited) for k in a)
+        finally:
+            visited.remove(pair)
+
+    return a == b
 
 
 def union_numpy_dict(tensor_dict1: dict[str, np.ndarray], tensor_dict2: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -540,16 +554,23 @@ class DataProto:
         batch_size = None
         for key, val in tensor_dict.items():
             if isinstance(val, torch.Tensor):
-                batch[key] = val
                 if batch_size is None:
                     batch_size = val.shape[:num_batch_dims]
+                else:
+                    current_batch = val.shape[:num_batch_dims]
+                    assert batch_size == current_batch, (
+                        f"Not all the tensor in tensor_dict have the same batch size with batch_dims={num_batch_dims}. "
+                        f"Got {batch_size} and {key} has {current_batch}"
+                    )
+                batch[key] = val
             elif isinstance(val, NonTensorStack):
                 non_tensor_batch[key] = np.array([elem.data for elem in val], dtype=object)
             elif isinstance(val, NonTensorData):
                 meta_info[key] = val.data
 
+        tensor_batch = TensorDict(batch, batch_size=batch_size) if batch else None
         return cls(
-            batch=TensorDict(batch, batch_size=batch_size),
+            batch=tensor_batch,
             non_tensor_batch=non_tensor_batch,
             meta_info=meta_info,
         )
@@ -619,8 +640,8 @@ class DataProto:
                 idxs = idxs.type(torch.int32)
 
         if isinstance(idxs, np.ndarray):
-            idxs_np = idxs
-            idxs_torch = torch.from_numpy(idxs)
+            idxs_np = np.ascontiguousarray(idxs) if any(s < 0 for s in idxs.strides) else idxs
+            idxs_torch = torch.from_numpy(idxs_np)
         else:  # torch.Tensor
             idxs_torch = idxs
             idxs_np = idxs.detach().cpu().numpy()
@@ -763,7 +784,24 @@ class DataProto:
         Returns:
             DataProto: the DataProto after union
         """
-        self.batch = union_tensor_dict(self.batch, other.batch)
+        if self.batch is None and other.batch is None:
+            if self.non_tensor_batch and other.non_tensor_batch:
+                assert len(self) == len(other), (
+                    f"Two DataProto must have identical batch size. Got {len(self)} and {len(other)}"
+                )
+        elif self.batch is None:
+            if self.non_tensor_batch:
+                assert len(self) == other.batch.batch_size[0], (
+                    f"Two DataProto must have identical batch size. Got {len(self)} and {other.batch.batch_size[0]}"
+                )
+            self.batch = other.batch.clone()
+        elif other.batch is None:
+            if other.non_tensor_batch:
+                assert self.batch.batch_size[0] == len(other), (
+                    f"Two DataProto must have identical batch size. Got {self.batch.batch_size[0]} and {len(other)}"
+                )
+        else:
+            self.batch = union_tensor_dict(self.batch, other.batch)
         self.non_tensor_batch = union_numpy_dict(self.non_tensor_batch, other.non_tensor_batch)
         self.meta_info = union_two_dict(self.meta_info, other.meta_info)
         return self
@@ -832,9 +870,20 @@ class DataProto:
         Returns:
             List[DataProto]: a list of DataProto after splitting
         """
+        assert chunks > 0, f"chunks must be positive, got {chunks}."
         assert len(self) % chunks == 0, (
             f"only support equal chunk. Got size of DataProto {len(self)} and chunk {chunks}."
         )
+
+        if len(self) == 0:
+            return [
+                type(self)(
+                    batch=self.batch.clone() if self.batch is not None else None,
+                    non_tensor_batch={key: val.copy() for key, val in self.non_tensor_batch.items()},
+                    meta_info=self.meta_info,
+                )
+                for _ in range(chunks)
+            ]
 
         bsz_in_batch = None
         if self.batch is not None:
@@ -885,6 +934,8 @@ class DataProto:
         Returns:
             DataProto: concatenated DataProto
         """
+        if not data:
+            return DataProto()
         batch_lst = []
         for batch in data:
             batch_lst.append(batch.batch)
@@ -925,8 +976,9 @@ class DataProto:
         """
         Note that this operation is in-place
         """
-        indices_np = indices.detach().numpy()
-        self.batch = self.batch[indices]
+        indices_np = indices.detach().cpu().numpy() if isinstance(indices, torch.Tensor) else np.asarray(indices)
+        if self.batch is not None:
+            self.batch = self.batch[indices]
         self.non_tensor_batch = {key: val[indices_np] for key, val in self.non_tensor_batch.items()}
 
     def repeat(self, repeat_times=2, interleave=True):
@@ -1069,7 +1121,7 @@ class DataProto:
         assert parse_version(tensordict.__version__) >= parse_version("0.10"), (
             "Convert DataProto to TensorDict at least requires tensordict version 0.10"
         )
-        tensor_batch = self.batch.to_dict()
+        tensor_batch = self.batch.to_dict() if self.batch is not None else {}
         non_tensor_batch = self.non_tensor_batch
 
         from tensordict.tensorclass import NonTensorData, NonTensorStack
@@ -1094,13 +1146,14 @@ class DataProto:
         """
         info = ["batch"]
 
-        for key, tensor in self.batch.items():
-            if hasattr(tensor, "shape") and hasattr(tensor, "dtype") and hasattr(tensor, "device"):
-                info.append(f"  {key}: {tuple(tensor.shape)} ({tensor.dtype}) {tensor.device}")
-            elif hasattr(tensor, "shape") and hasattr(tensor, "dtype"):
-                info.append(f"  {key}: {tuple(tensor.shape)} ({tensor.dtype})")
-            else:
-                info.append(f"  {key}: {type(tensor).__name__}")
+        if self.batch is not None:
+            for key, tensor in self.batch.items():
+                if hasattr(tensor, "shape") and hasattr(tensor, "dtype") and hasattr(tensor, "device"):
+                    info.append(f"  {key}: {tuple(tensor.shape)} ({tensor.dtype}) {tensor.device}")
+                elif hasattr(tensor, "shape") and hasattr(tensor, "dtype"):
+                    info.append(f"  {key}: {tuple(tensor.shape)} ({tensor.dtype})")
+                else:
+                    info.append(f"  {key}: {type(tensor).__name__}")
 
         info.append("non_tensor_batch")
         for key, array in self.non_tensor_batch.items():
@@ -1172,17 +1225,19 @@ class DataProtoFuture:
 
     def get(self):
         output = ray.get(self.futures)  # dp_size.
+        if not output:
+            raise ValueError("DataProtoFuture received empty futures output.")
         for o in output:
             assert isinstance(o, DataProto | TensorDict)
 
         if isinstance(output[0], DataProto):
-            output = DataProto.concat(output)  # select dp, concat
+            output = self.collect_fn(output)  # select dp, concat
         elif isinstance(output[0], TensorDict):
             from verl.utils.tensor.tensordict_utils import concat_tensordict
 
             output = concat_tensordict(output)
         else:
-            raise TypeError(f"Unknown type {type(o[0])} in DataProtoFuture")
+            raise TypeError(f"Unknown type {type(output[0])} in DataProtoFuture")
 
         if self.dispatch_fn is not None:
             output = self.dispatch_fn(output)  # split in batch dim, select using dp
