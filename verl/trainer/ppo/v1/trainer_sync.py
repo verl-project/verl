@@ -14,6 +14,8 @@
 import logging
 import os
 
+import ray
+
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
 from verl.utils.profiler import marked_timer
 
@@ -27,6 +29,10 @@ class PPOTrainerSync(PPOTrainer):
     1. Trainer and rollout are colocated
     2. Partial rollout is disabled
     """
+
+    def _custom_dataloader_supports_resume(self) -> bool:
+        # A factory has no cursor itself. Check its training instance before loading model weights.
+        return ray.get(self.streaming_dataloader.supports_dataloader_resume.remote())
 
     def on_init_end(self):
         # update weights after loading checkpoint

@@ -96,8 +96,12 @@ class SaveOnly(FixtureLoader):
     load_state_dict = None
 
 
-def not_a_class(**kwargs):
+def loader_factory(**kwargs):
     return FixtureLoader(**kwargs)
+
+
+def stateless_factory(**kwargs):
+    return IterableOnly(**kwargs)
 
 
 def config(loader=FixtureLoader):
@@ -181,15 +185,36 @@ def test_reserved_arguments_are_rejected(name):
         make_loader(cfg)
 
 
-def test_custom_dataset_conflict_and_class_requirement():
+def test_custom_dataset_conflict_and_class_requirement_outside_sync():
     cfg = config()
     cfg.data.custom_cls.path = "custom_dataset"
     with pytest.raises(ValueError, match="cannot be combined"):
         make_loader(cfg)
     cfg.data.custom_cls.path = None
-    cfg.data.custom_dataloader._target_ = f"{__name__}.not_a_class"
+    cfg.data.custom_dataloader._target_ = f"{__name__}.loader_factory"
     with pytest.raises(ValueError, match="custom train dataloader"):
         make_loader(cfg)
+
+
+@pytest.mark.parametrize(
+    "target", [None, "", " ", "Loader", "bad..target", "missing.module.Loader", f"{__name__}.ROOT"]
+)
+def test_invalid_sync_target(target):
+    cfg = config()
+    if target is None:
+        del cfg.data.custom_dataloader["_target_"]
+    else:
+        cfg.data.custom_dataloader._target_ = target
+    with pytest.raises(ValueError, match="_target_"):
+        bridge.create_custom_dataloaders(cfg, trainer_mode="sync", tokenizer=None, processor=None, collate_fn=None)
+
+
+@pytest.mark.parametrize("mode", ["colocate_async", "separate_async"])
+def test_async_still_requires_a_class(mode):
+    with pytest.raises(ValueError, match="custom train dataloader"):
+        bridge.create_custom_dataloaders(
+            config(loader_factory), trainer_mode=mode, tokenizer=None, processor=None, collate_fn=None
+        )
 
 
 def test_unknown_user_argument_is_not_silently_discarded():
@@ -387,6 +412,7 @@ def _make_streaming_dataloader(cfg, *, queue, manager, mode=None):
             cfg.data,
             split="train",
             batch_size=loader.gen_batch_size,
+            trainer_mode=trainer_mode,
             tokenizer=None,
             processor=None,
             collate_fn=lambda batch: batch,
@@ -418,7 +444,6 @@ def env(monkeypatch):
     import verl.trainer.ppo.v1.trainer_base as tb_mod
     import verl.trainer.ppo.v1.trainer_colocate_async as ca_mod
     import verl.trainer.ppo.v1.trainer_separate_async as sa_mod
-    import verl.trainer.ppo.v1.trainer_sync as sync_mod
 
     queue = MemoryQueue()
     monkeypatch.setattr(sd_mod, "tq", queue)
@@ -466,7 +491,6 @@ def env(monkeypatch):
         queue=queue,
         sd_mod=sd_mod,
         tb_mod=tb_mod,
-        sync_mod=sync_mod,
         ca_mod=ca_mod,
         sa_mod=sa_mod,
         skip_mock=skip_mock,
@@ -496,7 +520,7 @@ def _base_config(loader=FixtureLoader, *, mode="sync"):
 
 def _trainer_instance(env, cfg=None, *, cls=None):
     cfg = cfg if cfg is not None else _base_config()
-    trainer_cls = cls or env.sync_mod.PPOTrainerSync
+    trainer_cls = cls or env.tb_mod.get_trainer_cls(cfg.trainer.v1.trainer_mode)
     trainer = trainer_cls.__new__(trainer_cls)
     trainer.config = cfg
     trainer.trainer_mode = cfg.trainer.v1.trainer_mode
@@ -529,8 +553,91 @@ def test_custom_path_needs_no_files_or_dataset_and_sets_optimizer_horizon(env):
     assert FixtureLoader.instances[-1].closed == 1
 
 
-def test_unsized_loader_requires_step_limit(env):
-    cfg = _base_config()
+@pytest.mark.parametrize("target", [FixtureLoader, loader_factory])
+def test_sync_loader_context_and_independent_splits(env, target):
+    cfg = _base_config(target)
+    cfg.trainer.val_before_train = True
+    cfg.data.val_batch_size = 3
+    cfg.data.seed = 17
+    cfg.data.custom_dataloader.arg2.shards = [{"name": "a", "_target_": "not.imported.Nested"}]
+    trainer = _trainer_instance(env, cfg)
+    trainer.tokenizer = object()
+    trainer._init_dataloader()
+    actor = env.sd_mod.StreamingDataloader(config=cfg, tokenizer=trainer.tokenizer, processor=None)
+    try:
+        train, val = actor.train_dataloader, trainer.val_dataloader
+        assert train is not val
+        assert trainer.total_training_steps == 3 and actor.steps_per_epoch is None
+        for loader, split, size in [(train, "train", 2), (val, "val", 3)]:
+            assert (loader.split, loader.batch_size) == (split, size)
+            assert loader.runtime[0] is trainer.tokenizer
+            assert loader.context.seed == 17
+            assert loader.arg2.shards == [{"name": "a", "_target_": "not.imported.Nested"}]
+        assert len(actor._fetch_one_gen_batch()) == 2
+        assert val.cursor == 0
+    finally:
+        actor.shutdown()
+        trainer.close_dataloaders()
+
+
+@pytest.mark.parametrize("with_tensors", [False, True])
+def test_sync_dataproto_prompt_batches(env, with_tensors):
+    import torch
+
+    from verl import DataProto
+
+    cfg = _base_config(loader_factory)
+    batch = DataProto.from_dict(
+        tensors={"index": torch.arange(2)} if with_tensors else {},
+        non_tensors={"raw_prompt": np.array(["first", "second"], dtype=object)},
+        meta_info={"source": "table"},
+    )
+    actor = _make_streaming_dataloader(cfg, queue=env.queue, manager=Mock())
+    actor.train_dataloader_it = iter([batch])
+    train = actor._fetch_one_gen_batch()
+    assert train["raw_prompt"].tolist() == ["first", "second"]
+    assert "source" not in train
+    if with_tensors:
+        assert train["index"].tolist() == [0, 1]
+    actor.shutdown()
+
+    trainer = _trainer_instance(env, cfg)
+    trainer.val_dataloader = [batch]
+    trainer._custom_val_batch_size = 4
+    trainer._sample_replay = Mock(side_effect=RuntimeError("stop after dispatch"))
+    with pytest.raises(RuntimeError, match="stop after dispatch"):
+        trainer._validate()
+    prompts = trainer._sample_replay.call_args.kwargs["prompts"]
+    assert len(prompts) == 2 and "source" not in prompts
+    assert "uid" not in batch.non_tensor_batch
+    with pytest.raises(TypeError, match="batch dictionaries"):
+        bridge.validate_custom_batch(batch, split="train", batch_size=2, trainer_mode="colocate_async")
+
+
+def test_sync_dataproto_rejects_ambiguous_fields():
+    import torch
+
+    from verl import DataProto
+
+    batch = DataProto.from_dict(
+        tensors={"index": torch.arange(2)},
+        non_tensors={"raw_prompt": ["first", "second"], "index": ["a", "b"]},
+    )
+    with pytest.raises(ValueError, match="duplicate.*index"):
+        bridge.validate_custom_batch(batch, split="train", batch_size=2, trainer_mode="sync")
+
+
+@pytest.mark.parametrize("steps", [0, -1, True, 1.5])
+def test_sync_loader_requires_positive_step_budget(env, steps):
+    cfg = _base_config(loader_factory)
+    cfg.trainer.total_training_steps = steps
+    with pytest.raises(ValueError, match="trainer.total_training_steps must be a positive integer"):
+        _trainer_instance(env, cfg)._init_dataloader()
+
+
+@pytest.mark.parametrize("target", [FixtureLoader, loader_factory])
+def test_unsized_loader_requires_step_limit(env, target):
+    cfg = _base_config(target)
     cfg.trainer.total_training_steps = None
     with pytest.raises(ValueError, match="Unsized"):
         env.sd_mod.StreamingDataloader(config=cfg, tokenizer=None, processor=None)
@@ -1224,8 +1331,25 @@ def test_nonresumable_loader_allows_fresh_training(env, tmp_path, monkeypatch, r
     trainer.actor_rollout_wg.load_checkpoint.assert_not_called()
 
 
-def test_stateful_loader_still_saves_and_restores_data_state(env, tmp_path, monkeypatch):
-    trainer, actor, proxy = checkpoint_trainer(env, tmp_path, monkeypatch, FixtureLoader)
+def test_stateless_factory_skips_data_and_fails_resume_before_loading_weights(env, tmp_path, monkeypatch, caplog):
+    trainer, _, _ = checkpoint_trainer(env, tmp_path, monkeypatch, stateless_factory)
+    with caplog.at_level(logging.INFO):
+        trainer._save_checkpoint()
+    trainer.actor_rollout_wg.save_checkpoint.assert_called_once()
+    assert "without dataloader state" in caplog.text
+    checkpoint = tmp_path / "global_step_1"
+    assert not (checkpoint / "data.pt").exists()
+    (checkpoint / "data.pt").write_bytes(b"stale cursor")
+    env.find_latest.return_value = str(checkpoint)
+    with pytest.raises(ValueError, match="does not support checkpoint restoration"):
+        trainer._load_checkpoint()
+    trainer.actor_rollout_wg.load_checkpoint.assert_not_called()
+    trainer.critic_wg.load_checkpoint.assert_not_called()
+
+
+@pytest.mark.parametrize("target", [FixtureLoader, loader_factory])
+def test_stateful_loader_still_saves_and_restores_data_state(env, tmp_path, monkeypatch, target):
+    trainer, actor, proxy = checkpoint_trainer(env, tmp_path, monkeypatch, target)
     iterator = iter(actor.train_dataloader)
     next(iterator)
     trainer._save_checkpoint()

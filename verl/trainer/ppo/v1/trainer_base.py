@@ -926,6 +926,7 @@ class PPOTrainer(ABC):
             self.val_dataloader = create_custom_dataloader(
                 self.config.data,
                 split="val",
+                trainer_mode=self.trainer_mode,
                 batch_size=self._custom_val_batch_size,
                 tokenizer=self.tokenizer,
                 processor=self.processor,
@@ -1029,6 +1030,12 @@ class PPOTrainer(ABC):
 
         self.resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
 
+    def _custom_dataloader_supports_resume(self) -> bool:
+        from hydra.utils import get_class
+
+        loader_cls = get_class(self.config.data.custom_dataloader["_target_"])
+        return callable(getattr(loader_cls, "load_state_dict", None))
+
     def _load_checkpoint(self):
         self.global_steps = 0
 
@@ -1054,16 +1061,11 @@ class PPOTrainer(ABC):
         else:
             logger.exception(f"Unknown resume mode {self.config.trainer.resume_mode}")
 
-        custom_dl_cfg = self.config.data.get("custom_dataloader")
-        if custom_dl_cfg is not None:
-            from hydra.utils import get_class
-
-            loader_cls = get_class(custom_dl_cfg["_target_"])
-            if not callable(getattr(loader_cls, "load_state_dict", None)):
-                raise ValueError(
-                    "Cannot resume training: the custom dataloader does not support checkpoint restoration. "
-                    "Start a new run with trainer.resume_mode=disable; saved model weights remain usable."
-                )
+        if self.config.data.get("custom_dataloader") is not None and not self._custom_dataloader_supports_resume():
+            raise ValueError(
+                "Cannot resume training: the custom dataloader does not support checkpoint restoration. "
+                "Start a new run with trainer.resume_mode=disable; saved model weights remain usable."
+            )
 
         # set global step
         self.global_steps = int(global_step_folder.split("global_step_")[-1])
@@ -1180,7 +1182,9 @@ class PPOTrainer(ABC):
 
         for batch_dict in self.val_dataloader:
             if self.config.data.get("custom_dataloader") is not None:
-                validate_custom_batch(batch_dict, split="val", batch_size=self._custom_val_batch_size)
+                batch_dict = validate_custom_batch(
+                    batch_dict, split="val", batch_size=self._custom_val_batch_size, trainer_mode=self.trainer_mode
+                )
             # 1. put batch to agent loop manager
             batch_dict["uid"] = np.array(
                 [str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object
