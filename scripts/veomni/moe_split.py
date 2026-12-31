@@ -55,11 +55,20 @@ class StateDictIterator:
                 yield key, state_dict[key]
 
 
+def _resolve_num_experts(config) -> int:
+    if getattr(config, "num_experts", None) is not None:
+        return config.num_experts
+    if getattr(config, "n_routed_experts", None) is not None:
+        return config.n_routed_experts
+    raise RuntimeError("could not find how many experts to assign")
+
+
 def main(merge_hf_path, split_hf_path):
     torch.set_default_dtype(torch.bfloat16)
     os.makedirs(split_hf_path, exist_ok=True)
 
     config = AutoConfig.from_pretrained(merge_hf_path)
+    num_experts = _resolve_num_experts(config)
     tokenizer = build_tokenizer(merge_hf_path)
 
     safetensor_files = list(glob(os.path.join(merge_hf_path, "*.safetensors")))
@@ -70,7 +79,6 @@ def main(merge_hf_path, split_hf_path):
         for name, tensor in state_dict_iterator:
             new_state_dict[name] = tensor.cpu()
 
-    num_experts = config.num_experts
     num_hidden_layers = config.num_hidden_layers
     for i in range(num_hidden_layers):
         print(f"Converting layer {i}")
