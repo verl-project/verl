@@ -60,7 +60,6 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
     """
     response_mask = data.batch["response_mask"]
     token_level_scores = data.batch["token_level_scores"]
-    batch_size = data.batch.batch_size[0]
 
     # compute kl between ref_policy and current policy
     # When apply_kl_penalty, algorithm.use_kl_in_reward=True, so the reference model has been enabled.
@@ -72,11 +71,16 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
 
     token_level_rewards = token_level_scores - beta * kld
 
-    current_kl = masked_mean(kld, mask=response_mask, axis=-1)  # average over sequence
-    current_kl = torch.mean(current_kl, dim=0).item()
+    valid_seq_mask = response_mask.sum(dim=-1) > 0
+    num_valid_seqs = int(valid_seq_mask.sum().item())
+    if num_valid_seqs > 0:
+        seq_kl = masked_mean(kld[valid_seq_mask], mask=response_mask[valid_seq_mask], axis=-1)
+        current_kl = torch.mean(seq_kl, dim=0).item()
+        # according to https://github.com/huggingface/trl/blob/951ca1841f29114b969b57b26c7d3e80a39f75a0/trl/trainer/ppo_trainer.py#L837
+        kl_ctrl.update(current_kl=current_kl, n_steps=num_valid_seqs)
+    else:
+        current_kl = 0.0
 
-    # according to https://github.com/huggingface/trl/blob/951ca1841f29114b969b57b26c7d3e80a39f75a0/trl/trainer/ppo_trainer.py#L837
-    kl_ctrl.update(current_kl=current_kl, n_steps=batch_size)
     data.batch["token_level_rewards"] = token_level_rewards
 
     metrics = {"actor/reward_kl_penalty": current_kl, "actor/reward_kl_penalty_coeff": beta}
