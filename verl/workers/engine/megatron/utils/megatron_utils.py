@@ -19,7 +19,9 @@
 import inspect
 import logging
 import os
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -431,6 +433,36 @@ def _can_safely_resize_storage(tensor: torch.Tensor) -> bool:
     )
 
 
+@contextmanager
+def preserve_fp8_param_init_on_load(model_chunks):
+    """Mirror Bridge's checkpoint writes into TE's CPU buffer used to initialize optimizer main params."""
+
+    def copy_and_preserve(copy_weight, init_val, source, *args, **kwargs):
+        result = copy_weight(source, *args, **kwargs)
+        init_val.copy_(source.detach())
+        return result
+
+    with ExitStack() as cleanup:
+        seen = set()
+        for chunk in model_chunks:
+            for param in chunk.parameters():
+                if param in seen or not param.requires_grad or not hasattr(param, "get_high_precision_init_val"):
+                    continue
+                init_val = param.get_high_precision_init_val()
+                if init_val is None:
+                    continue
+                seen.add(param)
+                # Bridge copies each converted local shard directly into its Parameter. Preserve it
+                # before FP8 rounding. A weight that Bridge skips keeps its original initialization.
+                copy_weight = param.copy_
+                if "copy_" in vars(param):
+                    cleanup.callback(setattr, param, "copy_", copy_weight)
+                else:
+                    cleanup.callback(delattr, param, "copy_")
+                param.copy_ = partial(copy_and_preserve, copy_weight, init_val)
+        yield
+
+
 def _clear_te_fp8_weight_workspaces(model_chunk):
     """Clear cached Transformer-Engine FP8 weight workspaces on a model chunk.
 
@@ -454,6 +486,24 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
             cleared += len(workspaces)
             workspaces.clear()
     return cleared
+
+
+def _clear_fp8_param_columnwise(model_chunk):
+    """Drop the regenerable transpose of 2D block-scaled weights outside the DDP buffer."""
+    try:
+        from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockwiseQTensor
+    except ImportError:
+        return
+
+    for param in model_chunk.parameters():
+        if (
+            isinstance(param, Float8BlockwiseQTensor)
+            and param._is_2D_scaled
+            and param._rowwise_data is not None
+            and param._columnwise_data is not None
+        ):
+            # TE reconstructs the columnwise data and scales from rowwise on demand.
+            param.update_usage(rowwise_usage=True, columnwise_usage=False)
 
 
 @torch.no_grad()
@@ -518,6 +568,9 @@ def offload_megatron_model_to_cpu(models):
                         # if the grad_data size is already zero, we assume that it is already offloaded
                         buffer.grad_data_size = buffer.grad_data.storage().size()
                         buffer.grad_data.storage().resize_(0)
+            if getattr(model_chunk.ddp_config, "fp8_param_gather", False):
+                _clear_fp8_param_columnwise(model_chunk)
+
             # Offload frozen parameters not in DDP buffers (e.g. base model in LoRA/PEFT)
             # DDP buffers only contain requires_grad=True params, so frozen params must be offloaded separately.
             for param in model_chunk.module.parameters():
