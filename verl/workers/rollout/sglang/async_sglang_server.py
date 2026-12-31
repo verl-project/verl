@@ -227,6 +227,8 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         # Cleared before the tokenizer manager pauses, set after it resumes.
         self._generation_allowed = asyncio.Event()
         self._generation_allowed.set()
+        # Fail admission until a successful resume confirms the engine unpaused.
+        self._engine_pause_unconfirmed = False
         self._rejecting = False
         # Tracks currently offloaded SGLang memory tags once any release runs on this server.
         # ``None`` means no release has been observed yet on this instance.
@@ -1052,6 +1054,11 @@ class SGLangHttpServer(BaseRolloutHttpServer):
                     extra_fields={"global_steps": self.global_steps},
                 )
             await gen_allowed.wait()
+        if getattr(self, "_engine_pause_unconfirmed", False):
+            raise RuntimeError(
+                "SGLang pause state is unconfirmed after a failed abort; "
+                "refusing to generate until resume_generation() succeeds"
+            )
         return None
 
     async def abort_all_requests(self, reject_request: bool = False):
@@ -1061,16 +1068,42 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         self._generation_allowed.clear()
         try:
             await self.tokenizer_manager.pause_generation(PauseGenerationReqInput(mode="abort"))
-        except Exception:
-            # Not paused, so do not hold requests behind the gate.
-            self._rejecting = False
-            self._generation_allowed.set()
+        except BaseException:
+            # Cancellation may leave SGLang paused. Recover before opening admission.
+            try:
+                await self._resume_after_failed_pause()
+            finally:
+                self._rejecting = False
+                self._generation_allowed.set()
             raise
+
+    async def _resume_after_failed_pause(self):
+        """Resume SGLang after a pause that did not complete, if it is paused.
+
+        Best effort: a failure here must not mask the pause error that the
+        caller is about to re-raise, and the resume is shielded so it can
+        still reach SGLang while this coroutine is being cancelled. If the
+        engine cannot be confirmed unpaused afterwards -- the resume raised,
+        or this coroutine was cancelled while waiting for it -- the server
+        is marked unconfirmed, and generate() fails fast until the next
+        successful resume_generation() rather than salting a request that
+        SGLang would park behind the pause.
+        """
+        confirmed = not getattr(self.tokenizer_manager, "is_pause", False)
+        try:
+            if not confirmed:
+                await asyncio.shield(self.tokenizer_manager.continue_generation(ContinueGenerationReqInput()))
+                confirmed = not getattr(self.tokenizer_manager, "is_pause", False)
+        except Exception:
+            logger.exception("failed to resume generation after an incomplete pause")
+        finally:
+            self._engine_pause_unconfirmed = not confirmed
 
     async def resume_generation(self):
         if self.node_rank != 0:
             return
         await self.tokenizer_manager.continue_generation(ContinueGenerationReqInput())
+        self._engine_pause_unconfirmed = False
         self._rejecting = False
         self._generation_allowed.set()
 

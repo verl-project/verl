@@ -139,6 +139,8 @@ jobs:
       - name: Test the latest SGLang Rollout async with agent loop
         run: |
           ROLLOUT_NAME=sglang $UV_RUN pytest -svvv tests/experimental/agent_loop
+      - name: Test SGLang abort gate recovery
+        run: $UV_RUN pytest -q tests/workers/rollout/rollout_sglang/test_sglang_abort_gate.py
       - name: Test SGLang score centering rollout paths
         run: |
           $UV_RUN ray stop --force
