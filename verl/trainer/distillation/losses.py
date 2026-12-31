@@ -500,3 +500,19 @@ def compute_distillation_loss_reverse_kl_estimator(
         "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
     }
     return distillation_losses, metrics
+
+
+def student_topk_per_pos_reverse_kl(
+    student_topk_logprobs: torch.Tensor, teacher_topk_logprobs: torch.Tensor, response_mask: torch.Tensor
+) -> torch.Tensor:
+    """Per-token KL(student || teacher) conditional on the same ordered student support."""
+    if student_topk_logprobs.ndim != 3 or student_topk_logprobs.shape != teacher_topk_logprobs.shape:
+        raise ValueError("Student and teacher logprobs must have matching [B, T, K] shapes")
+    if response_mask.shape != student_topk_logprobs.shape[:2] or not student_topk_logprobs.size(-1):
+        raise ValueError("Expected response_mask [B, T] and a nonempty top-k support")
+
+    # Mask before normalization: padding can contain all -inf, including in backward.
+    pad = ~response_mask.to(device=student_topk_logprobs.device, dtype=torch.bool).unsqueeze(-1)
+    log_p = student_topk_logprobs.float().masked_fill(pad, 0).log_softmax(-1)
+    log_q = teacher_topk_logprobs.detach().float().masked_fill(pad, 0).log_softmax(-1)
+    return (log_p.exp() * (log_p - log_q)).sum(-1)

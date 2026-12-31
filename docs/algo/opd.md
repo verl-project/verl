@@ -507,6 +507,36 @@ $$
 Thus, the update cannot directly assign credit to the non-sampled top-$k$ tokens. This discards most of the distributional signal and can produce misleading updates. For example, if the student already matches the teacher on the sampled token but overestimates other teacher-top-$k$ tokens, the forward KL is still positive; using it as a policy-gradient reward would incorrectly push on the sampled token.
 
 
+### Student top-k reverse KL with a remote vLLM teacher
+
+For a custom async training loop, use `PerPositionTeacher` with a text-only teacher
+that shares the student's token IDs. This Python adapter is independent of the
+Hydra `loss_mode` registry. It requires the [vLLM per-row scoring API](https://github.com/vllm-project/vllm/pull/56984)
+and a server configured with `--max-logprobs` at least as large as `k`.
+
+```python
+import aiohttp
+
+from verl.experimental.teacher_loop.teacher_manager import PerPositionTeacher
+
+
+async def student_loss(url, model, input_ids, attention_mask, response_mask, logits, k):
+    # logits [B, P+T, V] predict the next token. The first response uses row P-1.
+    prefix = input_ids.size(1) - response_mask.size(1)
+    values, ids = logits[:, prefix - 1 : -1].topk(k)
+    async with aiohttp.ClientSession() as session:
+        teacher = PerPositionTeacher(session, url, model)
+        losses, teacher_scores = await teacher.reverse_kl(input_ids, attention_mask, response_mask, ids, values)
+    return losses.sum() / response_mask.sum().clamp_min(1)
+```
+
+Use left-padded prompts and right-padded responses in this example. The attention
+mask preserves context tokens, including tool outputs excluded by the response mask.
+The adapter sends one ordered list of K candidates per response position and returns
+teacher scores in the same order. Both distributions are renormalized on each list
+before computing KL(student || teacher), so student logits and log probabilities
+give the same loss. Keep the student values attached to the training graph.
+
 ### PG OPD
 
 PG OPD treats the negative reverse-KL estimate as a reward and applies a policy-gradient update. To use PG OPD with the `k1` estimator, set `loss_mode=k1`, enable policy-gradient distillation, and configure the PPO clipping range:
