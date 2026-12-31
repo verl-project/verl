@@ -31,6 +31,7 @@ from transformers.utils import get_json_schema
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.dataset.dataset_utils import DatasetPadMode, SFTTensorCollator
 from verl.utils.dataset.multiturn_sft_dataset import MultiTurnSFTDataset
+from verl.utils.dataset.vision_utils import get_rope_index
 from verl.utils.tensor.model import extract_multi_modal_inputs
 
 custom_model_prefix = Path("~/models").expanduser().resolve()
@@ -532,3 +533,54 @@ def test_multiturn_sft_vlm_dataloader_on_cpu(model_path, vlm_data_file):
             f"pixel_values: {pixel_values.shape} should have shape "
             f"({num_patches}, 3 * {temporal_patch_size} * {patch_size} * {patch_size})"
         )
+
+
+@pytest.mark.parametrize(
+    "model_path, content, num_frames, num_temporal_groups",
+    [
+        (f"{custom_model_prefix}/Qwen/Qwen3-VL-2B-Instruct", "<video>Describe this video.", 2, 1),
+        (f"{custom_model_prefix}/Qwen/Qwen3-VL-2B-Instruct", "<video>Describe this video.", 4, 2),
+        (f"{custom_model_prefix}/Qwen/Qwen3-VL-2B-Instruct", "<image><video>Compare them.", 4, 2),
+        (f"{custom_model_prefix}/Qwen/Qwen2-VL-2B-Instruct", "<video>Describe this video.", 4, 2),
+    ],
+    ids=["qwen3_vl_2_frames", "qwen3_vl_4_frames", "qwen3_vl_image_and_4_frames", "qwen2_vl_4_frames"],
+)
+def test_multiturn_sft_vlm_video_position_ids_on_cpu(model_path, content, num_frames, num_temporal_groups, tmp_path):
+    frame_file = tmp_path / "frame.png"
+    Image.new("RGB", (64, 96), color="red").save(frame_file)
+    test_data = {
+        "messages": [[{"role": "user", "content": content}, {"role": "assistant", "content": "A red frame."}]],
+        "images": [[{"bytes": frame_file.read_bytes()}] * content.count("<image>")],
+        # a video given as a list of frames, see verl.utils.dataset.vision_utils.VIDEO_FORMAT_HELP
+        "videos": [[{"video": [frame_file.as_uri()] * num_frames}]],
+    }
+    test_file = str(tmp_path / "test_vlm_video.parquet")
+    pd.DataFrame(test_data).to_parquet(test_file)
+
+    tokenizer = hf_tokenizer(model_path)
+    processor = hf_processor(model_path)
+    config = {"max_length": 1024, "pad_mode": "no_padding", "truncation": "error", "messages_key": "messages"}
+    dataset = MultiTurnSFTDataset(parquet_files=test_file, tokenizer=tokenizer, processor=processor, config=config)
+    item = dataset[0]
+    input_ids = item["input_ids"]
+    position_ids = item["position_ids"]
+    grids = {k: v for k, v in item["multi_modal_inputs"].items() if k in ("image_grid_thw", "video_grid_thw")}
+
+    # 1. video_grid_thw has one row per video, also when the video has more than one temporal group
+    assert grids["video_grid_thw"][:, 0].tolist() == [num_temporal_groups]
+
+    # 2. verify position_ids: (4, seq_len), text position ids + 3D vision position ids
+    attention_mask = torch.ones_like(input_ids)
+    if "Qwen3" in model_path:
+        # Qwen3-VL: the vision position ids are the ones transformers computes for the same inputs
+        mm_token_type_ids = torch.tensor(processor.create_mm_token_type_ids(input_ids.unsqueeze(0).tolist()))
+        vision_position_ids, _ = processor.get_rope_index(
+            input_ids.unsqueeze(0), mm_token_type_ids, attention_mask=attention_mask.unsqueeze(0), **grids
+        )
+        vision_position_ids = vision_position_ids[:, 0]
+    else:
+        # Qwen2-VL: a video is a single vision span, the position ids of the Qwen2-VL helper are kept
+        vision_position_ids = get_rope_index(processor, input_ids, attention_mask=attention_mask, **grids)
+    assert position_ids.shape == (4, input_ids.shape[0])
+    assert torch.equal(position_ids[0], torch.arange(input_ids.shape[0]))
+    assert torch.equal(position_ids[1:], vision_position_ids)
