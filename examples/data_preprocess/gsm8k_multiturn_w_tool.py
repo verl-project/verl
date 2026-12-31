@@ -19,20 +19,11 @@ Preprocess the GSM8k dataset to parquet format
 
 import argparse
 import os
-import re
 
 import datasets
 
+from verl.experimental.reward_loop.reward_score.gsm8k import extract_ground_truth as extract_solution
 from verl.utils.misc.hdfs_io import copy, makedirs
-
-
-def extract_solution(solution_str):
-    solution = re.search("#### (\\-?[0-9\\.\\,]+)", solution_str)
-    assert solution is not None
-    final_solution = solution.group(0)
-    final_solution = final_solution.split("#### ")[1].replace(",", "")
-    return final_solution
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
