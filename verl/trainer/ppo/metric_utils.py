@@ -16,6 +16,7 @@ Metrics related to the PPO trainer.
 """
 
 import logging
+import math
 from collections import defaultdict
 from functools import partial
 from typing import Any, Callable
@@ -845,12 +846,36 @@ def bootstrap_metric(
     n_fns = len(reduce_fns)
     metric_results = np.empty((n_fns, n_bootstrap), dtype=np.float64)
 
-    # compute metric results for each bootstrap sample
-    for fn_idx, reduce_fn in enumerate(reduce_fns):
-        # bootstrap sample and compute metric
-        for boot_idx in range(n_bootstrap):
-            sample = data_np[bootstrap_idxs[boot_idx]]
-            metric_results[fn_idx, boot_idx] = reduce_fn(sample)
+    # Built-in extrema on finite plain scalars can reduce many samples at once. Keep
+    # object dtype so comparisons and conversion to float64 match the row path.
+    # Other callbacks may depend on their invocation order or have side effects.
+    vectorize_extrema = (
+        n_fns > 0
+        and n_bootstrap > 1
+        and data_np.ndim == 1
+        # Avoid scanning a large population to optimize only a few sampled values.
+        and n_data <= bootstrap_idxs.size
+        and all(reduce_fn is np.max or reduce_fn is np.min for reduce_fn in reduce_fns)
+        # Non-finite comparisons can trigger observable NumPy error callbacks.
+        and all(type(value) in (bool, int) or (type(value) is float and math.isfinite(value)) for value in data_np)
+    )
+    if vectorize_extrema:
+        # Bound the extra gathered sample buffer to 65536 elements, unless one
+        # sample alone is larger. The original bootstrap index array is unchanged.
+        chunk_size = max(1, 65536 // max(1, subset_size))
+        for start in range(0, n_bootstrap, chunk_size):
+            stop = min(start + chunk_size, n_bootstrap)
+            samples = data_np[bootstrap_idxs[start:stop]]
+            for fn_idx, reduce_fn in enumerate(reduce_fns):
+                metric_results[fn_idx, start:stop] = reduce_fn(samples, axis=1)
+            del samples
+    else:
+        # compute metric results for each bootstrap sample
+        for fn_idx, reduce_fn in enumerate(reduce_fns):
+            # bootstrap sample and compute metric
+            for boot_idx in range(n_bootstrap):
+                sample = data_np[bootstrap_idxs[boot_idx]]
+                metric_results[fn_idx, boot_idx] = reduce_fn(sample)
 
     # compute mean and std for each metric function
     result = [
