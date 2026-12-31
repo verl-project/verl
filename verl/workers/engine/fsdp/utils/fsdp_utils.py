@@ -1134,6 +1134,13 @@ def fsdp1_sharded_load_from_cpu(model: torch.nn.Module, cpu_sharded_state: dict[
         model: FSDP1-wrapped model to be restored.
         cpu_sharded_state: Shards saved by :func:`fsdp1_sharded_save_to_cpu` on this rank.
     """
+    # A forward without backward can leave gathered copies of the parameters behind: FULL_SHARD keeps the
+    # root's, SHARD_GRAD_OP every module's. The next forward would reuse them instead of the restored shards.
+    _lazy_init(model, model)
+    for handle in model._all_handles:
+        if handle.uses_sharded_strategy:
+            handle.reshard(True)
+
     with torch.no_grad():
         for param_name, param in model.named_parameters():
             # Skip parameters not in the saved state (e.g., newly added parameters)
