@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import ipaddress
 import logging
 import os
 import socket
@@ -63,8 +64,20 @@ def _remote(function):
     return types.SimpleNamespace(remote=invoke)
 
 
-def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_tp=4, decode_tp=2):
-    reserve = Mock(return_value=([39000 + 10 * i for i in range(n_prefill)], [41000 + 10 * i for i in range(n_decode)]))
+def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_tp=4, decode_tp=2, width=None):
+    world_size = n_prefill * prefill_tp + n_decode * decode_tp
+    width = width or world_size
+
+    def reserve_on_host(worker, reservation_id, ip, contiguous, prefill, decode):
+        # Independent hosts may use the same port numbers.
+        port = 30000
+        ports = []
+        for size in prefill + decode:
+            ports.append(port)
+            port += size
+        return ports[: len(prefill)], ports[len(prefill) :]
+
+    reserve = Mock(side_effect=reserve_on_host)
     release = Mock()
 
     def make_worker(index):
@@ -72,8 +85,11 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
 
         def invoke(fn, *args):
             if fn is reserve or fn is release:
-                assert index == 0
+                assert index % width == 0
                 return fn(worker, *args)
+            if width < world_size:
+                node, local = divmod(index, width)
+                return f"node-{node}", str(local), f"10.0.0.{node + 1}"
             return "node", str(index), "::1"
 
         worker.__ray_call__ = _remote(invoke)
@@ -85,12 +101,14 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
         REPLICA,
         [
             "launch_servers",
+            "_reserve_engine_ports",
             "get_metrics_server_endpoints",
             "get_request_server_endpoints",
             "_build_kv_transfer_config",
             "_format_server_address",
         ],
         "vLLMPDReplica",
+        ipaddress=ipaddress,
         reserve_pd_ports=reserve,
         release_pd_ports=release,
         get_device_name=lambda: device,
@@ -104,20 +122,22 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
         server = types.SimpleNamespace(
             launch_server=types.SimpleNamespace(remote=AsyncMock()),
             set_pd_peer=types.SimpleNamespace(remote=AsyncMock()),
-            get_server_address=_remote(lambda: ("::1", port)),
+            get_server_address=_remote(lambda: (kwargs["side_channel_host"], port)),
         )
         spawned.append((kwargs, server))
         return server
 
     replica = types.SimpleNamespace(
         replica_rank=rank,
-        world_size=n_prefill * prefill_tp + n_decode * decode_tp,
+        world_size=world_size,
+        nnodes=world_size // width,
+        gpus_per_replica_node=width,
         _prefill_tp=prefill_tp,
         _decode_tp=decode_tp,
         _n_prefill=n_prefill,
         _n_decode=n_decode,
         name_suffix="",
-        workers=[make_worker(i) for i in range(n_prefill * prefill_tp + n_decode * decode_tp)],
+        workers=[make_worker(i) for i in range(world_size)],
         config=types.SimpleNamespace(
             disaggregation=types.SimpleNamespace(transfer_backend=backend, mooncake_protocol="tcp"),
             kv_cache_pool=types.SimpleNamespace(enabled=False),
@@ -135,6 +155,7 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
         _format_server_address=methods._format_server_address,
         _spawn_pd_server=spawn,
     )
+    replica._reserve_engine_ports = types.MethodType(methods._reserve_engine_ports, replica)
     replica.launch_servers = types.MethodType(methods.launch_servers, replica)
     replica.get_metrics_server_endpoints = types.MethodType(methods.get_metrics_server_endpoints, replica)
     replica.get_request_server_endpoints = types.MethodType(methods.get_request_server_endpoints, replica)
@@ -557,6 +578,7 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
     stub = types.SimpleNamespace(
         _select_decode_peer=Mock(return_value=peer),
         _disaggregation_kv_transfer_config={"kv_connector": connector},
+        _server_address="10.0.0.3",
         _pd_prefill_engine_id="P0",
         _pd_prefill_side_channel_port=30000,
         generate=generate,
@@ -576,6 +598,8 @@ def test_pd_dispatch_preserves_handoff_and_errors(connector, outcome):
             assert params["do_remote_decode"] is False
         if connector != "MooncakeConnector":
             assert params["remote_block_ids"] == [[0, 2]]
+        if connector == "MooncakeConnectorV2":
+            assert params["remote_bootstrap_addr"] == "http://10.0.0.3:30000"
     else:
         error = asyncio.CancelledError if outcome == "cancelled" else RuntimeError
         with pytest.raises(error):
@@ -780,7 +804,7 @@ def test_empty_prefill_respects_connector_specific_semantics(connector, remote):
         "vLLMHttpServer",
         _build_mooncake_decode_kv_params=helper._build_mooncake_decode_kv_params,
     )._build_pd_decode_kv_params
-    stub = types.SimpleNamespace(_pd_prefill_engine_id="p", _pd_prefill_side_channel_port=12345)
+    stub = types.SimpleNamespace(_server_address="::1", _pd_prefill_engine_id="p", _pd_prefill_side_channel_port=12345)
     params = build(stub, types.SimpleNamespace(extra_fields={}), connector, "transfer", "request")
     assert params["do_remote_prefill"] is remote
     assert params["do_remote_decode"] is False

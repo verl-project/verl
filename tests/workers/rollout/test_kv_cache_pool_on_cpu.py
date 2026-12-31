@@ -1089,6 +1089,7 @@ def _make_spawn_replica(*, kv_cache_pool=None, **rollout_kwargs):
     replica.model_config = None
     replica.gpus_per_node = 8
     replica.gpus_per_replica_node = 8
+    replica.nnodes = 1
     replica.rollout_mode = RolloutMode.HYBRID
     replica._prefill_tp = 4
     replica._decode_tp = 2

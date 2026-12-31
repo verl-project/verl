@@ -17,7 +17,7 @@ Covers Phase 1 of the verl-vllm-pd-disagg series:
   * ``DisaggregationConfig`` validation rules
   * ``RolloutConfig`` post_init coercion + name-vs-disagg.enabled gate
   * ``get_rollout_replica_class("vllm", disaggregation_enabled=True)`` resolves to ``vLLMPDReplica``
-  * ``vLLMPDReplica`` config validation paths (NIXL-only, single-node MVP)
+  * ``vLLMPDReplica`` config validation paths (single and multi-node)
   * ``vLLMPDReplica._build_kv_transfer_config`` JSON shape
 
 Phase 2 (NIXL 1P:1D smoke) and Phase 3 (1P:ND scaling) add live Ray-actor and
@@ -437,7 +437,7 @@ class _DispatchStub:
         # engine_id + bootstrap addr).
         self._disaggregation_kv_transfer_config = {"kv_connector": connector}
         self._pd_prefill_engine_id = "eid-prefill"
-        self._pd_prefill_side_channel_host = "127.0.0.1"
+        self._server_address = "2001:db8::10"
         self._pd_prefill_side_channel_port = 5559
 
     def _select_decode_peer(self):
@@ -610,7 +610,7 @@ def test_pd_dispatch_mooncake_v2_constructs_decode_kv_params_locally():
     assert dkv["do_remote_prefill"] is False
     assert dkv["do_remote_decode"] is False
     assert dkv["remote_engine_id"] == stub._pd_prefill_engine_id
-    assert dkv["remote_bootstrap_addr"] == f"http://127.0.0.1:{stub._pd_prefill_side_channel_port}"
+    assert dkv["remote_bootstrap_addr"] == f"http://[2001:db8::10]:{stub._pd_prefill_side_channel_port}"
     # transfer_id must match across legs so prefill and decode rendezvous.
     assert dkv["transfer_id"] == transfer_id
 
@@ -745,3 +745,33 @@ def test_role_configs_validate_expert_parallel_size(ep, decode_tp, expected):
     configs, _ = _spawn_role_configs(config, role_tps=(4, decode_tp))
     assert tuple(role.expert_parallel_size for role in configs) == expected
     assert config.expert_parallel_size == ep
+
+
+@pytest.mark.parametrize("width,nodes", [(8, 2), (4, 4)])
+def test_ascend_pd_uses_one_replica_across_nodes(patched_replica_cls, monkeypatch, width, nodes):
+    monkeypatch.setattr(patched_replica_cls, "_is_ascend_platform", staticmethod(lambda: True))
+    cfg = _make_pd_config(
+        transfer_backend="mooncake",
+        prefill_replicas=2,
+        decode_replicas=4,
+        tensor_model_parallel_size=4,
+        decode_tensor_model_parallel_size=2,
+    )
+    replica = patched_replica_cls(0, cfg, None, gpus_per_node=width)
+    assert (replica.nnodes, replica.world_size, replica.gpus_per_replica_node) == (nodes, 16, width)
+
+
+@pytest.mark.parametrize(
+    "ascend,ptp,dtp,error", [(False, 4, 2, NotImplementedError), (True, 4, 1, ValueError), (True, 8, 2, ValueError)]
+)
+def test_multihost_rejects_gpu_partial_nodes_and_split_tp(patched_replica_cls, monkeypatch, ascend, ptp, dtp, error):
+    monkeypatch.setattr(patched_replica_cls, "_is_ascend_platform", staticmethod(lambda: ascend))
+    cfg = _make_pd_config(
+        transfer_backend="mooncake",
+        prefill_replicas=2,
+        decode_replicas=2,
+        tensor_model_parallel_size=ptp,
+        decode_tensor_model_parallel_size=dtp,
+    )
+    with pytest.raises(error):
+        patched_replica_cls(0, cfg, None, gpus_per_node=4)
