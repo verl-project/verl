@@ -81,6 +81,8 @@ policy_loss:
   # Must be set to a positive value when policy_loss.loss_mode is "dro".
   dro_beta: null
 
+  # Fixed advantage-rescaling coefficient when policy_loss.loss_mode is "repo_r".
+  repo_r_zeta: 0.01
   # TRIAGE settings (https://arxiv.org/abs/2610.07043), used when loss_mode is "triage".
   # Thresholds follow the Qwen3-30B-A3B token-level runs in docs/algo/triage.md.
   triage:
