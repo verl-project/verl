@@ -334,10 +334,12 @@ def distillation_loss(
         log_prob = no_padding_2_padding(model_output["log_probs"], data)
         old_log_prob = data["old_log_probs"]
         if old_log_prob.is_nested:
-            old_log_prob = data["old_log_probs"].to_padded_tensor(0.0)
+            old_log_prob = old_log_prob.to_padded_tensor(0.0)
         if response_mask.is_nested:
             response_mask = response_mask.to_padded_tensor(False)
         rollout_is_weights = data.get("rollout_is_weights", None)
+        if rollout_is_weights is not None and rollout_is_weights.is_nested:
+            rollout_is_weights = rollout_is_weights.to_padded_tensor(0.0)
         distillation_loss, pg_metrics = policy_loss_fn(
             old_log_prob=old_log_prob,
             log_prob=log_prob,
@@ -347,7 +349,7 @@ def distillation_loss(
             config=loss_config,
             rollout_is_weights=rollout_is_weights,
         )
-        pg_metrics = {f"distillation/{k[len('actor/') :]}": v for k, v in pg_metrics.items()}
+        pg_metrics = {f"distillation/{k.removeprefix('actor/')}": v for k, v in pg_metrics.items()}
         distillation_metrics.update(pg_metrics)
     else:
         # Directly backpropagate distillation loss as a supervised loss, as in https://arxiv.org/abs/2306.13649.
