@@ -739,6 +739,34 @@ class DeepSeekV4ToolParser(ToolParser):
         return content
 
 
+@ToolParser.register("deepseek_v41")
+class DeepSeekV41ToolParser(DeepSeekV4ToolParser):
+    """Tool parser for DeepSeek-V4.1 spaced DSML function calls.
+
+    Format::
+
+        <｜DSML｜ calls>
+        <｜DSML｜ invoke name="func_name">
+        <｜DSML｜ parameter name="key" string="true">str_val</｜DSML｜ parameter>
+        <｜DSML｜ parameter name="count" string="false">5</｜DSML｜ parameter>
+        </｜DSML｜ invoke>
+        </｜DSML｜ calls>
+    """
+
+    def __init__(self, tokenizer) -> None:
+        super().__init__(tokenizer)
+        self.tool_calls_start_token = f"<{self.dsml_token} calls>"
+        self.tool_calls_end_token = f"</{self.dsml_token} calls>"
+
+        dsml = regex.escape(self.dsml_token)
+        self.tool_calls_regex = regex.compile(rf"<{dsml} calls>(.*?)</{dsml} calls>", regex.DOTALL)
+        self.invoke_regex = regex.compile(rf'<{dsml} invoke name="(.*?)">(.*?)</{dsml} invoke>', regex.DOTALL)
+        self.parameter_regex = regex.compile(
+            rf'<{dsml} parameter name="(.*?)" string="(true|false)">(.*?)</{dsml} parameter>',
+            regex.DOTALL,
+        )
+
+
 @ToolParser.register("gemma4")
 class Gemma4ToolParser(ToolParser):
     """Tool parser for Google Gemma 4 models.

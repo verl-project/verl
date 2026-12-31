@@ -1,0 +1,113 @@
+# Per-module recipe for DeepSeek-V4.1-Flash QAT multimodal VLM RL (verl + VeOmni SeedOmni).
+# Default topology targets 64 GPUs (8 nodes x 8 H100): EP=16, CP=2 (ViT Ulysses=2), EMB=64 -> DP=32.
+# Uses FSDP2 CPUOffloadPolicy (offload=true, pin_memory=false) together with default
+# `low_precision_all_gather: ["auto"]` (FP32-direct MXFP4 experts + FP32 QAT dense, zero BF16
+# intermediate rounding) so 560B fits comfortably on 64x 80 GiB H100s alongside colocated vLLM.
+
+deepseek_v41_vision:
+  model_path: deepseek_v41_vision
+  ops_implementation:
+    attn_implementation: flash_attention_2
+  accelerator:
+    ulysses_size: 2
+    cp_size: 1
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+    fsdp_config:
+      fsdp_mode: fsdp2
+      offload: true
+      offload_pin_memory: false
+      reshard_after_forward: true
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false
+
+deepseek_v41_text_encoder:
+  model_path: deepseek_v41_text_encoder
+  accelerator:
+    cp_size: 2
+    ulysses_size: 1
+    skip_sp_gather_between_modules: true
+    extra_parallel_names: ["emb"]
+    extra_parallel_sizes: [64]
+    extra_parallel_placement_innermost: [false]
+    fsdp_config:
+      fsdp_mode: fsdp2
+      extra_parallel_only: true
+      reshard_after_forward: false
+      mixed_precision:
+        enable: false
+    gradient_checkpointing:
+      enable: false
+
+deepseek_v41_ngram:
+  model_path: deepseek_v41_ngram
+  model_config:
+    freeze: true
+  broadcast_model_weights_from_rank0: false
+  extra_parallel_stream_load: true
+  accelerator:
+    cp_size: 2
+    ulysses_size: 1
+    extra_parallel_names: ["emb"]
+    extra_parallel_sizes: [64]
+    extra_parallel_placement_innermost: [false]
+    fsdp_config:
+      fsdp_mode: fsdp2
+      extra_parallel_only: true
+      reshard_after_forward: false
+      mixed_precision:
+        enable: false
+    gradient_checkpointing:
+      enable: false
+
+deepseek_v41_llm:
+  model_path: deepseek_v41_llm
+  broadcast_model_weights_from_rank0: false
+  extra_parallel_stream_load: true
+  model_config:
+    compress_kv_dtype: fp4
+    dsa_indexer_loss: false
+    emit_draft_hiddens: false
+  ops_implementation:
+    linear_implementation:
+      name: qat
+      kwargs: {block_size: 32}
+    gated_mlp_implementation:
+      name: qat
+      kwargs: {block_size: 32}
+    moe_implementation:
+      name: qat
+      kwargs: {block_size: 32, dtype: fp4}
+    kv_round_implementation: triton
+    mhc_implementation: eager
+    dsa_attention_implementation: tilelang
+    dsa_indexer_implementation: tilelang
+    rotary_pos_emb_implementation: triton
+    rms_norm_implementation: liger_kernel
+  optimizer:
+    type: adamw
+    state_offload: none
+  accelerator:
+    cp_size: 2
+    ulysses_size: 1
+    skip_sp_gather_between_modules: true
+    ep_size: 16
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+    fsdp_config:
+      fsdp_mode: fsdp2
+      offload: true
+      offload_pin_memory: false
+      reshard_after_forward: true
+      reshard_after_backward: true
+      forward_prefetch: false
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false

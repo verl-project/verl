@@ -383,6 +383,7 @@ class EngineRegistry:
         "fsdp_turbo": ("verl.workers.engine.fsdp.fsdp_turbo_impl",),
         "torchtitan": ("verl.workers.engine.torchtitan.transformer_impl",),
         "veomni": ("verl.workers.engine.veomni.transformer_impl",),
+        "veomni_omni": ("verl.workers.engine.veomni.omni_impl",),
         "automodel": ("verl.workers.engine.automodel.transformer_impl",),
         # Mindspeed must be imported before Megatron so NPU monkey patches take effect.
         "megatron": (
