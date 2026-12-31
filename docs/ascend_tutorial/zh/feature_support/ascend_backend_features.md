@@ -304,7 +304,9 @@ VeOmni是一个统一的强化学习训练后端，专为大规模模型的高�
 | `actor_rollout_ref.actor.veomni.moe_implementation` | MoE实现方式，支持eager或fused，默认值为fused|
 | `actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation` | 交叉熵损失实现，默认值为eager|
 | `actor_rollout_ref.actor.veomni.rms_norm_implementation` | RMSNorm实现，默认值为eager|
-| `actor_rollout_ref.actor.veomni.swiglu_mlp_implementation` | SwiGLU MLP实现，默认值为eager|
+| `actor_rollout_ref.actor.veomni.gated_mlp_implementation` | 门控 MLP 实现，默认为 eager |
+| `actor_rollout_ref.actor.veomni.linear_implementation` | 稠密投影实现，默认为 eager |
+| `actor_rollout_ref.actor.veomni.kv_round_implementation` | 写入 KV 和索引器激活值时使用的舍入实现，默认为 none |
 | `actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation` | 旋转位置编码实现，默认值为eager|
 | `actor_rollout_ref.actor.veomni.load_balancing_loss_implementation` | MoE负载均衡损失实现，默认值为eager|
 | `actor_rollout_ref.actor.veomni.use_torch_compile` | 是否使用torch compile，YAML 默认值为 false，dataclass 回退值为 True|

@@ -304,7 +304,9 @@ VeOmni is a unified reinforcement learning training backend, designed for effici
 | `actor_rollout_ref.actor.veomni.moe_implementation` | MoE implementation. Supports eager or fused. The default value is fused.|
 | `actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation` | Cross-entropy loss implementation. The default value is eager.|
 | `actor_rollout_ref.actor.veomni.rms_norm_implementation` | RMSNorm implementation. The default value is eager.|
-| `actor_rollout_ref.actor.veomni.swiglu_mlp_implementation` | SwiGLU MLP implementation. The default value is eager.|
+| `actor_rollout_ref.actor.veomni.gated_mlp_implementation` | Gated MLP implementation. The default value is eager.|
+| `actor_rollout_ref.actor.veomni.linear_implementation` | Dense projection implementation. The default value is eager.|
+| `actor_rollout_ref.actor.veomni.kv_round_implementation` | Rounding for stored KV and indexer activations. The default value is none.|
 | `actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation` | Rotary position embedding implementation. The default value is eager.|
 | `actor_rollout_ref.actor.veomni.load_balancing_loss_implementation` | MoE load balancing loss implementation. The default value is eager.|
 | `actor_rollout_ref.actor.veomni.use_torch_compile` | Whether to use torch compile. The YAML default value is false, and the dataclass fallback value is True.|
