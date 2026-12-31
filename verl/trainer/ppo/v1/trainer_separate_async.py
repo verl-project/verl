@@ -134,6 +134,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         standalone_gpus = rollout_cfg.nnodes * rollout_cfg.n_gpus_per_node
         # TODO: Use a more accurate or dynamic scaling factor.
         self._scaling_factor = (hybrid_gpus + standalone_gpus) / standalone_gpus
+        self._has_pi_old_snapshot = False
 
     def _standalone_pool_config(self):
         """Config of the standalone pool.
@@ -219,6 +220,19 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 f"rollout served by {num_standalone_replicas} standalone replicas only"
             )
 
+    def _release_pi_old_snapshot(self) -> None:
+        """Free the cached π_old CPU snapshot (slot 0) if currently held."""
+        if getattr(self, "_has_pi_old_snapshot", False):
+            self.actor_rollout_wg.clear_cpu_model(0)
+            self._has_pi_old_snapshot = False
+
+    def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
+        """Run one parameter_sync_step cycle and guarantee slot 0 is released on exit."""
+        try:
+            return super().step(metrics, timing_raw)
+        finally:
+            self._release_pi_old_snapshot()
+
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Version-aware old_log_probs computation for Decoupled PPO.
 
@@ -227,7 +241,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         all mini-batches within a parameter_sync_step cycle use the same stable π_old.
 
         - local_trigger_step == 0: Current weights are π_old → save to CPU, compute directly.
-        - local_trigger_step >= 1: Save current weights → restore π_old → compute → restore current.
+        - local_trigger_step >= 1: Save current weights → restore π_old (clearing slot 0 on
+          the final trigger step) → compute → restore current.
         """
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
@@ -239,10 +254,13 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             # π_old snapshot is never restored; skip the redundant full-model D2H copy.
             if self.parameter_sync_step > 1:
                 self.actor_rollout_wg.save_model_to_cpu(0)
+                self._has_pi_old_snapshot = True
             return super()._compute_old_log_prob(batch, metrics)
         else:
             self.actor_rollout_wg.save_model_to_cpu(self.local_trigger_step)
             self.actor_rollout_wg.restore_model_from_cpu(0)
+            if self.local_trigger_step == self.parameter_sync_step - 1:
+                self._release_pi_old_snapshot()
             result = super()._compute_old_log_prob(batch, metrics)
             self.actor_rollout_wg.restore_model_from_cpu(self.local_trigger_step)
             self.actor_rollout_wg.clear_cpu_model(self.local_trigger_step)
@@ -369,6 +387,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         )
 
     def on_step_end(self):
+        # Release any cached π_old CPU snapshot defensively if a cycle ended before the final trigger.
+        self._release_pi_old_snapshot()
+
         # The current step stays selected until weight synchronization finishes.
         if self.curr_step_profile:
             self._stop_rollout_profiling()
