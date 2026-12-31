@@ -32,6 +32,7 @@ __all__ = [
     "is_nvfp4_per_token_scheme",
     "nvfp4_per_token_module_matcher",
     "qat_modes_for_config",
+    "sglang_module_name",
 ]
 
 # Match routed-expert module names independently of the model's MoE container
@@ -114,6 +115,11 @@ def _matches(name: str, targets: Iterable[str]) -> bool:
         elif name == target:
             return True
     return False
+
+
+def sglang_module_name(name: str) -> str:
+    """The SGLang module for a HuggingFace module name: all experts of a layer are one module, ``mlp.experts``."""
+    return re.sub(r"\bexperts\..*", "experts", name).rstrip(".")
 
 
 def _scheme_for_preset(preset: str, targets: list[str], moe_activation: Optional[str] = None) -> "QuantizationScheme":

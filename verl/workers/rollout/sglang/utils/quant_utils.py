@@ -21,6 +21,7 @@ from typing import Any, Literal
 from verl.workers.qat.quant_config import (
     is_all_mxfp8_config,
     qat_modes_for_config,
+    sglang_module_name,
 )
 from verl.workers.rollout.sglang.patch.quant_refit_patch import REFIT_LOADER_FQN
 
@@ -71,7 +72,7 @@ def _translate_ignored_layers(ignored_layers: Iterable[str]) -> list[str]:
                 )
             native_names = native if isinstance(native, tuple) else (native,)
         else:
-            native_names = (ignored,)
+            native_names = (sglang_module_name(ignored),)
         for native_name in native_names:
             if native_name not in translated:
                 translated.append(native_name)
@@ -148,11 +149,14 @@ def _prepare_refit_config(
 
         # Scheduler subprocesses reconstruct ModelConfig. Mirror ignored layers
         # through SGLang's supported environment channel so they survive.
-        existing = [item.strip() for item in os.environ.get("SGLANG_FP8_IGNORED_LAYERS", "").split(",") if item.strip()]
+        environment = os.environ.get("SGLANG_FP8_IGNORED_LAYERS", "").split(",")
+        existing = [sglang_module_name(item.strip()) for item in environment if item.strip()]
         for ignored in native_config["ignored_layers"]:
             if ignored not in existing:
                 existing.append(ignored)
         os.environ["SGLANG_FP8_IGNORED_LAYERS"] = ",".join(existing)
+        # SGLang tries a name with and without ``model.`` only when it comes from the config.
+        native_config["ignored_layers"] = existing
         return native_config
 
     # Compressed-tensors raises when ordinary Linear modules match no group.

@@ -30,8 +30,10 @@ with exactly the same targets and ignore list, using the compressed-tensors
 compressors, so every refit ships tensors in the layout the engine loads.
 """
 
+import functools
+import os
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -57,6 +59,7 @@ from verl.workers.qat.quant_config import (
     is_nvfp4_per_token_scheme,
     nvfp4_per_token_module_matcher,
     qat_modes_for_config,
+    sglang_module_name,
 )
 
 __all__ = [
@@ -703,13 +706,41 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
             yield prefix + recipe.scale_key, s
 
 
+def _sglang_ignore_matcher(ignored_layers: Iterable[str]) -> Callable[[str], bool]:
+    """SGLang's ``is_layer_skipped`` for HuggingFace module names: a name covers everything under it."""
+    names = {sglang_module_name(name).removeprefix("model.") for name in ignored_layers}
+
+    @functools.cache
+    def matches(module: str) -> bool:
+        return any(
+            # For experts, SGLang also accepts a longer name that contains the module's name.
+            f".{name}." in f".{module}." or (module.endswith(".experts") and module in f"model.{name}")
+            for name in names
+        )
+
+    return lambda module: matches(sglang_module_name(module))
+
+
+class _SGLangIgnoreQuantizer(CompressedTensorsWeightQuantizer):
+    """Keep in BF16 every module that SGLang's native config ignores."""
+
+    def __init__(self, ct_config: Mapping[str, Any]):
+        super().__init__(ct_config)
+        # SGLang also ignores the names in this variable.
+        environment = os.environ.get("SGLANG_FP8_IGNORED_LAYERS", "").split(",")
+        self._sglang_ignores = _sglang_ignore_matcher(name.strip() for name in [*self.ignore, *environment])
+
+    def _module_scheme(self, module: str) -> Optional["QuantizationScheme"]:
+        return None if self._sglang_ignores(module) else super()._module_scheme(module)
+
+
 class SGLangMxfp8WeightQuantizer:
     """Preserve CT MXFP8 numerics while emitting SGLang's native scale name."""
 
     def __init__(self, ct_config: Mapping[str, Any]):
         if not is_all_mxfp8_config(ct_config):
             raise ValueError("SGLang native MXFP8 weight export requires every config group to use MXFP8")
-        self.compressed_tensors = CompressedTensorsWeightQuantizer(ct_config)
+        self.compressed_tensors = _SGLangIgnoreQuantizer(ct_config)
 
     @property
     def supports_sharded_quant(self) -> bool:
