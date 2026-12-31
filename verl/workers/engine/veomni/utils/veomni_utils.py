@@ -65,6 +65,44 @@ def load_safetensors_index(model_path: str) -> dict[str, int]:
     return index
 
 
+def patch_qwen4_exp_ple_output_dtype(model: torch.nn.Module) -> int:
+    """Keep ``Qwen4ExpTextPLELayer`` output in ``hidden_states.dtype`` under autocast.
+
+    Under ``torch.autocast(..., dtype=torch.bfloat16)``, VeOmni's
+    ``Qwen4ExpTextPLELayer.forward`` promotes its gating reduction (``.sum()`` /
+    ``.sqrt()``) to FP32 and returns an FP32 residual update without casting back.
+    Adding it to ``hidden_states`` promotes the entire residual stream on PLE
+    layers to FP32, which fails strict BF16 consumers such as VeOmni's TileLang
+    FP8 QAT ops (``fp8_fake_quant_act``).
+    """
+    unwrap = getattr(model, "_fsdp_wrapped_module", model)
+    config = getattr(unwrap, "config", None)
+    model_type = getattr(config, "model_type", None)
+    text_model_type = getattr(getattr(config, "text_config", None), "model_type", None)
+    if model_type not in {"qwen4_exp", "qwen4_exp_text"} and text_model_type != "qwen4_exp_text":
+        return 0
+
+    def _cast_ple_output(_module, args, kwargs, output):
+        hidden_states = args[0] if args else kwargs.get("hidden_states")
+        if (
+            isinstance(hidden_states, torch.Tensor)
+            and isinstance(output, torch.Tensor)
+            and output.dtype != hidden_states.dtype
+        ):
+            return output.to(dtype=hidden_states.dtype)
+        return output
+
+    patched = 0
+    for submod in model.modules():
+        if type(submod).__name__ == "Qwen4ExpTextPLELayer" and not getattr(
+            submod, "_verl_ple_dtype_hook_installed", False
+        ):
+            submod.register_forward_hook(_cast_ple_output, with_kwargs=True)
+            submod._verl_ple_dtype_hook_installed = True
+            patched += 1
+    return patched
+
+
 @torch.no_grad()
 def offload_veomni_model_to_cpu(model, empty_cache: bool = True):
     from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState

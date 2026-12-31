@@ -544,6 +544,8 @@ def test_builtin_family_class_mapping(family, builder_cls):
         ("minimax_text_01", ContinuousTokenModelFamily.MINIMAX),
         ("qwen3_5", ContinuousTokenModelFamily.QWEN35),
         ("qwen3_5_moe", ContinuousTokenModelFamily.QWEN35),
+        ("qwen4_exp", ContinuousTokenModelFamily.QWEN35),
+        ("qwen4_exp_text", ContinuousTokenModelFamily.QWEN35),
         ("qwen3", ContinuousTokenModelFamily.QWEN3),
         ("qwen3_moe", ContinuousTokenModelFamily.QWEN3),
         ("qwen3_next", ContinuousTokenModelFamily.QWEN3),

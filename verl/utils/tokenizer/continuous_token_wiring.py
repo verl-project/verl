@@ -122,6 +122,8 @@ _MODEL_TYPE_TO_FAMILY: dict[str, ContinuousTokenModelFamily] = {
     "qwen3_next": ContinuousTokenModelFamily.QWEN3,
     "qwen3_5": ContinuousTokenModelFamily.QWEN35,
     "qwen3_5_moe": ContinuousTokenModelFamily.QWEN35,
+    "qwen4_exp": ContinuousTokenModelFamily.QWEN35,
+    "qwen4_exp_text": ContinuousTokenModelFamily.QWEN35,
     "minimax": ContinuousTokenModelFamily.MINIMAX,
     "minimax_text_01": ContinuousTokenModelFamily.MINIMAX,
     # MiniMax M2-series checkpoints share this root model_type. Exact config
