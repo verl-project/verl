@@ -420,11 +420,13 @@ def align_r3_router_replay_data(layers_topk_idx: torch.Tensor, input_ids: torch.
         )
 
     aligned_parts = []
+    matches = True
     for sample_id, (routes, input_len) in enumerate(zip(route_parts, input_lens, strict=True)):
         route_len = routes.shape[0]
         if route_len == input_len:
             aligned_parts.append(routes)
         elif route_len == input_len - 1:
+            matches = False
             placeholder = torch.zeros((1, *routes.shape[1:]), dtype=routes.dtype, device=routes.device)
             aligned_parts.append(torch.cat((routes, placeholder), dim=0))
         else:
@@ -433,6 +435,10 @@ def align_r3_router_replay_data(layers_topk_idx: torch.Tensor, input_ids: torch.
                 "expected equal lengths or exactly one missing final route"
             )
 
+    # Replay only reads routes. Avoid repacking the whole batch when the
+    # rollout already supplied a row for every token, including the last.
+    if matches and layers_topk_idx.layout == torch.jagged and layers_topk_idx.is_contiguous():
+        return layers_topk_idx
     return torch.nested.as_nested_tensor(aligned_parts, layout=torch.jagged)
 
 
