@@ -759,8 +759,13 @@ class Gemma4ToolParser(ToolParser):
     @property
     def stop_token_ids(self) -> list[int]:
         """Gemma4 doesn't emit EOS after <tool_call|> — it continues generating.
-        Stop on <tool_call|> so the agent loop can execute the tool between calls."""
-        return [self._stop_token_id]
+        Stop on <tool_call|> so the agent loop can execute the tool between calls.
+
+        A tokenizer without the special token returns ``None`` (or an invalid id),
+        which must not be forwarded to the rollout engine as a stop token."""
+        if isinstance(self._stop_token_id, int) and self._stop_token_id >= 0:
+            return [self._stop_token_id]
+        return []
 
     def _parse_arguments(self, args_str: str) -> dict:
         result = {}
