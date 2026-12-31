@@ -222,12 +222,12 @@ TRAINER=(
 EXTRA=(
     model_engine=megatron
     actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=${TRTLLM_UPDATE_WEIGHTS_BUCKET_MEGABYTES:-4096}
-    +actor_rollout_ref.rollout.moe_tensor_parallel_size=${gen_moe_tp}
-    actor_rollout_ref.rollout.expert_parallel_size=${gen_moe_ep}
 )
 
 if [ "${INFER_BACKEND}" = trtllm ]; then
     EXTRA+=(
+        +actor_rollout_ref.rollout.moe_tensor_parallel_size=${gen_moe_tp}
+        actor_rollout_ref.rollout.expert_parallel_size=${gen_moe_ep}
         +actor_rollout_ref.rollout.engine_kwargs.trtllm.batch_wait_timeout_iters=32
         +actor_rollout_ref.rollout.engine_kwargs.trtllm.batch_wait_max_tokens_ratio=0.5
         +actor_rollout_ref.rollout.engine_kwargs.trtllm.moe_config.backend=${trtllm_moe_backend}
