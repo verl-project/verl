@@ -56,7 +56,14 @@ def checksum(positions: torch.Tensor, values: torch.Tensor) -> int:
     plus one ``.item()`` sync per argument.
     """
     p = int(torch.hash_tensor(positions).item()) if positions.numel() else 0
-    v = int(torch.hash_tensor(values).item()) if values.numel() else 0
+    try:
+        v = int(torch.hash_tensor(values).item()) if values.numel() else 0
+    except NotImplementedError:
+        if not (values.is_floating_point() and values.element_size() == 1):
+            raise
+        # Some backends lack FP8 XOR reduction. hash_tensor widens floats to
+        # float64, so an exact float32 intermediate preserves the checksum.
+        v = int(torch.hash_tensor(values.float()).item())
     return p ^ (v << 1)
 
 
