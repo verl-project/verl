@@ -532,6 +532,79 @@ def test_optimal_token_baseline_estimators_tensor_index_parity(name: str, estima
         assert torch.allclose(ret, ret_ref, rtol=1e-5, atol=1e-6), f"{name} ret mismatch for {variant_name}"
 
 
+@pytest.mark.parametrize("name,estimator_fn", OUTCOME_GROUP_ESTIMATORS + OTB_GROUP_ESTIMATORS)
+def test_group_advantage_mixed_range_uint64_index_parity(name: str, estimator_fn):
+    """Mixed-range uint64 labels [0, 0, 2**63, 2**63, 2**63 + 1, 2**63 + 1] must keep
+    2**63 and 2**63 + 1 as distinct groups rather than collapsing them via float64 coercion.
+    """
+    torch.manual_seed(42)
+    response_mask = torch.tensor(
+        [
+            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    token_level_rewards = torch.tensor(
+        [
+            [0.0, 1.5, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 3.5],
+            [0.0, 0.0, 2.0, 0.0],
+            [5.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0, 0.0],
+            [0.0, 8.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    kwargs: dict[str, object] = {
+        "token_level_rewards": token_level_rewards,
+        "response_mask": response_mask,
+        "config": AlgoConfig(),
+    }
+    if name in ("optimal_token_baseline", "tir_optimal_token_baseline"):
+        bsz, seq_len = token_level_rewards.shape
+        vocab_size = 16
+        probs = torch.softmax(torch.randn(bsz, seq_len, vocab_size, dtype=torch.float32), dim=-1)
+        actions = torch.randint(0, vocab_size, (bsz, seq_len))
+        kwargs["old_log_probs"] = probs.gather(-1, actions.unsqueeze(-1)).squeeze(-1).log()
+        kwargs["sum_pi_squared"] = (probs**2).sum(dim=-1)
+
+    high = 2**63
+    distinct_index = np.array([0, 0, 1, 1, 2, 2], dtype=np.int64)
+    collapsed_index = np.array([0, 0, 1, 1, 1, 1], dtype=np.int64)
+
+    adv_distinct, ret_distinct = estimator_fn(index=distinct_index, **kwargs)
+    adv_collapsed, _ = estimator_fn(index=collapsed_index, **kwargs)
+    assert not torch.allclose(adv_distinct, adv_collapsed, rtol=1e-5, atol=1e-6), (
+        f"{name} test setup failed to distinguish 3 groups from collapsed 2 groups"
+    )
+
+    non_contig_u64 = torch.tensor(
+        [0, 7, 0, 7, high, 7, high, 7, high + 1, 7, high + 1, 7],
+        dtype=torch.uint64,
+    )[::2]
+    assert not non_contig_u64.is_contiguous()
+
+    uint64_variants: dict[str, object] = {
+        "tensor_uint64": torch.tensor([0, 0, high, high, high + 1, high + 1], dtype=torch.uint64),
+        "tensor_uint64_non_contig": non_contig_u64,
+        "tensor_uint64_2d_col": torch.tensor([[0], [0], [high], [high], [high + 1], [high + 1]], dtype=torch.uint64),
+    }
+    if name != "grpo_vectorized":
+        # groupwise.as_torch_index casts np.uint64 directly to np.int64 without factorizing.
+        uint64_variants["np_uint64"] = np.array([0, 0, high, high, high + 1, high + 1], dtype=np.uint64)
+        uint64_variants["list_uint64"] = [0, 0, high, high, high + 1, high + 1]
+
+    for variant_name, idx in uint64_variants.items():
+        adv, ret = estimator_fn(index=idx, **kwargs)
+        assert torch.allclose(adv, adv_distinct, rtol=1e-5, atol=1e-6), f"{name} adv mismatch for {variant_name}"
+        assert torch.allclose(ret, ret_distinct, rtol=1e-5, atol=1e-6), f"{name} ret mismatch for {variant_name}"
+
+
 @pytest.mark.parametrize(
     "invalid_index",
     [

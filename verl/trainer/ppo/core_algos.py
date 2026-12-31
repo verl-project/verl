@@ -311,6 +311,29 @@ def _normalize_group_index(index: Any) -> Any:
     return index
 
 
+def _to_numpy_group_index(index: Any) -> np.ndarray:
+    """Convert group indices to a 1D NumPy array without losing integer precision."""
+    if isinstance(index, torch.Tensor):
+        t = _squeeze_tensor_group_index(index).detach().cpu()
+        if t.dtype == torch.bfloat16:
+            return t.to(torch.float32).numpy()
+        try:
+            return t.numpy()
+        except TypeError:
+            return np.array(t.tolist(), dtype=object)
+    if isinstance(index, np.ndarray):
+        return index
+    arr = np.asarray(index)
+    if (
+        arr.size > 0
+        and arr.dtype.kind == "f"
+        and isinstance(index, (list, tuple))
+        and all(isinstance(x, (int, np.integer)) for x in index)
+    ):
+        return np.array(index, dtype=object)
+    return arr
+
+
 # NOTE(sgm): this implementation only consider outcome supervision, where the reward is a scalar.
 @register_adv_est(AdvantageEstimator.GRPO)  # or simply: @register_adv_est("grpo")
 def compute_grpo_outcome_advantage(
@@ -915,7 +938,7 @@ def compute_rloo_vectorized_outcome_advantage(
     scores = token_level_rewards.sum(dim=-1)
 
     with torch.no_grad():
-        inv = torch.from_numpy(np.unique(_normalize_group_index(index), return_inverse=True)[1]).to(scores.device)
+        inv = torch.from_numpy(np.unique(_to_numpy_group_index(index), return_inverse=True)[1]).to(scores.device)
 
         c = torch.bincount(inv)[inv].to(scores.dtype)
         adv = ((c * scores - torch.bincount(inv, weights=scores)[inv]) / (c - 1).clamp_min(1)) * (c > 1)
