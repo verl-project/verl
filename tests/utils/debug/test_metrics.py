@@ -16,10 +16,15 @@ import unittest
 import torch
 
 from verl.protocol import DataProto
-from verl.trainer.utils.debug.metrics import calculate_debug_metrics
+from verl.trainer.utils.debug.metrics import calculate_debug_metrics, pearson_correlation_coefficient
 
 
 class TestMetrics(unittest.TestCase):
+    def test_pearson_for_matching_probabilities(self):
+        probs = torch.tensor([-1.0, -2.0, -3.0], dtype=torch.float32).exp()
+        mask = torch.ones_like(probs, dtype=torch.bool)
+        assert pearson_correlation_coefficient(probs, probs, mask) == 1.0
+
     def test_calculate_debug_metrics(self):
         data = DataProto.from_dict(
             {

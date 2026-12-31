@@ -51,7 +51,7 @@ def pearson_correlation_coefficient(tensor1: torch.Tensor, tensor2: torch.Tensor
         return 0
     mt1 = torch.masked_select(tensor1, mask)
     mt2 = torch.masked_select(tensor2, mask)
-    result = torch.corrcoef(torch.stack([mt1, mt2], dim=0))
+    result = torch.corrcoef(torch.stack([mt1, mt2], dim=0).double())
     return result[0][1].detach().item()
 
 
