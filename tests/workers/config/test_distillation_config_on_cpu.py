@@ -62,6 +62,15 @@ def test_default_distillation_mode_matches_yaml():
     assert config.use_policy_gradient is yaml_config.distillation_loss.use_policy_gradient is False
 
 
+def test_chunked_topk_knobs_are_exposed_in_distillation_yaml():
+    """The long-context memory knobs must be overridable without adding keys."""
+    yaml_config = OmegaConf.load(
+        Path(__file__).resolve().parents[3] / "verl/trainer/config/distillation/distillation.yaml"
+    )
+    assert yaml_config.distillation_loss.use_chunked_topk is False
+    assert yaml_config.distillation_loss.chunked_topk_chunk_size == 4096
+
+
 @pytest.mark.parametrize(
     "loss_mode,use_policy_gradient",
     [
