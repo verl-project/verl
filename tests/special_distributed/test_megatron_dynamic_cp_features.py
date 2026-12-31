@@ -21,7 +21,7 @@ import torch
 import torch.distributed
 import torch.nn.functional as F
 
-from verl.utils.distributed.device import is_npu_available
+from verl.utils.distributed.device import get_device_name, is_device_available, is_npu_available
 
 if is_npu_available:
     # Apply Ascend patches before importing Megatron-Core.
@@ -53,7 +53,7 @@ from verl.workers.engine.megatron.utils.router_replay_utils import (  # noqa: E4
 )
 
 pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="Dynamic CP feature coverage requires CUDA"),
+    pytest.mark.skipif(not is_device_available(), reason="Dynamic CP feature coverage requires an accelerator"),
     pytest.mark.skipif(
         "dynamic_context_parallel" not in signature(parallel_state.initialize_model_parallel).parameters,
         reason="Installed Megatron-Core does not support dynamic context parallel initialization",
@@ -75,9 +75,9 @@ def _model_parallel():
 def _sample():
     rank = torch.distributed.get_rank()
     if rank < 2:
-        tokens, cp_size = torch.arange(1, 9, device="cuda"), 2
+        tokens, cp_size = torch.arange(1, 9, device=get_device_name()), 2
     else:
-        tokens, cp_size = torch.arange(1 + rank * 8, 5 + rank * 8, device="cuda"), 1
+        tokens, cp_size = torch.arange(1 + rank * 8, 5 + rank * 8, device=get_device_name()), 1
     return torch.nested.as_nested_tensor([tokens], layout=torch.jagged), cp_size
 
 
@@ -131,7 +131,7 @@ def test_router_replay_uses_each_microbatch_cp_group():
 class _OutputLayer(torch.nn.Module):
     def __init__(self, hidden_size, vocab_size):
         super().__init__()
-        self.weight = torch.nn.Parameter(torch.randn(vocab_size, hidden_size, device="cuda") * 0.02)
+        self.weight = torch.nn.Parameter(torch.randn(vocab_size, hidden_size, device=get_device_name()) * 0.02)
 
     def forward(self, hidden_states, weight=None, runtime_gather_output=None):
         return F.linear(hidden_states, self.weight if weight is None else weight), None
@@ -156,14 +156,14 @@ def test_mtp_roll_and_backward_use_each_microbatch_cp_group():
         position_ids=position_ids,
         padding_mask=padding_mask,
         embedding=lambda input_ids, position_ids: input_ids.float().unsqueeze(-1),
-        hidden_states=torch.randn(local_ids.shape[-1], 1, 4, device="cuda"),
+        hidden_states=torch.randn(local_ids.shape[-1], 1, 4, device=get_device_name()),
         packed_seq_params=packed,
     )
     torch.testing.assert_close(rolled_ids, expected_labels, atol=0, rtol=0)
     torch.testing.assert_close(rolled_padding, expected_padding, atol=0, rtol=0)
 
     local_tokens, hidden_size, vocab_size = local_ids.shape[-1], 8, 64
-    hidden_states = torch.randn(2 * local_tokens, 1, hidden_size, device="cuda", requires_grad=True)
+    hidden_states = torch.randn(2 * local_tokens, 1, hidden_size, device=get_device_name(), requires_grad=True)
     captured_labels = []
 
     def language_model_loss(labels, logits):

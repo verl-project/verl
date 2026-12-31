@@ -40,6 +40,9 @@ import torch.distributed as dist
 
 sys.path.insert(0, os.environ.get("VERL_PATH", "/home/changyi/verl_ab_pre"))
 
+# Import verl only after VERL_PATH is on sys.path, so the verl under test is the one loaded.
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device  # noqa: E402
+
 MODEL_KIND = os.environ.get("MODEL_KIND", "qwen2")
 TP = int(os.environ.get("TP_SIZE", "2"))
 PP = int(os.environ.get("PP_SIZE", "1"))
@@ -211,8 +214,8 @@ def _pp_differential(bridge, model, rank: int, world: int) -> None:
     mine: dict = {}  # slot name -> (shape, positions int64 cpu, values bf16 cpu)
     for rec in index:
         if rec.param is None:
-            e_idx = torch.empty(0, dtype=torch.int64, device="cuda")
-            e_val = torch.empty(0, dtype=torch.bfloat16, device="cuda")
+            e_idx = torch.empty(0, dtype=torch.int64, device=get_device_name())
+            e_val = torch.empty(0, dtype=torch.bfloat16, device=get_device_name())
             slots, _dt, counts, hf_idx, _hf_val = mcore_hf_delta_entry(rec, 0, e_idx, e_val, slot_cache)
             if int(counts.sum()) != 0 or hf_idx.numel() != 0:
                 failures.append(f"{rec.megatron_name}: placeholder row shipped a non-empty delta")
@@ -288,9 +291,9 @@ def _pp_differential(bridge, model, rank: int, world: int) -> None:
 
 
 def main():
-    dist.init_process_group(backend="nccl")
+    dist.init_process_group(backend=get_nccl_backend())
     rank, world = dist.get_rank(), dist.get_world_size()
-    torch.cuda.set_device(rank)
+    get_torch_device().set_device(int(os.environ.get("LOCAL_RANK", rank)))
     assert world >= 2, "differential needs TP>1 to be meaningful"
 
     from megatron.core import parallel_state as mpu
@@ -320,7 +323,7 @@ def main():
     provider.params_dtype = torch.bfloat16
     provider.finalize()
     model = provider.provide_distributed_model(wrap_with_ddp=False)
-    model = [m.cuda().to(torch.bfloat16) for m in (model if isinstance(model, list) else [model])]
+    model = [m.to(get_device_name()).to(torch.bfloat16) for m in (model if isinstance(model, list) else [model])]
     # real HF weights, identically loaded on every rank: replicated params
     # (layernorms, routers) must be bit-identical across TP ranks or the
     # differential would flag test artifacts instead of probe bugs.

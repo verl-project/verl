@@ -33,14 +33,16 @@ import os
 import torch
 import torch.nn as nn
 
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device, is_device_available
+
 
 def main():
-    assert torch.cuda.is_available(), "this smoke requires a GPU"
+    assert is_device_available(), "this smoke requires a GPU"
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    torch.cuda.set_device(rank % torch.cuda.device_count())
+    get_torch_device().set_device(rank % get_torch_device().device_count())
     if not torch.distributed.is_initialized():
-        torch.distributed.init_process_group(backend="nccl", world_size=world_size, rank=rank)
+        torch.distributed.init_process_group(backend=get_nccl_backend(), world_size=world_size, rank=rank)
 
     from megatron.core import parallel_state
 
@@ -63,7 +65,7 @@ def main():
             return self.fc2(torch.relu(self.fc1(x)))
 
     torch.manual_seed(0)
-    model = Net().bfloat16().cuda()
+    model = Net().bfloat16().to(get_device_name())
     model.requires_grad_(True)
 
     tconf = TransformerConfig(num_attention_heads=1, num_layers=1)
@@ -94,7 +96,7 @@ def main():
     assert any("Muon" in t for t in inner_types), f"expected TensorParallelMuon, got {inner_types}"
     print("[ok] TensorParallelMuon constructed (NOT a silent Adam fallback)")
 
-    x = torch.randn(16, 80, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(16, 80, dtype=torch.bfloat16, device=get_device_name())
     loss = ddp_model(x).sum()
     loss.backward()
     before = {n: p.data.clone() for n, p in ddp_model.named_parameters()}

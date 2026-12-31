@@ -22,6 +22,7 @@ pytest.importorskip("megatron.core")
 from megatron.core import parallel_state as mpu  # noqa: E402
 from megatron.core.transformer.transformer_config import TransformerConfig  # noqa: E402
 
+from verl.utils.distributed.device import is_device_available  # noqa: E402
 from verl.utils.distributed.distributed import (  # noqa: E402
     destroy_global_process_group,
     initialize_global_process_group,
@@ -35,7 +36,7 @@ from verl.workers.engine.megatron.utils.router_replay_utils import (  # noqa: E4
     reorder_and_merge_vpp_layers,
 )
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires four CUDA devices")
+pytestmark = pytest.mark.skipif(not is_device_available(), reason="Requires four accelerator devices")
 
 
 @pytest.fixture(scope="module", autouse=True)
