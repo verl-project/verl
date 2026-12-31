@@ -251,6 +251,10 @@ def test_ownership_filter_ep_and_pp():
     assert not owns("model.layers.2.self_attn.q_proj.weight")  # other pipeline stage
     assert owns("model.layers.5.mlp.experts.0.up_proj.weight") is False
     assert not owns("model.language_model.layers.2.self_attn.q_proj.weight")
+    assert not owns("layers.2.attn.wq.weight")  # DeepSeek-V4
+    assert not owns("layers.0.ffn.experts.0.w1.weight")
+    assert not owns("backbone.layers.2.mixer.A_log")  # Nemotron-H
+    assert not owns("transformer.h.2.ln_1.weight")  # EXAONE
     assert owns("model.vision_tower.vision_model.encoder.layers.5.mlp.fc1.weight")  # not pipeline-split
     assert owned_name_filter(None)("anything")
     d = rl.to_dict()
