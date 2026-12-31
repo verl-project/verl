@@ -1306,7 +1306,16 @@ def get_sharding_strategy(device_mesh, zero3_enable=True):
     return sharding_strategy
 
 
-def unfuse_moe_params(weights, model_type: str | None = None):
+def should_unfuse_moe_param(name, tensor, model_type):
+    """GPT-OSS loaders require packed 3D experts even when the parameter names match."""
+    return (
+        model_type != "gpt_oss"
+        and name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))
+        and tensor.ndim == 3
+    )
+
+
+def unfuse_moe_params(weights, model_type: str | None = None, *, expert_start: int = 0):
     """Expand Transformers 5 packed MoE expert tensors to vLLM checkpoint keys.
 
     Transformers 5 stores Qwen-style MoE experts as packed 3D parameters:
@@ -1318,25 +1327,17 @@ def unfuse_moe_params(weights, model_type: str | None = None):
     weight sync, so stream those keys without materializing a full dict.
     """
     for name, tensor in weights:
-        # GPT-OSS checkpoint weights use packed 3D expert tensors directly.
-        # Splitting them into per-expert 2D tensors makes vLLM's GPT-OSS loader
-        # index a 2D tensor as 3D during TP slicing.
-        if model_type == "gpt_oss" and ".mlp.experts." in name and tensor.dim() == 3:
+        if not should_unfuse_moe_param(name, tensor, model_type):
             yield name, tensor
             continue
 
-        if name.endswith(".mlp.experts.gate_up_proj") and tensor.dim() == 3:
+        if name.endswith(".gate_up_proj"):
             gate, up = tensor.chunk(2, dim=1)
             base = name.removesuffix(".gate_up_proj")
             for expert_id in range(tensor.size(0)):
-                yield f"{base}.{expert_id}.gate_proj.weight", gate[expert_id].contiguous()
-                yield f"{base}.{expert_id}.up_proj.weight", up[expert_id].contiguous()
-            continue
-
-        if name.endswith(".mlp.experts.down_proj") and tensor.dim() == 3:
+                yield f"{base}.{expert_start + expert_id}.gate_proj.weight", gate[expert_id].contiguous()
+                yield f"{base}.{expert_start + expert_id}.up_proj.weight", up[expert_id].contiguous()
+        else:
             base = name.removesuffix(".down_proj")
             for expert_id in range(tensor.size(0)):
-                yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
-            continue
-
-        yield name, tensor
+                yield f"{base}.{expert_start + expert_id}.down_proj.weight", tensor[expert_id].contiguous()

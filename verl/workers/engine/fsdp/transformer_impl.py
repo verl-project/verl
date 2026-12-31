@@ -84,7 +84,8 @@ from ..utils import (
     postprocess_batch_func,
     prepare_micro_batches,
 )
-from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
+from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy
+from .utils.moe_weight_export import materialize_rollout_params
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -1031,14 +1032,7 @@ class FSDPEngine(BaseEngine):
             per_tensor_param = params.items()
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-            per_tensor_param = (
-                (
-                    name,
-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
-                )
-                for name, param in params.items()
-            )
-            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+            per_tensor_param = materialize_rollout_params(params, device, self.model_config.hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
