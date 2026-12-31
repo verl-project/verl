@@ -22,6 +22,8 @@ ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.3}
 RAY_DATA_HOME=${RAY_DATA_HOME:-/data/verl}
 export RAY_TMPDIR=${RAY_TMPDIR:-/data/tmp/ray}
 MODEL_PATH=${MODEL_PATH:-"${HOME}/verl/models/Qwen3.5-2B"}
+# User-supplied Python file defining compute_score.
+REWARD_FUNCTION_PATH=${REWARD_FUNCTION_PATH:-verl/experimental/reward_loop/reward_score/openr1mm.py}
 CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${PROJECT_NAME}/${EXPERIMENT_NAME}"}
 LOG_DIR=${LOG_DIR:-"${RAY_DATA_HOME}/logs/${PROJECT_NAME}/${EXPERIMENT_NAME}"}
 TRAIN_FILE=${TRAIN_FILE:-"${HOME}/verl/data/openr1mm/train.parquet"}
@@ -51,6 +53,23 @@ case "${DEVICE}" in
         ;;
 esac
 
+# Let Hydra resolve explicit overrides, including package paths and interpolations.
+check_reward_file=true
+for arg in "$@"; do
+    case "$arg" in
+        reward.custom_reward_function.path=?*|++reward.custom_reward_function.path=?*|\
+        -h|--help|--hydra-help|-c|--cfg|--cfg=*|--info)
+            check_reward_file=false
+            break
+            ;;
+    esac
+done
+if [[ "$check_reward_file" == true && ! -f "$REWARD_FUNCTION_PATH" ]]; then
+    echo "Missing custom reward file: $REWARD_FUNCTION_PATH" >&2
+    echo "Set REWARD_FUNCTION_PATH or pass reward.custom_reward_function.path=/path/to/reward.py." >&2
+    exit 1
+fi
+
 start_time=$(date +%Y%m%d)_$(date +%H%M%S)
 mkdir -p "${LOG_DIR}" "${RAY_TMPDIR}"
 
@@ -73,7 +92,7 @@ DATA=(
 )
 
 REWARD=(
-    reward.custom_reward_function.path=verl/experimental/reward_loop/reward_score/openr1mm.py
+    reward.custom_reward_function.path="$REWARD_FUNCTION_PATH"
     reward.custom_reward_function.name=compute_score
 )
 
