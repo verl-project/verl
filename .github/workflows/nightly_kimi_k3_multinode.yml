@@ -21,7 +21,7 @@ permissions:
 
 env:
   SUBMITTER_URL: http://rayjob-submitter.ci-system.svc.cluster.local
-  IMAGE: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+  IMAGE: &kimi_image swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
   # Four worker nodes (16 NPU each), all used by the synchronous hybrid
   # trainer/rollout engine (FSDP=64 / EP=16 / rollout TP=16).
   WORKER_REPLICAS: "4"
@@ -36,7 +36,7 @@ jobs:
     runs-on: linux-aarch64-a3-800i-0
     timeout-minutes: 360
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+      image: *kimi_image
       # Resolve the in-cluster submitter using CoreDNS only in this job container.
       options: --dns 10.247.3.10
     # Container jobs default to `sh` (dash), so `set -o pipefail` and bash-only
@@ -69,13 +69,12 @@ jobs:
       - name: Apply Kimi-K3 patches
         run: |
           set -euxo pipefail
-          rm -rf /tmp/verl-ascend-recipe
-          git clone --depth 1 --filter=blob:none --sparse \
-            https://github.com/verl-project/verl-ascend-recipe.git /tmp/verl-ascend-recipe
-          git -C /tmp/verl-ascend-recipe sparse-checkout set Kimi-K3/patch
-          PATCH_DIR=/tmp/verl-ascend-recipe/Kimi-K3/patch
-          ls -l "$PATCH_DIR"
-          git -C /tmp/verl-ascend-recipe rev-parse HEAD
+          RECIPE_COMMIT=609a47105d8351c1254f458be8b23abd40927729
+          recipe="$(mktemp -d)"
+          git init -q "$recipe"
+          git -C "$recipe" fetch --depth=1 https://github.com/verl-project/verl-ascend-recipe.git "$RECIPE_COMMIT"
+          git -C "$recipe" checkout "$RECIPE_COMMIT" -- Kimi-K3/patch
+          PATCH_DIR="$recipe/Kimi-K3/patch"
           sha256sum "$PATCH_DIR"/{verl,fsdpturbo,vllm-ascend}.patch
 
           # The recipe patches are `git format-patch` series, not flat diffs:
@@ -121,20 +120,40 @@ jobs:
               FSDP_ROOT=/tmp/FSDPTurbo
           fi
 
-          # vllm-ascend ships with the runner image. Use find_spec instead of
-          # importing it: importing activates the vllm platform plugin, whose
-          # INFO logs would be captured into the variable along with the path.
-          VLLM_ASCEND_ROOT="${VLLM_ASCEND_PATH:-$(python3 -c 'import importlib.util, pathlib; s = importlib.util.find_spec("vllm_ascend"); print(pathlib.Path(s.submodule_search_locations[0]).parent)')}"
-          echo "FSDP_ROOT=$FSDP_ROOT"
-          echo "VLLM_ASCEND_ROOT=$VLLM_ASCEND_ROOT"
-
           apply_patch "$FSDP_ROOT" "$PATCH_DIR/fsdpturbo.patch"
-          # Check compatibility here, but keep the runner's native libraries out
-          # of the shared cache. Each Ray pod patches its own image's package.
-          apply_patch "$VLLM_ASCEND_ROOT" "$PATCH_DIR/vllm-ascend.patch"
-          vendor="$VLLM_ASCEND_ROOT/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
-          readelf -h "$vendor/op_api/lib/libcust_opapi.so" | grep Machine || true
+
+          # The latest image can have newer, shallow checkouts. Fetch the
+          # recipe's sources once, without changing the image or its native ops.
+          VLLM_COMMIT=ced6857afa0ea7b2e3f0846a62e1394e90f15607
+          VLLM_ASCEND_COMMIT=cb629ea1925a280d57b41b48416a85097f6cdb6b
+          src="$(mktemp -d)"
+          fetch_source() {
+              local name="$1" commit="$2"
+              git init -q "$src/$name"
+              git -C "$src/$name" fetch --depth=1 "https://github.com/vllm-project/$name.git" "$commit"
+              git -C "$src/$name" checkout --detach "$commit"
+          }
+          fetch_source vllm "$VLLM_COMMIT"
+          fetch_source vllm-ascend "$VLLM_ASCEND_COMMIT"
+
+          # Generate the packages' version files and plugin metadata only.
+          # Never ship runner binaries to the AArch64 training pods.
+          (
+              if ! python3 -c 'import setuptools_rust' 2>/dev/null; then
+                  python3 -m pip install --no-deps --target "$src/tools" setuptools-rust==1.12.0 semantic-version==2.10.0
+                  export PYTHONPATH="$src/tools${PYTHONPATH:+:$PYTHONPATH}"
+              fi
+              export SETUPTOOLS_SCM_PRETEND_VERSION=0.30.0 PYTHONDONTWRITEBYTECODE=1
+              cd "$src/vllm"
+              VLLM_TARGET_DEVICE=empty python3 setup.py egg_info
+              cd "$src/vllm-ascend"
+              SOC_VERSION=ascend910_9392 COMPILE_CUSTOM_KERNELS=0 python3 setup.py egg_info
+          )
+          tar -cf "$KIMI_CI_ROOT/vllm-sources.tar" --exclude=_cann_ops_custom --exclude='*.so*' --exclude=__pycache__ \
+              -C "$src/vllm" vllm vllm.egg-info \
+              -C "$src/vllm-ascend" vllm_ascend vllm_ascend.egg-info
           install -m 0644 "$PATCH_DIR/vllm-ascend.patch" "$KIMI_CI_ROOT/"
+          python3 "$KIMI_CI_ROOT/prepare_kimi_k3_nodes.py" --check-image "$KIMI_CI_ROOT/vllm-ascend.patch"
 
           mkdir -p "$KIMI_CI_ROOT/FSDPTurbo"
           cp -a "$FSDP_ROOT/fsdp_turbo" "$KIMI_CI_ROOT/FSDPTurbo/"
@@ -154,9 +173,6 @@ jobs:
           # The recipe restores AIV and a host-specific NIC before building Ray's
           # runtime_env. Keep the CI launcher and pod network settings instead.
           sed -E -i '/^export (HCCL_OP_EXPANSION_MODE|HCCL_SOCKET_IFNAME|GLOO_SOCKET_IFNAME)=/d' "$KIMI_TRAINER"
-          # In CI vllm_path points at site-packages, which may also contain an
-          # unpatched vllm_ascend. Search the pod-local patched package first.
-          sed -i 's|:${vllm_path}:${vllm_ascend_path}:|:${vllm_ascend_path}:${vllm_path}:|' "$KIMI_TRAINER"
 
       - name: Stage Kimi-K3 Triton kernels
         run: |
@@ -230,7 +246,7 @@ jobs:
 
       - name: Run Kimi-K3 multinode RayJob
         run: |
-          for file in launch.sh prepare_kimi_k3_nodes.py vllm-ascend.patch \
+          for file in launch.sh prepare_kimi_k3_nodes.py vllm-sources.tar vllm-ascend.patch \
               kimi_backend/.runtime-site/triton_ascend_kernels/attention/fla/kda/chunk.py \
               verl/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh \
               verl/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py \
