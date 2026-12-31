@@ -36,6 +36,11 @@ from verl.utils.logger import log_with_rank
 from verl.utils.misc.fs import copy_to_local, is_non_local, local_mkdir_safe
 from verl.utils.tensor.model import convert_weight_keys, copy_generation_config
 from verl.workers.engine.checkpoint_manager import BaseCheckpointManager
+from verl.workers.engine.fsdp.utils.embedding_checkpoint import (
+    EmbeddingLayout,
+    merge_embedding_stream,
+    validate_embedding_resume,
+)
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version, get_fsdp_state_ctx, normalize_peft_param_name
 
 # Setup logging
@@ -69,6 +74,15 @@ class FSDPConfig:
 
     FSDP_version: int
     world_size: int
+
+    def to_dict(self, layout: EmbeddingLayout | None = None) -> dict:
+        if layout is None:
+            return asdict(self)
+        # Older mergers require a top-level world_size. Stop them before they read chunk keys.
+        return {
+            "FSDP_version": self.FSDP_version,
+            "chunked_embedding": {"version": 1, "world_size": self.world_size, **asdict(layout)},
+        }
 
 
 class FSDPCheckpointManager(BaseCheckpointManager):
@@ -173,6 +187,17 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         tied_aliases = self._get_tied_alias_names(unwrap_model)
         preserved_names = self._get_dtype_preserved_names(unwrap_model)
 
+        merged_weight = None
+        layout = EmbeddingLayout.from_model(unwrap_model)
+        if self.rank == 0 and layout is not None:
+
+            def export_name(key):
+                return next(iter(convert_weight_keys({key: None}, unwrap_model)))
+
+            merged_weight = export_name(layout.weight_name)
+            dtype = None if merged_weight in preserved_names else self.hf_export_dtype
+            per_tensor_param = merge_embedding_stream(per_tensor_param, layout, dtype=dtype, rename=export_name)
+
         shard, shard_bytes, total_size = {}, 0, 0
         tmp_shards: list[tuple[str, list[str]]] = []
 
@@ -193,9 +218,13 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 flush_shard()
             # Yielded tensors may be views of a buffer the generator overwrites later (EP broadcast),
             # so copy them out before advancing.
-            shard[name] = tensor.detach().contiguous().to("cpu", copy=True)
+            # The reassembled embedding already owns its final CPU storage.
+            shard[name] = tensor if name == merged_weight else tensor.detach().contiguous().to("cpu", copy=True)
             shard_bytes += nbytes
             total_size += nbytes
+            if name == merged_weight:
+                flush_shard()
+                del tensor  # The loop otherwise retains the full table while requesting the next tensor.
 
         if shard:
             flush_shard()
@@ -314,6 +343,12 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             assert self.optimizer is not None, (
                 "optimizer must be provided when checkpoint_contents.load includes ['optimizer']"
             )
+
+        layout = EmbeddingLayout.from_model(self.model)
+        if layout is not None and (self.should_load_model or self.should_load_optimizer):
+            config_path = copy_to_local(os.path.join(local_path, "fsdp_config.json"))
+            with open(config_path) as f:
+                validate_embedding_resume(json.load(f), layout, self.world_size)
 
         # every rank download its own checkpoint
         state_dict_cfg = (
@@ -527,8 +562,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 FSDP_version=fsdp_version(self.model),
                 world_size=self.world_size,
             )
+            layout = EmbeddingLayout.from_model(unwrap_model)
             with open(fsdp_config_path, "w") as f:
-                json.dump(asdict(fsdp_config), f, indent=4)
+                json.dump(fsdp_config.to_dict(layout), f, indent=4)
             self._save_lora_train_meta(local_path, unwrap_model)
 
         # wait for everyone to dump to local
