@@ -21,6 +21,7 @@
 # Usage, at the root of a verl checkout, with verl-hardware-plugin importable:
 #   VERL_PLATFORM=tpu VERL_USE_EXTERNAL_MODULES=verl_hardware_plugin \
 #       bash tests/special_tpu/run_tpu_unit_tests.sh tests/trainer/ppo/test_rollout_corr.py ...
+# Temporary test PR change to trigger TPU CI after #8617 (DO NOT MERGE).
 
 set -uo pipefail
 
