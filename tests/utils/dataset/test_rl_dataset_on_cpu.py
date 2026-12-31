@@ -133,11 +133,65 @@ def test_build_messages_accepts_video_path_or_frame_list(videos, expected_video)
     ]
 
 
-def test_maybe_filter_out_long_prompts_accepts_image_path(monkeypatch):
-    class FakeDataFrame(list):
-        def filter(self, fn, num_proc=None, desc=None):
-            return FakeDataFrame([doc for doc in self if fn(doc)])
+class FakeDataFrame(list):
+    def filter(self, fn, num_proc=None, desc=None):
+        return FakeDataFrame([doc for doc in self if fn(doc)])
 
+
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_filter_prompts_tool_selection(
+    multimodal: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    short = {"function": {"name": "a"}}
+    long = {"function": {"name": "bb"}}
+    captured = []
+
+    class FakeTemplate:
+        def apply_chat_template(self, messages, tokenize, **kwargs):
+            captured.append(kwargs.get("tools"))
+            prompt = "x" + "".join(tool["function"]["name"] for tool in kwargs.get("tools", []))
+            return list(prompt.encode()) if tokenize else prompt
+
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [list(text[0].encode())]}
+
+    dataset = _mock_rlhf_dataset()
+    dataset.tokenizer = FakeTemplate()
+    dataset.processor = FakeTemplate() if multimodal else None
+    dataset.filter_overlong_prompts = True
+    dataset.apply_chat_template_kwargs = {}
+    dataset.tool_schemas = [short, long]
+    dataset.image_patch_size = 14
+    dataset.config = OmegaConf.create({})
+    dataset.mm_processor_kwargs = {}
+    dataset.num_workers = None
+    dataset.max_prompt_length = 2
+    monkeypatch.setattr(dataset, "_process_multi_modal_info", lambda *args: (["processed-image"], None, None))
+
+    row = {"prompt": [{"role": "user", "content": "Describe"}]}
+    if multimodal:
+        row = {"prompt": [{"role": "user", "content": "Describe <image>"}], "images": ["image.jpg"]}
+    selections = [["a"], ["bb"], ["bb", "a", "bb"], ["unknown"], ["unknown", "a"], None, []]
+    rows = FakeDataFrame({**deepcopy(row), "extra_info": {"tool_selection": names}} for names in selections)
+    rows.append(row)
+    filtered = dataset.maybe_filter_out_long_prompts(rows)
+
+    assert "Traceback" not in capsys.readouterr().err
+    assert [doc["extra_info"]["tool_selection"] for doc in filtered] == [["a"], ["unknown"], ["unknown", "a"]]
+    assert captured == [
+        [short],
+        [long],
+        [long, short],
+        None if multimodal else [],
+        [short],
+        [short, long],
+        [short, long],
+        [short, long],
+    ]
+    assert dataset.apply_chat_template_kwargs == {}
+
+
+def test_maybe_filter_out_long_prompts_accepts_image_path(monkeypatch):
     class FakeProcessor:
         def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False, **kwargs):
             return "formatted prompt"
