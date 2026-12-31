@@ -1,7 +1,7 @@
 SkipManager: Cache and Replay Rollouts
 =====================================
 
-Last updated: 12/03/2026.
+Last updated: 12/04/2026.
 
 ``skip.rollout_tq`` caches sampled training trajectories from TransferQueue and replays
 them in place of regular training-batch generation. It is integrated into all V1 trainer modes: ``sync``,
@@ -18,12 +18,15 @@ Configuration
        dump_dir: /path/to/rollout_dump
        steps: [1, 2, 3]
        action: cache
+       load_mode: dump
 
 * ``enable``: enable caching and replay. The default is ``false``.
 * ``dump_dir``: root directory for cached trajectories.
 * ``steps``: trainer ``global_steps`` at which caching or replay is active.
   An empty list disables caching and replay for all steps.
 * ``action``: ``cache`` or ``repeat``.
+* ``load_mode``: ``dump`` (default) or ``config``. This controls how the selected
+  cache is matched to the current rollout request.
 
 With ``cache``, a complete cache for the exact step is replayed. Otherwise,
 normal rollout runs and the sampled training trajectories are saved.
@@ -105,7 +108,7 @@ encode all training settings.
 Replay behavior
 ---------------
 
-Replay loads one inner batch per ``sample`` call, groups trajectories by their
+In ``dump`` mode, replay loads one inner batch per ``sample`` call, groups trajectories by their
 original prompt UID (``tq_schema.uid_of(key)``), and maps those groups onto the
 fresh prompt UIDs. If fewer groups or responses are cached than requested, they
 are reused cyclically; excess groups are omitted. ``global_steps`` is updated to
@@ -113,6 +116,19 @@ the current trainer step, and cached ``min_global_steps`` / ``max_global_steps``
 tags are shifted by the offset between the current trainer step and the loaded
 cache step. Trajectory fields are written to TransferQueue and the exact
 ``KVBatchMeta`` is returned directly without adding prompt-level markers.
+
+With ``skip.rollout_tq.load_mode=config``, the cache must have one group for each
+prompt in the current submission and all session IDs from 0 to ``rollout.n - 1``
+in each group. A session can produce several trajectory rows. For example, when
+``rollout.n=2``, keys ending in ``0_0``, ``0_1``, and ``1_0`` cover both sessions.
+Replay retains all three rows and their original session and output indices.
+Each streaming sample checks its selected inner batch before writing trajectories.
+A hit preserves their saved tensor layout and returns their keys and shifted tags directly.
+On a layout mismatch, or a different per-prompt session count, the actor uses the
+prompts it already read for live sampling. Async actors end the replay prefix at
+the first mismatch so watermark refill can resume. Normal live-rollout limits
+still apply, including the fixed session count required by async trainers.
+The selected dump stays on disk.
 
 Implementation
 --------------

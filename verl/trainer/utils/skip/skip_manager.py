@@ -21,6 +21,12 @@ from verl.trainer.utils.skip.config import SkipManagerConfig
 from verl.utils.misc.config import omega_conf_to_dataclass
 
 
+def _config_replay_kwargs(skip, prompts):
+    if getattr(skip, "load_mode", None) == "config" and "__rollout_n__" in prompts:
+        return {"requested_n": prompts["__rollout_n__"]}
+    return {}
+
+
 class SkipManager:
     """SkipManager is a manager for skip.
 
@@ -100,7 +106,12 @@ class SkipManager:
                         new_prompt_uids=list(fresh_batch["uid"]),
                         global_steps=step,
                         partition_id=partition_id,
+                        **_config_replay_kwargs(skip_instance, fresh_batch),
                     )
+                    if batch is None:
+                        # Pass the batch already consumed by the actor through its normal live dispatch.
+                        call.arguments["prompts"] = fresh_batch
+                        return await func(*call.args, **call.kwargs)
                     return batch, {}, len(batch)
 
                 return async_wrapper
@@ -117,7 +128,11 @@ class SkipManager:
                 if phase == "submit":
                     # Always prepare batch (keeps dataloader aligned on cache-hit steps)
                     batch = self._next_train_batch()
-                    if skip_instance.maybe_load_and_inject(step, list(batch["uid"])):
+                    if skip_instance.maybe_load_and_inject(
+                        step,
+                        list(batch["uid"]),
+                        **_config_replay_kwargs(skip_instance, batch),
+                    ):
                         return
                     self._submit_batch_to_rollout(batch)
                     return
