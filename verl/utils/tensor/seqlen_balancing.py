@@ -263,10 +263,108 @@ def greedy_partition(seqlen_list: list[int], k_partitions: int, equal_size: bool
     return partitions
 
 
-def get_seqlen_balanced_partitions(seqlen_list: list[int], k_partitions: int, equal_size: bool):
+ExpertLoads = Sequence[Sequence[float]] | torch.Tensor | np.ndarray
+
+
+def as_expert_load_matrix(expert_loads: ExpertLoads, n: int) -> np.ndarray:
+    """Read an aligned replay histogram without mutating the caller's storage."""
+    if isinstance(expert_loads, torch.Tensor):
+        expert_loads = expert_loads.detach().to(device="cpu", dtype=torch.float64).numpy()
+    loads = np.asarray(expert_loads, dtype=np.float64)
+    if loads.ndim != 2 or loads.shape[0] != n or not loads.shape[1]:
+        raise ValueError(f"expert_loads must have shape [{n}, E] with E > 0, got {loads.shape}")
+    if not np.isfinite(loads).all() or (loads < 0).any():
+        raise ValueError("expert_loads must be finite and non-negative")
+    return loads
+
+
+def _edp_costs(dense_weights, loads, k, alpha):
+    """Normalize by mean dense work and the busiest rank's unavoidable per-partition work."""
+    dense = np.asarray(dense_weights, dtype=np.float64)
+    if dense.shape != (len(loads),) or not np.isfinite(dense).all() or (dense < 0).any():
+        raise ValueError(f"dense_weights must be a finite non-negative vector of length {len(loads)}")
+    if not 0 <= alpha <= 1:
+        raise ValueError("edp_alpha must be in [0, 1]")
+    dense = dense / (dense.sum() / k or 1.0)
+    expert = loads / (loads.sum(axis=0).max() / k or 1.0)
+    # Dense work is shared by every coordinate, so max(sum(costs[p], axis=0))
+    # is exactly the joint cost of partition p, even for overlapping hot ranks.
+    return dense, (1 - alpha) * dense[:, None] + alpha * expert
+
+
+def _routepack_partitions(dense_weights, loads, k, equal_size, alpha):
+    """Greedy multidimensional LPT for fixed expert placement (RoutePack, arXiv:2608.12146)."""
+    n = len(loads)
+    if k < 1 or (equal_size and n % k):
+        raise ValueError("k_partitions must be positive and divide the batch for equal_size=True")
+    dense, costs = _edp_costs(dense_weights, loads, k, alpha)
+    order = np.argsort(-costs.max(axis=1), kind="stable").tolist()
+    partitions = [[] for _ in range(k)]
+    sums = np.zeros((k, costs.shape[1]))
+    dense_sums = np.zeros(k)
+    counts = np.zeros(k, dtype=np.int64)
+    for step, i in enumerate(order):
+        # Seed all ranks, then break cost ties by sample count and rank.
+        if step < k:
+            rank = step
+        else:
+            scores = (sums + costs[i]).max(axis=1)
+            if equal_size:
+                scores[counts == n // k] = np.inf
+            if 0 < alpha < 1:
+                # Avoid adding work to a rank already more than one item ahead
+                # of the dense mean, unless the remaining slots force it.
+                eligible = dense_sums <= dense_sums.mean() + dense[i]
+                if (eligible & np.isfinite(scores)).any():
+                    scores[~eligible] = np.inf
+            rank = int(np.where(scores == scores.min(), counts, n + 1).argmin())
+        partitions[rank].append(i)
+        dense_sums[rank] += dense[i]
+        counts[rank] += 1
+        sums[rank] += costs[i]
+    return partitions
+
+
+def log_edp_unbalance(
+    dense_weights: Sequence[float],
+    expert_loads: ExpertLoads,
+    partitions: list[list[int]],
+    prefix: str = "edp",
+    *,
+    edp_alpha: float = 0.5,
+) -> dict[str, float]:
+    """Compare plans by calling with distinct prefixes for the baseline and replay layouts.
+
+    EP peak/mean uses all partition-rank pairs. A zero-work resource has ratio 1.
+    For physical EP metrics, sum co-located experts into rank columns before calling.
+    """
+    loads = as_expert_load_matrix(expert_loads, len(dense_weights))
+    k = len(partitions)
+    if not k or not all(partitions) or sorted(chain.from_iterable(partitions)) != list(range(len(loads))):
+        raise ValueError("partitions must cover every sample exactly once with no empty partitions")
+    dense, costs = _edp_costs(dense_weights, loads, k, edp_alpha)
+    peak = max(loads[p].sum(axis=0).max() for p in partitions)
+    mean = loads.sum() / (k * loads.shape[1])
+    return {
+        f"{prefix}/dense_peak_to_mean": float(max(dense[p].sum() for p in partitions)) if dense.any() else 1.0,
+        f"{prefix}/ep_peak": float(peak),
+        f"{prefix}/ep_peak_to_mean": float(peak / mean) if mean else 1.0,
+        f"{prefix}/joint_makespan": float(max(costs[p].sum(axis=0).max() for p in partitions)),
+    }
+
+
+def get_seqlen_balanced_partitions(
+    seqlen_list: list[int],
+    k_partitions: int,
+    equal_size: bool,
+    *,
+    expert_loads: ExpertLoads | None = None,
+    dense_weights: Sequence[float] | None = None,
+    edp_alpha: float = 0.5,
+) -> list[list[int]]:
     """
     Calculates partitions of indices from seqlen_list such that the sum of sequence lengths
-    in each partition is balanced. Uses the Karmarkar-Karp differencing method.
+    in each partition is balanced. Uses Karmarkar-Karp unless replay loads are supplied.
 
     This is useful for balancing workload across devices or batches, especially when
     dealing with variable sequence lengths.
@@ -277,7 +375,12 @@ def get_seqlen_balanced_partitions(seqlen_list: list[int], k_partitions: int, eq
         equal_size (bool): If True, ensures that each partition has the same number of items.
                            Requires len(seqlen_list) to be divisible by k_partitions.
                            If False, partitions can have varying numbers of items, focusing
-                           only on balancing the sum of sequence lengths.
+                           on balancing the workload.
+        expert_loads: Optional [N, E] replay histogram by physical EP rank or expert.
+            Each partition represents one set of samples sharing the same expert placement.
+        dense_weights: Optional dense costs (e.g. calculate_workload outputs) for replay
+            planning. Defaults to seqlen_list, which may already contain model FLOPs.
+        edp_alpha: Weight on normalized EP peak, from 0 (dense only) to 1 (EP only).
 
     Returns:
         List[List[int]]: A list containing k_partitions lists. Each inner list contains the
@@ -288,6 +391,8 @@ def get_seqlen_balanced_partitions(seqlen_list: list[int], k_partitions: int, eq
         AssertionError: If len(seqlen_list) < k_partitions.
         AssertionError: If equal_size is True and len(seqlen_list) is not divisible by k_partitions.
         AssertionError: If any resulting partition is empty.
+        ValueError: If replay loads or dense weights have invalid shapes or values,
+            the replay partition count is invalid, or edp_alpha is outside [0, 1].
     """
     assert len(seqlen_list) >= k_partitions, f"number of items:[{len(seqlen_list)}] < k_partitions:[{k_partitions}]"
 
@@ -302,6 +407,11 @@ def get_seqlen_balanced_partitions(seqlen_list: list[int], k_partitions: int, eq
             sorted_partitions[i] = sorted(partition)
         assert seen_idx == set(range(len(seqlen_list)))
         return sorted_partitions
+
+    if expert_loads is not None:
+        loads = as_expert_load_matrix(expert_loads, len(seqlen_list))
+        dense = seqlen_list if dense_weights is None else dense_weights
+        return _check_and_sort_partitions(_routepack_partitions(dense, loads, k_partitions, equal_size, edp_alpha))
 
     partitions = karmarkar_karp(seqlen_list=seqlen_list, k_partitions=k_partitions, equal_size=equal_size)
     return _check_and_sort_partitions(partitions)
@@ -754,9 +864,16 @@ def get_window_balanced_layout(
     windows: Sequence[Sequence[int]],
     k_partitions: int,
     group_size: int = 1,
+    *,
+    expert_loads: ExpertLoads | None = None,
+    edp_alpha: float = 0.5,
 ) -> list[list[list[int]]]:
-    """Assign each window once, returning window × rank lists of global sample indices."""
+    """Assign each V1 window once, returning window × rank lists of global sample indices.
+
+    Replay rows follow global workload order, including any synthetic padding rows.
+    """
     workloads = workload_list.tolist() if isinstance(workload_list, torch.Tensor) else list(workload_list)
+    replay = as_expert_load_matrix(expert_loads, len(workloads)) if expert_loads is not None else None
     layout = []
     for window in windows:
         if len(window) % (k_partitions * group_size):
@@ -768,7 +885,10 @@ def get_window_balanced_layout(
             raise ValueError(f"Window would split force_group_size={group_size} groups")
         costs = [sum(workloads[i] for i in group) for group in groups]
         samples_by_rank = []
-        for share in get_seqlen_balanced_partitions(costs, k_partitions, equal_size=True):
+        group_loads = replay[np.asarray(groups)].sum(axis=1) if replay is not None else None
+        for share in get_seqlen_balanced_partitions(
+            costs, k_partitions, equal_size=True, expert_loads=group_loads, edp_alpha=edp_alpha
+        ):
             # Put smaller workloads at both ends of each rank's local window.
             share.sort(key=lambda i: (costs[i], i))
             samples_by_rank.append(list(chain.from_iterable(groups[i] for i in share[::2] + share[1::2][::-1])))

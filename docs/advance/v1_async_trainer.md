@@ -1,6 +1,6 @@
 # V1 Async Trainer
 
-Last updated: 12/14/2026.
+Last updated: 12/31/2026.
 
 The V1 trainer provides two asynchronous PPO training modes under the standard `verl.trainer.main_ppo` entry point:
 
@@ -42,7 +42,7 @@ Choose how optimizer mini-batches are formed with `trainer.v1.mini_batch_mode`:
 
 The controller keeps the original trajectory keys for advantage computation, KL control
 and metrics. It balances each inference batch for its own DP mesh and each update
-window independently using equal-size Karmarkar–Karp (KK) partitions. Actor and
+window independently using equal-size Karmarkar–Karp (KK) partitions by default. Actor and
 critic can use different DP sizes, mini-batch sizes and shuffle settings.
 
 The driver estimates each trajectory's cost from the executing model's FLOPs
@@ -77,6 +77,25 @@ KK balancing is independent of the loss function. As with existing dynamic
 batching, losses using local means, token selection, or importance-weight
 normalization can depend on micro-batch membership. For algorithms such as
 `kl-conv` and `clip-conv`, gradients depend on micro-batch partitioning.
+
+**Optional replay-guided actor balancing.** A custom V1 driver can supply a
+[RoutePack](https://arxiv.org/abs/2608.12146) replay histogram immediately before
+calling `_update_actor`. Build the matrix in the current `batch.keys` order, one
+row per real trajectory and one column per physical EP rank. Sum the routed
+token counts of experts on the same rank using the actor's fixed placement.
+
+```python
+batch.extra_info["routepack_expert_loads"] = rank_loads  # [len(batch.keys), ep_size]
+batch.extra_info["routepack_edp_alpha"] = 0.5  # optional, 0 for dense work only, 1 for EP only
+```
+
+The driver assigns groups within each existing optimizer window. Padding has
+zero replay demand and retains its dense cost. The histogram stays on the
+driver. Inference, critic dispatch and worker-side token budgets are unchanged.
+Omitting the histogram keeps KK and requires no routing data collection.
+Use `log_edp_unbalance` with the same dense weights and histogram on both
+layouts to compare their predicted loads. Actual training time also depends on
+how each worker splits its assigned rows into micro-batches.
 
 The built-in sync sampler can keep failed prompt groups that produced no trajectories by setting
 `trainer.v1.sampler.sync_refill_failed_groups=false`. Under `fixed_sample`, only

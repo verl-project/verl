@@ -101,6 +101,7 @@ from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
 from verl.utils.tensor.seqlen_balancing import (
+    as_expert_load_matrix,
     build_mini_batch_windows,
     calculate_workload,
     get_window_balanced_layout,
@@ -1723,6 +1724,14 @@ class PPOTrainer(ABC):
         if not num_rows or any(tag.get("is_padding", False) for tag in batch.tags):
             raise ValueError("Dispatch requires a non-empty batch of real trajectories")
         metadata = {**(batch.extra_info or {}), **extra_info}
+        # Replay histograms follow batch.keys. Keep them on the driver and only
+        # use the actor's placement for actor updates, never for other meshes.
+        replay = metadata.pop("routepack_expert_loads", None)
+        alpha = metadata.pop("routepack_edp_alpha", 0.5)
+        if mesh_name != "actor" or model_config is None:
+            replay = None
+        elif replay is not None:
+            replay = as_expert_load_matrix(replay, num_rows)
         group_size = metadata.get("force_group_size", 1)
         if type(group_size) is not int or group_size < 1 or num_rows % group_size:
             raise ValueError(f"Cannot dispatch {num_rows} real rows with force_group_size={group_size!r}")
@@ -1748,9 +1757,18 @@ class PPOTrainer(ABC):
                 next_pad = end
             return padded_windows
 
-        def balance(windows):
+        def balance(windows, expert_loads=None):
             pad_count = sum(map(len, windows)) - num_rows
-            layout = get_window_balanced_layout(workloads + [pad_workload] * pad_count, windows, dp_size, group_size)
+            if expert_loads is not None and pad_count:
+                expert_loads = np.pad(expert_loads, ((0, pad_count), (0, 0)))
+            layout = get_window_balanced_layout(
+                workloads + [pad_workload] * pad_count,
+                windows,
+                dp_size,
+                group_size,
+                expert_loads=expert_loads,
+                edp_alpha=alpha,
+            )
             return [[i for window in layout for i in window[rank]] for rank in range(dp_size)], pad_count
 
         epochs = model_config.ppo_epochs if model_config is not None else 1
@@ -1804,7 +1822,7 @@ class PPOTrainer(ABC):
                     seed.append(epoch)
                 windows = pad_windows(build_mini_batch_windows(groups, size, seed), fixed_size or row_multiple)
 
-            partitions, pad_count = balance(windows)
+            partitions, pad_count = balance(windows, replay)
             dispatch_info = dict(metadata)
             if model_config is not None:
                 dispatch_info.update(

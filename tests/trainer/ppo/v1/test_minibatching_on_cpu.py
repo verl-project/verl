@@ -254,9 +254,12 @@ def test_fixed_trajectory_pads_only_the_role_tail(n, actor_size, critic_size, cr
 
 
 @pytest.mark.parametrize("n", [13, 16])
-def test_fixed_trajectory_shuffle_keeps_seeded_optimizer_membership(n, stub_padding):
+@pytest.mark.parametrize("replay", [False, True])
+def test_fixed_trajectory_shuffle_keeps_seeded_optimizer_membership(n, replay, stub_padding):
     trainer = _trainer(_minibatching_config(mode="fixed_trajectory", shuffle=True, epochs=3))
     batch = _batch([f"row{i}" for i in range(n)])
+    if replay:
+        batch.extra_info["routepack_expert_loads"] = [[i % 3, i % 5] for i in range(n)]
     # Establish the old worker's starting equal shards and independently run its samplers.
     padded = _fake_append_padding_samples(batch, (-n) % 8, None)
     costs = calculate_workload(torch.tensor([tag["seq_len"] for tag in padded.tags], dtype=torch.int64))
@@ -641,3 +644,26 @@ def test_window_helpers_preserve_boundaries_and_order_ends():
     # Within a single 4-item share on 1 rank, smaller workloads sit at both ends: [w0, w2, w3, w1].
     single_rank = get_window_balanced_layout([10, 40, 20, 30], [[0, 1, 2, 3]], k_partitions=1)
     assert [workloads[i] for i in single_rank[0][0]] == [10, 30, 40, 20]
+
+
+def test_routepack_actor_dispatch_uses_replay_before_padding(stub_padding):
+    trainer = _trainer(_minibatching_config(mode="fixed_trajectory"))
+    batch = _batch([f"p{i}_0_0" for i in range(7)])
+    with _dispatch(trainer, batch) as baseline:
+        hot = set(baseline.keys[:4]) & set(batch.keys)
+    # The hottest rows originally shared an actor shard. Their original key
+    # order defines replay row identity, independent of the dispatch order.
+    loads = [[int(key in hot), 0] for key in batch.keys]
+    batch.extra_info.update(routepack_expert_loads=loads, routepack_edp_alpha=1.0)
+    with _dispatch(trainer, batch) as actor:
+        assert sorted(actor.keys) == sorted(baseline.keys)
+        assert max(len(hot.intersection(part)) for part in (actor.keys[:4], actor.keys[4:])) <= 2
+        assert "routepack_expert_loads" not in actor.extra_info
+        assert "routepack_edp_alpha" not in actor.extra_info
+    assert batch.extra_info["routepack_expert_loads"] == loads
+    batch.extra_info["routepack_expert_loads"] = [[1]]
+    with pytest.raises(ValueError, match="expert_loads"), _dispatch(trainer, batch):
+        pass
+    for mesh, update in (("actor", False), ("train", True), ("ref", False)):
+        with _dispatch(trainer, batch, mesh, update=update) as other:
+            assert "routepack_expert_loads" not in other.extra_info
