@@ -994,6 +994,8 @@ trainer:
     separate_async:
       watermark_batches: 2
       max_outstanding_batches: 4
+      refill_order: fifo
+      refill_lookahead_batches: 2
       parameter_sync_step: 4
       parallel_rollout_init: true
       hybrid_rollout:

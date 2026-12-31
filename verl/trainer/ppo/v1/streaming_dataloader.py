@@ -32,7 +32,7 @@ import math
 import os
 import time
 import uuid
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -799,6 +799,125 @@ class _SampleRequest:
     target_count: int = 0
 
 
+class _SlackScheduler:
+    """Chooses which buffered prompt groups to dispatch into free rollout slots (``refill_order=slack``).
+
+    Under ``drop`` a group dispatched in step ``d`` can be trained until the batch of step
+    ``d + threshold - 1`` is taken. Its budget is the time left until then, which shrinks as the step
+    goes on; its need is how long groups of its task have recently taken; slack is budget minus need.
+
+    Groups that still fit their budget are dispatched, tightest first. A group that does not fit keeps
+    a slot free and is dispatched right after a later step begins, when the budget is largest; having
+    waited for a step start it goes then whether it fits or not, so no group waits for more than one.
+
+    Each task carries a margin learned from outcomes: a group dispatched because it fit and then
+    evicted as stale raises it, a trained one lowers it, so that ``miss_target`` of them miss.
+    """
+
+    def __init__(
+        self,
+        threshold: int,
+        quantile: float = 0.75,
+        window: int = 32,
+        tick_fraction: float = 0.15,
+        miss_target: float = 0.1,
+        margin_fraction: float = 0.05,
+    ):
+        self.threshold = threshold
+        self.quantile = quantile
+        self.tick_fraction = tick_fraction
+        self.miss_target = miss_target
+        self.margin_fraction = margin_fraction
+        # -1 until the first training step is seen
+        self.step = -1
+        self.tick = None
+        self.batch_taken = False
+        self.step_seconds = deque(maxlen=8)
+        self.gather_seconds = deque(maxlen=8)
+        self.needs = defaultdict(lambda: deque(maxlen=window))
+        self.margins = defaultdict(float)
+        # (uid, task, step in which it was buffered, prompt), in arrival order
+        self.candidates = []
+        # uid -> (task, dispatch time) of dispatched groups that have not finished
+        self.running = {}
+        # uid -> task of groups dispatched because they fit, until trained or evicted
+        self.fitting = {}
+
+    def add(self, uid: str, task: str, prompt) -> None:
+        self.candidates.append((uid, task, self.step, prompt))
+
+    def observe(self, step: int, now: float, finished: set[str], stale: set[str], gone: set[str]) -> None:
+        """Take in one poll: the training step, groups that finished, stale ones, and ones that left otherwise."""
+        if step != self.step:
+            if self.tick is not None:
+                self.step_seconds.append(now - self.tick)
+            self.step, self.tick, self.batch_taken = step, now, False
+        for uid in finished & self.running.keys():
+            task, started = self.running.pop(uid)
+            self.needs[task].append(now - started)
+        for uid in stale & self.fitting.keys():
+            self._adjust_margin(self.fitting.pop(uid), missed=True)
+        for uid in gone:
+            self.running.pop(uid, None)
+            self.fitting.pop(uid, None)
+
+    def trained(self, uids: list[str], now: float) -> None:
+        """The trainer took a batch; only the first one of a step is timed."""
+        if not self.batch_taken:
+            self.gather_seconds.append(now - self.tick)
+            self.batch_taken = True
+        for uid in uids:
+            if uid in self.fitting:
+                self._adjust_margin(self.fitting.pop(uid), missed=False)
+
+    def _adjust_margin(self, task: str, missed: bool) -> None:
+        step = self.margin_fraction * self.full_budget()
+        change = step if missed else -step * self.miss_target / (1 - self.miss_target)
+        self.margins[task] = max(0.0, self.margins[task] + change)
+
+    def full_budget(self) -> float:
+        """Budget of a group dispatched the moment a step starts, from the recent pace of steps."""
+        if not self.step_seconds or not self.gather_seconds:
+            return math.inf
+        return float((self.threshold - 1) * np.median(self.step_seconds) + np.median(self.gather_seconds))
+
+    def budget(self, now: float) -> float:
+        """Time left for a group dispatched now."""
+        full = self.full_budget()
+        return full if math.isinf(full) else full - (now - self.tick)
+
+    def need(self, task: str) -> float:
+        durations = self.needs[task]
+        return float(np.quantile(durations, self.quantile)) if durations else 0.0
+
+    def choose(self, slots: int, now: float) -> list:
+        """Remove and return the prompts to dispatch into ``slots`` free slots."""
+        budget = self.budget(now)
+        if math.isinf(budget):
+            chosen, fitting = self.candidates[:slots], []
+        else:
+            step_just_started = now - self.tick <= self.tick_fraction * np.median(self.step_seconds)
+            overdue, ranked, waiting = [], [], 0
+            for candidate in self.candidates:
+                _, task, buffered_in, _ = candidate
+                slack = budget - self.need(task) - self.margins[task]
+                if slack >= 0:
+                    ranked.append((slack, candidate))
+                elif step_just_started and buffered_in < self.step:
+                    overdue.append(candidate)
+                else:
+                    waiting += 1
+            ranked.sort(key=lambda item: item[0])
+            chosen = overdue[:slots]
+            fitting = [candidate for _, candidate in ranked[: max(0, slots - len(chosen) - waiting)]]
+            chosen += fitting
+        for candidate in chosen:
+            self.candidates.remove(candidate)
+        self.running.update((uid, (task, now)) for uid, task, _, _ in chosen)
+        self.fitting.update((uid, task) for uid, task, _, _ in fitting)
+        return [prompt for _, _, _, prompt in chosen]
+
+
 class StreamingDataloaderAsync(StreamingDataloader):
     """Async rollout data actor: background coordinator maintaining a session watermark + TQ recovery.
 
@@ -807,6 +926,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
 
     _persist_prompt_fields = True
     _coordinator_exit_delay_s: float = 0.05
+    _slack_scheduler: _SlackScheduler | None = None
 
     def _init_replay_state(self, **kwargs) -> None:
         super()._init_replay_state(**kwargs)
@@ -847,6 +967,16 @@ class StreamingDataloaderAsync(StreamingDataloader):
         if self.trainer_mode != "separate_async":
             self.max_outstanding_groups = None
             return
+        refill_order = mode_cfg.get("refill_order", "fifo")
+        if refill_order == "slack":
+            if self.max_off_policy_threshold is None or self.max_off_policy_strategy != "drop":
+                raise ValueError(
+                    "refill_order=slack requires max_off_policy_threshold and max_off_policy_strategy=drop"
+                )
+            self._slack_scheduler = _SlackScheduler(self.max_off_policy_threshold)
+            self.refill_lookahead = round(float(mode_cfg.get("refill_lookahead_batches", 2)) * train_batch_size)
+        elif refill_order != "fifo":
+            raise ValueError(f"refill_order must be 'fifo' or 'slack', got {refill_order!r}")
         max_outstanding = mode_cfg.get("max_outstanding_batches", 4)
         if max_outstanding is None:
             self.max_outstanding_groups = None
@@ -915,6 +1045,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
             os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue"),
             metadata={"global_steps": global_steps},
         )
+        if self._slack_scheduler is not None:
+            self._save_refill_buffer(local_global_step_folder)
 
     def load_checkpoint(self, local_global_step_folder: str | None, global_steps: int) -> dict:
         self._train_state_ready = False
@@ -936,6 +1068,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
             self._dapo_classification_cache.clear()
         if hasattr(self, "_pending_metrics"):
             self._pending_metrics.clear()
+        if self._slack_scheduler is not None:
+            self._load_refill_buffer(local_global_step_folder)
 
         skip = SkipManager.skip_instances.get("rollout_tq")
         replay_cached_prefix = False
@@ -1071,6 +1205,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
             if (
                 request.partition_id == "train"
                 and self.input_exhausted
+                and not self._has_buffered_prompts()
                 and not (self.pending_keys["train"] or self.running_keys["train"])
             ):
                 logger.info(
@@ -1131,7 +1266,27 @@ class StreamingDataloaderAsync(StreamingDataloader):
             assert all(span <= self.max_off_policy_threshold for span in spans), (
                 f"drop strategy selected stale prompts: spans={spans}, threshold={self.max_off_policy_threshold}"
             )
+        if self._slack_scheduler is not None and partition_id == "train":
+            self._slack_scheduler.trained(selected_uids, time.monotonic())
         return self._materialize_batch(partition_id, selected_uids, partition_snapshot)
+
+    def _evict_terminal_groups(
+        self,
+        global_steps: int,
+        partition_id: str,
+        eviction_reasons: tuple[set[str], set[str], set[str], Counter],
+    ) -> tuple[set[str], int, int, dict]:
+        if self._slack_scheduler is not None and partition_id == "train":
+            stale_uids, dapo_uids, failed_uids, _ = eviction_reasons
+            # Before the stale groups are cleared, so that how long they took still counts.
+            self._slack_scheduler.observe(
+                global_steps,
+                time.monotonic(),
+                finished=self.finished_keys[partition_id],
+                stale=stale_uids,
+                gone=dapo_uids | failed_uids | self.failure_keys[partition_id],
+            )
+        return super()._evict_terminal_groups(global_steps, partition_id, eviction_reasons)
 
     def _stale_terminal_keys(self, global_steps: int, partition_id: str) -> set[str]:
         if partition_id == "val" or self.max_off_policy_threshold is None or self.max_off_policy_strategy != "drop":
@@ -1182,8 +1337,49 @@ class StreamingDataloaderAsync(StreamingDataloader):
                     raise ValueError("Async trainers require a fixed train rollout_n")
         return super()._submit_batch_to_rollout(batch, partition_id)
 
+    def _refill_exact(self, num_prompts: int) -> int:
+        scheduler = self._slack_scheduler
+        if scheduler is None:
+            return super()._refill_exact(num_prompts)
+        while len(scheduler.candidates) < self.refill_lookahead:
+            try:
+                self._buffer_prompt(self._fetch_one_gen_batch())
+            except DataLoaderExhausted:
+                break
+        if not scheduler.candidates:
+            raise DataLoaderExhausted
+        prompts = scheduler.choose(num_prompts, time.monotonic())
+        if not prompts:
+            return 0
+        batch = prompts[0] if len(prompts) == 1 else tu.concat_tensordict(prompts)
+        tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
+        return self._submit_batch_to_rollout(batch, "train")
+
+    def _buffer_prompt(self, prompt: TensorDict) -> None:
+        # Prompts without a data_source are scheduled as one task.
+        task = prompt["data_source"][0] if "data_source" in prompt.keys() else ""
+        self._slack_scheduler.add(prompt["uid"][0], task, prompt)
+
+    def _has_buffered_prompts(self) -> bool:
+        return self._slack_scheduler is not None and bool(self._slack_scheduler.candidates)
+
+    def _save_refill_buffer(self, local_global_step_folder: str) -> None:
+        """Persist prompts that were fetched from the dataloader but not dispatched yet."""
+        path = os.path.join(os.path.abspath(local_global_step_folder), "refill_buffer.pt")
+        torch.save([prompt for _, _, _, prompt in self._slack_scheduler.candidates], path)
+
+    def _load_refill_buffer(self, local_global_step_folder: str | None) -> None:
+        self._slack_scheduler.candidates.clear()
+        if local_global_step_folder is None:
+            return
+        path = os.path.join(os.path.abspath(local_global_step_folder), "refill_buffer.pt")
+        # A checkpoint written with refill_order=fifo has no buffer.
+        if os.path.exists(path):
+            for prompt in torch.load(path, weights_only=False):
+                self._buffer_prompt(prompt)
+
     def _refill_to_watermark(self) -> int:
-        if self.input_exhausted:
+        if self.input_exhausted and not self._has_buffered_prompts():
             return 0
         skip = SkipManager.skip_instances.get("rollout_tq")
         if skip is not None and skip.is_enabled() and skip.is_async_replay_step(self.global_steps):
