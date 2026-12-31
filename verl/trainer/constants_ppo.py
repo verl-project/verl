@@ -20,7 +20,7 @@ from pathlib import Path
 import torch
 from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 
-from verl.single_controller.ray.base import TRAINING_WORKER_OMP_NUM_THREADS_ENV
+from verl.single_controller.ray.base import MASTER_PORT_RANGE_ENV, TRAINING_WORKER_OMP_NUM_THREADS_ENV
 from verl.utils.distributed.device import BATCH_INVARIANT_ENV, get_device_capability
 
 logger = logging.getLogger(__name__)
@@ -193,6 +193,7 @@ def get_ppo_ray_runtime_env(config=None):
         runtime_env["env_vars"][key] = os.environ.get(key, "0")
     # Forward only when set: empty string breaks vLLM ParallelConfig int parsing.
     for key in (
+        MASTER_PORT_RANGE_ENV,
         "VLLM_DISABLE_COMPILE_CACHE",
         "PYTHONHASHSEED",
         "CUBLAS_WORKSPACE_CONFIG",
