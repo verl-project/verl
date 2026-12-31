@@ -17,6 +17,11 @@ TEACHER_NUM_REPLICAS_GSM8K=${TEACHER_NUM_REPLICAS_GSM8K:-1}
 TEACHER_NUM_REPLICAS_GEO3K=${TEACHER_NUM_REPLICAS_GEO3K:-1}
 teacher_tp=${TEACHER_TP:-2}
 TEACHER_WORLD_SIZE=$(( (TEACHER_NUM_REPLICAS_GSM8K + TEACHER_NUM_REPLICAS_GEO3K) * teacher_tp ))
+if ! [[ "$TEACHER_NNODES" =~ ^[1-9][0-9]*$ ]] || (( TEACHER_WORLD_SIZE % TEACHER_NNODES != 0 )); then
+    echo "TEACHER_NNODES must be a positive divisor of the total teacher GPU count ($TEACHER_WORLD_SIZE)." >&2
+    exit 2
+fi
+TEACHER_GPUS_PER_NODE=$(( TEACHER_WORLD_SIZE / TEACHER_NNODES ))
 
 distillation_loss_mode=${DISTILLATION_LOSS_MODE:-k1}
 use_policy_gradient=${USE_POLICY_GRADIENT:-True}
@@ -111,7 +116,7 @@ TRAINER=(
 # entry is silently popped when other teacher entries are added.
 EXTRA=(
     distillation.enabled=True
-    distillation.n_gpus_per_node=${TEACHER_WORLD_SIZE}
+    distillation.n_gpus_per_node=${TEACHER_GPUS_PER_NODE}
     distillation.nnodes=${TEACHER_NNODES}
     distillation.teacher_key=data_source
     # --- gsm8k teacher (text) ---
