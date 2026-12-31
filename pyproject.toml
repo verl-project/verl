@@ -181,6 +181,9 @@ megatron = [
     # megatron-bridge hard-imports modelopt but is installed deps-free (below), so
     # megatron needs it explicitly. 0.47.0 supports Transformer Engine 2.20 grouped linear.
     "nvidia-modelopt==0.47.0",
+    # Muon for Megatron-Core. megatron-core 0.19.2 imports emerging_optimizers.soap,
+    # which 0.5.0 renamed to legacy_soap. Move this together with megatron-core.
+    "emerging_optimizers==0.3.0",
     # transformers NOT pinned here (see fsdp note): settled via override-deps below.
 ]
 

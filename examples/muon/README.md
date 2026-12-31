@@ -76,7 +76,10 @@ measured update RMS.
 
 ## Notes
 
-- Requires a Megatron-Core build with `emerging_optimizers` support.
+- Requires `emerging_optimizers`, which the `megatron` extra installs. Outside the uv
+  environment, install the version that matches Megatron-Core: 0.3.0 for core_v0.19.2
+  (`pip install --no-deps emerging_optimizers==0.3.0`). 0.5.0 renamed a module that
+  core_v0.19.2 imports, and Megatron then reports the package as missing.
 - `use_layer_wise_distributed_optimizer=True` is what keeps Muon's peak optimizer
   memory below AdamW at 30B scale; without it the layer-wise buffers are not
   distributed.
