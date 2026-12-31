@@ -18,7 +18,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from verl.workers.engine.hf_moe import expand_fused_moe_entry, expand_fused_moe_shard
+from verl.workers.engine.hf_moe import expand_fused_moe_entry
 from verl.workers.engine.hf_shard import (
     HFShardMeta,
     ShardSpecHFShardSource,
@@ -143,11 +143,11 @@ def test_shardspec_identity_and_block_placement():
 
     g0, g1 = s0.plan(), s1.plan()
     assert e0.calls == [True] and e1.calls == [True]
-    assert [g.src_name for g in g0] == ["w", "b", "empty_tail"]
+    # Active-only plan(): empty non-collective groups (empty_tail, and non-contributing b on rank 1) are omitted.
+    assert [g.src_name for g in g0] == ["w", "b"]
+    assert [g.src_name for g in g1] == ["w"]
     assert len(g0[0].metas) == 1 and g0[0].metas[0].offset == (0, 0) and g0[0].metas[0].local_shape == (4, 4)
     assert len(g0[1].metas) == 1 and g0[1].metas[0].dtype == torch.bfloat16
-    assert g0[2].metas == ()
-    assert g1[1].metas == ()  # contributes=False
 
     # Reconstruct full tensors from both ranks
     recon = {"w": torch.zeros_like(full_w), "b": torch.zeros(4, dtype=torch.bfloat16)}
@@ -300,15 +300,17 @@ def test_megatron_unified_shard_source_dense_and_replay():
 
     groups = src.plan()
     assert engine.calls == [(True, True)]
-    assert len(groups) == 3
+    # Empty IndexedPlacement on non-owner PP stage is a local no-op (omitted from active-only plan()).
+    assert [g.src_name for g in groups] == [
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.self_attn.k_proj.weight",
+    ]
     assert groups[0].metas == (
         HFShardMeta("model.layers.0.self_attn.q_proj.weight", (4, 6), torch.bfloat16, (0, 0), (4, 3)),
     )
     assert groups[1].metas == (
         HFShardMeta("model.layers.0.self_attn.k_proj.weight", (4, 4), torch.bfloat16, (0, 2), (4, 2)),
     )
-    # Empty IndexedPlacement on non-owner PP stage is a local no-op (never triggers collective gather).
-    assert groups[2].metas == () and groups[2].collective is False
 
     # Steady-state replay uses with_indices=False, meta_only=False and reflects mutated values
     out1 = list(src.iter_shards())
@@ -482,106 +484,46 @@ def test_iter_groups_empty_etp_collective_before():
     assert torch.equal(streamed[1][1][0][1], full)
 
 
-def test_fsdp2_packed_moe_pre_quant_expansion_and_fp32_divisor():
-    """3-D stacked MoE expands to per-expert 2-D before block quantization and honors FP32 anti-cliff divisors."""
-    from verl.workers.qat.sharded_quant import BlockQuantRecipe, quantize_2d_tensor
+def test_quant_capability_opt_in_and_fsdp_fail_fast():
+    """BaseEngine/FSDPEngine opt out of sharded_p2p quantization; Megatron/VeOmni opt in."""
+    from verl.workers.engine.base import BaseEngine
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+    from verl.workers.engine.megatron.transformer_impl import MegatronEngine
 
-    num_experts, inter, hidden = 2, 16, 32
-    g = torch.Generator().manual_seed(99)
-    # Place values in (6.0, 7.0] so FP32 anti-cliff divisor (7.0) differs bitwise from BF16 (6.0).
-    full_gu = torch.randn(num_experts, 2 * inter, hidden, generator=g, dtype=torch.float32) * 0.5
-    full_gu[:, :, 0] = 6.5
-    full_dn = torch.randn(num_experts, hidden, inter, generator=g, dtype=torch.float32) * 0.5
+    assert BaseEngine.supports_sharded_p2p_quant is False
+    assert FSDPEngine.supports_sharded_p2p_quant is False
+    assert MegatronEngine.supports_sharded_p2p_quant is True
 
-    fp4_recipe = BlockQuantRecipe(
-        block_rows=1,
-        block_cols=32,
-        pack_factor=2,
-        weight_dtype=torch.uint8,
-        scale_dtype=torch.uint8,
-        scale_fmt="e8m0",
-        weight_key="weight_packed",
-        scale_key="weight_scale",
-        is_fp4=True,
-    )
+    try:
+        from verl.workers.engine.veomni.transformer_impl import VeOmniEngine
+    except ImportError:
+        pass
+    else:
+        assert VeOmniEngine.supports_sharded_p2p_quant is True
 
-    class _MockFP4Quantizer:
-        def recipe_for_shard(self, name, full_shape, dtype):
-            if ".experts." in name and name.endswith(".weight") and full_shape[1] % 32 == 0:
-                return fp4_recipe
-            return None
+    class _DummyQuantizer:
+        def quantize_shards(self, items, meta_only: bool = False):
+            return list(items)
 
-    gu_name = "model.layers.0.mlp.experts.gate_up_proj"
-    dn_name = "model.layers.0.mlp.experts.down_proj"
+    class _FakeFSDP:
+        supports_sharded_p2p_quant = FSDPEngine.supports_sharded_p2p_quant
+        _rollout_weight_quantizer = _DummyQuantizer()
 
-    # Rank 0 owns expert 0; rank 1 owns expert 1
-    reconstructed: dict[str, torch.Tensor] = {}
-    for rank in (0, 1):
-        gu_spec = ShardSpec(
-            full_shape=full_gu.shape,
-            place=BlockPlacement((1, 2 * inter, hidden), (rank, 0, 0), full_gu.shape),
-            contributes=True,
-        )
-        dn_spec = ShardSpec(
-            full_shape=full_dn.shape,
-            place=BlockPlacement((1, hidden, inter), (rank, 0, 0), full_dn.shape),
-            contributes=True,
-        )
-        # Verify expand_fused_moe_shard produces exact meta_only numels
-        meta_exp = expand_fused_moe_shard(
-            gu_name, torch.empty((2 * inter * hidden,), dtype=torch.float32, device="meta"), gu_spec, meta_only=True
-        )
-        assert meta_exp is not None and len(meta_exp) == 4
-        assert all(t.device.type == "meta" for _, t, _ in meta_exp)
+        def get_per_tensor_param_shard(self, meta_only: bool = False):
+            spec = ShardSpec((2, 2), place=BlockPlacement((2, 2), (0, 0), (2, 2)), contributes=True)
+            t = torch.empty((4,), dtype=torch.bfloat16, device="meta" if meta_only else "cpu")
+            return iter([("w", t, spec)]), None
 
-        class _Eng:
-            def __init__(self, r, gs, ds):
-                self._r = r
-                self._gs = gs
-                self._ds = ds
-                self.saw_keep_fp32: list[bool] = []
+    fsdp_src = ShardSpecHFShardSource(_FakeFSDP())
+    with pytest.raises(NotImplementedError, match="does not support low-precision sharded_p2p quantization"):
+        fsdp_src.plan()
 
-            def get_per_tensor_param_shard(self, meta_only: bool = False, keep_fp32_for_quant: bool = False):
-                self.saw_keep_fp32.append(keep_fp32_for_quant)
-                dt = torch.float32 if keep_fp32_for_quant else torch.bfloat16
+    class _FakeOptIn(_FakeFSDP):
+        supports_sharded_p2p_quant = True
 
-                def _gen():
-                    gu_t = (
-                        torch.empty((2 * inter * hidden,), dtype=dt, device="meta")
-                        if meta_only
-                        else full_gu[self._r : self._r + 1].to(dt).reshape(-1)
-                    )
-                    dn_t = (
-                        torch.empty((hidden * inter,), dtype=dt, device="meta")
-                        if meta_only
-                        else full_dn[self._r : self._r + 1].to(dt).reshape(-1)
-                    )
-                    yield gu_name, gu_t, self._gs
-                    yield dn_name, dn_t, self._ds
-
-                return _gen(), None
-
-        eng = _Eng(rank, gu_spec, dn_spec)
-        src = ShardSpecHFShardSource(eng, quantizer=_MockFP4Quantizer())
-        groups = src.plan()
-        assert eng.saw_keep_fp32 == [True]
-        # 2 experts * 2 (gate/up) + 2 experts * 1 (down) = 6 normalized ExportGroups
-        assert len(groups) == 6
-        for name, tensor, meta in src.iter_shards():
-            reconstructed[name] = tensor.clone()
-        assert eng.saw_keep_fp32 == [True, True]
-
-    for e in range(num_experts):
-        q_g, s_g = quantize_2d_tensor(full_gu[e, :inter, :], fp4_recipe)
-        q_u, s_u = quantize_2d_tensor(full_gu[e, inter:, :], fp4_recipe)
-        assert torch.equal(reconstructed[f"model.layers.0.mlp.experts.{e}.gate_proj.weight_packed"], q_g)
-        assert torch.equal(reconstructed[f"model.layers.0.mlp.experts.{e}.gate_proj.weight_scale"], s_g)
-        assert torch.equal(reconstructed[f"model.layers.0.mlp.experts.{e}.up_proj.weight_packed"], q_u)
-        assert torch.equal(reconstructed[f"model.layers.0.mlp.experts.{e}.up_proj.weight_scale"], s_u)
-        # down_proj cols=16 not divisible by 32 -> passthrough, downcast from FP32 to BF16
-        dn_out = reconstructed[f"model.layers.0.mlp.experts.{e}.down_proj.weight"]
-        assert dn_out.dtype == torch.bfloat16
-        assert torch.equal(dn_out, full_dn[e].to(torch.bfloat16))
+    opt_in_src = ShardSpecHFShardSource(_FakeOptIn())
+    assert [g.src_name for g in opt_in_src.plan()] == ["w"]
+    assert len(list(opt_in_src.iter_groups())) == 1
 
 
 def _gloo_hf_shard_worker(rank: int, world_size: int, init_file: str) -> None:
@@ -696,11 +638,18 @@ def _gloo_hf_shard_worker(rank: int, world_size: int, init_file: str) -> None:
         )
         src = ShardSpecHFShardSource(eng, quantizer=_MultiQuant())
         groups = src.plan()
-        assert groups[0].collective is True  # non-rectangular quantized IndexedPlacement agreed via all_reduce(MIN)
-        assert groups[1].collective is False  # empty PP IndexedPlacement stays strictly local
-        assert groups[2].collective is True  # Stage-2 cross-boundary active on all 4 ranks
-        assert groups[3].collective is True  # Stage-2 with nr==0 tail ranks still participates collectively
-        assert groups[4].collective is (rank < 2)  # HSDP active on replica 0, local no-op on replica 1
+        by_name = {g.src_name: g for g in groups}
+        # Non-rectangular quantized IndexedPlacement agreed via all_reduce(MIN).
+        assert by_name["indexed.weight"].collective is True
+        assert ("pp_only.weight" in by_name) == (rank == 0)  # empty PP IndexedPlacement omitted on non-owner ranks
+        if rank == 0:
+            assert by_name["pp_only.weight"].collective is False
+        assert by_name["stage2.weight"].collective is True  # Stage-2 cross-boundary active on all 4 ranks
+        # Stage-2 with nr==0 tail ranks still participates collectively.
+        assert by_name["stage2_tail.weight"].collective is True
+        assert ("hsdp.weight" in by_name) == (rank < 2)  # HSDP active on replica 0, omitted on replica 1
+        if rank < 2:
+            assert by_name["hsdp.weight"].collective is True
 
         out = {name: (tensor.clone(), meta) for name, tensor, meta in src.iter_shards()}
         assert torch.equal(out["indexed.weight"][0].view(torch.uint8), exp_w.view(torch.uint8))
@@ -743,3 +692,420 @@ def test_shard_spec_multirank_gloo_indexed_quant_pp_and_stage2(tmp_path):
     if not dist.is_gloo_available():
         pytest.skip("Requires Gloo")
     mp.spawn(_gloo_hf_shard_worker, args=(4, str(tmp_path / "gloo_hf_shard")), nprocs=4, join=True)
+
+
+def test_shard_spec_replay_compiler_and_explicit_inner_close():
+    """plan() is active-only, passes active ordinals to replay_compiler, and closes inner generators explicitly."""
+    from verl.workers.engine.hf_shard import ShardSpecHFShardSource
+    from verl.workers.engine.spec import BlockPlacement, IndexedPlacement, ShardSpec
+
+    closed_inner: list[bool] = []
+    seen_ordinals: list[tuple[int, ...]] = []
+    materialized: list[str] = []
+    held_refs: list[object] = []
+
+    w_owned = torch.arange(8, dtype=torch.float32)
+    entries = [
+        (
+            "empty.weight",
+            torch.empty(0, dtype=torch.float32),
+            ShardSpec(
+                full_shape=(4, 2),
+                place=IndexedPlacement(full_shape=(4, 2), runs=(), indices=None),
+                contributes=False,
+            ),
+        ),
+        (
+            "owned.weight",
+            w_owned,
+            ShardSpec(
+                full_shape=(4, 2),
+                place=BlockPlacement(full_shape=(4, 2), local_shape=(4, 2), global_offset=(0, 0)),
+                contributes=True,
+            ),
+        ),
+        (
+            "etp_coll.weight",
+            torch.empty(0, dtype=torch.float32),
+            ShardSpec(
+                full_shape=(4, 2),
+                place=IndexedPlacement(full_shape=(4, 2), runs=(), indices=None),
+                contributes=False,
+                collective_before=True,
+            ),
+        ),
+        (
+            "trailing_empty.weight",
+            torch.empty(0, dtype=torch.float32),
+            ShardSpec(
+                full_shape=(4, 2),
+                place=IndexedPlacement(full_shape=(4, 2), runs=(), indices=None),
+                contributes=False,
+            ),
+        ),
+    ]
+
+    class _SparseBackendEngine:
+        def get_per_tensor_param_shard(self, with_indices: bool = True, meta_only: bool = False):
+            assert meta_only is True and with_indices is True
+            return iter(entries), None
+
+        def compile_replay(self, active_ordinals: tuple[int, ...]):
+            seen_ordinals.append(active_ordinals)
+
+            def _replay():
+                def _gen():
+                    try:
+                        for idx in active_ordinals:
+                            name, val, spec = entries[idx]
+                            materialized.append(name)
+                            yield name, val, spec
+                    finally:
+                        closed_inner.append(True)
+
+                g = _gen()
+                # Retain an external reference so cleanup MUST happen via explicit close(), not GC.
+                held_refs.append(g)
+                return g
+
+            return _replay
+
+    eng = _SparseBackendEngine()
+    src = ShardSpecHFShardSource(eng, cast_fp32_to=None, replay_compiler=eng.compile_replay)
+    planned = src.plan()
+    assert [g.src_name for g in planned] == ["owned.weight", "etp_coll.weight"]
+    assert seen_ordinals == [(1, 2)]
+
+    # iter_groups() uses the compiled active-only replay and never materializes unselected entries.
+    materialized.clear()
+    active_groups = list(src.iter_groups())
+    assert [gid for gid, _ in active_groups] == ["owned.weight", "etp_coll.weight"]
+    assert materialized == ["owned.weight", "etp_coll.weight"]
+    assert torch.equal(active_groups[0][1][0][1], w_owned.reshape(4, 2))
+    assert active_groups[1][1] == ()
+
+    # Early close of outer iter_groups() must deterministically run inner generator finally-block
+    # even while an external reference is still alive in held_refs.
+    closed_before = len(closed_inner)
+    it = src.iter_groups()
+    first_gid, _ = next(it)
+    assert first_gid == "owned.weight"
+    it.close()
+    assert len(closed_inner) == closed_before + 1
+
+
+def test_compile_mcore_sparse_replay_enforces_etp_head():
+    """compile_mcore_sparse_replay filters rows by active ordinals and enforces ETP head preservation."""
+    from types import SimpleNamespace
+
+    from verl.workers.engine.megatron.utils.delta_export import (
+        McoreRowPlan,
+        McoreShardPlan,
+        compile_mcore_sparse_replay,
+    )
+    from verl.workers.engine.spec import IndexedPlacement
+
+    empty_pl = IndexedPlacement(full_shape=(2, 2), runs=(), indices=None)
+    rows = [
+        SimpleNamespace(megatron_name="r_skip"),  # ordinal 0
+        SimpleNamespace(megatron_name="r_keep"),  # ordinals 1, 2
+        SimpleNamespace(megatron_name="r_etp"),  # ordinals 3, 4
+    ]
+    shard_plan = McoreShardPlan(
+        grouped_expansion={},
+        rows={
+            "r_skip": McoreRowPlan((("hf.skip", (2, 2), 0, [], empty_pl),), etp_collective=False),
+            "r_keep": McoreRowPlan(
+                (
+                    ("hf.keep.a", (2, 2), 0, [], empty_pl),
+                    ("hf.keep.b", (2, 2), 1, [(0, 4)], empty_pl),
+                ),
+                etp_collective=False,
+            ),
+            "r_etp": McoreRowPlan(
+                (
+                    ("hf.etp.0", (2, 2), 0, [], empty_pl),
+                    ("hf.etp.1", (2, 2), 1, [(0, 4)], empty_pl),
+                ),
+                etp_collective=True,
+            ),
+        },
+    )
+
+    active, sel = compile_mcore_sparse_replay(rows, shard_plan, (2, 3))
+    assert [r.megatron_name for r in active] == ["r_keep", "r_etp"]
+    assert [entry[0] for entry in sel["r_keep"]] == ["hf.keep.b"]
+    assert [entry[0] for entry in sel["r_etp"]] == ["hf.etp.0"]
+
+    # Dropping ETP head (ordinal 3) while selecting ordinal 4 must fail loud.
+    with pytest.raises(RuntimeError, match="ETP collective row head"):
+        compile_mcore_sparse_replay(rows, shard_plan, (2, 4))
+
+    with pytest.raises(RuntimeError, match="exceed cold export directory"):
+        compile_mcore_sparse_replay(rows, shard_plan, (2, 3, 99))
+
+
+def test_mcore_unified_hf_shard_export_sparse_replay_e2e(monkeypatch):
+    """End-to-end Megatron cold plan -> compile_mcore_sparse_replay -> sparse replay + weight update."""
+    from types import SimpleNamespace
+
+    from verl.workers.engine.megatron.utils import delta_export as de
+
+    rows = [
+        SimpleNamespace(
+            megatron_name="r_skip", has_local=False, shard_view=None, grouped_export=None, slots=(("hf.skip", (2, 2)),)
+        ),
+        SimpleNamespace(
+            megatron_name="r_keep",
+            has_local=True,
+            shard_view=None,
+            grouped_export=None,
+            slots=(("hf.keep.a", (2, 2)), ("hf.keep.b", (2, 2))),
+        ),
+        SimpleNamespace(
+            megatron_name="r_etp",
+            has_local=False,
+            shard_view=None,
+            grouped_export=None,
+            slots=(("hf.etp.0", (2, 2)), ("hf.etp.1", (2, 2))),
+        ),
+    ]
+    records_by_name = {r.megatron_name: r for r in rows}
+    w_keep_b = torch.arange(4, dtype=torch.bfloat16)
+    seen_rows: list[str] = []
+
+    def _fake_iter(gen, _records_by_name, _slot_cache, *, with_indices: bool = True):
+        for r in gen:
+            seen_rows.append(r.megatron_name)
+            if r.megatron_name == "r_skip":
+                yield (
+                    "r_skip",
+                    [("hf.skip", (2, 2))],
+                    "bfloat16",
+                    torch.tensor([0], dtype=torch.int64),
+                    torch.empty(0, dtype=torch.int64) if with_indices else None,
+                    torch.empty(0, dtype=torch.bfloat16),
+                    None,
+                    False,
+                )
+            elif r.megatron_name == "r_keep":
+                yield (
+                    "r_keep",
+                    [("hf.keep.a", (2, 2)), ("hf.keep.b", (2, 2))],
+                    "bfloat16",
+                    torch.tensor([0, 4], dtype=torch.int64),
+                    torch.arange(4, dtype=torch.int64) if with_indices else None,
+                    w_keep_b.clone(),
+                    None,
+                    False,
+                )
+            elif r.megatron_name == "r_etp":
+                yield (
+                    "r_etp",
+                    [("hf.etp.0", (2, 2)), ("hf.etp.1", (2, 2))],
+                    "bfloat16",
+                    torch.tensor([0, 0], dtype=torch.int64),
+                    torch.empty(0, dtype=torch.int64) if with_indices else None,
+                    torch.empty(0, dtype=torch.bfloat16),
+                    None,
+                    True,
+                )
+
+    monkeypatch.setattr(de, "_iter_mcore_hf_shard_export", _fake_iter)
+
+    shard_plan = de.McoreShardPlan()
+
+    class _MockMcoreEngine:
+        supports_sharded_p2p_quant = True
+
+        def get_per_tensor_param_shard(self, with_indices: bool = True, meta_only: bool = False):
+            return (
+                de.mcore_unified_hf_shard_export(
+                    iter(rows),
+                    rows,
+                    records_by_name,
+                    {},
+                    shard_plan,
+                    with_indices=with_indices,
+                    meta_only=meta_only,
+                ),
+                None,
+            )
+
+        def compile_replay(self, active_ordinals: tuple[int, ...]):
+            active_rows, selected_entries = de.compile_mcore_sparse_replay(rows, shard_plan, active_ordinals)
+
+            def _replay():
+                return de.mcore_unified_hf_shard_export(
+                    iter(active_rows),
+                    active_rows,
+                    records_by_name,
+                    {},
+                    shard_plan,
+                    with_indices=False,
+                    meta_only=False,
+                    selected_entries=selected_entries,
+                )
+
+            return _replay
+
+    eng = _MockMcoreEngine()
+    src = ShardSpecHFShardSource(eng, cast_fp32_to=None, replay_compiler=eng.compile_replay)
+    groups = src.plan()
+    assert [g.src_name for g in groups] == ["hf.keep.b", "hf.etp.0"]
+    assert groups[0].collective is False and len(groups[0].metas) == 1
+    assert groups[1].collective is True and groups[1].metas == ()
+
+    # Steady-state replay skips r_skip completely, preserves ETP head, and reflects mutated weights.
+    seen_rows.clear()
+    w_keep_b.add_(10)
+    replayed = list(src.iter_groups())
+    assert seen_rows == ["r_keep", "r_etp"]
+    assert [gid for gid, _ in replayed] == ["hf.keep.b", "hf.etp.0"]
+    assert torch.equal(replayed[0][1][0][1], w_keep_b.reshape(2, 2))
+    assert replayed[1][1] == ()
+
+    # Default full get_per_tensor_param_shard() still emits the complete unpruned catalog.
+    full_names = [n for n, _, _ in eng.get_per_tensor_param_shard(with_indices=False, meta_only=False)[0]]
+    assert full_names == ["hf.skip", "hf.keep.a", "hf.keep.b", "hf.etp.0", "hf.etp.1"]
+
+
+def test_shard_spec_iter_groups_rejects_missing_or_stale_plan():
+    """iter_groups() must fail loud on missing or stale plans rather than implicitly calling WORLD plan()."""
+    w = torch.arange(4, dtype=torch.bfloat16)
+
+    class _Eng:
+        supports_sharded_p2p_quant = True
+        _rollout_weight_quantizer = None
+
+        def __init__(self):
+            self.calls = 0
+
+        def get_per_tensor_param_shard(self, meta_only: bool = False):
+            self.calls += 1
+            spec = ShardSpec((2, 2), place=BlockPlacement((2, 2), (0, 0), (2, 2)), contributes=True)
+            return iter([("w", torch.empty(4, dtype=torch.bfloat16, device="meta") if meta_only else w, spec)]), None
+
+    eng = _Eng()
+    src = ShardSpecHFShardSource(eng)
+    with pytest.raises(RuntimeError, match="missing or stale export plan"):
+        next(src.iter_groups())
+    assert eng.calls == 0
+
+    src.plan()
+    assert eng.calls == 1
+    eng._rollout_weight_quantizer = type("_Q", (), {"quantize_shards": lambda self, xs, meta_only=False: xs})()
+    with pytest.raises(RuntimeError, match="missing or stale export plan"):
+        next(src.iter_groups())
+    assert eng.calls == 1
+
+
+def test_shard_spec_cached_meta_rejects_shape_or_dtype_drift():
+    """Identity cached-meta fast path fails loud on shape/dtype drift instead of falling back."""
+    step = 0
+
+    class _DriftingEng:
+        def get_per_tensor_param_shard(self, meta_only: bool = False):
+            if meta_only:
+                spec = ShardSpec((2, 2), place=BlockPlacement((2, 2), (0, 0), (2, 2)), contributes=True)
+                return iter([("w", torch.empty(4, dtype=torch.bfloat16, device="meta"), spec)]), None
+            if step == 1:
+                # Dtype drift (preserve_dtype=True changes wire dtype from bf16 to fp32)
+                spec = ShardSpec(
+                    (2, 2), place=BlockPlacement((2, 2), (0, 0), (2, 2)), contributes=True, preserve_dtype=True
+                )
+                return iter([("w", torch.ones(4, dtype=torch.float32), spec)]), None
+            # Shape drift (global shape changed while local numel matches)
+            spec = ShardSpec((4, 1), place=BlockPlacement((2, 2), (0, 0), (4, 1)), contributes=True)
+            return iter([("w", torch.ones(4, dtype=torch.bfloat16), spec)]), None
+
+    src = ShardSpecHFShardSource(_DriftingEng())
+    src.plan()
+    step = 1
+    with pytest.raises(RuntimeError, match="export layout drifted"):
+        list(src.iter_groups())
+    step = 2
+    with pytest.raises(RuntimeError, match="export layout drifted"):
+        list(src.iter_groups())
+
+
+def test_shard_spec_cached_meta_fast_path_rejects_swapped_quant_output_names():
+    """Cached meta fast path must fail loud if a quantizer swaps output order between plan() and replay."""
+    from verl.workers.engine.hf_shard import ShardSpecHFShardSource
+    from verl.workers.engine.spec import BlockPlacement, ShardSpec
+
+    w_a = torch.arange(8, dtype=torch.float32)
+    w_b = torch.arange(8, 16, dtype=torch.float32)
+
+    class _Eng:
+        def get_per_tensor_param_shard(self, with_indices: bool = True, meta_only: bool = False):
+            spec = ShardSpec(
+                full_shape=(4, 2),
+                place=BlockPlacement(full_shape=(4, 2), local_shape=(4, 2), global_offset=(0, 0)),
+                contributes=True,
+            )
+            return iter([("base.weight", w_a, spec)]), None
+
+    class _SwappingQuantizer:
+        def __init__(self):
+            self.calls = 0
+
+        def quantize_shards(self, items, meta_only: bool = False):
+            self.calls += 1
+            _name, _flat, spec = items[0]
+            if meta_only:
+                return [("a.weight", w_a, spec), ("b.weight", w_b, spec)]
+            # Swap two same-shape, same-dtype outputs on replay!
+            return [("b.weight", w_b, spec), ("a.weight", w_a, spec)]
+
+    src = ShardSpecHFShardSource(_Eng(), cast_fp32_to=None, quantizer=_SwappingQuantizer())
+    src.plan()
+    with pytest.raises(RuntimeError, match="quantized export order changed"):
+        list(src.iter_groups())
+
+
+def test_sequential_backend_preserves_empty_group_quant_dispatch_and_emits_active_only():
+    """Sequential backends still run quantizer on every raw item while iter_groups() emits active-only groups."""
+    from verl.workers.engine.hf_shard import ShardSpecHFShardSource
+    from verl.workers.engine.spec import BlockPlacement, ShardSpec
+
+    w_owned = torch.arange(8, dtype=torch.bfloat16)
+    empty = torch.empty((0,), dtype=torch.bfloat16)
+
+    class _SequentialEngine:
+        def get_per_tensor_param_shard(self, meta_only: bool = False):
+            spec_empty = ShardSpec(
+                full_shape=(4, 2),
+                place=BlockPlacement(full_shape=(4, 2), local_shape=(0, 2), global_offset=(0, 0)),
+                contributes=False,
+            )
+            spec_owned = ShardSpec(
+                full_shape=(4, 2),
+                place=BlockPlacement(full_shape=(4, 2), local_shape=(4, 2), global_offset=(0, 0)),
+                contributes=True,
+            )
+            empty_t = torch.empty((0,), dtype=torch.bfloat16, device="meta") if meta_only else empty
+            owned_t = torch.empty((8,), dtype=torch.bfloat16, device="meta") if meta_only else w_owned
+            items = [
+                ("empty.weight", empty_t, spec_empty),
+                ("owned.weight", owned_t, spec_owned),
+            ]
+            return iter(items), None
+
+    class _RecordingQuantizer:
+        def __init__(self):
+            self.replay_names: list[str] = []
+
+        def quantize_shards(self, items, meta_only: bool = False):
+            name, flat, spec = items[0]
+            if not meta_only:
+                self.replay_names.append(name)
+            return [(name, flat, spec)]
+
+    q = _RecordingQuantizer()
+    src = ShardSpecHFShardSource(_SequentialEngine(), cast_fp32_to=None, quantizer=q)
+    assert [g.src_name for g in src.plan()] == ["owned.weight"]
+    groups = list(src.iter_groups())
+    assert [gid for gid, _ in groups] == ["owned.weight"]
+    assert len(groups[0][1]) == 1
+    assert q.replay_names == ["empty.weight", "owned.weight"]

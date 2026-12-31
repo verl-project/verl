@@ -55,7 +55,8 @@ import copy
 import logging
 import math
 import re
-from dataclasses import dataclass, replace
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 import torch
@@ -1349,16 +1350,78 @@ def _place_from_runs(
     return IndexedPlacement(full_shape=full_shape, runs=runs, indices=indices)
 
 
+_McoreExportEntry = tuple[
+    str,
+    tuple[int, ...],
+    int,
+    list[tuple[int, int]],
+    BlockPlacement | IndexedPlacement,
+]
+
+
+@dataclass(slots=True)
+class McoreRowPlan:
+    entries: tuple[_McoreExportEntry, ...]
+    etp_collective: bool
+
+
+@dataclass(slots=True)
+class McoreShardPlan:
+    grouped_expansion: Optional[dict[str, list[tuple[str, tuple[int, ...], str, int]]]] = None
+    rows: dict[str, McoreRowPlan] = field(default_factory=dict)
+
+
+def compile_mcore_sparse_replay(
+    rows: Sequence[McoreExportRow],
+    shard_plan: McoreShardPlan,
+    active_ordinals: Sequence[int],
+) -> tuple[tuple[McoreExportRow, ...], dict[str, tuple[_McoreExportEntry, ...]]]:
+    """Compile a rank-local sparse replay table from cold ``shard_plan`` and active HF ordinals.
+
+    Filters ``rows`` down to Megatron rows with at least one selected HF output so
+    steady-state streaming skips ``_local_shard()`` and ``mcore_hf_delta_entry()`` on
+    unselected rows, while enforcing that every ETP-coalesced collective row keeps its
+    original head entry (which carries ``collective_before=True``).
+    """
+    remaining = set(active_ordinals)
+    active_rows: list[McoreExportRow] = []
+    selected_entries: dict[str, tuple[_McoreExportEntry, ...]] = {}
+    ordinal = 0
+
+    for row in rows:
+        name = row.megatron_name
+        row_plan = shard_plan.rows[name]
+        if row_plan.etp_collective and ordinal not in remaining:
+            raise RuntimeError(f"{name}: ETP collective row head must remain selected in sparse replay")
+        kept: list[_McoreExportEntry] = []
+        for entry in row_plan.entries:
+            if ordinal in remaining:
+                remaining.remove(ordinal)
+                kept.append(entry)
+            ordinal += 1
+        if kept:
+            active_rows.append(row)
+            selected_entries[name] = tuple(kept)
+
+    if remaining:
+        raise RuntimeError(
+            f"compile_mcore_sparse_replay: {len(remaining)} active ordinals exceed cold export directory ({ordinal})"
+        )
+
+    return tuple(active_rows), selected_entries
+
+
 def mcore_unified_hf_shard_export(
     gen,
-    rows: list[McoreExportRow],
+    rows: Sequence[McoreExportRow],
     records_by_name: dict[str, McoreExportRow],
     slot_cache: dict,
-    plan_cache: dict,
+    shard_plan: McoreShardPlan,
     *,
     with_indices: bool = True,
     meta_only: bool = False,
     model_type: Optional[str] = None,
+    selected_entries: Optional[dict[str, tuple[_McoreExportEntry, ...]]] = None,
 ):
     """Yield unified HF-mapped ``(hf_name, local_flat, ShardSpec)`` entries for Megatron.
 
@@ -1371,10 +1434,13 @@ def mcore_unified_hf_shard_export(
     """
     from verl.workers.engine.spec import index_runs_1d
 
-    grouped_expansion = plan_cache.get("__grouped_expansion__")
-    if grouped_expansion is None:
-        grouped_expansion = _build_grouped_row_expansion(rows, model_type=model_type)
-        plan_cache["__grouped_expansion__"] = grouped_expansion
+    if shard_plan.grouped_expansion is None:
+        if selected_entries is not None:
+            raise RuntimeError("mcore_unified_hf_shard_export: sparse replay requires a populated McoreShardPlan")
+        shard_plan.grouped_expansion = _build_grouped_row_expansion(rows, model_type=model_type)
+    grouped_expansion = shard_plan.grouped_expansion
+
+    meta_empty_by_dtype: dict[torch.dtype, torch.Tensor] = {}
 
     for src_name, slots, _dtype_name, counts, indices, values, pg, is_etp_collective in _iter_mcore_hf_shard_export(
         gen, records_by_name, slot_cache, with_indices=with_indices
@@ -1386,7 +1452,7 @@ def mcore_unified_hf_shard_export(
             val_offsets.append(cursor)
             cursor += c
 
-        cached_row = plan_cache.get(src_name)
+        cached_row = shard_plan.rows.get(src_name)
         if cached_row is None:
             if indices is None:
                 raise RuntimeError(
@@ -1396,18 +1462,20 @@ def mcore_unified_hf_shard_export(
             slot_idx_by_name: dict[str, Optional[torch.Tensor]] = {}
             slot_pos_by_name: dict[str, int] = {}
             for s_i, (sname, _sshape) in enumerate(slots):
-                v0 = val_offsets[s_i]
                 c = counts_list[s_i]
+                slot_pos_by_name[sname] = s_i
+                if c == 0:
+                    slot_runs_by_name[sname] = ()
+                    slot_idx_by_name[sname] = None
+                    continue
+                v0 = val_offsets[s_i]
                 s_idx = indices[v0 : v0 + c]
                 slot_runs_by_name[sname] = index_runs_1d(s_idx)
-                slot_idx_by_name[sname] = s_idx if c > 0 else None
-                slot_pos_by_name[sname] = s_i
+                slot_idx_by_name[sname] = s_idx
 
             expanded_meta = grouped_expansion.get(src_name)
             expanded_parents = {parent for _, _, parent, _ in expanded_meta} if expanded_meta else set()
-            row_plan: list[
-                tuple[str, tuple[int, ...], int, list[tuple[int, int]], BlockPlacement | IndexedPlacement]
-            ] = []
+            row_plan: list[_McoreExportEntry] = []
 
             for s_i, (sname, sshape) in enumerate(slots):
                 if sname in expanded_parents:
@@ -1422,15 +1490,20 @@ def mcore_unified_hf_shard_export(
             if expanded_meta:
                 for sub_name, sub_shape, parent_name, parent_off in expanded_meta:
                     s_i = slot_pos_by_name[parent_name]
-                    sub_numel = 1
-                    for d in sub_shape:
-                        sub_numel *= int(d)
-                    sub_runs, val_slices = _clip_runs_to_subrange(slot_runs_by_name[parent_name], parent_off, sub_numel)
+                    parent_runs = slot_runs_by_name[parent_name]
+                    if not parent_runs:
+                        sub_runs: tuple[tuple[int, int, int], ...] = ()
+                        val_slices = []
+                    else:
+                        sub_runs, val_slices = _clip_runs_to_subrange(parent_runs, parent_off, math.prod(sub_shape))
                     place = _place_from_runs(sub_runs, sub_shape, None)
                     row_plan.append((sub_name, sub_shape, s_i, val_slices, place))
 
+            if is_etp_collective and not row_plan:
+                raise RuntimeError(f"{src_name}: ETP-coalesced export row produced no HF entries")
+
             # Store index-free placements in cache so GPU index tensors are never retained across steps.
-            cached_row = [
+            cached_entries = tuple(
                 (
                     en,
                     es,
@@ -1441,23 +1514,31 @@ def mcore_unified_hf_shard_export(
                     else pl,
                 )
                 for en, es, si, vs, pl in row_plan
-            ]
-            plan_cache[src_name] = cached_row
-            emit_plan = row_plan
+            )
+            shard_plan.rows[src_name] = McoreRowPlan(entries=cached_entries, etp_collective=bool(is_etp_collective))
+            emit_entries: Sequence[_McoreExportEntry] = row_plan
+        elif selected_entries is not None:
+            emit_entries = selected_entries[src_name]
         else:
-            emit_plan = cached_row
+            emit_entries = cached_row.entries
 
-        if is_etp_collective and not emit_plan:
-            raise RuntimeError(f"{src_name}: ETP-coalesced export row produced no HF entries")
-        for idx, (hf_name, hf_shape, s_i, val_slices, place) in enumerate(emit_plan):
-            v0 = val_offsets[s_i]
-            c = counts_list[s_i]
-            slot_vals = values[v0 : v0 + c]
+        val_dtype = values.dtype
+        for idx, (hf_name, hf_shape, s_i, val_slices, place) in enumerate(emit_entries):
             if meta_only:
-                sub_numel = sum(length for _s, length in val_slices)
-                sub_vals = torch.empty((sub_numel,), dtype=slot_vals.dtype, device="meta")
-                contributes = sub_numel > 0
+                if not val_slices:
+                    sub_vals = meta_empty_by_dtype.get(val_dtype)
+                    if sub_vals is None:
+                        sub_vals = torch.empty((0,), dtype=val_dtype, device="meta")
+                        meta_empty_by_dtype[val_dtype] = sub_vals
+                    contributes = False
+                else:
+                    sub_numel = sum(length for _s, length in val_slices)
+                    sub_vals = torch.empty((sub_numel,), dtype=val_dtype, device="meta")
+                    contributes = sub_numel > 0
             else:
+                v0 = val_offsets[s_i]
+                c = counts_list[s_i]
+                slot_vals = values[v0 : v0 + c]
                 sub_vals = _slice_values(slot_vals, val_slices)
                 contributes = sub_vals.numel() > 0
             yield (

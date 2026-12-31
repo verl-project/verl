@@ -189,20 +189,22 @@ class StreamPublisher:
         # in exact window lockstep.
         if window.advance_groups:
             for target_gid in _rank_slot(window.advance_groups, rank):
-                while True:
-                    try:
-                        gid, shards = next(group_iter)
-                    except StopIteration as exc:
-                        raise RuntimeError(
-                            f"StreamPublisher(rank={rank}): HFShardSource exhausted before yielding "
-                            f"group {target_gid!r} at window {window.window_id}"
-                        ) from exc
-                    for name, tensor, meta in shards:
-                        key = (name, tuple(int(x) for x in meta.offset))
-                        if last_window_for_shard.get(key, -1) >= window.window_id:
-                            active_shards[key] = tensor
-                    if gid == target_gid:
-                        break
+                try:
+                    gid, shards = next(group_iter)
+                except StopIteration as exc:
+                    raise RuntimeError(
+                        f"StreamPublisher(rank={rank}): HFShardSource exhausted before yielding "
+                        f"group {target_gid!r} at window {window.window_id}"
+                    ) from exc
+                if gid != target_gid:
+                    raise RuntimeError(
+                        f"StreamPublisher(rank={rank}): HFShardSource yielded group {gid!r}, "
+                        f"expected {target_gid!r} at window {window.window_id}"
+                    )
+                for name, tensor, meta in shards:
+                    key = (name, tuple(int(x) for x in meta.offset))
+                    if last_window_for_shard.get(key, -1) >= window.window_id:
+                        active_shards[key] = tensor
 
         for item in pack_items:
             shard_key = (item.name, item.source_offset)
@@ -307,21 +309,23 @@ class StreamPublisher:
 
                 await self._flow.broadcast_ready(session_id, w.window_id, readers)
 
-            # Drain any trailing empty groups so generator finally-blocks (e.g. CPU offload-back) run.
-            for _gid, _shards in group_iter:
-                pass
-
             # Drain final in-flight windows before returning so finalize() never frees live slabs.
+            # All participating collective ExportGroups are already scheduled into advance_groups
+            # by compile_stream_windows(); trailing empty non-collective groups need not be iterated
+            # and generator cleanup runs via group_iter.close() in the finally block below.
             first_tail = max(0, len(windows) - self.num_buffers)
             t_wait = time.perf_counter()
             for wid in range(first_tail, len(windows)):
                 await self._flow.wait_consumed(session_id, wid, num_readers)
             wait_s += time.perf_counter() - t_wait
         finally:
-            if hasattr(group_iter, "close"):
-                group_iter.close()
-            active_shards.clear()
-            self._flow.clear_session(session_id)
+            try:
+                close_fn = getattr(group_iter, "close", None)
+                if close_fn is not None:
+                    close_fn()
+            finally:
+                active_shards.clear()
+                self._flow.clear_session(session_id)
 
         return {
             "windows": len(windows),

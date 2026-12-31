@@ -68,7 +68,11 @@ class _FakeFSDPTrainer:
         return _gen(), None
 
     def get_hf_shard_source(self):
-        return ShardSpecHFShardSource(self, cast_fp32_to=None)
+        source = getattr(self, "_hf_shard_source", None)
+        if source is None:
+            source = ShardSpecHFShardSource(self, cast_fp32_to=None)
+            self._hf_shard_source = source
+        return source
 
 
 class _FakeMegatronSource(HFShardSource):
@@ -412,17 +416,24 @@ def test_stream_publisher_empty_collective_lockstep_and_gpt_oss_preserve_fused()
             ]
 
         def iter_groups(self):
-            if self.rank == 0:
-                collective_events.append((0, "etp_coll"))
-                yield "etp_coll", ((gu_name, gu, HFShardMeta(gu_name, gu.shape, gu.dtype, (0, 0, 0), gu.shape, True)),)
-                yield "tail_empty", ()
-                drained.append(0)
-            else:
-                collective_events.append((1, "etp_coll"))
-                yield "etp_coll", ()
-                yield "dn_grp", ((dn_name, dn, HFShardMeta(dn_name, dn.shape, dn.dtype, (0, 0, 0), dn.shape, True)),)
-                yield "tail_empty", ()
-                drained.append(1)
+            try:
+                if self.rank == 0:
+                    collective_events.append((0, "etp_coll"))
+                    yield (
+                        "etp_coll",
+                        ((gu_name, gu, HFShardMeta(gu_name, gu.shape, gu.dtype, (0, 0, 0), gu.shape, True)),),
+                    )
+                    yield "tail_empty", ()
+                else:
+                    collective_events.append((1, "etp_coll"))
+                    yield "etp_coll", ()
+                    yield (
+                        "dn_grp",
+                        ((dn_name, dn, HFShardMeta(dn_name, dn.shape, dn.dtype, (0, 0, 0), dn.shape, True)),),
+                    )
+                    yield "tail_empty", ()
+            finally:
+                drained.append(self.rank)
 
         def iter_shards(self):
             for _gid, shards in self.iter_groups():
@@ -825,3 +836,104 @@ def test_stream_flow_ipv6_loopback():
             target.close()
 
     asyncio.run(_run())
+
+
+def test_publisher_skips_empty_rank_and_closes_active_generator():
+    """publish_stream() strictly consumes active groups, never starts empty ranks, and closes generators."""
+    from verl.workers.engine.hf_shard import ExportGroup, HFShardMeta, HFShardSource
+
+    w0 = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    r0_groups = [
+        ExportGroup("g0", (HFShardMeta("w0", (4, 4), torch.float32, (0, 0), (4, 4)),), collective=False),
+    ]
+    r1_groups: list[ExportGroup] = []
+    windows = ShardedP2PCheckpointEngine.compile_plan([r0_groups, r1_groups], bucket_size=512)
+    assert len(windows) == 1
+    assert windows[0].pack_items[1] == ()
+    assert windows[0].advance_groups[1] == ()
+
+    r0_closed: list[bool] = []
+    held_refs: list[object] = []
+
+    class _Rank0Source(HFShardSource):
+        def plan(self, *, force_replan: bool = False):
+            return r0_groups
+
+        def iter_shards(self):
+            return iter(())
+
+        def iter_groups(self):
+            def _gen():
+                try:
+                    yield "g0", (("w0", w0, r0_groups[0].metas[0]),)
+                    raise AssertionError("publish_stream must not drain past last scheduled active group")
+                finally:
+                    r0_closed.append(True)
+
+            g = _gen()
+            held_refs.append(g)
+            return g
+
+    class _EmptyRankSource(HFShardSource):
+        def plan(self, *, force_replan: bool = False):
+            return r1_groups
+
+        def iter_shards(self):
+            return iter(())
+
+        def iter_groups(self):
+            raise AssertionError("empty rank with no scheduled advance_groups must not advance iter_groups()")
+            yield  # pragma: no cover - makes this a generator whose body only runs on next()
+
+    sources = [_Rank0Source(), _EmptyRankSource()]
+    t_engines = [
+        ShardedP2PCheckpointEngine(bucket_size=512, is_master=(r == 0), device="cpu", p2p_backend="loopback")
+        for r in range(2)
+    ]
+    r_engine = ShardedP2PCheckpointEngine(bucket_size=512, is_master=False, device="cpu", p2p_backend="loopback")
+
+    async def _run():
+        t_metas = [eng.prepare(rank=r, role="trainer") for r, eng in enumerate(t_engines)]
+        r_meta = r_engine.prepare(rank=0, role="rollout")
+        actor_kw, rollout_kw = ShardedP2PCheckpointEngine.build_topology(2, 1, [*t_metas, r_meta], windows=windows)
+        for r, eng in enumerate(t_engines):
+            eng.init_process_group(**{k: v[r] for k, v in actor_kw.items()})
+        r_engine.init_process_group(**{k: v[0] for k, v in rollout_kw.items()})
+
+        got: dict[str, torch.Tensor] = {}
+
+        async def _consume():
+            async for name, tensor in r_engine.receive_weights(global_steps=1):
+                got[name] = tensor.clone()
+
+        t_stats = await asyncio.gather(
+            *(eng.send_weights(sources[r], global_steps=1) for r, eng in enumerate(t_engines)),
+            _consume(),
+        )
+        assert torch.equal(got["w0"], w0)
+        assert t_stats[1]["bytes_packed"] == 0
+        assert r0_closed == [True]
+
+    try:
+        asyncio.run(_run())
+    finally:
+        for eng in t_engines:
+            eng.close()
+        r_engine.close()
+
+
+def test_publisher_rejects_unexpected_group_order():
+    """Strict active-only consumption rejects a source yielding an unscheduled group between active groups."""
+    from verl.checkpoint_engine.sharded_p2p.publisher import StreamPublisher
+    from verl.workers.engine.hf_shard import ExportGroup, HFShardMeta
+
+    meta = HFShardMeta("w0", (4, 4), torch.float32, (0, 0), (4, 4))
+    windows = ShardedP2PCheckpointEngine.compile_plan([[ExportGroup("g0", (meta,), collective=False)]], bucket_size=512)
+    pub = StreamPublisher(bucket_size=512, num_buffers=1, device="cpu", p2p_backend="loopback")
+    pub.prepare(rank=0)
+    try:
+        bad_iter = iter([("unexpected_empty", ()), ("g0", (("w0", torch.zeros(4, 4), meta),))])
+        with pytest.raises(RuntimeError, match="yielded group 'unexpected_empty', expected 'g0'"):
+            pub._pack_window(windows[0], 0, bad_iter, {}, {("w0", (0, 0)): 0})
+    finally:
+        pub.close()

@@ -182,15 +182,23 @@ class BaseEngine:
         """
         raise NotImplementedError
 
+    # Whether this backend supports trainer-side low-precision quantization in sharded_p2p
+    # (ShardSpecHFShardSource). Opt-in per backend (MegatronEngine, VeOmniEngine).
+    supports_sharded_p2p_quant: bool = False
+
+    def _build_hf_shard_source(self):
+        from .hf_shard import ShardSpecHFShardSource
+
+        return ShardSpecHFShardSource(self)
+
     def get_hf_shard_source(self):
         """Return a cached :class:`~verl.workers.engine.hf_shard.HFShardSource` for local HF shard export."""
         if type(self).get_per_tensor_param_shard is BaseEngine.get_per_tensor_param_shard:
             raise NotImplementedError(f"{type(self).__name__} does not support HFShardSource export")
-        from .hf_shard import ShardSpecHFShardSource
 
         source = getattr(self, "_hf_shard_source", None)
         if source is None:
-            source = ShardSpecHFShardSource(self)
+            source = self._build_hf_shard_source()
             self._hf_shard_source = source
         return source
 

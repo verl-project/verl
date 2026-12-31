@@ -174,6 +174,7 @@ class MegatronEngine(BaseEngine):
     # unrelated allocations (observed at 30B/235B) -- pageable is the safe
     # default here.
     delta_pin_snapshots = False
+    supports_sharded_p2p_quant: bool = True
 
     @staticmethod
     def _get_context_parallel_layout(unwrapped_model) -> str:
@@ -1148,6 +1149,40 @@ class MegatronEngine(BaseEngine):
         index = self._mcore_export_index()
         return mcore_local_shards(self._raw_export_index if raw else index, get_device_id())
 
+    def _export_mcore_shards(self, *, with_indices: bool, meta_only: bool, replay=None):
+        from .utils.delta_export import (
+            McoreShardPlan,
+            mcore_local_shards,
+            mcore_unified_hf_shard_export,
+        )
+
+        if replay is not None and not replay[0]:
+            return iter(())
+
+        load_megatron_model_to_gpu(self.module, load_grad=False)
+        if replay is None:
+            rows = self._mcore_export_index()
+            selected_entries = None
+        else:
+            rows, selected_entries = replay
+        shard_plan = getattr(self, "_mcore_shard_plan", None)
+        if shard_plan is None:
+            shard_plan = McoreShardPlan()
+            self._mcore_shard_plan = shard_plan
+        model_type = getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None)
+        gen = mcore_local_shards(rows, get_device_id())
+        return mcore_unified_hf_shard_export(
+            gen,
+            rows,
+            self._delta_export_by_name,
+            self._delta_slot_cache,
+            shard_plan,
+            with_indices=with_indices,
+            meta_only=meta_only,
+            model_type=model_type,
+            selected_entries=selected_entries,
+        )
+
     def get_per_tensor_param_shard(self, with_indices: bool = True, meta_only: bool = False, **kwargs):
         """Yield each rank's *local* HF-mapped shard ``(hf_name, local_flat, ShardSpec)``.
 
@@ -1158,22 +1193,19 @@ class MegatronEngine(BaseEngine):
         checkpoint engine. ``with_indices=False`` reuses cached source runs and
         placements without allocating HF index tensors.
         """
-        from .utils.delta_export import mcore_unified_hf_shard_export
+        return self._export_mcore_shards(with_indices=with_indices, meta_only=meta_only), None
 
-        model_type = getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None)
-        self._mcore_shard_plan_cache: dict = getattr(self, "_mcore_shard_plan_cache", {})
-        gen = self._mcore_local_shards()
-        out = mcore_unified_hf_shard_export(
-            gen,
-            self._delta_export_index,
-            self._delta_export_by_name,
-            self._delta_slot_cache,
-            self._mcore_shard_plan_cache,
-            with_indices=with_indices,
-            meta_only=meta_only,
-            model_type=model_type,
-        )
-        return out, None
+    def _compile_mcore_shard_replay(self, active_ordinals: tuple[int, ...]):
+        """Compile a rank-local sparse replay factory for ``ShardSpecHFShardSource``."""
+        from .utils.delta_export import compile_mcore_sparse_replay
+
+        replay = compile_mcore_sparse_replay(self._mcore_export_index(), self._mcore_shard_plan, active_ordinals)
+        return partial(self._export_mcore_shards, with_indices=False, meta_only=False, replay=replay)
+
+    def _build_hf_shard_source(self):
+        from ..hf_shard import ShardSpecHFShardSource
+
+        return ShardSpecHFShardSource(self, replay_compiler=self._compile_mcore_shard_replay)
 
     def prime_delta_snapshots(self) -> None:
         """Snapshot raw local Megatron shards as the delta diff base."""

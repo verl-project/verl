@@ -157,6 +157,7 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
 
 class VeOmniEngine(FSDPEngine):
     _veomni_handles_position_ids = True
+    supports_sharded_p2p_quant: bool = True
 
     def _apply_veomni_input_transforms(self, model_inputs: dict, micro_batch: TensorDict):
         """Apply VeOmni-specific input transforms shared by LM and value heads.
