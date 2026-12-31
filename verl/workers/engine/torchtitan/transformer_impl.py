@@ -59,6 +59,7 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
 from verl.workers.engine.torchtitan.utils import (
     ContextParallelGather,
     NoOpDataLoader,
+    apply_hf_config,
     derive_torchtitan_name_and_flavor,
     enable_fsdp_gradient_division,
     get_attention_masks,
@@ -145,6 +146,7 @@ class TorchTitanEngine(BaseEngine):
         # Get ModelSpec from model registry
         model_module = importlib.import_module(f"torchtitan.models.{torchtitan_name}")
         model_spec = model_module.model_registry(torchtitan_flavor, attn_backend=self.engine_config.attn_type)
+        apply_hf_config(model_spec.model, self.model_config.hf_config)
 
         optimizer = OptimizersContainer.Config(
             param_groups=[
