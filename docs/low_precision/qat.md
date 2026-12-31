@@ -117,6 +117,7 @@ actor_rollout_ref:
 - The following layers are always kept in BF16: `lm_head`, embeddings, MoE routers (`mlp.gate`, `shared_expert_gate`), vision towers and MTP layers.
 - `ignore` adds more layers on top of these, using HuggingFace layer names. Layers incompatible with the selected scheme are not detected automatically: list them explicitly. For example, MXFP8 on Qwen3.5 requires `["re:.*linear_attn\\.in_proj_[ab]$"]` because these projections are too small for the vLLM kernel.
 - For an all-MXFP8 SGLang rollout, regex ignores must have a known SGLang module-name translation. Use an exact SGLang module name for other ignores; unsupported regex patterns are rejected before launch.
+- SGLang cannot limit MXFP8 to the routed experts, so verl rejects `linear: null, moe: MXFP8` for an SGLang rollout. Set `linear: MXFP8`, or list every dense layer of the model in `ignore`: `["self_attn"]` for Qwen3-30B-A3B, plus `shared_experts`, `mlp.gate_proj`, `mlp.up_proj` and `mlp.down_proj` for models that have those layers. verl only checks that attention is listed. Use these short names only with `linear: null`: with `linear: MXFP8`, the trainer does not recognize them and still sends those layers as MXFP8.
 
 From the command line:
 

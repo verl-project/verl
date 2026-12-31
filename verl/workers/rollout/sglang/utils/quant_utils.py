@@ -19,6 +19,7 @@ from copy import deepcopy
 from typing import Any, Literal
 
 from verl.workers.qat.quant_config import (
+    _matches,
     is_all_mxfp8_config,
     qat_modes_for_config,
 )
@@ -38,6 +39,11 @@ _REGEX_IGNORE_TO_SGLANG = {
     # Qwen3.5 stores these separately in HF/Megatron but SGLang fuses them.
     r"re:.*linear_attn\.in_proj_[ab]$": ("in_proj_ba", "in_proj_b", "in_proj_a"),
 }
+
+# Attention module names in SGLang's MoE models. Nemotron-H's ``mixer`` is left out: it also holds the experts.
+_ATTENTION_MODULES = frozenset({"self_attn", "attention", "attn"})
+# One decoder layer in each layout the trainer exports: text-only models, then multimodal ones.
+_DECODER_LAYERS = ("model.layers.0", "model.language_model.layers.0", "language_model.model.layers.0")
 
 
 def resolve_sglang_quantization_config(config: Any, model_config: Any) -> dict[str, Any] | None:
@@ -76,6 +82,27 @@ def _translate_ignored_layers(ignored_layers: Iterable[str]) -> list[str]:
             if native_name not in translated:
                 translated.append(native_name)
     return translated
+
+
+def _check_dense_layers_ignored(ct_config: Mapping[str, Any], ignored_layers: Iterable[str]) -> None:
+    """Reject a config, such as experts-only, whose dense layers SGLang would still build as MXFP8.
+
+    SGLang's native config has no targets: it quantizes every layer that is not ignored. Dense layer
+    names depend on the model, but every model has attention, so it must be targeted or ignored.
+    """
+    targets = [target for group in ct_config["config_groups"].values() for target in group["targets"]]
+    attention = [f"{layer}.{module}.o_proj" for layer in _DECODER_LAYERS for module in _ATTENTION_MODULES]
+    # The trainer falls back to a "Linear" target for every linear layer.
+    if "Linear" in targets or any(_matches(name, targets) for name in attention):
+        return
+    if any(not _ATTENTION_MODULES.isdisjoint(ignored.split(".")) for ignored in ignored_layers):
+        return
+    raise ValueError(
+        "SGLang cannot limit MXFP8 to the routed experts: it would build the dense layers as MXFP8 while the "
+        "trainer sends them in BF16. Set rollout.quantization.linear=MXFP8, or keep it null and list every dense "
+        "layer of the model in rollout.quantization.ignore, e.g. ['self_attn', 'shared_experts', 'mlp.gate_proj', "
+        "'mlp.up_proj', 'mlp.down_proj']. With a config_file, set its targets to ['Linear'] or extend its ignore list."
+    )
 
 
 def translate_mxfp8_to_sglang_fp8_config(ct_config: Mapping[str, Any]) -> dict[str, Any]:
@@ -152,6 +179,7 @@ def _prepare_refit_config(
         for ignored in native_config["ignored_layers"]:
             if ignored not in existing:
                 existing.append(ignored)
+        _check_dense_layers_ignored(quantization_config, existing)
         os.environ["SGLANG_FP8_IGNORED_LAYERS"] = ",".join(existing)
         return native_config
 
