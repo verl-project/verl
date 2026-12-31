@@ -42,6 +42,8 @@ from verl.utils.tensor.torch_functional import allgather_dict_tensors
 
 __all__ = ["DataProto", "union_tensor_dict"]
 
+logger = logging.getLogger(__name__)
+
 with contextlib.suppress(Exception):
     tensordict.set_lazy_legacy(False).set()
     if parse_version(tensordict.__version__) < parse_version("0.10.0"):
@@ -174,6 +176,97 @@ def union_numpy_dict(tensor_dict1: dict[str, np.ndarray], tensor_dict2: dict[str
         tensor_dict1[key] = val
 
     return tensor_dict1
+
+
+def union_reward_extra_infos(reward_extra_infos: list[dict]) -> tuple[list[str], dict[str, np.ndarray]]:
+    """Union per-sample ``reward_extra_info`` dicts into uniform non-tensor columns.
+
+    Reward outputs can be heterogeneous across samples of one batch: a custom
+    ``compute_score`` may return a float for some samples and a dict for others, and the
+    limited reward manager emits ``timeout`` / ``error`` keys only on failures. Keying
+    the columns off a single sample raises ``KeyError`` on the missing ones or silently
+    drops keys that only appear on later samples. Union the keys across all samples and
+    None-fill the missing entries; numpy infers a numeric dtype when nothing is missing,
+    so homogeneous batches keep exactly the arrays they had before. Values numpy cannot
+    stack (ragged lists, e.g. per-sample ``turn_scores`` of differing lengths, next to a
+    None fill) fall back to an object column instead of raising.
+    """
+    keys = list(dict.fromkeys(key for info in reward_extra_infos for key in info))
+    columns = {}
+    for key in keys:
+        values = [info.get(key) for info in reward_extra_infos]
+        try:
+            columns[key] = np.array(values)
+        except ValueError:
+            # inhomogeneous values (ragged lists next to a None fill); keep them expressible
+            columns[key] = np.empty(len(values), dtype=object)
+            columns[key][:] = values
+    return keys, columns
+
+
+def align_reward_extra_infos(data: list["DataProto"]) -> list[str]:
+    """Align per-shard reward extra-info columns before concatenating DataProto shards.
+
+    Each agent-loop worker unions ``reward_extra_info`` keys over its own shard only, so a
+    key that appears late in one shard (e.g. a timeout emitted only there) can be absent
+    from the others, and the first-seen key order can differ per shard. ``DataProto.concat``
+    rejects both: an unknown column fails ``list_of_dict_to_dict_of_list``, and differing
+    ``reward_extra_keys`` meta_info fails its consistency assert. Union the advertised key
+    sets, None-fill the columns missing from a shard, and drop the per-shard key lists so
+    the caller can publish the union once. Shared keys can still carry incompatible shapes
+    across shards (one shard stacks equal-length lists into an (n, k) array while another's
+    ragged / None-filled column stays (n,)); such keys are normalized to one-dimensional
+    object arrays in every shard, since ``DataProto.concat`` would otherwise fail on
+    ``np.concatenate``.
+
+    A name that some shard owns as a rollout column (present in its ``non_tensor_batch``
+    without being advertised as a reward key) is not a reward diagnostic: it keeps its
+    rollout values untouched and is excluded from the returned key set, so the concatenated
+    column is never advertised as mixed-source reward data. Shards that carried the name as
+    a reward diagnostic get their column reset to missing values, so the unadvertised
+    column contains only rollout-owned values or None fills and a rollout consumer never
+    sees scorer rows under a rollout-owned name. Every shard still carries a column for
+    such a name (None-filled where missing) so the concatenation stays length-consistent.
+    Returns the publishable global union in first-seen order.
+    """
+    keys = list(dict.fromkeys(key for d in data for key in d.meta_info.get("reward_extra_keys", [])))
+    advertised_per_shard = [set(d.meta_info.get("reward_extra_keys", [])) for d in data]
+    rollout_owned = set()
+    for d, advertised in zip(data, advertised_per_shard):
+        rollout_owned |= set(d.non_tensor_batch) - advertised
+    published_keys = [key for key in keys if key not in rollout_owned]
+    for d, advertised in zip(data, advertised_per_shard):
+        d.meta_info.pop("reward_extra_keys", None)
+        for key in keys:
+            if key not in d.non_tensor_batch:
+                d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
+                d.non_tensor_batch[key][:] = None
+        # rollout-owned names keep their owning shard's values; shards without the column
+        # get a None fill so the concatenation stays length-consistent, and shards that
+        # carried a rollout-owned name as a reward diagnostic get their column reset to
+        # missing values so the column stays purely rollout-owned
+        for key in rollout_owned:
+            if key not in d.non_tensor_batch:
+                d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
+                d.non_tensor_batch[key][:] = None
+            elif key in advertised:
+                logger.warning(
+                    f"reward_extra_info key {key!r} collides with a rollout-owned column; "
+                    "dropping the scorer-provided values"
+                )
+                d.non_tensor_batch[key] = np.empty(len(d), dtype=object)
+                d.non_tensor_batch[key][:] = None
+    for key in keys:
+        columns = [d.non_tensor_batch[key] for d in data]
+        try:
+            np.concatenate(columns, axis=0)
+        except ValueError:
+            for d in data:
+                flattened = np.empty(len(d), dtype=object)
+                for i, value in enumerate(d.non_tensor_batch[key]):
+                    flattened[i] = value
+                d.non_tensor_batch[key] = flattened
+    return published_keys
 
 
 def fold_batch_dim(data: "DataProto", new_batch_size):

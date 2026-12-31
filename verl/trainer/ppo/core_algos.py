@@ -459,6 +459,14 @@ def compute_gdpo_outcome_advantage(
                 f"Make sure your compute_score returns a dict containing '{key}'."
             )
             comp = non_tensor_batch[key]
+            # Reward extra-info columns are None-filled when a sample does not provide the
+            # key; np.asarray would silently map those Nones to NaN and poison the
+            # group-normalized advantage, so reject them explicitly (an assert would be
+            # stripped under python -O).
+            if any(value is None for value in comp):
+                raise ValueError(
+                    f"GDPO reward key '{key}' is missing for some samples; every sample must provide it."
+                )
             rm_score = torch.tensor(np.asarray(comp, dtype=np.float32), device=device)
             rm_scores = torch.zeros_like(response_mask, dtype=torch.float32)
             rm_scores[torch.arange(rm_scores.size(0), device=device), valid_response_length] = rm_score
