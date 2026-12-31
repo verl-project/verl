@@ -42,6 +42,7 @@ from verl.workers.engine.fsdp.models.fused_kernel import (
 from verl.workers.engine.fsdp.models.ulysses import (
     patch_flash_attention_for_ulysses,
     patch_vlm_for_ulysses_input_slicing,
+    validate_ulysses_attention,
     validate_ulysses_heads,
 )
 from verl.workers.engine.fsdp.models.vlm import patch_vlm_model
@@ -90,6 +91,7 @@ def apply_monkey_patch(
         fused_kernels_backend: The backend to use for fused kernels (``triton``, ``liger``, or ``tilelang``).
     """
     validate_ulysses_heads(model.config, ulysses_sp_size)
+    validate_ulysses_attention(model.config, ulysses_sp_size)
     if not use_remove_padding:
         raise ValueError("apply_monkey_patch only supports `use_remove_padding=True`.")
 
