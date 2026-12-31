@@ -80,3 +80,11 @@ If you are testing only a single customized reward function, you can simply name
 
 To run multiple tests with different customized reward functions, you can modify both ``reward.custom_reward_function.path`` and ``reward.custom_reward_function.name`` for each trial. 
 For instance, you might create a single `my_reward.py` file and implement multiple reward functions within it. This way, for different trials, you only need to adjust ``reward.custom_reward_function.name``, making it more convenient to conduct multiple tests within scripts.
+
+Special Tokens in Reward Decoding
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default, reward managers decode responses with ``skip_special_tokens=True`` before passing ``solution_str`` to the reward function.
+If you add tokens to the tokenizer vocabulary and need them preserved, set ``reward.skip_special_tokens=False``.
+This also preserves tokens such as ``<|im_end|>`` and ``<|endoftext|>``, so format-based rewards may need to account for them.
+The default remains ``True`` for backward compatibility with existing format rewards.

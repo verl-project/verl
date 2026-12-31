@@ -46,7 +46,7 @@ class GDPORewardManager(RewardManagerBase):
         extra_info["experiment_name"] = self.config.trainer.experiment_name
 
         response_str = await self.loop.run_in_executor(
-            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
+            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=self.skip_special_tokens)
         )
         extra_reward_kwargs = (
             {

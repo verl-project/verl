@@ -62,7 +62,7 @@ class DAPORewardManager(RewardManagerBase):
         extra_info = data_item.non_tensor_batch.get("extra_info", {})
 
         response_str = await self.loop.run_in_executor(
-            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
+            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=self.skip_special_tokens)
         )
         extra_reward_kwargs = (
             {
