@@ -48,6 +48,7 @@ def _local_padding_mask(
     tp_size: int,
     cp_layout: str = "zigzag",
     min_local_rows: int | None = None,
+    padding_rows: list[bool] | None = None,
 ) -> torch.Tensor:
     """Build the MCore router padding mask for one local THD shard."""
     if cp_layout not in ("zigzag", "contiguous"):
@@ -64,6 +65,10 @@ def _local_padding_mask(
         padded_total_rows = sum(padded_lens)
         if padded_total_rows < min_total_rows:
             padded_lens[-1] += min_total_rows - padded_total_rows
+
+    # Synthetic rows occupy their full packed span but contain no valid router tokens.
+    if padding_rows is not None:
+        seq_lens = [0 if pad else length for length, pad in zip(seq_lens, padding_rows, strict=True)]
 
     if cp_layout == "contiguous":
         local_padded_len = sum(padded_lens) // cp_size
@@ -187,6 +192,7 @@ class DynamicCPScheduler:
 
             micro_batch = tu.index_select_tensor_dict(batch, sample_ids)
             selected_lens = [seq_lens[sample_id] for sample_id in sample_ids]
+            padding_rows = micro_batch.get(tu.SYNTHETIC_PADDING, None)
             padding_mask = _local_padding_mask(
                 selected_lens,
                 cp_size=local_cp_size,
@@ -194,6 +200,7 @@ class DynamicCPScheduler:
                 tp_size=tp_size,
                 cp_layout=cp_layout,
                 min_local_rows=min_local_rows,
+                padding_rows=padding_rows.tolist() if padding_rows is not None else None,
             )
             tu.assign_non_tensor_data(micro_batch, "local_cp_size", local_cp_size)
             tu.assign_non_tensor_data(micro_batch, DCP_SAMPLE_IDS, list(sample_ids))

@@ -176,7 +176,10 @@ def _normalize_tq_position_ids(data: TensorDict) -> None:
 
 
 async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
+    padding_rows = None
     if isinstance(meta, KVBatchMeta):
+        # KV tags are lost on conversion. Keep padding aligned through worker shuffling and micro-batching.
+        padding_rows = [tag.get("is_padding", False) for tag in meta.tags]
         meta = await async_kv_batch_meta2batch_meta(meta)
     meta_info = copy.deepcopy(meta.extra_info)
     if meta.size == 0:
@@ -187,6 +190,8 @@ async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
     tq_client = tq.get_client()
     tensordict = await tq_client.async_get_data(meta)
     _normalize_tq_position_ids(tensordict)
+    if padding_rows and any(padding_rows):
+        tensordict[tu.SYNTHETIC_PADDING] = torch.tensor(padding_rows, dtype=torch.bool, device=tensordict.device)
 
     for key, val in meta_info.items():
         if isinstance(val, (NonTensorData | NonTensorStack)):

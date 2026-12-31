@@ -283,7 +283,11 @@ def patched_routing(self, logits: torch.Tensor, *args, **kwargs):
     logits = logits.view(-1, self.config.num_moe_experts)
 
     # Apply Z-Loss
-    logits = self.apply_z_loss(logits)
+    padding_mask = kwargs.get("padding_mask")
+    if padding_mask is None:
+        logits = self.apply_z_loss(logits)
+    else:
+        logits = self.apply_z_loss(logits, padding_mask=padding_mask.reshape(-1))
 
     # Megatron versions before 0.14.0 do not have 'moe_router_fusion' in TransformerConfig.
     # We use getattr with a default value of False to ensure compatibility across different

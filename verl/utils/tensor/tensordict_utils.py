@@ -21,6 +21,9 @@ import torch
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 
+# Per-row flags for whole synthetic samples added to make a V1 batch divisible.
+SYNTHETIC_PADDING = "_verl_synthetic_padding"
+
 
 def assign_non_tensor_data(tensor_dict: TensorDict, key, val):
     """Assign a single non-tensor value to a TensorDict.
