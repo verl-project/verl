@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 12/13/2026.
+Last updated: 12/21/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -189,6 +189,16 @@ To utilize this technique, users can set ``ulysses_sequence_parallel_size>1`` in
 We support different model utilize different ulysses_sequence_parallel_size sizes.
 
 To train long sequence (>32k), users may need to decrease the ``*micro_batch_size_per_gpu`` and ``*max_token_len_per_gpu`` to avoid OOM.
+
+Frozen inputs to the TileLang fused LM head
+--------------------------------------------
+
+When LoRA adapters train only the decoder, the TileLang fused LM head
+skips the gradient buffer and matrix multiplications for the frozen output
+weight. Gradients still propagate to the adapters. When training only the
+head on frozen features, it skips the hidden-state gradient instead.
+A trainable bias receives its gradient in either case. No additional
+configuration is needed.
 
 LigerKernel for training performance
 --------------------------------------
