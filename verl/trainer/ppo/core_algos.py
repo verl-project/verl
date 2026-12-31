@@ -20,6 +20,7 @@ implement PPO-like algorithms.
 
 __all__ = ["register_adv_est", "get_adv_estimator_fn", "AdvantageEstimator"]
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
@@ -722,6 +723,45 @@ def compute_opo_outcome_advantage(
     return scores, scores
 
 
+def _discounted_suffix_sum_(returns: torch.Tensor, counts: torch.Tensor, gamma: float) -> None:
+    """Scan scratch buffers in place using O(log T) rounds and O(B * T) total work.
+
+    A block with return R and n valid tokens maps a future return x to R + gamma**n * x.
+    Merging adjacent blocks composes their maps and adds their valid-token counts.
+    """
+    if returns.size(1) <= 1:
+        return
+
+    def discount(length: torch.Tensor) -> torch.Tensor:
+        # Taking the log before casting to the tensor dtype preserves discounts close to one.
+        return (length * math.log(gamma)).exp() if gamma > 0 else gamma**length
+
+    # Merge pairs at even positions. An unpaired last block already represents itself.
+    returns[:, :-1:2].addcmul_(discount(counts[:, :-1:2]), returns[:, 1::2])
+    counts[:, :-1:2].add_(counts[:, 1::2])
+    _discounted_suffix_sum_(returns[:, ::2], counts[:, ::2], gamma)
+
+    # Odd blocks still hold their original values. Append the next even suffix, if any.
+    returns[:, 1:-1:2].addcmul_(discount(counts[:, 1:-1:2]), returns[:, 2::2])
+
+
+def _masked_discounted_returns(rewards: torch.Tensor, response_mask: torch.Tensor, gamma: float) -> torch.Tensor:
+    """Skip observations without discounting the rewards that pass through them."""
+    ignored = response_mask == 0
+    returns = rewards.masked_fill(ignored, 0)
+    if gamma == 0.0:
+        return returns
+    if gamma == 1.0:
+        returns = returns.flip(-1).cumsum(-1).flip(-1)
+    else:
+        # Keep block counts and intermediate sums in at least float32.
+        dtype = torch.promote_types(rewards.dtype, torch.float32)
+        returns = returns.to(dtype)
+        _discounted_suffix_sum_(returns, response_mask.to(dtype, copy=True), gamma)
+        returns = returns.to(rewards.dtype)
+    return returns.masked_fill_(ignored, 0)
+
+
 @register_adv_est(AdvantageEstimator.REINFORCE_PLUS_PLUS)  # or simply: @register_adv_est("reinforce_plus_plus")
 def compute_reinforce_plus_plus_outcome_advantage(
     token_level_rewards: torch.Tensor, response_mask: torch.Tensor, config: Optional[AlgoConfig] = None, **kwargs
@@ -734,7 +774,7 @@ def compute_reinforce_plus_plus_outcome_advantage(
         token_level_rewards: `(torch.Tensor)`
             shape: (bs, response_length)
         response_mask: `(torch.Tensor)`
-            shape: (bs, response_length)
+            Binary mask of shape (bs, response_length). Only valid tokens advance the discount.
         config: (AlgoConfig) algorithm config
 
     Returns:
@@ -746,17 +786,7 @@ def compute_reinforce_plus_plus_outcome_advantage(
     assert config is not None
     gamma = config.gamma
     with torch.no_grad():
-        returns = torch.zeros_like(token_level_rewards)
-        running_return = 0
-
-        for t in reversed(range(token_level_rewards.shape[1])):
-            new_running_return = token_level_rewards[:, t] + gamma * running_return
-            # For valid tokens (mask=1): update returns and running_return.
-            # For observation tokens (mask=0): skip — carry running_return
-            # through unchanged so rewards propagate past observation spans.
-            returns[:, t] = new_running_return * response_mask[:, t]
-            running_return = new_running_return * response_mask[:, t] + running_return * (1 - response_mask[:, t])
-
+        returns = _masked_discounted_returns(token_level_rewards, response_mask, gamma)
         advantages = verl_F.masked_whiten(returns, response_mask)
         advantages = advantages * response_mask
 
