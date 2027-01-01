@@ -166,6 +166,78 @@ def _netdev_ipv4(ifname: str) -> Optional[str]:
     return None
 
 
+def _netdev_ipv6(ifname: str) -> Optional[str]:
+    """First usable global/ULA (non-link-local) IPv6 address of Linux interface ``ifname``, or None."""
+    try:
+        lines = Path("/proc/net/if_inet6").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 6 or parts[5] != ifname:
+            continue
+        hex_addr = parts[0]
+        if len(hex_addr) != 32:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(int(hex_addr, 16))
+        except ValueError:
+            continue
+        if not (addr.is_unspecified or addr.is_loopback or addr.is_link_local or addr.is_multicast):
+            return str(addr)
+    return None
+
+
+def _rdma_dev_netdevs(dev_port: str, root: str = IB_ROOT) -> list[str]:
+    """Return Linux netdev names associated with RDMA ``<dev>[:<port>]`` via sysfs."""
+    dev_name, port_name = dev_port.split(":", 1) if ":" in dev_port else (dev_port, "1")
+    root_path = Path(root)
+    names: list[str] = []
+
+    def _add(name: str) -> None:
+        clean = name.strip()
+        if clean and clean not in names:
+            names.append(clean)
+
+    net_dir = root_path / dev_name / "device" / "net"
+    if net_dir.is_dir():
+        for iface in sorted(net_dir.iterdir(), key=_natural):
+            _add(iface.name)
+
+    ndevs_dir = root_path / dev_name / "ports" / port_name / "gid_attrs" / "ndevs"
+    if ndevs_dir.is_dir():
+        for entry in sorted(ndevs_dir.iterdir(), key=_natural):
+            try:
+                _add(entry.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+
+    if root == IB_ROOT:
+        for iface in list(names):
+            net_sys = Path("/sys/class/net") / iface
+            master = net_sys / "master"
+            if master.exists():
+                try:
+                    _add(master.resolve().name)
+                except OSError:
+                    pass
+            if net_sys.is_dir():
+                for lower in sorted(net_sys.glob("lower_*"), key=_natural):
+                    try:
+                        _add(lower.resolve().name)
+                    except OSError:
+                        _add(lower.name[len("lower_") :])
+    return names
+
+
+def _rdma_dev_aliases(dev_port: str, root: str = IB_ROOT) -> set[str]:
+    """All identifiers (RDMA device/port and associated netdevs/bond members) for ``dev_port``."""
+    dev_name = dev_port.split(":", 1)[0]
+    aliases = {dev_port, dev_name}
+    aliases.update(_rdma_dev_netdevs(dev_port, root=root))
+    return aliases
+
+
 def rdma_device_ipv4(dev_port: str, root: str = IB_ROOT) -> Optional[str]:
     """First usable IPv4 address bound to RDMA device ``<dev>[:<port>]``, or None.
 
@@ -196,6 +268,42 @@ def rdma_device_ipv4(dev_port: str, root: str = IB_ROOT) -> Optional[str]:
             ip = _netdev_ipv4(iface.name)
             if ip:
                 return ip
+    return None
+
+
+def rdma_device_ip(dev_port: str, root: str = IB_ROOT) -> Optional[str]:
+    """First usable IPv4 or global/ULA IPv6 address bound to RDMA device ``<dev>[:<port>]``.
+
+    Prefers IPv4 (via :func:`rdma_device_ipv4`), then falls back to non-link-local IPv6 RoCE GIDs
+    or associated Linux netdev IPv6 addresses (for IPv6-only RoCE fabrics).
+    """
+    ipv4 = rdma_device_ipv4(dev_port, root=root)
+    if ipv4:
+        return ipv4
+
+    dev_name, port_name = dev_port.split(":", 1) if ":" in dev_port else (dev_port, "1")
+    root_path = Path(root)
+    gids = root_path / dev_name / "ports" / port_name / "gids"
+    for gid in sorted(gids.glob("*"), key=_natural) if gids.is_dir() else []:
+        try:
+            raw = gid.read_text().strip()
+        except OSError:
+            continue
+        if not raw or not (set(raw) - set("0:")):
+            continue
+        try:
+            addr = ipaddress.IPv6Address(raw)
+        except ValueError:
+            continue
+        if addr.ipv4_mapped is not None:
+            continue
+        if not (addr.is_unspecified or addr.is_loopback or addr.is_link_local or addr.is_multicast):
+            return str(addr)
+
+    for iface in _rdma_dev_netdevs(dev_port, root=root):
+        ipv6 = _netdev_ipv6(iface)
+        if ipv6:
+            return ipv6
     return None
 
 
@@ -406,6 +514,107 @@ def _npu_smi_chip_map() -> dict[int, tuple[int, int, bool]]:
 
 
 _npu_smi_chip_map.cache_clear = _npu_smi_chip_table.cache_clear  # type: ignore[attr-defined]
+
+
+_NPU_TOPO_NIC_TIER: dict[str, int] = {
+    "UB": 0,
+    "PIX": 1,
+    "PXB": 2,
+    "PHB": 3,
+    "SIO": 4,
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _npu_smi_topo_tables() -> tuple[dict[int, list[str]], dict[int, frozenset[int]]]:
+    """Parse ``npu-smi info -t topo`` into ``(npu_to_nics, npu_ub_peers)``.
+
+    * ``npu_to_nics`` maps ``npu_id`` to the closest-tier locally affine RDMA NICs
+      (``UB``, ``PIX``, ``PXB``, ``PHB``, ``SIO``; excluding cross-NUMA ``SYS`` and ``NA``).
+      This resolves UB-attached Host RoCE NIC affinity on Ascend 950 servers even when multiple
+      NICs share a PCIe root port or are listed by Linux netdev name.
+    * ``npu_ub_peers`` maps ``npu_id`` to other ``npu_id``s directly connected via ``UB``
+      (e.g. within each 4-NPU UB group on 16-NPU 4×4 servers, excluding PCIe-separated groups).
+    """
+    try:
+        res = subprocess.run(["npu-smi", "info", "-t", "topo"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}, {}
+    if res.returncode != 0:
+        return {}, {}
+
+    lines = res.stdout.splitlines()
+    nic_label_to_devs: dict[str, list[str]] = {}
+    for line in lines:
+        m = re.match(r"^\s*(NIC\d+)\s*:\s*(.*)$", line)
+        if m:
+            tokens = [tok.strip() for tok in m.group(2).split() if tok.strip()]
+            if tokens:
+                nic_label_to_devs[m.group(1)] = tokens
+
+    header_cols: list[str] = []
+    npu_to_nics: dict[int, list[str]] = {}
+    npu_ub_peers: dict[int, frozenset[int]] = {}
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        if not header_cols:
+            if any(p.startswith("NPU") for p in parts):
+                header_cols = parts
+            continue
+        m = re.match(r"^NPU(\d+)$", parts[0])
+        if not m:
+            continue
+        npu_id = int(m.group(1))
+        row_vals = parts[1:]
+        best_tier: Optional[int] = None
+        best_nics: list[str] = []
+        ub_peers: set[int] = set()
+        for col_name, rel in zip(header_cols, row_vals, strict=False):
+            rel_up = rel.upper()
+            rel_tokens = rel_up.split("&")
+            if col_name.startswith("NIC"):
+                tiers = [_NPU_TOPO_NIC_TIER[t] for t in rel_tokens if t in _NPU_TOPO_NIC_TIER]
+                if not tiers:
+                    continue
+                tier = min(tiers)
+                dev_names = nic_label_to_devs.get(col_name)
+                if not dev_names:
+                    continue
+                if best_tier is None or tier < best_tier:
+                    best_tier = tier
+                    best_nics = list(dict.fromkeys(dev_names))
+                elif tier == best_tier:
+                    for dev_name in dev_names:
+                        if dev_name not in best_nics:
+                            best_nics.append(dev_name)
+            elif "UB" in rel_tokens:
+                peer_m = re.match(r"^NPU(\d+)$", col_name)
+                if peer_m:
+                    peer_id = int(peer_m.group(1))
+                    if peer_id != npu_id:
+                        ub_peers.add(peer_id)
+        if best_nics:
+            npu_to_nics[npu_id] = best_nics
+        if ub_peers:
+            npu_ub_peers[npu_id] = frozenset(ub_peers)
+    return npu_to_nics, npu_ub_peers
+
+
+def _npu_smi_topo_nic_map() -> dict[int, list[str]]:
+    """Return ``{npu_id: [rdma_dev_name, ...]}`` for best-tier locally affine NICs."""
+    return _npu_smi_topo_tables()[0]
+
+
+def _npu_smi_topo_ub_peers() -> dict[int, frozenset[int]]:
+    """Return ``{npu_id: frozenset({peer_npu_id, ...})}`` for UB-connected peer NPUs."""
+    return _npu_smi_topo_tables()[1]
+
+
+_npu_smi_topo_nic_map.cache_clear = _npu_smi_topo_tables.cache_clear  # type: ignore[attr-defined]
+_npu_smi_topo_ub_peers.cache_clear = _npu_smi_topo_tables.cache_clear  # type: ignore[attr-defined]
 
 
 @functools.lru_cache(maxsize=32)
@@ -639,21 +848,42 @@ def _select_npu_roce_nic_and_ip(
     if nic_topo_path:
         topo_nic = _nic_name_from_topo_file(nic_topo_path, user_id)
         if topo_nic:
-            ip = rdma_device_ipv4(topo_nic, root=root)
+            ip = rdma_device_ip(topo_nic, root=root)
             if ip:
                 return topo_nic, ip
-            logger.warning("P2P: NIC %s from topo file %s has no usable IPv4 address", topo_nic, nic_topo_path)
+            logger.warning("P2P: NIC %s from topo file %s has no usable IP address", topo_nic, nic_topo_path)
 
     devices = local_rdma_devices(root, dev_root)
     if not devices:
         return None, None
-    ipv4_by_dev: dict[str, str] = {}
+    ip_by_dev: dict[str, str] = {}
     for dev_port in devices:
-        ip = rdma_device_ipv4(dev_port, root=root)
+        ip = rdma_device_ip(dev_port, root=root)
         if ip:
-            ipv4_by_dev[dev_port] = ip
-    if not ipv4_by_dev:
+            ip_by_dev[dev_port] = ip
+    if not ip_by_dev:
         return None, None
+
+    # Prefer explicit NPU-to-NIC affinity from `npu-smi info -t topo` on real hosts when no
+    # explicit PCIe BDF override is passed (e.g. UB-attached Host RoCE NICs on Ascend 950).
+    if root == IB_ROOT and dev_root == DEV_ROOT and npu_pci_bdf is None:
+        topo_map = _npu_smi_topo_nic_map()
+        lookup_id = phys_id if phys_id is not None else logic_id
+        if lookup_id is not None and lookup_id in topo_map:
+            preferred_names = set(topo_map[lookup_id])
+            topo_candidates = [
+                dev_port for dev_port in ip_by_dev if preferred_names & _rdma_dev_aliases(dev_port, root=root)
+            ]
+            if topo_candidates:
+                chosen = _select_from_devices(
+                    topo_candidates,
+                    root,
+                    pci_root=pci_root,
+                    pci_bdf=None,
+                    phys_rank=lookup_id,
+                )
+                if chosen is not None:
+                    return chosen, ip_by_dev[chosen]
 
     bdf = npu_pci_bdf
     if bdf is None and (device_id is not None or _active_npu_device() is not None):
@@ -665,7 +895,7 @@ def _select_npu_roce_nic_and_ip(
             user_id,
         )
     chosen = _select_from_devices(
-        list(ipv4_by_dev),
+        list(ip_by_dev),
         root,
         pci_root=pci_root,
         pci_bdf=bdf,
@@ -673,7 +903,7 @@ def _select_npu_roce_nic_and_ip(
     )
     if chosen is None:
         return None, None
-    return chosen, ipv4_by_dev[chosen]
+    return chosen, ip_by_dev[chosen]
 
 
 def resolve_npu_roce_ip(

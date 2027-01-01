@@ -56,6 +56,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -391,7 +392,7 @@ def build_config(args: argparse.Namespace) -> tuple[DictConfig, bool]:
     return config, multimodal
 
 
-def init_workers(config: DictConfig) -> tuple[AgentLoopManager, RayWorkerGroup, CheckpointEngineManager]:
+def init_workers(config: DictConfig) -> tuple[AgentLoopManager, RayWorkerGroup, CheckpointEngineManager, dict]:
     """Hybrid actor/rollout workers + agent loop, without reward model."""
     pool_id = "global_pool"
     resource_pool_manager = ResourcePoolManager(
@@ -428,8 +429,16 @@ def init_workers(config: DictConfig) -> tuple[AgentLoopManager, RayWorkerGroup, 
         rollout=RolloutPoolHandle(llm_server_manager, LLMServerManager.HYBRID_POOL),
     )
     checkpoint_manager.sleep_replicas()
-    checkpoint_manager.update_weights()
-    return agent_loop_manager, actor_rollout_wg, checkpoint_manager
+    t0 = time.perf_counter()
+    sync_metrics = checkpoint_manager.update_weights() or {}
+    sync_s = time.perf_counter() - t0
+    print(f"[timing] refit round 1 update_weights: {sync_s:.2f}s (metrics={sync_metrics})", flush=True)
+    return (
+        agent_loop_manager,
+        actor_rollout_wg,
+        checkpoint_manager,
+        {"sync_time_s": sync_s, "sync_metrics": sync_metrics},
+    )
 
 
 def compute_old_log_prob(actor_rollout_wg: RayWorkerGroup, batch: DataProto) -> DataProto:
@@ -493,7 +502,7 @@ def main() -> int:
                 }
             }
         )
-    agent_loop_manager, actor_rollout_wg, checkpoint_manager = init_workers(config)
+    agent_loop_manager, actor_rollout_wg, checkpoint_manager, first_sync = init_workers(config)
 
     raw_prompt_arr = np.empty(len(raw_prompts), dtype=object)
     raw_prompt_arr[:] = raw_prompts
@@ -509,7 +518,16 @@ def main() -> int:
     refit_runs = []
     for round_index in range(args.refit_rounds):
         if round_index:
-            checkpoint_manager.update_weights()
+            t0 = time.perf_counter()
+            sync_metrics = checkpoint_manager.update_weights() or {}
+            sync_s = time.perf_counter() - t0
+            print(
+                f"[timing] refit round {round_index + 1} update_weights: {sync_s:.2f}s (metrics={sync_metrics})",
+                flush=True,
+            )
+            round_sync = {"sync_time_s": sync_s, "sync_metrics": sync_metrics}
+        else:
+            round_sync = first_sync
         result = agent_loop_manager.generate_sequences(prompts=batch)
         checkpoint_manager.sleep_replicas()
         result.meta_info.pop("timing", None)
@@ -519,6 +537,9 @@ def main() -> int:
         result = result.union(compute_old_log_prob(actor_rollout_wg, result))
 
         metrics = compute_metrics(result)
+        metrics["sync_time_s"] = round_sync["sync_time_s"]
+        if round_sync["sync_metrics"]:
+            metrics["sync_metrics"] = round_sync["sync_metrics"]
         metrics["multimodal"] = multimodal
         if multimodal:
             mm_inputs = result.non_tensor_batch.get("multi_modal_inputs")

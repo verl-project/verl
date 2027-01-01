@@ -317,7 +317,7 @@ Backend resolution order in `P2PBackendRegistry.resolve(backend, vendor, default
 - **Device buffers**: allocate via `platform.alloc_p2p_device(nbytes)` and keep the returned tensor alive so it retains ownership of its dedicated NPU memory pool (needed for HCCS IPC registration).
 - **Host buffers**: allocate via `platform.alloc_pinned_host(nbytes)`, which defaults to pinned memory (`aclrtMallocHost`) on Atlas A2/A3 and plain `malloc` on Ascend 950. Override with `VERL_P2P_HOST_ALLOC=pinned|malloc`.
 - **Transport options**: default HCCS supports remote device buffers (and local Host to remote device on A3). On Atlas A2/A3, same-server remote Host transfers over RoCE require `HCCL_INTRA_ROCE_ENABLE=1` (and `HCCL_INTRA_PCIE_ENABLE=0` where required by HCCL) on both endpoints with reachable device RoCE links. On Atlas A3 supernodes, FabricMem can be enabled via `hixl_options={"EnableUseFabricMem": "1"}`.
-- **Ascend 950 Host RoCE**: on non-SuperPod Ascend 950 servers without UB topology files (e.g. Atlas 350 4P), when default `{"version":"1.3"}` initialization returns `PARAM_INVALID` (`103900`), `HixlEngine` automatically falls back to Host RoCE by selecting the PCIe/NUMA-affine RDMA NIC IPv4 (preferring the highest-rate active RoCE ports) and constructing `LocalCommRes` with `placement="host"`. Explicit configuration can also be supplied via `VERL_P2P_HIXL_OPTIONS`, `ASCEND_LOCAL_COMM_RES`, `ASCEND_GLOBAL_RESOURCE_CONFIG`, `VERL_P2P_HIXL_ROCE_IP`, or `VERL_P2P_HIXL_NIC_TOPO_PATH`.
+- **Ascend 950 Host RoCE**: on non-SuperPod Ascend 950 servers without UB topology files (e.g. Atlas 350 4P), when default `{"version":"1.3"}` initialization returns `PARAM_INVALID` (`103900`), `HixlEngine` automatically falls back to Host RoCE by selecting the affine RDMA NIC IP (IPv4 or global/ULA IPv6, preferring `npu-smi info -t topo` affinity then highest-rate PCIe/NUMA-nearest ports) and constructing `LocalCommRes` with `placement="host"`. On multi-rack / cross-SuperPod Ascend 950 clusters where local UB init succeeds but cross-rack UB links are unreachable, set `VERL_P2P_HIXL_ROCE_IP=auto` to bind each rank's affine Host RoCE NIC upfront (same-NPU and shared-NIC UB-connected pairs automatically use `torch_npu` IPC to avoid RoCE loopback). Explicit configuration can also be supplied via `VERL_P2P_HIXL_OPTIONS`, `ASCEND_LOCAL_COMM_RES`, `ASCEND_GLOBAL_RESOURCE_CONFIG`, `VERL_P2P_HIXL_ROCE_IP`, or `VERL_P2P_HIXL_NIC_TOPO_PATH`.
 
 ## Environment Variables
 
@@ -350,11 +350,13 @@ Backend resolution order in `P2PBackendRegistry.resolve(backend, vendor, default
 |---|---|---|
 | `VERL_P2P_CONNECT_TIMEOUT` | Lifecycle | Link connect/disconnect timeout in seconds (default: `60`) |
 | `VERL_P2P_HIXL_ORPHAN_DRAIN` | Lifecycle | Extra seconds to drain an abandoned request after timeout or cancellation (default: `5`) |
+| `VERL_P2P_HIXL_CONNECT_WORKERS` | Lifecycle | Worker thread count for concurrent `connect()` / IPC handshake calls (default: `16`) |
 | `VERL_P2P_HOST_ALLOC` | Memory | Override `PlatformNPU.alloc_pinned_host()` mode: `pinned` (`aclrtMallocHost`) or `malloc` (default: `pinned` on A2/A3, `malloc` on Ascend 950) |
 | `VERL_P2P_HIXL_OPTIONS` | Transport | JSON object of default options forwarded to `Hixl.initialize()` (overridden by explicit `hixl_options`) |
 | `ASCEND_LOCAL_COMM_RES` | Transport | Standard Ascend `LocalCommRes` JSON override (compatible with Mooncake and vLLM-Ascend) |
 | `ASCEND_GLOBAL_RESOURCE_CONFIG` | Transport | Standard Ascend `GlobalResourceConfig` JSON override (compatible with Mooncake and vLLM-Ascend) |
-| `VERL_P2P_HIXL_ROCE_IP` | Host RoCE | Explicit Host RoCE IPv4 used as `comm_id` when constructing `LocalCommRes` |
+| `VERL_P2P_HIXL_SAME_NPU_IPC` | Transport | Route same-physical-NPU cross-process device transfers (and Host-RoCE shared-NIC UB-connected pairs) over `torch_npu` IPC (default: `1`) |
+| `VERL_P2P_HIXL_ROCE_IP` | Host RoCE | Explicit Host RoCE IP (IPv4 or IPv6) used as `comm_id` in `LocalCommRes`, or `auto` to select each rank's affine RoCE NIC automatically |
 | `VERL_P2P_HIXL_NIC_TOPO_PATH` | Host RoCE | Path to a HIXL/Mooncake NIC topology JSON (`{"npu:<id>": [["<nic>"], []]}`) for Host RoCE NIC binding |
 | `VERL_P2P_HIXL_NET_INSTANCE_ID` | Host RoCE | `net_instance_id` used for auto-generated Host RoCE `LocalCommRes` (default: `cluster_0`) |
 | `HCCL_INTRA_ROCE_ENABLE` | Legacy RoCE | Set to `1` to enable intra-node RoCE on Atlas A2/A3 for Host memory transfers (CANN < 9.2 / non-`hixl_cs`) |
