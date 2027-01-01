@@ -499,6 +499,7 @@ def build_export_index(
     slot_cache: dict | None = None,
     *,
     raw_index: list[McoreParamExport] | None = None,
+    publish_all_replicas: bool = False,
 ) -> list[McoreExportRow]:
     """Enumerate every mcore parameter through the bridge's conversion tasks
     and precompute its probe + wire routing.
@@ -580,44 +581,84 @@ def build_export_index(
             # single WORLD merge group for every param: the wire master (global
             # rank 0) sits in every gather regardless of which stage owns the
             # param, so no relay hop is needed. Owner-stage ranks contribute
-            # their shard pieces; dp/cp replicas dedupe via ``contributes``
-            # (identical copies -- exactly one replica set ships).
+            # their shard pieces; when ``publish_all_replicas=False`` (delta_sync)
+            # dp/cp/edp replicas dedupe via ``contributes`` so only one replica
+            # set ships. When ``publish_all_replicas=True`` (sharded_p2p), every
+            # dp/cp/edp replica publishes in parallel so rollout readers spread
+            # uniformly across replicas with O(model_parallel_replica) peer degree
+            # (replicated non-TP weights stay on tp_rank == 0 per DP replica to
+            # preserve replica affinity without adding extra peer connections).
             if is_expert:
-                contributes = mpu.get_expert_data_parallel_rank() == 0
+                contributes = True if publish_all_replicas else (mpu.get_expert_data_parallel_rank() == 0)
             elif is_tp_sharded:
-                contributes = mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                contributes = (
+                    True
+                    if publish_all_replicas
+                    else (mpu.get_data_parallel_rank(with_context_parallel=True) == 0)
+                )
             else:
                 contributes = (
                     mpu.get_tensor_model_parallel_rank() == 0
-                    and mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                    if publish_all_replicas
+                    else (
+                        mpu.get_tensor_model_parallel_rank() == 0
+                        and mpu.get_data_parallel_rank(with_context_parallel=True) == 0
+                    )
                 )
-            spec = ShardSpec(full_shape=local_shape, place=0, gather_group=world, contributes=contributes)
-        elif is_expert:
-            # every rank holding a piece of this expert set contributes; the
-            # engine merges their probe entries over the joint etp x ep group.
-            # Expert-dp replicas (e.g. EP=1 under TP) hold identical copies: only
-            # one replica ships each param, round-robin to spread the send, and
-            # entries merge over WORLD (as under PP>1) so rank 0 sees them all.
             spec = ShardSpec(
                 full_shape=local_shape,
                 place=0,
-                gather_group=mpu.get_expert_tensor_and_model_parallel_group() if edp_world == 1 else world,
-                contributes=n_expert % edp_world == edp_rank,
+                gather_group=world,
+                contributes=contributes,
+                publish_all_replicas=publish_all_replicas,
+            )
+        elif is_expert:
+            # every rank holding a piece of this expert set contributes; the
+            # engine merges their probe entries over the joint etp x ep group.
+            # When ``publish_all_replicas=False``, expert-dp replicas ship
+            # round-robin over WORLD so rank 0 sees every expert once. When
+            # ``publish_all_replicas=True``, all expert-dp replicas publish in
+            # parallel and any gather fallback stays within the local etp x ep group.
+            spec = ShardSpec(
+                full_shape=local_shape,
+                place=0,
+                gather_group=(
+                    mpu.get_expert_tensor_and_model_parallel_group()
+                    if (edp_world == 1 or publish_all_replicas)
+                    else world
+                ),
+                contributes=True if publish_all_replicas else (n_expert % edp_world == edp_rank),
+                publish_all_replicas=publish_all_replicas,
             )
             n_expert += 1
         elif is_tp_sharded:
-            # dp/cp replicas hold identical copies: dp rank 0 ships (global rank
-            # 0's tp group, the one the engine consumes, is on dp rank 0)
+            # dp/cp replicas hold identical copies: single replica ships for
+            # delta_sync, while all dp/cp replicas publish in parallel for sharded_p2p.
             spec = ShardSpec(
                 full_shape=local_shape,
                 place=0,
                 gather_group=tp_group,
-                contributes=mpu.get_data_parallel_rank(with_context_parallel=True) == 0,
+                contributes=(
+                    True
+                    if publish_all_replicas
+                    else (mpu.get_data_parallel_rank(with_context_parallel=True) == 0)
+                ),
+                publish_all_replicas=publish_all_replicas,
             )
         else:
-            # replicated: engine's pg=None path (rank 0 consumes its own entry
-            # directly, replicas stay in lockstep via zero counts).
-            spec = ShardSpec(full_shape=local_shape)
+            # replicated across TP and DP/CP: for sharded_p2p publish once per
+            # DP/CP replica (tp_rank == 0) to preserve replica affinity; for
+            # delta_sync keep rank 0 direct.
+            if publish_all_replicas:
+                spec = ShardSpec(
+                    full_shape=local_shape,
+                    place=0,
+                    gather_group=None,
+                    contributes=mpu.get_tensor_model_parallel_rank() == 0,
+                    publish_all_replicas=True,
+                )
+            else:
+                spec = ShardSpec(full_shape=local_shape)
 
         grouped_export: Optional[_GroupedExportMeta] = None
         if getattr(mapping, "is_grouped_export", False):
