@@ -128,12 +128,14 @@ class ResponseTopKBuffer:
 
     __slots__ = ("_complete", "_ids", "_length", "_log_probs", "_width")
 
-    def __init__(self) -> None:
+    def __init__(self, width: int | None = None) -> None:
+        if width is not None and width <= 0:
+            raise ValueError("sampler top-k width must be positive")
         self._ids: list[np.ndarray] = []
         self._log_probs: list[np.ndarray] = []
         self._complete: list[np.ndarray] = []
         self._length = 0
-        self._width: int | None = None
+        self._width = width
 
     def __len__(self) -> int:
         return self._length

@@ -492,6 +492,49 @@ def test_tool_agent_loop_multi_turn_truncation_and_early_tool_termination():
     assert fields_trunc["rollout_support_complete"].tolist() == [True, True, True, False, True, True, True, True]
 
 
+@pytest.mark.parametrize("requested_k", [2, 0])
+def test_tool_agent_loop_rejects_missing_first_turn_heads_before_truncation(requested_k):
+    # Turn 2 alone fills the budget, so comparing only truncated lengths would silently
+    # attach its heads to turn 1 and the tool tokens. Also cover unsolicited late heads.
+    first = TokenOutput(token_ids=[10, 11], log_probs=[-0.2, -0.2])
+    second = TokenOutput(
+        token_ids=[20, 21, 22, 23, 24],
+        log_probs=[-0.2] * 5,
+        extra_fields={
+            "response_topk_ids": [[token, 1] for token in range(20, 25)],
+            "response_topk_log_probs": [[-0.2, -1.8]] * 5,
+        },
+    )
+    loop = _make_fake_tool_loop([first, second], response_length=5, tool_tokens=[28, 29])
+    expected_error = "assistant top-k heads are required" if requested_k else "before truncation"
+    with pytest.raises(ValueError, match=expected_error):
+        asyncio.run(
+            loop.run(
+                sampling_params={"topk_log_probs": requested_k},
+                raw_prompt=[{"role": "user", "content": "hi"}],
+            )
+        )
+
+
+@pytest.mark.parametrize("requested_k", [2, 0])
+def test_tool_agent_loop_empty_response_keeps_prompt_separate(requested_k):
+    loop = _make_fake_tool_loop([TokenOutput(token_ids=[], log_probs=[])])
+    loop.max_assistant_turns = 1
+    output = asyncio.run(
+        loop.run(
+            sampling_params={"topk_log_probs": requested_k},
+            raw_prompt=[{"role": "user", "content": "hi"}],
+        )
+    )
+    assert output.prompt_ids == [1, 2, 3]
+    assert output.response_ids == output.response_mask == []
+    fields = output.as_dict()
+    if requested_k:
+        assert fields["rollout_topk_ids"].shape == (3, requested_k)
+    else:
+        assert "rollout_topk_ids" not in fields
+
+
 def test_single_turn_agent_loop_aligns_and_truncates_topk():
     loop = object.__new__(SingleTurnAgentLoop)
     loop.prompt_length = 8
@@ -595,10 +638,10 @@ def test_score_centering_ppo_loss_masks_tool_response_tokens(loss_type: str):
         torch.manual_seed(0)
         logits = torch.randn(1, seq_len, vocab_size, dtype=torch.float32, requires_grad=True)
         shifted_logits = logits.clone()
-        # Perturb logits at the two tool-response prediction rows (indices prompt_len-1 + 2, prompt_len-1 + 3)
+        # Change one dummy-head logit per tool row. A shift over the whole vocabulary cancels in softmax.
         tool_row_start = prompt_len - 1 + 2
         with torch.no_grad():
-            shifted_logits[0, tool_row_start : tool_row_start + 2] += tool_logits_shift
+            shifted_logits[0, tool_row_start : tool_row_start + 2, 0] += tool_logits_shift
         shifted_logits = shifted_logits.detach().requires_grad_(True)
 
         data = TensorDict(
@@ -673,4 +716,5 @@ def test_score_centering_ppo_loss_masks_tool_response_tokens(loss_type: str):
     # Gradient at tool-response prediction rows must be strictly zero
     tool_row_start = prompt_len - 1 + 2
     assert torch.all(grad_a[0, tool_row_start : tool_row_start + 2] == 0)
+    torch.testing.assert_close(grad_a, grad_b, atol=1e-6, rtol=0)
     assert resp_len == 6

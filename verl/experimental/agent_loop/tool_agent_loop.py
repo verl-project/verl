@@ -91,7 +91,7 @@ class AgentData:
         self.response_ids: list[int] = []
         self.response_mask: list[int] = []
         self.response_logprobs: list[float] = []
-        # Sampler top-k heads for the response side, None until a provider returns them.
+        # Track sampler heads only when requested or returned by the provider.
         self.response_topk: Optional[ResponseTopKBuffer] = None
         self.turn_scores: list[float] = []
         self.tool_rewards: list[float] = []
@@ -168,6 +168,11 @@ class ToolAgentLoop(AgentLoopBase):
             tools_kwargs=tools_kwargs,
         )
 
+        # Validation and greedy requests can omit top-k even when training uses it.
+        # Start before the first generation so a missing first turn cannot go unnoticed.
+        if sampling_params.get("topk_log_probs"):
+            agent_data.response_topk = ResponseTopKBuffer(width=sampling_params["topk_log_probs"])
+
         # Per-sample tool selection: filter global tools by extra_info.tool_selection
         extra_info = kwargs.get("extra_info", {}) or {}
         tool_selection = extra_info.get("tool_selection")
@@ -195,8 +200,9 @@ class ToolAgentLoop(AgentLoopBase):
                 state = AgentState.TERMINATED
 
         # Finalize output
-        response_ids = agent_data.prompt_ids[-len(agent_data.response_mask) :]
-        prompt_ids = agent_data.prompt_ids[: len(agent_data.prompt_ids) - len(agent_data.response_mask)]
+        prompt_length = len(agent_data.prompt_ids) - len(agent_data.response_mask)
+        prompt_ids = agent_data.prompt_ids[:prompt_length]
+        response_ids = agent_data.prompt_ids[prompt_length:]
         multi_modal_data = {}
         if agent_data.image_data is not None:
             multi_modal_data["images"] = agent_data.image_data
@@ -207,6 +213,12 @@ class ToolAgentLoop(AgentLoopBase):
 
         extra_fields = dict(agent_data.extra_fields)
         if agent_data.response_topk is not None:
+            # Truncating both streams first could hide missing heads from earlier turns.
+            if len(agent_data.response_topk) != len(agent_data.response_mask):
+                raise ValueError(
+                    f"sampler top-k heads cover {len(agent_data.response_topk)} tokens, "
+                    f"but the response mask has {len(agent_data.response_mask)} before truncation."
+                )
             (
                 extra_fields["response_topk_ids"],
                 extra_fields["response_topk_log_probs"],
@@ -308,7 +320,7 @@ class ToolAgentLoop(AgentLoopBase):
             agent_data.response_logprobs if (agent_data.response_logprobs or output.log_probs) else None,
             assistant_logprobs=output.log_probs if output.log_probs else None,
         )
-        if turn_topk_ids is not None and agent_data.response_topk is None:
+        if agent_data.response_topk is None and (turn_topk_ids is not None or turn_topk_log_probs is not None):
             agent_data.response_topk = ResponseTopKBuffer()
         if agent_data.response_topk is not None:
             agent_data.response_topk.apply(
