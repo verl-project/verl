@@ -171,6 +171,7 @@ def _construct_trainer(
     *,
     enable_switch: bool = True,
     disaggregation: bool = False,
+    elasticity: dict | None = None,
 ):
     config = OmegaConf.create(
         {
@@ -200,6 +201,9 @@ def _construct_trainer(
             "reward": {"reward_model": {"enable": False}},
         }
     )
+
+    if elasticity is not None:
+        config.trainer.v1.separate_async.elasticity = elasticity
 
     def mock_base_init(trainer, trainer_config):
         trainer.config = trainer_config
@@ -1191,3 +1195,20 @@ def test_cached_replay_reclaims_engine_without_waiting(monkeypatch):
     trainer._wait_for_sampleable = lambda *args: pytest.fail("cached replay must not wait for live groups")
     assert trainer._wait_for_sampleable_and_switch() == {}
     assert trainer.current_mode == HybridEngineMode.TRAINER
+
+
+def test_separate_async_init_elasticity_off_allocates_zero_state(monkeypatch):
+    trainer = _construct_trainer(monkeypatch, enable_switch=False, elasticity={"mode": "off"})
+    assert not trainer._elasticity_enabled
+    assert not any("elasticity" in key for key in vars(trainer))
+    assert "_balanced_batches" not in vars(trainer) and "on_validate_end" not in vars(trainer)
+
+
+def test_separate_async_init_rejects_elasticity_step_switch_overlap(monkeypatch):
+    with pytest.raises(ValueError, match="enable_switch overlaps"):
+        _construct_trainer(monkeypatch, elasticity={"mode": "shadow"})
+
+
+def test_separate_async_init_rejects_replica_minimums_exceeding_gpus(monkeypatch):
+    with pytest.raises(ValueError, match="minimums exceed total_gpus=16"):
+        _construct_trainer(monkeypatch, enable_switch=False, elasticity={"mode": "shadow", "min_train_replicas": 2})

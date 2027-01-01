@@ -1005,6 +1005,18 @@ trainer:
         switch_threshold_step_down: 0.03
         switch_threshold_release_steps: 2
         switch_cost_window_size: 3
+      elasticity:
+        _target_: verl.trainer.config.ElasticityConfig
+        mode: 'off'
+        min_train_replicas: 1
+        max_train_replicas: null
+        min_rollout_replicas: 1
+        max_rollout_replicas: null
+        eligible_devices: null
+        protected_devices: []
+        max_observation_age_seconds: 30.0
+        shadow_log_decisions: true
+        shadow_log_path: null
     sampler:
       max_off_policy_threshold: 8
       max_off_policy_strategy: drop

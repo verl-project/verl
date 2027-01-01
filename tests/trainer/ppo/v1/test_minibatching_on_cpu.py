@@ -26,6 +26,7 @@ from transfer_queue import KVBatchMeta
 
 from verl.trainer.ppo.padding_utils import construct_minimal_padding_template
 from verl.trainer.ppo.utils import validate_minibatching_config
+from verl.trainer.ppo.v1.elasticity import AllocationTopology, check_target_batch_constraints
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.utils.config import validate_config
 from verl.utils.logger.metric import Metric
@@ -476,6 +477,19 @@ def test_dynamic_trajectory_vpp_preserves_fixed_window_size(stub_padding):
     config.actor_rollout_ref.actor.ppo_mini_batch_size = 1
     with pytest.raises(ValueError, match="at least 4"), _dispatch(trainer, _batch(["row"])):
         pytest.fail("an undersized window cannot be dispatched")
+
+
+@pytest.mark.parametrize(("shuffle", "group", "allowed"), [(True, 4, False), (False, 4, True), (True, 2, True)])
+def test_fixed_sample_elasticity_matches_actor_dispatch(stub_padding, shuffle, group, allowed):
+    trainer = _trainer(_minibatching_config(shuffle=shuffle))
+    trainer.global_steps = 5
+    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(4)
+    batch = _batch([f"p{i}_0_{j}" for i in range(4) for j in range(2)])
+    batch.extra_info["force_group_size"] = group
+    topo = AllocationTopology(8, 2, 1, 1, 6, 2, 8, 4, 2, "fixed_sample", force_group_size=group, shuffle=shuffle)
+    assert check_target_batch_constraints(topo, 2) is allowed
+    with nullcontext() if allowed else pytest.raises(ValueError, match="split force_group_size"):
+        assert list(_batches(trainer, batch))
 
 
 def test_atomic_row_groups_are_not_split(stub_padding):
