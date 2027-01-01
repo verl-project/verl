@@ -392,6 +392,26 @@ CONFIG = {
             321470349705216 / 1e12,
         ),
     },
+    "glm4v": {
+        "config": {  # zai-org/GLM-4.1V-9B-Thinking
+            "model_type": "glm4v",
+            "text_config": {
+                "vocab_size": 151552,
+                "hidden_size": 4096,
+                "intermediate_size": 13696,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2,
+            },
+        },
+        "batch_seqlens_tuple": ([512, 1024, 2048], [4096, 4096, 4096]),
+        # 6*(vocab*hidden*2+layer*(hidden*(q+k+v+o)+hidden*inter*3))*token_sum + 6*sum(seqlen^2)*layer*hidden
+        # 6*(151552*4096*2+40*(4096*(4096+256+256+4096)+4096*13696*3))*(512+1024+2048)
+        #   + 6*(512*512+1024*1024+2048*2048)*40*4096
+        # 6*(151552*4096*2+40*(4096*(4096+256+256+4096)+4096*13696*3))*(4096+4096+4096)
+        #   + 6*(4096*4096+4096*4096+4096*4096)*40*4096
+        "expected_flops_tuple": (207537114710016 / 1e12, 742479586394112 / 1e12),
+    },
     "qwen3_vl": {
         "config": {  # Qwen/Qwen3-VL-8B
             "model_type": "qwen3_vl",
@@ -539,6 +559,7 @@ CONFIG = {
         "gpt_oss",
         "qwen3_5",
         "qwen3_5_moe",
+        "glm4v",
         "qwen3_vl",
         "qwen3_vl_moe",
     ],
