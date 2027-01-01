@@ -18,13 +18,13 @@ from __future__ import annotations
 import pytest
 import torch
 
-from verl.workers.engine.hf_moe import expand_fused_moe_entry
 from verl.workers.engine.hf_shard import (
     HFShardMeta,
     ShardSpecHFShardSource,
     dense_box,
 )
 from verl.workers.engine.spec import BlockPlacement, IndexedPlacement, ShardSpec, index_runs_1d
+from verl.workers.utils.hf_moe import expand_fused_moe_entry
 
 # ---------------------------------------------------------------------------
 # hf_moe tests

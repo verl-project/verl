@@ -18,9 +18,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.workers.engine.hf_moe import expand_fused_moe_entry
 from verl.workers.engine.megatron.utils import delta_export as de
 from verl.workers.engine.spec import ShardSpec
+from verl.workers.utils.hf_moe import expand_fused_moe_entry
 
 BF16 = torch.bfloat16
 PREFIX = "model.layers.0.mlp.experts."
@@ -242,7 +242,6 @@ def test_build_export_index_publish_all_replicas_pp1_and_pp2(monkeypatch, pp_wor
 
     tp_group = object()
     etmp_group = object()
-    world_group = object()
 
     state = {"dp_rank": 0, "edp_rank": 0, "tp_rank": 0, "pp_rank": 0}
     fake_mpu = types.ModuleType("megatron.core.parallel_state")
@@ -341,4 +340,3 @@ def test_build_export_index_publish_all_replicas_pp1_and_pp2(monkeypatch, pp_wor
             r.megatron_name: r for r in de.build_export_index(bridge_other, None, {}, publish_all_replicas=True)
         }
         assert all(r.spec.contributes is False for r in rows_non_owner.values())
-
