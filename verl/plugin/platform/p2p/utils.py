@@ -458,13 +458,28 @@ def _nvml_physical_index(pci_bdf: str) -> Optional[int]:
         return None
 
 
-@functools.lru_cache(maxsize=1)
+_NPU_SMI_TIMEOUT_S = 30.0
+_NPU_SMI_TOPO_TIMEOUT_S = 60.0
+_npu_smi_chip_cache: Optional[tuple[str, dict[int, tuple[int, int, bool]]]] = None
+_npu_smi_topo_cache: Optional[tuple[dict[int, list[str]], dict[int, frozenset[int]]]] = None
+_npu_pci_bdf_cache: dict[tuple[Optional[int], Optional[int]], Optional[str]] = {}
+
+
 def _npu_smi_chip_table() -> tuple[str, dict[int, tuple[int, int, bool]]]:
     """Parse ``npu-smi info -m`` into ``(id_kind, {id: (card_id, chip_id, is_multi_chip)})``."""
+    global _npu_smi_chip_cache
+    if _npu_smi_chip_cache is not None:
+        return _npu_smi_chip_cache
     try:
-        res = subprocess.run(["npu-smi", "info", "-m"], capture_output=True, text=True, timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError):
+        res = subprocess.run(
+            ["npu-smi", "info", "-m"], capture_output=True, text=True, timeout=_NPU_SMI_TIMEOUT_S, check=False
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("P2P: `npu-smi info -m` timed out after %.0fs; skipping cache", _NPU_SMI_TIMEOUT_S)
         return "card", {}
+    except (OSError, subprocess.SubprocessError):
+        _npu_smi_chip_cache = ("card", {})
+        return _npu_smi_chip_cache
     if res.returncode != 0:
         return "card", {}
     lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
@@ -505,7 +520,20 @@ def _npu_smi_chip_table() -> tuple[str, dict[int, tuple[int, int, bool]]]:
             row_id = card_id
         entries.append((row_id, card_id, chip_id))
         chips_per_card[card_id] = chips_per_card.get(card_id, 0) + 1
-    return id_kind, {row_id: (card_id, chip_id, chips_per_card[card_id] > 1) for row_id, card_id, chip_id in entries}
+    result = (
+        id_kind,
+        {row_id: (card_id, chip_id, chips_per_card[card_id] > 1) for row_id, card_id, chip_id in entries},
+    )
+    _npu_smi_chip_cache = result
+    return result
+
+
+def _clear_npu_smi_chip_cache() -> None:
+    global _npu_smi_chip_cache
+    _npu_smi_chip_cache = None
+
+
+_npu_smi_chip_table.cache_clear = _clear_npu_smi_chip_cache  # type: ignore[attr-defined]
 
 
 def _npu_smi_chip_map() -> dict[int, tuple[int, int, bool]]:
@@ -513,7 +541,7 @@ def _npu_smi_chip_map() -> dict[int, tuple[int, int, bool]]:
     return _npu_smi_chip_table()[1]
 
 
-_npu_smi_chip_map.cache_clear = _npu_smi_chip_table.cache_clear  # type: ignore[attr-defined]
+_npu_smi_chip_map.cache_clear = _clear_npu_smi_chip_cache  # type: ignore[attr-defined]
 
 
 _NPU_TOPO_NIC_TIER: dict[str, int] = {
@@ -525,7 +553,6 @@ _NPU_TOPO_NIC_TIER: dict[str, int] = {
 }
 
 
-@functools.lru_cache(maxsize=1)
 def _npu_smi_topo_tables() -> tuple[dict[int, list[str]], dict[int, frozenset[int]]]:
     """Parse ``npu-smi info -t topo`` into ``(npu_to_nics, npu_ub_peers)``.
 
@@ -534,12 +561,25 @@ def _npu_smi_topo_tables() -> tuple[dict[int, list[str]], dict[int, frozenset[in
       This resolves UB-attached Host RoCE NIC affinity on Ascend 950 servers even when multiple
       NICs share a PCIe root port or are listed by Linux netdev name.
     * ``npu_ub_peers`` maps ``npu_id`` to other ``npu_id``s directly connected via ``UB``
-      (e.g. within each 4-NPU UB group on 16-NPU 4×4 servers, excluding PCIe-separated groups).
+      (within the same UB-connected peer group, excluding PCIe-separated groups).
     """
+    global _npu_smi_topo_cache
+    if _npu_smi_topo_cache is not None:
+        return _npu_smi_topo_cache
     try:
-        res = subprocess.run(["npu-smi", "info", "-t", "topo"], capture_output=True, text=True, timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError):
+        res = subprocess.run(
+            ["npu-smi", "info", "-t", "topo"],
+            capture_output=True,
+            text=True,
+            timeout=_NPU_SMI_TOPO_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("P2P: `npu-smi info -t topo` timed out after %.0fs; skipping cache", _NPU_SMI_TOPO_TIMEOUT_S)
         return {}, {}
+    except (OSError, subprocess.SubprocessError):
+        _npu_smi_topo_cache = ({}, {})
+        return _npu_smi_topo_cache
     if res.returncode != 0:
         return {}, {}
 
@@ -600,7 +640,17 @@ def _npu_smi_topo_tables() -> tuple[dict[int, list[str]], dict[int, frozenset[in
             npu_to_nics[npu_id] = best_nics
         if ub_peers:
             npu_ub_peers[npu_id] = frozenset(ub_peers)
-    return npu_to_nics, npu_ub_peers
+    result = (npu_to_nics, npu_ub_peers)
+    _npu_smi_topo_cache = result
+    return result
+
+
+def _clear_npu_smi_topo_cache() -> None:
+    global _npu_smi_topo_cache
+    _npu_smi_topo_cache = None
+
+
+_npu_smi_topo_tables.cache_clear = _clear_npu_smi_topo_cache  # type: ignore[attr-defined]
 
 
 def _npu_smi_topo_nic_map() -> dict[int, list[str]]:
@@ -613,13 +663,15 @@ def _npu_smi_topo_ub_peers() -> dict[int, frozenset[int]]:
     return _npu_smi_topo_tables()[1]
 
 
-_npu_smi_topo_nic_map.cache_clear = _npu_smi_topo_tables.cache_clear  # type: ignore[attr-defined]
-_npu_smi_topo_ub_peers.cache_clear = _npu_smi_topo_tables.cache_clear  # type: ignore[attr-defined]
+_npu_smi_topo_nic_map.cache_clear = _clear_npu_smi_topo_cache  # type: ignore[attr-defined]
+_npu_smi_topo_ub_peers.cache_clear = _clear_npu_smi_topo_cache  # type: ignore[attr-defined]
 
 
-@functools.lru_cache(maxsize=32)
 def _npu_pci_bdf_for_id(phys_npu_id: Optional[int], logic_npu_id: Optional[int] = None) -> Optional[str]:
     """PCIe BDF (``dddd:bb:dd.f``) of Ascend NPU ``(phys_npu_id, logic_npu_id)`` via ``npu-smi``, or None."""
+    cache_key = (phys_npu_id, logic_npu_id)
+    if cache_key in _npu_pci_bdf_cache:
+        return _npu_pci_bdf_cache[cache_key]
     id_kind, chip_map = _npu_smi_chip_table()
     if not chip_map:
         return None
@@ -633,9 +685,14 @@ def _npu_pci_bdf_for_id(phys_npu_id: Optional[int], logic_npu_id: Optional[int] 
         cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id), "-c", str(chip_id)])
     cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id)])
 
+    timed_out = False
     for cmd in cmds:
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=_NPU_SMI_TIMEOUT_S, check=False)
+        except subprocess.TimeoutExpired:
+            logger.warning("P2P: `%s` timed out after %.0fs; skipping cache", " ".join(cmd), _NPU_SMI_TIMEOUT_S)
+            timed_out = True
+            break
         except (OSError, subprocess.SubprocessError):
             return None
         if res.returncode != 0:
@@ -644,8 +701,18 @@ def _npu_pci_bdf_for_id(phys_npu_id: Optional[int], logic_npu_id: Optional[int] 
             if "PCIe Bus Info" in line:
                 bdf = line.split()[-1].strip().lower()
                 if _PCI_BDF_RE.match(bdf):
+                    _npu_pci_bdf_cache[cache_key] = bdf
                     return bdf
+    if not timed_out:
+        _npu_pci_bdf_cache[cache_key] = None
     return None
+
+
+def _clear_npu_pci_bdf_cache() -> None:
+    _npu_pci_bdf_cache.clear()
+
+
+_npu_pci_bdf_for_id.cache_clear = _clear_npu_pci_bdf_cache  # type: ignore[attr-defined]
 
 
 def _current_gpu_pci_bdf() -> Optional[str]:
@@ -692,7 +759,9 @@ def _common_pci_depth(a: Path, b: Path) -> int:
     return depth
 
 
-def _nearest_rdma_devices(devices: list[str], root: Path, gpu_bdf: str, pci_root: Path) -> list[str]:
+def _nearest_rdma_devices(
+    devices: list[str], root: Path, gpu_bdf: str, pci_root: Path, *, min_pci_depth: int = 0
+) -> list[str]:
     """Subset of ``devices`` closest in PCIe / NUMA topology to ``gpu_bdf``, or ``[]`` if unknown."""
     gpu_link = pci_root / gpu_bdf
     if not gpu_link.exists():
@@ -719,7 +788,7 @@ def _nearest_rdma_devices(devices: list[str], root: Path, gpu_bdf: str, pci_root
     if not scored:
         return []
     best_score = max(score for score, _ in scored)
-    if best_score[:2] == (0, 0):
+    if best_score[0] < min_pci_depth or best_score[:2] == (0, 0):
         return []
     return [dev_port for score, dev_port in scored if score == best_score]
 
@@ -888,6 +957,35 @@ def _select_npu_roce_nic_and_ip(
     bdf = npu_pci_bdf
     if bdf is None and (device_id is not None or _active_npu_device() is not None):
         bdf = _npu_pci_bdf_for_id(phys_id, logic_id)
+
+    # When an NPU has no RoCE NIC directly under its own PCIe switch, inherit direct PCIe-shared
+    # NIC(s) from its UB-connected peer NPUs before falling back to whole-NUMA round-robin.
+    if root == IB_ROOT and dev_root == DEV_ROOT and npu_pci_bdf is None:
+        lookup_id = phys_id if phys_id is not None else logic_id
+        dev_list = list(ip_by_dev)
+        root_path = Path(root)
+        pci_path = Path(pci_root)
+        has_direct_pci_nic = bool(bdf and _nearest_rdma_devices(dev_list, root_path, bdf, pci_path, min_pci_depth=1))
+        if not has_direct_pci_nic and lookup_id is not None:
+            ub_peers = _npu_smi_topo_ub_peers().get(lookup_id, ())
+            peer_nic_set: set[str] = set()
+            for peer_id in sorted(ub_peers):
+                peer_bdf = _npu_pci_bdf_for_id(peer_id, peer_id)
+                if not peer_bdf:
+                    continue
+                peer_nic_set.update(_nearest_rdma_devices(dev_list, root_path, peer_bdf, pci_path, min_pci_depth=1))
+            if peer_nic_set:
+                ub_group_nics = [d for d in dev_list if d in peer_nic_set]
+                chosen = _select_from_devices(
+                    ub_group_nics,
+                    root,
+                    pci_root=pci_root,
+                    pci_bdf=None,
+                    phys_rank=lookup_id,
+                )
+                if chosen is not None:
+                    return chosen, ip_by_dev[chosen]
+
     if bdf is None and phys_id is None:
         logger.warning(
             "P2P: NPU physical ID and PCIe topology are unresolved; using user ordinal %d only for NIC balancing. "
