@@ -1821,16 +1821,31 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         sparse_update = checkpoint_backend == "vllm_sparse_nccl" or (
             isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
         )
-        speculative_config = vllm_engine_kwargs.get("speculative_config")
-        if extract_speculative_method(speculative_config) is None:
-            speculative_config = vllm_engine_kwargs.get("speculative-config")
+        # Inspect all non-empty speculative_config / speculative-config aliases fail-closed:
+        # if conflicting spellings are both present and either is stateful/unknown, clamp to 1.
+        spec_configs = [
+            vllm_engine_kwargs[k]
+            for k in ("speculative_config", "speculative-config")
+            if k in vllm_engine_kwargs and extract_speculative_method(vllm_engine_kwargs[k]) is not None
+        ]
         lora_resync_base = bool(self.model_config.lora.get("resync_base", False)) if self.lora_as_adapter else False
-        return resolve_speculative_sleep_level(
-            mtp_rollout_enabled=mtp_rollout_enabled,
-            speculative_config=speculative_config,
-            sparse_update=sparse_update,
-            lora_as_adapter=bool(self.lora_as_adapter),
-            lora_resync_base=lora_resync_base,
+        if not spec_configs:
+            return resolve_speculative_sleep_level(
+                mtp_rollout_enabled=mtp_rollout_enabled,
+                speculative_config=None,
+                sparse_update=sparse_update,
+                lora_as_adapter=bool(self.lora_as_adapter),
+                lora_resync_base=lora_resync_base,
+            )
+        return min(
+            resolve_speculative_sleep_level(
+                mtp_rollout_enabled=mtp_rollout_enabled,
+                speculative_config=cfg,
+                sparse_update=sparse_update,
+                lora_as_adapter=bool(self.lora_as_adapter),
+                lora_resync_base=lora_resync_base,
+            )
+            for cfg in spec_configs
         )
 
     def _preprocess_sampling_params(self, sampling_params: dict[str, Any]) -> None:

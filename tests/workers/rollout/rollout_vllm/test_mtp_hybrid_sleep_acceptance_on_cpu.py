@@ -134,6 +134,8 @@ def test_kv_cache_release_keeps_adapter_weights_with_resync_base(monkeypatch):
         ({"speculative-config": {"method": "eagle", "model": "draft"}}, {}, 1),
         ({"speculative_config": "", "speculative-config": {"method": "eagle"}}, {}, 1),
         ({"speculative_config": {}, "speculative-config": {"method": "eagle"}}, {}, 1),
+        ({"speculative_config": {"method": "suffix"}, "speculative-config": {"method": "eagle"}}, {}, 1),
+        ({"speculative_config": {"method": "eagle"}, "speculative-config": {"method": "suffix"}}, {}, 1),
         ({"speculative_config": {"model": "draft-ckpt", "num_speculative_tokens": 4}}, {}, 1),
         ({"speculative_config": {"method": "suffix", "suffix_decoding_max_tree_depth": 24}}, {}, 2),
         ({"speculative_config": '{"method": "ngram", "num_speculative_tokens": 3}'}, {}, 2),

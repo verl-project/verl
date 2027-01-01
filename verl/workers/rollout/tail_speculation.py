@@ -221,6 +221,7 @@ class TailSpeculationDecision:
     verify_tokens: int
     graph_bucket: int | None
     reason: str
+    probe_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -269,6 +270,8 @@ class AcceptanceCircuitBreaker:
         self._state: str = "closed"
         self._cooldown_remaining: int = 0
         self._probe_in_flight: bool = False
+        self._active_probe_id: int | None = None
+        self._next_probe_id: int = 1
         self._trip_count: int = 0
 
     @property
@@ -280,6 +283,11 @@ class AcceptanceCircuitBreaker:
     def probe_in_flight(self) -> bool:
         """Whether a single half-open recovery probe is currently in flight."""
         return self._probe_in_flight
+
+    @property
+    def active_probe_id(self) -> int | None:
+        """Identifier of the currently in-flight half-open probe, or ``None``."""
+        return self._active_probe_id if self._probe_in_flight else None
 
     @property
     def trip_count(self) -> int:
@@ -304,6 +312,11 @@ class AcceptanceCircuitBreaker:
             return None
         return self.rolling_accepted / float(total_p)
 
+    def _start_probe(self) -> None:
+        self._probe_in_flight = True
+        self._active_probe_id = self._next_probe_id
+        self._next_probe_id += 1
+
     def allow_speculation(self) -> bool:
         """Return whether speculation is permitted on a speculative-eligible step."""
         if self._state == "closed":
@@ -311,28 +324,31 @@ class AcceptanceCircuitBreaker:
         if self._state == "half_open":
             if self._probe_in_flight:
                 return False
-            self._probe_in_flight = True
+            self._start_probe()
             return True
         if self._cooldown_remaining > 0:
             self._cooldown_remaining -= 1
             return False
         self._state = "half_open"
-        self._probe_in_flight = True
+        self._start_probe()
         return True
 
-    def release_unobserved_probe(self) -> None:
+    def release_unobserved_probe(self, *, probe_id: int | None = None) -> None:
         """Release an in-flight half-open probe when zero valid drafts were proposed."""
-        if self._state == "half_open":
+        if self._state == "half_open" and self._probe_in_flight:
+            if probe_id is not None and probe_id != self._active_probe_id:
+                return
             self._probe_in_flight = False
+            self._active_probe_id = None
 
-    def observe(self, proposed: int, accepted: int) -> None:
+    def observe(self, proposed: int, accepted: int, *, probe_id: int | None = None) -> None:
         """Record target-model verification counts from a speculative step."""
         p = _require_strict_int(proposed, "proposed")
         a = _require_strict_int(accepted, "accepted")
         if p < 0 or a < 0 or a > p:
             raise ValueError(f"Invalid verification counts: proposed={p}, accepted={a}")
         if p == 0:
-            self.release_unobserved_probe()
+            self.release_unobserved_probe(probe_id=probe_id)
             return
         if self._state == "open":
             return
@@ -340,7 +356,10 @@ class AcceptanceCircuitBreaker:
         if self._state == "half_open":
             if not self._probe_in_flight:
                 return
+            if probe_id is not None and probe_id != self._active_probe_id:
+                return
             self._probe_in_flight = False
+            self._active_probe_id = None
             if (a / float(p)) >= self.min_accept_rate:
                 self._state = "closed"
                 self._history.clear()
@@ -359,6 +378,7 @@ class AcceptanceCircuitBreaker:
                 self._state = "open"
                 self._cooldown_remaining = self.cooldown_steps
                 self._probe_in_flight = False
+                self._active_probe_id = None
                 self._trip_count += 1
 
     def reset(self) -> None:
@@ -367,6 +387,7 @@ class AcceptanceCircuitBreaker:
         self._state = "closed"
         self._cooldown_remaining = 0
         self._probe_in_flight = False
+        self._active_probe_id = None
 
 
 class TailSpeculationGate:
@@ -458,17 +479,19 @@ class TailSpeculationGate:
         verify_tokens = b_run * (k_eff + 1)
         bucket = self._select_graph_bucket(verify_tokens)
         self._tail_spec_steps += 1
+        is_probe = self.breaker.state == "half_open"
         return TailSpeculationDecision(
             active=True,
             k_eff=k_eff,
             verify_tokens=verify_tokens,
             graph_bucket=bucket,
-            reason="tail_spec_probe" if self.breaker.state == "half_open" else "tail_spec_active",
+            reason="tail_spec_probe" if is_probe else "tail_spec_active",
+            probe_id=self.breaker.active_probe_id if is_probe else None,
         )
 
-    def observe_verification(self, proposed: int, accepted: int) -> None:
+    def observe_verification(self, proposed: int, accepted: int, *, probe_id: int | None = None) -> None:
         """Forward target verification counts to the acceptance circuit breaker."""
-        self.breaker.observe(proposed, accepted)
+        self.breaker.observe(proposed, accepted, probe_id=probe_id)
 
     def stats(self) -> dict[str, int | float | str | None]:
         """Return step counters and circuit-breaker telemetry."""
@@ -827,6 +850,7 @@ class GRPOSiblingCorpusManager:
         corpus = self._corpora.get(prompt_uid)
         if corpus is None:
             return [], 0
+        self._corpora.move_to_end(prompt_uid)
         return corpus.export_ring_int32()
 
     def confidence_for_match_len(self, match_len: int) -> float:
@@ -882,6 +906,7 @@ class GRPOSiblingCorpusManager:
         if self.config.enable_sibling_corpus:
             corpus = self._corpora.get(prompt_uid)
             if corpus is not None:
+                self._corpora.move_to_end(prompt_uid)
                 sib_len, sib_cont = corpus.lookup(
                     history_token_ids,
                     min_match_len=self.config.min_match_len,

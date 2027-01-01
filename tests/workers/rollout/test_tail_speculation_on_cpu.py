@@ -151,26 +151,32 @@ def test_circuit_breaker_single_probe_and_k0_preserves_cooldown():
     assert gate.plan_step(1).reason == "circuit_breaker_open"
     assert gate.plan_step(1).reason == "circuit_breaker_open"
 
-    # Next eligible step enters single-probe half_open.
+    # Next eligible step enters single-probe half_open with a unique probe_id.
     probe = gate.plan_step(1)
-    assert probe.active and probe.reason == "tail_spec_probe"
+    assert probe.active and probe.reason == "tail_spec_probe" and probe.probe_id is not None
     assert gate.breaker.state == "half_open" and gate.breaker.probe_in_flight
 
-    # Second concurrent step while probe is in flight is bypassed.
+    # Stale pre-trip zero-draft and nonzero observations with mismatched probe_id must NOT release/settle probe.
+    gate.observe_verification(proposed=0, accepted=0, probe_id=0)
+    gate.observe_verification(proposed=4, accepted=4, probe_id=0)
+    assert gate.breaker.state == "half_open" and gate.breaker.probe_in_flight
+
+    # Second concurrent step while probe is in flight remains blocked.
     concurrent = gate.plan_step(1)
     assert not concurrent.active and concurrent.reason == "circuit_breaker_open"
 
-    # Empty-draft observation releases probe without tripping.
-    gate.observe_verification(proposed=0, accepted=0)
+    # Empty-draft observation for the active probe releases probe without tripping.
+    gate.observe_verification(proposed=0, accepted=0, probe_id=probe.probe_id)
     assert gate.breaker.state == "half_open" and not gate.breaker.probe_in_flight
 
     # Delayed observation while no probe is in flight is ignored.
     gate.observe_verification(proposed=4, accepted=0)
     assert gate.breaker.state == "half_open"
 
-    # Re-issue probe and succeed -> breaker closes.
-    assert gate.plan_step(1).active
-    gate.observe_verification(proposed=4, accepted=3)
+    # Re-issue probe and succeed with matching probe_id -> breaker closes.
+    probe2 = gate.plan_step(1)
+    assert probe2.active and probe2.probe_id is not None and probe2.probe_id != probe.probe_id
+    gate.observe_verification(proposed=4, accepted=3, probe_id=probe2.probe_id)
     assert gate.breaker.state == "closed"
 
 
@@ -212,12 +218,18 @@ def test_sibling_corpus_longest_match_tiebreak_separator_and_dedup():
     tie_res = mgr.propose_for_request("p1", [10, 20, 999, 10, 20], k_eff=2)
     assert tie_res.source == "local" and tie_res.match_len == 2 and tie_res.draft_tokens[:1] == [999]
 
-    # LRU UID eviction and explicit release.
+    # LRU UID eviction refreshes recency on read (propose/export) and supports explicit release.
     mgr.ingest_completed_sibling("p2", [1, 2, 3, 4])
+    # Accessing p1 makes p1 MRU so inserting p3 evicts p2 rather than p1.
+    assert mgr.propose_for_request("p1", [10, 20, 30], k_eff=2).source == "sibling"
     mgr.ingest_completed_sibling("p3", [5, 6, 7, 8])
-    assert mgr.active_prompt_uids() == ["p2", "p3"]
-    assert mgr.release_prompt_uid("p2") is True
-    assert mgr.release_prompt_uid("p2") is False
+    assert mgr.active_prompt_uids() == ["p1", "p3"]
+    # Exporting p1 also refreshes recency so inserting p4 evicts p3 rather than p1.
+    assert mgr.export_corpus_ring("p1")[1] > 0
+    mgr.ingest_completed_sibling("p4", [9, 10, 11, 12])
+    assert mgr.active_prompt_uids() == ["p1", "p4"]
+    assert mgr.release_prompt_uid("p4") is True
+    assert mgr.release_prompt_uid("p4") is False
 
 
 def test_prompt_group_corpus_ring_wrap_matches_bruteforce_reference():
