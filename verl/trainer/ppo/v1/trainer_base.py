@@ -107,6 +107,7 @@ from verl.utils.tensor.seqlen_balancing import (
     log_seqlen_unbalance,
 )
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
+from verl.workers.config.actor import is_npo
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
@@ -240,10 +241,7 @@ class PPOTrainer(ABC):
         lora_rank = self.config.actor_rollout_ref.model.get("lora", {}).get("rank", 0)
         if lora_rank <= 0:
             lora_rank = self.config.actor_rollout_ref.model.get("lora_rank", 0)
-        is_npo = ((self.config.actor_rollout_ref.get("actor") or {}).get("policy_loss") or {}).get("loss_mode") == "npo"
-        self.ref_in_actor = (
-            lora_rank > 0 or self.config.actor_rollout_ref.model.get("lora_adapter_path") is not None or is_npo
-        )
+        self.ref_in_actor = lora_rank > 0 or self.config.actor_rollout_ref.model.get("lora_adapter_path") is not None
 
         # 1. define actor and rollout class
         if Role.Actor in self.role_worker_mapping:
@@ -740,7 +738,7 @@ class PPOTrainer(ABC):
             batch = self._compute_old_log_prob(batch, metrics=metrics)
 
         # 4. [OPTIONAL] compute ref_log_prob
-        if self.use_reference_policy:
+        if self.use_reference_policy or is_npo(self.config.actor_rollout_ref):
             with marked_timer("ref", timing_raw, color="olive"):
                 batch = self._compute_ref_log_prob(batch, metrics=metrics)
 
@@ -981,8 +979,7 @@ class PPOTrainer(ABC):
         lora_rank = config.actor_rollout_ref.model.get("lora", {}).get("rank", 0)
         if lora_rank <= 0:
             lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
-        is_npo = ((config.actor_rollout_ref.get("actor") or {}).get("policy_loss") or {}).get("loss_mode") == "npo"
-        ref_in_actor = lora_rank > 0 or config.actor_rollout_ref.model.get("lora_adapter_path") is not None or is_npo
+        ref_in_actor = lora_rank > 0 or config.actor_rollout_ref.model.get("lora_adapter_path") is not None
 
         if not getattr(self, "_enable_hybrid_replicas", True):
             role = Role.Actor
@@ -1923,14 +1920,15 @@ class PPOTrainer(ABC):
             "compute_loss": False,
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
-        npo = self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode") == "npo"
+        npo = is_npo(self.config.actor_rollout_ref)
         if npo:
             # NPO evaluates its anchor on the actor engine via weight swap, recording all anchor terms
             metadata.update(npo=True, npo_capture=True)
         elif self.ref_in_actor:
             metadata["no_lora_adapter"] = True
-        ref_wg = self.actor_rollout_wg if self.ref_in_actor else self.ref_policy_wg
-        ref_mesh = "actor" if self.ref_in_actor else "ref"
+        use_actor_wg = npo or self.ref_in_actor
+        ref_wg = self.actor_rollout_wg if use_actor_wg else self.ref_policy_wg
+        ref_mesh = "actor" if use_actor_wg else "ref"
         with closing(
             self._balanced_batches(
                 batch,
@@ -1940,7 +1938,7 @@ class PPOTrainer(ABC):
             )
         ) as batches:
             dispatch_batch = next(batches)
-            compute = ref_wg.compute_log_prob if self.ref_in_actor else ref_wg.compute_ref_log_prob
+            compute = ref_wg.compute_log_prob if use_actor_wg else ref_wg.compute_ref_log_prob
             output = compute(dispatch_batch)
             assert len(output) == len(dispatch_batch)
 
@@ -2104,7 +2102,7 @@ class PPOTrainer(ABC):
             "distillation_use_topk": distillation_use_topk,
             "distillation_only": distillation_only,
             "score_centering": score_centering,
-            "npo": self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode") == "npo",
+            "npo": is_npo(self.config.actor_rollout_ref),
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
         output = self._run_role_updates(

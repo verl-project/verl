@@ -120,9 +120,11 @@ def _validate_triage_config(config: DictConfig) -> None:
 
 
 def _validate_npo_config(config: DictConfig) -> None:
-    actor = config.actor_rollout_ref.actor
-    if (actor.get("policy_loss") or {}).get("loss_mode", "vanilla") != "npo":
+    from verl.workers.config.actor import is_npo
+
+    if not is_npo(config.actor_rollout_ref):
         return
+    actor = config.actor_rollout_ref.actor
     rollout = config.actor_rollout_ref.rollout
     model = config.actor_rollout_ref.get("model") or {}
     v1 = config.trainer.get("v1") or {}
@@ -220,8 +222,7 @@ def validate_config(
     _validate_npo_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
-        is_npo = (config.actor_rollout_ref.actor.get("policy_loss") or {}).get("loss_mode") == "npo"
-        if use_reference_policy and not is_npo:
+        if use_reference_policy:
             # reference: log_prob_micro_batch_size vs. log_prob_micro_batch_size_per_gpu
             check_mutually_exclusive(
                 config.actor_rollout_ref.ref.log_prob_micro_batch_size,

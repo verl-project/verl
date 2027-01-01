@@ -15,7 +15,7 @@
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from omegaconf import MISSING
+from omegaconf import MISSING, DictConfig, OmegaConf
 
 from verl.base_config import BaseConfig
 from verl.utils.profiler.config import ProfilerConfig
@@ -33,6 +33,7 @@ from .rollout_correction import RolloutCorrectionConfig
 
 __all__ = [
     "PolicyLossConfig",
+    "is_npo",
     "TriageConfig",
     "RouterReplayConfig",
     "ActorConfig",
@@ -154,6 +155,13 @@ class PolicyLossConfig(BaseConfig):
         for name in ("npo_beta", "npo_alpha"):
             if not 0 < getattr(self, name) < 1:
                 raise ValueError(f"policy_loss.{name} must be in (0, 1), got {getattr(self, name)}.")
+
+
+def is_npo(actor_rollout_ref: Optional[DictConfig]) -> bool:
+    """Return whether NPO is enabled in an ``actor_rollout_ref`` config."""
+    if actor_rollout_ref is None:
+        return False
+    return OmegaConf.select(actor_rollout_ref, "actor.policy_loss.loss_mode") == "npo"
 
 
 @dataclass

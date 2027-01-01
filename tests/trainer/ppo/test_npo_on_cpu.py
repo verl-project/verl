@@ -24,7 +24,7 @@ from verl.trainer.ppo import npo
 from verl.trainer.ppo.utils import Role, need_reference_policy
 from verl.trainer.utils.config import _validate_npo_config
 from verl.utils.tensor import tensordict_utils as tu
-from verl.workers.config.actor import PolicyLossConfig
+from verl.workers.config.actor import PolicyLossConfig, is_npo
 
 VOCAB, K = 11, 4
 
@@ -276,7 +276,11 @@ def test_config_validation_names_the_unmet_requirements():
     ):
         with pytest.raises(ValueError, match=message):
             _validate_npo_config(_config(**{key: value}))
-    assert need_reference_policy(_config())
+    assert is_npo(_config().actor_rollout_ref)
+    assert not is_npo(_config(**{"actor_rollout_ref.actor.policy_loss.loss_mode": "vanilla"}).actor_rollout_ref)
+    assert not is_npo(OmegaConf.create({"rollout": {"temperature": 1.0}}))
+    assert not is_npo(None)
+    assert not need_reference_policy(_config())
     assert not need_reference_policy(_config(**{"actor_rollout_ref.actor.policy_loss.loss_mode": "vanilla"}))
     for name in ("npo_beta", "npo_alpha"):
         for value in (0.0, 1.0, 1.5):
@@ -346,3 +350,97 @@ def test_slow_average_checkpoint_roundtrip_and_validation(tmp_path):
     torch.save({k: v.to(torch.bfloat16) for k, v in slow.items()}, tmp_path / "npo_slow_rank_0.pt")
     with pytest.raises(RuntimeError, match="mismatch"):
         npo.load_slow_average(policy, str(tmp_path), rank=0)
+
+
+def test_npo_compute_ref_log_prob_routes_to_actor_wg_without_ref_policy_wg():
+    """With use_reference_policy=False and ref_in_actor=False, NPO dispatches anchor capture on actor_rollout_wg."""
+    from unittest.mock import MagicMock
+
+    from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+
+    actor_wg = MagicMock()
+    actor_wg.compute_log_prob.return_value = [object()]
+    recorded = {}
+
+    def fake_balanced_batches(batch, *, worker_group, mesh_name, extra_info):
+        recorded["worker_group"] = worker_group
+        recorded["mesh_name"] = mesh_name
+        recorded["extra_info"] = extra_info
+        yield [object()]
+
+    cfg = _config(**{"actor_rollout_ref.rollout.temperature": 1.0})
+    trainer = SimpleNamespace(
+        config=cfg,
+        use_reference_policy=False,
+        ref_in_actor=False,
+        actor_rollout_wg=actor_wg,
+        _balanced_batches=fake_balanced_batches,
+    )
+    batch = SimpleNamespace(keys=[0], partition_id="train")
+    fake_data = MagicMock()
+    fake_data.pop.return_value = "nested_lp"
+    fake_data.__getitem__.return_value = "mask"
+    fake_data.select.return_value = "selected"
+
+    with (
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_get", return_value=fake_data),
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_put"),
+        patch("verl.trainer.ppo.v1.trainer_base.response_from_nested", return_value="ref_lp"),
+    ):
+        PPOTrainer._compute_ref_log_prob(trainer, batch, metrics={})
+
+    assert recorded["worker_group"] is actor_wg
+    assert recorded["mesh_name"] == "actor"
+    assert recorded["extra_info"]["npo"] is True
+    assert recorded["extra_info"]["npo_capture"] is True
+    assert "no_lora_adapter" not in recorded["extra_info"]
+    actor_wg.compute_log_prob.assert_called_once()
+
+
+@pytest.mark.parametrize("loss_mode,expect_ref", [("npo", True), ("vanilla", False)])
+def test_npo_step_once_gates_anchor_capture_without_reference_policy(loss_mode, expect_ref):
+    """_step_once calls _compute_ref_log_prob for NPO (and skips it for vanilla) when use_reference_policy=False."""
+    from unittest.mock import MagicMock
+
+    from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+
+    batch = SimpleNamespace(extra_info={})
+    stages = []
+
+    def make_stage(name):
+        def _stage(b, *args, **kwargs):
+            stages.append(name)
+            return b
+
+        return _stage
+
+    cfg = _config(
+        **{
+            "actor_rollout_ref.actor.policy_loss.loss_mode": loss_mode,
+            "actor_rollout_ref.rollout.temperature": 1.0,
+            "trainer.critic_warmup": 0,
+        }
+    )
+    trainer = SimpleNamespace(
+        config=cfg,
+        global_steps=1,
+        use_reference_policy=False,
+        use_critic=False,
+        on_sample_begin=MagicMock(),
+        on_sample_end=MagicMock(),
+        _sample_replay=MagicMock(return_value=(batch, {}, 1)),
+        reward_loop_manager=SimpleNamespace(reward_loop_worker_handles=object()),
+        _compute_old_log_prob=make_stage("old_log_prob"),
+        _compute_ref_log_prob=make_stage("ref_log_prob"),
+        _compute_advantage=make_stage("advantage"),
+        _update_actor=make_stage("update_actor"),
+    )
+
+    PPOTrainer._step_once(trainer, metrics={}, timing_raw={}, sample_batch_size=1)
+
+    expected = (
+        ["old_log_prob", "ref_log_prob", "advantage", "update_actor"]
+        if expect_ref
+        else ["old_log_prob", "advantage", "update_actor"]
+    )
+    assert stages == expected

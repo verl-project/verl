@@ -57,6 +57,7 @@ from verl.workers.config import (
     RolloutConfig,
     TrainingWorkerConfig,
 )
+from verl.workers.config.actor import is_npo
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fused_lm_head import resolve_and_validate_fused_backend
 from verl.workers.qat import dispatch_rollout_weight_quantizer
@@ -540,7 +541,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self._is_actor = self.role in ["actor", "actor_rollout", "actor_rollout_ref"]
         self._is_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
         self._is_ref = self.role in ["ref", "actor_rollout_ref"]
-        self._npo = (config.actor.get("policy_loss") or {}).get("loss_mode") == "npo" if self._is_actor else False
+        self._npo = self._is_actor and is_npo(config)
 
         if self._is_actor:
             omega_profiler_config = config.actor.get("profiler", {})
