@@ -35,6 +35,7 @@ import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.distributed.determinism import enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device
 from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.profiler.memory_utils import aggressive_empty_cache
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys
 from verl.workers.config import CheckpointConfig, HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
@@ -716,6 +717,17 @@ class VeOmniEngine(FSDPEngine):
         elif device == "cpu":
             if model:
                 offload_veomni_model_to_cpu(self.module)
+            elif getattr(self, "_uses_fsdp2_cpu_offload_policy", False):
+                # Under FSDP2 CPUOffloadPolicy, parameters already live on CPU so
+                # param_offload is False and model.cpu() must not be called. Still
+                # reshard every FSDP submodule (FSDPModule.reshard() is not recursive)
+                # and flush PyTorch's caching allocator so colocated rollout engines
+                # (e.g. vLLM) reclaim full device memory before waking up.
+                if fsdp_version(self.module) == 2:
+                    for submodule in self.module.modules():
+                        if hasattr(submodule, "reshard"):
+                            submodule.reshard()
+                aggressive_empty_cache(force_sync=True)
             if optimizer and self.optimizer is not None:
                 offload_veomni_optimizer(self.optimizer)
         else:

@@ -43,6 +43,32 @@ if importlib.util.find_spec("mindspeed") is not None:
         else:
             os.environ["ASCEND_CUSTOM_OPP_PATH"] = _saved_custom_opp_path
 
+    # megatron_adaptor wraps torch.Tensor.view with ensure_contiguous_wrapper, which
+    # calls tensor.contiguous() on non-contiguous tensors even for same-width dtype views
+    # (e.g. vLLM-Ascend's cache.view(torch.float8_e4m3fn) on a 4+ GiB non-contiguous KV
+    # cache slice in write_attention_cache), allocating a huge temporary copy AND breaking
+    # in-place writes. Preserve zero-copy semantics for same-element-size dtype views.
+    try:
+        from functools import wraps
+
+        import torch
+
+        _wrapped_view = torch.Tensor.view
+        _orig_view = getattr(_wrapped_view, "__wrapped__", None)
+        if _orig_view is not None and not getattr(_wrapped_view, "_verl_dtype_view_fixed", False):
+
+            @wraps(_orig_view)
+            def _verl_fixed_tensor_view(tensor, *args, **kwargs):
+                if not kwargs and len(args) == 1 and isinstance(args[0], torch.dtype):
+                    if args[0].itemsize == tensor.element_size():
+                        return _orig_view(tensor, args[0])
+                return _wrapped_view(tensor, *args, **kwargs)
+
+            _verl_fixed_tensor_view._verl_dtype_view_fixed = True
+            torch.Tensor.view = _verl_fixed_tensor_view
+    except Exception:
+        pass
+
 __all__ = [
     "BaseEngine",
     "EngineRegistry",
