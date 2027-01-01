@@ -124,7 +124,17 @@ def test_failed_directory_copy_is_not_cached(tmp_path, monkeypatch, cached_befor
     assert set(all_files) <= set(os.listdir(local_path))
 
 
-def test_failed_file_copy_raises(tmp_path, monkeypatch):
-    monkeypatch.setattr(fs, "copy", lambda src, dst, *args, **kwargs: False)
+def test_failed_file_copy_is_not_cached(tmp_path, monkeypatch):
+    hdfs_path = "hdfs://test/path/train.parquet"
+    healthy = False
+
+    def fake_copy(src: str, dst: str, *args, **kwargs):
+        Path(dst).write_text("complete" if healthy else "par")
+        return healthy
+
+    monkeypatch.setattr(fs, "copy", fake_copy)
     with pytest.raises(RuntimeError, match="Failed to copy"):
-        fs.copy_to_local("hdfs://test/path/train.parquet", cache_dir=tmp_path)
+        fs.copy_to_local(hdfs_path, cache_dir=tmp_path)
+
+    healthy = True
+    assert Path(fs.copy_to_local(hdfs_path, cache_dir=tmp_path)).read_text() == "complete"
