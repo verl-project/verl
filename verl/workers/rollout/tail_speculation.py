@@ -336,7 +336,7 @@ class AcceptanceCircuitBreaker:
     def release_unobserved_probe(self, *, probe_id: int | None = None) -> None:
         """Release an in-flight half-open probe when zero valid drafts were proposed."""
         if self._state == "half_open" and self._probe_in_flight:
-            if probe_id is not None and probe_id != self._active_probe_id:
+            if probe_id != self._active_probe_id:
                 return
             self._probe_in_flight = False
             self._active_probe_id = None
@@ -354,9 +354,7 @@ class AcceptanceCircuitBreaker:
             return
 
         if self._state == "half_open":
-            if not self._probe_in_flight:
-                return
-            if probe_id is not None and probe_id != self._active_probe_id:
+            if not self._probe_in_flight or probe_id != self._active_probe_id:
                 return
             self._probe_in_flight = False
             self._active_probe_id = None

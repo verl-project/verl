@@ -156,7 +156,9 @@ def test_circuit_breaker_single_probe_and_k0_preserves_cooldown():
     assert probe.active and probe.reason == "tail_spec_probe" and probe.probe_id is not None
     assert gate.breaker.state == "half_open" and gate.breaker.probe_in_flight
 
-    # Stale pre-trip zero-draft and nonzero observations with mismatched probe_id must NOT release/settle probe.
+    # Stale pre-trip untagged (probe_id=None) and mismatched-ID observations must NOT release/settle probe.
+    gate.observe_verification(proposed=0, accepted=0)
+    gate.observe_verification(proposed=4, accepted=4)
     gate.observe_verification(proposed=0, accepted=0, probe_id=0)
     gate.observe_verification(proposed=4, accepted=4, probe_id=0)
     assert gate.breaker.state == "half_open" and gate.breaker.probe_in_flight
