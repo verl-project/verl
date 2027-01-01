@@ -176,7 +176,7 @@ TRAINER=(
 ########################### launch ###########################
 LAUNCH=(python3)
 RAY=(ray_kwargs.ray_init.runtime_env.py_executable=null)
-if [ "${VERL_USE_UV:-1}" != 0 ]; then
+if [ "${VERL_USE_UV:-1}" != 0 ] && [ "${DEVICE:-gpu}" = gpu ]; then
     LAUNCH=(uv run --frozen --all-packages --extra vllm --extra fsdp --extra math python3)
     RAY=(ray_kwargs.ray_init.runtime_env.py_executable="uv -v run --frozen --all-packages --extra vllm --extra fsdp --extra math")
 fi
