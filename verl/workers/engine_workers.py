@@ -781,8 +781,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             backend = checkpoint_engine_config.backend
             bucket_size = checkpoint_engine_config.update_weights_bucket_megabytes << 20
             engine_kwargs = dict(checkpoint_engine_config.engine_kwargs.get(backend, {}) or {})
-            if backend == "sharded_p2p" and "rollout" in self.role:
-                # Colocated trainer releases staging buffers on finalize() to leave VRAM free for backward.
+            if (
+                backend == "sharded_p2p"
+                and "rollout" in self.role
+                and engine_kwargs.get("publish_mode", "stream") == "stream"
+            ):
+                # Colocated stream trainer releases staging buffers on finalize() to leave VRAM free for backward.
                 engine_kwargs.setdefault("ephemeral_buffers", True)
             # If custom_backend_module is set, import it so plugins can register
             # in CheckpointEngineRegistry before the backend is instantiated.
@@ -966,6 +970,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         self.base_sync_done = True
         set_expandable_segments(True)
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def plan_sharded_p2p(self, force_replan: bool = False):
+        """Return this trainer rank's ordered ``ExportGroup``s (metadata-only cold planning hook)."""
+        try:
+            return self.actor.engine.get_hf_shard_source().plan(force_replan=force_replan)
+        finally:
+            if self.actor.engine.is_param_offload_enabled:
+                self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):

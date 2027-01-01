@@ -96,6 +96,13 @@ def local_rdma_devices(root: str = IB_ROOT, dev_root: str = DEV_ROOT) -> list[st
     root_path = Path(root)
     mapped = _mapped_devices(root_path, Path(dev_root))
     for device in sorted(root_path.glob("*"), key=_natural) if root_path.is_dir() else []:
+        if device.name.startswith(("rxe", "siw")):
+            continue
+        try:
+            if device.is_symlink() and "/devices/virtual/" in str(device.resolve()):
+                continue
+        except OSError:
+            pass
         if mapped is not None and device.name not in mapped:
             continue
         ports = device / "ports"

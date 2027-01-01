@@ -103,6 +103,10 @@ class ShardSpec:
     # entries keyed by slot index -- rank 0 does no conversion at all.
     # Without ``to_hf_chunk`` the split is the identity: slot ``e`` is ``full[e]``, handled by index math.
     hf_slots: Optional[list[tuple[str, tuple]]] = None
+    # When True, advancing the shard iterator to yield this entry executes a
+    # distributed collective across participating trainer ranks (e.g. Megatron ETP
+    # RowParallel coalescing).
+    collective_before: bool = False
 
     @classmethod
     def from_param(cls, param: torch.Tensor) -> ShardSpec:

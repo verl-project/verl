@@ -154,13 +154,6 @@ class CheckpointEngine(ABC):
     # so the backend picks its own export path (local shards, deltas).
     send_weights_takes_engine: bool = False
 
-    # True: ``CheckpointEngineWorker.fetch_rollout_layout`` passes the rollout worker's
-    # ``RolloutLayout`` to ``set_rollout_layout`` once, before its first receive.
-    needs_rollout_layout: bool = False
-
-    def set_rollout_layout(self, layout) -> None:  # noqa: B027
-        """Receive this worker's :class:`~verl.workers.rollout.base.RolloutLayout` (or ``None``)."""
-
     @abstractmethod
     def prepare(self) -> dict[str, Any]:
         """Prepare checkpoint engine before each step send_weights/receive_weights.
@@ -370,7 +363,6 @@ class CheckpointEngineWorker(Worker):
         self.checkpoint_engine: CheckpointEngine = CheckpointEngineRegistry.new(
             backend, bucket_size=bucket_size, **engine_kwargs
         )
-        self._rollout_layout_sent = False
         self.extra_rollout_args = args
         self.extra_rollout_kwargs = kwargs
         if self.server_adapter is None:
@@ -383,16 +375,6 @@ class CheckpointEngineWorker(Worker):
             )
         # sglang and trt-llm need device_mesh for internal communication
         initialize_global_process_group_ray(timeout_second=None, backend="cpu:gloo")
-
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    async def fetch_rollout_layout(self):
-        # Must finish on every worker before any update_weights starts: the leader's
-        # update_weights_from_ipc holds all vLLM workers, so a later get_weight_ownership
-        # RPC would queue behind it and the sync would deadlock.
-        if getattr(self.checkpoint_engine, "needs_rollout_layout", False) and not self._rollout_layout_sent:
-            layout = await self.server_adapter.get_weight_ownership()
-            self.checkpoint_engine.set_rollout_layout(layout)
-            self._rollout_layout_sent = True
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
@@ -570,20 +552,83 @@ class CheckpointEngineManager:
         if not loop.is_closed():
             loop.close()
 
+    def _next_sharded_p2p_session_id(self, global_steps: int | None) -> int:
+        """Allocate a strictly monotonic transport session ID (never reused across retries)."""
+        prev = getattr(self, "_sharded_p2p_session_seq", 0)
+        seq = int(global_steps) if (global_steps is not None and int(global_steps) > prev) else (prev + 1)
+        self._sharded_p2p_session_seq = seq
+        return seq
+
+    def _ensure_sharded_p2p_plan_bundle(
+        self,
+        bucket_size: int,
+        layout_mode: str = "canonical",
+        *,
+        force_replan: bool = False,
+    ) -> tuple[tuple[Any, ...], str, dict[str, Any], list[tuple[Any, ...]]]:
+        """Compile and cache ``(windows, plan_id, compressed_wire_plan, per_rank_windows)``."""
+        from verl.checkpoint_engine.sharded_p2p.layout import slice_windows_for_rank
+        from verl.checkpoint_engine.sharded_p2p.wire import compress_stream_plan_wire, stream_plan_to_wire
+        from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
+
+        n_trainers = int(self.actor_wg.world_size)
+        cache_key = (int(bucket_size), str(layout_mode), n_trainers)
+        cached = getattr(self, "_sharded_p2p_bundle_cache", None)
+        if not force_replan and cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2], cached[3], cached[4]
+
+        replan = force_replan or (cached is not None)
+        all_rank_groups = (
+            self.actor_wg.plan_sharded_p2p(force_replan=True) if replan else self.actor_wg.plan_sharded_p2p()
+        )
+        windows = ShardedP2PCheckpointEngine.compile_plan(
+            all_rank_groups,
+            bucket_size=int(bucket_size),
+            layout_mode=str(layout_mode),
+        )
+        wire_plan = stream_plan_to_wire(windows)
+        plan_id, compressed_wire_plan = compress_stream_plan_wire(wire_plan)
+        per_rank_windows = [slice_windows_for_rank(windows, r) for r in range(n_trainers)]
+        self._sharded_p2p_bundle_cache = (cache_key, windows, plan_id, compressed_wire_plan, per_rank_windows)
+        return windows, plan_id, compressed_wire_plan, per_rank_windows
+
     def build_process_group(self, rollout: RayWorkerGroup):
         """Build process group for actor worker group and rollout replicas."""
         actor_wg = self.actor_wg
 
-        # 1. prepare all workers
-        metadata = ray.get(
-            actor_wg.execute_checkpoint_engine(["prepare"] * actor_wg.world_size)
-            + rollout.execute_checkpoint_engine(["prepare"] * rollout.world_size)
-        )
+        if self.backend == "sharded_p2p":
+            bucket_size = int(self.config.update_weights_bucket_megabytes) << 20
+            engine_kwargs = dict((self.config.engine_kwargs or {}).get("sharded_p2p", {}) or {})
+            layout_mode = str(engine_kwargs.get("layout_mode", "canonical"))
+            windows, _plan_id, _wire_plan, _per_rank = self._ensure_sharded_p2p_plan_bundle(
+                bucket_size=bucket_size, layout_mode=layout_mode
+            )
+            metadata = ray.get(
+                actor_wg.execute_checkpoint_engine(
+                    ["prepare"] * actor_wg.world_size,
+                    rank=list(range(actor_wg.world_size)),
+                    role=["trainer"] * actor_wg.world_size,
+                )
+                + rollout.execute_checkpoint_engine(
+                    ["prepare"] * rollout.world_size,
+                    rank=list(range(rollout.world_size)),
+                    role=["rollout"] * rollout.world_size,
+                )
+            )
+            actor_wg_kwargs, rollout_kwargs = self.backend_cls.build_topology(
+                actor_wg.world_size, rollout.world_size, metadata, windows=windows
+            )
+        else:
+            # 1. prepare all workers
+            metadata = ray.get(
+                actor_wg.execute_checkpoint_engine(["prepare"] * actor_wg.world_size)
+                + rollout.execute_checkpoint_engine(["prepare"] * rollout.world_size)
+            )
 
-        # 2. build communication topology between all workers
-        actor_wg_kwargs, rollout_kwargs = self.backend_cls.build_topology(
-            actor_wg.world_size, rollout.world_size, metadata
-        )
+            # 2. build communication topology between all workers
+            actor_wg_kwargs, rollout_kwargs = self.backend_cls.build_topology(
+                actor_wg.world_size, rollout.world_size, metadata
+            )
         for k, v in actor_wg_kwargs.items():
             assert len(v) == actor_wg.world_size, f"actor_wg_kwargs[{k}] must have length of {actor_wg.world_size}"
         for k, v in rollout_kwargs.items():
@@ -728,7 +773,12 @@ class CheckpointEngineManager:
         exits. For coupled backends the last update is already committed, so this returns at once.
         """
         if self._update_ticket is not None:
-            await self._update_ticket.wait_committed()
+            ticket = self._update_ticket
+            try:
+                await ticket.wait_committed()
+            finally:
+                if self._update_ticket is ticket:
+                    self._update_ticket = None
 
     @auto_await
     async def update_weights(self, global_steps: int = None):
@@ -745,9 +795,14 @@ class CheckpointEngineManager:
         if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
             return await self._update_weights_vllm_native(global_steps=global_steps)
 
-        # Wait previous update to be committed
+        # Wait previous update to be committed (clear failed ticket so future updates can recover).
         if self._update_ticket is not None:
-            await self._update_ticket.wait_committed()
+            ticket = self._update_ticket
+            try:
+                await ticket.wait_committed()
+            finally:
+                if self._update_ticket is ticket:
+                    self._update_ticket = None
 
         if self.backend == "sharded_p2p":
             pool_targets = await self._pool_targets()
@@ -818,8 +873,8 @@ class CheckpointEngineManager:
         global_steps: int | None = None,
         pool_targets: RolloutPoolTargets | None = None,
     ) -> dict[str, Any]:
-        """Direct server-driven ShardedP2P sync (shared by colocated and standalone, zero CEWorkers)."""
-        from verl.checkpoint_engine.sharded_p2p_checkpoint_engine import ShardedP2PWorkerMeta
+        """Direct server-driven one-sided READ ShardedP2P sync (colocated + standalone, zero CEWorkers)."""
+        from verl.checkpoint_engine.sharded_p2p.wire import ShardedP2PTargetMeta
 
         if pool_targets is None:
             pool_targets = await self._pool_targets()
@@ -836,6 +891,7 @@ class CheckpointEngineManager:
         n_trainers = self.actor_wg.world_size
         bucket_size = int(self.config.update_weights_bucket_megabytes) << 20
         wire_engine_kwargs = dict((self.config.engine_kwargs or {}).get("sharded_p2p", {}) or {})
+        layout_mode = str(wire_engine_kwargs.get("layout_mode", "canonical"))
         wire_engine_kwargs.setdefault("ephemeral_buffers", is_colocated)
 
         # Step 0: Quiesce generation (standalone) and prepare weight / KV memory state.
@@ -850,15 +906,52 @@ class CheckpointEngineManager:
         finalized = False
         try:
             prepare_started = True
-            # Step 1: Prepare trainers and all model-owning rollout workers concurrently.
-            trainer_metas_coro = asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["prepare"] * n_trainers))
+            # Step 1: Cold-plan global lockstep stream windows once (cached after first sync),
+            # and prepare trainer targets + rollout initiators concurrently.
+            plan_was_cached = getattr(self, "_sharded_p2p_bundle_cache", None) is not None
+            windows, plan_id, compressed_wire_plan, per_rank_windows = self._ensure_sharded_p2p_plan_bundle(
+                bucket_size=bucket_size,
+                layout_mode=layout_mode,
+            )
+            trainer_metas_coro = asyncio.gather(
+                *self.actor_wg.execute_checkpoint_engine(
+                    ["prepare"] * n_trainers,
+                    rank=list(range(n_trainers)),
+                    role=["trainer"] * n_trainers,
+                )
+            )
             rollout_wire_coro = pool_targets.sharded_p2p_rpc(
                 "prepare",
                 {"bucket_size": bucket_size, "engine_kwargs": wire_engine_kwargs},
             )
-            trainer_metas, per_server_wire = await asyncio.gather(trainer_metas_coro, rollout_wire_coro)
+            raw_trainer_metas, per_server_wire = await asyncio.gather(trainer_metas_coro, rollout_wire_coro)
 
-            rollout_metas: list[ShardedP2PWorkerMeta] = []
+            trainer_metas: list[ShardedP2PTargetMeta] = [
+                m if isinstance(m, ShardedP2PTargetMeta) else ShardedP2PTargetMeta.from_wire_dict(m)
+                for m in raw_trainer_metas
+            ]
+
+            # If a trainer rank restarted after a prior sync and lost its cached plan_id (and its
+            # HFShardSource plan cache), invalidate the manager's cached plan and collectively re-plan
+            # across ALL trainer ranks so WORLD collectives (e.g. Megatron fallback agreement) stay in
+            # lockstep and every trainer & rollout receives a fresh consistent plan.
+            trainer_restarted = plan_was_cached and any(m.cached_plan_id != plan_id for m in trainer_metas)
+            if trainer_restarted:
+                logger.warning(
+                    "sharded_p2p direct: trainer rank lost cached plan_id %s; "
+                    "collectively re-planning across all %d ranks",
+                    plan_id,
+                    n_trainers,
+                )
+                self._sharded_p2p_bundle_cache = None
+                windows, plan_id, compressed_wire_plan, per_rank_windows = self._ensure_sharded_p2p_plan_bundle(
+                    bucket_size=bucket_size,
+                    layout_mode=layout_mode,
+                    force_replan=True,
+                )
+
+            rollout_peer_ids: list[str] = []
+            all_rollout_cached = not trainer_restarted
             for idx, (server_items, expected_ws) in enumerate(
                 zip(per_server_wire, pool_targets.replica_world_sizes, strict=True)
             ):
@@ -869,55 +962,65 @@ class CheckpointEngineManager:
                         f"workers, expected replica_world_size={expected_ws}"
                     )
                 for item in server_items:
-                    rollout_metas.append(ShardedP2PWorkerMeta.from_wire_dict(item))
+                    rollout_peer_ids.append(str(item["peer_id"]))
+                    if item.get("plan_id") != plan_id:
+                        all_rollout_cached = False
 
-            all_metas = list(trainer_metas) + rollout_metas
+            all_peer_ids = [m.peer_id for m in trainer_metas] + rollout_peer_ids
             seen_peer_ids: set[str] = set()
-            for meta in all_metas:
-                if meta.peer_id in seen_peer_ids:
+            for pid in all_peer_ids:
+                if pid in seen_peer_ids:
                     raise RuntimeError(
-                        f"sharded_p2p direct: duplicate peer_id {meta.peer_id!r} detected across "
-                        f"{len(all_metas)} prepared workers"
+                        f"sharded_p2p direct: duplicate peer_id {pid!r} detected across "
+                        f"{len(all_peer_ids)} prepared workers"
                     )
-                seen_peer_ids.add(meta.peer_id)
+                seen_peer_ids.add(pid)
 
-            # Step 2: Build trainer <-> rollout P2P topology and self-addressed peer_id -> rank map.
-            actor_kwargs, rollout_kwargs = self.backend_cls.build_topology(n_trainers, len(rollout_metas), all_metas)
-            peer_rank_map = {
-                meta.peer_id: int(rank) for meta, rank in zip(rollout_metas, rollout_kwargs["rank"], strict=True)
-            }
-            init_payload = {
-                "world_size": int(rollout_kwargs["world_size"][0]),
-                "num_trainers": int(rollout_kwargs["num_trainers"][0]),
-                "peer_metas": [m.to_wire_dict() for m in rollout_kwargs["peers"][0]],
+            n_readers = len(rollout_peer_ids)
+            peer_rank_map = {pid: idx for idx, pid in enumerate(rollout_peer_ids)}
+            init_payload: dict[str, Any] = {
+                "target_metas": [m.to_wire_dict() for m in trainer_metas],
+                "plan_id": plan_id,
                 "peer_rank_map": peer_rank_map,
             }
+            if not all_rollout_cached:
+                init_payload["stream_plan"] = compressed_wire_plan
 
-            # Step 3: Connect peers on trainers and rollout workers concurrently.
-            actor_init_kwargs = dict(actor_kwargs)
-            actor_init_kwargs["method"] = ["init_process_group"] * n_trainers
+            # Step 2: Configure trainer windows + reader count and connect rollout initiators to targets.
+            trainer_windows = (
+                list(per_rank_windows)
+                if trainer_restarted
+                else [
+                    None if m.cached_plan_id == plan_id else per_rank_windows[idx]
+                    for idx, m in enumerate(trainer_metas)
+                ]
+            )
+            actor_init_kwargs = {
+                "method": ["init_process_group"] * n_trainers,
+                "rank": list(range(n_trainers)),
+                "world_size": [n_trainers + n_readers] * n_trainers,
+                "role": ["trainer"] * n_trainers,
+                "num_trainers": [n_trainers] * n_trainers,
+                "num_readers": [n_readers] * n_trainers,
+                "windows": trainer_windows,
+                "plan_id": [plan_id] * n_trainers,
+            }
             await asyncio.gather(
                 *self.actor_wg.execute_checkpoint_engine(**actor_init_kwargs),
                 pool_targets.sharded_p2p_rpc("init", init_payload),
             )
 
-            # Step 4: Stream weights directly into rollout workers.
-            # When global_steps is omitted, assign a shared monotonic sync ID so trainers and newly
-            # joined rollout pools agree on the hello sync ID instead of diverging on per-process counters.
-            if global_steps is not None:
-                sync_step = int(global_steps)
-                self._direct_sync_step = max(getattr(self, "_direct_sync_step", 0), sync_step)
-            else:
-                self._direct_sync_step = getattr(self, "_direct_sync_step", 0) + 1
-                sync_step = self._direct_sync_step
-
-            trainer_refs = self.actor_wg.update_weights(global_steps=sync_step, mode=self.backend)
+            # Step 3: Stream windows via one-sided READ directly into rollout workers.
+            session_id = self._next_sharded_p2p_session_id(global_steps)
+            trainer_refs = self.actor_wg.update_weights(global_steps=session_id, mode=self.backend)
 
             async def _run_trainers() -> list[Any]:
                 return list(await asyncio.gather(*trainer_refs))
 
             trainer_task = asyncio.create_task(_run_trainers())
-            rollout_task = asyncio.create_task(pool_targets.sharded_p2p_rpc("apply", {"global_steps": sync_step}))
+            rollout_task = asyncio.create_task(
+                pool_targets.sharded_p2p_rpc("apply", {"global_steps": global_steps, "session_id": session_id})
+            )
             pending: set[asyncio.Task[Any]] = {trainer_task, rollout_task}
             try:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
@@ -932,37 +1035,46 @@ class CheckpointEngineManager:
             except BaseException:
                 for task in pending:
                     task.cancel()
-                if trainer_task in pending:
-                    for ref in trainer_refs:
-                        if isinstance(ref, ray.ObjectRef):
-                            try:
-                                ray.cancel(ref, force=False)
-                            except Exception:  # noqa: BLE001
-                                pass
+                # Cancel all unresolved trainer Ray tasks even if trainer_task already raised on one rank.
+                for ref in trainer_refs:
+                    if isinstance(ref, ray.ObjectRef):
+                        try:
+                            ray.cancel(ref, force=False)
+                        except Exception:  # noqa: BLE001
+                            pass
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
                 raise
 
-            # Step 5: Finalize trainers before receivers (so ephemeral receiver buffers are only freed
-            # after senders finish), restore KV cache, invalidate prefix caches, and record global_steps.
-            await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n_trainers))
+            # Step 4: Finalize rollout initiators before trainer targets (all CONSUMED ACKs already
+            # drained), restore KV cache, invalidate prefix caches, and record global_steps.
             await pool_targets.sharded_p2p_rpc("finalize", {})
+            await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n_trainers))
             finalized = True
         finally:
             if prepare_started and not finalized:
-                # Best-effort cleanup of ephemeral staging buffers on partial failure; bounded timeout
-                # avoids blocking error propagation if a peer worker is stuck mid-transfer.
-                try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n_trainers)),
-                        timeout=15.0,
-                    )
-                except Exception as cleanup_exc:  # noqa: BLE001
-                    logger.warning("sharded_p2p direct: trainer finalize cleanup after failure failed: %s", cleanup_exc)
+                # Finalize rollout initiators first; only release trainer slabs once readers have
+                # cleanly quiesced so we never unregister/free memory under an active remote READ.
+                readers_quiesced = False
                 try:
                     await asyncio.wait_for(pool_targets.sharded_p2p_rpc("finalize", {}), timeout=15.0)
+                    readers_quiesced = True
                 except Exception as cleanup_exc:  # noqa: BLE001
                     logger.warning("sharded_p2p direct: rollout finalize cleanup after failure failed: %s", cleanup_exc)
+                if readers_quiesced:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * n_trainers)),
+                            timeout=15.0,
+                        )
+                    except Exception as cleanup_exc:  # noqa: BLE001
+                        logger.warning(
+                            "sharded_p2p direct: trainer finalize cleanup after failure failed: %s", cleanup_exc
+                        )
+                else:
+                    logger.warning(
+                        "sharded_p2p direct: skipping trainer finalize cleanup; rollout initiators did not quiesce"
+                    )
 
         if is_colocated:
             await pool_targets.resume_kv_cache()
@@ -1004,17 +1116,16 @@ class CheckpointEngineManager:
         # 2. build process group
         self.build_process_group(rollout)
 
-        rollout.fetch_rollout_layout()
-
         # 3. trainer publish weights
-        trainer_published = self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
+        wire_steps = self._next_sharded_p2p_session_id(global_steps) if self.backend == "sharded_p2p" else global_steps
+        trainer_published = self.actor_wg.update_weights(global_steps=wire_steps, mode=self.backend)
 
         # 4. rollout consume weights
         rollout_committed = asyncio.run_coroutine_threadsafe(
             self._commit_update(
                 rollout=rollout,
                 trainer_published=trainer_published,
-                global_steps=global_steps,
+                global_steps=wire_steps,
             ),
             self._background_loop,
         )
@@ -1035,13 +1146,65 @@ class CheckpointEngineManager:
             await self.abort_replicas()
             await self.release_kv_cache_replicas()
 
-        rollout_committed = rollout.update_weights(global_steps=global_steps)
-        results = await asyncio.gather(*trainer_published, *rollout_committed)
+        rollout_committed: list[Any] = []
+        is_sharded_p2p = self.backend == "sharded_p2p"
+        try:
+            rollout_committed = rollout.update_weights(global_steps=global_steps)
+            results = await asyncio.gather(*trainer_published, *rollout_committed)
 
-        await asyncio.gather(
-            *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),
-            *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
-        )
+            if is_sharded_p2p:
+                # One-sided READ: finalize rollout initiators before trainer targets so remote reads quiesce first.
+                await asyncio.gather(*rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size))
+                await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size))
+            else:
+                # Collective backends (NCCL/HCCL/Kimi) may destroy shared communicators concurrently.
+                await asyncio.gather(
+                    *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),
+                    *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
+                )
+        except BaseException:
+            for ref in (*trainer_published, *rollout_committed):
+                if isinstance(ref, ray.ObjectRef):
+                    try:
+                        ray.cancel(ref, force=False)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if is_sharded_p2p:
+                readers_quiesced = False
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size)),
+                        timeout=15.0,
+                    )
+                    readers_quiesced = True
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    logger.warning("_commit_update: rollout finalize cleanup after failure failed: %s", cleanup_exc)
+                if readers_quiesced:
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(
+                                *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size)
+                            ),
+                            timeout=15.0,
+                        )
+                    except Exception as cleanup_exc:  # noqa: BLE001
+                        logger.warning("_commit_update: trainer finalize cleanup after failure failed: %s", cleanup_exc)
+                else:
+                    logger.warning(
+                        "_commit_update: skipping trainer finalize cleanup because rollout initiators did not quiesce"
+                    )
+            else:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),
+                            *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
+                        ),
+                        timeout=15.0,
+                    )
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    logger.warning("_commit_update: finalize cleanup after failure failed: %s", cleanup_exc)
+            raise
 
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()

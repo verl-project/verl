@@ -11,19 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Which part of each HF tensor this vLLM TP rank keeps, for ``rank_local_named_tensors``.
+"""Which part of each HF tensor this rollout TP rank keeps, via single-pass dry-run tracing.
 
-With it the ``sharded_p2p`` trainer sends a TP rank only its own box of a tensor. Instead of
-per-model rules, a single-pass streaming dry run of ``model.load_weights`` feeds all checkpoint
-names as storage-less fake tensors that record ``narrow`` / ``chunk`` / dummy-axis calls and
-catch each loader's final ``copy_``.
+Instead of per-model rules, a single-pass streaming dry run of ``model.load_weights`` feeds all
+checkpoint names as storage-less fake tensors that record ``narrow`` / ``chunk`` / dummy-axis
+calls and catch each loader's final ``copy_``.
 
 - A name whose loader copies one strict sub-box (<= 2-D) into one parameter view gets both a
-  ``slices`` entry (advertised in ``RolloutLayout.slices``) and a :class:`Scatter`.
+  typed :data:`Box` entry (``plan.boxes``) and a :class:`Scatter`.
 - A name whose loader copies the whole tensor (e.g. routed MoE experts, norms, biases, or
   expanded per-expert 2-D names for 3-D fused MoE checkpoints) into one parameter view gets a
-  local :class:`Scatter` so runtime ``apply()`` copies directly into the parameter view without
-  going through ``model.load_weights``.
+  :class:`Scatter` so :class:`~verl.checkpoint_engine.sharded_p2p.installer.WeightInstaller`
+  copies directly into the live parameter view without going through ``model.load_weights``.
 - Any other op on a fake tensor executes on ``meta`` tensors and propagates a tainted fake so the
   single-pass stream completes without aborting; tainted/multi-destination/failing names fall back
   to ``model.load_weights``.
@@ -58,14 +57,10 @@ class Scatter:
 
 @dataclass
 class RankLocalPlan:
-    slices: dict[str, dict] = field(default_factory=dict)
     boxes: dict[str, Box] = field(default_factory=dict)
     scatters: dict[str, Scatter] = field(default_factory=dict)
     skip: set[str] = field(default_factory=set)
     errors: dict[str, str] = field(default_factory=dict)
-    _params_cache: tuple[int, dict[str, torch.nn.Parameter]] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
 
 
 class _Unsupported(RuntimeError):
@@ -321,7 +316,7 @@ def bake(
     Runs on the real parameters: a loader may still write before it reaches the weight (e.g. zeroing
     the vocab padding rows), which is harmless because the trainer sends every weight right after.
     """
-    from verl.checkpoint_engine.sharded_p2p_layout import expand_fused_moe_entry
+    from verl.workers.utils.hf_moe import expand_fused_moe_entry
 
     resolved_model_type = _resolve_model_type(model, manifest_or_path, model_type)
     manifest = read_manifest(manifest_or_path) if isinstance(manifest_or_path, str) else manifest_or_path
@@ -369,17 +364,16 @@ def bake(
         pname, p = owner
         scatter = Scatter(pname, dest.storage_offset() - p.storage_offset(), lens, tuple(dest.stride()))
         if list(lens) == shape_list:
-            # Full-tensor copy (e.g. routed MoE experts, norms, biases): bypass model.load_weights()
-            # locally via direct scatter without advertising a TP sub-box in RolloutLayout.slices.
+            # Full-tensor copy (e.g. routed MoE experts, norms, biases): scatter directly into
+            # the parameter view without recording a strict TP sub-box in plan.boxes.
             plan.scatters[name] = scatter
         elif allow_slice_map.get(name, False) and len(shape_list) <= 2:
-            plan.slices[name] = {"full_shape": shape_list, "box": [list(b) for b in box]}
             plan.boxes[name] = (tuple(s for s, _ in box), lens)
             plan.scatters[name] = scatter
 
     logger.info(
-        "rank-local bake: %d names sliced, %d scatters, %d skipped, %d unsupported%s",
-        len(plan.slices),
+        "rank-local bake: %d boxed, %d scatters, %d skipped, %d unsupported%s",
+        len(plan.boxes),
         len(plan.scatters),
         len(plan.skip),
         len(plan.errors),
@@ -388,31 +382,12 @@ def bake(
     return plan
 
 
-def apply(model: torch.nn.Module, plan: RankLocalPlan, weights):
-    """Copy every received box or full-tensor scatter straight into its parameter view; return the rest.
-
-    Dispatches on shape: a tensor matching its baked scatter shape (either a rank-local TP box or a
-    full-tensor single-destination weight such as a routed MoE expert) copies directly into the
-    target parameter view; all other tensors fall back to ``model.load_weights``.
-    """
-    try:
-        from vllm.model_executor.model_loader.reload.direct import mark_loaded
-    except ImportError:
-        mark_loaded = None
-
-    cache = plan._params_cache
-    if cache is None or cache[0] != id(model):
-        cache = (id(model), dict(model.named_parameters()))
-        plan._params_cache = cache
-    params = cache[1]
-    rest = []
-    for name, t in weights:
-        sc = plan.scatters.get(name)
-        if sc is None or tuple(t.shape) != sc.shape:
-            rest.append((name, t))
-            continue
-        p = params[sc.param]
-        p.data.as_strided(sc.shape, sc.stride, p.storage_offset() + sc.offset).copy_(t)
-        if mark_loaded is not None:
-            mark_loaded(model, sc.param)
-    return rest
+def targets(model: torch.nn.Module, plan: RankLocalPlan) -> dict[str, torch.Tensor]:
+    """Return live strided destination views ``{hf_name: view}`` for every baked scatter."""
+    params = dict(model.named_parameters())
+    out: dict[str, torch.Tensor] = {}
+    for name, sc in plan.scatters.items():
+        p = params.get(sc.param)
+        if p is not None:
+            out[name] = p.data.as_strided(sc.shape, sc.stride, p.storage_offset() + sc.offset)
+    return out

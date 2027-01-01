@@ -167,6 +167,9 @@ class P2PEngine(ABC):
         handing out a virtual address that is still mapped but now holds different data.
         """
 
+    def warmup_peers(self, regions: Sequence[RemoteRegion]) -> None:  # noqa: B027
+        """Optionally pre-establish fabric links to ``regions`` after local buffers are registered."""
+
     # -- transfer ----------------------------------------------------------------------------
 
     @abstractmethod

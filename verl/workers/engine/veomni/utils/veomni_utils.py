@@ -318,7 +318,7 @@ def hf_entry_converter(name, spec, place, lidx, lval):
     return spec.hf_slots, str(lval.dtype).replace("torch.", ""), counts, entry_idx, entry_val
 
 
-def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
+def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False, meta_only: bool = False):
     """Build the per-rank HF-mapped shard export ``(gen, None)`` for
     :meth:`VeOmniEngine.get_per_tensor_param_shard`.
 
@@ -390,27 +390,38 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
                     continue
                 keep_fp32 = bool(mapper.keep_fp32(hf_name))
                 is_fp8 = param.is_floating_point() and param.element_size() == 1
-                if (
+                should_cast = (
                     param.is_floating_point()
                     and param.dtype != torch.bfloat16
                     and not keep_fp32
                     and not is_fp8
                     and not keep_fp32_for_quant
-                ):
+                )
+                eff_dtype = torch.bfloat16 if should_cast else param.dtype
+                spec = ShardSpec.from_param(param)
+                if keep_fp32 or is_fp8:
+                    spec.preserve_dtype = True
+                if meta_only:
+                    local_numel = param.to_local().numel() if isinstance(param, DTensor) else param.numel()
+                    yield hf_name, torch.empty((local_numel,), dtype=eff_dtype, device="meta"), spec
+                    continue
+                if should_cast:
                     # mixed-precision keeps fp32 master weights; the wire (and the
                     # rollout side) speak bf16, so cast before diffing unless the
                     # checkpoint explicitly keeps this key in fp32, already stores
                     # it in 1-byte FP8, or a rollout weight quantizer will quantize
                     # directly from FP32 (VeOmni PR #1708).
                     param = param.to(torch.bfloat16)
-                spec = ShardSpec.from_param(param)
-                if keep_fp32 or is_fp8:
-                    spec.preserve_dtype = True
                 local = param.to_local() if isinstance(param, DTensor) else param
                 yield hf_name, local.reshape(-1), spec
                 continue
 
-            if param.is_floating_point() and param.dtype != torch.bfloat16 and not keep_fp32_for_quant:
+            is_fp8 = param.is_floating_point() and param.element_size() == 1
+            should_cast = (
+                param.is_floating_point() and param.dtype != torch.bfloat16 and not is_fp8 and not keep_fp32_for_quant
+            )
+            eff_dtype = torch.bfloat16 if should_cast else param.dtype
+            if not meta_only and should_cast:
                 param = param.to(torch.bfloat16)
 
             # local fused block: [n_local_experts, ...] (ep split already applied)
@@ -419,7 +430,7 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
                 lshape, goff = compute_local_shape_and_global_offset(
                     param.shape, param.device_mesh, list(param.placements)
                 )
-                local = param.to_local()
+                local = None if meta_only else param.to_local()
                 # Replicate mesh dims (newer veomni HSDPs the expert block:
                 # (ep_replicate, ep_fsdp) mesh) yield identical blocks on every
                 # replica -- offsets are already 0 there, so the block math is
@@ -431,7 +442,7 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
                     contributes = all(int(coord[d]) == 0 for d in rep_dims)
             else:
                 lshape, goff = tuple(param.shape), (0,) * param.ndim
-                local = param
+                local = None if meta_only else param
             ep_size = ps.ep_size if ps.ep_enabled else 1
             ep_rank = ps.ep_rank if ps.ep_enabled else 0
             n_local = int(param.shape[0])
@@ -458,7 +469,7 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
             num_experts, full_rows, full_cols = (int(d) for d in full_shape)
             e0, r0, c0 = (int(o) for o in offset)
             le, lr, lc = (int(s) for s in lshape)
-            empty_buf = torch.empty(0, dtype=local.dtype, device=local.device)
+            empty_buf = torch.empty(0, dtype=eff_dtype, device="meta" if meta_only else local.device)
 
             for expert_id in range(num_experts):
                 owns_expert = contributes and (e0 <= expert_id < e0 + le)
@@ -476,7 +487,10 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
                         lo = max(r0, p_lo)
                         hi = min(r0 + lr, p_hi)
                         if lo < hi and lc > 0:
-                            sub = local[expert_id - e0, lo - r0 : hi - r0, :].contiguous()
+                            if meta_only:
+                                sub = torch.empty((hi - lo, lc), dtype=eff_dtype, device="meta")
+                            else:
+                                sub = local[expert_id - e0, lo - r0 : hi - r0, :].contiguous()
                             sub_place = BlockPlacement((hi - lo, lc), (lo - p_lo, c0), proj_shape)
                             yield (
                                 hf_name,
@@ -486,6 +500,7 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
                                     place=sub_place,
                                     gather_group=world_pg,
                                     contributes=True,
+                                    preserve_dtype=is_fp8,
                                 ),
                             )
                             continue
@@ -498,6 +513,7 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False):
                             place=empty_place,
                             gather_group=world_pg,
                             contributes=False,
+                            preserve_dtype=is_fp8,
                         ),
                     )
 

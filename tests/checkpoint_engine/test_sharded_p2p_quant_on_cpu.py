@@ -34,6 +34,8 @@ import pytest
 import torch
 
 from verl.checkpoint_engine import CheckpointEngineRegistry, ShardedP2PCheckpointEngine
+from verl.checkpoint_engine.sharded_p2p.installer import BoxSource, WeightInstaller
+from verl.workers.engine.hf_shard import ShardSpecHFShardSource
 from verl.workers.engine.spec import BlockPlacement, IndexedPlacement, ShardSpec
 from verl.workers.engine.utils import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
 from verl.workers.qat.compressed_tensors import (
@@ -49,7 +51,7 @@ from verl.workers.qat.sharded_quant import (
     quantize_2d_tensor,
     quantize_param_shard,
 )
-from verl.workers.rollout.base import RolloutLayout
+from verl.workers.rollout.vllm.utils.box_source import OwnershipFilterBoxSource
 
 
 def _assert_bit_exact(actual: torch.Tensor, expected: torch.Tensor) -> None:
@@ -61,16 +63,47 @@ def _assert_bit_exact(actual: torch.Tensor, expected: torch.Tensor) -> None:
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+def _make_ep_box_source(local_experts: dict[int, list[int]], names: list[str]) -> OwnershipFilterBoxSource:
+    """Build a real OwnershipFilterBoxSource for a fake vLLM model with given per-layer local experts."""
+    import torch.nn as nn
+
+    class _FakeMoE(nn.Module):
+        def __init__(self, emap: list[int]):
+            super().__init__()
+            self.expert_map_manager = SimpleNamespace(expert_map=torch.tensor(emap, dtype=torch.int32))
+
+    class _FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleDict()
+            max_e = max((max(v) for v in local_experts.values() if v), default=0) + 1
+            for lid, owned in local_experts.items():
+                emap = [owned.index(e) if e in owned else -1 for e in range(max_e)]
+                layer = nn.Module()
+                layer.ffn = nn.Module()
+                layer.ffn.experts = _FakeMoE(emap)
+                self.layers[str(lid)] = layer
+
+    vllm_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=1, enable_expert_parallel=True)
+    )
+    return OwnershipFilterBoxSource(_FakeModel(), {n: () for n in names}, vllm_config=vllm_cfg)
+
+
 async def _run_loopback_sync(
     trainer_models: list[object],
     *,
     num_generators: int = 1,
-    gen_layouts: list[RolloutLayout | None] | None = None,
+    gen_local_experts: list[dict[int, list[int]] | None] | None = None,
     bucket_size: int = 65536,
     rollout_dtype: torch.dtype = torch.bfloat16,
     steps: tuple[int, ...] = (1,),
 ) -> list[list[dict[str, torch.Tensor]]]:
     num_trainers = len(trainer_models)
+    sources = [ShardSpecHFShardSource(m, cast_fp32_to=rollout_dtype) for m in trainer_models]
+    all_groups = [s.plan() for s in sources]
+    windows = ShardedP2PCheckpointEngine.compile_plan(all_groups, bucket_size=bucket_size)
+
     trainers = [
         CheckpointEngineRegistry.new(
             "sharded_p2p",
@@ -78,7 +111,6 @@ async def _run_loopback_sync(
             is_master=(r == 0),
             device="cpu",
             p2p_backend="loopback",
-            rollout_dtype=rollout_dtype,
         )
         for r in range(num_trainers)
     ]
@@ -89,42 +121,61 @@ async def _run_loopback_sync(
             is_master=False,
             device="cpu",
             p2p_backend="loopback",
-            rollout_dtype=rollout_dtype,
         )
         for _ in range(num_generators)
     ]
-    if gen_layouts is not None:
-        for g, layout in zip(generators, gen_layouts, strict=True):
-            if layout is not None:
-                g.set_rollout_layout(layout)
 
-    metas = [t.prepare() for t in trainers] + [g.prepare() for g in generators]
-    tkw, gkw = ShardedP2PCheckpointEngine.build_topology(num_trainers, num_generators, metas)
+    metas = [t.prepare(rank=i, role="trainer") for i, t in enumerate(trainers)] + [
+        g.prepare(rank=num_trainers + j, role="rollout") for j, g in enumerate(generators)
+    ]
+    tkw, gkw = ShardedP2PCheckpointEngine.build_topology(num_trainers, num_generators, metas, windows=windows)
     for i, t in enumerate(trainers):
         t.init_process_group(**{k: v[i] for k, v in tkw.items()})
     for j, g in enumerate(generators):
         g.init_process_group(**{k: v[j] for k, v in gkw.items()})
 
+    resolved_bs: list[BoxSource | None] = [None] * num_generators
+    if gen_local_experts is not None:
+        for j, (g, local_exp) in enumerate(zip(generators, gen_local_experts, strict=True)):
+            if local_exp is not None:
+                names = list(g._ensure_puller().tensor_metas().keys())
+                resolved_bs[j] = _make_ep_box_source(local_exp, names)
+
     per_step: list[list[dict[str, torch.Tensor]]] = []
     try:
         for step in steps:
 
-            async def _recv_all(gen: ShardedP2PCheckpointEngine, *, _step: int = step) -> dict[str, torch.Tensor]:
+            async def _recv_all(
+                gen: ShardedP2PCheckpointEngine,
+                bs: BoxSource | None,
+                *,
+                _step: int = step,
+            ) -> dict[str, torch.Tensor]:
                 out: dict[str, torch.Tensor] = {}
-                async for name, w in gen.receive_weights(global_steps=_step):
-                    out[name] = w.clone()
+                if bs is None:
+                    async for name, w in gen.receive_weights(global_steps=_step):
+                        out[name] = w.clone()
+                else:
+
+                    def _on_fb(batch: list[tuple[str, torch.Tensor]]) -> None:
+                        for name, w in batch:
+                            out[name] = w.clone()
+
+                    installer = WeightInstaller(bs, device="cpu", on_fallback=_on_fb)
+                    await gen._ensure_puller().pull_stream(session_id=_step, installer=installer, box_source=bs)
                 return out
 
             send_tasks = [
-                asyncio.create_task(t.send_weights(m, global_steps=step))
-                for t, m in zip(trainers, trainer_models, strict=True)
+                asyncio.create_task(t.send_weights(src, global_steps=step))
+                for t, src in zip(trainers, sources, strict=True)
             ]
-            recv_tasks = [asyncio.create_task(_recv_all(g)) for g in generators]
+            recv_tasks = [asyncio.create_task(_recv_all(g, bs)) for g, bs in zip(generators, resolved_bs, strict=True)]
             results = await asyncio.gather(*send_tasks, *recv_tasks)
             per_step.append(results[num_trainers:])
     finally:
         for eng in (*trainers, *generators):
             eng.finalize()
+            eng.close()
     return per_step
 
 
@@ -174,7 +225,7 @@ class _UnifiedBlockTrainer:
         self.preserve_dtype_names = preserve_dtype_names or set()
         self.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type))
 
-    def get_per_tensor_param_shard(self, with_indices: bool = True):
+    def get_per_tensor_param_shard(self, with_indices: bool = True, meta_only: bool = False):
         shard_size = self.world_size // self.hsdp_replicas
         replica_id = self.rank // shard_size
         shard_rank = self.rank % shard_size
@@ -188,10 +239,18 @@ class _UnifiedBlockTrainer:
                     chunk = dim_len // shard_size
                     start = shard_rank * chunk
                     if sdim == 0:
-                        local = full[start : start + chunk, :].contiguous()
+                        local = (
+                            torch.empty((chunk * full.shape[1],), dtype=full.dtype, device="meta")
+                            if meta_only
+                            else full[start : start + chunk, :].contiguous()
+                        )
                         place = BlockPlacement((chunk, full.shape[1]), (start, 0), tuple(full.shape))
                     else:
-                        local = full[:, start : start + chunk].contiguous()
+                        local = (
+                            torch.empty((full.shape[0] * chunk,), dtype=full.dtype, device="meta")
+                            if meta_only
+                            else full[:, start : start + chunk].contiguous()
+                        )
                         place = BlockPlacement((full.shape[0], chunk), (0, start), tuple(full.shape))
                     spec = ShardSpec(
                         full_shape=tuple(full.shape),
@@ -200,7 +259,11 @@ class _UnifiedBlockTrainer:
                         preserve_dtype=preserve,
                     )
                 else:
-                    local = full.contiguous()
+                    local = (
+                        torch.empty((full.numel(),), dtype=full.dtype, device="meta")
+                        if meta_only
+                        else full.contiguous()
+                    )
                     place = BlockPlacement(tuple(full.shape), tuple([0] * full.ndim), tuple(full.shape))
                     spec = ShardSpec(
                         full_shape=tuple(full.shape),
@@ -427,13 +490,12 @@ def test_compressed_tensors_sharded_p2p_e2e_bit_exact(case):
         for k, exp in expected.items():
             _assert_bit_exact(got[k], exp)
 
-    # B) Megatron TP ColumnParallel + RowParallel + non-rectangular IndexedPlacement (for 1x32)
+    # B) Megatron TP ColumnParallel + RowParallel (non-rectangular multi-rank IndexedPlacement
+    #    is covered end-to-end with real Gloo in test_shard_spec_multirank_gloo_indexed_quant_pp_and_stage2).
     modes = {}
     for k in full:
         if k.endswith("o_proj.weight") or ".w2." in k or "down_proj" in k:
             modes[k] = "row"
-        elif case in ("mxfp8", "mxfp4", "mixed_kimi_k3") and ".w1." in k:
-            modes[k] = "indexed_1x32"
         else:
             modes[k] = "col"
     mcore_trainers = [
@@ -503,10 +565,7 @@ def test_deepseek_v41_native_quant_sharded_p2p_e2e_and_ep_filtering():
     assert expected["embed.weight"].dtype == torch.bfloat16
 
     # 2 rollout EP workers: worker 0 owns experts {0, 1}, worker 1 owns experts {2, 3}.
-    gen_layouts = [
-        RolloutLayout(tp_size=1, tp_rank=0, pp_size=1, pp_rank=0, ep_size=2, ep_rank=0, local_experts={0: [0, 1]}),
-        RolloutLayout(tp_size=1, tp_rank=0, pp_size=1, pp_rank=0, ep_size=2, ep_rank=1, local_experts={0: [2, 3]}),
-    ]
+    gen_local_experts = [{0: [0, 1]}, {0: [2, 3]}]
     trainers = [
         _UnifiedBlockTrainer(
             full,
@@ -519,7 +578,7 @@ def test_deepseek_v41_native_quant_sharded_p2p_e2e_and_ep_filtering():
         )
         for r in range(2)
     ]
-    res = asyncio.run(_run_loopback_sync(trainers, num_generators=2, gen_layouts=gen_layouts, steps=(1, 2)))
+    res = asyncio.run(_run_loopback_sync(trainers, num_generators=2, gen_local_experts=gen_local_experts, steps=(1, 2)))
     for step_res in res:
         got0, got1 = step_res
         # Worker 0 receives dense + experts 0,1 (.weight and .scale) and NEVER experts 2,3
@@ -1052,8 +1111,6 @@ def _stage2_gloo_worker(rank: int, world_size: int, init_file: str) -> None:
             finally:
                 dist.all_reduce = orig_all_reduce
 
-            from verl.checkpoint_engine.sharded_p2p_layout import contribution_ranges
-
             out = quantize_param_shard(name, local, spec, recipe, meta_only=False)
             for (mn, mt, ms), (rn, rt, rs) in zip(meta_out, out, strict=True):
                 assert mn == rn
@@ -1064,9 +1121,6 @@ def _stage2_gloo_worker(rank: int, world_size: int, init_file: str) -> None:
                 assert ms.place == rs.place
                 assert ms.contributes == rs.contributes
                 assert ms.preserve_dtype == rs.preserve_dtype is True
-                assert contribution_ranges(ms, mt.numel(), mt.element_size()) == contribution_ranges(
-                    rs, rt.numel(), rt.element_size()
-                )
 
             _assemble_and_verify_from_ranks(rank, world_size, out, exp_w, exp_s)
 
@@ -1339,10 +1393,7 @@ def test_deepseek_v4_recipe_skips_aligner_and_non_divisible_shapes():
 
 
 def test_iter_export_propagates_internal_type_error():
-    """``_iter_export`` uses signature inspection rather than catching broad ``TypeError``."""
-    from types import SimpleNamespace
-
-    ce = ShardedP2PCheckpointEngine(bucket_size=1024, device="cpu", rollout_dtype=torch.bfloat16)
+    """``ShardSpecHFShardSource`` uses signature inspection rather than catching broad ``TypeError``."""
     calls = 0
 
     def _buggy_export(with_indices=True):
@@ -1352,7 +1403,7 @@ def test_iter_export_propagates_internal_type_error():
 
     engine = SimpleNamespace(get_per_tensor_param_shard=_buggy_export, _rollout_weight_quantizer=None)
     with pytest.raises(TypeError, match="internal bug"):
-        ce._iter_export(engine, with_indices=True)
+        ShardSpecHFShardSource(engine).plan()
     assert calls == 1
 
     # Callables without ``with_indices`` / ``meta_only`` still work cleanly without raising.
@@ -1367,7 +1418,7 @@ def test_iter_export_propagates_internal_type_error():
         get_per_tensor_param_shard=lambda: (iter([("a", torch.zeros(2), ShardSpec(full_shape=(2,)))]), None),
         _rollout_weight_quantizer=SimpleNamespace(quantize_shards=_legacy_quant),
     )
-    assert len(list(ce._iter_export(legacy_engine, with_indices=True, meta_only=True))) == 1
+    assert len(ShardSpecHFShardSource(legacy_engine).plan()) == 1
     assert q_calls == 1
 
 

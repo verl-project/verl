@@ -11,31 +11,50 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Accelerator tests of the ``sharded_p2p`` checkpoint engine:
-real FSDP/Megatron trainers send to mock rollout workers over the platform's L0 P2P transport
-(NIXL on CUDA/ROCm, HIXL on Ascend NPU), which compare every received weight bit-exactly with
-the checkpoint.
+"""Accelerator tests of the unified one-sided READ ``sharded_p2p`` checkpoint engine:
+real FSDP/Megatron trainers publish local shards into registered staging buffers and rollout
+workers pull over the platform's L0 P2P transport (NIXL on CUDA/ROCm, HIXL on Ascend NPU),
+verifying bit-exact weights and reduced ``pulled_bytes`` under EP and TP slicing.
 
 Run (one node):   pytest -s tests/checkpoint_engine/test_sharded_p2p_on_gpu.py
 Run (two nodes):  start a Ray cluster over both nodes, then
                   NUM_NODES=2 pytest -s tests/checkpoint_engine/test_sharded_p2p_on_gpu.py -k "2-2"
 """
 
+import asyncio
 import multiprocessing as mp
 import os
 import queue
+import re
 import time
 
 import pytest
 import ray
-from transformers import AutoConfig
+import torch
+from transformers import AutoConfig, AutoModelForCausalLM
 
-from tests.checkpoint_engine.test_utils import create_rollout_worker_group, create_trainer_worker_group
+from tests.checkpoint_engine.test_utils import (
+    create_rollout_worker_group,
+    create_trainer_worker_group,
+    qwen3_tp_boxes,
+    slice_tensor_by_box,
+)
 from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine.sharded_p2p import ShardedP2PWeightReceiver, stream_plan_to_wire
+from verl.checkpoint_engine.sharded_p2p.installer import (
+    SKIP_ACTION,
+    BoxSource,
+    Scatter,
+    ScatterTarget,
+    WeightInstaller,
+)
+from verl.checkpoint_engine.sharded_p2p.layout import compile_stream_windows
 from verl.plugin.platform import get_platform
 from verl.single_controller.ray.base import RayResourcePool, split_resource_pool
 from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.misc.fs import copy_to_local
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
+from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
 
 _platform = get_platform()
 if not _platform.is_available():
@@ -91,6 +110,8 @@ elif _accel_device == "npu":
                 _P2P_ENV[_k] = os.environ[_k]
 
 _HOST_ROCE_ONLY_CACHE: bool | None = None
+_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
+_EXPERT_RE = re.compile(r"\.experts\.(\d+)\.")
 
 
 def _probe_host_roce_only_worker(out_q) -> None:
@@ -153,33 +174,33 @@ def _is_host_roce_only_npu() -> bool:
     return host_only
 
 
-async def _run(
-    backend_kwargs: dict,
-    num_trainer: int,
-    num_rollout: int,
-    bucket_size_mb: int = 128,
-    rollout_layouts=None,
-    expect_error: str | None = None,
-    num_syncs: int = 3,
-    rollout_backend_kwargs: dict | None = None,
-    rollout_tp: int = 1,
-    rank_local: bool = False,
-    model_path: str | None = None,
-    trainer_kwargs: dict | None = None,
-    backend_name: str = "sharded_p2p",
-):
-    """Run ``num_syncs`` weight syncs, checking the received weights after each one, and return
-    the per-sync metrics. With ``expect_error`` the first sync must raise it instead."""
-    model_path = os.path.expanduser(model_path or _model)
+def _init_ray() -> None:
     for attempt in range(3):
         try:
             ray.init(runtime_env={"env_vars": _P2P_ENV}, ignore_reinit_error=True)
-            break
+            return
         except RuntimeError as e:
             if attempt == 2 or "gcs_server_port" not in str(e):
                 raise
             ray.shutdown()
             time.sleep(2.0)
+
+
+async def _run(
+    backend_kwargs: dict,
+    num_trainer: int,
+    num_rollout: int,
+    bucket_size_mb: int = 128,
+    num_syncs: int = 3,
+    rollout_backend_kwargs: dict | None = None,
+    rollout_tp: int = 1,
+    model_path: str | None = None,
+    trainer_kwargs: dict | None = None,
+    backend_name: str = "sharded_p2p",
+):
+    """Run ``num_syncs`` weight syncs through CheckpointEngineWorker, verifying bit-exact weights."""
+    model_path = os.path.expanduser(model_path or _model)
+    _init_ray()
     try:
         ce_config = CheckpointEngineConfig(
             backend=backend_name,
@@ -191,8 +212,12 @@ async def _run(
             update_weights_bucket_megabytes=bucket_size_mb,
             engine_kwargs={backend_name: dict(rollout_backend_kwargs or backend_kwargs)},
         )
-        model_config = HFModelConfig(path=model_path, use_remove_padding=True)
-        # RolloutConfig defaults to TP=2; each mock worker here is one TP=rollout_tp rank
+        override_config = {}
+        try:
+            import flash_attn  # noqa: F401
+        except ImportError:
+            override_config["attn_implementation"] = "sdpa"
+        model_config = HFModelConfig(path=model_path, use_remove_padding=True, override_config=override_config)
         rollout_config = RolloutConfig(
             name="vllm", tensor_model_parallel_size=rollout_tp, checkpoint_engine=rollout_ce_config
         )
@@ -200,7 +225,6 @@ async def _run(
         total = num_trainer + num_rollout
         gpus_per_node = (total + _num_nodes - 1) // _num_nodes
         resource_pool = RayResourcePool(process_on_nodes=[gpus_per_node] * _num_nodes, max_colocate_count=3)
-        # every node gets the same bundle count; the remainder is left as an unused split
         spare = gpus_per_node * _num_nodes - total
         sizes = [num_trainer, num_rollout] + ([spare] if spare else [])
         trainer_pool, rollout_pool = split_resource_pool(resource_pool, sizes)[:2]
@@ -212,14 +236,8 @@ async def _run(
             rollout_config,
             check_allclose=True,
             bit_exact=True,
-            rollout_layouts=rollout_layouts,
-            rank_local=rank_local,
         )
         manager = CheckpointEngineManager(config=ce_config, actor_wg=actor_wg, replicas=replicas)
-        if expect_error is not None:
-            with pytest.raises(Exception, match=expect_error):
-                await manager.update_weights(global_steps=1)
-            return None
         all_metrics = []
         for step in range(num_syncs):
             metrics = await manager.update_weights(global_steps=step + 1)
@@ -231,14 +249,195 @@ async def _run(
         ray.shutdown()
 
 
+@ray.remote
+class _DirectBoxReceiverActor:
+    """Test-only actor running real ``ShardedP2PWeightReceiver`` with a custom ``BoxSource``."""
+
+    def __init__(
+        self,
+        model_path: str,
+        rank: int,
+        *,
+        ep_local_experts: dict[int, list[int]] | None = None,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+    ) -> None:
+        self.model_path = model_path
+        self.rank = rank
+        self.ep_local_experts = {int(k): set(v) for k, v in (ep_local_experts or {}).items()}
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
+        self.receiver = ShardedP2PWeightReceiver()
+        self.received: dict[str, torch.Tensor] = {}
+        self.tp_boxes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+        if tp_size > 1:
+            hf_config = AutoConfig.from_pretrained(model_path)
+            self.tp_boxes = qwen3_tp_boxes(hf_config, tp_size, tp_rank)
+
+    def _build_box_source(self, metas: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> BoxSource:
+        src = BoxSource()
+        src.name = "test_box_source"
+        if self.ep_local_experts:
+            for name in metas:
+                lm = _LAYER_RE.search(name)
+                em = _EXPERT_RE.search(name)
+                if lm is not None and em is not None:
+                    layer, eid = int(lm.group(1)), int(em.group(1))
+                    if layer in self.ep_local_experts and eid not in self.ep_local_experts[layer]:
+                        src.plans[name] = SKIP_ACTION
+        if self.tp_boxes:
+            for name, (offset, shape) in self.tp_boxes.items():
+                if name in metas:
+                    _, dtype = metas[name]
+                    buf = torch.empty(shape, dtype=dtype, device="cpu")
+                    self.received[name] = buf
+                    src.plans[name] = Scatter(targets=(ScatterTarget(box=(offset, shape), dst=buf),))
+        return src
+
+    def prepare(self, bucket_size: int, engine_kwargs: dict) -> dict:
+        return self.receiver.dispatch_control_op(
+            "prepare",
+            {"bucket_size": bucket_size, "engine_kwargs": engine_kwargs},
+        )
+
+    def init(self, targets, window_layouts_wire, reader_index: int) -> None:
+        assert self.receiver.puller is not None
+        self.receiver.dispatch_control_op(
+            "init",
+            {
+                "target_metas": [t.to_wire_dict() for t in targets],
+                "stream_plan": window_layouts_wire,
+                "peer_rank_map": {self.receiver.puller.peer_id: reader_index},
+            },
+        )
+
+    async def apply(self, session_id: int) -> dict:
+        self.received.clear()
+        puller = self.receiver._puller
+        assert puller is not None
+        metas = puller.tensor_metas()
+        box_source = self._build_box_source(metas)
+
+        def _on_fallback(batch):
+            for name, tensor in batch:
+                self.received[name] = tensor.detach().cpu().clone()
+
+        installer = WeightInstaller(box_source, device="cpu", on_fallback=_on_fallback)
+        return await puller.pull_stream(session_id=session_id, installer=installer, box_source=box_source)
+
+    def finalize(self) -> None:
+        self.receiver.dispatch_control_op("finalize", {})
+
+    def check_weights(self) -> int:
+        local_path = copy_to_local(self.model_path)
+        model = AutoModelForCausalLM.from_pretrained(local_path, torch_dtype=torch.bfloat16, device_map="cpu")
+        model_type = getattr(model.config, "model_type", None)
+        reference = dict(unfuse_moe_params(model.state_dict().items(), model_type))
+        checked = 0
+        for name, weight in reference.items():
+            lm = _LAYER_RE.search(name)
+            em = _EXPERT_RE.search(name)
+            if self.ep_local_experts and lm is not None and em is not None:
+                layer, eid = int(lm.group(1)), int(em.group(1))
+                if layer in self.ep_local_experts and eid not in self.ep_local_experts[layer]:
+                    assert name not in self.received, f"non-local expert {name} must be skipped"
+                    continue
+            assert name in self.received, f"missing owned weight {name}"
+            expected = slice_tensor_by_box(weight, self.tp_boxes[name]) if name in self.tp_boxes else weight
+            received = self.received[name]
+            assert received.shape == expected.shape, f"{name}: {received.shape} != {expected.shape}"
+            assert torch.equal(received, expected.to(dtype=received.dtype)), f"{name}: not bit-exact"
+            checked += 1
+        self.received.clear()
+        return checked
+
+
+async def _run_direct_box_source(
+    *,
+    model_path: str,
+    num_trainer: int,
+    receiver_specs: list[dict],
+    backend_kwargs: dict,
+    trainer_kwargs: dict | None = None,
+    bucket_size_mb: int = 128,
+    num_syncs: int = 2,
+) -> tuple[list[dict], list[list[dict]]]:
+    """Run real FSDP/Megatron trainers against ``_DirectBoxReceiverActor`` readers over P2P."""
+    model_path = os.path.expanduser(model_path)
+    num_rollout = len(receiver_specs)
+    _init_ray()
+    try:
+        ce_config = CheckpointEngineConfig(
+            backend="sharded_p2p",
+            update_weights_bucket_megabytes=bucket_size_mb,
+            engine_kwargs={"sharded_p2p": dict(backend_kwargs)},
+        )
+        override_config = {}
+        try:
+            import flash_attn  # noqa: F401
+        except ImportError:
+            override_config["attn_implementation"] = "sdpa"
+        model_config = HFModelConfig(path=model_path, use_remove_padding=True, override_config=override_config)
+
+        trainer_pool = RayResourcePool(process_on_nodes=[num_trainer], max_colocate_count=3)
+
+        actor_wg = create_trainer_worker_group(trainer_pool, model_config, ce_config, **(trainer_kwargs or {}))
+        actor_wg.reset()
+
+        accel_res = {"num_gpus": 1} if _accel_device == "cuda" else {"resources": {"NPU": 1}}
+        receivers = [
+            _DirectBoxReceiverActor.options(**accel_res).remote(model_path=model_path, rank=i, **spec)
+            for i, spec in enumerate(receiver_specs)
+        ]
+
+        bucket_size = bucket_size_mb << 20
+        plans = actor_wg.plan_sharded_p2p()
+        windows = compile_stream_windows(plans, bucket_size=bucket_size)
+        windows_wire = stream_plan_to_wire(windows)
+
+        trainer_metrics_all = []
+        receiver_metrics_all = []
+        for step in range(1, num_syncs + 1):
+            t_metas = await asyncio.gather(*actor_wg.execute_checkpoint_engine(method=["prepare"] * num_trainer))
+            await asyncio.gather(*[r.prepare.remote(bucket_size, dict(backend_kwargs)) for r in receivers])
+            await asyncio.gather(
+                *actor_wg.execute_checkpoint_engine(
+                    method=["init_process_group"] * num_trainer,
+                    role=["trainer"] * num_trainer,
+                    rank=list(range(num_trainer)),
+                    world_size=[num_trainer + num_rollout] * num_trainer,
+                    num_trainers=[num_trainer] * num_trainer,
+                    num_readers=[num_rollout] * num_trainer,
+                    windows=[windows] * num_trainer,
+                )
+            )
+            await asyncio.gather(*[r.init.remote(t_metas, windows_wire, idx) for idx, r in enumerate(receivers)])
+
+            trainer_futs = actor_wg.update_weights(global_steps=step)
+            recv_futs = [r.apply.remote(step) for r in receivers]
+            results = await asyncio.gather(*trainer_futs, *recv_futs)
+            t_res = list(results[:num_trainer])
+            r_res = list(results[num_trainer:])
+
+            await asyncio.gather(*[r.finalize.remote() for r in receivers])
+            await asyncio.gather(*actor_wg.execute_checkpoint_engine(method=["finalize"] * num_trainer))
+
+            checked = await asyncio.gather(*[r.check_weights.remote() for r in receivers])
+            assert all(c > 0 for c in checked)
+            trainer_metrics_all.append(t_res)
+            receiver_metrics_all.append(r_res)
+        return trainer_metrics_all, receiver_metrics_all
+    finally:
+        ray.shutdown()
+
+
 @pytest.mark.skipif(_ngpus < 2, reason="needs >= 2 accelerators")
 @pytest.mark.parametrize("device", [_accel_device, "cpu"])
 # a set: with 4 GPUs the third case is (2, 2) again
 @pytest.mark.parametrize("num_trainer, num_rollout", sorted({(1, 1), (2, 2), (2, max(1, _ngpus - 2))}))
 @auto_await
 async def test_sharded_p2p_correctness(device, num_trainer, num_rollout):
-    """Bit-exact weights; metadata is cached after the first sync; every generator receives the
-    model once; with several trainers no rank sends the whole payload."""
+    """Bit-exact weights through CheckpointEngineWorker fallback path across trainer/rollout counts."""
     if num_trainer + num_rollout > _ngpus * _num_nodes:
         pytest.skip("not enough accelerators")
     if device == "npu" and _is_host_roce_only_npu():
@@ -250,35 +449,20 @@ async def test_sharded_p2p_correctness(device, num_trainer, num_rollout):
             pytest.skip(
                 "A2/A3 intra-node HCCS cannot expose remote host buffers; set HCCL_INTRA_ROCE_ENABLE=1 for CPU staging"
             )
-    metrics = await _run({"device": device, "ownership": "adapter"}, num_trainer, num_rollout)
+    metrics = await _run({"device": device}, num_trainer, num_rollout)
     first, steady = metrics[0], metrics[-1]
-    assert steady["checkpoint_engine/metadata_bytes"] < first["checkpoint_engine/metadata_bytes"]
-    model_mb = steady["checkpoint_engine/model_mbytes"]
-    assert abs(steady["checkpoint_engine/payload_mbytes"] - model_mb * num_rollout) < 1.0
-    if num_trainer > 1:
-        assert steady["checkpoint_engine/local_payload_mbytes_max"] < model_mb * num_rollout * 0.75
-
-
-@pytest.mark.skipif(_ngpus < 2, reason="needs >= 2 accelerators")
-@auto_await
-async def test_sharded_p2p_version_mismatch():
-    """Peers at different sync ids must fail before any weight is applied."""
-    await _run(
-        {"ownership": "all"},
-        1,
-        1,
-        expect_error="is at sync",
-        num_syncs=1,
-        rollout_backend_kwargs={"ownership": "all", "_debug_sync_offset": 1},
-    )
+    assert first["windows"] >= 1
+    assert steady["windows"] == first["windows"]
+    assert first["bytes_packed"] > 0
+    assert steady["bytes_packed"] == first["bytes_packed"]
+    assert steady["sync_s"] > 0
 
 
 @pytest.mark.parametrize("strategy", ["fsdp", "megatron"])
 @auto_await
 async def test_sharded_p2p_fake_ep_ownership(strategy):
-    """Two mock generators own disjoint halves of every layer's experts of a real MoE checkpoint
-    (fake EP=2) and must receive exactly those, bit-exact. The Megatron trainer runs TP=2, EP=2
-    and sends through the HF-shard export."""
+    """Two direct BoxSource receivers own disjoint halves of every layer's experts (fake EP=2):
+    non-resident experts are skipped, owned experts are bit-exact, and each rank pulls fewer bytes."""
     num_trainer, trainer_kwargs = 1, {}
     if strategy == "megatron":
         pytest.importorskip("megatron.bridge")
@@ -294,53 +478,44 @@ async def test_sharded_p2p_fake_ep_ownership(strategy):
     num_experts = int(config.num_experts)
     assert num_experts % 2 == 0, num_experts
     experts_per_rank = num_experts // 2
-    layouts = [
+    specs = [
         {
-            "ep_size": 2,
-            "ep_rank": rank,
-            "local_experts": {
+            "ep_local_experts": {
                 layer: list(range(rank * experts_per_rank, (rank + 1) * experts_per_rank))
                 for layer in range(num_layers)
-            },
+            }
         }
         for rank in range(2)
     ]
-    metrics = await _run(
-        {"ownership": "adapter"},
-        num_trainer,
-        2,
-        rollout_layouts=layouts,
+    t_metrics, r_metrics = await _run_direct_box_source(
         model_path=model_path,
+        num_trainer=num_trainer,
+        receiver_specs=specs,
+        backend_kwargs={"device": "auto"},
         trainer_kwargs=trainer_kwargs,
     )
-    steady = metrics[-1]
-    model_mb = steady["checkpoint_engine/model_mbytes"]
-    payload_mb = steady["checkpoint_engine/payload_mbytes"]
-    assert model_mb < payload_mb < model_mb * 2, (model_mb, payload_mb)
+    total_packed = sum(m["bytes_packed"] for m in t_metrics[-1])
+    for m in r_metrics[-1]:
+        assert 0 < m["pulled_bytes"] < total_packed, (m["pulled_bytes"], total_packed)
 
 
 @pytest.mark.skipif(_ngpus < 3, reason="needs >= 3 accelerators")
 @pytest.mark.parametrize("num_trainer", [1, 2])
 @auto_await
 async def test_sharded_p2p_rank_local_tp2(num_trainer):
-    """``rank_local_named_tensors`` with one TP=2 replica of mock workers reporting Qwen3 TP slices
-    (dense Qwen3 only): each worker receives exactly its slices, bit-exact, so the payload is the
-    rank-local layout once per worker. ``num_trainer=1`` covers trainers < TP (one trainer packs
-    both ranks' boxes and grows its staging buffers)."""
+    """Direct ``ShardedP2PWeightReceiver`` with TP=2 ``qwen3_tp_boxes`` BoxSource: each rank pulls
+    only its TP slices (strictly fewer bytes than full model) and installs bit-exact weights."""
     num_rollout = 2
     if num_trainer + num_rollout > _ngpus * _num_nodes:
         pytest.skip("not enough accelerators")
-    metrics = await _run(
-        {"device": "auto", "ownership": "adapter"},
-        num_trainer,
-        num_rollout,
-        rollout_tp=2,
-        rank_local=True,
+    specs = [{"tp_size": 2, "tp_rank": r} for r in range(2)]
+    t_metrics, r_metrics = await _run_direct_box_source(
+        model_path=_model,
+        num_trainer=num_trainer,
+        receiver_specs=specs,
+        backend_kwargs={"device": "auto"},
     )
-    first, steady = metrics[0], metrics[-1]
-    assert steady["checkpoint_engine/rank_local"] == 1.0
-    assert steady["checkpoint_engine/metadata_bytes"] < first["checkpoint_engine/metadata_bytes"]
-    model_mb, layout_mb = steady["checkpoint_engine/model_mbytes"], steady["checkpoint_engine/layout_mbytes"]
-    # norms (and any other unsliced tensors) stay full, so slightly more than half the model
-    assert model_mb * 0.45 < layout_mb < model_mb * 0.6
-    assert abs(steady["checkpoint_engine/payload_mbytes"] - layout_mb * num_rollout) < 1.0
+    total_packed = sum(m["bytes_packed"] for m in t_metrics[-1])
+    for m in r_metrics[-1]:
+        assert m["boxed_names"] > 0
+        assert 0 < m["pulled_bytes"] < total_packed, (m["pulled_bytes"], total_packed)
