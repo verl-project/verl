@@ -95,6 +95,19 @@ class TestGemma4ToolParserOnCpu(unittest.IsolatedAsyncioTestCase):
         assert parser._parse_arguments(":[t:[]") == {}
         assert parser._parse_arguments("a:]b,c:1,val:nan") == {"a": "", "c": 1, "val": "nan"}
 
+    async def test_terminators_inside_delimited_strings_do_not_truncate_block(self) -> None:
+        raw = (
+            '<|tool_call>call:echo{text:<|"|>literal <tool_call|> and <turn|> text<|"|>}<tool_call|>'
+            '<|tool_call>call:next{msg:<|"|>after <turn|> marker<|"|>}<turn|>'
+        )
+        parser = Gemma4ToolParser(_FakeGemma4Tokenizer(raw))
+        _, calls = await parser.extract_tool_calls([1, 2])
+
+        assert [(c.name, json.loads(c.arguments)) for c in calls] == [
+            ("echo", {"text": "literal <tool_call|> and <turn|> text"}),
+            ("next", {"msg": "after <turn|> marker"}),
+        ]
+
     def test_stop_token_ids_handles_none_and_unk_tokenizer(self) -> None:
         assert Gemma4ToolParser(None).stop_token_ids == []
         assert Gemma4ToolParser(_FakeGemma4Tokenizer(stop_id=None)).stop_token_ids == []

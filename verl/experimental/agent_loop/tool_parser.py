@@ -757,7 +757,10 @@ class Gemma4ToolParser(ToolParser):
         super().__init__(tokenizer)
         self.tool_call_start_token = "<|tool_call>"
         self.tool_call_end_token = "<tool_call|>"
-        self.tool_call_block_regex = regex.compile(r"<\|tool_call>(.*?)(?:<tool_call\|>|<turn\|>)", regex.DOTALL)
+        self.tool_call_block_regex = regex.compile(
+            r"<\|tool_call>((?:<\|\"\|>.*?<\|\"\|>|.)*?)(?:<tool_call\|>|<turn\|>)",
+            regex.DOTALL,
+        )
         self.call_header_regex = regex.compile(r"^(?:call)?:([^{\s]+)\s*\{(.*)\}$", regex.DOTALL)
 
     @property
