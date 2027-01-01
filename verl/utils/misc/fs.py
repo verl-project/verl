@@ -192,6 +192,22 @@ def _check_directory_structure(folder_path, record_file):
     return existing_entries == recorded_entries
 
 
+def _download_from_hdfs(src: str, local_path: str) -> None:
+    """Copy src to local_path, or raise without leaving a partial copy behind.
+
+    ``copy`` reports a failed transfer by returning False rather than raising. The files fetched before the
+    failure must not stay in the cache, where later calls would take them for the complete resource.
+    """
+    # The internal hdfs_io package may not return a bool, so only an explicit False is a failure.
+    if copy(src, local_path) is not False:
+        return
+    if os.path.isdir(local_path):
+        shutil.rmtree(local_path, ignore_errors=True)
+    elif os.path.exists(local_path):
+        os.remove(local_path)
+    raise RuntimeError(f"Failed to copy {src} to {local_path}. See the hdfs output above for the cause.")
+
+
 def copy_to_local(
     src: str, cache_dir=None, filelock=".file.lock", verbose=False, always_recopy=False, use_shm: bool = False
 ) -> str:
@@ -257,7 +273,7 @@ def copy_local_path_from_hdfs(
             if not os.path.exists(local_path):
                 if verbose:
                     print(f"Copy from {src} to {local_path}")
-                copy(src, local_path)
+                _download_from_hdfs(src, local_path)
                 if os.path.isdir(local_path):
                     _record_directory_structure(local_path)
             elif os.path.isdir(local_path):
@@ -267,7 +283,7 @@ def copy_local_path_from_hdfs(
                     if verbose:
                         print(f"Recopy from {src} to {local_path} due to missing files or directories.")
                     shutil.rmtree(local_path, ignore_errors=True)
-                    copy(src, local_path)
+                    _download_from_hdfs(src, local_path)
                     _record_directory_structure(local_path)
         return local_path
     else:
