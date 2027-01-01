@@ -52,9 +52,19 @@ def _as_uint8_view(tensor: torch.Tensor) -> torch.Tensor:
     )
 
 
+_E8M0_DTYPE = getattr(torch, "float8_e8m0fnu", None)
+
+
 def copy_tensor_bytes(dst: torch.Tensor, src: torch.Tensor, *, non_blocking: bool = False) -> None:
     """Copy ``src`` into ``dst`` safely for 1-byte dtypes (FP8 / E8M0) that lack strided copy kernels."""
-    if src.dtype == dst.dtype and dst.element_size() == 1 and dst.dtype != torch.uint8:
+    if (
+        dst.element_size() == 1
+        and src.element_size() == 1
+        and (
+            (src.dtype == dst.dtype and dst.dtype != torch.uint8)
+            or (_E8M0_DTYPE is not None and {src.dtype, dst.dtype} == {torch.uint8, _E8M0_DTYPE})
+        )
+    ):
         _as_uint8_view(dst).copy_(_as_uint8_view(src), non_blocking=non_blocking)
     else:
         dst.copy_(src, non_blocking=non_blocking)
@@ -148,7 +158,7 @@ def _cuda_expandable_segments_enabled() -> bool:
 def allocate_buffer(nbytes: int, device: str) -> torch.Tensor:
     """Allocate a contiguous uint8 staging buffer using platform P2P-registrable allocators.
 
-    Uses ``platform.alloc_pinned_host()`` for host buffers (plain malloc on Ascend 950DT host RoCE,
+    Uses ``platform.alloc_pinned_host()`` for host buffers (plain malloc on Ascend 950 host RoCE,
     pinned host on CUDA and Ascend A2/A3) and ``platform.alloc_p2p_device()`` for accelerator
     buffers (dedicated ``torch.npu.MemPool`` on Ascend for HCCS IPC registration). On CUDA,
     temporarily disables ``expandable_segments`` around allocation so NIXL/UCX can obtain valid

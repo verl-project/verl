@@ -324,11 +324,10 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
         assert events == ["start_reload", "bucket", "bucket", "finish_reload"]
 
 
-@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("scheme", ["compressed-tensors", "ascend"])
-def test_ascend_resets_mxfp8_guard_before_each_reload(monkeypatch, direct, scheme):
+def test_ascend_resets_mxfp8_guard_before_each_reload(monkeypatch, scheme):
     events = []
-    _install_fake_reload(monkeypatch, events, is_npu=True, direct=direct)
+    _install_fake_reload(monkeypatch, events, is_npu=True, direct=True)
     target, draft = _ToyModel(), _ToyModel()
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
@@ -357,9 +356,20 @@ def test_ascend_resets_mxfp8_guard_before_each_reload(monkeypatch, direct, schem
         for model in (target, draft):
             model.model.layers[0].linear._mxfp8_transformed = True
         with worker._weight_reload_context() as copy_bucket_views:
-            assert copy_bucket_views is not direct
+            assert copy_bucket_views is False
             events.append("load")
         assert events == ["enter", target, draft, "load", "finish_reload", "finish_reload", "exit"]
+
+
+def test_ascend_weight_reload_rejects_layerwise(monkeypatch):
+    _install_fake_reload(monkeypatch, [], is_npu=True, direct=False)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(_ToyModel())
+    worker.model_runner.vllm_config.model_config = object()
+    with pytest.raises(RuntimeError, match="VLLM_RELOAD_MODE=direct"):
+        with worker._weight_reload_context():
+            pass
 
 
 def test_modelslim_restores_only_unloaded_rmsnorm_bias(monkeypatch):
@@ -387,11 +397,10 @@ def test_modelslim_restores_only_unloaded_rmsnorm_bias(monkeypatch):
         torch.testing.assert_close(norms[2].bias, torch.ones(4))
 
 
-@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("split", [False, True])
-def test_ascend_mxfp4_reuses_packed_buffers(monkeypatch, direct, split):
-    """Exercise both vLLM copy policies and Ascend's deregistered expert lists."""
-    _install_fake_reload(monkeypatch, [], is_npu=True, direct=direct)
+def test_ascend_mxfp4_reuses_packed_buffers(monkeypatch, split):
+    """Exercise direct reload copy policy and Ascend's deregistered expert lists."""
+    _install_fake_reload(monkeypatch, [], is_npu=True, direct=True)
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
     layer = torch.nn.Module()
@@ -432,18 +441,10 @@ def test_ascend_mxfp4_reuses_packed_buffers(monkeypatch, direct, split):
     monkeypatch.setitem(sys.modules, prefix + ".sanitize", types.SimpleNamespace(restore_layer_refs=lambda t, _: t))
 
     def start(module):
-        if not direct:
-            for name, shape in shapes.items():
-                setattr(module, name, materialize(shape))
+        pass
 
     def finish(module, *_):
         module.quant_method.process_weights_after_loading(module)
-        if not direct and not split:
-            for name, param in original.items():
-                src = getattr(module, name)
-                assert param.is_contiguous() and src.is_contiguous()
-                param.data.copy_(src)
-                setattr(module, name, param)
 
     monkeypatch.setattr(sys.modules[prefix], "start_reload", start)
     monkeypatch.setattr(sys.modules[prefix], "finish_reload", finish)
@@ -468,10 +469,9 @@ def test_ascend_mxfp4_reuses_packed_buffers(monkeypatch, direct, split):
             assert getattr(layer, name) is value
 
 
-@pytest.mark.parametrize("direct", [False, True])
-def test_ascend_mxfp8_list_experts_restore_only_for_direct(monkeypatch, direct):
+def test_ascend_mxfp8_list_experts_restore_for_direct(monkeypatch):
     events = []
-    _install_fake_reload(monkeypatch, events, is_npu=True, direct=direct)
+    _install_fake_reload(monkeypatch, events, is_npu=True, direct=True)
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
     model = _ToyModel()
@@ -495,22 +495,18 @@ def test_ascend_mxfp8_list_experts_restore_only_for_direct(monkeypatch, direct):
         experts._mxfp8_transformed = True
         with worker._weight_reload_context():
             assert not experts._mxfp8_transformed
-            if direct:
-                assert experts.w2_weight is experts._mxfp8_moe_parameters["w2_weight"]
-                del experts.w2_weight
-            else:
-                assert not hasattr(experts, "w2_weight")
-        assert events == (["restore"] if direct else []) + ["start_reload", "finish_reload"]
+            assert experts.w2_weight is experts._mxfp8_moe_parameters["w2_weight"]
+            del experts.w2_weight
+        assert events == ["restore", "start_reload", "finish_reload"]
 
 
-@pytest.mark.parametrize("direct", [False, True])
-def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch, direct):
+def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch):
     e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
     if e8m0_dtype is None:
         pytest.skip("PyTorch build does not support float8_e8m0fnu")
 
     events = []
-    _install_fake_reload(monkeypatch, events, is_npu=True, direct=direct)
+    _install_fake_reload(monkeypatch, events, is_npu=True, direct=True)
     seen: list[tuple[torch.dtype, torch.dtype]] = []
 
     def strict_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -533,22 +529,13 @@ def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch, direct):
     worker.model_runner.vllm_config.model_config = object()
     worker.model_runner.vllm_config.quant_config = object()
 
-    prefix = "vllm.model_executor.model_loader.reload"
-    orig_get_original = lambda tensor: getattr(tensor, "weight_loader", strict_loader)  # noqa: E731
-    layerwise_mod = types.SimpleNamespace(_get_original_loader=orig_get_original)
-    monkeypatch.setitem(sys.modules, prefix + ".layerwise", layerwise_mod)
-
     e8m0_bytes = torch.tensor([[127, 128], [126, 0]], dtype=torch.uint8)
     e8m0_src = e8m0_bytes.view(e8m0_dtype)
     expert_u8_src = torch.tensor([[120, 127], [130, 131]], dtype=torch.uint8)
 
     with worker._weight_reload_context():
-        dense_loader = (
-            layer.dense_scale.weight_loader if direct else layerwise_mod._get_original_loader(layer.dense_scale)
-        )
-        expert_loader = (
-            layer.expert_scale.weight_loader if direct else layerwise_mod._get_original_loader(layer.expert_scale)
-        )
+        dense_loader = layer.dense_scale.weight_loader
+        expert_loader = layer.expert_scale.weight_loader
 
         # Meta dry-run (CopyCounter) must not allocate/convert before materialization.
         meta_dense = torch.empty((2, 2), dtype=torch.float32, device="meta")
@@ -569,7 +556,60 @@ def test_ascend_weight_reload_adapts_e8m0_scale_loaders(monkeypatch, direct):
     # All patched hooks are cleanly restored upon exiting reload context.
     assert layer.dense_scale.weight_loader is strict_loader
     assert layer.expert_scale.weight_loader is strict_loader
-    assert layerwise_mod._get_original_loader is orig_get_original
+
+
+def test_patch_npu_tensor_view_preserves_vllm_trace_view_ops(monkeypatch):
+    from functools import wraps
+
+    from vllm.model_executor.model_loader.reload import trace as reload_trace
+
+    from verl.workers.rollout.vllm.patch import npu_patch
+
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0_dtype is None:
+        pytest.skip("PyTorch build does not support float8_e8m0fnu")
+
+    orig_view = torch.Tensor.view
+    raw_view = npu_patch._unwrap_tensor_method(orig_view)
+    orig_view_ops = reload_trace.VIEW_OPS
+
+    @wraps(raw_view)
+    def fake_megatron_view(tensor, *args, **kwargs):
+        return raw_view(tensor.contiguous(), *args, **kwargs)
+
+    try:
+        # Case 1: MindSpeed wraps torch.Tensor.view BEFORE reload.trace captures VIEW_OPS,
+        # then patch_npu_tensor_view() replaces torch.Tensor.view with _fixed_view.
+        monkeypatch.setattr(torch.Tensor, "view", fake_megatron_view)
+        monkeypatch.setattr(reload_trace, "VIEW_OPS", (orig_view_ops - {orig_view, raw_view}) | {fake_megatron_view})
+        npu_patch.patch_npu_tensor_view()
+
+        unsupported = []
+
+        class _FakeSink:
+            def unsupported(self, func, args, kwargs, traces):
+                unsupported.append(func)
+                return traces[0]
+
+        tr = reload_trace.TraceTensor.checkpoint("layers.0.ffn.experts.48.w1.scale", (4, 4), torch.uint8, _FakeSink())
+        viewed = tr.view(e8m0_dtype)
+        assert not unsupported
+        assert isinstance(viewed, reload_trace.TraceTensor)
+        assert viewed.dtype == e8m0_dtype
+        assert viewed._lost is None
+
+        # Case 2: torch.Tensor.view is already _fixed_view while VIEW_OPS holds stale fake_megatron_view.
+        monkeypatch.setattr(reload_trace, "VIEW_OPS", (orig_view_ops - {orig_view, raw_view}) | {fake_megatron_view})
+        npu_patch._patch_vllm_reload_trace_view_ops()
+        tr2 = reload_trace.TraceTensor.checkpoint("layers.0.ffn.experts.49.w1.scale", (4, 4), torch.uint8, _FakeSink())
+        viewed2 = tr2.view(e8m0_dtype)
+        assert not unsupported
+        assert isinstance(viewed2, reload_trace.TraceTensor)
+        assert viewed2.dtype == e8m0_dtype
+        assert viewed2._lost is None
+    finally:
+        torch.Tensor.view = orig_view
+        reload_trace.VIEW_OPS = orig_view_ops
 
 
 @pytest.mark.parametrize("is_npu", [False, True])
@@ -649,12 +689,11 @@ def _install_fake_reload(monkeypatch, events, *, is_npu=False, direct=True):
 
 
 @pytest.mark.parametrize("scheme", ["compressed-tensors", "fp8"])
-@pytest.mark.parametrize("direct", [False, True])
-def test_ascend_quantized_reload_preserves_weight_and_scale_across_buckets(monkeypatch, scheme, direct):
+def test_ascend_quantized_reload_preserves_weight_and_scale_across_buckets(monkeypatch, scheme):
     from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
 
     events = []
-    _install_fake_reload(monkeypatch, events, is_npu=True, direct=direct)
+    _install_fake_reload(monkeypatch, events, is_npu=True, direct=True)
     model = _ToyModel()
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
@@ -665,16 +704,14 @@ def test_ascend_quantized_reload_preserves_weight_and_scale_across_buckets(monke
     monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
     monkeypatch.setattr(_vllm_rollout_utils, "is_quantized_model", lambda _: scheme == "fp8")
 
-    # A layerwise loader retains the weight until its scale arrives in a later bucket.
     storage = torch.empty(4, dtype=torch.uint8)
     loaded = {}
 
     def load_weights(weights):
         for name, tensor in weights:
             events.append(name)
-            if direct:
-                assert tensor.data_ptr() == storage.data_ptr()
-            loaded[name] = tensor.clone() if direct else tensor
+            assert tensor.data_ptr() == storage.data_ptr()
+            loaded[name] = tensor.clone()
 
     def recv():
         name, dtype, value = next(shards)

@@ -143,7 +143,7 @@ def test_patch_bypasses_ipv6_coord_store_and_propagates_reexports(monkeypatch):
         parallel_config=SimpleNamespace(
             data_parallel_size=4,
             enable_elastic_ep=False,
-            data_parallel_master_ip="fdbd:dc61:11:168::85",
+            data_parallel_master_ip="fd00:db8:1::85",
             _coord_store_port=0,
         )
     )
@@ -151,15 +151,15 @@ def test_patch_bypasses_ipv6_coord_store_and_propagates_reexports(monkeypatch):
         assert coord_port == 0
         assert other_port == 45678
     assert dist_utils.create_tcp_store is fake_create_tcp_store
-    assert calls == [("fdbd:dc61:11:168::85", 12345, {"is_master": False, "world_size": 4})]
+    assert calls == [("fd00:db8:1::85", 12345, {"is_master": False, "world_size": 4})]
 
 
 @pytest.mark.parametrize(
     ("dp_size", "enable_elastic_ep", "master_ip"),
     [
         (4, False, "127.0.0.1"),
-        (1, False, "fdbd:dc61:11:168::85"),
-        (4, True, "fdbd:dc61:11:168::85"),
+        (1, False, "fd00:db8:1::85"),
+        (4, True, "fd00:db8:1::85"),
     ],
 )
 def test_disable_vllm_ipv6_coord_store_noop_when_not_applicable(monkeypatch, dp_size, enable_elastic_ep, master_ip):

@@ -592,6 +592,29 @@ class CheckpointEngineManager:
         self._sharded_p2p_bundle_cache = (cache_key, windows, plan_id, compressed_wire_plan, per_rank_windows)
         return windows, plan_id, compressed_wire_plan, per_rank_windows
 
+    def _resolve_sharded_p2p_layout_mode(
+        self,
+        engine_kwargs: dict[str, Any],
+        pool_targets: RolloutPoolTargets | None = None,
+    ) -> str:
+        """Select ``sharded_p2p`` slab orientation.
+
+        Uses ``raw`` (row-major, zero transpose copies on both trainer and rollout) when rollout
+        never shards along dim 1 (``tensor_model_parallel_size == 1``), and ``canonical``
+        (column-major for RowParallelLinear weights) when ``TP > 1`` or unknown. An explicit
+        ``engine_kwargs["layout_mode"]`` (other than ``"auto"``) always overrides auto-selection.
+        """
+        explicit = engine_kwargs.get("layout_mode")
+        if explicit is not None and str(explicit) not in ("", "auto"):
+            return str(explicit)
+        max_tp = int(getattr(pool_targets, "max_tensor_model_parallel_size", 0) or 0) if pool_targets is not None else 0
+        if max_tp <= 0 and self.replicas:
+            tps = [
+                int(getattr(getattr(r, "config", None), "tensor_model_parallel_size", 0) or 0) for r in self.replicas
+            ]
+            max_tp = max(tps, default=0)
+        return "raw" if max_tp == 1 else "canonical"
+
     def build_process_group(self, rollout: RayWorkerGroup):
         """Build process group for actor worker group and rollout replicas."""
         actor_wg = self.actor_wg
@@ -599,7 +622,7 @@ class CheckpointEngineManager:
         if self.backend == "sharded_p2p":
             bucket_size = int(self.config.update_weights_bucket_megabytes) << 20
             engine_kwargs = dict((self.config.engine_kwargs or {}).get("sharded_p2p", {}) or {})
-            layout_mode = str(engine_kwargs.get("layout_mode", "canonical"))
+            layout_mode = self._resolve_sharded_p2p_layout_mode(engine_kwargs)
             windows, _plan_id, _wire_plan, _per_rank = self._ensure_sharded_p2p_plan_bundle(
                 bucket_size=bucket_size, layout_mode=layout_mode
             )
@@ -891,7 +914,7 @@ class CheckpointEngineManager:
         n_trainers = self.actor_wg.world_size
         bucket_size = int(self.config.update_weights_bucket_megabytes) << 20
         wire_engine_kwargs = dict((self.config.engine_kwargs or {}).get("sharded_p2p", {}) or {})
-        layout_mode = str(wire_engine_kwargs.get("layout_mode", "canonical"))
+        layout_mode = self._resolve_sharded_p2p_layout_mode(wire_engine_kwargs, pool_targets=pool_targets)
         wire_engine_kwargs.setdefault("ephemeral_buffers", is_colocated)
 
         # Step 0: Quiesce generation (standalone) and prepare weight / KV memory state.

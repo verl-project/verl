@@ -54,17 +54,24 @@ if importlib.util.find_spec("mindspeed") is not None:
         import torch
 
         _wrapped_view = torch.Tensor.view
-        _orig_view = getattr(_wrapped_view, "__wrapped__", None)
-        if _orig_view is not None and not getattr(_wrapped_view, "_verl_dtype_view_fixed", False):
+        _orig_view = getattr(_wrapped_view, "_verl_orig_view", None)
+        if _orig_view is None:
+            _orig_view = _wrapped_view
+            while hasattr(_orig_view, "__wrapped__"):
+                _orig_view = _orig_view.__wrapped__
+        if _orig_view is not _wrapped_view and not getattr(_wrapped_view, "_verl_dtype_view_fixed", False):
 
             @wraps(_orig_view)
             def _verl_fixed_tensor_view(tensor, *args, **kwargs):
+                if type(tensor) is not torch.Tensor:
+                    return _orig_view(tensor, *args, **kwargs)
                 if not kwargs and len(args) == 1 and isinstance(args[0], torch.dtype):
                     if args[0].itemsize == tensor.element_size():
                         return _orig_view(tensor, args[0])
                 return _wrapped_view(tensor, *args, **kwargs)
 
             _verl_fixed_tensor_view._verl_dtype_view_fixed = True
+            _verl_fixed_tensor_view._verl_orig_view = _orig_view
             torch.Tensor.view = _verl_fixed_tensor_view
     except Exception:
         pass

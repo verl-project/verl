@@ -1723,18 +1723,12 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                 raise NotImplementedError("sharded_p2p with vLLM does not support EPLB")
 
         lora_enabled = getattr(self, "lora_as_adapter", False) or bool(engine_kwargs.get("enable_lora"))
-        if (
-            not is_torch_npu_available(check_device=False)
-            and wt_backend != "sharded_rdt"
-            and not engine_kwargs.get("quantization")
-            and not lora_enabled
-        ):
-            # GPU/ROCm (vLLM >= 0.35): refits update weights in place (direct reload);
-            # sharded_rdt, LoRA, and online quant use layerwise.
-            # Ascend NPU (vLLM 0.34 / vllm-ascend 0.34) stays on layerwise by default
-            # until vllm-ascend >= 0.35 ships replace_parameter across quantized PWAL
-            # and vLLM's auto-fallback direct reload (users may still opt in via env).
-            os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
+        if wt_backend != "sharded_rdt" and not lora_enabled:
+            if is_torch_npu_available(check_device=False) or not engine_kwargs.get("quantization"):
+                # GPU/ROCm (vLLM >= 0.35): refits update weights in place (direct reload);
+                # sharded_rdt, LoRA, and online quant use layerwise.
+                # Ascend NPU (vLLM >= 0.34): refits always use direct reload.
+                os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
 
     def _get_override_generation_config(self) -> dict:
         """Return the override_generation_config dict."""

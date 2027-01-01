@@ -80,7 +80,7 @@ __all__ = ["HixlEngine"]
 _TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
 _CANN_HIXL_PARAM_INVALID = 103900
 # CANN HIXL returns 503900 (FAILED) both for transient ephemeral-port bind races and for
-# missing UB fullmesh topology (ResolveMeshDieIdFromTopo on CANN 9.2.1 Ascend 950DT).
+# missing UB fullmesh topology (ResolveMeshDieIdFromTopo on CANN 9.2.1 Ascend 950).
 _CANN_HIXL_FAILED = 503900
 _HIXL_AUTO_PORT_MAX_RETRIES = 5
 _DEFAULT_HOST_ROCE_NET_INSTANCE_ID = "cluster_0"

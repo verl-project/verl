@@ -937,3 +937,56 @@ def test_publisher_rejects_unexpected_group_order():
             pub._pack_window(windows[0], 0, bad_iter, {}, {("w0", (0, 0)): 0})
     finally:
         pub.close()
+
+
+def test_copy_tensor_bytes_uint8_e8m0():
+    from verl.checkpoint_engine.sharded_p2p.transport import copy_tensor_bytes
+
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0_dtype is None:
+        pytest.skip("PyTorch build does not support float8_e8m0fnu")
+
+    src_u8 = torch.tensor([[120, 127], [130, 131]], dtype=torch.uint8)
+    dst_e8m0 = torch.zeros((2, 2), dtype=torch.uint8).view(e8m0_dtype)
+    copy_tensor_bytes(dst_e8m0, src_u8)
+    assert torch.equal(dst_e8m0.view(torch.uint8), src_u8)
+
+    dst_u8 = torch.zeros((2, 2), dtype=torch.uint8)
+    copy_tensor_bytes(dst_u8, dst_e8m0)
+    assert torch.equal(dst_u8, src_u8)
+
+
+def test_resolve_sharded_p2p_layout_mode_auto_raw_for_tp1():
+    import types
+
+    from verl.checkpoint_engine.base import CheckpointEngineManager
+    from verl.workers.rollout.replica import RolloutPoolTargets
+
+    mgr = object.__new__(CheckpointEngineManager)
+    mgr.replicas = []
+
+    tp1_targets = RolloutPoolTargets(
+        worker_handles=[],
+        server_handles=[],
+        replica_world_sizes=[],
+        wake_server_handles=[],
+        requires_global_steps=False,
+        max_tensor_model_parallel_size=1,
+    )
+    tp2_targets = RolloutPoolTargets(
+        worker_handles=[],
+        server_handles=[],
+        replica_world_sizes=[],
+        wake_server_handles=[],
+        requires_global_steps=False,
+        max_tensor_model_parallel_size=2,
+    )
+    assert mgr._resolve_sharded_p2p_layout_mode({}, pool_targets=tp1_targets) == "raw"
+    assert mgr._resolve_sharded_p2p_layout_mode({"layout_mode": "auto"}, pool_targets=tp1_targets) == "raw"
+    assert mgr._resolve_sharded_p2p_layout_mode({"layout_mode": "canonical"}, pool_targets=tp1_targets) == "canonical"
+    assert mgr._resolve_sharded_p2p_layout_mode({}, pool_targets=tp2_targets) == "canonical"
+
+    mgr.replicas = [types.SimpleNamespace(config=types.SimpleNamespace(tensor_model_parallel_size=1))]
+    assert mgr._resolve_sharded_p2p_layout_mode({}) == "raw"
+    mgr.replicas = [types.SimpleNamespace(config=types.SimpleNamespace(tensor_model_parallel_size=4))]
+    assert mgr._resolve_sharded_p2p_layout_mode({}) == "canonical"
