@@ -105,8 +105,9 @@ class ShardedP2PWeightReceiver:
         *,
         peer_rank_map: Optional[dict[str, int]] = None,
         plan_id: Optional[str] = None,
-    ) -> None:
-        """Connect the persistent initiator to all trainer targets and store window layouts."""
+        active_only: bool = False,
+    ) -> dict[str, Any]:
+        """Connect the persistent initiator to publishing trainer targets and store window layouts."""
         if self._puller is None:
             raise RuntimeError("ShardedP2PWeightReceiver.init called before prepare")
         targets = [ShardedP2PTargetMeta.from_wire_dict(d) for d in target_metas]
@@ -117,8 +118,15 @@ class ShardedP2PWeightReceiver:
         reader_idx = None
         if peer_rank_map is not None and self._puller.peer_id in peer_rank_map:
             reader_idx = int(peer_rank_map[self._puller.peer_id])
-        if self._puller.connect_targets(targets, windows, reader_index=reader_idx, plan_id=resolved_plan_id):
+        if self._puller.connect_targets(
+            targets,
+            windows,
+            reader_index=reader_idx,
+            plan_id=resolved_plan_id,
+            active_only=active_only,
+        ):
             self._box_source = None
+        return {"active_publishers": self._puller.active_publishers}
 
     def dispatch_control_op(self, op: str, payload: dict[str, Any]) -> Any:
         if op == "prepare":
@@ -128,13 +136,13 @@ class ShardedP2PWeightReceiver:
                 reader_index=int(payload.get("reader_index", 0)),
             )
         if op == "init":
-            self.init(
+            return self.init(
                 target_metas=payload["target_metas"],
                 stream_plan=payload.get("stream_plan"),
                 peer_rank_map=payload.get("peer_rank_map"),
                 plan_id=payload.get("plan_id"),
+                active_only=bool(payload.get("active_only", False)),
             )
-            return None
         if op == "finalize":
             self.finalize()
             return None

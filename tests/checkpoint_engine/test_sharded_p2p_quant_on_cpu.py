@@ -1705,3 +1705,123 @@ def test_fp4_cpu_reference_rtne_midpoints():
     for i, exp_code in enumerate(expected_even_codes):
         assert nibbles[1 + i] == exp_code
         assert nibbles[1 + len(mids) + i] == (0x8 | exp_code)
+
+
+def test_batched_cross_boundary_fp8_amax_matches_single_all_reduce_bitwise(monkeypatch):
+    """B3: precompute_batched_cross_boundary_amax produces bitwise identical FP8 weights & scales in 1 all_reduce."""
+    from torch.distributed.tensor import Replicate, Shard
+
+    from verl.workers.qat import sharded_quant as sq
+    from verl.workers.qat.sharded_quant import precompute_batched_cross_boundary_amax
+
+    # Fake 4-rank FSDP Shard(0) group where full_rows=192, block_rows=128 -> local nr=48 crosses block boundary!
+    class _FakeMesh:
+        def __init__(self, coord, sizes):
+            self._coord = coord
+            self._sizes = sizes
+
+        def get_coordinate(self):
+            return self._coord
+
+        def size(self, dim):
+            return self._sizes[dim]
+
+        def get_group(self, mesh_dim=0):
+            return f"pg-{self._coord[0]}" if len(self._sizes) > 1 else "pg-world"
+
+    recipe = BlockQuantRecipe(
+        block_rows=128,
+        block_cols=128,
+        pack_factor=1,
+        weight_dtype=torch.float8_e4m3fn,
+        scale_dtype=torch.uint8,
+        scale_fmt="ue8m0",
+        weight_key="weight",
+        scale_key="scale",
+        is_fp4=False,
+    )
+
+    torch.manual_seed(123)
+    full_tensors = {
+        "layers.0.q_proj.weight": torch.randn((256, 256), dtype=torch.bfloat16) * 3.0,
+        "layers.0.k_proj.weight": torch.randn((384, 256), dtype=torch.bfloat16) * 2.5,
+        "layers.0.v_proj.weight": torch.randn((128, 256), dtype=torch.bfloat16) * 1.7,
+    }
+    shard_size = 4
+
+    # Simulate rank-by-rank local shards + deterministic elementwise MAX across all 4 ranks.
+    all_reduce_calls = []
+
+    def _run_per_rank(batched: bool):
+        all_reduce_calls.clear()
+        per_rank_items: list[list[tuple[str, torch.Tensor, ShardSpec, BlockQuantRecipe]]] = [[] for _ in range(shard_size)]
+        for r in range(shard_size):
+            mesh = _FakeMesh((0, r), (2, shard_size))
+            for name, full in full_tensors.items():
+                nr = full.shape[0] // shard_size
+                r0 = r * nr
+                spec = ShardSpec(
+                    full_shape=tuple(full.shape),
+                    place=None,
+                    mesh=mesh,
+                    placements=(Replicate(), Shard(0)),
+                    publish_all_replicas=True,
+                )
+                # Patch compute_local_shape_and_global_offset via explicit BlockPlacement in derive path:
+                local = full[r0 : r0 + nr].contiguous().reshape(-1)
+                per_rank_items[r].append((name, local, spec, recipe))
+
+        def _fake_compute(shape, mesh, placements):
+            r = mesh.get_coordinate()[-1]
+            nr = shape[0] // shard_size
+            return (nr, shape[1]), (r * nr, 0)
+
+        monkeypatch.setattr("verl.workers.engine.spec.compute_local_shape_and_global_offset", _fake_compute)
+
+        if batched:
+            # Capture each rank's flat buffer before reduction, compute exact cross-rank MAX, then return.
+            captured: list[torch.Tensor] = []
+
+            def _capture_max(buf, pg):
+                all_reduce_calls.append((pg, buf.numel()))
+                captured.append(buf.clone())
+                return buf
+
+            monkeypatch.setattr(sq, "_all_reduce_max_inplace", _capture_max)
+            for r in range(shard_size):
+                precompute_batched_cross_boundary_amax(per_rank_items[r])
+            assert len(all_reduce_calls) == shard_size  # Exactly 1 all_reduce per rank for all 3 weights!
+            global_max = torch.stack(captured, dim=0).amax(dim=0)
+
+            monkeypatch.setattr(sq, "_all_reduce_max_inplace", lambda buf, pg: buf.copy_(global_max))
+            out = {}
+            for r in range(shard_size):
+                amax_map = precompute_batched_cross_boundary_amax(per_rank_items[r])
+                out[r] = {
+                    name: quantize_param_shard(name, local, spec, rec, precomputed_amax=amax_map[name])
+                    for name, local, spec, rec in per_rank_items[r]
+                }
+            return out
+
+        # Single-tensor baseline: compute exact per-tensor global max across ranks.
+        out = {r: {} for r in range(shard_size)}
+        for idx, name in enumerate(full_tensors):
+            captured = []
+            monkeypatch.setattr(sq, "_all_reduce_max_inplace", lambda buf, pg: (captured.append(buf.clone()), buf)[1])
+            for r in range(shard_size):
+                n, local, spec, rec = per_rank_items[r][idx]
+                quantize_param_shard(n, local, spec, rec)
+            global_max = torch.stack(captured, dim=0).amax(dim=0)
+            monkeypatch.setattr(sq, "_all_reduce_max_inplace", lambda buf, pg: buf.copy_(global_max))
+            for r in range(shard_size):
+                n, local, spec, rec = per_rank_items[r][idx]
+                out[r][name] = quantize_param_shard(n, local, spec, rec)
+        return out
+
+    ref = _run_per_rank(batched=False)
+    got = _run_per_rank(batched=True)
+    for r in range(shard_size):
+        for name in full_tensors:
+            for (n1, t1, _), (n2, t2, _) in zip(ref[r][name], got[r][name], strict=True):
+                assert n1 == n2
+                _assert_bit_exact(t1, t2)

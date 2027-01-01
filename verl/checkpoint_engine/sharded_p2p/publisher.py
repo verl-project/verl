@@ -257,6 +257,10 @@ class StreamPublisher:
 
         t0 = time.perf_counter()
         if num_readers <= 0:
+            # Drain source.iter_groups() so any distributed collectives (e.g. cross-boundary FP8
+            # quantization amax reductions or fallback collectives) stay in sync across all trainer ranks.
+            for _ in source.iter_groups():
+                pass
             return {"windows": len(windows), "bytes_packed": 0, "pack_s": 0.0, "wait_s": 0.0, "sync_s": 0.0}
 
         # Track the last window that references each yielded shard so split oversized tensors are

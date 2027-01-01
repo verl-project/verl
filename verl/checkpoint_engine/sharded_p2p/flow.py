@@ -172,6 +172,7 @@ class StreamInitiatorFlow:
         self.timeout = float(timeout)
         self._sockets: dict[int, zmq.asyncio.Socket] = {}
         self._addrs: dict[int, str] = {}
+        self._recv_locks: dict[int, asyncio.Lock] = {}
         # (trainer_rank, session_id) -> set of received ready window_ids
         self._ready: dict[tuple[int, int], set[int]] = defaultdict(set)
 
@@ -198,6 +199,7 @@ class StreamInitiatorFlow:
 
     def _disconnect_one(self, rank: int) -> None:
         self._addrs.pop(rank, None)
+        self._recv_locks.pop(rank, None)
         sock = self._sockets.pop(rank, None)
         if sock is not None and not sock.closed:
             sock.close(linger=0)
@@ -209,18 +211,27 @@ class StreamInitiatorFlow:
 
     async def _wait_one_ready(self, rank: int, session_id: int, window_id: int, deadline: float) -> None:
         key = (rank, int(session_id))
+        if window_id in self._ready[key]:
+            return
         sock = self._sockets[rank]
+        lock = self._recv_locks.get(rank)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._recv_locks[rank] = lock
         while window_id not in self._ready[key]:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"StreamInitiatorFlow({self.reader_id}) timed out waiting for READY(session={session_id}, "
-                    f"window={window_id}) from trainer {rank}"
-                )
-            frames = await asyncio.wait_for(sock.recv_multipart(), timeout=remaining)
-            kind, msg_session, msg_window = pickle.loads(frames[-1])
-            if kind == "READY":
-                self._ready[(rank, int(msg_session))].add(int(msg_window))
+            async with lock:
+                if window_id in self._ready[key]:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"StreamInitiatorFlow({self.reader_id}) timed out waiting for READY(session={session_id}, "
+                        f"window={window_id}) from trainer {rank}"
+                    )
+                frames = await asyncio.wait_for(sock.recv_multipart(), timeout=remaining)
+                kind, msg_session, msg_window = pickle.loads(frames[-1])
+                if kind == "READY":
+                    self._ready[(rank, int(msg_session))].add(int(msg_window))
 
     async def wait_ready(self, session_id: int, window_id: int, trainer_ranks: list[int] | None = None) -> None:
         """Wait until every trainer in ``trainer_ranks`` signals ``READY(session_id, window_id)``."""

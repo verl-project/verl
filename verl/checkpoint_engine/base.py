@@ -917,32 +917,46 @@ class CheckpointEngineManager:
         layout_mode = self._resolve_sharded_p2p_layout_mode(wire_engine_kwargs, pool_targets=pool_targets)
         wire_engine_kwargs.setdefault("ephemeral_buffers", is_colocated)
 
-        # Step 0: Quiesce generation (standalone) and prepare weight / KV memory state.
-        if is_colocated:
-            if pool_targets.wake_server_handles:
-                await pool_targets.resume_weights()
-        else:
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
-
+        # Step 0 & Step 1: Quiesce generation (standalone) / wake weights (colocated), cold-plan
+        # global lockstep stream windows once (cached after first sync), and prepare trainer targets
+        # + rollout initiators. When the stream plan is already cached in colocated mode, overlap
+        # trainer `prepare` with rollout `resume_weights()` to hide trainer RPC latency.
+        plan_was_cached = getattr(self, "_sharded_p2p_bundle_cache", None) is not None
         prepare_started = False
         finalized = False
         try:
+            trainer_metas_future: asyncio.Future[list[Any]] | None = None
+            if is_colocated:
+                if plan_was_cached:
+                    prepare_started = True
+                    trainer_metas_future = asyncio.gather(
+                        *self.actor_wg.execute_checkpoint_engine(
+                            ["prepare"] * n_trainers,
+                            rank=list(range(n_trainers)),
+                            role=["trainer"] * n_trainers,
+                        )
+                    )
+                if pool_targets.wake_server_handles:
+                    await pool_targets.resume_weights()
+            else:
+                await self.abort_replicas()
+                await self.release_kv_cache_replicas()
+
             prepare_started = True
-            # Step 1: Cold-plan global lockstep stream windows once (cached after first sync),
-            # and prepare trainer targets + rollout initiators concurrently.
-            plan_was_cached = getattr(self, "_sharded_p2p_bundle_cache", None) is not None
             windows, plan_id, compressed_wire_plan, per_rank_windows = self._ensure_sharded_p2p_plan_bundle(
                 bucket_size=bucket_size,
                 layout_mode=layout_mode,
             )
-            trainer_metas_coro = asyncio.gather(
-                *self.actor_wg.execute_checkpoint_engine(
-                    ["prepare"] * n_trainers,
-                    rank=list(range(n_trainers)),
-                    role=["trainer"] * n_trainers,
+            if trainer_metas_future is None:
+                trainer_metas_coro = asyncio.gather(
+                    *self.actor_wg.execute_checkpoint_engine(
+                        ["prepare"] * n_trainers,
+                        rank=list(range(n_trainers)),
+                        role=["trainer"] * n_trainers,
+                    )
                 )
-            )
+            else:
+                trainer_metas_coro = trainer_metas_future
             rollout_wire_coro = pool_targets.sharded_p2p_rpc(
                 "prepare",
                 {"bucket_size": bucket_size, "engine_kwargs": wire_engine_kwargs},
@@ -1005,11 +1019,13 @@ class CheckpointEngineManager:
                 "target_metas": [m.to_wire_dict() for m in trainer_metas],
                 "plan_id": plan_id,
                 "peer_rank_map": peer_rank_map,
+                "active_only": True,
             }
             if not all_rollout_cached:
                 init_payload["stream_plan"] = compressed_wire_plan
 
-            # Step 2: Configure trainer windows + reader count and connect rollout initiators to targets.
+            # Step 2: Configure trainer windows + exact active reader counts and connect rollout
+            # initiators ONLY to their active publishing trainer ranks (O(dp_shard) peer degree).
             trainer_windows = (
                 list(per_rank_windows)
                 if trainer_restarted
@@ -1018,20 +1034,63 @@ class CheckpointEngineManager:
                     for idx, m in enumerate(trainer_metas)
                 ]
             )
-            actor_init_kwargs = {
-                "method": ["init_process_group"] * n_trainers,
-                "rank": list(range(n_trainers)),
-                "world_size": [n_trainers + n_readers] * n_trainers,
-                "role": ["trainer"] * n_trainers,
-                "num_trainers": [n_trainers] * n_trainers,
-                "num_readers": [n_readers] * n_trainers,
-                "windows": trainer_windows,
-                "plan_id": [plan_id] * n_trainers,
-            }
-            await asyncio.gather(
-                *self.actor_wg.execute_checkpoint_engine(**actor_init_kwargs),
-                pool_targets.sharded_p2p_rpc("init", init_payload),
+            reader_counts_cache = getattr(self, "_sharded_p2p_reader_counts_cache", None)
+            counts_cache_key = (plan_id, tuple(rollout_peer_ids))
+            cached_counts = (
+                reader_counts_cache[1]
+                if (
+                    not trainer_restarted
+                    and reader_counts_cache is not None
+                    and reader_counts_cache[0] == counts_cache_key
+                    and len(reader_counts_cache[1]) == n_trainers
+                )
+                else None
             )
+
+            if cached_counts is not None:
+                actor_init_kwargs = {
+                    "method": ["init_process_group"] * n_trainers,
+                    "rank": list(range(n_trainers)),
+                    "world_size": [n_trainers + n_readers] * n_trainers,
+                    "role": ["trainer"] * n_trainers,
+                    "num_trainers": [n_trainers] * n_trainers,
+                    "num_readers": list(cached_counts),
+                    "windows": trainer_windows,
+                    "plan_id": [plan_id] * n_trainers,
+                }
+                await asyncio.gather(
+                    *self.actor_wg.execute_checkpoint_engine(**actor_init_kwargs),
+                    pool_targets.sharded_p2p_rpc("init", init_payload),
+                )
+            else:
+                rollout_init_results = await pool_targets.sharded_p2p_rpc("init", init_payload)
+                exact_counts = [0] * n_trainers
+                have_active_info = True
+                for server_items in rollout_init_results:
+                    if not isinstance(server_items, list):
+                        have_active_info = False
+                        break
+                    for item in server_items:
+                        if not isinstance(item, dict) or "active_publishers" not in item:
+                            have_active_info = False
+                            break
+                        for pub_rank in item["active_publishers"]:
+                            exact_counts[int(pub_rank)] += 1
+                    if not have_active_info:
+                        break
+                trainer_num_readers = exact_counts if have_active_info else [n_readers] * n_trainers
+                self._sharded_p2p_reader_counts_cache = (counts_cache_key, list(trainer_num_readers))
+                actor_init_kwargs = {
+                    "method": ["init_process_group"] * n_trainers,
+                    "rank": list(range(n_trainers)),
+                    "world_size": [n_trainers + n_readers] * n_trainers,
+                    "role": ["trainer"] * n_trainers,
+                    "num_trainers": [n_trainers] * n_trainers,
+                    "num_readers": trainer_num_readers,
+                    "windows": trainer_windows,
+                    "plan_id": [plan_id] * n_trainers,
+                }
+                await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(**actor_init_kwargs))
 
             # Step 3: Stream windows via one-sided READ directly into rollout workers.
             session_id = self._next_sharded_p2p_session_id(global_steps)

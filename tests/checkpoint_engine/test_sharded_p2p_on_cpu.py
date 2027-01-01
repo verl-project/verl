@@ -990,3 +990,178 @@ def test_resolve_sharded_p2p_layout_mode_auto_raw_for_tp1():
     assert mgr._resolve_sharded_p2p_layout_mode({}) == "raw"
     mgr.replicas = [types.SimpleNamespace(config=types.SimpleNamespace(tensor_model_parallel_size=4))]
     assert mgr._resolve_sharded_p2p_layout_mode({}) == "canonical"
+
+
+def test_replica_affinity_dedup_bounds_hsdp_peer_degree_and_balances_load():
+    """A1 + A2: HSDP replica-affinity deduplication pins each reader to O(dp_shard) publishers."""
+    from verl.checkpoint_engine.sharded_p2p.layout import (
+        active_publishers_for_layouts,
+        assign_stream_duplicates,
+    )
+    from verl.workers.engine.hf_shard import ExportGroup, HFShardMeta
+
+    # 4 HSDP replicas x 2 dp_shard = 8 trainer ranks, plus replicated norms owned by all 8 ranks.
+    dp_replicate, dp_shard = 4, 2
+    n_trainers = dp_replicate * dp_shard
+    per_rank_groups: list[list[ExportGroup]] = [[] for _ in range(n_trainers)]
+    for rep in range(dp_replicate):
+        for sh in range(dp_shard):
+            rank = rep * dp_shard + sh
+            groups = []
+            for layer in range(4):
+                w_name = f"layers.{layer}.proj.weight"
+                groups.append(
+                    ExportGroup(
+                        w_name,
+                        (HFShardMeta(w_name, (8, 4), torch.float32, (sh * 4, 0), (4, 4)),),
+                        collective=False,
+                    )
+                )
+                norm_name = f"layers.{layer}.norm.weight"
+                groups.append(
+                    ExportGroup(
+                        norm_name,
+                        (HFShardMeta(norm_name, (4,), torch.float32, (0,), (4,)),),
+                        collective=False,
+                    )
+                )
+            per_rank_groups[rank] = groups
+
+    windows = ShardedP2PCheckpointEngine.compile_plan(per_rank_groups, bucket_size=512)
+    window_layouts = [(w.window_id, w.layouts) for w in windows]
+
+    # Each reader must only talk to dp_shard == 2 publishers (NOT all 8!), and all 4 replicas
+    # must receive equal reader load when n_readers == 8.
+    pub_counts = [0] * n_trainers
+    for reader in range(8):
+        skips = assign_stream_duplicates(windows, reader=reader)
+        active = active_publishers_for_layouts(window_layouts, reader=reader)
+        assert len(active) == dp_shard, f"reader {reader} connected to {active} instead of {dp_shard} peers"
+        assert len(skips) > 0
+        for p in active:
+            pub_counts[p] += 1
+    assert pub_counts == [2] * n_trainers
+
+
+def test_active_only_connect_and_pipelined_multibatch_compiled_scatter_end_to_end():
+    """A2 + B1 + B2: active_only connects only O(dp_shard) peers, pipelines multi-batch RDMA, and coalesces scatter."""
+    from verl.checkpoint_engine.sharded_p2p.installer import BoxSource, Scatter, ScatterTarget
+
+    torch.manual_seed(7)
+    # 2 HSDP replicas x 2 shards = 4 trainers, 2 readers (each reader should connect to ONLY 2 trainers!).
+    full = {
+        f"w{i}": torch.randn((8, 8), dtype=torch.float32)
+        for i in range(6)
+    }
+
+    class _HSDPReplicaTrainer:
+        def __init__(self, rank: int):
+            self.rank = rank
+            self.shard = rank % 2
+
+        def get_per_tensor_param_shard(self):
+            def _gen():
+                for name, tensor in full.items():
+                    lo = self.shard * 4
+                    yield (
+                        name,
+                        tensor[lo : lo + 4].contiguous().reshape(-1),
+                        ShardSpec(
+                            full_shape=tuple(tensor.shape),
+                            place=BlockPlacement((4, 8), (lo, 0), tuple(tensor.shape)),
+                            contributes=True,
+                        ),
+                    )
+
+            return _gen(), None
+
+    trainers = [_HSDPReplicaTrainer(r) for r in range(4)]
+    sources = [ShardSpecHFShardSource(t, cast_fp32_to=None) for t in trainers]
+    per_rank_groups = [s.plan() for s in sources]
+    # Small bucket_size forces multiple windows AND multiple ReadBatches per window.
+    bucket_size = 512
+    windows = ShardedP2PCheckpointEngine.compile_plan(per_rank_groups, bucket_size=bucket_size)
+    wire_plan = stream_plan_to_wire(windows)
+
+    engines = [
+        ShardedP2PCheckpointEngine(bucket_size=bucket_size, device="cpu", p2p_backend="loopback", num_buffers=2)
+        for _ in range(4)
+    ]
+    receivers = [ShardedP2PWeightReceiver() for _ in range(2)]
+
+    async def _run():
+        try:
+            t_metas = [e.prepare(rank=r, role="trainer") for r, e in enumerate(engines)]
+            r_preps = [
+                rec.prepare(
+                    bucket_size=bucket_size,
+                    engine_kwargs={"device": "cpu", "p2p_backend": "loopback", "recv_buffers": 2},
+                    reader_index=idx,
+                )
+                for idx, rec in enumerate(receivers)
+            ]
+            peer_rank_map = {p["peer_id"]: idx for idx, p in enumerate(r_preps)}
+            target_dicts = [m.to_wire_dict() for m in t_metas]
+
+            counts = [0] * 4
+            for rec in receivers:
+                info = rec.init(target_dicts, wire_plan, peer_rank_map=peer_rank_map, plan_id="hsdp-opt", active_only=True)
+                assert len(info["active_publishers"]) == 2
+                for pub in info["active_publishers"]:
+                    counts[pub] += 1
+            assert counts == [1, 1, 1, 1]
+
+            for r, e in enumerate(engines):
+                e.init_process_group(
+                    rank=r,
+                    world_size=6,
+                    role="trainer",
+                    num_trainers=4,
+                    num_readers=counts[r],
+                    windows=windows,
+                    plan_id="hsdp-opt",
+                )
+
+            # Build direct-scatter BoxSources to verify CompiledBatchInstallPlan coalescing across 2 rounds.
+            dst_by_reader = [{k: torch.zeros_like(v) for k, v in full.items()} for _ in range(2)]
+
+            def _make_bs(dst_map):
+                bs = BoxSource()
+                bs.plans = {
+                    k: Scatter((ScatterTarget(box=((0, 0), tuple(t.shape)), dst=t),))
+                    for k, t in dst_map.items()
+                }
+                return bs
+
+            for session_id in (1, 2):
+                for dst_map in dst_by_reader:
+                    for t in dst_map.values():
+                        t.zero_()
+                t_tasks = [
+                    asyncio.create_task(e.send_weights(sources[r], global_steps=session_id))
+                    for r, e in enumerate(engines)
+                ]
+                r_tasks = [
+                    asyncio.create_task(
+                        asyncio.to_thread(
+                            rec.apply,
+                            device="cpu",
+                            on_fallback=lambda ws: (_ for _ in ()).throw(AssertionError(f"unexpected fallback {ws}")),
+                            make_box_source=lambda _s, _d, _p, _m=dst_by_reader[idx]: _make_bs(_m),
+                            session_id=session_id,
+                        )
+                    )
+                    for idx, rec in enumerate(receivers)
+                ]
+                await asyncio.gather(*t_tasks, *r_tasks)
+                for idx in range(2):
+                    assert receivers[idx]._puller._compiled_install_plans is not None
+                    for k, expected in full.items():
+                        torch.testing.assert_close(dst_by_reader[idx][k], expected, rtol=0, atol=0)
+        finally:
+            for rec in receivers:
+                rec.close()
+            for e in engines:
+                e.close()
+
+    asyncio.run(_run())

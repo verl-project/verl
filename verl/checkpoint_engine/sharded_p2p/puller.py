@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Optional
 
@@ -26,13 +28,15 @@ import torch
 from verl.plugin.platform import get_platform
 
 from .flow import StreamInitiatorFlow, gather_fail_fast
-from .installer import BoxSource, WeightInstaller
+from .installer import BoxSource, CompiledBatchInstallPlan, WeightInstaller
 from .layout import (
     DEFAULT_ALIGN,
+    Box,
     ReadBatch,
     SlabLayout,
     StreamWindow,
     _expand_segment_metas,
+    active_publishers_for_layouts,
     assign_stream_duplicates,
     compile_read_batches,
 )
@@ -85,11 +89,14 @@ class StreamPuller:
         self._recv_mem = None
 
         self._targets: dict[int, ShardedP2PTargetMeta] = {}
+        self._all_targets: dict[int, ShardedP2PTargetMeta] = {}
         self._peer_info_by_rank: dict[int, bytes] = {}
         self._window_layouts: list[tuple[int, tuple[SlabLayout, ...]]] = []
         self._plan_key: Optional[tuple[int, int]] = None
         self._plan_id: Optional[str] = None
         self._compiled_batches: Optional[list[list[ReadBatch]]] = None
+        self._compiled_install_plans: Optional[list[list[CompiledBatchInstallPlan]]] = None
+        self._compiled_install_cache_key: Optional[tuple[int, int]] = None
 
     def _ensure_engine(self):
         if self._p2p is None:
@@ -167,6 +174,44 @@ class StreamPuller:
         self._ensure_recv_buffer()
         return {"peer_id": self.peer_id, "reader_index": self.reader_index, "plan_id": self._plan_id}
 
+    @property
+    def active_publishers(self) -> list[int]:
+        """Sorted trainer ranks this puller is currently connected to."""
+        return sorted(self._targets)
+
+    def _connect_peer_subset(self, selected: Sequence[ShardedP2PTargetMeta], *, p2p: Any) -> None:
+        assert self._flow is not None
+        old_targets = self._targets
+        self._targets = {t.rank: t for t in selected}
+        for t in selected:
+            prev_info = self._peer_info_by_rank.get(t.rank)
+            if prev_info != t.p2p_info:
+                if prev_info is not None:
+                    old_meta = old_targets.get(t.rank)
+                    if old_meta is not None:
+                        p2p.invalidate_peer(old_meta.peer_id)
+                p2p.add_peer(t.p2p_info)
+                self._peer_info_by_rank[t.rank] = t.p2p_info
+
+        zmq_addrs = {t.rank: t.zmq_addr for t in selected if t.zmq_addr}
+        self._flow.connect(zmq_addrs)
+
+        if selected:
+            n = len(selected)
+            shift = self.reader_index % n
+            ordered = sorted(selected, key=lambda t: (t.rank - shift) % n)
+            warmup_regions = [t.regions[0] for t in ordered if t.regions]
+            if warmup_regions:
+                p2p.warmup_peers(warmup_regions)
+
+    def _ensure_targets_connected(self, required_ranks: set[int]) -> None:
+        missing = required_ranks - set(self._targets)
+        if not missing:
+            return
+        p2p = self._ensure_engine()
+        merged = [self._all_targets[r] for r in sorted(set(self._targets) | missing) if r in self._all_targets]
+        self._connect_peer_subset(merged, p2p=p2p)
+
     def connect_targets(
         self,
         targets: Sequence[ShardedP2PTargetMeta],
@@ -174,8 +219,14 @@ class StreamPuller:
         *,
         reader_index: Optional[int] = None,
         plan_id: Optional[str] = None,
+        active_only: bool = False,
+        ownership_boxes: Optional[dict[str, list[Box]]] = None,
     ) -> bool:
-        """Connect to all publishing trainer targets and cache reader-facing window layouts.
+        """Connect to publishing trainer targets and cache reader-facing window layouts.
+
+        When ``active_only=True`` and window layouts are available, connects HIXL/ZMQ only to the
+        exact subset of trainer ranks that publish at least one shard read by this puller (bounding
+        peer degree to ``O(dp_shard)`` under HSDP/DP replication instead of ``O(N_trainer)``).
 
         Returns ``True`` when the cached stream plan changed (callers should rebuild any
         cached :class:`BoxSource`).
@@ -189,49 +240,42 @@ class StreamPuller:
         if reader_index is not None and int(reader_index) != self.reader_index:
             self.reader_index = int(reader_index)
             self._compiled_batches = None
+            self._compiled_install_plans = None
+            self._compiled_install_cache_key = None
 
-        old_targets = self._targets
-        self._targets = {t.rank: t for t in targets}
-        for t in targets:
-            prev_info = self._peer_info_by_rank.get(t.rank)
-            if prev_info != t.p2p_info:
-                if prev_info is not None:
-                    old_meta = old_targets.get(t.rank)
-                    if old_meta is not None:
-                        p2p.invalidate_peer(old_meta.peer_id)
-                p2p.add_peer(t.p2p_info)
-                self._peer_info_by_rank[t.rank] = t.p2p_info
-
-        zmq_addrs = {t.rank: t.zmq_addr for t in targets if t.zmq_addr}
-        if zmq_addrs:
-            self._flow.connect(zmq_addrs)
-
-        if targets:
-            n = len(targets)
-            shift = self.reader_index % n
-            ordered = sorted(targets, key=lambda t: (t.rank - shift) % n)
-            warmup_regions = [t.regions[0] for t in ordered if t.regions]
-            if warmup_regions:
-                p2p.warmup_peers(warmup_regions)
-
+        plan_changed = False
         if window_layouts is None:
             if plan_id is None or self._plan_id != plan_id:
                 raise RuntimeError(
                     f"StreamPuller(peer={self.peer_id}): init omitted stream_plan for plan_id={plan_id!r}, "
                     f"but cached plan_id is {self._plan_id!r}"
                 )
-            return False
+        else:
+            new_windows = list(window_layouts)
+            new_key = (len(new_windows), sum(len(lay.segments) for _, ls in new_windows for lay in ls))
+            plan_changed = (plan_id is not None and self._plan_id != plan_id) or self._plan_key != new_key
+            if plan_changed:
+                self._window_layouts = new_windows
+                self._plan_key = new_key
+                self._plan_id = plan_id
+                self._compiled_batches = None
+                self._compiled_install_plans = None
+                self._compiled_install_cache_key = None
+            elif plan_id is not None:
+                self._plan_id = plan_id
 
-        new_windows = list(window_layouts)
-        new_key = (len(new_windows), sum(len(lay.segments) for _, ls in new_windows for lay in ls))
-        plan_changed = (plan_id is not None and self._plan_id != plan_id) or self._plan_key != new_key
-        if plan_changed:
-            self._window_layouts = new_windows
-            self._plan_key = new_key
-            self._plan_id = plan_id
-            self._compiled_batches = None
-        elif plan_id is not None:
-            self._plan_id = plan_id
+        self._all_targets = {t.rank: t for t in targets}
+        if active_only and self._window_layouts:
+            active_ranks = active_publishers_for_layouts(
+                self._window_layouts,
+                reader=self.reader_index,
+                boxes=ownership_boxes,
+            )
+            selected = [t for t in targets if t.rank in active_ranks]
+        else:
+            selected = list(targets)
+
+        self._connect_peer_subset(selected, p2p=p2p)
         return plan_changed
 
     def tensor_metas(self) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
@@ -269,10 +313,33 @@ class StreamPuller:
         ]
         self._compiled_batches = compiled
         self._compiled_deterministic = deterministic_order
+        self._compiled_install_plans = None
+        self._compiled_install_cache_key = None
         return compiled
+
+    def _compile_install_plans(
+        self,
+        installer: WeightInstaller,
+        box_source: BoxSource,
+        per_window_batches: list[list[ReadBatch]],
+    ) -> Optional[list[list[CompiledBatchInstallPlan]]]:
+        if type(box_source).scatter_targets is not BoxSource.scatter_targets:
+            return None
+        cache_key = (id(box_source), id(per_window_batches))
+        if self._compiled_install_plans is not None and self._compiled_install_cache_key == cache_key:
+            return self._compiled_install_plans
+        plans = [
+            [installer.compile_batch_plan([seg for plan in batch.plans for seg in plan.segments]) for batch in batches]
+            for batches in per_window_batches
+        ]
+        self._compiled_install_plans = plans
+        self._compiled_install_cache_key = cache_key
+        return plans
 
     def invalidate_compiled_batches(self) -> None:
         self._compiled_batches = None
+        self._compiled_install_plans = None
+        self._compiled_install_cache_key = None
 
     def _invalidate_cached_peers(self) -> None:
         if self._p2p is not None:
@@ -285,7 +352,7 @@ class StreamPuller:
 
     def _ordered_plans(self, plans: Sequence[Any]) -> list[Any]:
         """Ring-shift publisher read order by ``reader_index`` to avoid N:1 RDMA/HCCS fan-in incast."""
-        n = len(self._targets)
+        n = max(len(self._all_targets), len(self._targets))
         if n <= 1 or len(plans) <= 1:
             return list(plans)
         shift = self.reader_index % n
@@ -307,6 +374,17 @@ class StreamPuller:
 
         t0 = time.perf_counter()
         per_window_batches = self._compile_batches(box_source, deterministic_order=deterministic_order)
+        if deterministic_order:
+            needed = {
+                plan.publisher
+                for batches in per_window_batches
+                for batch in batches
+                for plan in batch.plans
+                if plan.ranges
+            }
+            self._ensure_targets_connected(needed)
+
+        per_window_install_plans = self._compile_install_plans(installer, box_source, per_window_batches)
         trainer_ranks = sorted(self._targets)
 
         pulled_bytes = 0
@@ -314,70 +392,105 @@ class StreamPuller:
         read_s = 0.0
         n_slots = len(self._recv_bufs)
         pipeline = n_slots >= 2
+        max_inflight = n_slots if (pipeline and on_batch_installed is None) else 1
         slot_events: list[Any] = [None] * n_slots
-        batch_seq = 0
+
+        # Flatten (window, batch) operations and pre-compute per-(window, publisher) reference counts
+        # so CONSUMED(pub, wid) fires as soon as the final RDMA read from pub in window wid completes,
+        # without ever blocking on global window barriers or racing across concurrent batches.
+        stream_ops: list[tuple[int, ReadBatch, Optional[CompiledBatchInstallPlan]]] = []
+        remaining_pub_reads: dict[int, dict[int, int]] = {}
+        idle_pubs_per_window: list[tuple[int, list[int]]] = []
+
+        for wi, ((wid, _layouts), batches) in enumerate(zip(self._window_layouts, per_window_batches, strict=True)):
+            counts: dict[int, int] = defaultdict(int)
+            for bi, batch in enumerate(batches):
+                install_plan = per_window_install_plans[wi][bi] if per_window_install_plans is not None else None
+                stream_ops.append((wid, batch, install_plan))
+                for plan in batch.plans:
+                    if plan.ranges:
+                        counts[plan.publisher] += 1
+                        pulled_bytes += plan.nbytes
+                        descriptors += len(plan.ranges)
+            remaining_pub_reads[wid] = counts
+            idle = [pub for pub in trainer_ranks if pub not in counts]
+            if idle:
+                idle_pubs_per_window.append((wid, idle))
 
         await self._flow.send_join(session_id)
+
+        async def _peer_skip(pub: int, wid: int) -> None:
+            await self._flow.wait_ready(session_id, wid, [pub])
+            await self._flow.send_consumed(session_id, wid, [pub])
+
+        async def _run_batch_rdma(op_idx: int) -> float:
+            wid, batch, _install_plan = stream_ops[op_idx]
+            slot = op_idx % n_slots
+            if slot_events[slot] is not None:
+                await wait_device_event_async(slot_events[slot])
+                slot_events[slot] = None
+
+            t_read = time.perf_counter()
+            recv_mem = self._recv_mems[slot]
+            ordered = self._ordered_plans(batch.plans)
+            counts = remaining_pub_reads[wid]
+
+            async def _peer_read(
+                pub: int,
+                region: Any,
+                ranges: Sequence[tuple[int, int, int]],
+                _wid: int = wid,
+                _mem: Any = recv_mem,
+            ) -> None:
+                await self._flow.wait_ready(session_id, _wid, [pub])
+                await self._p2p.read_ranges(_mem, region, ranges)
+                counts[pub] -= 1
+                if counts[pub] == 0:
+                    await self._flow.send_consumed(session_id, _wid, [pub])
+
+            coros = []
+            for plan in ordered:
+                if not plan.ranges:
+                    continue
+                pub = plan.publisher
+                target = self._targets[pub]
+                pub_slot = wid % target.num_buffers
+                region = target.regions[pub_slot]
+                coros.append(_peer_read(pub, region, plan.ranges))
+            if coros:
+                await gather_fail_fast(coros)
+            return time.perf_counter() - t_read
+
+        inflight: dict[int, asyncio.Task[float]] = {}
+        skip_tasks: list[asyncio.Task[None]] = []
         try:
-            for (wid, _layouts), batches in zip(self._window_layouts, per_window_batches, strict=True):
-                if not batches:
-                    await self._flow.wait_ready(session_id, wid, trainer_ranks)
-                    await self._flow.send_consumed(session_id, wid, trainer_ranks)
-                    continue
-                if len(batches) == 1:
-                    # Single-batch window fast path: pipeline READY -> READ -> CONSUMED per peer so
-                    # fast trainers start RDMA immediately and receive early CONSUMED ACKs without
-                    # waiting on straggler peers' pack or transfer tails.
-                    batch = batches[0]
-                    slot = batch_seq % n_slots
-                    batch_seq += 1
-                    if slot_events[slot] is not None:
-                        await wait_device_event_async(slot_events[slot])
-                        slot_events[slot] = None
+            for wid, idle in idle_pubs_per_window:
+                for pub in idle:
+                    skip_tasks.append(asyncio.create_task(_peer_skip(pub, wid)))
 
-                    t_read = time.perf_counter()
-                    recv_mem = self._recv_mems[slot]
-                    ordered = self._ordered_plans(batch.plans)
-                    active_pubs: set[int] = set()
-                    coros = []
+            # Prime up to `max_inflight` concurrent RDMA batches across receive ring slots.
+            for idx in range(min(max_inflight, len(stream_ops))):
+                inflight[idx] = asyncio.create_task(_run_batch_rdma(idx))
 
-                    async def _peer_pull(
-                        pub: int,
-                        region: Any,
-                        ranges: Sequence[tuple[int, int, int]],
-                        _wid: int = wid,
-                        _mem: Any = recv_mem,
-                    ) -> None:
-                        await self._flow.wait_ready(session_id, _wid, [pub])
-                        await self._p2p.read_ranges(_mem, region, ranges)
-                        await self._flow.send_consumed(session_id, _wid, [pub])
+            for op_idx, (_wid, batch, install_plan) in enumerate(stream_ops):
+                slot = op_idx % n_slots
+                read_s += await inflight.pop(op_idx)
 
-                    async def _peer_skip(pub: int, _wid: int = wid) -> None:
-                        await self._flow.wait_ready(session_id, _wid, [pub])
-                        await self._flow.send_consumed(session_id, _wid, [pub])
-
-                    for plan in ordered:
-                        if not plan.ranges:
-                            continue
-                        pub = plan.publisher
-                        active_pubs.add(pub)
-                        target = self._targets[pub]
-                        pub_slot = wid % target.num_buffers
-                        region = target.regions[pub_slot]
-                        coros.append(_peer_pull(pub, region, plan.ranges))
-                        pulled_bytes += plan.nbytes
-                        descriptors += len(plan.ranges)
-                    for pub in trainer_ranks:
-                        if pub not in active_pubs:
-                            coros.append(_peer_skip(pub))
-                    if coros:
-                        try:
-                            await gather_fail_fast(coros)
-                        except BaseException:
-                            self._invalidate_cached_peers()
-                            raise
-                    read_s += time.perf_counter() - t_read
-
+                if install_plan is not None:
+                    if install_plan.fast_copies or install_plan.slow_segments:
+                        installer.install_compiled_batch(
+                            self._recv_bufs[slot],
+                            install_plan,
+                            synchronize=(not pipeline or on_batch_installed is not None),
+                        )
+                        if pipeline and on_batch_installed is None:
+                            ev_dev = (
+                                installer.device if installer.device.type != "cpu" else self._recv_bufs[slot].device
+                            )
+                            slot_events[slot] = record_device_event(ev_dev)
+                        if on_batch_installed is not None:
+                            await on_batch_installed()
+                else:
                     segs = [seg for plan in batch.plans for seg in plan.segments]
                     if segs:
                         installer.install_segments(
@@ -392,58 +505,21 @@ class StreamPuller:
                             slot_events[slot] = record_device_event(ev_dev)
                         if on_batch_installed is not None:
                             await on_batch_installed()
-                    continue
 
-                await self._flow.wait_ready(session_id, wid, trainer_ranks)
-                last_bi = len(batches) - 1
-                for bi, batch in enumerate(batches):
-                    slot = batch_seq % n_slots
-                    batch_seq += 1
-                    if slot_events[slot] is not None:
-                        await wait_device_event_async(slot_events[slot])
-                        slot_events[slot] = None
+                next_idx = op_idx + max_inflight
+                if next_idx < len(stream_ops):
+                    inflight[next_idx] = asyncio.create_task(_run_batch_rdma(next_idx))
 
-                    t_read = time.perf_counter()
-                    coros = []
-                    recv_mem = self._recv_mems[slot]
-                    for plan in self._ordered_plans(batch.plans):
-                        if not plan.ranges:
-                            continue
-                        target = self._targets[plan.publisher]
-                        pub_slot = wid % target.num_buffers
-                        region = target.regions[pub_slot]
-                        coros.append(self._p2p.read_ranges(recv_mem, region, plan.ranges))
-                        pulled_bytes += plan.nbytes
-                        descriptors += len(plan.ranges)
-                    if coros:
-                        try:
-                            await gather_fail_fast(coros)
-                        except BaseException:
-                            # Clear cached peers so the next connect_targets() re-establishes fresh
-                            # handles instead of reusing a transport connection broken by timeout/error.
-                            self._invalidate_cached_peers()
-                            raise
-                    read_s += time.perf_counter() - t_read
-
-                    # Early CONSUMED ACK: trainer's window buffer is no longer read once RDMA finishes,
-                    # so trainer can immediately start packing the next window while we install locally.
-                    if bi == last_bi:
-                        await self._flow.send_consumed(session_id, wid, trainer_ranks)
-
-                    segs = [seg for plan in batch.plans for seg in plan.segments]
-                    if segs:
-                        installer.install_segments(
-                            self._recv_bufs[slot],
-                            segs,
-                            synchronize=(not pipeline or on_batch_installed is not None),
-                        )
-                        if pipeline and on_batch_installed is None:
-                            ev_dev = (
-                                installer.device if installer.device.type != "cpu" else self._recv_bufs[slot].device
-                            )
-                            slot_events[slot] = record_device_event(ev_dev)
-                        if on_batch_installed is not None:
-                            await on_batch_installed()
+            if skip_tasks:
+                await asyncio.gather(*skip_tasks)
+        except BaseException:
+            pending = list(inflight.values()) + [t for t in skip_tasks if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            self._invalidate_cached_peers()
+            raise
         finally:
             self._flow.clear_session(session_id)
 
@@ -487,5 +563,8 @@ class StreamPuller:
                 self._flow.close()
                 self._flow = None
             self._targets.clear()
+            self._all_targets.clear()
             self._peer_info_by_rank.clear()
             self._compiled_batches = None
+            self._compiled_install_plans = None
+            self._compiled_install_cache_key = None

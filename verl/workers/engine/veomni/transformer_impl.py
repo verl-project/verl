@@ -778,7 +778,15 @@ class VeOmniEngine(FSDPEngine):
         if self._is_offload_optimizer:
             offload_veomni_optimizer(self.optimizer)
 
-    def get_per_tensor_param_shard(self, meta_only: bool = False, keep_fp32_for_quant: Optional[bool] = None, **kwargs):
+    def get_per_tensor_param_shard(
+        self,
+        meta_only: bool = False,
+        keep_fp32_for_quant: Optional[bool] = None,
+        omit_empty_experts: bool = False,
+        publish_all_replicas: bool = False,
+        dense_only: bool = False,
+        **kwargs,
+    ):
         """Yield each rank's *local* HF-mapped shard ``(hf_name, local_shard, ShardSpec)``.
 
         Pure ``weight -> HF safetensor`` mapping (unquantized): the DTensor + EP +
@@ -793,17 +801,24 @@ class VeOmniEngine(FSDPEngine):
         keep_fp32 = (
             self._rollout_weight_quantizer is not None if keep_fp32_for_quant is None else bool(keep_fp32_for_quant)
         )
-        manual_offload = (not meta_only) and (not getattr(self, "_uses_fsdp2_cpu_offload_policy", False))
-        if manual_offload:
+        need_gpu_load = (
+            (not meta_only)
+            and (not getattr(self, "_uses_fsdp2_cpu_offload_policy", False))
+            and (self._is_offload_param or any(p.device.type == "cpu" for p in self.module.parameters()))
+        )
+        if need_gpu_load:
             load_veomni_model_to_gpu(self.module)
         try:
             gen, meta = veomni_shard_export(
                 self.module,
                 keep_fp32_for_quant=keep_fp32,
                 meta_only=meta_only,
+                omit_empty_experts=omit_empty_experts,
+                publish_all_replicas=publish_all_replicas,
+                dense_only=dense_only,
             )
         except BaseException:
-            if manual_offload and self._is_offload_param:
+            if need_gpu_load and self._is_offload_param:
                 offload_veomni_model_to_cpu(self.module)
             raise
 
@@ -811,7 +826,7 @@ class VeOmniEngine(FSDPEngine):
             try:
                 yield from gen
             finally:
-                if manual_offload and self._is_offload_param:
+                if need_gpu_load and self._is_offload_param:
                     offload_veomni_model_to_cpu(self.module)
 
         return _with_offload_back(), meta

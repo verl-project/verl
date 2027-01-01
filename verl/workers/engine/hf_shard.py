@@ -269,7 +269,11 @@ def _derive_placement_no_pg(
         return place, contributes, True
 
     if spec.mesh is None:
-        contributes = (dist.get_rank() == 0) if (dist.is_available() and dist.is_initialized()) else True
+        contributes = (
+            True
+            if spec.publish_all_replicas
+            else ((dist.get_rank() == 0) if (dist.is_available() and dist.is_initialized()) else True)
+        )
         return 0, contributes, True
 
     placements = tuple(spec.placements or ())
@@ -277,7 +281,7 @@ def _derive_placement_no_pg(
 
     coord = spec.mesh.get_coordinate()
     contributes = True
-    if coord is not None:
+    if coord is not None and not spec.publish_all_replicas:
         for d, p in enumerate(placements):
             if p.is_replicate() and int(coord[d]) != 0:
                 contributes = False
@@ -629,12 +633,30 @@ def _gather_full(
     return _cast_tensor(full, cast_fp32_to, preserve_dtype=preserve_dt)
 
 
-def _agree_bool_flags(flags: list[bool]) -> list[bool]:
-    """Agree per-entry boolean flags across WORLD with ``MIN`` so gather fallback stays in lockstep."""
-    if not flags or not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
+def _agree_bool_flags(flags: list[bool], names: Optional[list[str]] = None) -> list[bool]:
+    """Agree per-entry boolean flags across WORLD with ``MIN`` so gather fallback stays in lockstep.
+
+    Uses a 1-element scalar ``all_reduce(MIN)`` fast path so ranks whose lengths differ (e.g.
+    ``omit_empty_experts=True`` where each EP rank emits only its locally-owned dense expert shards)
+    agree in O(1) without requiring equal list lengths. If any rank reports a non-local shard, falls
+    back to gathering the set of bad output names across WORLD.
+    """
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() <= 1:
         return flags
     platform = get_platform()
     dev = "cpu" if dist.get_backend() == "gloo" or not platform.is_available() else platform.device_name
+    all_ok = torch.tensor([1 if all(flags) else 0], dtype=torch.int32, device=dev)
+    dist.all_reduce(all_ok, op=dist.ReduceOp.MIN)
+    if int(all_ok.item()) == 1:
+        return [True] * len(flags)
+    if names is not None:
+        local_bad = {n for n, ok in zip(names, flags, strict=True) if not ok}
+        gathered: list[set[str]] = [set() for _ in range(dist.get_world_size())]
+        dist.all_gather_object(gathered, local_bad)
+        bad_names: set[str] = set().union(*gathered)
+        return [n not in bad_names for n in names]
+    if not flags:
+        return flags
     t = torch.tensor([1 if f else 0 for f in flags], dtype=torch.int32, device=dev)
     dist.all_reduce(t, op=dist.ReduceOp.MIN)
     return [bool(x) for x in t.cpu().tolist()]
@@ -653,9 +675,9 @@ class _PlannedOutput:
 class _PlannedGroup:
     src_name: str
     recipe: Optional[object]
-    # ``None`` marks an inactive sequential-backend step that still runs
-    # ``_quantize_item()`` during replay but yields no ExportGroup.
+    # ``None`` marks an inactive sequential-backend step with zero collectives and zero output.
     outputs: Optional[tuple[_PlannedOutput, ...]]
+    cross_rank_quant: bool = False
 
 
 RawShardIter = Iterator[tuple[str, torch.Tensor, ShardSpec]]
@@ -669,6 +691,7 @@ class _LocalExportPlan:
     groups: tuple[ExportGroup, ...]
     steps: tuple[_PlannedGroup, ...]
     replay: ReplayFactory
+    batched_cross_rank_recipes: dict[str, object]
 
 
 def _fn_accepts_kwarg(fn, kwarg: str) -> bool:
@@ -706,6 +729,9 @@ class ShardSpecHFShardSource(HFShardSource):
         self._raw_accepts_with_indices = _fn_accepts_kwarg(fn, "with_indices")
         self._raw_accepts_meta_only = _fn_accepts_kwarg(fn, "meta_only")
         self._raw_accepts_keep_fp32 = _fn_accepts_kwarg(fn, "keep_fp32_for_quant")
+        self._raw_accepts_omit_empty_experts = _fn_accepts_kwarg(fn, "omit_empty_experts")
+        self._raw_accepts_publish_all_replicas = _fn_accepts_kwarg(fn, "publish_all_replicas")
+        self._raw_accepts_dense_only = _fn_accepts_kwarg(fn, "dense_only")
 
     def _active_quantizer(self):
         q = (
@@ -724,7 +750,7 @@ class ShardSpecHFShardSource(HFShardSource):
         """Clear cached cold plan so the next :meth:`plan` runs fresh discovery."""
         self._plan = None
 
-    def _iter_raw(self, *, planning: bool, keep_fp32_for_quant: bool) -> RawShardIter:
+    def _iter_raw(self, *, planning: bool, keep_fp32_for_quant: bool, dense_only: bool = False) -> RawShardIter:
         kwargs = {}
         if self._raw_accepts_with_indices:
             kwargs["with_indices"] = planning
@@ -732,6 +758,12 @@ class ShardSpecHFShardSource(HFShardSource):
             kwargs["meta_only"] = planning
         if self._raw_accepts_keep_fp32:
             kwargs["keep_fp32_for_quant"] = keep_fp32_for_quant
+        if self._raw_accepts_omit_empty_experts and not dense_only:
+            kwargs["omit_empty_experts"] = True
+        if self._raw_accepts_publish_all_replicas:
+            kwargs["publish_all_replicas"] = True
+        if dense_only and self._raw_accepts_dense_only:
+            kwargs["dense_only"] = True
         gen, _meta = self.engine.get_per_tensor_param_shard(**kwargs)
         return gen
 
@@ -745,6 +777,7 @@ class ShardSpecHFShardSource(HFShardSource):
         meta_only: bool,
         recipe=None,
         use_cached_recipe: bool = False,
+        precomputed_amax: Optional[torch.Tensor] = None,
     ) -> tuple[list[tuple[str, torch.Tensor, ShardSpec]], Optional[object], bool]:
         if quantizer is None:
             return [(name, local_flat, spec)], None, False
@@ -757,7 +790,18 @@ class ShardSpecHFShardSource(HFShardSource):
             if recipe is None:
                 return [(name, local_flat, spec)], None, False
             cross_rank = needs_cross_rank_quant(spec, recipe) if meta_only else False
-            return quantize_param_shard(name, local_flat, spec, recipe, meta_only=meta_only), recipe, cross_rank
+            return (
+                quantize_param_shard(
+                    name,
+                    local_flat,
+                    spec,
+                    recipe,
+                    meta_only=meta_only,
+                    precomputed_amax=precomputed_amax,
+                ),
+                recipe,
+                cross_rank,
+            )
 
         qfn = quantizer.quantize_shards
         if meta_only and _fn_accepts_kwarg(qfn, "meta_only"):
@@ -778,11 +822,13 @@ class ShardSpecHFShardSource(HFShardSource):
                 str,
                 Optional[object],
                 bool,
+                bool,
                 list[tuple[str, ShardSpec, int | BlockPlacement | IndexedPlacement, bool, bool, torch.dtype]],
             ]
         ] = []
         seen_names: set[str] = set()
         local_ok_flags: list[bool] = []
+        local_ok_names: list[str] = []
 
         raw_iter = self._iter_raw(planning=True, keep_fp32_for_quant=quantizer is not None)
         try:
@@ -820,27 +866,36 @@ class ShardSpecHFShardSource(HFShardSource):
                         local_can = False
                     items.append((out_name, out_spec, place, contributes, local_can, wire_dt))
                     local_ok_flags.append(local_can)
+                    local_ok_names.append(out_name)
                     del out_flat
 
-                raw_groups.append((name, recipe, bool(base_collective or cross_rank_quant), items))
+                raw_groups.append((name, recipe, base_collective, cross_rank_quant, items))
                 del local_flat
         finally:
             _close_iter(raw_iter)
 
-        agreed_ok = _agree_bool_flags(local_ok_flags)
+        agreed_ok = _agree_bool_flags(local_ok_flags, names=local_ok_names)
+        can_batch_cross_rank = self._raw_accepts_dense_only and hasattr(quantizer, "recipe_for_shard")
+        batched_cross_rank_recipes: dict[str, object] = {}
         steps: list[_PlannedGroup] = []
         active_ordinals: list[int] = []
         active_groups: list[ExportGroup] = []
         has_compiler = self._replay_compiler is not None
         flag_idx = 0
-        for ordinal, (src_name, recipe, base_collective, items) in enumerate(raw_groups):
+        for ordinal, (src_name, recipe, base_collective, cross_rank_quant, items) in enumerate(raw_groups):
             n_items = len(items)
             item_flags = agreed_ok[flag_idx : flag_idx + n_items]
             flag_idx += n_items
 
+            if cross_rank_quant and can_batch_cross_rank and recipe is not None:
+                batched_cross_rank_recipes[src_name] = recipe
+                group_cross_collective = False
+            else:
+                group_cross_collective = cross_rank_quant
+
             # Fast path for empty non-collective groups (e.g. non-owner PP/EP layers):
             # skip constructing _PlannedOutput and ExportGroup objects altogether.
-            collective = base_collective or not all(item_flags)
+            collective = base_collective or group_cross_collective or not all(item_flags)
             if not collective and not any(contributes for _, _, _, contributes, _, _ in items):
                 if not has_compiler:
                     steps.append(_PlannedGroup(src_name=src_name, recipe=recipe, outputs=None))
@@ -874,7 +929,14 @@ class ShardSpecHFShardSource(HFShardSource):
             if group_metas or collective:
                 active_ordinals.append(ordinal)
                 active_groups.append(ExportGroup(src_name=src_name, metas=tuple(group_metas), collective=collective))
-                steps.append(_PlannedGroup(src_name=src_name, recipe=recipe, outputs=tuple(outputs)))
+                steps.append(
+                    _PlannedGroup(
+                        src_name=src_name,
+                        recipe=recipe,
+                        outputs=tuple(outputs),
+                        cross_rank_quant=cross_rank_quant,
+                    )
+                )
             elif not has_compiler:
                 steps.append(_PlannedGroup(src_name=src_name, recipe=recipe, outputs=None))
 
@@ -888,6 +950,7 @@ class ShardSpecHFShardSource(HFShardSource):
             groups=tuple(active_groups),
             steps=tuple(steps),
             replay=replay_factory,
+            batched_cross_rank_recipes=batched_cross_rank_recipes,
         )
         return list(self._plan.groups)
 
@@ -900,6 +963,33 @@ class ShardSpecHFShardSource(HFShardSource):
                 "call plan() collectively across all ranks before replay"
             )
 
+        # Eagerly execute ONE batched all_reduce(MAX) across all Stage-2 cross-boundary FP8
+        # dense shards before returning the generator so every trainer rank enters the single
+        # collective in lockstep at the start of publish_stream() regardless of window layout.
+        precomputed_amax: dict[str, torch.Tensor] = {}
+        if plan.batched_cross_rank_recipes:
+            from verl.workers.qat.sharded_quant import precompute_batched_cross_boundary_amax
+
+            cross_items: list[tuple[str, torch.Tensor, ShardSpec, Any]] = []
+            dense_iter = self._iter_raw(planning=False, keep_fp32_for_quant=quantizer is not None, dense_only=True)
+            try:
+                for name, local_flat, spec in dense_iter:
+                    recipe = plan.batched_cross_rank_recipes.get(name)
+                    if recipe is not None:
+                        cross_items.append((name, local_flat, spec, recipe))
+            finally:
+                _close_iter(dense_iter)
+            if cross_items:
+                precomputed_amax = precompute_batched_cross_boundary_amax(cross_items)
+
+        return self._iter_groups_gen(plan, quantizer, precomputed_amax)
+
+    def _iter_groups_gen(
+        self,
+        plan: _LocalExportPlan,
+        quantizer,
+        precomputed_amax: dict[str, torch.Tensor],
+    ) -> Iterator[tuple[str, tuple[HFShard, ...]]]:
         raw_iter = plan.replay()
         try:
             for pgroup, (name, local_flat, spec) in zip(plan.steps, raw_iter, strict=True):
@@ -908,7 +998,9 @@ class ShardSpecHFShardSource(HFShardSource):
                         f"ShardSpecHFShardSource: export order changed ({name!r} != {pgroup.src_name!r})"
                     )
 
-                # Preserve sequential backend replay execution order before skipping inactive groups.
+                if pgroup.outputs is None:
+                    continue
+
                 q_outputs, _, _ = self._quantize_item(
                     quantizer,
                     name,
@@ -917,10 +1009,8 @@ class ShardSpecHFShardSource(HFShardSource):
                     meta_only=False,
                     recipe=pgroup.recipe,
                     use_cached_recipe=True,
+                    precomputed_amax=precomputed_amax.get(name),
                 )
-
-                if pgroup.outputs is None:
-                    continue
 
                 group_shards: list[HFShard] = []
                 for out_row, (out_name, out_flat, out_spec) in zip(pgroup.outputs, q_outputs, strict=True):

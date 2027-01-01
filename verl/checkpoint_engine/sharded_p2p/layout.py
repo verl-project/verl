@@ -62,6 +62,7 @@ __all__ = [
     "SlabLayout",
     "StreamWindow",
     "WHOLE",
+    "active_publishers_for_layouts",
     "assign_duplicates",
     "assign_stream_duplicates",
     "box_ranges",
@@ -416,14 +417,13 @@ class _GroupPiece:
     collective: bool
     items: tuple[tuple[str, tuple[int, ...], tuple[int, ...], tuple[int, ...], HFShardMeta, bool, bool, bool], ...]
     """Tuples of ``(orig_name, orig_offset, sub_offset, sub_shape, wire_meta, transposed, did_sgu, unstack_moe)``."""
+    packed_bytes: int = 0
+    """Exact aligned span when placed starting at an ``align``-aligned cursor (O(1) fit check)."""
 
     def fits(self, cursor: int, bucket_size: int, align: int) -> bool:
-        pos = cursor
-        for _name, _orig_off, _sub_off, _sub_shp, wire_meta, _trans, _sgu, _unstack in self.items:
-            pos = _aligned(pos, align) + wire_meta.nbytes
-            if pos > bucket_size:
-                return False
-        return True
+        if not self.items:
+            return True
+        return _aligned(cursor, align) + self.packed_bytes <= bucket_size
 
 
 def _expand_group_to_pieces(
@@ -469,7 +469,7 @@ def _expand_group_to_pieces(
     if not entries:
         # Empty collective groups (e.g. non-contributing ETP ranks) MUST still be scheduled in
         # lockstep with contributing ranks so every participant enters the collective together.
-        return [_GroupPiece(group.src_name, True, ())] if group.collective else []
+        return [_GroupPiece(group.src_name, True, (), 0)] if group.collective else []
 
     pieces: list[_GroupPiece] = []
     cur: list[tuple[str, tuple[int, ...], tuple[int, ...], tuple[int, ...], HFShardMeta, bool, bool, bool]] = []
@@ -478,14 +478,14 @@ def _expand_group_to_pieces(
         nbytes = entry[4].nbytes
         next_pos = _aligned(pos, align) + nbytes
         if cur and next_pos > bucket_size:
-            pieces.append(_GroupPiece(group.src_name, group.collective, tuple(cur)))
+            pieces.append(_GroupPiece(group.src_name, group.collective, tuple(cur), pos))
             cur = [entry]
             pos = nbytes
         else:
             cur.append(entry)
             pos = next_pos
     if cur:
-        pieces.append(_GroupPiece(group.src_name, group.collective, tuple(cur)))
+        pieces.append(_GroupPiece(group.src_name, group.collective, tuple(cur), pos))
     return pieces
 
 
@@ -513,8 +513,8 @@ def compile_stream_windows(
     num_ranks = len(all_rank_groups)
     # Per rank: ordered list of (piece, is_group_head).
     queues: list[list[tuple[_GroupPiece, bool]]] = []
-    # Map collective group_id -> set of ranks that participate in it.
-    collective_owners: dict[str, set[int]] = {}
+    # Map collective group_id -> sorted tuple of participating ranks.
+    collective_owner_lists: dict[str, list[int]] = {}
     for rank, groups in enumerate(all_rank_groups):
         rank_q: list[tuple[_GroupPiece, bool]] = []
         for group in groups:
@@ -522,14 +522,36 @@ def compile_stream_windows(
             for idx, piece in enumerate(pieces):
                 rank_q.append((piece, idx == 0))
                 if group.collective and idx == 0:
-                    collective_owners.setdefault(group.src_name, set()).add(rank)
+                    collective_owner_lists.setdefault(group.src_name, []).append(rank)
         queues.append(rank_q)
 
+    collective_owners: dict[str, tuple[int, ...]] = {
+        gid: tuple(owners) for gid, owners in collective_owner_lists.items()
+    }
     pos = [0] * num_ranks
+    q_lens = [len(q) for q in queues]
+    remaining_ranks = {r for r in range(num_ranks) if q_lens[r] > 0}
     windows: list[StreamWindow] = []
 
-    def _done() -> bool:
-        return all(pos[r] >= len(queues[r]) for r in range(num_ranks))
+    # Incremental tracking of collective heads currently at the front of each rank's queue.
+    ready_count: dict[str, int] = {}
+    fully_ready: set[str] = set()
+
+    def _on_head_entered(rank: int) -> None:
+        p = pos[rank]
+        if p >= q_lens[rank]:
+            remaining_ranks.discard(rank)
+            return
+        piece, is_head = queues[rank][p]
+        if piece.collective and is_head:
+            gid = piece.group_id
+            cnt = ready_count.get(gid, 0) + 1
+            ready_count[gid] = cnt
+            if cnt == len(collective_owners[gid]):
+                fully_ready.add(gid)
+
+    for r in list(remaining_ranks):
+        _on_head_entered(r)
 
     def _admit(
         rank: int,
@@ -560,57 +582,58 @@ def compile_stream_windows(
             cur = seg.start + seg.nbytes
         cursors[rank] = cur
         pos[rank] += 1
+        _on_head_entered(rank)
 
-    while not _done():
+    while remaining_ranks:
         cursors = [0] * num_ranks
         win_segs: list[list[Segment]] = [[] for _ in range(num_ranks)]
         win_packs: list[list[PackItem]] = [[] for _ in range(num_ranks)]
         win_adv: list[list[str]] = [[] for _ in range(num_ranks)]
         admitted_any = False
 
+        # Track ranks whose non-collective head might still advance in this window.
+        active_non_coll = set(remaining_ranks)
+
         # Greedily fill this window while respecting collective lockstep.
         while True:
             progressed = False
             # 1. Admit any ready non-collective piece (or non-head continuation piece of a split group).
-            for r in range(num_ranks):
-                while pos[r] < len(queues[r]):
-                    piece, is_head = queues[r][pos[r]]
-                    if piece.collective and is_head:
-                        break
-                    if not piece.fits(cursors[r], bucket_size, align):
-                        break
-                    _admit(r, piece, is_head, cursors, win_segs, win_packs, win_adv)
-                    admitted_any = True
-                    progressed = True
-
-            # 2. Check collective heads ready on ALL participating ranks simultaneously.
-            candidate_gids: set[str] = set()
-            for r in range(num_ranks):
-                if pos[r] < len(queues[r]):
-                    piece, is_head = queues[r][pos[r]]
-                    if piece.collective and is_head:
-                        candidate_gids.add(piece.group_id)
-
-            for gid in sorted(candidate_gids):
-                owners = collective_owners[gid]
-                if all(
-                    pos[r] < len(queues[r])
-                    and queues[r][pos[r]][0].group_id == gid
-                    and queues[r][pos[r]][1]
-                    and queues[r][pos[r]][0].fits(cursors[r], bucket_size, align)
-                    for r in owners
-                ):
-                    for r in sorted(owners):
-                        piece, is_head = queues[r][pos[r]]
+            if active_non_coll:
+                next_check: list[int] = list(active_non_coll)
+                active_non_coll.clear()
+                for r in next_check:
+                    q_r = queues[r]
+                    q_len = q_lens[r]
+                    while pos[r] < q_len:
+                        piece, is_head = q_r[pos[r]]
+                        if piece.collective and is_head:
+                            break
+                        if not piece.fits(cursors[r], bucket_size, align):
+                            break
                         _admit(r, piece, is_head, cursors, win_segs, win_packs, win_adv)
-                    admitted_any = True
-                    progressed = True
+                        admitted_any = True
+                        progressed = True
+
+            # 2. Admit collective heads ready on ALL participating ranks simultaneously.
+            if fully_ready:
+                for gid in sorted(fully_ready):
+                    owners = collective_owners[gid]
+                    if all(queues[r][pos[r]][0].fits(cursors[r], bucket_size, align) for r in owners):
+                        fully_ready.discard(gid)
+                        ready_count.pop(gid, None)
+                        for r in owners:
+                            piece, is_head = queues[r][pos[r]]
+                            _admit(r, piece, is_head, cursors, win_segs, win_packs, win_adv)
+                            if r in remaining_ranks:
+                                active_non_coll.add(r)
+                        admitted_any = True
+                        progressed = True
 
             if not progressed:
                 break
 
         if not admitted_any:
-            stuck = {r: queues[r][pos[r]][0].group_id for r in range(num_ranks) if pos[r] < len(queues[r])}
+            stuck = {r: queues[r][pos[r]][0].group_id for r in sorted(remaining_ranks)}
             raise ValueError(
                 f"Collective ExportGroup ordering cycle detected at window {len(windows)}; blocked rank heads: {stuck}"
             )
@@ -732,34 +755,67 @@ class ReadBatch:
     plans: tuple[ReadPlan, ...]
 
 
-def assign_duplicates(layouts: Sequence[SlabLayout], reader: int = 0) -> list[set[SegmentKey]]:
-    """Per publisher, the exact ``(name, offset, shape)`` keys a reader skips as duplicates.
+def _assign_replica_affinity_skips(
+    holders: Mapping[SegmentKey, list[int]],
+    num_publishers: int,
+    reader: int,
+) -> list[set[SegmentKey]]:
+    """Replica-affinity deduplication: pin each reader to one trainer replica per owner group.
 
-    Readers rotate over holders by their own ``reader`` index so N readers reading replicated
-    shards spread load evenly across all M publishers. Keying by exact ``(name, offset, shape)``
-    ensures a publisher holding both a duplicated box and a unique box of the same tensor never
-    drops the unique box.
+    Processes smaller-fanout duplicated owner sets first (e.g. HSDP ``dp_replicate`` groups of
+    size ``R``) so ``affinity_pubs`` records the exact trainer replica chosen for ``reader`` via
+    ``owners[reader % len(owners)]``. Larger-fanout replicated tensors (e.g. norms/embeddings
+    present on all ``N`` ranks) then prefer owners already inside ``affinity_pubs``, bounding
+    each reader's peer degree to ``O(dp_shard)`` instead of ``O(N_trainer)`` while preserving
+    exact uniform load balance across all ``N_rollout`` readers.
     """
-    holders: dict[SegmentKey, list[int]] = {}
-    for index, layout in enumerate(layouts):
-        for segment in layout.segments:
-            holders.setdefault(segment.key, []).append(index)
-    skips: list[set[SegmentKey]] = [set() for _ in layouts]
-    for position, (seg_key, owners) in enumerate(holders.items()):
-        if len(owners) < 2:
-            continue
-        keep = owners[(reader + position) % len(owners)]
+    skips: list[set[SegmentKey]] = [set() for _ in range(num_publishers)]
+    dup_items = [(seg_key, owners) for seg_key, owners in holders.items() if len(owners) >= 2]
+    if not dup_items:
+        return skips
+
+    dup_items.sort(key=lambda item: len(item[1]))
+    affinity_pubs: set[int] = set()
+    # Cache chosen keeper per distinct owner-tuple to stay O(num_unique_owner_sets) in Python.
+    chosen_by_owners: dict[tuple[int, ...], int] = {}
+    for seg_key, owners in dup_items:
+        ot = tuple(owners)
+        keep = chosen_by_owners.get(ot)
+        if keep is None:
+            preferred = [o for o in owners if o in affinity_pubs]
+            if preferred:
+                keep = preferred[reader % len(preferred)]
+            else:
+                keep = owners[reader % len(owners)]
+            affinity_pubs.add(keep)
+            chosen_by_owners[ot] = keep
         for owner in owners:
             if owner != keep:
                 skips[owner].add(seg_key)
     return skips
 
 
+def assign_duplicates(layouts: Sequence[SlabLayout], reader: int = 0) -> list[set[SegmentKey]]:
+    """Per publisher, the exact ``(name, offset, shape)`` keys a reader skips as duplicates.
+
+    Uses replica-affinity owner pinning so readers stay within a single HSDP / DP replica
+    (``O(dp_shard)`` peers instead of ``O(N_trainer)``) while evenly load-balancing readers
+    across all replicas. Keying by exact ``(name, offset, shape)`` ensures a publisher holding
+    both a duplicated box and a unique box of the same tensor never drops the unique box.
+    """
+    holders: dict[SegmentKey, list[int]] = {}
+    for index, layout in enumerate(layouts):
+        for segment in layout.segments:
+            holders.setdefault(segment.key, []).append(index)
+    return _assign_replica_affinity_skips(holders, len(layouts), reader)
+
+
 def assign_stream_duplicates(windows: Sequence[StreamWindow], reader: int = 0) -> list[set[SegmentKey]]:
-    """Global deduplication across all :class:`StreamWindow`s for stream mode.
+    """Global replica-affinity deduplication across all :class:`StreamWindow`s for stream mode.
 
     Ensures a replicated box placed in different windows on different trainers is still read
-    exactly once per reader and load-balanced across its holders.
+    exactly once per reader, keeps each reader pinned to one trainer replica, and balances
+    readers uniformly across all replicas.
     """
     if not windows:
         return []
@@ -769,17 +825,45 @@ def assign_stream_duplicates(windows: Sequence[StreamWindow], reader: int = 0) -
         for pub, layout in enumerate(window.layouts):
             for segment in layout.segments:
                 owners = holders.setdefault(segment.key, [])
-                if pub not in owners:
-                    owners.append(pub)
-    skips: list[set[SegmentKey]] = [set() for _ in range(num_publishers)]
-    for position, (seg_key, owners) in enumerate(holders.items()):
-        if len(owners) < 2:
-            continue
-        keep = owners[(reader + position) % len(owners)]
-        for owner in owners:
-            if owner != keep:
-                skips[owner].add(seg_key)
-    return skips
+                if not owners or owners[-1] != pub:
+                    if pub not in owners:
+                        owners.append(pub)
+    return _assign_replica_affinity_skips(holders, num_publishers, reader)
+
+
+def active_publishers_for_layouts(
+    window_layouts: Sequence[tuple[int, Sequence[SlabLayout]]],
+    *,
+    reader: int = 0,
+    boxes: Optional[Mapping[str, Any]] = None,
+) -> list[int]:
+    """Return sorted publisher ranks from which ``reader`` pulls at least one byte across all windows."""
+    if not window_layouts:
+        return []
+    dummy_windows = [
+        StreamWindow(window_id=wid, layouts=tuple(layouts), pack_items=tuple(() for _ in layouts))
+        for wid, layouts in window_layouts
+    ]
+    skips = assign_stream_duplicates(dummy_windows, reader=reader)
+    num_pubs = len(window_layouts[0][1])
+    active: list[int] = []
+    for pub in range(num_pubs):
+        pub_skip = skips[pub]
+        found = False
+        for _wid, layouts in window_layouts:
+            if pub >= len(layouts):
+                continue
+            for seg in layouts[pub].segments:
+                if seg.key in pub_skip or seg.name in pub_skip:
+                    continue
+                if boxes is None or _normalize_want_boxes(seg, boxes):
+                    found = True
+                    break
+            if found:
+                break
+        if found:
+            active.append(pub)
+    return active
 
 
 def _is_whole_segment(segment: Segment, boxes: Optional[Mapping[str, Any]]) -> bool:

@@ -35,13 +35,14 @@ from verl.workers.engine.hf_shard import Box
 from verl.workers.rollout import rank_local_bake
 
 from .layout import SKIP, WHOLE, Segment, intersect
-from .transport import copy_tensor_bytes
+from .transport import _E8M0_DTYPE, copy_tensor_bytes
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 __all__ = [
     "BoxSource",
+    "CompiledBatchInstallPlan",
     "LoadAction",
     "RankLocalBakeSource",
     "SKIP_ACTION",
@@ -99,6 +100,76 @@ def _rel_slices(inner_offset: Sequence[int], outer_offset: Sequence[int], shape:
 
 def _swap_slices(slices: tuple[slice, ...]) -> tuple[slice, ...]:
     return slices[:-2] + (slices[-1], slices[-2])
+
+
+def _dtypes_raw_byte_compatible(dst_dtype: torch.dtype, src_dtype: torch.dtype) -> bool:
+    if dst_dtype == src_dtype:
+        return True
+    if _E8M0_DTYPE is not None and {dst_dtype, src_dtype} == {torch.uint8, _E8M0_DTYPE}:
+        return True
+    return False
+
+
+def _contiguous_box_byte_span(
+    seg: Segment,
+    inter_off: tuple[int, ...],
+    inter_shp: tuple[int, ...],
+) -> Optional[tuple[int, int]]:
+    """Return ``(buf_start, buf_end)`` if ``(inter_off, inter_shp)`` is one contiguous span of ``seg``."""
+    itemsize = seg.dtype.itemsize
+    if inter_off == seg.offset and inter_shp == seg.shape:
+        return seg.start, seg.start + seg.nbytes
+    # A sub-box of a row-major C-contiguous tensor is contiguous iff every dimension strictly
+    # inner to the first sliced/partial dimension is full-width (after any leading size-1 dims).
+    ndim = len(seg.shape)
+    first_partial = -1
+    for d in range(ndim):
+        if inter_off[d] != seg.offset[d] or inter_shp[d] != seg.shape[d]:
+            first_partial = d
+            break
+    if first_partial < 0:
+        return seg.start, seg.start + seg.nbytes
+    # All dims > first_partial must be full width; all dims < first_partial must have inter_shp == 1.
+    for d in range(first_partial):
+        if inter_shp[d] != 1:
+            return None
+    for d in range(first_partial + 1, ndim):
+        if inter_off[d] != seg.offset[d] or inter_shp[d] != seg.shape[d]:
+            return None
+    elem_off = 0
+    stride = 1
+    for d in range(ndim - 1, -1, -1):
+        elem_off += (inter_off[d] - seg.offset[d]) * stride
+        stride *= seg.shape[d]
+    nbytes = math.prod(inter_shp) * itemsize
+    start = seg.start + elem_off * itemsize
+    return start, start + nbytes
+
+
+def _flat_u8_view(tensor: torch.Tensor) -> Optional[torch.Tensor]:
+    """Return a zero-copy 1-D ``uint8`` view of a contiguous tensor, or ``None`` if non-contiguous."""
+    if not tensor.is_contiguous():
+        return None
+    itemsize = tensor.element_size()
+    nbytes = tensor.numel() * itemsize
+    return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+        tensor.untyped_storage(),
+        tensor.storage_offset() * itemsize,
+        (nbytes,),
+        (1,),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledBatchInstallPlan:
+    """Pre-resolved direct-scatter copy table for one ``ReadBatch`` (zero per-round Python/alloc overhead)."""
+
+    fast_copies: tuple[tuple[int, int, torch.Tensor], ...]
+    """Coalesced ``(buf_byte_start, buf_byte_end, dst_u8_flat)`` contiguous byte copies."""
+    slow_segments: tuple[Segment, ...]
+    """Segments requiring transpose, strided copy, dtype conversion, or Whole fallback assembly."""
+    seen_names: frozenset[str]
+    boxed_names: frozenset[str]
 
 
 class BoxSource:
@@ -359,6 +430,110 @@ class WeightInstaller:
             self._fallback_batch_bytes += full_tensor.numel() * full_tensor.element_size()
             if self._fallback_batch_bytes >= self.load_batch_bytes:
                 self._flush_fallback()
+
+    @torch.no_grad()
+    def compile_batch_plan(self, segments: Sequence[Segment]) -> CompiledBatchInstallPlan:
+        """Pre-resolve a ``ReadBatch``'s segments into coalesced flat ``uint8`` copies + slow fallbacks."""
+        fast_copies: list[tuple[int, int, torch.Tensor]] = []
+        slow_segments: list[Segment] = []
+        seen_names: set[str] = set()
+        boxed_names: set[str] = set()
+
+        for raw_seg in segments:
+            for seg in raw_seg.unstack():
+                seen_names.add(seg.name)
+                targets = self._targets.get(seg.name)
+                if targets is None:
+                    slow_segments.append(seg)
+                    continue
+
+                boxed_names.add(seg.name)
+                if seg.transposed:
+                    slow_segments.append(seg)
+                    continue
+
+                seg_box: Box = (seg.offset, seg.shape)
+                seg_fast: list[tuple[int, int, torch.Tensor]] = []
+                all_fast = True
+                for target in targets:
+                    inter = intersect(seg_box, target.box)
+                    if inter is None:
+                        continue
+                    inter_off, inter_shp = inter
+                    dst_sl = _rel_slices(inter_off, target.box[0], inter_shp)
+                    dst_view = target.dst if not dst_sl else target.dst[dst_sl]
+                    if not _dtypes_raw_byte_compatible(dst_view.dtype, seg.dtype):
+                        all_fast = False
+                        break
+                    span = _contiguous_box_byte_span(seg, inter_off, inter_shp)
+                    if span is None:
+                        all_fast = False
+                        break
+                    dst_u8 = _flat_u8_view(dst_view)
+                    if dst_u8 is None:
+                        all_fast = False
+                        break
+                    seg_fast.append((span[0], span[1], dst_u8))
+
+                if all_fast:
+                    fast_copies.extend(seg_fast)
+                else:
+                    slow_segments.append(seg)
+
+        # Coalesce adjacent (buffer_span, dst_storage_span) copies into single device copy_ calls.
+        coalesced: list[tuple[int, int, torch.Tensor]] = []
+        for start, end, dst_u8 in fast_copies:
+            if start == end:
+                continue
+            if coalesced:
+                p_start, p_end, p_dst = coalesced[-1]
+                if (
+                    p_end == start
+                    and p_dst.device == dst_u8.device
+                    and p_dst.untyped_storage().data_ptr() == dst_u8.untyped_storage().data_ptr()
+                    and p_dst.storage_offset() + p_dst.numel() == dst_u8.storage_offset()
+                ):
+                    merged_len = (end - p_start)
+                    merged_dst = torch.empty(0, dtype=torch.uint8, device=p_dst.device).set_(
+                        p_dst.untyped_storage(),
+                        p_dst.storage_offset(),
+                        (merged_len,),
+                        (1,),
+                    )
+                    coalesced[-1] = (p_start, end, merged_dst)
+                    continue
+            coalesced.append((start, end, dst_u8))
+
+        return CompiledBatchInstallPlan(
+            fast_copies=tuple(coalesced),
+            slow_segments=tuple(slow_segments),
+            seen_names=frozenset(seen_names),
+            boxed_names=frozenset(boxed_names),
+        )
+
+    @torch.no_grad()
+    def install_compiled_batch(
+        self,
+        buffer: torch.Tensor,
+        plan: CompiledBatchInstallPlan,
+        *,
+        synchronize: bool = True,
+    ) -> None:
+        """Execute a pre-compiled ``CompiledBatchInstallPlan`` with minimal Python/allocator overhead."""
+        self._seen_names.update(plan.seen_names)
+        self._boxed_names.update(plan.boxed_names)
+        non_blocking = self.device.type != "cpu"
+        if plan.fast_copies:
+            buf_u8 = buffer.view(-1)
+            for start, end, dst_u8 in plan.fast_copies:
+                dst_u8.copy_(buf_u8[start:end], non_blocking=non_blocking)
+        if plan.slow_segments:
+            self.install_segments(buffer, plan.slow_segments, synchronize=synchronize)
+            return
+        if synchronize:
+            self._synchronize()
+            if buffer.device.type != "cpu" and buffer.device != self.device:
+                self._synchronize(buffer.device)
 
     @torch.no_grad()
     def install_segments(

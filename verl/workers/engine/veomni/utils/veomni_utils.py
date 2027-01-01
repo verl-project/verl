@@ -318,7 +318,15 @@ def hf_entry_converter(name, spec, place, lidx, lval):
     return spec.hf_slots, str(lval.dtype).replace("torch.", ""), counts, entry_idx, entry_val
 
 
-def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False, meta_only: bool = False):
+def veomni_shard_export(
+    module,
+    *,
+    keep_fp32_for_quant: bool = False,
+    meta_only: bool = False,
+    omit_empty_experts: bool = False,
+    publish_all_replicas: bool = False,
+    dense_only: bool = False,
+):
     """Build the per-rank HF-mapped shard export ``(gen, None)`` for
     :meth:`VeOmniEngine.get_per_tensor_param_shard`.
 
@@ -398,7 +406,7 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False, meta_only:
                     and not keep_fp32_for_quant
                 )
                 eff_dtype = torch.bfloat16 if should_cast else param.dtype
-                spec = ShardSpec.from_param(param)
+                spec = ShardSpec.from_param(param, publish_all_replicas=publish_all_replicas)
                 if keep_fp32 or is_fp8:
                     spec.preserve_dtype = True
                 if meta_only:
@@ -414,6 +422,9 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False, meta_only:
                     param = param.to(torch.bfloat16)
                 local = param.to_local() if isinstance(param, DTensor) else param
                 yield hf_name, local.reshape(-1), spec
+                continue
+
+            if dense_only:
                 continue
 
             is_fp8 = param.is_floating_point() and param.element_size() == 1
@@ -438,7 +449,7 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False, meta_only:
                 # lockstep with an empty delta.
                 coord = param.device_mesh.get_coordinate()
                 rep_dims = [d for d, p in enumerate(param.placements) if p.is_replicate()]
-                if coord is not None:
+                if coord is not None and not publish_all_replicas:
                     contributes = all(int(coord[d]) == 0 for d in rep_dims)
             else:
                 lshape, goff = tuple(param.shape), (0,) * param.ndim
@@ -469,9 +480,15 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False, meta_only:
             num_experts, full_rows, full_cols = (int(d) for d in full_shape)
             e0, r0, c0 = (int(o) for o in offset)
             le, lr, lc = (int(s) for s in lshape)
-            empty_buf = torch.empty(0, dtype=eff_dtype, device="meta" if meta_only else local.device)
+            if omit_empty_experts:
+                if not contributes or le <= 0 or lr <= 0 or lc <= 0:
+                    continue
+                expert_ids = range(e0, e0 + le)
+            else:
+                expert_ids = range(num_experts)
+            empty_buf = None if omit_empty_experts else torch.empty(0, dtype=eff_dtype, device="meta" if meta_only else local.device)
 
-            for expert_id in range(num_experts):
+            for expert_id in expert_ids:
                 owns_expert = contributes and (e0 <= expert_id < e0 + le)
                 for hf_name, slice_kind in mapper.map_expert(name, expert_id):
                     if slice_kind == "gate":
@@ -504,6 +521,8 @@ def veomni_shard_export(module, *, keep_fp32_for_quant: bool = False, meta_only:
                                 ),
                             )
                             continue
+                    if omit_empty_experts:
+                        continue
                     empty_place = BlockPlacement((0, lc), (0, c0), proj_shape)
                     yield (
                         hf_name,
