@@ -28,6 +28,7 @@ from verl.workers.config import (
     FSDPActorConfig,
     FSDPCriticConfig,
     FSDPCriticModelCfg,
+    FSDPEngineConfig,
     FSDPOptimizerConfig,
     HFModelConfig,
     McoreActorConfig,
@@ -157,6 +158,15 @@ def test_worker_config_dataclass_defaults_enable_remove_padding_and_dynamic_bsz(
 
     assert RolloutConfig().log_prob_use_dynamic_bsz is True
     assert HFModelConfig.__dataclass_fields__["use_remove_padding"].default is True
+
+
+def test_fsdp_critic_forwards_ulysses_sequence_parallel_size_to_engine():
+    """The engine only reads its own config, so the critic-level option must be forwarded to it."""
+    assert FSDPCriticConfig().engine.ulysses_sequence_parallel_size == 1
+    assert FSDPCriticConfig(ulysses_sequence_parallel_size=2).engine.ulysses_sequence_parallel_size == 2
+
+    engine_level = FSDPCriticConfig(fsdp=FSDPEngineConfig(ulysses_sequence_parallel_size=2))
+    assert engine_level.engine.ulysses_sequence_parallel_size == 2
 
 
 @pytest.mark.skip(reason="This test is flaky when we actively load model config")

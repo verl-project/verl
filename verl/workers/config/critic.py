@@ -215,6 +215,10 @@ class FSDPCriticConfig(CriticConfig):
         # falls back to FSDP1 even when critic.strategy="fsdp2".
         object.__setattr__(self.engine, "strategy", self.strategy)
 
+        # backward compatibility
+        if self.ulysses_sequence_parallel_size > 1:
+            self.fsdp.ulysses_sequence_parallel_size = self.ulysses_sequence_parallel_size
+
     def validate(self, n_gpus: int, train_batch_size: int):
         """Validate FSDP critic configuration with runtime parameters."""
         super().validate(n_gpus, train_batch_size)
