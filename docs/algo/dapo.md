@@ -153,9 +153,9 @@ reward:
       log: False
 ```
 
-Setting `overlong_buffer.enable` to `True` will penalize the outputs whose lengths are overlong but still within the hard context limit.
+Setting `overlong_buffer_cfg.enable` to `True` will penalize the outputs whose lengths are overlong but still within the hard context limit.
 
-Specifically, the penalty increases linearly from `0` to `overlong_buffer.penalty_factor` when the length of the output exceeds the `max_response_length - overlong_buffer.len` by `0` to `overlong_buffer.len` tokens.
+Specifically, the penalty increases linearly from `0` to `overlong_buffer_cfg.penalty_factor` when the length of the output exceeds the `max_response_length - overlong_buffer_cfg.len` by `0` to `overlong_buffer_cfg.len` tokens.
 
 Core relevant code:
 
