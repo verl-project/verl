@@ -218,6 +218,10 @@ class P2PEngine(ABC):
                 raise ValueError(
                     f"remote range [{remote}, {remote + nbytes}) exceeds RemoteRegion size {region.nbytes}"
                 )
+            if self.max_read_bytes <= 0:
+                if nbytes > 0:
+                    out.append((local, remote, nbytes))
+                continue
             offset = 0
             while offset < nbytes:
                 chunk = min(self.max_read_bytes, nbytes - offset)
@@ -226,9 +230,13 @@ class P2PEngine(ABC):
         return out
 
     def split(self, ranges: Sequence[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
-        """``ranges`` with every descriptor cut down to :attr:`max_read_bytes``."""
+        """``ranges`` with every descriptor cut down to :attr:`max_read_bytes` (``<= 0`` disables splitting)."""
         out: list[tuple[int, int, int]] = []
         for local, remote, nbytes in ranges:
+            if self.max_read_bytes <= 0:
+                if nbytes > 0:
+                    out.append((local, remote, nbytes))
+                continue
             offset = 0
             while offset < nbytes:
                 chunk = min(self.max_read_bytes, nbytes - offset)

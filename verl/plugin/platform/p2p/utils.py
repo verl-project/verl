@@ -30,6 +30,7 @@ Kept apart from the backends so a host without any RDMA library can still answer
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import functools
 import ipaddress
 import json
@@ -40,9 +41,12 @@ import re
 import socket
 import struct
 import subprocess
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Optional
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 logger = logging.getLogger(__name__)
 
@@ -370,6 +374,41 @@ def _acl_resolve_npu_ids(user_dev_id: int) -> tuple[Optional[int], Optional[int]
     return phy_id, logic_id
 
 
+_ACL_DEV_ATTR_SUPER_POD_ID = 405
+_NPU_SUPER_POD_ID_NONE = 0xFFFFFFFF
+
+
+def _npu_super_pod_id(device_id: Optional[int] = None) -> Optional[int]:
+    """Return the Ascend SuperPod ID for ``device_id`` via ``aclrtGetDeviceInfo``, or None.
+
+    Returns ``_NPU_SUPER_POD_ID_NONE`` (``0xFFFFFFFF``) on standalone / non-SuperPod Ascend
+    servers, a valid SuperPod ID (``< 0xFFFFFFFF``) on multi-node SuperPods, and ``None`` when
+    unsupported (Atlas A2/A3, CPU, or older CANN).
+    """
+    user_id = int(device_id) if device_id is not None else _active_npu_device()
+    if user_id is None:
+        return None
+    lib = _load_libascendcl()
+    if lib is None:
+        return None
+    fn = getattr(lib, "aclrtGetDeviceInfo", None)
+    if fn is None:
+        return None
+    try:
+        fn.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int64)]
+        fn.restype = ctypes.c_int32
+    except (AttributeError, TypeError):
+        pass
+    out = ctypes.c_int64(-1)
+    try:
+        ret = int(fn(ctypes.c_uint32(user_id), ctypes.c_int(_ACL_DEV_ATTR_SUPER_POD_ID), ctypes.byref(out)))
+    except Exception:  # noqa: BLE001
+        return None
+    if ret != 0 or out.value < 0:
+        return None
+    return int(out.value) & 0xFFFFFFFF
+
+
 def _active_npu_device() -> Optional[int]:
     try:
         import torch
@@ -553,6 +592,92 @@ _NPU_TOPO_NIC_TIER: dict[str, int] = {
 }
 
 
+def _read_npu_smi_topo_stdout() -> Optional[str]:
+    """Run ``npu-smi info -t topo`` with a per-boot cross-process cache under ``/tmp``.
+
+    When 32+ colocated processes initialize concurrently on a multi-NPU host, ``npu-smi``
+    serializes on an internal DCMI lock and can exceed 60s if every process invokes it
+    simultaneously. Because physical NPU/NIC topology is immutable within a boot, a single
+    ``flock``-guarded invocation populates a per-boot cache file and sibling processes read it
+    in <1 ms. Bypassed whenever ``subprocess.run`` is monkeypatched (e.g. in unit tests).
+    """
+
+    def _invoke() -> Optional[str]:
+        try:
+            res = subprocess.run(
+                ["npu-smi", "info", "-t", "topo"],
+                capture_output=True,
+                text=True,
+                timeout=_NPU_SMI_TOPO_TIMEOUT_S,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("P2P: `npu-smi info -t topo` timed out after %.0fs; skipping cache", _NPU_SMI_TOPO_TIMEOUT_S)
+            return None
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if res.returncode != 0:
+            return None
+        return res.stdout
+
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return _invoke()
+
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        boot_id = ""
+    if not boot_id:
+        return _invoke()
+
+    tmp_dir = tempfile.gettempdir()
+    cache_path = os.path.join(tmp_dir, f"verl_p2p_npu_topo_{boot_id}.txt")
+    lock_path = os.path.join(tmp_dir, f"verl_p2p_npu_topo_{boot_id}.lock")
+
+    try:
+        cached = Path(cache_path).read_text(encoding="utf-8")
+        if cached:
+            return cached
+    except OSError:
+        pass
+
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    except OSError:
+        return _invoke()
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            cached = Path(cache_path).read_text(encoding="utf-8")
+            if cached:
+                return cached
+        except OSError:
+            pass
+        stdout = _invoke()
+        if stdout:
+            try:
+                fd, tmp_name = tempfile.mkstemp(prefix="verl_p2p_npu_topo_", dir=tmp_dir)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(stdout)
+                    os.chmod(tmp_name, 0o644)
+                    os.replace(tmp_name, cache_path)
+                except OSError:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        return stdout
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
 def _npu_smi_topo_tables() -> tuple[dict[int, list[str]], dict[int, frozenset[int]]]:
     """Parse ``npu-smi info -t topo`` into ``(npu_to_nics, npu_ub_peers)``.
 
@@ -560,30 +685,20 @@ def _npu_smi_topo_tables() -> tuple[dict[int, list[str]], dict[int, frozenset[in
       (``UB``, ``PIX``, ``PXB``, ``PHB``, ``SIO``; excluding cross-NUMA ``SYS`` and ``NA``).
       This resolves UB-attached Host RoCE NIC affinity on Ascend 950 servers even when multiple
       NICs share a PCIe root port or are listed by Linux netdev name.
-    * ``npu_ub_peers`` maps ``npu_id`` to other ``npu_id``s directly connected via ``UB``
-      (within the same UB-connected peer group, excluding PCIe-separated groups).
+    * ``npu_ub_peers`` maps ``npu_id`` to other ``npu_id``s connected within the same
+      intra-node UB domain (``UB`` or ``UB_SW#`` links, excluding PCIe-only ``PHB``/``SYS``).
     """
     global _npu_smi_topo_cache
     if _npu_smi_topo_cache is not None:
         return _npu_smi_topo_cache
-    try:
-        res = subprocess.run(
-            ["npu-smi", "info", "-t", "topo"],
-            capture_output=True,
-            text=True,
-            timeout=_NPU_SMI_TOPO_TIMEOUT_S,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        logger.warning("P2P: `npu-smi info -t topo` timed out after %.0fs; skipping cache", _NPU_SMI_TOPO_TIMEOUT_S)
+    stdout = _read_npu_smi_topo_stdout()
+    if stdout is None:
         return {}, {}
-    except (OSError, subprocess.SubprocessError):
+    if stdout == "":
         _npu_smi_topo_cache = ({}, {})
         return _npu_smi_topo_cache
-    if res.returncode != 0:
-        return {}, {}
 
-    lines = res.stdout.splitlines()
+    lines = stdout.splitlines()
     nic_label_to_devs: dict[str, list[str]] = {}
     for line in lines:
         m = re.match(r"^\s*(NIC\d+)\s*:\s*(.*)$", line)
@@ -630,7 +745,7 @@ def _npu_smi_topo_tables() -> tuple[dict[int, list[str]], dict[int, frozenset[in
                     for dev_name in dev_names:
                         if dev_name not in best_nics:
                             best_nics.append(dev_name)
-            elif "UB" in rel_tokens:
+            elif any(tok == "UB" or tok.startswith("UB_SW") for tok in rel_tokens):
                 peer_m = re.match(r"^NPU(\d+)$", col_name)
                 if peer_m:
                     peer_id = int(peer_m.group(1))
@@ -944,11 +1059,14 @@ def _select_npu_roce_nic_and_ip(
                 dev_port for dev_port in ip_by_dev if preferred_names & _rdma_dev_aliases(dev_port, root=root)
             ]
             if topo_candidates:
+                topo_bdf: Optional[str] = None
+                if len(topo_candidates) > 1 and (device_id is not None or _active_npu_device() is not None):
+                    topo_bdf = _npu_pci_bdf_for_id(phys_id, logic_id)
                 chosen = _select_from_devices(
                     topo_candidates,
                     root,
                     pci_root=pci_root,
-                    pci_bdf=None,
+                    pci_bdf=topo_bdf,
                     phys_rank=lookup_id,
                 )
                 if chosen is not None:
