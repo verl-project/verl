@@ -70,6 +70,7 @@ from verl.workers.rollout.replica import (
     prefix_cache_salting_enabled,
 )
 from verl.workers.rollout.server import BaseRolloutHttpServer
+from verl.workers.rollout.tail_speculation import extract_speculative_method, resolve_speculative_sleep_level
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -1795,14 +1796,16 @@ class vLLMHttpServer(BaseRolloutHttpServer):
     def _resolve_sleep_level(self) -> int:
         """Deepest sleep level whose discarded state a subsequent weight sync can restore.
 
-        MTP drafter-only weights are initialized by vLLM and are not guaranteed
-        to be restored by actor weight sync after level 2 sleep discards them.
-        LoRA normally updates only adapter weights, so it requires level 1.
-        With resync_base, hybrid mode restores discarded base weights on every
-        update and can use level 2.
+        Draft-weight speculative methods (configured via ``mtp`` or
+        ``engine_kwargs.vllm.speculative_config``) are initialized by vLLM and are
+        not guaranteed to be restored by actor weight sync after level-2 sleep
+        discards them, whereas weight-free methods (``suffix``, ``ngram``) safely
+        preserve level-2 sleep. LoRA normally updates only adapter weights, so it
+        requires level 1 unless ``resync_base`` restores discarded base weights on
+        every update.
         """
         mtp_config = getattr(self.config, "mtp", None)
-        mtp_rollout_enabled = (
+        mtp_rollout_enabled = bool(
             mtp_config is not None
             and getattr(mtp_config, "enable", False)
             and getattr(mtp_config, "enable_rollout", False)
@@ -1818,11 +1821,17 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         sparse_update = checkpoint_backend == "vllm_sparse_nccl" or (
             isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
         )
-        if mtp_rollout_enabled or sparse_update:
-            return 1
-        if self.lora_as_adapter:
-            return 2 if self.model_config.lora.get("resync_base", False) else 1
-        return 2
+        speculative_config = vllm_engine_kwargs.get("speculative_config")
+        if extract_speculative_method(speculative_config) is None:
+            speculative_config = vllm_engine_kwargs.get("speculative-config")
+        lora_resync_base = bool(self.model_config.lora.get("resync_base", False)) if self.lora_as_adapter else False
+        return resolve_speculative_sleep_level(
+            mtp_rollout_enabled=mtp_rollout_enabled,
+            speculative_config=speculative_config,
+            sparse_update=sparse_update,
+            lora_as_adapter=bool(self.lora_as_adapter),
+            lora_resync_base=lora_resync_base,
+        )
 
     def _preprocess_sampling_params(self, sampling_params: dict[str, Any]) -> None:
         """Mutate a request's sampling_params in-place after defaults are filled.
