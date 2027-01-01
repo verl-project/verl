@@ -15,7 +15,7 @@
 import numpy as np
 import pytest
 
-from verl.utils.tokenizer import normalize_token_ids
+from verl.utils.tokenizer import collapse_vision_tokens, get_processor_token_id, normalize_token_ids
 
 
 class DummyBatchEncoding:
@@ -66,3 +66,30 @@ def test_normalize_token_ids_valid_outputs(tokenized_output, expected):
 def test_normalize_token_ids_invalid_outputs(tokenized_output):
     with pytest.raises(TypeError):
         normalize_token_ids(tokenized_output)
+
+
+class DummyTokenizer:
+    def __init__(self, converted, unk_token_id=0):
+        self.converted = converted
+        self.unk_token_id = unk_token_id
+
+    def convert_tokens_to_ids(self, token):
+        return self.converted
+
+
+class DummyProcessor:
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.image_token = "<|vision_pad|>"
+
+
+def test_get_processor_token_id_ignores_unk_token_id():
+    processor = DummyProcessor(DummyTokenizer(converted=0, unk_token_id=0))
+    assert get_processor_token_id(processor, "image") is None
+    assert collapse_vision_tokens([7, 0, 0, 0, 9], processor) == [7, 0, 0, 0, 9]
+
+
+def test_get_processor_token_id_resolves_registered_token():
+    processor = DummyProcessor(DummyTokenizer(converted=32000, unk_token_id=0))
+    assert get_processor_token_id(processor, "image") == 32000
+    assert collapse_vision_tokens([32000, 32000], processor) == [32000]

@@ -120,7 +120,9 @@ def get_processor_token_id(processor, token_name: str) -> int | None:
     tokenizer = getattr(processor, "tokenizer", None)
     if token is not None and tokenizer is not None:
         converted = tokenizer.convert_tokens_to_ids(token)
-        if converted is not None:
+        # convert_tokens_to_ids falls back to unk_token_id for unknown token strings,
+        # which is not a visual placeholder and must not be collapsed.
+        if converted is not None and converted != getattr(tokenizer, "unk_token_id", None):
             return int(converted)
 
     return None
