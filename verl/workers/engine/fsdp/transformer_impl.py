@@ -1270,6 +1270,18 @@ class FSDPEngineWithLMHead(FSDPEngine):
             "attention_mask": None,
             "position_ids": position_ids_rmpad,
         }
+        if tu.get_non_tensor_data(micro_batch, "enable_indexer_topk_replay", default=False):
+            from verl.workers.engine.fsdp.utils.ulysses import get_ulysses_sequence_parallel_rank
+            from verl.workers.engine.indexer_replay import IndexerTopkReplayConsumer
+
+            replay = IndexerTopkReplayConsumer.from_micro_batch(
+                micro_batch,
+                pad_size=output_args["pad_size"],
+                rank=get_ulysses_sequence_parallel_rank() if self.use_ulysses_sp and not is_vlm_model else 0,
+                local_length=input_ids_rmpad.size(-1),
+            )
+            if replay is not None:
+                model_inputs["indexer_topk_replay"] = replay
         if packed_cu_seqlens is not None and pass_packed_cu_seqlens:
             model_cu_seqlens = packed_cu_seqlens
             if output_args["pad_size"]:

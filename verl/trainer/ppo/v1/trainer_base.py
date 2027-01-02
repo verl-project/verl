@@ -1723,6 +1723,15 @@ class PPOTrainer(ABC):
         if not num_rows or any(tag.get("is_padding", False) for tag in batch.tags):
             raise ValueError("Dispatch requires a non-empty batch of real trajectories")
         metadata = {**(batch.extra_info or {}), **extra_info}
+        # A colocated LoRA reference also uses the actor mesh, with adapters disabled.
+        if (
+            mesh_name == "actor"
+            and not metadata.get("no_lora_adapter")
+            and self.config.trainer.v1.get("indexer_topk_replay", False)
+        ):
+            if self.config.actor_rollout_ref.actor.strategy not in ("fsdp", "fsdp2"):
+                raise ValueError("indexer_topk_replay requires an FSDP or FSDP2 actor")
+            metadata["enable_indexer_topk_replay"] = True
         group_size = metadata.get("force_group_size", 1)
         if type(group_size) is not int or group_size < 1 or num_rows % group_size:
             raise ValueError(f"Cannot dispatch {num_rows} real rows with force_group_size={group_size!r}")
