@@ -126,6 +126,10 @@ class CheckpointHandler:
             torch.save(dataloader_state_dict, dataloader_local_path)
             print(f"Saved dataloader state to: {dataloader_local_path}")
 
+        if self.mode == OrchestrationMode.SPMD:
+            # Every rank must finish writing its files before rank 0 publishes the tracker or uploads the folder.
+            torch.distributed.barrier()
+
         if self.rank == 0:
             # Update latest checkpoint tracker (atomic write)
             tracker_file = get_checkpoint_tracker_filename(self.default_local_dir)
