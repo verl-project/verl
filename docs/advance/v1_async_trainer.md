@@ -26,6 +26,24 @@ Set the mode with `trainer.v1.trainer_mode`.
 
 ![v1_trainer_timeline](images/v1_trainer/v1_trainer.svg)
 
+### Optional dispatch limits
+
+The two limits below default to `null`. Each limits work submitted across the whole rollout pool. They leave the engine's per-replica sequence limits and routing strategy unchanged. With `actor_rollout_ref.rollout.full_determinism=True`, the default router assigns replicas by request ID, so a smaller window still limits outstanding work but cannot steer new requests toward less busy replicas.
+
+```yaml
+trainer:
+  v1:
+    sync:
+      max_inflight_sessions: 640
+    max_inflight_val_prompts: 640
+```
+
+For synchronous training, the loader fetches the same batch once and submits whole prompt groups from that batch. With `rollout.n=8`, a limit of 640 admits 80 prompts initially. Eight completed sessions free space for another prompt, even if they belong to different groups. The trainer waits for the current batch before updating the policy. The limit must fit at least one group. Use a fixed `rollout.n` without per-prompt overrides, and leave this option unset with group filtering or failed-group replacement. Async training continues to use its watermark.
+
+Validation counts prompts in every trainer mode. A prompt holds one slot until all its sessions settle. With the built-in loader, `data.val_batch_size` controls the fetch size and defaults to the prompt limit when specified. Refill can cross fetch boundaries. A colocated reward model scores after generation drains, so the limit does not cap total trajectory storage.
+
+For long answers on several replicas, delaying assignment lets faster replicas take more work. Leave enough queued work to cover the sampler poll interval and dispatch latency. Full dispatch can be faster for short answers. Compare `timing_s/gen` and `timing_s/step` for training, and `val-aux/elapsed_s` and completed session counts for validation.
+
 ## The V1 Training Loop
 
 Choose how optimizer mini-batches are formed with `trainer.v1.mini_batch_mode`:

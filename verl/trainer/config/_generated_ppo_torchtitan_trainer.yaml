@@ -988,7 +988,9 @@ trainer:
   v1:
     mini_batch_mode: fixed_trajectory
     trainer_mode: sync
-    sync: {}
+    max_inflight_val_prompts: null
+    sync:
+      max_inflight_sessions: null
     colocate_async:
       watermark_batches: 2
     separate_async:

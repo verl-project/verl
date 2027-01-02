@@ -40,25 +40,26 @@ def test_greedy_reward_baseline_does_not_request_score_centering_heads():
 
 
 @pytest.mark.parametrize("step", [0, 17])
-def test_validate_preserves_salt_version_after_colocated_reward(step, monkeypatch):
+@pytest.mark.parametrize("scoring_error", [False, True])
+def test_validate_preserves_salt_version_after_colocated_reward(step, scoring_error):
     trainer = PPOTrainerSync.__new__(PPOTrainerSync)
     trainer.global_steps = step
     trainer.config = OmegaConf.create(
-        {
-            "actor_rollout_ref": {"rollout": {"val_kwargs": {"n": 1}}},
-            "trainer": {"log_val_generations": 0},
-            "data": {},
-        }
+        {"actor_rollout_ref": {"rollout": {"val_kwargs": {"n": 1}}}, "trainer": {}, "data": {}}
     )
     trainer.val_dataloader = [{"raw_prompt": ["hello"]}]
-    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=None)
     trainer.checkpoint_manager = MagicMock()
-    trainer._sample_replay = MagicMock(return_value=(SimpleNamespace(keys=[], partition_id="val"), {}, 0))
-    trainer._compute_reward_colocate = lambda batch: batch
-    trainer._val_metrics_update = MagicMock(return_value={})
-    monkeypatch.setattr(trainer_module, "tq", MagicMock())
-    trainer._validate()
+    batch = SimpleNamespace(keys=["uid_0_0"], partition_id="val")
+    trainer._sample_replay = MagicMock(return_value=(batch, {}, 1))
+    trainer._compute_reward_colocate = MagicMock(return_value=batch)
+    if scoring_error:
+        trainer._compute_reward_colocate.side_effect = RuntimeError("reward error")
+        with pytest.raises(RuntimeError, match="reward error"):
+            list(trainer._validation_batches({}))
+    else:
+        assert list(trainer._validation_batches({})) == [batch]
+    trainer.checkpoint_manager.sleep_replicas.assert_called_once_with()
     trainer.checkpoint_manager.update_weights.assert_called_once_with(global_steps=step)
 
 
@@ -623,3 +624,24 @@ def test_reserve_resource_pools_reserves_a_shared_pool_once():
     trainer._reserve_resource_pools()
 
     assert reservations == ["global_pool"]
+
+
+@pytest.mark.parametrize("completed", [1, 256, 512])
+def test_benchmark_checks_expected_sessions(monkeypatch, completed):
+    import sys
+
+    from scripts import benchmark_validation
+
+    metrics = {
+        "val-aux/prompts": 256,
+        "val-aux/expected_sessions": 512,
+        "val-aux/completed_sessions": completed,
+        "val-aux/elapsed_s": 5.0,
+    }
+    monkeypatch.setattr(sys, "argv", ["benchmark_validation.py", "--limit", "64"])
+    monkeypatch.setattr(benchmark_validation, "run", lambda *args: metrics)
+    if completed == 512:
+        benchmark_validation.main()
+    else:
+        with pytest.raises(RuntimeError, match="Incomplete"):
+            benchmark_validation.main()

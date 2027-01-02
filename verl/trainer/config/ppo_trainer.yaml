@@ -285,8 +285,16 @@ trainer:
     # Trainer mode: "sync", "colocate_async", "separate_async"
     trainer_mode: sync
 
+    # Positive prompt-group limit across validation batches. Null keeps one dispatch per loader batch.
+    # A group holds its slot until all its sessions settle. Refill uses sampler.poll_interval.
+    max_inflight_val_prompts: null
+
     # Synchronous PPO trainer
-    sync: {}
+    sync:
+
+      # Cap unfinished sessions in one sync train batch. Null dispatches the whole batch.
+      # Fixed rollout.n only. Incompatible with filtering and failed-group replacement.
+      max_inflight_sessions: null
 
     # Asynchronous PPO trainer with colocated trainer and rollout
     colocate_async:
