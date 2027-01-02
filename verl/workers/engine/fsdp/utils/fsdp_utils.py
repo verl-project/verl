@@ -559,6 +559,104 @@ def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap):
     return modules
 
 
+_MULTIMODAL_ENCODER_MODULE_NAMES = frozenset(
+    {"visual", "vision_tower", "vision_model", "vision_encoder", "audio_tower", "audio_model"}
+)
+# Cross-attention / vision-first VLM families whose forward() runs the vision encoder
+# before text embed_tokens (so named_modules() already matches execution order).
+_VISION_FIRST_MODEL_TYPES = frozenset({"mllama", "blip_2", "instructblip", "instructblipvideo", "glm_image"})
+
+
+def _get_model_type(model: nn.Module) -> Optional[str]:
+    """Extract HuggingFace ``config.model_type`` across vanilla, PEFT, and value-head wrappers."""
+    candidates: list[object] = [model]
+    for attr in ("pretrained_model", "base_model"):
+        sub = getattr(model, attr, None)
+        if sub is not None:
+            candidates.append(sub)
+            inner = getattr(sub, "model", None)
+            if inner is not None:
+                candidates.append(inner)
+    for obj in candidates:
+        cfg = getattr(obj, "config", None)
+        model_type = getattr(cfg, "model_type", None)
+        if isinstance(model_type, str) and model_type:
+            return model_type
+    return None
+
+
+def _order_fsdp2_forward_prefetch_modules(model: nn.Module, fsdp_modules: list[nn.Module]) -> list[nn.Module]:
+    """Order FSDP2 wrapped modules by forward execution order for ``forward_prefetch``.
+
+    Early-fusion VLMs (e.g., Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, GLM-4V, LLaVA,
+    Gemma3, InternVL) register their vision/multimodal encoder before ``language_model``
+    in ``__init__``, so ``named_modules()`` places ``visual.*`` ahead of
+    ``language_model.embed_tokens``. However, ``forward()`` runs
+    ``embed_tokens -> visual -> language_model.layers -> lm_head``.
+
+    Chaining ``set_modules_to_forward_prefetch`` in ``named_modules()`` order creates:
+    1. A dead back-edge ``visual.blocks[-1] -> embed_tokens`` whose unconsumed
+       all-gather buffer stays pinned in device memory through the rest of forward
+       and backward until ``embed_tokens`` backward runs.
+    2. A premature cross-tower edge ``embed_tokens -> layers[0]`` that holds
+       ``layers[0]`` unsharded across the entire vision tower forward pass.
+
+    Moving ``embed_tokens`` (and any nested FSDP children under it) immediately ahead
+    of the earliest preceding multimodal encoder module aligns prefetching with actual
+    execution order while leaving pure-text LLMs, tied embeddings, encoder-decoder
+    models, and vision-first VLMs unchanged.
+    """
+    if len(fsdp_modules) < 2:
+        return list(fsdp_modules)
+    if _get_model_type(model) in _VISION_FIRST_MODEL_TYPES:
+        return list(fsdp_modules)
+
+    id_to_name = {id(m): n for n, m in model.named_modules()}
+    names = [id_to_name.get(id(m), "") for m in fsdp_modules]
+
+    get_input_embeddings = getattr(model, "get_input_embeddings", None)
+    input_emb = None
+    if callable(get_input_embeddings):
+        try:
+            input_emb = get_input_embeddings()
+        except (NotImplementedError, AttributeError):
+            input_emb = None
+
+    embed_root_idx: Optional[int] = None
+    embed_root_name = ""
+    for i, (m, name) in enumerate(zip(fsdp_modules, names, strict=True)):
+        leaf_name = name.rsplit(".", 1)[-1] if "." in name else name
+        if m is input_emb or leaf_name == "embed_tokens":
+            embed_root_idx = i
+            embed_root_name = name
+            break
+
+    if embed_root_idx is None or embed_root_idx == 0:
+        return list(fsdp_modules)
+
+    embed_prefix = f"{embed_root_name}." if embed_root_name else ""
+    embed_indices = {embed_root_idx}
+    if embed_prefix:
+        for i, name in enumerate(names):
+            if name.startswith(embed_prefix):
+                embed_indices.add(i)
+
+    first_mm_idx: Optional[int] = None
+    for i in range(embed_root_idx):
+        if i in embed_indices:
+            continue
+        if any(segment in _MULTIMODAL_ENCODER_MODULE_NAMES for segment in names[i].split(".")):
+            first_mm_idx = i
+            break
+
+    if first_mm_idx is None:
+        return list(fsdp_modules)
+
+    embed_group = [m for i, m in enumerate(fsdp_modules) if i in embed_indices]
+    others = [m for i, m in enumerate(fsdp_modules) if i not in embed_indices]
+    return others[:first_mm_idx] + embed_group + others[first_mm_idx:]
+
+
 def apply_fsdp2(model, fsdp_kwargs, config):
     """model: AutoModelForCausalLM"""
     assert CPUOffloadPolicy is not None, "PyTorch version >= 2.4 is required for using fully_shard API (FSDP2)"
@@ -596,6 +694,7 @@ def apply_fsdp2(model, fsdp_kwargs, config):
     # behavior (same as before this PR — no regression).
     if config.get("forward_prefetch", False):
         fsdp_modules = [m for m in modules if isinstance(m, FSDPModule)]
+        fsdp_modules = _order_fsdp2_forward_prefetch_modules(model, fsdp_modules)
         for i, m in enumerate(fsdp_modules):
             next_targets = fsdp_modules[i + 1 : i + 2]  # depth=1, mirrors FSDP1's forward_prefetch_limit=1
             if next_targets and hasattr(m, "set_modules_to_forward_prefetch"):
