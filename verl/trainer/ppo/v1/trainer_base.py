@@ -1218,6 +1218,8 @@ class PPOTrainer(ABC):
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.
             # Keep only the highest trajectory index per session.
+            if not batch.keys:
+                continue
             session_max: dict[str, tuple[int, int]] = {}  # session_key -> (max_index, position)
             for pos, key in enumerate(batch.keys):
                 parsed = tq_schema.parse_trajectory_key(key)
@@ -1323,18 +1325,20 @@ class PPOTrainer(ABC):
                 dump_path=val_data_dir,
             )
 
+        acc_data_sources = self._resolve_expected_acc_data_sources(expected_acc_counts)
         return self._val_metrics_update(
             data_sources,
             sample_uids,
             reward_extra_infos_dict,
             sample_turns,
             expected_acc_counts=expected_acc_counts,
+            acc_data_sources=acc_data_sources,
         )
 
     def _maybe_log_val_generations(self, inputs, outputs, scores):
         """Log a table of validation samples to the configured logger (wandb or swanlab)"""
         generations_to_log = self.config.trainer.log_val_generations
-        if generations_to_log == 0:
+        if generations_to_log == 0 or not inputs:
             return
 
         # Create tuples of (input, output, score) and sort by input text
@@ -1461,6 +1465,33 @@ class PPOTrainer(ABC):
                 dump_path=rollout_data_dir,
             )
 
+    def _resolve_expected_acc_data_sources(self, expected_acc_counts: dict[tuple[str, str], int]) -> set[str]:
+        """Return data sources in ``expected_acc_counts`` known to emit ``acc``."""
+        expected_sources = {data_source for data_source, _ in expected_acc_counts}
+        acc_sources = expected_sources.intersection(getattr(self, "_observed_acc_data_sources", ()))
+        config = getattr(self, "config", None)
+        if config is None:
+            return acc_sources
+
+        custom_fn_path = OmegaConf.select(config, "reward.custom_reward_function.path")
+        rm_enabled = bool(OmegaConf.select(config, "reward.reward_model.enable", default=False))
+        if custom_fn_path or rm_enabled:
+            return acc_sources
+
+        rm_source = OmegaConf.select(config, "reward.reward_manager.source")
+        rm_name = OmegaConf.select(config, "reward.reward_manager.name")
+        if rm_source != "register" or rm_name not in {"naive", "dapo", "gdpo", "limited", "remote"}:
+            return acc_sources
+
+        from verl.experimental.reward_loop.reward_score import REWARD_PRESETS, _builtin_preset_for_data_source
+
+        preset = OmegaConf.select(config, "reward.preset")
+        has_valid_preset = isinstance(preset, str) and preset in REWARD_PRESETS
+        for data_source in expected_sources:
+            if has_valid_preset or _builtin_preset_for_data_source(data_source) is not None:
+                acc_sources.add(data_source)
+        return acc_sources
+
     def _val_metrics_update(
         self,
         data_sources,
@@ -1468,12 +1499,24 @@ class PPOTrainer(ABC):
         reward_extra_infos_dict,
         sample_turns,
         expected_acc_counts: dict[tuple[str, str], int] | None = None,
+        acc_data_sources: set[str] | None = None,
     ) -> dict[str, float]:
+        acc_vals = reward_extra_infos_dict.get("acc")
+        if acc_vals is not None:
+            observed_acc_sources = getattr(self, "_observed_acc_data_sources", None)
+            if observed_acc_sources is None:
+                observed_acc_sources = set()
+                self._observed_acc_data_sources = observed_acc_sources
+            for data_source, acc_val in zip(data_sources, acc_vals, strict=True):
+                if acc_val is not None:
+                    observed_acc_sources.add(str(data_source))
+
         data_src2var2metric2val = process_validation_metrics(
             data_sources,
             sample_uids,
             reward_extra_infos_dict,
             expected_acc_counts=expected_acc_counts,
+            acc_data_sources=acc_data_sources,
         )
         metric_dict = {}
         for data_source, var2metric2val in data_src2var2metric2val.items():
@@ -1594,6 +1637,8 @@ class PPOTrainer(ABC):
     def _compute_reward_colocate(self, batch: KVBatchMeta, metrics: dict | None = None) -> KVBatchMeta:
         """Compute the reward score with a colocated reward model."""
         assert self.reward_loop_manager is not None, "RewardLoopManager is None"
+        if not batch.keys:
+            return batch
 
         # 1. read the fields required by the reward model from TransferQueue.
         fields = ["prompts", "responses", "raw_prompt"]
