@@ -23,6 +23,7 @@ import asyncio
 import copy
 import logging
 import os
+import time
 import uuid
 from dataclasses import replace as _dc_replace
 from typing import Any, Optional
@@ -34,6 +35,7 @@ from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, KVCachePoolConfig, RolloutConfig
 from verl.workers.rollout.pd_ports import release_pd_ports, reserve_pd_ports
+from verl.workers.rollout.telemetry import EndpointTelemetry
 from verl.workers.rollout.vllm.kv_cache_pool import (
     build_pd_kv_transfer_config,
     mooncake_json_path_for_pool,
@@ -353,6 +355,55 @@ class vLLMPDReplica(vLLMReplica):
         return [(s, self._prefill_tp) for s in self._prefill_servers] + [
             (s, self._decode_tp) for s in self._decode_servers
         ]
+
+    async def get_endpoint_snapshots(self) -> dict[str, EndpointTelemetry]:
+        """Return per-endpoint live telemetry for every prefill and decode server, keyed by ``server_id``.
+
+        Prefill queue pressure and decode KV-cache occupancy are exposed independently under
+        each endpoint's ``server_id`` (address) with ``role`` set to ``"prefill"`` or
+        ``"decode"`` so global PD routers can score roles separately. Endpoints that report
+        ``None`` or fail transiently are skipped rather than discarding peer snapshots.
+        """
+        if len(self._prefill_server_addresses) != len(self._prefill_servers):
+            raise RuntimeError("PD prefill telemetry endpoints are not ready")
+        if len(self._decode_server_addresses) != len(self._decode_servers):
+            raise RuntimeError("PD decode telemetry endpoints are not ready")
+
+        endpoint_specs: list[tuple[str, str, ActorHandle]] = [
+            (address, "prefill", server)
+            for address, server in zip(self._prefill_server_addresses, self._prefill_servers, strict=True)
+        ] + [
+            (address, "decode", server)
+            for address, server in zip(self._decode_server_addresses, self._decode_servers, strict=True)
+        ]
+        if not endpoint_specs:
+            return {}
+
+        async def _collect(server: ActorHandle) -> tuple[Any, float]:
+            raw = await server.get_telemetry_snapshot.remote()
+            return raw, time.monotonic()
+
+        results = await asyncio.gather(
+            *[_collect(server) for _, _, server in endpoint_specs],
+            return_exceptions=True,
+        )
+        snapshots: dict[str, EndpointTelemetry] = {}
+        for (server_id, role, _), result in zip(endpoint_specs, results, strict=True):
+            if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result
+                logger.debug("Skipping telemetry snapshot for %s (%s): %s", server_id, role, result)
+                continue
+            raw_snapshot, observed_at = result
+            if raw_snapshot is None:
+                continue
+            snapshots[server_id] = EndpointTelemetry.from_raw_snapshot(
+                server_id=server_id,
+                role=role,
+                raw=raw_snapshot,
+                observed_at_monotonic=observed_at,
+            )
+        return snapshots
 
     async def resume_generation(self):
         """Resume engine generation and submission gates on prefill and every decode server."""

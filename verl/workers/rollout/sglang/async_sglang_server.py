@@ -15,6 +15,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
@@ -1108,6 +1109,82 @@ class SGLangHttpServer(BaseRolloutHttpServer):
                 self.replica_world_size,
                 self.profiler_keep_global_ranks,
             )
+
+    @staticmethod
+    def _extract_load_field(load: Any, name: str, default: Any = None) -> Any:
+        if isinstance(load, dict):
+            return load.get(name, default)
+        return getattr(load, name, default)
+
+    async def get_telemetry_snapshot(self) -> Optional[dict[str, Any]]:
+        """Return live per-endpoint KV-cache and scheduler queue telemetry, or ``None`` if unavailable.
+
+        Reads SGLang's in-process ``tokenizer_manager.get_loads()`` (SHM/ZMQ ``LoadSnapshot``
+        entries) without HTTP scraping. Across DP ranks, reports worst-case ``kv_cache_usage``
+        (max ``token_usage``) and summed queue/running counts so routers can compare SGLang and
+        vLLM endpoints through the same :class:`EndpointTelemetry` contract.
+        """
+        if self.node_rank != 0:
+            return None
+        tokenizer_manager = getattr(self, "tokenizer_manager", None)
+        if tokenizer_manager is None:
+            return None
+        get_loads = getattr(tokenizer_manager, "get_loads", None)
+        if get_loads is None:
+            return None
+        try:
+            loads = await get_loads()
+        except (RuntimeError, TimeoutError, OSError, ValueError):
+            return None
+        if not loads:
+            return None
+
+        kv_usages: list[float] = []
+        waiting_reqs = 0
+        running_reqs = 0
+        waiting_tokens = 0
+        has_waiting_tokens = False
+        hit_rates: list[float] = []
+
+        for load in loads:
+            raw_usage = self._extract_load_field(load, "token_usage")
+            if raw_usage is None:
+                return None
+            usage = float(raw_usage)
+            if not math.isfinite(usage):
+                return None
+            kv_usages.append(min(max(usage, 0.0), 1.0))
+
+            w_reqs = self._extract_load_field(load, "num_waiting_reqs", 0)
+            unrecv_reqs = self._extract_load_field(load, "num_unreceived_reqs", 0)
+            r_reqs = self._extract_load_field(load, "num_running_reqs", 0)
+            waiting_reqs += max(0, int(w_reqs or 0)) + max(0, int(unrecv_reqs or 0))
+            running_reqs += max(0, int(r_reqs or 0))
+
+            w_toks = self._extract_load_field(load, "num_waiting_uncached_tokens")
+            unrecv_toks = self._extract_load_field(load, "num_unreceived_uncached_tokens")
+            if w_toks is not None or unrecv_toks is not None:
+                has_waiting_tokens = True
+                waiting_tokens += max(0, int(w_toks or 0)) + max(0, int(unrecv_toks or 0))
+
+            hit_rate = self._extract_load_field(load, "recent_cache_hit_rate")
+            if hit_rate is None:
+                hit_rate = self._extract_load_field(load, "cache_hit_rate")
+            if hit_rate is not None:
+                rate = float(hit_rate)
+                if math.isfinite(rate):
+                    hit_rates.append(min(max(rate, 0.0), 1.0))
+
+        snapshot: dict[str, Any] = {
+            "kv_cache_usage": max(kv_usages),
+            "num_waiting_requests": waiting_reqs,
+            "num_running_requests": running_reqs,
+        }
+        if has_waiting_tokens:
+            snapshot["num_waiting_tokens"] = waiting_tokens
+        if hit_rates:
+            snapshot["prefix_cache_hit_rate"] = sum(hit_rates) / len(hit_rates)
+        return snapshot
 
 
 class SGLangReplica(RolloutReplica):
